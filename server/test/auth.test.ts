@@ -2108,6 +2108,8 @@ test("the MCP host redirects browser paths to the app host unchanged", async () 
     "/login?flow=a%2Bb",
     "/tps-report",
     "/unrelated/%25252541",
+    // Only /mcp/ itself is the MCP host's own 404.
+    "/mcp/x",
   ]) {
     const response = await app(
       new Request("https://mcp.example" + path, {
@@ -2117,6 +2119,16 @@ test("the MCP host redirects browser paths to the app host unchanged", async () 
     expect(response.status).toBe(308);
     expect(response.headers.get("Location")).toBe(appOrigin + path);
   }
+  // The app host's /mcp/ is still its own not-found page.
+  const appSlash = await appFor({ resource: "https://mcp.example/mcp" })(
+    new Request(appOrigin + "/mcp/", {
+      method: "POST",
+      headers: { Host: new URL(appOrigin).host },
+      body: "{}",
+    }),
+  );
+  expect(appSlash.status).toBe(404);
+  expect(appSlash.headers.get("Content-Type")).toContain("text/html");
 });
 
 test("an unexpected error shows a browser page PC LOAD LETTER and answers everything else with the same JSON", async () => {

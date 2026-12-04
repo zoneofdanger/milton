@@ -50,6 +50,84 @@ describe("auth product boundaries", () => {
   test("missing production capabilities fail startup without secret output", () => {
     expect(() => readConfig({})).toThrow("invalid_auth_configuration");
   });
+  test("a failed start prints one line naming its check, never the driver's dump, and exits 1", () => {
+    // Planted values that must never reach the output; `$DIR` is a fresh
+    // directory holding `payload.env`.
+    const planted =
+      "canary_role_5821:canary-pass-9147@canary-host-3307.invalid";
+    const dir = mkdtempSync(join(tmpdir(), "milton-auth-startup-"));
+    writeFileSync(
+      join(dir, "payload.env"),
+      'FICTIONAL_EXTRA="encrypted:BAAA"\n',
+    );
+    const start = (env: Record<string, string | undefined>) => {
+      const run = Bun.spawnSync(
+        [
+          process.execPath,
+          "--no-env-file",
+          fileURLToPath(new URL("../src/cloud-run.ts", import.meta.url)),
+        ],
+        {
+          cwd: dir,
+          env: Object.fromEntries(
+            Object.entries({
+              ...Object.fromEntries(
+                Object.entries(fixtureConfig()).map(([k, v]) => [k, String(v)]),
+              ),
+              PATH: process.env.PATH,
+              ...env,
+            }).flatMap(([k, v]) =>
+              v === undefined ? [] : [[k, v.replace("$DIR", dir)]],
+            ),
+          ),
+          stdout: "pipe",
+          stderr: "pipe",
+          timeout: 4000,
+        },
+      );
+      const output = run.stdout.toString() + run.stderr.toString();
+      for (const value of ["canary", "5821", "9147", "3307", "6543", dir])
+        expect(output).not.toContain(value);
+      return { exit: run.exitCode, lines: output.trim().split("\n") };
+    };
+    const line = (reason: string, code: string) =>
+      JSON.stringify({
+        event: "unexpected_error",
+        where: "startup",
+        reason,
+        class: "Error",
+        code,
+      });
+    try {
+      for (const [env, expected] of [
+        [
+          { AUTH_ENCRYPTED_ENV_FILE: "$DIR/canary-missing.env" },
+          line("environment", "ENV_FILE_UNREADABLE"),
+        ],
+        [
+          {
+            AUTH_ENCRYPTED_ENV_FILE: "$DIR/payload.env",
+            DOTENV_PRIVATE_KEY: "1".repeat(64),
+          },
+          line("environment", "ENV_DECRYPT_FAILED"),
+        ],
+        [
+          { AUTH_SECRET: undefined },
+          line("configuration", "AUTH_CONFIG_INVALID"),
+        ],
+        [
+          // The driver reads the CA file before it connects: not retried.
+          {
+            AUTH_DATABASE_URL: `postgresql://${planted}:6543/fixture?sslrootcert=$DIR/canary-ca.pem`,
+          },
+          line("runtime_role", "ENOENT"),
+        ],
+      ] as const)
+        expect(start(env)).toEqual({ exit: 1, lines: [expected] });
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
   test("admission goes only to a run.app origin in production, or loopback elsewhere", () => {
     const env = Object.fromEntries(
       Object.entries(fixtureConfig()).map(([k, v]) => [k, String(v)]),

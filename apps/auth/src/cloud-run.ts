@@ -5,25 +5,54 @@ import { createProvider } from "./provider.ts";
 import { createCloudApp } from "./cloud-app.ts";
 import { loadEnvironment } from "./environment.ts";
 import { checkRuntimeRole, retryStartupCheck } from "./roles.ts";
-const config = readConfig(loadEnvironment());
-const auth = createProvider(config);
-await retryStartupCheck(() =>
-  checkRuntimeRole(auth.pool, "milton_auth_runtime"),
-);
-const fetch = createCloudApp(
-  auth,
-  new URL("./public/", import.meta.url).pathname,
-);
-const server = serve({ fetch, port: config.PORT, hostname: "0.0.0.0" });
-if (!(server instanceof Server)) throw new Error("http1_runtime_required");
-server.requestTimeout = 15000;
-server.headersTimeout = 10000;
-server.keepAliveTimeout = 5000;
-server.maxHeadersCount = 64;
-server.on("error", (error) => console.error("auth_listener", safeError(error)));
-for (const signal of ["SIGTERM", "SIGINT"])
-  process.once(signal, () => {
-    server.close(() => {
-      void auth.pool.end();
+// The startup check under way. A refusal prints one line in the server's
+// shape (server/src/error-log.ts, which this image does not carry), with
+// safeError's class and code and this check's fixed name: never a message, so
+// never a role, host, port, file path or the driver's fields.
+let check: "environment" | "configuration" | "runtime_role" | "server" =
+  "environment";
+let auth: ReturnType<typeof createProvider> | undefined;
+const refuse = (reason: typeof check, error: unknown) => {
+  console.error(
+    JSON.stringify({
+      event: "unexpected_error",
+      where: "startup",
+      reason,
+      ...safeError(error),
+    }),
+  );
+  process.exitCode = 1;
+  void auth?.pool.end();
+};
+try {
+  const env = loadEnvironment();
+  check = "configuration";
+  const config = readConfig(env);
+  auth = createProvider(config);
+  check = "runtime_role";
+  await retryStartupCheck(() =>
+    checkRuntimeRole(auth!.pool, "milton_auth_runtime"),
+  );
+  check = "server";
+  const fetch = createCloudApp(
+    auth,
+    new URL("./public/", import.meta.url).pathname,
+  );
+  const server = serve({ fetch, port: config.PORT, hostname: "0.0.0.0" });
+  if (!(server instanceof Server)) throw new Error("http1_runtime_required");
+  server.requestTimeout = 15000;
+  server.headersTimeout = 10000;
+  server.keepAliveTimeout = 5000;
+  server.maxHeadersCount = 64;
+  server.on("error", (error) =>
+    console.error("auth_listener", safeError(error)),
+  );
+  for (const signal of ["SIGTERM", "SIGINT"])
+    process.once(signal, () => {
+      server.close(() => {
+        void auth!.pool.end();
+      });
     });
-  });
+} catch (error) {
+  refuse(check, error);
+}

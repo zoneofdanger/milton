@@ -1278,6 +1278,22 @@ test("form fields refuse an escape that is not UTF-8 and keep a stray % literal"
   expect(formFields("a=x+%FF")).toBeUndefined();
   expect(formFields("a=%E2%82&b=%AC")).toBeUndefined();
   expect(formFields("a=%E2%82a%AC")).toBeUndefined();
+  // The decoder's edges: overlong forms, surrogates and past U+10FFFF are
+  // refused; the first and last of each length are kept.
+  for (const bad of ["%C0%80", "%E0%80%80", "%ED%A0%80", "%F0%80%80%80"])
+    expect([bad, formFields("a=" + bad)]).toEqual([bad, undefined]);
+  for (const bad of ["%F4%90%80%80", "%F5%80%80%80", "%80", "%C2"])
+    expect([bad, formFields("a=" + bad)]).toEqual([bad, undefined]);
+  for (const good of ["%C2%80", "%E0%A0%80", "%ED%9F%BF", "%EE%80%80"])
+    expect([good, formFields("a=" + good)?.get("a")]).toEqual([
+      good,
+      decodeURIComponent(good),
+    ]);
+  for (const good of ["%F0%90%80%80", "%F4%8F%BF%BF", "%7F"])
+    expect([good, formFields("a=" + good)?.get("a")]).toEqual([
+      good,
+      decodeURIComponent(good),
+    ]);
   // Every member a plain object inherits, at any depth. `prototype` is not
   // one: a plain object has none, and nothing reads it when the object is
   // turned into text; `constructor`, its only way in, is refused.

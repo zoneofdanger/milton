@@ -1,4 +1,10 @@
-import { createRemoteJWKSet, customFetch, errors, jwtVerify } from "jose";
+import {
+  createRemoteJWKSet,
+  customFetch,
+  decodeProtectedHeader,
+  errors,
+  jwtVerify,
+} from "jose";
 import { z } from "zod";
 
 export class AuthError extends Error {
@@ -124,7 +130,7 @@ export function createAccessTokenVerifier(
       if (error instanceof AuthError) throw error;
       if (
         error instanceof errors.JOSEError &&
-        [
+        ([
           "ERR_JWT_EXPIRED",
           "ERR_JWT_CLAIM_VALIDATION_FAILED",
           "ERR_JWT_INVALID",
@@ -133,9 +139,12 @@ export function createAccessTokenVerifier(
           "ERR_JOSE_ALG_NOT_ALLOWED",
           "ERR_JOSE_NOT_SUPPORTED",
           "ERR_JWKS_NO_MATCHING_KEY",
-          // A token without kid matches every key in a set holding several.
-          "ERR_JWKS_MULTIPLE_MATCHING_KEYS",
-        ].includes(error.code)
+        ].includes(error.code) ||
+          // A token without kid matches every key in a set holding several:
+          // a bad token. Several keys under the token's kid is auth's fault
+          // (503); jose already parsed this header before raising it.
+          (error.code === "ERR_JWKS_MULTIPLE_MATCHING_KEYS" &&
+            typeof decodeProtectedHeader(match[1]!).kid !== "string"))
       )
         throw new AuthError(
           "invalid_token",

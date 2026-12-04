@@ -126,9 +126,9 @@ async function tokenFixture(
   };
 }
 
-test("a token without kid is a 401 when the key set holds several keys; key-read failures stay 503", async () => {
+test("a token without kid is a 401 when the key set holds several keys; several keys under its kid and key-read failures stay 503", async () => {
   const keys = await Promise.all(
-    ["current", "previous"].map(async (kid) => ({
+    ["current", "previous", "current"].map(async (kid) => ({
       ...(await exportJWK((await generateKeyPair("EdDSA")).publicKey)),
       kid,
       alg: "EdDSA",
@@ -137,26 +137,30 @@ test("a token without kid is a 401 when the key set holds several keys; key-read
   const verify = createAccessTokenVerifier({ issuer, resource }, async () =>
     Response.json({ keys }),
   );
-  // Matches both keys before any signature check; no key is needed to send it.
-  const header = Buffer.from(
-    JSON.stringify({ alg: "EdDSA", typ: "at+jwt" }),
-  ).toString("base64url");
-  await expect(verify(`Bearer ${header}.e30.AAAA`)).rejects.toMatchObject({
+  const token = (header: object) =>
+    `Bearer ${Buffer.from(JSON.stringify(header)).toString("base64url")}.e30.AAAA`;
+  // Matches every key before any signature check; no key is needed to send it.
+  const header = { alg: "EdDSA", typ: "at+jwt" };
+  await expect(verify(token(header))).rejects.toMatchObject({
     code: "invalid_token",
     status: 401,
   });
+  // Two keys published under one kid is auth's fault: reconnecting can't help.
+  await expect(
+    verify(token({ ...header, kid: "current" })),
+  ).rejects.toMatchObject({ code: "auth_unavailable", status: 503 });
   for (const keySet of [
     async () => new Response("", { status: 500 }),
     async () => Response.json({ keys: "fictional" }),
     async () => {
       throw new TypeError("fictional network failure");
     },
+    async () => {
+      throw new DOMException("fictional", "TimeoutError");
+    },
   ])
     await expect(
-      createAccessTokenVerifier(
-        { issuer, resource },
-        keySet,
-      )(`Bearer ${header}.e30.AAAA`),
+      createAccessTokenVerifier({ issuer, resource }, keySet)(token(header)),
     ).rejects.toMatchObject({ code: "auth_unavailable", status: 503 });
 });
 

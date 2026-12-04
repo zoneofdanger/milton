@@ -1374,6 +1374,8 @@ test("checkout: of two customers made in different minutes, the one not linked i
         .map(({ call }) => String(call))
         .filter((call) => call.startsWith("DELETE")),
     ).toEqual(["DELETE /v1/customers/cus_fixtureUnlinked"]);
+    // No Stripe call, the delete included, holds a transaction open.
+    expect(stripe.inTransaction).toEqual([]);
     expect((await fixture.remains()).customer).toBe("cus_fixture");
   } finally {
     setSystemTime();

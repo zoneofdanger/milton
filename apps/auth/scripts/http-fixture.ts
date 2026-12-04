@@ -113,10 +113,10 @@ export async function httpFixture(
       for (const path of [
         "/login",
         "/signup",
+        "/api/auth/verify-email?token=fictional.jwt.token",
         "/verify",
         "/forgot-password",
         "/reset-password",
-        "/api/auth/verify-email?token=fictional.jwt.token",
         "/consent?client_id=%3Cscript%3E&scope=milton%3Aread",
       ]) {
         const r = await call(path);

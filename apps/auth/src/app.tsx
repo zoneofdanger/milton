@@ -93,24 +93,6 @@ export function createApp(
       { "set-cookie": response.headers.getSetCookie() },
     );
   };
-  // The page a refused form, or a link without its token, ends on.
-  const tryAgain = (
-    c: Context,
-    alert: string,
-    retry: string,
-    status: 400 | 429 | 503,
-  ) =>
-    c.html(
-      <Page title="Please try again">
-        <p role="alert">{alert}</p>
-        <a href={retry}>Try again</a>
-        <p>
-          <a href="/verify">Resend verification</a> ·{" "}
-          <a href="/forgot-password">Reset password</a>
-        </p>
-      </Page>,
-      status,
-    );
   // The mailed verification link opens a page and changes nothing: mail
   // scanners and link previews fetch every link in a message, so the token is
   // neither checked nor logged here, and only the page's own POST (below)
@@ -118,12 +100,7 @@ export function createApp(
   app.get("/api/auth/verify-email", (c) => {
     const tokens = c.req.queries("token") ?? [];
     if (tokens.length !== 1 || !tokens[0])
-      return tryAgain(
-        c,
-        "This request could not be completed. Check your details or request a new link.",
-        "/verify",
-        400,
-      );
+      return tryAgain(c, refused, "/verify", 400);
     return c.html(
       <Page title="Verify your email">
         <VerifyEmail token={tokens[0]} />
@@ -212,6 +189,26 @@ export function createApp(
         <ResetForm token={token} />
       </Page>,
       status ?? 200,
+    );
+  // A refusal that cannot stay on its form; a dead reset link opens on it too.
+  const refused =
+    "This request could not be completed. Check your details or request a new link.";
+  const tryAgain = (
+    c: Context,
+    message: string,
+    retry: string,
+    status: 400 | 429 | 503,
+  ) =>
+    c.html(
+      <Page title="Please try again">
+        <p role="alert">{message}</p>
+        <a href={retry}>Try again</a>
+        <p>
+          <a href="/verify">Resend verification</a> ·{" "}
+          <a href="/forgot-password">Reset password</a>
+        </p>
+      </Page>,
+      status,
     );
   app.get("/login", (c) => signIn(c, new URL(c.req.url).searchParams));
   app.get("/signup", (c) => signUp(c, new URL(c.req.url).searchParams));
@@ -412,7 +409,7 @@ export function createApp(
         messages[key] ??
         (response.status === 429
           ? "Too many attempts. Wait a minute and try again."
-          : "This request could not be completed. Check your details or request a new link.");
+          : refused);
       // A password form's refusal shows on that same form, with what was typed
       // except the password. Not a 5xx (its outcome is uncertain), nor a dead
       // reset link, which needs a new email.
@@ -448,7 +445,7 @@ export function createApp(
       return tryAgain(
         c,
         key === "captcha_unavailable"
-          ? messages[key]!
+          ? alert
           : response.status === 503
             ? "Milton could not confirm the outcome. Try signing in or request a new link before repeating a security change."
             : alert,

@@ -68,12 +68,6 @@ The app never handles passwords or native cookies.
   maximum of 256 accommodates 128 astral characters; the endpoint hook enforces the
   128-code-point ceiling, and original and normalized expansion bounds are both checked
   before expensive hashing.
-- A 4xx refusal of the sign-up, sign-in, reset or change-password form re-renders that
-  page (status 400, or 429 when rate-limited) with the message in a `role="alert"`
-  paragraph, refilling the typed name, email, sign-in continuation and reset token but
-  never a password. A reset refused for a dead token (`INVALID_TOKEN`), any 5xx
-  (including "could not confirm the outcome") and every other form keep the separate
-  try-again page.
 - Following the mailed verification link shows a page; the button verifies. The link
   (`/api/auth/verify-email?token=…`, its shape unchanged) only renders that page, the same
   for any token, carrying it in a hidden field: the token is not checked, spent or
@@ -82,6 +76,12 @@ The app never handles passwords or native cookies.
   Origin required, as on every form), which asks native's verification with the token
   and `/security` as the destination, so a live, dead, expired or used link lands where a
   followed link always did. Neither signs in.
+- A 4xx refusal of the sign-up, sign-in, reset or change-password form re-renders that
+  page (status 400, or 429 when rate-limited) with the message in a `role="alert"`
+  paragraph, refilling the typed name, email, sign-in continuation and reset token but
+  never a password. A reset refused for a dead token (`INVALID_TOKEN`), any 5xx
+  (including "could not confirm the outcome") and every other form keep the separate
+  try-again page.
 - With both `AUTH_TURNSTILE_SITE_KEY` and `AUTH_TURNSTILE_SECRET_KEY` set (one alone
   fails startup), email sign-up needs a Cloudflare Turnstile token. Only `/signup` loads
   the widget, and only its CSP adds `https://challenges.cloudflare.com` to `script-src`

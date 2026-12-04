@@ -1,7 +1,24 @@
-import { expect, test } from "bun:test";
+import { describe, expect, test } from "bun:test";
 import { execFileSync } from "node:child_process";
 import { readFileSync } from "node:fs";
+import type { z } from "zod";
 import { PRICE_USD, STANDING_LINE, TRIAL_DAYS } from "@milton/theme/facts";
+import { cookieName } from "../src/auth-oidc";
+import type { RuntimeConfig } from "../src/config";
+import { MAX_REQUEST_BYTES } from "../src/http";
+import {
+  intentInput,
+  memoContextInput,
+  memoInput,
+  REQUEST_ID,
+  saveMemoInput,
+} from "../src/mcp-tools";
+import { SERVED_PER_EXAMPLE } from "../src/store/changes";
+import { keyName } from "../src/store/connection-keys";
+import { EXAMPLE_BUDGET, MAX_STEERED } from "../src/store/memos";
+import { MAX_REQUEST_CHARS, MAX_REQUEST_LINES } from "../src/store/save";
+import { SCOREBOARD_DAYS_AT, scoreboard } from "../src/store/score";
+import { setupScript } from "../src/store/setup";
 
 // Copy drifts wherever no test reads it. These checks read the copy people see.
 const root = new URL("../../", import.meta.url).pathname;
@@ -153,4 +170,268 @@ test("the homepage demo's footer qualifies the same-request claim as its provena
   expect(read("apps/site/src/data/try-it.json")).toContain(
     "except Bill's employer",
   );
+});
+
+describe("the periods and limits pages state are the ones the code enforces", () => {
+  /** A file's text with runs of whitespace as one space, since claims wrap. */
+  const flat = (text: string) => text.replace(/\s+/g, " ");
+  const authMigrations = () =>
+    tracked(":(glob)apps/auth/migrations/*.sql")
+      .map((file) => flat(read(file)))
+      .join("\n");
+  const WORDS: Record<string, number> = { one: 1, two: 2, three: 3, five: 5 };
+  const num = (s: string) =>
+    WORDS[s.toLowerCase()] ??
+    (/^\d[\d,]*$/.test(s) ? Number(s.replaceAll(",", "")) : NaN);
+  /** The numbers `pattern` captures where it matches exactly once, so a
+   * reworded claim or a changed shape fails instead of passing unread. */
+  const once = (text: string, pattern: RegExp) => {
+    const found = [...text.matchAll(new RegExp(pattern, "g"))];
+    if (found.length !== 1)
+      throw new Error(`${pattern} matches ${found.length} times, not once`);
+    return found[0]!.slice(1).map(num);
+  };
+  /** One value when every source agrees, else NaN, which no claim equals. */
+  const same = (...values: number[]) =>
+    values.every((v) => v === values[0]) ? values[0]! : NaN;
+  /** The smallest and largest n that `ok` accepts, for a bound accepting
+   * every n between; probing stops at 2^20. */
+  const range = (ok: (n: number) => boolean) => {
+    const cap = 1 << 20;
+    let min = 0;
+    while (!ok(min)) if (++min > cap) return [NaN, NaN];
+    if (ok(cap)) return [min, Infinity];
+    let [lo, hi] = [min, cap];
+    while (hi - lo > 1) {
+      const mid = (lo + hi) >> 1;
+      if (ok(mid)) lo = mid;
+      else hi = mid;
+    }
+    return [min, lo];
+  };
+  const chars = (schema: z.ZodType) => (n: number) =>
+    schema.safeParse("a".repeat(n)).success;
+  const longest = (schema: z.ZodType) => range(chars(schema))[1]!;
+  /** The scoreboard's day windows, measured: [the latest, the one before]. */
+  const scoreWindows = () => {
+    const now = new Date();
+    const board = (days: number) =>
+      scoreboard(
+        Array.from({ length: SCOREBOARD_DAYS_AT }, () => ({
+          mode: "draft" as const,
+          change: 0.5,
+          untouched: false,
+          at: new Date(now.getTime() - days * 86_400_000),
+        })),
+        now,
+      )[0]!;
+    let latest = 0;
+    while (latest < 400 && board(latest + 0.5).latest) latest++;
+    let earlier = latest;
+    while (earlier < 800 && board(earlier + 0.5).earlier) earlier++;
+    return [latest, earlier - latest];
+  };
+
+  /** Each claim: the page, the words that state it (numbers captured), and
+   * the same numbers read from what enforces it. */
+  const CLAIMS: Record<
+    string,
+    { page: string; says: RegExp; code: () => number[] }
+  > = {
+    "verification links expire after one hour": {
+      page: "apps/site/src/pages/privacy.astro",
+      says: /Verification links expire after (\w+) hours?;/,
+      code: () =>
+        once(
+          flat(read("apps/auth/src/provider.ts")),
+          /\bemailVerification: \{[^{}]*?\bexpiresIn: (\d+),/,
+        ).map((seconds) => seconds / 3600),
+    },
+    "verification records are cleaned up one day after expiry": {
+      page: "apps/site/src/pages/privacy.astro",
+      says: /eligible for cleanup (\w+) days? after expiry/,
+      code: () =>
+        once(
+          authMigrations(),
+          /DELETE FROM milton_auth\.verification WHERE id IN \(SELECT id FROM milton_auth\.verification WHERE "expiresAt"<now\(\)-interval '(\d+) days?'/,
+        ),
+    },
+    "mail delivery stops 15 minutes after acceptance": {
+      page: "apps/site/src/pages/privacy.astro",
+      says: /the earlier of the link’s expiry and (\d+) minutes after acceptance/,
+      code: () => {
+        const sql = authMigrations();
+        return [
+          same(
+            ...once(
+              sql,
+              /least\(t\+interval '(\d+) minutes',coalesce\(p_proof_expiry,t\+interval '(\d+) minutes'\)\)/,
+            ),
+            ...once(
+              sql,
+              /CHECK \(expires_at<=created_at\+interval '(\d+) minutes'\)/,
+            ),
+          ),
+        ];
+      },
+    },
+    "mail receipts can be removed 24 hours after acceptance": {
+      page: "apps/site/src/pages/privacy.astro",
+      says: /eligible for removal (\d+) hours after acceptance/,
+      code: () =>
+        once(
+          authMigrations(),
+          /DELETE FROM milton_guard\.mail_job WHERE id IN \(SELECT id FROM milton_guard\.mail_job WHERE state<>'pending' AND created_at<t-interval '(\d+) hours'/,
+        ),
+    },
+    "a failed renewal keeps access 3 days": {
+      page: "apps/site/src/pages/terms.astro",
+      says: /continue for (\d+) days after the renewal date/,
+      code: () =>
+        once(
+          flat(read("server/src/store/trials.ts")),
+          /current_period_start \+ interval '(\d+) days'/,
+        ),
+    },
+    "setup's mail search: the last 90 days, about 30 messages": {
+      page: "apps/site/src/pages/setup.astro",
+      says: /emails you sent in the last (\d+) days\. It reads at most about (\d+),/,
+      code: () =>
+        once(
+          setupScript,
+          /sent mail from the last (\d+) days, read at most about (\d+) messages/,
+        ),
+    },
+    "the scoreboard's last 30 days and the 30 before": {
+      page: "server/src/memo-pages.tsx",
+      says: /, last (\d+) days: \$\{[^`]*?\(the (\d+) days before: /,
+      code: scoreWindows,
+    },
+    "a request body of 256 KiB": {
+      page: "apps/site/src/pages/tools.astro",
+      says: /A request body of (\d+) KiB;/,
+      code: () => [MAX_REQUEST_BYTES / 1024],
+    },
+    "a final or first draft of 256 KiB": {
+      page: "apps/site/src/pages/tools.astro",
+      says: /a final or first draft of (\d+) KiB\./,
+      code: () => [
+        same(
+          longest(memoInput.shape.final),
+          longest(memoInput.shape.first_draft),
+        ) / 1024,
+      ],
+    },
+    "a summary of 200 characters": {
+      page: "apps/site/src/pages/tools.astro",
+      says: /A summary of (\d+) characters;/,
+      code: () => [longest(memoContextInput.shape.summary)],
+    },
+    "an audience or purpose of 100": {
+      page: "apps/site/src/pages/tools.astro",
+      says: /an audience or purpose of (\d+);/,
+      code: () => [
+        same(
+          longest(memoContextInput.shape.audience),
+          longest(memoContextInput.shape.purpose),
+          longest(intentInput.shape.audience),
+          longest(intentInput.shape.purpose),
+        ),
+      ],
+    },
+    "a kind label of 60": {
+      page: "apps/site/src/pages/tools.astro",
+      says: /a kind label of (\d+);/,
+      code: () => [longest(memoInput.shape.new_kind)],
+    },
+    "a request of 600 characters and 12 lines (tools)": {
+      page: "apps/site/src/pages/tools.astro",
+      says: /a request of (\d+) characters and (\d+) lines\./,
+      code: () => [MAX_REQUEST_CHARS, MAX_REQUEST_LINES],
+    },
+    "a request over 600 characters or 12 lines is refused (privacy)": {
+      page: "apps/site/src/pages/privacy.astro",
+      says: /over (\d+) characters or (\d+) lines/,
+      code: () => [MAX_REQUEST_CHARS, MAX_REQUEST_LINES],
+    },
+    // About 4 UTF-8 bytes a token, as EXAMPLE_BUDGET's comment counts.
+    "examples fit about 8,000 tokens": {
+      page: "apps/site/src/pages/tools.astro",
+      says: /examples fit about ([\d,]+) tokens/,
+      code: () => [Math.round(EXAMPLE_BUDGET / 4 / 1000) * 1000],
+    },
+    "at most three steered drafts (tools)": {
+      page: "apps/site/src/pages/tools.astro",
+      says: /at most (\w+) AI drafts the person steered/,
+      code: () => [MAX_STEERED],
+    },
+    "at most three steered drafts (research)": {
+      page: "apps/site/src/pages/research.astro",
+      says: /at most (\w+) drafts you steered/,
+      code: () => [MAX_STEERED],
+    },
+    "up to three changes quoted per example": {
+      page: "apps/site/src/pages/privacy.astro",
+      says: /quote up to (\w+) of those changes/,
+      code: () => [SERVED_PER_EXAMPLE],
+    },
+    "a request_id of 1 to 64 characters": {
+      page: "apps/site/src/pages/tools.astro",
+      says: /\(any new id, (\d+) to (\d+) letters/,
+      code: () => range((n) => REQUEST_ID.test("a".repeat(n))),
+    },
+    "forget_memos takes 1 to 100 ids": {
+      page: "apps/site/src/pages/tools.astro",
+      says: /forget_memos<\/code>: (\d+) to (\d+) memo ids/,
+      code: () =>
+        range(
+          (n) =>
+            saveMemoInput.shape.forget_memos.safeParse(
+              Array.from({ length: n }, (_, i) => `m${i}`),
+            ).success,
+        ),
+    },
+    "a connection key's name of 1 to 60 characters": {
+      page: "server/src/auth-keys.tsx",
+      says: /Name the key in (\d+) to (\d+) characters/,
+      code: () => range((n) => keyName("a".repeat(n)) !== undefined),
+    },
+  };
+
+  test.each(Object.entries(CLAIMS))("%s", (_, { page, says, code }) => {
+    // A failure here means the page and the code disagree, or one was
+    // reworded: make them agree, then update this claim's pattern.
+    expect(once(flat(read(page)), says)).toEqual(code());
+  });
+
+  test("the app's and sign-in service's cookies are each limited to its own hostname", () => {
+    expect(flat(read("apps/site/src/pages/privacy.astro"))).toContain(
+      "The app and sign-in service use separate cookies, each limited to its own hostname",
+    );
+    // __Host- cookies carry no Domain, so browsers keep them to one host.
+    const app = { appOrigin: "https://app.meetmilton.com" } as RuntimeConfig;
+    expect(cookieName(app, "session")).toStartWith("__Host-");
+    expect(cookieName(app, "login")).toStartWith("__Host-");
+    once(
+      flat(read("server/src/auth.tsx")),
+      /const csrfName = secure \? "__Host-milton-csrf" : "milton-csrf";/,
+    );
+    // The sign-in service's cookies get no Domain either.
+    const provider = flat(read("apps/auth/src/provider.ts"));
+    once(provider, /crossSubDomainCookies: \{ enabled: false \}/);
+    const [attributes] = provider.match(
+      /defaultCookieAttributes: \{[^{}]*\}/g,
+    ) ?? [""];
+    expect(attributes).toMatch(/httpOnly: true/);
+    expect(attributes).not.toMatch(/domain/i);
+    for (const file of tracked(
+      ":(glob)apps/auth/src/*.ts",
+      ":(glob)apps/auth/src/*.tsx",
+      ":(glob)server/src/*.ts",
+      ":(glob)server/src/*.tsx",
+    ))
+      expect(`${file}: ${/;\s*Domain=/i.test(read(file))}`).toBe(
+        `${file}: false`,
+      );
+  });
 });

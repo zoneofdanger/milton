@@ -79,6 +79,12 @@ CI that fails.
 - The privacy check fails when the privacy page claims legacy data is never served or
   drops its disclosure that an exact resend of a pre-release save returns that stored
   receipt, marked as a past receipt ([saves](saves.md#receipts)).
+- The periods-and-limits check fails when a period or limit a page states (privacy,
+  terms, setup, tools, research, the scoreboard and the key page) differs from the
+  constant, schema, auth setting or migration SQL that enforces it, or when the privacy
+  page's host-only cookie claim stops holding for either service. Each claim and each
+  SQL or setting value must be found exactly once in its expected shape, so rewording
+  either side fails the check instead of passing it.
 
 ## Theme
 

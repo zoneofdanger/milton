@@ -65,6 +65,16 @@ test("standalone MCP needs no browser secret and refuses noncanonical hosts", as
   expect(discovery.headers.get("Location")).toBe(
     "https://auth.example/auth/.well-known/oauth-authorization-server",
   );
+  // A trailing slash is not the MCP endpoint: a 404 from the MCP host, never a
+  // POST sent on to the app host.
+  const slash = await app(
+    new Request("https://mcp.example/mcp/", {
+      method: "POST",
+      headers: { Host: "mcp.example", "Content-Type": "application/json" },
+      body: "{}",
+    }),
+  );
+  expect([slash.status, slash.headers.get("Location")]).toEqual([404, null]);
   for (const host of ["app.example", "revision.run.app"])
     expect((await request(host, "/mcp")).status).toBe(403);
   // Admission is the separate milton-admit service: no internal route here,

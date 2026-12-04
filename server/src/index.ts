@@ -159,6 +159,10 @@ function createHttpApp(
         config.issuer + "/.well-known/oauth-authorization-server",
         308,
       );
+    // A trailing slash is not the MCP endpoint, whose one URL is the resource;
+    // an MCP POST is never sent on to the app host.
+    if (url.host === resourceHost && url.pathname === "/mcp/")
+      return new Response(null, { status: 404 });
     // The MCP host serves assistants only; people use the app host.
     if (
       url.host === resourceHost &&

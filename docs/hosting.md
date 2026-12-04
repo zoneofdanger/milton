@@ -107,6 +107,8 @@ are in [server/README.md](../server/README.md).
   `/.well-known/oauth-authorization-server`), because clients on the 2025-03-26 MCP
   authorization rules look for it at the MCP host's root. It is never proxied, and the
   MCP host serves no `/authorize`, `/token` or `/register` of its own.
+- `/mcp/` on the MCP host is a plain 404: the endpoint's one URL is `/mcp`, the
+  resource tokens are bound to, and an MCP POST is never redirected to the app host.
 - Any other path on the MCP host redirects to the app host with a 308.
 - Static files are served from a fixed list of six (the stylesheet, two favicons and
   three fonts), never arbitrary paths. A URL whose `?v=` matches the bytes' build hash

@@ -91,7 +91,8 @@ code (`TEST_*` or `OWNER_ROLE_REQUIRED`,
 its message.
 
 If any step fails, never sign in by hand. Fix the cause and run the same command with
-`--resume` added and the same file: it reads the file's password, refuses a file that
+`--resume` after `--apply` and the same file still last (the script takes its last argument
+as the file, so `--resume` after it is refused with the usage): it reads the file's password, refuses a file that
 already holds a key, binds or finds the marked, trial-free account (adopting the one marked
 account a failed run left without its native user, refusing an unmarked one), creates the
 native user only if it is missing, verifies the binding and only then signs in and mints the

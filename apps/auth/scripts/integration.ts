@@ -1487,6 +1487,7 @@ try {
         at: number,
         run: () => Promise<T>,
         failKeys = false,
+        alterKeys?: (keys: { kid: string }[]) => { kid: string }[],
       ) => {
         class At extends RealDate {
           constructor(...args: unknown[]) {
@@ -1514,6 +1515,17 @@ try {
               return Promise.resolve(
                 Response.json({ error: "fictional_outage" }, { status: 500 }),
               );
+            if (alterKeys)
+              return nativeHandler
+                .call(service.provider, r)
+                .then(async (served) =>
+                  Response.json({
+                    keys: alterKeys(
+                      ((await served.json()) as { keys: { kid: string }[] })
+                        .keys,
+                    ),
+                  }),
+                );
           }
           return nativeHandler.call(service.provider, r);
         };
@@ -1631,6 +1643,23 @@ try {
         ]);
         assert.deepEqual([failed.reads, failed.logs], [1, ["auth_request"]]);
       }
+      // A key set serving the real token's key ID twice is a fault of the
+      // keys, not the token: 503 with one log line, never a silent 401.
+      const realKid = decodeProtectedHeader(disconnected.tokens[1]!).kid;
+      const doubled = await observe(
+        t0 + 22 * 60000,
+        () => raw(disconnected.tokens[1]!),
+        false,
+        (keys) => [...keys, ...keys.filter((k) => k.kid === realKid)],
+      );
+      assert.deepEqual(
+        [doubled.result, doubled.reads, doubled.logs],
+        [
+          [503, null, '{"error":"retryable_dependency_failure"}'],
+          1,
+          ["auth_request"],
+        ],
+      );
       // The real token after its expiry (a minute past exp) gets the one
       // refusal: native refuses it, and its binding is still live.
       assert.deepEqual(

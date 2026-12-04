@@ -129,10 +129,10 @@ The app never handles passwords or native cookies.
   subject, client (`azp`), scopes, incarnation and generation; native checks the rest. An
   opaque token is looked up by its stored hash. A bad signature, or a missing, revoked or
   superseded binding, gets 401 `invalid_token` with no claims and native is not called; a
-  database failure, or keys that cannot be read, is 503. So a disconnect or a begun
-  deletion ends an AI token's UserInfo at once rather than at its expiry. Native's own 401
-  (an expired token) gets that same body and challenge, so every UserInfo 401 is one
-  answer.
+  database failure, keys that cannot be read, or a key set serving one key ID twice is
+  503. So a disconnect or a begun deletion ends an AI token's UserInfo at once rather than
+  at its expiry. Native's own 401 (an expired token) gets that same body and challenge, so
+  every UserInfo 401 is one answer.
 - The consent screen offers Read only, and Read and write only when the AI's request
   includes `milton:write`. It preselects Read and write when that is offered, otherwise
   Read only; the person can still choose Read only. Read only reads memos as reports;

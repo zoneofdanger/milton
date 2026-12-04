@@ -27,6 +27,7 @@ import {
   createRemoteJWKSet,
   customFetch,
   decodeJwt,
+  decodeProtectedHeader,
   errors,
 } from "jose";
 import { z } from "zod";
@@ -291,7 +292,8 @@ export function createProvider(
       }),
   });
   // jose's refusals of a token, as MCP lists them; any other failure is the
-  // keys', not the token's.
+  // keys', not the token's. Several matching keys is the token's fault only
+  // when it names no key ID; under one key ID it is the key set's.
   const tokenRefusals = new Set([
     "ERR_JWT_INVALID",
     "ERR_JWS_INVALID",
@@ -299,7 +301,6 @@ export function createProvider(
     "ERR_JOSE_ALG_NOT_ALLOWED",
     "ERR_JOSE_NOT_SUPPORTED",
     "ERR_JWKS_NO_MATCHING_KEY",
-    "ERR_JWKS_MULTIPLE_MATCHING_KEYS",
   ]);
   // UserInfo answers only while the token's binding is live, the check MCP
   // and the app make on every call: native checks a JWT's signature and
@@ -318,7 +319,12 @@ export function createProvider(
         await compactVerify(token, signingKeys, { algorithms: ["EdDSA"] });
         c = decodeJwt(token);
       } catch (error) {
-        if (error instanceof errors.JOSEError && tokenRefusals.has(error.code))
+        if (
+          error instanceof errors.JOSEError &&
+          (tokenRefusals.has(error.code) ||
+            (error.code === "ERR_JWKS_MULTIPLE_MATCHING_KEYS" &&
+              typeof decodeProtectedHeader(token).kid !== "string"))
+        )
           return false;
         throw error;
       }

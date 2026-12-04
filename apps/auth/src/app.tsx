@@ -5,6 +5,7 @@ import type { HttpBindings } from "@hono/node-server";
 import { getConnInfo } from "@hono/node-server/conninfo";
 import { serveStatic } from "@hono/node-server/serve-static";
 import { staticAssets } from "@milton/theme/assets";
+import { verifyOAuthQueryParams } from "@better-auth/oauth-provider";
 import type { AuthService } from "./provider.ts";
 import { AUTH_ORIGIN, ISSUER, logLine, safeError } from "./config.ts";
 import {
@@ -26,6 +27,7 @@ import {
   ResetForm,
   VerifyEmail,
   Consent,
+  ConsentRestart,
   Security,
   type MethodSummary,
   type Refused,
@@ -267,13 +269,25 @@ export function createApp(
       ? resetPassword(c, token)
       : tryAgain(c, refused, "/forgot-password", 400);
   });
-  app.get("/consent", (c) =>
-    c.html(
+  // The page shows only a request native signed, checked as native checks it
+  // on Allow or Deny: the signature covers every parameter, so the page reads
+  // nothing it did not sign. A changed, extended or expired query gets no form.
+  app.get("/consent", async (c) => {
+    const query = new URL(c.req.url).searchParams;
+    const { secret } = await auth.provider.$context;
+    if (!(await verifyOAuthQueryParams(query.toString(), secret)))
+      return c.html(
+        <Page title="Connect an AI">
+          <ConsentRestart />
+        </Page>,
+        400,
+      );
+    return c.html(
       <Page title="Connect an AI">
-        <Consent query={new URL(c.req.url).searchParams} />
+        <Consent query={query} />
       </Page>,
-    ),
-  );
+    );
+  });
   // Native's post-login page, reached only when shouldRedirect is true, and
   // Milton's is never: no flow leads here, so a visit is a client's mistake.
   app.get("/admission", (c) =>

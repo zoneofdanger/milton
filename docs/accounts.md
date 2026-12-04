@@ -216,6 +216,15 @@ The app never handles passwords or native cookies.
   earlier or a document client (which skips registration), gets the "Please try again"
   page, 400, before native runs. A document client whose own redirect URI has an `error`
   key is not refused: after Allow or Deny its person sees that page, not a launch.
+- The consent screen shows only a request native signed. Before rendering, `/consent`
+  checks its query with native's own `verifyOAuthQueryParams` and the provider's
+  secret, as native checks it again on Allow or Deny. The signature covers every
+  parameter, in any order, and an expiry 10 minutes after authorize (`codeExpiresIn`). A
+  query with no signature, a changed, repeated or added parameter, or a passed expiry
+  gets 400 with no form and no client, only "Expired or interrupted request? Start the
+  connection again from your AI." The signature is not tied to the browser: anyone
+  holding the URL before it expires sees the same page, and Allow or Deny then needs
+  their own session.
 - The consent screen offers Read only, and Read and write only when the AI's request
   includes `milton:write`. It preselects Read and write when that is offered, otherwise
   Read only; the person can still choose Read only. Read only reads memos as reports;

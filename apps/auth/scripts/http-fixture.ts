@@ -5,6 +5,7 @@ import { join } from "node:path";
 import { createHmac } from "node:crypto";
 import { createServer, request } from "node:https";
 import type { AddressInfo } from "node:net";
+import { makeSignature } from "better-auth/crypto";
 import { serve } from "@hono/node-server";
 import type { AuthService } from "../src/provider.ts";
 import { AUTH_ORIGIN, ISSUER } from "../src/config.ts";
@@ -148,7 +149,8 @@ export async function httpFixture(
         "/consent?client_id=%3Cscript%3E&scope=milton%3Aread",
       ]) {
         const r = await call(path);
-        assert.equal(r.status, 200);
+        // An unsigned consent query gets the page without its form.
+        assert.equal(r.status, path.startsWith("/consent") ? 400 : 200, path);
         assert(r.body.includes("/auth.css"));
         // No page runs script or moves itself (nothing presses a button).
         assert(!/<script|\son\w+=|http-equiv="refresh"/i.test(r.body), path);
@@ -156,6 +158,36 @@ export async function httpFixture(
         assert(
           r.body.includes('<meta name="referrer" content="strict-origin"'),
           `${path} document referrer policy`,
+        );
+      }
+      {
+        // A signed consent query, from the compiled app: the form, with the
+        // client it names escaped.
+        const query = new URLSearchParams({
+          client_id: "<script>alert(1)</script>",
+          scope: "milton:read",
+          exp: String(Math.floor(Date.now() / 1000) + 600),
+        });
+        const canonical = new URLSearchParams(
+          [...query].sort(([a, x], [b, y]) =>
+            a < b ? -1 : a > b ? 1 : x < y ? -1 : x > y ? 1 : 0,
+          ),
+        );
+        query.set(
+          "sig",
+          await makeSignature(
+            canonical.toString(),
+            (await auth.provider.$context).secret,
+          ),
+        );
+        const r = await call("/consent?" + query.toString());
+        assert.equal(r.status, 200, "signed consent page");
+        assert(r.body.includes('action="/form/consent"'));
+        assert(r.body.includes("&lt;script&gt;alert(1)&lt;/script&gt;"));
+        assert(!r.body.includes("<script>"));
+        assert.equal(r.headers["referrer-policy"], "strict-origin");
+        assert(
+          r.body.includes('<meta name="referrer" content="strict-origin"'),
         );
       }
       for (const origin of [undefined, "null", "https://app.meetmilton.com"])

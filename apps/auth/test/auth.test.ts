@@ -1126,19 +1126,62 @@ test("a dead or tokenless reset link opens on the try-again page, not the form",
   expect(html).not.toContain('role="alert"');
 });
 
-test("consent preselects Read and write when the AI asks for milton:write, else Read only", async () => {
+// The consent page on a real provider (its database refused), and a query
+// signed as native signs one when authorize sends the browser to /consent.
+async function consentFixture() {
   const { rmSync } = await import("node:fs");
+  const { createProvider } = await import("../src/provider.ts");
   const { createApp } = await import("../src/app.tsx");
+  const { makeSignature } = await import("better-auth/crypto");
+  const { verifyOAuthQueryParams } =
+    await import("@better-auth/oauth-provider");
+  const config = fixtureConfig();
+  const refused = async () => {
+    throw new Error("fixture_database_refused");
+  };
+  const pool = { on: () => pool, query: refused, connect: refused };
   const assets = await versionedAssets();
   const app = createApp(
-    {} as unknown as import("../src/provider.ts").AuthService,
+    createProvider(config, { pool: pool as unknown as pg.Pool }),
     assets,
   );
   rmSync(assets, { recursive: true, force: true });
+  const sign = async (
+    entries: [string, string][],
+    {
+      secret = config.AUTH_SECRET,
+      exp = Math.floor(Date.now() / 1000) + 600,
+    } = {},
+  ) => {
+    const query = new URLSearchParams(entries);
+    query.set("exp", String(exp));
+    // Native signs every parameter but sig, sorted by name then value.
+    const canonical = new URLSearchParams(
+      [...query].sort(([a, x], [b, y]) =>
+        a < b ? -1 : a > b ? 1 : x < y ? -1 : x > y ? 1 : 0,
+      ),
+    );
+    query.set("sig", await makeSignature(canonical.toString(), secret));
+    // The fixture signs exactly as the library verifies.
+    if (exp * 1000 > Date.now())
+      expect(await verifyOAuthQueryParams(query.toString(), secret)).toBe(true);
+    return query;
+  };
+  const page = async (query: URLSearchParams | string, method = "GET") =>
+    app.request("https://auth.meetmilton.com/consent?" + query.toString(), {
+      method,
+    });
+  return { sign, page };
+}
+
+test("consent preselects Read and write when the AI asks for milton:write, else Read only", async () => {
+  const { sign, page } = await consentFixture();
   const consent = async (scope: string) => {
-    const query = new URLSearchParams({ client_id: "fictional-ai", scope });
-    const r = await app.request(
-      "https://auth.meetmilton.com/consent?" + query.toString(),
+    const r = await page(
+      await sign([
+        ["client_id", "fictional-ai"],
+        ["scope", scope],
+      ]),
     );
     expect(r.status).toBe(200);
     return await r.text();
@@ -1292,6 +1335,73 @@ test("a mailed verification link shows a page and changes nothing; only its same
     expect(refused.status).toBe(status);
     expect(await refused.text()).toContain('<a href="/verify">Try again</a>');
   }
+});
+
+test("consent renders only a request the server signed: an altered, extended, expired or unsigned one shows no form and no client", async () => {
+  const { sign, page } = await consentFixture();
+  const entries: [string, string][] = [
+    ["client_id", "fictional-ai-7Q"],
+    ["redirect_uri", "https://assistant.example.invalid/callback"],
+    ["scope", "openid milton:read"],
+  ];
+  const signed = await sign(entries);
+  const restart =
+    "Expired or interrupted request? Start the connection again from your AI.";
+  // Untouched, or with its parameters in another order: the form, as before.
+  const reordered = new URLSearchParams([...signed].reverse());
+  for (const query of [signed, reordered]) {
+    const r = await page(query);
+    expect(r.status).toBe(200);
+    const body = await r.text();
+    expect(body).toContain('<form method="post" action="/form/consent">');
+    expect(body).toContain("fictional-ai-7Q");
+  }
+  expect((await page(signed, "HEAD")).status).toBe(200);
+  // What the page prints stays escaped.
+  const markup = await (
+    await page(
+      await sign([
+        ["client_id", "<script>alert(1)</script>"],
+        ["scope", "openid milton:read"],
+      ]),
+    )
+  ).text();
+  expect(markup).toContain("&lt;script&gt;alert(1)&lt;/script&gt;");
+  expect(markup).not.toContain("<script>alert");
+  const changed = (name: string, value: string) => {
+    const query = new URLSearchParams(signed);
+    query.set(name, value);
+    return query;
+  };
+  const appended = (name: string, value: string) => {
+    const query = new URLSearchParams(signed);
+    query.append(name, value);
+    return query;
+  };
+  const refused: [string, URLSearchParams | string][] = [
+    ["unsigned", new URLSearchParams(entries)],
+    ["client_id changed", changed("client_id", "fictional-impostor")],
+    ["scope widened", changed("scope", "openid milton:read milton:write")],
+    ["client_id twice", appended("client_id", "fictional-impostor")],
+    ["unsigned parameter added", appended("login_hint", "fictional-impostor")],
+    ["sig twice", appended("sig", signed.get("sig")!)],
+    [
+      "expired",
+      await sign(entries, { exp: Math.floor(Date.now() / 1000) - 1 }),
+    ],
+    ["another secret", await sign(entries, { secret: "f".repeat(64) })],
+    ["empty", ""],
+  ];
+  for (const [label, query] of refused) {
+    const r = await page(query);
+    expect(r.status, label).toBe(400);
+    const body = await r.text();
+    expect(body, label).toContain(restart);
+    expect(body, label).not.toContain("<form");
+    expect(body, label).not.toContain("fictional-");
+    expect(body, label).not.toContain("Allow connection");
+  }
+  expect((await page(changed("client_id", "x"), "HEAD")).status).toBe(400);
 });
 
 describe("OAuth profile refusals before database access", () => {

@@ -6360,6 +6360,52 @@ try {
           authorization.headers.get("Location") ??
           ((await authorization.json()) as { url: string }).url;
         if (new URL(destination, AUTH_ORIGIN).pathname === "/consent") {
+          // The page shows the request authorize signed, and its form's Deny
+          // goes back to the AI; the same query with client_id changed under
+          // the old signature gets no form and no client.
+          const page = (url: URL) =>
+            s.web(url.href, {
+              method: "GET",
+              headers: { Accept: "text/html", Cookie: authCookie(s) },
+            });
+          const signed = new URL(destination, AUTH_ORIGIN);
+          const shown = await page(signed);
+          assert.equal(shown.status, 200, "the signed consent page");
+          const form = await shown.text();
+          assert(form.includes(client.clientId), "the page names the client");
+          const hidden = /name="oauth_query" value="([^"]*)"/.exec(form)?.[1];
+          assert(hidden, "the form carries the signed query");
+          const denied = await s.web(AUTH_ORIGIN + "/form/consent", {
+            method: "POST",
+            headers: {
+              Accept: "text/html",
+              Origin: AUTH_ORIGIN,
+              Cookie: authCookie(s),
+            },
+            body: new URLSearchParams({
+              oauth_query: hidden.replaceAll("&amp;", "&"),
+              scope: assistantScope,
+              accept: "false",
+            }),
+          });
+          assert.equal(denied.status, 200, "Deny from the page");
+          assert(
+            (await denied.text()).includes(
+              "https://assistant.example.invalid/callback?error=access_denied",
+            ),
+            "Deny returns to the AI",
+          );
+          const altered = new URL(signed);
+          altered.searchParams.set("client_id", "fictional-impostor");
+          const refused = await page(altered);
+          assert.equal(refused.status, 400, "an altered consent query");
+          const refusal = await refused.text();
+          assert(
+            !refusal.includes("<form") &&
+              !refusal.includes("fictional-impostor") &&
+              !refusal.includes(client.clientId),
+            "no form and no client for an altered query",
+          );
           const choice = await nativeJson(s, "/oauth2/consent", {
             accept: true,
             scope: assistantScope,

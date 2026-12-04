@@ -18,7 +18,7 @@ import {
   type AccessTokenVerifier,
 } from "./token";
 import { isLoopback } from "./config";
-import { bodyJson, boundRequest, MAX_REQUEST_BYTES } from "./http";
+import { bodyJson, boundRequest } from "./http";
 import { forwardedClient } from "@milton/forwarded-client";
 import { z } from "zod";
 import {
@@ -341,19 +341,16 @@ export function createMiltonHandler(
           legacy: "stateless",
           maxSubscriptions: 0,
           keepAliveMs: 0,
-          maxRequestBodySize: MAX_REQUEST_BYTES,
         },
       );
-      // The SDK gets the parsed message and none of the bytes; a body that is
-      // not JSON, or not UTF-8, reaches it empty and gets its parse error.
+      // The SDK gets the parsed message and none of the bytes, so boundRequest
+      // is the only size bound; a body that is not JSON, or not UTF-8, reaches
+      // it empty and gets its parse error.
       const result = await sdk.fetch(
         new Request(bounded, { body: "" }),
         message === undefined ? undefined : { parsedBody: message },
       );
-      if (result.status >= 400)
-        recordFailure(
-          result.status === 413 ? "request_too_large" : "protocol_error",
-        );
+      if (result.status >= 400) recordFailure("protocol_error");
       return withMcpCors(result);
     } catch (error) {
       recordFailure(

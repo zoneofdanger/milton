@@ -59,18 +59,16 @@ planted=(
   packages/theme/public/fonts/TOKEN.KEY
   packages/theme/public/fonts/fictional.key
   packages/forwarded-client/.dev.vars
-  # Files of a kind a line names, which only a "# Never" line keeps out: hidden, under a
-  # hidden, key, pem, node_modules or dist directory, or a test.
+  # Files of a kind a line names, which only a "# Never" line keeps out: hidden, a test,
+  # or under a hidden, key, pem, node_modules or dist directory.
   packages/forwarded-client/.local.ts
-  packages/forwarded-client/.secrets/token.ts
-  packages/forwarded-client/fictional.key/leak.ts
-  packages/forwarded-client/FICTIONAL.PEM/leak.ts
-  packages/forwarded-client/node_modules/pkg/index.ts
-  packages/forwarded-client/dist/stale.ts
   packages/forwarded-client/fictional.test.ts
-  server/src/.secrets/token.ts
-  apps/auth/src/node_modules/pkg/index.ts
 )
+for tree in server/src apps/auth/src; do
+  for dir in .secrets fictional-dir.key FICTIONAL-DIR.PEM node_modules/pkg dist; do
+    planted+=("$tree/$dir/leak.ts")
+  done
+done
 for file in "${planted[@]}"; do
   mkdir -p "$(dirname "$file")"
   echo "$marker=1" >"$file"

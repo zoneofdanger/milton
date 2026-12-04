@@ -35,7 +35,5 @@
 **/*.[pP][eE][mM]
 **/*.[pP][eE][mM]/**
 **/*.test.ts
-**/node_modules
 **/node_modules/**
-**/dist
 **/dist/**

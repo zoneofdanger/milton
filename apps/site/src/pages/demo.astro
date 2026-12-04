@@ -71,6 +71,28 @@ import cast from "../data/milton-demo.cast?url";
     border: 1px solid var(--hairline);
     box-shadow: var(--shadow-sheet);
   }
+  /* Keyboard focus. The player's stylesheet removes the terminal's outline, so the
+     site's focus ring (packages/theme/base.css) goes around the whole player. */
+  .player:has(:global(.ap-term-text:focus-visible)) {
+    outline: 3px solid var(--ink);
+    outline-offset: 4px;
+  }
+  /* The control bar fades out unless hovered; keep it shown while one of its
+     buttons has keyboard focus (not after a mouse click, so mouse use is as
+     before). The site's button rule would make each button 48px tall in the
+     32px bar and push its icon out of sight. Its ring takes the terminal's text
+     colour, since the site's ink doesn't show on the dark bar, and sits inside
+     the button, since the player clips anything below the bar. */
+  .player :global(.ap-control-bar:has(:focus-visible)) {
+    opacity: 1;
+  }
+  .player :global(.ap-control-bar button) {
+    min-height: 0;
+  }
+  .player :global(.ap-control-bar button:focus-visible) {
+    outline: 3px solid var(--term-color-foreground);
+    outline-offset: -3px;
+  }
   /* Shown only on phones, where the 100-column terminal text is tiny. */
   .narrow-note {
     display: none;

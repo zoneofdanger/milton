@@ -79,6 +79,9 @@ CI that fails.
 - The privacy check fails when the privacy page claims legacy data is never served or
   drops its disclosure that an exact resend of a pre-release save returns that stored
   receipt, marked as a past receipt ([saves](saves.md#receipts)).
+- The connection-facts check fails, listing the files, when a tracked file under
+  `apps/site/src` other than `apps/site/src/data/connect.ts` contains
+  `mcp.meetmilton.com` ([site](site.md)).
 
 ## Theme
 

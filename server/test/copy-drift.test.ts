@@ -154,3 +154,11 @@ test("the homepage demo's footer qualifies the same-request claim as its provena
     "except Bill's employer",
   );
 });
+
+test("site pages take Milton's MCP server URL from connect.ts", () => {
+  // One home for connection facts (docs/site.md), so pages can't drift apart.
+  const hits = tracked("apps/site/src")
+    .filter((file) => file !== "apps/site/src/data/connect.ts")
+    .filter((file) => read(file).includes("mcp.meetmilton.com"));
+  expect(hits).toEqual([]);
+});

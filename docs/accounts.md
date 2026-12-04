@@ -160,12 +160,18 @@ The app never handles passwords or native cookies.
   inconsistent inventory refuses without partial privilege loss.
 - Native UserInfo answers only while the token's binding is live, the same
   `binding_status` check MCP and the app make on every call. After the rate gate the
-  wrapper reads a JWT's binding, subject, client (`azp`), scopes, incarnation and
-  generation (native then verifies its signature) or looks an opaque token up by its
-  stored hash; a claim that is not text, or holds a NUL or an unpaired surrogate, is
-  unreadable. A missing, revoked or superseded binding, or an unreadable claim, gets 401
-  `invalid_token` with no claims and native is not called; a database failure is 503. So a disconnect or a begun
-  deletion ends an AI token's UserInfo at once rather than at its expiry.
+  wrapper checks a JWT's EdDSA signature against the service's own keys (read through
+  native's JWKS route and kept 10 minutes, as MCP keeps them; an unknown key ID reloads
+  them at most once a second, so a new key is accepted within a second, and a second
+  rotation within 30 s waits for native's own 30 s refetch), then reads its binding,
+  subject, client (`azp`), scopes, incarnation and generation; native checks the rest.
+  An opaque token is looked up by its stored hash. A claim that is not text, or holds a
+  NUL or an unpaired surrogate, is unreadable. A bad signature, a missing, revoked or
+  superseded binding, or an unreadable claim, gets 401 `invalid_token` with no claims
+  and native is not called; a database failure, keys that cannot be read, or a key set
+  serving one key ID twice gets a 503. So a disconnect or a begun deletion ends an AI
+  token's UserInfo at once rather than at its expiry. Native's own 401 (an expired
+  token) gets that same body and challenge, so every UserInfo 401 is one answer.
 - The issuer's metadata is served at its issuer-relative URLs
   (`/api/auth/.well-known/openid-configuration` and `…/oauth-authorization-server`)
   and at the RFC 8414 §3.1 path-insertion URLs

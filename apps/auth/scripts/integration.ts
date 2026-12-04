@@ -12,7 +12,14 @@ import {
 } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { decodeJwt, jwtVerify, createLocalJWKSet } from "jose";
+import {
+  decodeJwt,
+  decodeProtectedHeader,
+  exportJWK,
+  generateKeyPair,
+  jwtVerify,
+  createLocalJWKSet,
+} from "jose";
 import { createEmailVerificationToken } from "better-auth/api";
 import { randomUUID, createHash, createHmac, randomBytes } from "node:crypto";
 import pg from "pg";
@@ -2044,6 +2051,253 @@ try {
     const operations: string[] = [];
     const disconnected = await connect("userinfo-disconnect@example.com");
     await answered(disconnected.tokens, disconnected.subject);
+    // A JWT whose signature fails gets the same refusal, byte for byte,
+    // whether or not its unverified claims name a live binding.
+    {
+      const [head, , signature] = disconnected.tokens[1]!.split(".");
+      const live = decodeJwt(disconnected.tokens[1]!);
+      const forged = (claims: Record<string, unknown>) =>
+        [
+          head,
+          Buffer.from(JSON.stringify(claims)).toString("base64url"),
+          "A".repeat(signature!.length),
+        ].join(".");
+      const raw = async (t: string) => {
+        const r = await call("/oauth2/userinfo", undefined, {
+          authorization: "Bearer " + t,
+        });
+        return [r.status, r.headers.get("www-authenticate"), await r.text()];
+      };
+      const unknown = await raw(
+        forged({ ...live, miltonBinding: "fictional-unknown-binding" }),
+      );
+      assert.deepEqual(unknown, [
+        401,
+        'Bearer error="invalid_token"',
+        '{"error":"invalid_token"}',
+      ]);
+      assert.deepEqual(
+        await raw(forged(live)),
+        unknown,
+        "a forged token naming a live binding gets the same refusal",
+      );
+      // Its signature is checked before the binding lookup, so a forged
+      // token never reaches it; the real token does.
+      const lookups = async (t: string) => {
+        const statements: string[] = [];
+        const query = authPool.query;
+        authPool.query = ((...a: Parameters<typeof query>) => {
+          const q = a[0] as unknown;
+          statements.push(
+            typeof q === "string" ? q : String((q as { text?: string }).text),
+          );
+          return (query as (...b: unknown[]) => unknown).apply(authPool, a);
+        }) as typeof query;
+        try {
+          await raw(t);
+        } finally {
+          authPool.query = query;
+        }
+        return statements.filter((q) =>
+          q.startsWith("SELECT milton_guard.binding_status("),
+        ).length;
+      };
+      assert.equal(await lookups(forged(live)), 0);
+      assert.equal(await lookups(disconnected.tokens[1]!), 1);
+      // The service's clock (it runs in this process) held at one instant,
+      // and the key reads and logs of what runs meanwhile: a key read is
+      // native's JWKS route called by the wrapper itself, not through it.
+      const RealDate = Date;
+      const observe = async <T>(
+        at: number,
+        run: () => Promise<T>,
+        failKeys = false,
+        alterKeys?: (keys: { kid: string }[]) => { kid: string }[],
+      ) => {
+        class At extends RealDate {
+          constructor(...args: unknown[]) {
+            // @ts-expect-error every Date form passes through unchanged
+            super(...(args.length ? args : [at]));
+          }
+          static override now() {
+            return at;
+          }
+        }
+        const native = service.provider as {
+          handler: (r: Request) => Promise<Response>;
+        };
+        const nativeHandler = native.handler;
+        const logError = console.error;
+        let reads = 0;
+        const logs: unknown[] = [];
+        native.handler = (r: Request) => {
+          if (
+            new URL(r.url).pathname.endsWith("/jwks") &&
+            !r.headers.has("x-milton-transport-ip")
+          ) {
+            reads++;
+            if (failKeys)
+              return Promise.resolve(
+                Response.json({ error: "fictional_outage" }, { status: 500 }),
+              );
+            if (alterKeys)
+              return nativeHandler
+                .call(service.provider, r)
+                .then(async (served) =>
+                  Response.json({
+                    keys: alterKeys(
+                      ((await served.json()) as { keys: { kid: string }[] })
+                        .keys,
+                    ),
+                  }),
+                );
+          }
+          return nativeHandler.call(service.provider, r);
+        };
+        console.error = (...a: unknown[]) => void logs.push(a[0]);
+        globalThis.Date = At as DateConstructor;
+        try {
+          return { result: await run(), reads, logs };
+        } finally {
+          globalThis.Date = RealDate;
+          console.error = logError;
+          native.handler = nativeHandler;
+        }
+      };
+      const b64 = (v: unknown) =>
+        Buffer.from(JSON.stringify(v)).toString("base64url");
+      const header = JSON.parse(Buffer.from(head!, "base64url").toString());
+      const payload = b64({ ...live, jti: "fictional-other-key" });
+      const keyless = (kid: string) =>
+        [b64({ ...header, kid }), payload, "A".repeat(signature!.length)].join(
+          ".",
+        );
+      // A token in another algorithm (none; HS256 keyed with the public key;
+      // ES256) is refused before any key read or lookup.
+      const publicKey = (
+        (await (await call("/jwks")).json()) as {
+          keys: { x: string }[];
+        }
+      ).keys[0]!.x;
+      const hs256 = b64({ ...header, alg: "HS256" }) + "." + payload;
+      for (const t of [
+        [b64({ ...header, alg: "none" }), payload, ""].join("."),
+        hs256 +
+          "." +
+          createHmac("sha256", publicKey).update(hs256).digest("base64url"),
+        [b64({ ...header, alg: "ES256" }), payload, "A".repeat(86)].join("."),
+      ]) {
+        const seen = await observe(RealDate.now() + 5000, async () => [
+          await raw(t),
+          await lookups(t),
+        ]);
+        assert.deepEqual(seen.result, [unknown, 0]);
+        assert.equal(seen.reads, 0);
+      }
+      // Two tokens naming unknown key IDs at one instant: one key read. Two
+      // real tokens: none, the keys being cached.
+      const t0 = RealDate.now() + 10000;
+      const unknownKeys = await observe(t0, async () => [
+        await raw(keyless("fictional-unknown-key-1")),
+        await raw(keyless("fictional-unknown-key-2")),
+      ]);
+      assert.deepEqual(unknownKeys.result, [unknown, unknown]);
+      assert.equal(unknownKeys.reads, 1);
+      assert.equal(
+        (
+          await observe(t0, () =>
+            answered(disconnected.tokens, disconnected.subject),
+          )
+        ).reads,
+        0,
+      );
+      // A new signing key: a token it signed is accepted on its first
+      // request, 1.5 s after the last key read; older keys still verify.
+      const ctx = await service.provider.$context;
+      const { symmetricEncrypt } = await import("better-auth/crypto");
+      const pair = await generateKeyPair("EdDSA", {
+        crv: "Ed25519",
+        extractable: true,
+      });
+      await p.owner.query(
+        `insert into milton_auth.jwks (id,"publicKey","privateKey","createdAt",alg,crv) values ($1,$2,$3,now(),'EdDSA','Ed25519')`,
+        [
+          "fictional-rotated-" + randomBytes(9).toString("base64url"),
+          JSON.stringify(await exportJWK(pair.publicKey)),
+          JSON.stringify(
+            await symmetricEncrypt({
+              key: ctx.secretConfig,
+              data: JSON.stringify(await exportJWK(pair.privateKey)),
+            }),
+          ),
+        ],
+      );
+      const rotated = await connect("userinfo-rotated-key@example.com");
+      assert.match(
+        decodeProtectedHeader(rotated.tokens[1]!).kid ?? "",
+        /^fictional-rotated-/,
+      );
+      const accepted = await observe(t0 + 1500, async () => {
+        await answered(rotated.tokens, rotated.subject);
+        await answered(disconnected.tokens, disconnected.subject);
+      });
+      assert.equal(accepted.reads, 1);
+      // Tokens jose refuses for their form get the one 401 and no log line:
+      // no key ID once two keys exist, an unknown critical header, no JSON.
+      for (const t of [
+        [b64({ alg: "EdDSA" }), payload, "A".repeat(86)].join("."),
+        [b64({ ...header, crit: ["zz"], zz: 1 }), payload, "A".repeat(86)].join(
+          ".",
+        ),
+        "a.b.c",
+      ]) {
+        const seen = await observe(t0 + 3000, () => raw(t));
+        assert.deepEqual([seen.result, seen.logs], [unknown, []]);
+      }
+      // Keys that cannot be read are the request's 503 with one log line,
+      // never a refusal: a key ID not cached, and keys 11 minutes old.
+      for (const [at, t] of [
+        [t0 + 4000, keyless("fictional-unknown-key-3")],
+        [t0 + 11 * 60000, disconnected.tokens[1]!],
+      ] as const) {
+        const failed = await observe(at, () => raw(t), true);
+        assert.deepEqual(failed.result, [
+          503,
+          null,
+          '{"error":"retryable_dependency_failure"}',
+        ]);
+        assert.deepEqual([failed.reads, failed.logs], [1, ["auth_request"]]);
+      }
+      // A key set serving the real token's key ID twice is a fault of the
+      // keys, not the token: 503 with one log line, never a silent 401.
+      const realKid = decodeProtectedHeader(disconnected.tokens[1]!).kid;
+      const doubled = await observe(
+        t0 + 22 * 60000,
+        () => raw(disconnected.tokens[1]!),
+        false,
+        (keys) => [...keys, ...keys.filter((k) => k.kid === realKid)],
+      );
+      assert.deepEqual(
+        [doubled.result, doubled.reads, doubled.logs],
+        [
+          [503, null, '{"error":"retryable_dependency_failure"}'],
+          1,
+          ["auth_request"],
+        ],
+      );
+      // The real token after its expiry (a minute past exp) gets the one
+      // refusal: native refuses it, and its binding is still live.
+      assert.deepEqual(
+        (
+          await observe((Number(live.exp) + 60) * 1000, () =>
+            raw(disconnected.tokens[1]!),
+          )
+        ).result,
+        unknown,
+        "an expired token",
+      );
+      await answered(disconnected.tokens, disconnected.subject);
+    }
     for (const c of clients) {
       operations.push(randomUUID());
       await appPool.query(

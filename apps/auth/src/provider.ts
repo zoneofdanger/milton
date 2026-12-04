@@ -27,7 +27,14 @@ import { fetchClientMetadataResource } from "@better-auth/cimd/node";
 import type { DBFieldAttribute } from "@better-auth/core/db";
 import { PostgresDialect } from "kysely";
 import pg from "pg";
-import { decodeJwt } from "jose";
+import {
+  compactVerify,
+  createRemoteJWKSet,
+  customFetch,
+  decodeJwt,
+  decodeProtectedHeader,
+  errors,
+} from "jose";
 import { z } from "zod";
 import {
   AUTH_ORIGIN,
@@ -317,21 +324,73 @@ export function createProvider(
       miltonSecurityGeneration: b.miltonSecurityGeneration,
     };
   }
+  // The service's own signing keys, read through native's JWKS route and
+  // kept 10 minutes, as MCP keeps them (server/src/token.ts). A key ID not in
+  // the cache reloads them at most once a second, so a new key is accepted
+  // within a second (a second rotation within 30 s also waits for native's
+  // own 30 s refetch); the read is in-process, one key-table read.
+  const signingKeys = createRemoteJWKSet(new URL(ISSUER + "/jwks"), {
+    cacheMaxAge: 600000,
+    cooldownDuration: 1000,
+    timeoutDuration: 5000,
+    [customFetch]: (url: string, init: RequestInit) =>
+      new Promise<Response>((resolve, reject) => {
+        init.signal?.addEventListener(
+          "abort",
+          () => reject(init.signal!.reason),
+          { once: true },
+        );
+        transport
+          .run(
+            {
+              path: "/jwks",
+              cleanupPath: false,
+              revokePath: false,
+              users: new Map(),
+              credentials: new Map(),
+              admissions: new Map(),
+            },
+            () => provider.handler(new Request(url)),
+          )
+          .then(resolve, reject);
+      }),
+  });
+  // jose's refusals of a token, as MCP lists them; any other failure is the
+  // keys', not the token's. Several matching keys is the token's fault only
+  // when it names no key ID; under one key ID it is the key set's.
+  const tokenRefusals = new Set([
+    "ERR_JWT_INVALID",
+    "ERR_JWS_INVALID",
+    "ERR_JWS_SIGNATURE_VERIFICATION_FAILED",
+    "ERR_JOSE_ALG_NOT_ALLOWED",
+    "ERR_JOSE_NOT_SUPPORTED",
+    "ERR_JWKS_NO_MATCHING_KEY",
+  ]);
   // UserInfo answers only while the token's binding is live, the check MCP
   // and the app make on every call: native checks a JWT's signature and
-  // session, never its binding. A JWT's claims are read here unverified and
-  // native then verifies the signature of the same token, so a forged claim
-  // passes neither; its client is `azp`, the claim native validates. An
-  // opaque token is looked up by its stored hash, as the rate gate's app
-  // proof does. Anything unreadable is refused.
+  // session, never its binding. A JWT's signature is checked here first, so
+  // a token the service did not sign is refused before any lookup, at the
+  // same cost whatever its claims name; native checks the rest. Its client
+  // is `azp`, the claim native validates. An opaque token is looked up by
+  // its stored hash, as the rate gate's app proof does. Anything unreadable
+  // is refused. Keys that cannot be read are the request's 503, never a
+  // refusal of an honest token.
   async function liveBinding(token: string | undefined, stored: string) {
     if (!token) return false;
     if (token.split(".").length === 3) {
       let c: Record<string, unknown>;
       try {
+        await compactVerify(token, signingKeys, { algorithms: ["EdDSA"] });
         c = decodeJwt(token);
-      } catch {
-        return false;
+      } catch (error) {
+        if (
+          error instanceof errors.JOSEError &&
+          (tokenRefusals.has(error.code) ||
+            (error.code === "ERR_JWKS_MULTIPLE_MATCHING_KEYS" &&
+              typeof decodeProtectedHeader(token).kid !== "string"))
+        )
+          return false;
+        throw error;
       }
       // A claim PostgreSQL cannot take as sent is unreadable too.
       const text = (v: unknown) =>
@@ -1182,6 +1241,17 @@ export function createProvider(
             request.headers.get("authorization") ?? undefined,
           )?.token || undefined
         : undefined;
+    // RFC 6750 §3: a refused bearer gets its challenge; a request with no
+    // credentials gets a bare one. Every UserInfo 401 is this one answer,
+    // whether the binding check or native refused the token.
+    const refusedToken = () => {
+      const refused = json({ error: "invalid_token" }, 401);
+      refused.headers.set(
+        "www-authenticate",
+        bearer ? 'Bearer error="invalid_token"' : "Bearer",
+      );
+      return refused;
+    };
     // [key, window seconds, max], taken only once the gate admits.
     const account: [string, number, number][] =
       typeof body.email === "string"
@@ -1261,16 +1331,8 @@ export function createProvider(
       if (
         path === "/oauth2/userinfo" &&
         !(await liveBinding(bearer, bearer ? stored(bearer) : ""))
-      ) {
-        // RFC 6750 §3: a refused bearer gets its challenge; a request with
-        // no credentials gets a bare one.
-        const refused = json({ error: "invalid_token" }, 401);
-        refused.headers.set(
-          "www-authenticate",
-          bearer ? 'Bearer error="invalid_token"' : "Bearer",
-        );
-        return refused;
-      }
+      )
+        return refusedToken();
       const headers = new Headers(request.headers);
       for (const k of [
         "forwarded",
@@ -1380,6 +1442,13 @@ export function createProvider(
         return response;
       });
       stage = "response";
+      // Native's own refusal (an expired token, an ended session, a DPoP
+      // scheme) is answered as the wrapper's is, so every refused token gets
+      // one answer.
+      if (path === "/oauth2/userinfo" && response.status === 401) {
+        await response.body?.cancel();
+        return refusedToken();
+      }
       if (path.startsWith("/.well-known/") && response.ok) {
         const metadata = (await response.json()) as Record<string, unknown>;
         metadata.token_endpoint_auth_methods_supported = [

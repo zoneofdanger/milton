@@ -173,9 +173,10 @@ export async function boundedBody(
   }
 }
 /** A form body's fields, or undefined when a percent-escape does not decode
- * as UTF-8: URLSearchParams would put U+FFFD in its place, where a JSON body
- * with the same text is refused. Escapes that are not hex stay literal, as
- * URLSearchParams leaves them. */
+ * as UTF-8 (URLSearchParams would put U+FFFD in its place, where a JSON body
+ * with the same text is refused) or a `%` starts no escape. A browser sends a
+ * typed `%` as `%25`; a bare one beside a literal non-ASCII character and an
+ * escape makes Node's URLSearchParams keep only each character's low byte. */
 export function formFields(raw: string): URLSearchParams | undefined {
   return escapesDecode(raw) ? new URLSearchParams(raw) : undefined;
 }
@@ -187,9 +188,9 @@ const hexValue = (c: number) =>
       : c >= 97 && c <= 102
         ? c - 87
         : -1;
-/** Whether every field's percent-escapes decode as UTF-8, read in one pass:
- * each character is visited once, and escaped bytes go through the UTF-8
- * decoder's own states (Unicode table 3-7: no overlong form, no surrogate,
+/** Whether every `%` starts an escape and every field's escapes decode as
+ * UTF-8, read in one pass: each character is visited once, and escaped bytes
+ * go through the UTF-8 decoder's own states (Unicode table 3-7: no overlong form, no surrogate,
  * nothing past U+10FFFF). A literal character, a field's end or the body's
  * end in the middle of an escaped sequence fails it. `count`, for tests,
  * counts the characters visited. */
@@ -203,8 +204,9 @@ export function escapesDecode(raw: string, count?: { steps: number }) {
     const high = c === 37 ? hexValue(raw.charCodeAt(i + 1)) : -1;
     const low = high < 0 ? -1 : hexValue(raw.charCodeAt(i + 2));
     if (low < 0) {
-      // A literal character, `&` and `=` included: no sequence may be open.
-      if (need) return false;
+      // A literal character, `&` and `=` included: no sequence may be open,
+      // and it may not be a `%`.
+      if (need || c === 37) return false;
       continue;
     }
     i += 2;

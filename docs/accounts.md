@@ -62,8 +62,9 @@ The app never handles passwords or native cookies.
   `request_too_large`, and one that is not UTF-8, or that the client breaks off, is 400
   `invalid_body`, on the native routes and the account forms alike (a read that fails
   any other way is Milton's: 503, with one `auth_request` line on the native routes); so
-  is a form escape that does not decode as UTF-8,
-  as the same text in JSON is. Text holding a NUL, which PostgreSQL text cannot hold, or
+  is a form escape that does not decode as UTF-8, as the same text in JSON is, and a
+  `%` that starts no escape (a browser sends a typed `%` as `%25`; Node's parser can
+  keep only the low byte of each character beside a bare one). Text holding a NUL, which PostgreSQL text cannot hold, or
   an unpaired surrogate, which the driver would store replaced, is 400 wherever it is:
   any key or value of a body or query at any depth, or a Basic client credential; so is
   an object key naming a built-in member (`toString`, `valueOf`, `__proto__`), with

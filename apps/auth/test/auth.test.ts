@@ -1313,11 +1313,15 @@ test("an auth form whose body is not UTF-8, over 16 KiB or holds NUL is refused 
     400,
     "invalid_body",
   ]);
-  // An escape that is not UTF-8, which URLSearchParams would store replaced.
+  // An escape that is not UTF-8, which URLSearchParams would store replaced,
+  // or a bare %, beside which it can keep only each character's low byte.
   expect(await post("signup", "name=%FF&email=person%40example.com")).toEqual([
     400,
     "invalid_body",
   ]);
+  expect(
+    await post("signup", "name=字典%zz%41&email=person%40example.com"),
+  ).toEqual([400, "invalid_body"]);
   expect(touched).toBe(0);
   // Native's post-login page, which no Milton flow reaches.
   const admission = await app.request("https://auth.meetmilton.com/admission");
@@ -1443,12 +1447,19 @@ test("the mail step's limits are one check, shared by the request guard", async 
   }
 });
 
-test("form fields refuse an escape that is not UTF-8 and keep a stray % literal", async () => {
+test("form fields refuse an escape that is not UTF-8 or a % that starts none", async () => {
   const { formFields, unusableInput } = await import("../src/http.ts");
   expect(formFields("a=%FF")).toBeUndefined();
   expect(formFields("a=%E2%82")).toBeUndefined();
   expect(formFields("%ED%A0%80=b")).toBeUndefined();
-  expect(formFields("a=%ZZ&b=100%")?.get("a")).toBe("%ZZ");
+  // A browser sends a typed % as %25. A bare one is refused: with a literal
+  // non-ASCII character and an escape beside it, Node's URLSearchParams
+  // keeps only the low byte of each character ("字典%zz%41" as "Wx%zzA").
+  expect(formFields("a=%ZZ")).toBeUndefined();
+  expect(formFields("b=100%")).toBeUndefined();
+  expect(formFields("a=%g0")).toBeUndefined();
+  expect(formFields("name=字典%zz%41")).toBeUndefined();
+  expect(formFields("a=100%25&b=%25zz")?.get("b")).toBe("%zz");
   expect(formFields("a=%E2%82%AC+%F0%9F%94%92&b=🔒")?.get("a")).toBe("€ 🔒");
   expect(formFields("a=%25FF")?.get("a")).toBe("%FF");
   // Text and keys at any depth, arrays and objects alike.

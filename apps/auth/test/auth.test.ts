@@ -499,6 +499,11 @@ test("a refused password form stays on its page, keeping email and reset token, 
     'name="name" type="text" autocomplete="name" value="Fictional"',
   );
   expect(signup).toContain('value="person@example.com"');
+  // Each field names the refusal and its hint; only the field a refusal is
+  // about is invalid, and sign-in's never says which field was wrong.
+  expect(signup).toContain(
+    'name="password" type="password" autocomplete="new-password" required="" minlength="8" maxlength="256" aria-describedby="refusal password-policy" aria-invalid="true"',
+  );
   const [, signin] = await post("signin", {
     email: "person@example.com",
     password: secret,
@@ -507,6 +512,9 @@ test("a refused password form stays on its page, keeping email and reset token, 
   expect(signin).toContain(
     'name="oauth_query" value="sig=fictional-sig&amp;client_id=fictional-client"',
   );
+  expect(signin).toContain('id="refusal"');
+  expect(signin).toContain('maxlength="256" aria-describedby="refusal"/>');
+  expect(signin).not.toContain("aria-invalid");
   const [, reset] = await post("reset", {
     token: "fictional-reset-token",
     newPassword: secret,

@@ -122,8 +122,9 @@ export function createApp(
         ? "This request could not be completed. Check your details and try again. Expired links require a new request."
         : undefined;
   app.get("/", (c) => c.redirect("/login", 303));
-  // The pages a password form's refusal re-renders, with its alert and status.
-  type Refusal = { alert?: string; status?: 400 | 429 };
+  // The pages a password form's refusal re-renders, with its alert and status,
+  // and the input the alert is about when the code knows it.
+  type Refusal = { alert?: string; status?: 400 | 429; field?: string };
   const signIn = (
     c: Context,
     query: URLSearchParams,
@@ -136,14 +137,18 @@ export function createApp(
         notice={alert ? undefined : notice(c.req.query("notice"))}
         alert={alert}
       >
-        <SignIn query={oauthQuery(query)} email={email} />
+        <SignIn
+          query={oauthQuery(query)}
+          email={email}
+          refused={alert ? {} : undefined}
+        />
       </Page>,
       status ?? 200,
     );
   const signUp = (
     c: Context,
     query: URLSearchParams,
-    { alert, status }: Refusal = {},
+    { alert, status, field }: Refusal = {},
     typed: { name?: string; email?: string } = {},
   ) => {
     const siteKey = auth.turnstileSiteKey;
@@ -159,6 +164,7 @@ export function createApp(
           query={oauthQuery(query)}
           turnstile={siteKey}
           {...typed}
+          refused={alert ? { field } : undefined}
         />
       </Page>,
       status ?? 200,
@@ -167,11 +173,11 @@ export function createApp(
   const resetPassword = (
     c: Context,
     token: string,
-    { alert, status }: Refusal = {},
+    { alert, status, field }: Refusal = {},
   ) =>
     c.html(
       <Page title="Set a new password" alert={alert}>
-        <ResetForm token={token} />
+        <ResetForm token={token} refused={alert ? { field } : undefined} />
       </Page>,
       status ?? 200,
     );
@@ -226,7 +232,10 @@ export function createApp(
       session: { id: string; createdAt: string };
     } | null;
   }
-  const security = async (c: Context, { alert, status }: Refusal = {}) => {
+  const security = async (
+    c: Context,
+    { alert, status, field }: Refusal = {},
+  ) => {
     const s = await current(c);
     if (!s) return c.redirect("/login", 303);
     const methods = await auth.pool.query<MethodSummary>(
@@ -251,6 +260,7 @@ export function createApp(
           }
           methods={methods.rows}
           sessions={sessions.rows}
+          refused={alert ? { field } : undefined}
         />
       </Page>,
       status ?? 200,
@@ -373,6 +383,13 @@ export function createApp(
         const refusal: Refusal = {
           alert,
           status: response.status === 429 ? 429 : 400,
+          // Only the password policy names its input: the new password.
+          field:
+            key === "password_policy"
+              ? action === "signup"
+                ? "password"
+                : "newPassword"
+              : undefined,
         };
         const query = new URLSearchParams(f.get("oauth_query") ?? "");
         const email = f.get("email") ?? undefined;

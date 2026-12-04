@@ -44,7 +44,10 @@ export interface McpConfig extends StoreBindings {
 /** The scopes the protected-resource metadata lists, in its order. A 401
  * challenge names the same set, so a client following the challenge asks for
  * what it asked for when it fell back to scopes_supported. */
-export const MCP_SCOPES = ["milton:read", "milton:write"];
+export const MCP_SCOPES = Object.freeze([
+  "milton:read",
+  "milton:write",
+] as const);
 const cors = {
   "Access-Control-Allow-Origin": "*",
   "Access-Control-Allow-Headers":

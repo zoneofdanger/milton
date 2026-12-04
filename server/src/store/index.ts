@@ -537,7 +537,7 @@ export function billingForAccount(bindings: StoreBindings, userId: string) {
 // no row held. The write then runs in a short transaction that holds the
 // customer's row and lands only if the row's stripe_revision is what it was
 // before the read. Every write Milton's code makes of the Stripe state advances it, values unchanged
-// included. So an older read cannot land after a newer one: any write that landed
+// included. So an older read cannot land after a newer write: any write that landed
 // between this read's snapshot and its write moved the revision, and this one
 // reads Stripe again instead. A second conflict refuses: checkout answers try
 // again, and the webhook leaves the event unrecorded, so Stripe redelivers it.
@@ -553,7 +553,9 @@ const stripeConflict = () =>
  * an unchanged revision, reading again once on a conflict (see stripeConflict).
  * Nothing, without reading, when no billable row holds the customer. `held`, if
  * given, answers instead of writing when the locked row already holds the read,
- * whatever its revision: nothing would change, so nothing older can land. */
+ * whatever its revision. Such a read writes nothing and does not advance the
+ * revision, so an older read still in flight (a webhook's, the resync's or
+ * another click's) can land after it; that customer's next write corrects it. */
 async function overUnchanged<S, T>(
   db: StoreDatabase,
   customer: string,

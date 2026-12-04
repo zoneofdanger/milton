@@ -178,9 +178,12 @@ covers:
   first is checkout's own: for an older unpaid and a newer incomplete_expired,
   checkout stores unpaid and the webhook incomplete_expired, both expired. A read the
   row already holds writes nothing and stands whatever the revision, so a click that
-  agrees with the row never makes another click or the webhook read again. An empty
-  answer is checked against the revision too, so a late webhook or a write during the
-  read cannot sell a second subscription.
+  agrees with the row never makes another click or the webhook read again. The cost:
+  it does not advance the revision either, so an older read still in flight (a
+  webhook's, the resync's or another click's) can land after it, and the row holds
+  that older state until the customer's next write; an older click's read can also
+  send that click to Checkout. An empty answer is checked against the revision too,
+  so a late webhook or a write during the read cannot sell a second subscription.
 - A failed read (a non-2xx, no answer, or the 5-second timeout) changes neither the
   stored status nor access, and is logged. A stored trialing, active, past_due, unpaid
   or paused status then goes to the portal, which never sells a second subscription;

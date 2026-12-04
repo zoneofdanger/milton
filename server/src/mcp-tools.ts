@@ -30,7 +30,12 @@ export const oneLine = (max: number) =>
     .max(max)
     .refine((v) => v.isWellFormed() && !/[\p{Cc}]/u.test(v))
     .refine((v) => !BIDI_CONTROL.test(v), { message: BIDI_MESSAGE });
-const id = z.string().min(1).max(64);
+/** A memo or kind id: well formed, with no NUL, as a memo's words are. */
+const id = z
+  .string()
+  .min(1)
+  .max(64)
+  .refine((v) => v.isWellFormed() && !v.includes("\0"));
 const medium = z
   .enum(MEDIA)
   .describe("email, chat (DMs, texts, Slack), post, document or speech.");

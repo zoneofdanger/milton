@@ -121,7 +121,9 @@ A memo's words (its final and first draft) are stored exactly as sent, and its r
 as sent less surrounding whitespace ([the request](#the-request)); invalid Unicode and
 NUL are refused before a driver could replace them: bytes that are not UTF-8 at the
 request body ([mcp](mcp.md#transport)), and an escaped lone surrogate or a NUL by the
-tool's input check. A one-line field (an intent's
+tool's input check. Memo and kind ids (`forget_memos`, `replaces`, `memo_context`'s
+`memo_id` and every `kind_id`) refuse them like every other field, before any database
+work. A one-line field (an intent's
 situation, audience and purpose, a memo's or `memo_context`'s summary, audience and
 purpose, and `new_kind`) follows the one-line rule instead: each run of the invisible
 line and paragraph separators U+2028 and U+2029 becomes one space, then the value is

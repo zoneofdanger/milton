@@ -18,6 +18,7 @@ import {
 } from "./mcp-tools";
 import { z } from "zod";
 import type { StoreError } from "./store/errors";
+import { logUnexpected } from "./error-log";
 
 import {
   finalToolCall,
@@ -237,7 +238,9 @@ export function createMiltonServer(
           )
           .catch(() => {});
       };
-      transport.onmessage = async (message, extra) => {
+      const serve = async (
+        ...[message, extra]: Parameters<NonNullable<Transport["onmessage"]>>
+      ) => {
         const first = announce;
         if ("method" in message && message.method === "tools/call") {
           if (first && "id" in message) await toolsChanged(message.id);
@@ -365,6 +368,12 @@ export function createMiltonServer(
         }
         dispatch?.(message, extra);
       };
+      // The transport never awaits onmessage, so a failure here (a second
+      // answer to one id has no stream to go to) is logged, never left
+      // unhandled: Node exits on an unhandled rejection.
+      const unexpected = (error: unknown) => logUnexpected("mcp", error);
+      transport.onmessage = (message, extra) =>
+        void serve(message, extra).catch(unexpected);
     }
   })(
     { name: "Milton", version: "0.0.0", description: serverDescription },

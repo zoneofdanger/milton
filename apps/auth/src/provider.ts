@@ -122,7 +122,25 @@ export function createProvider(
   // milton_guard.take_rate: one atomic statement, no plain address stored.
   const rate = (v: string) =>
     createHmac("sha256", config.AUTH_RATE_SECRET).update(v).digest("hex");
-  const admission = admissionClient(config, options.boundaries?.fetch ?? fetch);
+  const admissionCall = admissionClient(
+    config,
+    options.boundaries?.fetch ?? fetch,
+  );
+  // An admission that fails or is refused marks its request, so the request's
+  // auth_request line names it: it fails inside native, which reports only an
+  // error or a 5xx.
+  const admission: typeof admissionCall = async (path, body) => {
+    const state = transport.getStore();
+    try {
+      const answer = await admissionCall(path, body);
+      if (answer !== true && answer !== "deleting" && state)
+        state.admissionFailed = true;
+      return answer;
+    } catch (error) {
+      if (state) state.admissionFailed = true;
+      throw error;
+    }
+  };
   const field: DBFieldAttribute = {
     type: "string",
     input: false,
@@ -938,6 +956,16 @@ export function createProvider(
     const gate = `case when app then ${take([rate("first-party:" + ip), 60, 1000])} else ${take([rate("network:" + ip), 60, 120])} end`;
     const list = (b: [string, number, number][]) =>
       ["true", ...b.map(take)].join(",");
+    // Where a failure below happened, for its auth_request line: a fixed name.
+    let stage:
+      | "rate_limit"
+      | "userinfo"
+      | "native"
+      | "admission"
+      | "mail_capture"
+      | "mail_queue"
+      | "response" = "rate_limit";
+    let state: RequestState | undefined;
     // The gate decides first. A request it refuses creates and charges no
     // other bucket, so one refused address cannot grow the table or spend
     // a targeted email's bucket. CASE evaluates only the branch it selects,
@@ -962,6 +990,7 @@ export function createProvider(
         inFlight++;
         acquired = true;
       }
+      stage = "userinfo";
       if (
         path === "/oauth2/userinfo" &&
         !(await liveBinding(bearer, bearer ? stored(bearer) : ""))
@@ -1017,7 +1046,9 @@ export function createProvider(
         credentials: new Map(),
         admissions: new Map(),
       };
+      state = requestState;
       const response = await transport.run(requestState, async () => {
+        stage = "native";
         const response = await provider.handler(native);
         if (
           response.status < 400 &&
@@ -1025,6 +1056,7 @@ export function createProvider(
           requestState.securitySession &&
           requestState.linkedIdentity
         ) {
+          stage = "admission";
           await admit(
             requestState.linkedSubject,
             requestState.securitySession.id,
@@ -1040,6 +1072,7 @@ export function createProvider(
             ),
           );
         }
+        stage = response.status >= 500 ? "native" : "mail_capture";
         if (
           response.status >= 500 ||
           requestState.mailFault ||
@@ -1065,6 +1098,7 @@ export function createProvider(
             inFlight--;
             acquired = false;
           }
+          stage = "mail_queue";
           await acceptMail(pool, config, requestState, {
             domain: options.boundaries?.mailDomain ?? ((d) => mailDomain(d)),
             requested: typeof body.email === "string" ? body.email : undefined,
@@ -1078,6 +1112,7 @@ export function createProvider(
           });
         return response;
       });
+      stage = "response";
       if (path.startsWith("/.well-known/") && response.ok) {
         const metadata = (await response.json()) as Record<string, unknown>;
         metadata.token_endpoint_auth_methods_supported = [
@@ -1150,7 +1185,10 @@ export function createProvider(
           ACCOUNT_DELETING.error
       )
         return json(ACCOUNT_DELETING, 403);
-      console.error("auth_request", safeError(error));
+      console.error("auth_request", {
+        ...safeError(error),
+        where: state?.admissionFailed ? "admission" : stage,
+      });
       return json({ error: "retryable_dependency_failure" }, 503);
     } finally {
       if (acquired) inFlight--;

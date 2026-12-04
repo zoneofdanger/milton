@@ -2083,7 +2083,9 @@ describe("owner script refusals", () => {
     } finally {
       rmSync(outDir, { recursive: true, force: true });
     }
-  });
+    // About 20 script runs, each a fresh Node or Bun process: 4.1 s on one CI
+    // run and over the 5 s default on the next, with the same test.
+  }, 30000);
   test("the secret goes only to a new file directly in the private output directory", () => {
     const base = realpathSync.native(
       mkdtempSync(join(tmpdir(), "milton-owner-")),

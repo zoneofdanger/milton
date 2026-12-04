@@ -2221,6 +2221,12 @@ test("connection keys get exactly their scope's tools; revoked, expired, malform
     expect(logs.some((call) => call.connection_key === writer.record.id)).toBe(
       true,
     );
+    // The read key's refused save is logged with its id, as its read was.
+    expect(
+      logs
+        .filter((call) => call.connection_key === reader.record.id)
+        .map((call) => call.tool),
+    ).toEqual(["get_report", "create_memo"]);
     expect(JSON.stringify(logs)).not.toContain(writer.key.slice(26));
     expect(JSON.stringify(logs)).not.toContain(reader.key.slice(26));
     // Every refusal answers exactly as an invalid OAuth token does.

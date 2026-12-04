@@ -279,6 +279,7 @@ export function createMiltonHandler(
           return found.ok ? { ok: true as const, value: found } : found;
         });
         if (!key) throw invalidKey();
+        keyId = key.keyId;
         write = key.scope === "read_write";
         if (call.success && call.data.params.name === "create_memo" && !write)
           throw new AuthError(
@@ -286,7 +287,6 @@ export function createMiltonHandler(
             "This connection key is read only. Create a key that can save.",
             403,
           );
-        keyId = key.keyId;
         auth = key.auth;
         assistant = { issuer: "connection_key", clientId: key.keyId };
         announcedAs = `${auth.userId}\nconnection_key\n${key.keyId}`;

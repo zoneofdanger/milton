@@ -1603,6 +1603,37 @@ try {
   group(
     "client IDs no document could be fetched for are refused without spending the document fetch budget; a new document client still connects",
   );
+  // A document client can never end a session: the plugin refuses a
+  // document holding enable_end_session and never sets it on a refresh. So
+  // end-session refuses an https client ID before native runs, with
+  // native's own refusal of an unknown logout client, and fetches nothing:
+  // the connected client above, an unknown one, an unfetchable one.
+  {
+    const fetched = documentFetches.length;
+    for (const id of [
+      "https://documents.example.invalid/honest.json",
+      "https://documents.example.invalid/unknown.json",
+      "https://127.0.0.1/never.json",
+    ]) {
+      const r = await call(
+        "/oauth2/end-session?" + new URLSearchParams({ client_id: id }),
+      );
+      assert.deepEqual(
+        [r.status, await r.json()],
+        [
+          400,
+          {
+            error: "invalid_client",
+            error_description: "The logout client does not exist",
+          },
+        ],
+      );
+    }
+    assert.equal(documentFetches.length, fetched);
+  }
+  group(
+    "end-session refuses a document client's https client ID before native, fetching nothing",
+  );
   // Native 009: one client ID on several machines. A consent keeps the
   // client's other active approvals and its pending ones; past 10 active, it
   // revokes exactly the oldest. Another client's and another account's are

@@ -19,6 +19,7 @@ import {
 } from "@better-auth/oauth-provider";
 import {
   createCimdClientDiscovery,
+  isCimdClientIdUrlCandidate,
   validateClientIdUrl,
 } from "@better-auth/cimd";
 import { fetchClientMetadataResource } from "@better-auth/cimd/node";
@@ -855,6 +856,21 @@ export function createProvider(
       )
     )
       return json({ error: "client_capability_refused" }, 400);
+    // A document client (an https client ID) can never end a session: the
+    // plugin refuses a document holding enable_end_session, and a refresh
+    // never sets it. So end-session gives native's own refusal of an unknown
+    // logout client before native would fetch the document.
+    if (
+      path === "/oauth2/end-session" &&
+      u.searchParams.getAll("client_id").some(isCimdClientIdUrlCandidate)
+    )
+      return json(
+        {
+          error: "invalid_client",
+          error_description: "The logout client does not exist",
+        },
+        400,
+      );
     if (
       path === "/oauth2/introspect" &&
       (request.method !== "POST" ||

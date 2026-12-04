@@ -22,7 +22,12 @@ import { fetchClientMetadataResource } from "@better-auth/cimd/node";
 import type { DBFieldAttribute } from "@better-auth/core/db";
 import { PostgresDialect } from "kysely";
 import pg from "pg";
-import { decodeJwt } from "jose";
+import {
+  compactVerify,
+  createRemoteJWKSet,
+  customFetch,
+  decodeJwt,
+} from "jose";
 import { z } from "zod";
 import {
   AUTH_ORIGIN,
@@ -253,18 +258,51 @@ export function createProvider(
       miltonSecurityGeneration: b.miltonSecurityGeneration,
     };
   }
+  // The service's own signing keys, read through native's JWKS route and
+  // cached as MCP caches them (server/src/token.ts): kept 10 minutes, and a
+  // key ID not in the cache reloads them at most once every 30 s.
+  const signingKeys = createRemoteJWKSet(new URL(ISSUER + "/jwks"), {
+    cacheMaxAge: 600000,
+    cooldownDuration: 30000,
+    timeoutDuration: 5000,
+    [customFetch]: (url: string, init: RequestInit) =>
+      new Promise<Response>((resolve, reject) => {
+        init.signal?.addEventListener(
+          "abort",
+          () => reject(init.signal!.reason),
+          { once: true },
+        );
+        transport
+          .run(
+            {
+              path: "/jwks",
+              cleanupPath: false,
+              revokePath: false,
+              users: new Map(),
+              credentials: new Map(),
+              admissions: new Map(),
+            },
+            () => provider.handler(new Request(url)),
+          )
+          .then(resolve, reject);
+      }),
+  });
   // UserInfo answers only while the token's binding is live, the check MCP
   // and the app make on every call: native checks a JWT's signature and
-  // session, never its binding. A JWT's claims are read here unverified and
-  // native then verifies the signature of the same token, so a forged claim
-  // passes neither; its client is `azp`, the claim native validates. An
-  // opaque token is looked up by its stored hash, as the rate gate's app
-  // proof does. Anything unreadable is refused.
+  // session, never its binding. A JWT's signature is checked here first, so
+  // a token the service did not sign is refused before any lookup, at the
+  // same cost whatever its claims name; native checks the rest. Its client
+  // is `azp`, the claim native validates. An opaque token is looked up by
+  // its stored hash, as the rate gate's app proof does. Anything unreadable
+  // is refused. Keys that cannot be read are the request's 503, never a
+  // refusal of an honest token.
   async function liveBinding(token: string | undefined, stored: string) {
     if (!token) return false;
     if (token.split(".").length === 3) {
+      if (!signingKeys.fresh) await signingKeys.reload();
       let c: Record<string, unknown>;
       try {
+        await compactVerify(token, signingKeys);
         c = decodeJwt(token);
       } catch {
         return false;

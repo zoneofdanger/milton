@@ -1449,6 +1449,51 @@ try {
         unknown,
         "a forged token naming a live binding gets the same refusal",
       );
+      // Its signature is checked before the binding lookup, so a forged
+      // token never reaches it; the real token does.
+      const lookups = async (t: string) => {
+        const statements: string[] = [];
+        const query = authPool.query;
+        authPool.query = ((...a: Parameters<typeof query>) => {
+          const q = a[0] as unknown;
+          statements.push(
+            typeof q === "string" ? q : String((q as { text?: string }).text),
+          );
+          return (query as (...b: unknown[]) => unknown).apply(authPool, a);
+        }) as typeof query;
+        try {
+          await raw(t);
+        } finally {
+          authPool.query = query;
+        }
+        return statements.filter((q) =>
+          q.startsWith("SELECT milton_guard.binding_status("),
+        ).length;
+      };
+      assert.equal(await lookups(forged(live)), 0);
+      assert.equal(await lookups(disconnected.tokens[1]!), 1);
+      // The real token after its expiry (a minute past exp) gets that same
+      // refusal: native refuses it, and its binding is still live.
+      const RealDate = Date;
+      const later = (Number(live.exp) + 60) * 1000;
+      class Later extends RealDate {
+        constructor(...args: unknown[]) {
+          // @ts-expect-error every Date form passes through unchanged
+          super(...(args.length ? args : [later]));
+        }
+        static override now() {
+          return later;
+        }
+      }
+      globalThis.Date = Later as DateConstructor;
+      let expired: unknown[];
+      try {
+        expired = await raw(disconnected.tokens[1]!);
+      } finally {
+        globalThis.Date = RealDate;
+      }
+      assert.deepEqual(expired, unknown, "an expired token");
+      await answered(disconnected.tokens, disconnected.subject);
     }
     for (const c of clients) {
       operations.push(randomUUID());

@@ -122,13 +122,15 @@ The app never handles passwords or native cookies.
   inconsistent inventory refuses without partial privilege loss.
 - Native UserInfo answers only while the token's binding is live, the same
   `binding_status` check MCP and the app make on every call. After the rate gate the
-  wrapper reads a JWT's binding, subject, client (`azp`), scopes, incarnation and
-  generation (native then verifies its signature) or looks an opaque token up by its
-  stored hash. A missing, revoked or superseded binding gets 401 `invalid_token` with no
-  claims and native is not called; a database failure is 503. So a disconnect or a begun
-  deletion ends an AI token's UserInfo at once rather than at its expiry. Native's own 401
-  (a bad signature, an expired token) gets that same body and challenge, so every UserInfo
-  401 is one answer.
+  wrapper checks a JWT's signature against the service's own keys (read through native's
+  JWKS route and cached as MCP caches them: 10 minutes, and an unknown key ID reloads them
+  at most every 30 s), then reads its binding, subject, client (`azp`), scopes,
+  incarnation and generation; native checks the rest. An opaque token is looked up by its
+  stored hash. A bad signature, or a missing, revoked or superseded binding, gets 401
+  `invalid_token` with no claims and native is not called; a database failure, or keys
+  that cannot be read, is 503. So a disconnect or a begun deletion ends an AI token's
+  UserInfo at once rather than at its expiry. Native's own 401 (an expired token) gets
+  that same body and challenge, so every UserInfo 401 is one answer.
 - The consent screen offers Read only, and Read and write only when the AI's request
   includes `milton:write`. It preselects Read and write when that is offered, otherwise
   Read only; the person can still choose Read only. Read only reads memos as reports;

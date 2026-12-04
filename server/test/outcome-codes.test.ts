@@ -1,28 +1,31 @@
 import { expect, test } from "bun:test";
 import { Glob } from "bun";
 import {
+  finalToolCall,
   loggedErrorCodes,
   nextActions,
   nextSteps,
   withNext,
 } from "../src/mcp-outcomes";
+import { storeResult } from "../src/mcp-tools";
 import { triggerRefusals } from "../src/store/database";
 import { localStore } from "./local-store";
 
 const src = new URL("../src/", import.meta.url).pathname;
 
 // Every code an MCP error result or refusal can carry has its own next step in
-// the one table, from the closed set, as one short line.
-test("every MCP error code has its own next step from the closed set", async () => {
-  const codes = new Set<string>([
-    ...triggerRefusals.keys(),
-    // Codes the MCP layer names itself: a stale version, the SDK's argument
-    // refusals, and anything else unstructured.
+// the one table, from the closed set, as one short line, and is logged by name
+// or mapped from a trigger rather than falling through to tool_error.
+test("every MCP error code has its own next step from the closed set and is logged or mapped", async () => {
+  // Codes the MCP layer names itself: a stale version, the SDK's argument
+  // refusals, and anything else unstructured.
+  const named = [
     "version_conflict",
     "invalid_arguments",
     "unknown_tool",
     "tool_error",
-  ]);
+  ];
+  const codes = new Set<string>([...triggerRefusals.keys(), ...named]);
   for (const file of new Glob("**/*.{ts,tsx}").scanSync(src)) {
     const text = await Bun.file(src + file).text();
     const patterns = [
@@ -54,6 +57,17 @@ test("every MCP error code has its own next step from the closed set", async () 
   expect([...codes].filter((code) => !Object.hasOwn(nextSteps, code))).toEqual(
     [],
   );
+  const logged = (code: string) =>
+    loggedErrorCodes.has(code) || triggerRefusals.has(code);
+  expect(
+    [...codes].filter((code) => !logged(code) && !named.includes(code)),
+  ).toEqual([]);
+  // A read-only connection's save is a deliberate refusal, logged as one.
+  expect(
+    finalToolCall("create_memo", 0, {
+      result: storeResult({ error: "insufficient_scope" }, true),
+    }),
+  ).toMatchObject({ outcome: "refused", error_code: "insufficient_scope" });
   for (const [code, next] of Object.entries(nextSteps)) {
     expect({ code, known: nextActions.includes(next.action) }).toEqual({
       code,

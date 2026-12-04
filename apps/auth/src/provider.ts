@@ -8,6 +8,7 @@ import {
   getSessionFromCtx,
 } from "better-auth/api";
 import { getCurrentAuthEndpointContext } from "@better-auth/core/context";
+import { isBrowserFetchRequest } from "@better-auth/core/utils/fetch-metadata";
 import {
   decodeBasicCredentials,
   parseAccessTokenAuthorization,
@@ -859,18 +860,36 @@ export function createProvider(
     // A document client (an https client ID) can never end a session: the
     // plugin refuses a document holding enable_end_session, and a refresh
     // never sets it. So end-session gives native's own refusal of an unknown
-    // logout client before native would fetch the document.
+    // logout client before native would fetch the document: to a browser
+    // navigation, as native decides one, native's logout error page.
     if (
       path === "/oauth2/end-session" &&
       u.searchParams.getAll("client_id").some(isCimdClientIdUrlCandidate)
-    )
-      return json(
-        {
-          error: "invalid_client",
-          error_description: "The logout client does not exist",
-        },
-        400,
-      );
+    ) {
+      const unknown = "The logout client does not exist";
+      const accept = request.headers.get("accept") ?? "";
+      if (
+        !isBrowserFetchRequest(request.headers) &&
+        (request.headers.get("sec-fetch-mode") === "navigate" ||
+          accept.includes("text/html") ||
+          accept.includes("application/xhtml+xml"))
+      )
+        return new Response(
+          `<!doctype html><html><head><meta charset="utf-8"><title>Logout error</title></head><body><main><h1>Logout error</h1><p data-oidc-logout-state="error">${unknown}</p></main></body></html>`,
+          {
+            status: 400,
+            headers: {
+              "cache-control": "no-store",
+              "content-security-policy":
+                "default-src 'none'; form-action 'self'; base-uri 'none'; frame-ancestors 'none'",
+              "content-type": "text/html; charset=utf-8",
+              pragma: "no-cache",
+              "x-content-type-options": "nosniff",
+            },
+          },
+        );
+      return json({ error: "invalid_client", error_description: unknown }, 400);
+    }
     if (
       path === "/oauth2/introspect" &&
       (request.method !== "POST" ||

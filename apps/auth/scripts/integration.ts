@@ -1629,6 +1629,20 @@ try {
           },
         ],
       );
+      // A person's browser sent there gets native's logout error page.
+      const page = await call(
+        "/oauth2/end-session?" + new URLSearchParams({ client_id: id }),
+        undefined,
+        { accept: "text/html", "sec-fetch-mode": "navigate" },
+      );
+      assert.deepEqual(
+        [page.status, page.headers.get("content-type"), await page.text()],
+        [
+          400,
+          "text/html; charset=utf-8",
+          '<!doctype html><html><head><meta charset="utf-8"><title>Logout error</title></head><body><main><h1>Logout error</h1><p data-oidc-logout-state="error">The logout client does not exist</p></main></body></html>',
+        ],
+      );
     }
     assert.equal(documentFetches.length, fetched);
   }

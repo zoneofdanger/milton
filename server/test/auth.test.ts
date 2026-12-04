@@ -1737,7 +1737,7 @@ test("the TPS page lists memos newest first, escaped, opens each only for its ow
     // Each memo shows its tweaks: the changes code found, escaped.
     expect(html).toContain('<span class="tweak-label">Tweaks:</span>');
     expect(html).toContain(
-      '<li class="change-row"><p><span class="typed">“<bdi>&#39;draft&#39;</bdi>”</span> → <span class="typed">“<bdi>&#39;final&#39;</bdi>”</span></p></li>',
+      '<li class="change-row"><p><bdi class="typed">“&#39;draft&#39;”</bdi> → <bdi class="typed">“&#39;final&#39;”</bdi></p></li>',
     );
     expect(html).toContain(
       "First drafts: 2 scored memos so far. 8 more to start the scoreboard.",
@@ -1858,7 +1858,7 @@ test("right-to-left writing takes its own direction: memo texts and summaries pe
       '<span class="memo-label">Email · <bdi>رفض مورّد</bdi></span>',
       '<p class="typed" dir="auto">رفض طلب اجتماع، بلطف.</p>',
       '<bdi class="typed">اكتب ردًا قصيرًا!</bdi>',
-      '<p>added: <span class="typed">“<bdi>لكن</bdi>”</span></p>',
+      '<p>added: <bdi class="typed">“لكن”</bdi></p>',
     ])
       expect([text, list.includes(text)]).toEqual([text, true]);
     const memo = await (
@@ -1911,10 +1911,10 @@ test("a memo page lists code's changes unlabelled and what the person asked, and
       "Keep it short.",
       'action="/tps/request/remove"',
       '<h2 id="memo-changes">Tweaks</h2>',
-      '<span class="typed">“<bdi>Hi Dana, I hope you&#39;re well! Thanks so much</bdi>”</span> → <span class="typed">“<bdi>Dana — thanks</bdi>”</span>',
+      '<bdi class="typed">“Hi Dana, I hope you&#39;re well! Thanks so much”</bdi> → <bdi class="typed">“Dana — thanks”</bdi>',
       // A Markdown-only spot says so; a side cut at 300 characters says so.
       "<span>formatting</span>",
-      "…</bdi>”</span>",
+      "…”</bdi>",
       "<span>shortened to 300 characters</span>",
     ])
       expect(page).toContain(text);

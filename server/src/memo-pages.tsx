@@ -452,16 +452,10 @@ const notFound = (ctx: MemoPageContext, message: string) =>
   );
 
 /** One side of a change, verbatim; "…" where it was cut at 300 characters.
- * The text is isolated inside its quotes, so a right-to-left side keeps its
- * own punctuation and the two sides stay in before → after order. */
+ * Each quoted side is isolated, so a right-to-left side keeps its own
+ * punctuation and the two sides stay in before → after order. */
 const side = (text: string, c: TpsChange) => (
-  <span class="typed">
-    “
-    <bdi>
-      {`${text}${c.truncated && Array.from(text).length >= 300 ? "…" : ""}`}
-    </bdi>
-    ”
-  </span>
+  <bdi class="typed">{`“${text}${c.truncated && Array.from(text).length >= 300 ? "…" : ""}”`}</bdi>
 );
 /** One spot code found, unlabelled: before → after, or added or cut when a
  * side is empty; a Markdown-only spot says "formatting", and a cut side says

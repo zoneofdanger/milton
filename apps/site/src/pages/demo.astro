@@ -76,9 +76,10 @@ import cast from "../data/milton-demo.cast?url";
      player fits its 100x30 terminal to the width and adds a 32px control bar.
      At its 15px measuring size the terminal is 100 character widths plus 22px
      of border wide (Menlo: 924.5px) and 30 rows of 20px plus 22px tall (622px).
-     Other fonts differ slightly. Without JavaScript nothing is held. */
+     Other fonts differ slightly. Without JavaScript nothing is held. The hold
+     ends when the player adds its first element; whitespace doesn't count. */
   @media (scripting: enabled) {
-    .player:empty {
+    .player:not(:has(*)) {
       box-sizing: content-box;
       aspect-ratio: 924.5 / 622;
       padding-bottom: 32px;

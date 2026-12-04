@@ -127,7 +127,10 @@ After propagation, verify TLS 1.0/1.1 refusal and trusted TLS 1.2/1.3 connection
 authorization CNAMEs for app, MCP and auth. Apex, www and mail records stay unchanged.
 Validate URL maps with
 `gcloud compute url-maps validate --global --load-balancing-scheme=EXTERNAL_MANAGED --source=<file>`
-before importing them.
+before importing them. ⚠ Neither file holds the `auth.meetmilton.com` host rule:
+`https-routing.yaml` sends every host but app to `milton-mcp`, and `http-redirect.yaml`
+redirects every host but app to `mcp.meetmilton.com`. Importing either as it is would route
+the auth host to MCP, so export the live map first and work from that.
 
 **DMARC (Peter's go, 2026-11-09):** Cloudflare DMARC Management is enabled for
 meetmilton.com, at `p=none` with reports in the Cloudflare dashboard (`notifications.`

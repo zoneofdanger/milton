@@ -1,4 +1,6 @@
 import { randomBytes } from "node:crypto";
+import { mkdirSync, mkdtempSync, rmSync } from "node:fs";
+import { join } from "node:path";
 import { sql, type SQL } from "drizzle-orm";
 import { expect, setSystemTime, test } from "bun:test";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
@@ -1968,6 +1970,42 @@ test("the calls of one request run one at a time, in order and past failures; se
     await local.dispose();
   }
 }, 30000);
+
+test("under Node's default flags, a body whose second answer to one id cannot be sent leaves the process serving", async () => {
+  // Node exits on an unhandled rejection; Bun does not, so this runs the
+  // handler in Node (test/mcp-node.ts), as production does.
+  const out = new URL("../dist/", import.meta.url).pathname;
+  mkdirSync(out, { recursive: true });
+  const dir = mkdtempSync(join(out, "mcp-node-"));
+  try {
+    const built = await Bun.build({
+      entrypoints: [new URL("./mcp-node.ts", import.meta.url).pathname],
+      target: "node",
+      format: "esm",
+      outdir: dir,
+      external: ["@electric-sql/pglite"],
+    });
+    expect(built.success).toBe(true);
+    const run = Bun.spawnSync(
+      [
+        "node",
+        join(dir, "mcp-node.js"),
+        new URL("../drizzle/", import.meta.url).pathname,
+      ],
+      { env: { PATH: process.env.PATH }, stdout: "pipe", stderr: "pipe" },
+    );
+    const lines = run.stdout.toString().trim().split("\n");
+    expect({ exit: run.exitCode, lines }).toEqual({
+      exit: 0,
+      lines: [
+        ...Array(3).fill(JSON.stringify({ status: 200, answered: true })),
+        "alive",
+      ],
+    });
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+}, 60000);
 
 test("invalid store limits refuse a tool call and record no usage; a stored retired key is ignored", async () => {
   const local = await localStore();

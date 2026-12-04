@@ -103,7 +103,9 @@ Local commands and landing content are in [apps/site/README.md](../apps/site/REA
   on the hero's "Try Milton free" button (not the closing one), are sent as Vercel
   Analytics custom events with the current pick.
 - The setup widget on `/setup` copies the shared setup prompt ([setup](setup.md)), falls back to
-  manual selection, and closes on Escape or an outside click.
+  manual selection, and closes on Escape, an outside click, or focus moving to a control
+  outside it, so the open panel never covers the focused control. It stays open when the
+  window loses focus.
 - Under the server URL, `/setup` shows "Or paste this into your AI:" and the one-line
   prompt "Set up Milton for me: read https://www.meetmilton.com/agents.md and follow it."
   as plain text, with a "Copy" button that appears only with JavaScript (copy approved by

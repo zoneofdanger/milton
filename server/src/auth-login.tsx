@@ -9,10 +9,42 @@ import {
   removeSession,
   switchAccountState,
 } from "./auth-oidc";
+import { keyAttemptSource, KeyAttemptsLimited, keyLookupGate } from "./handler";
+
+/** Auth refuses a network's 31st authorize request in a minute
+ * (apps/auth/src/provider.ts, rateLimit.customRules "/oauth2/authorize":
+ * window 60, max 30), and every sign-in start leads to at least one, so
+ * starting more than that from one network buys nothing. */
+const LOGIN_STARTS_PER_MINUTE = 30;
+/** Each GET /login writes (beginLogin: two bounded sweeps and a flow insert, in
+ * one transaction on the shared pool), so this bounds those writes per network
+ * before any database work, using the connection-key gate (handler.ts). It is
+ * per process and in memory: the app runs at most 3 instances, so a network
+ * can start up to 3 times this. That is enough to bound write load, which is
+ * the point; it is not an exact quota. */
+export const loginStartGate = () =>
+  keyLookupGate(
+    // No cap on starts at once, overall or per network: each is one short
+    // transaction, and the rate below is the bound.
+    Infinity,
+    // Networks remembered, least recently used evicted. A bucket idle for a
+    // minute has refilled, so evicting it forgets nothing unless more than
+    // this many networks start sign-ins within a minute.
+    10_000,
+    // A burst of 30, refilled at 30 a minute.
+    LOGIN_STARTS_PER_MINUTE,
+    LOGIN_STARTS_PER_MINUTE,
+    // A start costs its whole token, whatever its outcome.
+    1,
+    Infinity,
+  );
 
 /** Native auth hosts login, consent, passwords and security management. The app
  * handles only its own exact OIDC callback and separate host-only cookie. */
-export const signInRoutes = async (ctx: PageContext): Promise<Response> => {
+export const signInRoutes = async (
+  ctx: PageContext,
+  loginStarts: ReturnType<typeof loginStartGate>,
+): Promise<Response> => {
   const {
     config,
     url,
@@ -85,11 +117,27 @@ export const signInRoutes = async (ctx: PageContext): Promise<Response> => {
       destination === "/account/delete" || destination === "/assistants"
         ? destination
         : "/";
-    const result = await beginLogin(
-      config,
-      next,
-      url.searchParams.get("fresh") === "1",
-    );
+    let result: Awaited<ReturnType<typeof beginLogin>>;
+    try {
+      result = (await loginStarts(keyAttemptSource(request), async () => ({
+        ok: true as const,
+        value: await beginLogin(
+          config,
+          next,
+          url.searchParams.get("fresh") === "1",
+        ),
+      })))!;
+    } catch (error) {
+      if (!(error instanceof KeyAttemptsLimited)) throw error;
+      // The auth service's own words for its rate limits (apps/auth/src/app.tsx).
+      const refused = page(
+        "Unable to continue",
+        <p>Too many attempts. Wait a minute and try again.</p>,
+        429,
+      );
+      refused.headers.set("Retry-After", String(error.retryAfter));
+      return refused;
+    }
     writeCookie(cookieName(config, "login"), result.browser, 600);
     return Response.redirect(result.url, 303);
   }

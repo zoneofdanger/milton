@@ -1,4 +1,4 @@
-import { expect, test, spyOn } from "bun:test";
+import { expect, setSystemTime, test, spyOn } from "bun:test";
 import { brotliDecompressSync, gunzipSync } from "node:zlib";
 import { sql } from "drizzle-orm";
 import { createMiltonApp } from "../src/index";
@@ -2393,6 +2393,51 @@ test("OIDC callback is correlated once, checks native proof on every use, and cl
     await local.dispose();
   }
 }, 30000);
+
+test("GET /login starts at most 30 sign-ins a minute per network: the 31st gets 429 and writes nothing, another network is unaffected, and a minute later the first starts again", async () => {
+  const local = await pageFixture("oidc-person");
+  const protocol = await protocolFixture(local.config);
+  const send = browser(
+    appFor({ ...local.config, authFetch: protocol.transport }),
+  );
+  const from = (client: string) => ({
+    "X-Forwarded-For": `${client}, 203.0.113.1`,
+  });
+  const flows = async () =>
+    (
+      await local.db.query<{ n: number }>(
+        sql`SELECT count(*)::int AS n FROM milton_app.flow`,
+      )
+    )[0]!.n;
+  const start = Date.now();
+  try {
+    for (let n = 1; n <= 30; n++) {
+      expect(
+        (await send("/login", undefined, from("198.51.100.7"))).status,
+      ).toBe(303);
+      expect(await flows()).toBe(n);
+    }
+    const refused = await send("/login", undefined, from("198.51.100.7"));
+    expect(refused.status).toBe(429);
+    expect(Number(refused.headers.get("Retry-After"))).toBeGreaterThan(0);
+    expect(await refused.text()).toContain(
+      "Too many attempts. Wait a minute and try again.",
+    );
+    expect(await flows()).toBe(30);
+    expect((await send("/login", undefined, from("198.51.100.8"))).status).toBe(
+      303,
+    );
+    expect(await flows()).toBe(31);
+    setSystemTime(new Date(start + 60_000));
+    expect((await send("/login", undefined, from("198.51.100.7"))).status).toBe(
+      303,
+    );
+    expect(await flows()).toBe(32);
+  } finally {
+    setSystemTime();
+    await local.dispose();
+  }
+});
 
 test("authenticated admission requires verified provider IDs, converges and preserves trial eligibility without merging ownership", async () => {
   const local = await pageFixture();

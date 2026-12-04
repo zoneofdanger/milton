@@ -95,7 +95,7 @@ const invalidKey = () =>
   new AuthError("invalid_token", "Reconnect your AI to Milton.", 401);
 const keyLookupBusy = () =>
   new AuthError("server_busy", "Milton is busy. Try again shortly.", 503);
-class KeyAttemptsLimited extends AuthError {
+export class KeyAttemptsLimited extends AuthError {
   readonly retryAfter: number;
   constructor(retryAfter: number) {
     super("rate_limited", "Too many connection-key attempts. Try later.", 429);
@@ -105,9 +105,10 @@ class KeyAttemptsLimited extends AuthError {
 
 /**
  * The client address Google's external Application Load Balancer saw, used
- * only to limit connection-key attempts: forwardedClient's rules (the
- * second-to-last X-Forwarded-For entry; never the first, which the client
- * sent). MCP ingress is internal-and-cloud-load-balancing, so direct internet
+ * only to limit connection-key attempts and the app's sign-in starts
+ * (auth-login.tsx): forwardedClient's rules (the second-to-last
+ * X-Forwarded-For entry; never the first, which the client sent). MCP and app
+ * ingress is internal-and-cloud-load-balancing, so direct internet
  * requests to run.app are refused and every public request carries that
  * appended pair (https://docs.cloud.google.com/run/docs/securing/ingress).
  * Requests with no well-formed pair (local runs, internal callers) share one
@@ -143,9 +144,10 @@ export function keyAttemptSource(request: Request): string {
  * - at most 8 lookups run at once across all sources (beyond that a quick 503
  *   with Retry-After, without touching the database).
  * All of this is per instance; MCP runs at most 3, so the effective limits are
- * up to three times these.
+ * up to three times these. The app's GET /login uses the same gate with its
+ * own numbers (auth-login.tsx).
  */
-function keyLookupGate(
+export function keyLookupGate(
   concurrent = 8,
   entries = 10_000,
   burst = 5,

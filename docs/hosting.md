@@ -101,8 +101,9 @@ are in [server/README.md](../server/README.md).
   not serve.
 - Bodies over 256 KiB get a 413 before parsing, auth or database work; the Stripe
   webhook keeps its own bound, also 256 KiB. A body that breaks off (the client hung
-  up, sent malformed framing or ran out of time) gets an empty 400 at the same point,
-  and nothing is logged: it is the client's mistake, not an unexpected error.
+  up, sent malformed framing or ran out of time, which Node reports as `ECONNRESET`)
+  is not logged: Node has already answered with its own 400 or closed the connection.
+  Any other failed read is logged as an unexpected error.
 - `/mcp` goes to the MCP handler on the MCP service ([mcp](mcp.md)) and returns 404 on
   the app.
 - `GET /health` returns ok.

@@ -517,15 +517,18 @@ test("canonical auth HTTP boundary rejects alternate host, missing Origin, and d
       c.close();
     },
   });
-  await expect(
-    boundedBody(
-      new Request("https://auth.meetmilton.com/api/auth/sign-in/email", {
-        method: "POST",
-        body: streamed,
-        duplex: "half",
-      } as RequestInit),
-    ),
-  ).rejects.toThrow("body_limit");
+  const over = await boundedBody(
+    new Request("https://auth.meetmilton.com/api/auth/sign-in/email", {
+      method: "POST",
+      body: streamed,
+      duplex: "half",
+    } as RequestInit),
+  );
+  expect(over).toBeInstanceOf(Response);
+  expect([
+    (over as Response).status,
+    ((await (over as Response).json()) as { error: string }).error,
+  ]).toEqual([413, "request_too_large"]);
 });
 
 test("startup role check retries connection failures only, within its budget", async () => {
@@ -742,8 +745,8 @@ test("a page or form that fails on Milton's side logs one auth_request line with
     logged.mockClear();
     // Not Milton's failure: a body that is not UTF-8, a destination refused as
     // unsafe, and a session lookup auth.handler refused or has already logged.
-    expect((await form("signup", new Uint8Array([0xff]))).status).toBe(503);
-    expect((await form("signup", "a".repeat(16385))).status).toBe(503);
+    expect((await form("signup", new Uint8Array([0xff]))).status).toBe(400);
+    expect((await form("signup", "a".repeat(16385))).status).toBe(413);
     expect((await form("consent", "accept=true")).status).toBe(503);
     for (const status of [429, 503]) {
       session = status;
@@ -791,7 +794,7 @@ test("a body the client breaks off is the client's: no line on a form or the API
   const logged = spyOn(console, "error").mockImplementation(() => {});
   try {
     for (const [path, type, status] of [
-      ["/form/signin", "application/x-www-form-urlencoded", 503],
+      ["/form/signin", "application/x-www-form-urlencoded", 400],
       ["/api/auth/sign-in/email", "application/json", 400],
     ] as const) {
       const r = await app.request("https://auth.meetmilton.com" + path, {
@@ -1162,12 +1165,130 @@ describe("OAuth profile refusals before database access", () => {
       const r = await reply;
       return [r.status, ((await r.json()) as { error: string }).error];
     };
-    return { post, json, form, refused, queries };
+    const get = (pathAndQuery: string) =>
+      handler(
+        new Request("https://auth.meetmilton.com/api/auth" + pathAndQuery),
+        "127.0.0.1",
+      );
+    return { post, get, json, form, refused, queries };
   };
   const client = {
     redirect_uris: ["https://client.example/callback"],
     token_endpoint_auth_method: "none",
   };
+
+  test("a body read that fails on Milton's side is its 503 with one line; the client's faults keep their refusals", async () => {
+    const { post, refused, queries } = await fixture();
+    const headers = {
+      "content-type": "application/json",
+      origin: "https://auth.meetmilton.com",
+    };
+    const stream = (error: Error) => ({
+      headers,
+      body: new ReadableStream<Uint8Array>({
+        start(c) {
+          c.enqueue(new TextEncoder().encode('{"email":'));
+          c.error(error);
+        },
+      }),
+      duplex: "half",
+    });
+    const logged = spyOn(console, "error").mockImplementation(() => {});
+    try {
+      // The client's: a body broken off, bytes that are not UTF-8, JSON that
+      // does not parse, a body past the limit.
+      expect(
+        await refused(
+          post(
+            "/sign-in/email",
+            stream(Object.assign(new Error("aborted"), { code: "ECONNRESET" })),
+          ),
+        ),
+      ).toEqual([400, "invalid_body"]);
+      expect(
+        await refused(
+          post("/sign-in/email", {
+            headers,
+            body: new Uint8Array([0x7b, 0xff, 0x7d]),
+          }),
+        ),
+      ).toEqual([400, "invalid_body"]);
+      expect(
+        await refused(
+          post("/sign-in/email", {
+            headers,
+            body: '{"email":',
+          }),
+        ),
+      ).toEqual([400, "invalid_body"]);
+      expect(
+        await refused(
+          post("/sign-in/email", {
+            headers,
+            body: new ReadableStream<Uint8Array>({
+              start(c) {
+                for (let n = 0; n <= 16384; n += 4096)
+                  c.enqueue(new Uint8Array(4096));
+                c.close();
+              },
+            }),
+            duplex: "half",
+          } as RequestInit),
+        ),
+      ).toEqual([413, "request_too_large"]);
+      expect(logged.mock.calls).toEqual([]);
+      // Milton's own, or the runtime's, mid-read.
+      const internal = [
+        new RangeError("Array buffer allocation failed"),
+        Object.assign(new Error("fixture internal assertion"), {
+          code: "ERR_INTERNAL_ASSERTION",
+        }),
+        Object.assign(new Error("ENOMEM: not enough memory"), {
+          code: "ENOMEM",
+        }),
+      ];
+      for (const error of internal)
+        expect([
+          String(error),
+          ...(await refused(
+            post("/sign-in/email", stream(error) as RequestInit),
+          )),
+        ]).toEqual([String(error), 503, "retryable_dependency_failure"]);
+      // One line each, with the class and a safe code only.
+      expect(logged.mock.calls).toEqual([
+        ["auth_request", { class: "Error", code: "UNCLASSIFIED" }],
+        ["auth_request", { class: "Error", code: "ERR_INTERNAL_ASSERTION" }],
+        ["auth_request", { class: "Error", code: "ENOMEM" }],
+      ]);
+      expect(queries).toHaveLength(0);
+    } finally {
+      logged.mockRestore();
+    }
+  });
+
+  test("a social start's callback is measured for the provider's address, whatever email the body names", async () => {
+    const { post, json, refused, queries } = await fixture();
+    const { verificationLinkFits } = await import("../src/mail.ts");
+    const origin = "https://auth.meetmilton.com";
+    // Fits a short address's link, not the longest one a provider can name.
+    const callbackURL = origin + "/security?" + "a".repeat(7000);
+    expect(await verificationLinkFits(callbackURL, "a@b.co")).toBe(true);
+    expect(await verificationLinkFits(callbackURL)).toBe(false);
+    for (const path of ["/sign-in/social", "/link-social"]) {
+      const request = json({
+        provider: "google",
+        email: "a@b.co",
+        callbackURL,
+      });
+      expect([
+        path,
+        ...(await refused(
+          post(path, { ...request, headers: { ...request.headers, origin } }),
+        )),
+      ]).toEqual([path, 400, "invalid_body"]);
+    }
+    expect(queries).toHaveLength(0);
+  });
 
   test("registration is public only: an authorized registration is refused", async () => {
     const { post, json, refused, queries } = await fixture();
@@ -1394,6 +1515,632 @@ describe("OAuth profile refusals before database access", () => {
       },
     ]);
   });
+
+  test("a malformed request is refused before database access: unstorable text, bad bytes, an over-size body, an over-long email or callback", async () => {
+    const { post, get, form, refused, queries } = await fixture();
+    // Every case is same-origin, as a browser's would be.
+    const origin = "https://auth.meetmilton.com";
+    const json = (body: unknown) => ({
+      headers: { "content-type": "application/json", origin },
+      body: JSON.stringify(body),
+    });
+    const signUp = {
+      name: "Fictional Person",
+      email: "person@example.com",
+      password: "Fictional password 4417 horse",
+    };
+    const bytes = (...parts: (string | number[])[]) =>
+      new Uint8Array(
+        parts.flatMap((p) =>
+          typeof p === "string" ? [...new TextEncoder().encode(p)] : p,
+        ),
+      );
+    const basic = (id: string) => ({
+      headers: {
+        "content-type": "application/x-www-form-urlencoded",
+        authorization:
+          "Basic " + Buffer.from(id + ":secret").toString("base64"),
+      },
+      body: "grant_type=authorization_code&code=x",
+    });
+    const chunked = (size: number) =>
+      new ReadableStream<Uint8Array>({
+        start(c) {
+          c.enqueue(new TextEncoder().encode('{"name":"'));
+          for (let n = 0; n < size; n += 4096) c.enqueue(new Uint8Array(4096));
+          c.close();
+        },
+      });
+    // A JSON body of exactly `size` bytes, sent in chunks with no length, to
+    // a route whose body the wrapper sends on unchanged.
+    // Leading spaces, which re-serialising drops, so it is the read that
+    // must refuse it, not the check on the rebuilt body.
+    const exactly = (size: number, spaces = 0) => {
+      const text =
+        " ".repeat(spaces) +
+        '{"name":"' +
+        "a".repeat(size - spaces - 11) +
+        '"}';
+      expect(new TextEncoder().encode(text).byteLength).toBe(size);
+      return new ReadableStream<Uint8Array>({
+        start(c) {
+          for (let n = 0; n < size; n += 4096)
+            c.enqueue(new TextEncoder().encode(text.slice(n, n + 4096)));
+          c.close();
+        },
+      });
+    };
+    // The longest callback whose mailed link fits the mail step, plus `extra`
+    // characters: apostrophes, which the link carries encoded, then letters.
+    const { verificationLinkFits } = await import("../src/mail.ts");
+    const base = "https://auth.meetmilton.com/security?" + "'".repeat(2600);
+    let pad = 0;
+    while (await verificationLinkFits(base + "a".repeat(pad + 1), signUp.email))
+      pad++;
+    const atLimit = (extra: number) => ({
+      ...signUp,
+      callbackURL: base + "a".repeat(pad + extra),
+    });
+    const cases: [Promise<Response>, number, string][] = [
+      // NUL, which PostgreSQL text cannot hold, in any field, key or depth.
+      [
+        post("/sign-up/email", json({ ...signUp, name: "a\0b" })),
+        400,
+        "invalid_body",
+      ],
+      [
+        post("/sign-up/email", json({ ...signUp, ["x\0"]: "v" })),
+        400,
+        "invalid_body",
+      ],
+      [
+        post(
+          "/oauth2/register",
+          json({
+            client_name: "a\0b",
+            redirect_uris: ["https://client.example/callback"],
+          }),
+        ),
+        400,
+        "invalid_client_metadata",
+      ],
+      [
+        post(
+          "/oauth2/register",
+          json({
+            client_name: "a",
+            redirect_uris: ["https://client.example/\0"],
+          }),
+        ),
+        400,
+        "invalid_client_metadata",
+      ],
+      [
+        post(
+          "/oauth2/token",
+          form({ grant_type: "authorization_code", client_id: "a\0b" }),
+        ),
+        400,
+        "invalid_request",
+      ],
+      [post("/oauth2/token", basic("a\0b")), 400, "invalid_request"],
+      [
+        get("/oauth2/authorize?client_id=a%00b&response_type=code"),
+        400,
+        "invalid_request",
+      ],
+      [get("/verify-email?token=a%00b"), 400, "invalid_body"],
+      // At depth: a NUL in a nested object's value or key.
+      [
+        post("/sign-up/email", json({ ...signUp, extra: { k: "a\0b" } })),
+        400,
+        "invalid_body",
+      ],
+      [
+        post("/sign-up/email", json({ ...signUp, extra: { "k\0": 1 } })),
+        400,
+        "invalid_body",
+      ],
+      // A key naming a built-in member, with which a value read as text
+      // throws, at any depth.
+      [
+        post(
+          "/sign-in/social",
+          json({ provider: { toString: "google" }, callbackURL: "/" }),
+        ),
+        400,
+        "invalid_body",
+      ],
+      [
+        post(
+          "/oauth2/register",
+          json({
+            client_name: "a",
+            redirect_uris: ["https://client.example/callback"],
+            token_endpoint_auth_method: { valueOf: "none" },
+          }),
+        ),
+        400,
+        "invalid_client_metadata",
+      ],
+      [
+        post("/sign-up/email", {
+          headers: { "content-type": "application/json", origin },
+          body: '{"name":"a","__proto__":{"email":"x@example.com"}}',
+        }),
+        400,
+        "invalid_body",
+      ],
+      // A form escape that is not UTF-8, refused as the same text in JSON is.
+      [
+        post("/oauth2/token", {
+          headers: { "content-type": "application/x-www-form-urlencoded" },
+          body: "grant_type=authorization_code&client_id=a%FFb",
+        }),
+        400,
+        "invalid_request",
+      ],
+      [
+        post("/sign-up/email", {
+          headers: {
+            "content-type": "application/x-www-form-urlencoded",
+            origin,
+          },
+          body: "name=%ED%A0%80&email=person%40example.com",
+        }),
+        400,
+        "invalid_body",
+      ],
+      // An unpaired surrogate, which a driver would store replaced.
+      [
+        post("/sign-up/email", json({ ...signUp, name: "a\ud800" })),
+        400,
+        "invalid_body",
+      ],
+      [
+        post("/sign-up/email", json({ ...signUp, name: "\udc00a" })),
+        400,
+        "invalid_body",
+      ],
+      // A field native reads as text before checking its type.
+      [
+        post("/oauth2/consent", json({ accept: true, oauth_query: ["x"] })),
+        400,
+        "invalid_request",
+      ],
+      // An email past mail capture's bound, and a callback that would push
+      // the verification link past its bound.
+      [
+        post(
+          "/sign-up/email",
+          json({ ...signUp, email: "e".repeat(309) + "@example.com" }),
+        ),
+        400,
+        "invalid_email",
+      ],
+      [
+        post(
+          "/send-verification-email",
+          json({ email: "e".repeat(309) + "@example.com" }),
+        ),
+        400,
+        "invalid_email",
+      ],
+      // Each apostrophe is one character in the callback and three in the
+      // mailed link, which the mail step measures as a URL.
+      [
+        post(
+          "/sign-up/email",
+          json({
+            ...signUp,
+            callbackURL:
+              "https://auth.meetmilton.com/security?" + "'".repeat(2700),
+          }),
+        ),
+        400,
+        "invalid_body",
+      ],
+      [
+        post(
+          "/send-verification-email",
+          json({
+            email: signUp.email,
+            callbackURL:
+              "https://auth.meetmilton.com/security?" + "'".repeat(2700),
+          }),
+        ),
+        400,
+        "invalid_body",
+      ],
+      [post("/sign-up/email", json(atLimit(1))), 400, "invalid_body"],
+      // Bytes that are not UTF-8, and a chunked body past the 16 KiB bound.
+      [
+        post("/sign-up/email", {
+          headers: { "content-type": "application/json", origin },
+          body: bytes('{"name":"', [0xed, 0xa0, 0x80], '"}'),
+        }),
+        400,
+        "invalid_body",
+      ],
+      [
+        post("/sign-up/email", {
+          headers: { "content-type": "application/json", origin },
+          body: chunked(16384),
+        }),
+        413,
+        "request_too_large",
+      ],
+      [
+        post("/sign-in/email", {
+          headers: { "content-type": "application/json", origin },
+          body: exactly(16385, 1),
+        }),
+        413,
+        "request_too_large",
+      ],
+    ];
+    for (const [reply, status, error] of cases)
+      expect(await refused(reply)).toEqual([status, error]);
+    expect(queries).toEqual([]);
+    // At the bounds the request goes on to the rate limit.
+    for (const reply of [
+      post(
+        "/sign-up/email",
+        json({ ...signUp, email: "e".repeat(308) + "@example.com" }),
+      ),
+      post(
+        "/sign-up/email",
+        json({
+          ...signUp,
+          name: "Fictional é 🔒",
+          callbackURL:
+            "https://auth.meetmilton.com/security?" + "c".repeat(4000),
+        }),
+      ),
+      post("/oauth2/consent", json({ accept: true, oauth_query: "sig=x" })),
+      post("/sign-up/email", json(atLimit(0))),
+      // The routes that mail the body's own address measure with it.
+      post(
+        "/send-verification-email",
+        json({ email: signUp.email, callbackURL: atLimit(0).callbackURL }),
+      ),
+      post(
+        "/sign-in/email",
+        json({
+          email: signUp.email,
+          password: signUp.password,
+          callbackURL: atLimit(0).callbackURL,
+        }),
+      ),
+      post("/sign-in/email", {
+        headers: { "content-type": "application/json", origin },
+        body: exactly(16384),
+      }),
+      post("/sign-up/email", {
+        headers: {
+          "content-type": "application/x-www-form-urlencoded",
+          origin,
+        },
+        body: "name=Fictional+%C3%A9+%F0%9F%94%92&email=person%40example.com",
+      }),
+    ])
+      expect(await refused(reply)).toEqual([429, "rate_limited"]);
+    expect(queries).toHaveLength(8);
+  });
+});
+
+test("an auth form whose body is not UTF-8, over 16 KiB or holds NUL is refused before database access", async () => {
+  const { createApp } = await import("../src/app.tsx");
+  const assets = await versionedAssets();
+  let touched = 0;
+  const app = createApp(
+    {
+      pool: {
+        query: async () => {
+          touched++;
+          throw new Error("fixture_database_refused");
+        },
+      },
+      handler: async () => {
+        touched++;
+        throw new Error("fixture_native_refused");
+      },
+    } as unknown as import("../src/provider.ts").AuthService,
+    assets,
+  );
+  rmSync(assets, { recursive: true, force: true });
+  const post = async (action: string, body: BodyInit) => {
+    const r = await app.request("https://auth.meetmilton.com/form/" + action, {
+      method: "POST",
+      headers: {
+        origin: "https://auth.meetmilton.com",
+        "content-type": "application/x-www-form-urlencoded",
+      },
+      body,
+    });
+    return [r.status, ((await r.json()) as { error: string }).error];
+  };
+  const over = new ReadableStream<Uint8Array>({
+    start(c) {
+      for (let n = 0; n <= 16384; n += 4096) c.enqueue(new Uint8Array(4096));
+      c.close();
+    },
+  });
+  expect(
+    await post(
+      "signup",
+      new Uint8Array([0x65, 0x6d, 0x61, 0x69, 0x6c, 0x3d, 0xff]),
+    ),
+  ).toEqual([400, "invalid_body"]);
+  expect(await post("signup", over)).toEqual([413, "request_too_large"]);
+  // A body that breaks off mid-stream, as a client's abort does: Node reports
+  // every reset, early close and bad chunk as ECONNRESET.
+  const broken = new ReadableStream<Uint8Array>({
+    start(c) {
+      c.enqueue(new TextEncoder().encode("email="));
+      c.error(Object.assign(new Error("aborted"), { code: "ECONNRESET" }));
+    },
+  });
+  expect(await post("signup", broken)).toEqual([400, "invalid_body"]);
+  expect(await post("revoke", "sessionId=a%00b")).toEqual([
+    400,
+    "invalid_body",
+  ]);
+  // An escape that is not UTF-8, which URLSearchParams would store replaced,
+  // or a bare %, beside which it can keep only each character's low byte.
+  expect(await post("signup", "name=%FF&email=person%40example.com")).toEqual([
+    400,
+    "invalid_body",
+  ]);
+  expect(
+    await post("signup", "name=字典%zz%41&email=person%40example.com"),
+  ).toEqual([400, "invalid_body"]);
+  expect(touched).toBe(0);
+  // Native's post-login page, which no Milton flow reaches.
+  const admission = await app.request("https://auth.meetmilton.com/admission");
+  expect(admission.status).toBe(400);
+  expect(await admission.text()).toContain("Connection needs a retry");
+});
+
+test("a failure reading a form body that is not the client's is answered as Milton's, not refused as theirs", async () => {
+  const { createApp } = await import("../src/app.tsx");
+  const { boundedBody } = await import("../src/http.ts");
+  const assets = await versionedAssets();
+  const app = createApp(
+    {
+      pool: { query: async () => ({ rows: [] }) },
+      handler: async () => new Response(null, { status: 204 }),
+    } as unknown as import("../src/provider.ts").AuthService,
+    assets,
+  );
+  rmSync(assets, { recursive: true, force: true });
+  // What Milton's own code or the runtime can throw mid-read, none of it a
+  // client's doing.
+  const internal = [
+    new RangeError("Array buffer allocation failed"),
+    new TypeError("Cannot read properties of undefined (reading 'byteLength')"),
+    Object.assign(new TypeError("Invalid state: ReadableStream is locked"), {
+      code: "ERR_INVALID_STATE",
+    }),
+    Object.assign(new Error("fixture internal assertion"), {
+      code: "ERR_INTERNAL_ASSERTION",
+    }),
+    Object.assign(new Error("ENOMEM: not enough memory"), { code: "ENOMEM" }),
+  ];
+  const failing = (error: Error) =>
+    new ReadableStream<Uint8Array>({
+      start(c) {
+        c.enqueue(new TextEncoder().encode("email="));
+        c.error(error);
+      },
+    });
+  for (const error of internal) {
+    await expect(
+      boundedBody(
+        new Request("https://x/", {
+          method: "POST",
+          body: failing(error),
+          duplex: "half",
+        } as RequestInit),
+      ),
+    ).rejects.toBe(error);
+    const r = await app.request("https://auth.meetmilton.com/form/signup", {
+      method: "POST",
+      headers: {
+        origin: "https://auth.meetmilton.com",
+        "content-type": "application/x-www-form-urlencoded",
+      },
+      body: failing(error),
+      duplex: "half",
+    } as RequestInit);
+    // The catch-all's page, not the client's 400 refusal.
+    expect([String(error), r.status, await r.text()]).toEqual([
+      String(error),
+      503,
+      expect.stringContaining("Please try again"),
+    ]);
+  }
+  // The decode step too: only bytes that are not UTF-8 are the client's.
+  const decode = spyOn(TextDecoder.prototype, "decode").mockImplementation(
+    () => {
+      throw new RangeError("fixture decoder failure");
+    },
+  );
+  try {
+    await expect(
+      boundedBody(new Request("https://x/", { method: "POST", body: "a=b" })),
+    ).rejects.toThrow("fixture decoder failure");
+  } finally {
+    decode.mockRestore();
+  }
+});
+
+test("the mail step's limits are one check, shared by the request guard", async () => {
+  const { mailRecipientFits, mailLinkFits, verificationLinkFits } =
+    await import("../src/mail.ts");
+  const address = (n: number) => "e".repeat(n - 12) + "@example.com";
+  expect(mailRecipientFits("")).toBe(false);
+  expect(mailRecipientFits(address(320))).toBe(true);
+  expect(mailRecipientFits(address(321))).toBe(false);
+  // Native stores the address lowercased, and İ lowercases to two units.
+  expect(mailRecipientFits("İ".repeat(200) + "@example.com")).toBe(false);
+  // One İ at the limit: 320 units as sent, 321 lowercased.
+  expect(mailRecipientFits("İ" + "a".repeat(307) + "@example.com")).toBe(false);
+  // Measured as the message carries the link: parsed, so `'` is `%27`.
+  const link = (n: number, fill = "a") =>
+    "https://auth.meetmilton.com/api/auth/verify-email?token=" + fill.repeat(n);
+  const head = link(0).length;
+  expect(mailLinkFits(link(8192 - head))).toBe(true);
+  expect(mailLinkFits(link(8193 - head))).toBe(false);
+  expect(mailLinkFits(link(2712, "'"))).toBe(true);
+  expect(mailLinkFits(link(2713, "'"))).toBe(false);
+  expect(mailLinkFits("not a url")).toBe(false);
+  // A callback is measured inside the link native builds around it, with
+  // the token of the address it goes to (the longest address when unknown).
+  const callback = (n: number) =>
+    "https://auth.meetmilton.com/security?" + "'".repeat(n);
+  expect(await verificationLinkFits(callback(2600), "a@example.com")).toBe(
+    true,
+  );
+  expect(await verificationLinkFits(callback(2700), "a@example.com")).toBe(
+    false,
+  );
+  let n = 2600;
+  while (await verificationLinkFits(callback(n + 1), "a@example.com")) n++;
+  expect(await verificationLinkFits(callback(n))).toBe(false);
+  // With no address yet, the longest token any address the mail step takes
+  // can give: a callback that fits then fits every such address.
+  let m = 1000;
+  while (await verificationLinkFits(callback(m + 1))) m++;
+  for (const unit of ["e", "é", "字", "😀", "i̇", "\u0001", "\ud800"]) {
+    const units = 320 - 12;
+    const local = unit.repeat(Math.floor(units / unit.length));
+    expect([
+      unit,
+      await verificationLinkFits(callback(m), local + "@example.com"),
+    ]).toEqual([unit, true]);
+  }
+  // The default itself: the longest token any address the mail step takes.
+  expect(await verificationLinkFits(callback(m), "\u0001".repeat(320))).toBe(
+    true,
+  );
+});
+
+test("form fields refuse an escape that is not UTF-8 or a % that starts none", async () => {
+  const { formFields, unusableInput } = await import("../src/http.ts");
+  expect(formFields("a=%FF")).toBeUndefined();
+  expect(formFields("a=%E2%82")).toBeUndefined();
+  expect(formFields("%ED%A0%80=b")).toBeUndefined();
+  // A browser sends a typed % as %25. A bare one is refused: with a literal
+  // non-ASCII character and an escape beside it, Node's URLSearchParams
+  // keeps only the low byte of each character ("字典%zz%41" as "Wx%zzA").
+  expect(formFields("a=%ZZ")).toBeUndefined();
+  expect(formFields("b=100%")).toBeUndefined();
+  expect(formFields("a=%g0")).toBeUndefined();
+  expect(formFields("a=%0g")).toBeUndefined();
+  expect(formFields("name=字典%zz%41")).toBeUndefined();
+  expect(formFields("a=100%25&b=%25zz")?.get("b")).toBe("%zz");
+  expect(formFields("a=%E2%82%AC+%F0%9F%94%92&b=🔒")?.get("a")).toBe("€ 🔒");
+  expect(formFields("a=%25FF")?.get("a")).toBe("%FF");
+  // Text and keys at any depth, arrays and objects alike.
+  expect(unusableInput({ a: [{ b: "c\0" }] })).toBe(true);
+  expect(unusableInput({ a: { b: { c: "\ud800" } } })).toBe(true);
+  expect(unusableInput({ a: { constructor: 1 } })).toBe(true);
+  expect(unusableInput({ a: [{ b: "c" }], d: "é 🔒" })).toBe(false);
+  // Lower-case hex is an escape too, and `+` (a space) opens no sequence.
+  expect(formFields("a=%ff")).toBeUndefined();
+  expect(formFields("a=%e2%82%ac")?.get("a")).toBe("€");
+  expect(formFields("a=x+%FF")).toBeUndefined();
+  expect(formFields("a=%E2%82&b=%AC")).toBeUndefined();
+  expect(formFields("a=%E2%82a%AC")).toBeUndefined();
+  // The decoder's edges: overlong forms, surrogates and past U+10FFFF are
+  // refused; the first and last of each length are kept.
+  for (const bad of ["%C0%80", "%E0%80%80", "%ED%A0%80", "%F0%80%80%80"])
+    expect([bad, formFields("a=" + bad)]).toEqual([bad, undefined]);
+  for (const bad of ["%F4%90%80%80", "%F5%80%80%80", "%80", "%C2"])
+    expect([bad, formFields("a=" + bad)]).toEqual([bad, undefined]);
+  for (const good of [
+    "%C2%80",
+    "%DF%BF",
+    "%E0%A0%80",
+    "%ED%9F%BF",
+    "%EE%80%80",
+    "%EF%BF%BF",
+  ])
+    expect([good, formFields("a=" + good)?.get("a")]).toEqual([
+      good,
+      decodeURIComponent(good),
+    ]);
+  for (const good of ["%F0%90%80%80", "%F4%8F%BF%BF", "%7F"])
+    expect([good, formFields("a=" + good)?.get("a")]).toEqual([
+      good,
+      decodeURIComponent(good),
+    ]);
+  // Every member a plain object inherits, at any depth. `prototype` is not
+  // one: a plain object has none, and nothing reads it when the object is
+  // turned into text; `constructor`, its only way in, is refused.
+  for (const name of Object.getOwnPropertyNames(Object.prototype)) {
+    const nested: Record<string, unknown> = {};
+    Object.defineProperty(nested, name, { value: 1, enumerable: true });
+    expect([name, unusableInput({ a: [nested] })]).toEqual([name, true]);
+  }
+  expect(unusableInput({ a: { prototype: 1 } })).toBe(false);
+});
+
+test("form escapes are checked in one pass, each character visited once", async () => {
+  const { escapesDecode } = await import("../src/http.ts");
+  // The shapes that cost most before: a `%` that is not an escape, escapes
+  // that keep a sequence open, and astral characters, at 16 KiB and 1 MiB.
+  for (const unit of [
+    "%",
+    "a%",
+    "%zz",
+    "😀%",
+    "%41",
+    "%F0%9F%98%80",
+    "k%41=v&",
+  ])
+    for (const size of [16384, 1048576]) {
+      const raw = unit.repeat(Math.ceil(size / unit.length));
+      const count = { steps: 0 };
+      escapesDecode(raw, count);
+      expect(count.steps).toBeLessThanOrEqual(raw.length);
+    }
+});
+
+test("the mail step itself refuses a recipient or link past its limits", async () => {
+  const { stashMail } = await import("../src/mail.ts");
+  const { createEmailVerificationToken } = await import("better-auth/api");
+  const attempt = async (email: string, linkLength: number) => {
+    const user = {
+      id: "fictional-user",
+      email,
+      miltonIdentityIncarnation: "f:1",
+      miltonSecurityGeneration: "f:1",
+    };
+    const s = {
+      users: new Map([[user.id, user]]),
+    } as unknown as import("../src/adapter.ts").RequestState;
+    const token = await createEmailVerificationToken(
+      "fictional-secret",
+      email,
+      undefined,
+      3600,
+      { userId: user.id },
+    );
+    const head = `https://auth.meetmilton.com/api/auth/verify-email?token=${token}&callbackURL=`;
+    stashMail(s, {
+      user,
+      url: head + "a".repeat(linkLength - head.length),
+      token,
+      kind: "verify",
+    });
+    return s.mail ? "mailed" : s.mailFault ? "refused" : "none";
+  };
+  const address = (n: number) => "e".repeat(n - 12) + "@example.com";
+  expect(await attempt(address(320), 8192)).toBe("mailed");
+  expect(await attempt(address(321), 8192)).toBe("refused");
+  expect(await attempt(address(320), 8193)).toBe("refused");
 });
 
 test("static assets cache by content version and keep the other security headers", async () => {

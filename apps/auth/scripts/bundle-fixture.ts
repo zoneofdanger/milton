@@ -178,6 +178,36 @@ export async function bundleFixture(
       await new Promise((r) => setTimeout(r, 50));
     }
     assert(ready, "compiled bundle must start and serve canonical health");
+    // A method the Fetch standard forbids reaches the app from Node's server
+    // (TRACE; Node itself refuses TRACK and takes CONNECT as a tunnel) and is
+    // refused like any method auth does not serve, never a 500.
+    for (const path of ["/login", "/api/auth/ok"]) {
+      const [code, text] = await new Promise<[number, string]>(
+        (resolve, reject) => {
+          const r = request(
+            {
+              hostname: "127.0.0.1",
+              port,
+              path,
+              method: "TRACE",
+              headers: { host: "auth.meetmilton.com" },
+            },
+            (res) => {
+              let text = "";
+              res.on("data", (part) => (text += String(part)));
+              res.once("end", () => resolve([res.statusCode ?? 0, text]));
+            },
+          );
+          r.once("error", reject);
+          r.setTimeout(1000, () =>
+            r.destroy(new Error("bundle_probe_timeout")),
+          );
+          r.end();
+        },
+      );
+      assert.equal(code, 403, `TRACE ${path}`);
+      assert.deepEqual(JSON.parse(text), { error: "method_not_available" });
+    }
     assert(!output.includes("SERVER_ERROR"));
     assert(!output.includes("ZodLazy"));
     // A wrong password is refused by PostgreSQL (28P01) and not retried.

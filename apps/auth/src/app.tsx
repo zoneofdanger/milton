@@ -15,6 +15,8 @@ import {
   SECURITY_HEADERS,
   TURNSTILE_CSP,
   TURNSTILE_SCRIPT,
+  formFields,
+  unusableInput,
 } from "./http.ts";
 import {
   Page as Shell,
@@ -256,6 +258,8 @@ export function createApp(
       </Page>,
     ),
   );
+  // Native's post-login page, reached only when shouldRedirect is true, and
+  // Milton's is never: no flow leads here, so a visit is a client's mistake.
   app.get("/admission", (c) =>
     c.html(
       <Page title="Connection needs a retry">
@@ -265,7 +269,7 @@ export function createApp(
         </p>
         <a href="/login">Sign in</a>
       </Page>,
-      503,
+      400,
     ),
   );
   async function current(c: Context) {
@@ -319,23 +323,14 @@ export function createApp(
   app.post("/form/:action", async (c) => {
     if (c.req.header("origin") !== AUTH_ORIGIN)
       return json({ error: "same_origin_required" }, 403);
-    // The three failures a client causes while sending the body (a reset or
-    // cut-short connection, a body over the limit, bytes not UTF-8) are theirs,
-    // not logged. Anything else failing in the read is Milton's and logs.
-    const raw = await boundedBody(c.req.raw).catch((error: unknown) => {
-      const code =
-        error instanceof Error && "code" in error ? error.code : undefined;
-      if (
-        code === "ECONNRESET" ||
-        code === "ERR_ENCODING_INVALID_ENCODED_DATA" ||
-        (error instanceof Error && error.message === "body_limit")
-      )
-        throw new Error("client_request");
-      throw error;
-    });
-    const f = new URLSearchParams(raw);
+    const raw = await boundedBody(c.req.raw);
+    if (raw instanceof Response) return raw;
+    const f = formFields(raw);
+    if (!f) return json({ error: "invalid_body" }, 400);
     if ([...new Set(f.keys())].some((k) => f.getAll(k).length > 1))
       return json({ error: "ambiguous_form" }, 400);
+    // Some actions read the database here, before native's own guards.
+    if (unusableInput([...f])) return json({ error: "invalid_body" }, 400);
     const action = c.req.param("action");
     const mapping: Record<string, string> = {
       signin: "/sign-in/email",

@@ -40,7 +40,12 @@ import {
   type Config,
 } from "./config.ts";
 import { credentialAdapter, transport, type RequestState } from "./adapter.ts";
-import { acceptMail, stashMail } from "./mail.ts";
+import {
+  acceptMail,
+  mailRecipientFits,
+  stashMail,
+  verificationLinkFits,
+} from "./mail.ts";
 import { mailDomain, type MailDomain } from "./mail-domain.ts";
 import { admissionClient } from "./admission.ts";
 import { validPassword } from "./password.ts";
@@ -49,6 +54,8 @@ import {
   guardRequest,
   json,
   nativeEndpointEnabled,
+  formFields,
+  unusableInput,
 } from "./http.ts";
 
 export type Boundaries = {
@@ -87,10 +94,10 @@ const ACCOUNT_DELETING = {
   message: "This Milton account is being deleted.",
 };
 const accountDeleting = () => new APIError("FORBIDDEN", ACCOUNT_DELETING);
-// What a Turnstile-guarded sign-up must carry. The 320-character ceiling is
-// the wrapper's own, not native's (Better Auth's z.email() sets none): it
-// matches mail capture's bound on a recipient and RFC 5321's path limits.
-const signUpEmail = z.email().max(320);
+// What a Turnstile-guarded sign-up must carry. The length ceiling is the
+// wrapper's own, not native's (Better Auth's z.email() sets none): mail
+// capture's bound on a recipient.
+const signUpEmail = z.email().refine(mailRecipientFits);
 const TURNSTILE_SITEVERIFY =
   "https://challenges.cloudflare.com/turnstile/v0/siteverify";
 // How long one siteverify call may take, connection and body included.
@@ -296,7 +303,9 @@ export function createProvider(
       } catch {
         return false;
       }
-      const text = (v: unknown) => (typeof v === "string" && v ? v : null);
+      // A claim PostgreSQL cannot take as sent is unreadable too.
+      const text = (v: unknown) =>
+        typeof v === "string" && v && !unusableInput(v) ? v : null;
       const [binding, subject, client, scope, incarnation, generation] = [
         c.miltonBinding,
         c.sub,
@@ -595,7 +604,8 @@ export function createProvider(
             body.additionalData ||
             body.additionalParams ||
             body.scopes ||
-            !["google", "github"].includes(String(body.provider)))
+            typeof body.provider !== "string" ||
+            !["google", "github"].includes(body.provider))
         )
           throw new APIError("FORBIDDEN", {
             error: "web_social_flow_required",
@@ -810,6 +820,7 @@ export function createProvider(
     let acquired = false;
     let source = "";
     let body: Record<string, unknown> = {};
+    let badEscape = false;
     // Native lowercases the type and parses by it, so every body guard below
     // reads this one value, and native is sent only this value. Any other POST
     // type is refused before native, as is a combined (comma-joined) header,
@@ -824,7 +835,9 @@ export function createProvider(
     )
       return json({ error: "unsupported_media_type" }, 415);
     try {
-      source = await boundedBody(request);
+      const read = await boundedBody(request);
+      if (read instanceof Response) return read;
+      source = read;
       // Native is sent the body re-serialised from what the guards read, so
       // no later decode (a BOM strip, another parser) can find a field the
       // guards did not see.
@@ -832,15 +845,68 @@ export function createProvider(
         body = JSON.parse(source);
         source = JSON.stringify(body);
       } else if (source) {
-        const fields = new URLSearchParams(source);
-        body = Object.fromEntries(fields);
-        source = fields.toString();
+        const fields = formFields(source);
+        if (!fields) badEscape = true;
+        else {
+          body = Object.fromEntries(fields);
+          source = fields.toString();
+        }
       }
       if (!body || typeof body !== "object" || Array.isArray(body))
         return json({ error: "invalid_body" }, 400);
-    } catch {
-      return json({ error: "invalid_body" }, 400);
+    } catch (error) {
+      // JSON that does not parse is the client's; the read has already
+      // answered the client's other faults. Anything else is Milton's own,
+      // answered as the failures below are: one line, then 503.
+      if (error instanceof SyntaxError)
+        return json({ error: "invalid_body" }, 400);
+      console.error("auth_request", safeError(error));
+      return json({ error: "retryable_dependency_failure" }, 503);
     }
+    // A request a client made wrong is refused before any database work, so a
+    // 5xx stays for Milton's own failures. Its answer is the invalid-request
+    // code of its kind: OAuth's own on OAuth paths (RFC 7591 §3.2.2 for
+    // registration, RFC 6749 §5.2 otherwise), the wrapper's elsewhere.
+    const malformed = () =>
+      json(
+        {
+          error:
+            path === "/oauth2/register"
+              ? "invalid_client_metadata"
+              : path.startsWith("/oauth2/")
+                ? "invalid_request"
+                : "invalid_body",
+        },
+        400,
+      );
+    if (
+      badEscape ||
+      unusableInput(body) ||
+      unusableInput([...u.searchParams]) ||
+      // Native's OAuth hook reads it as text before any type check.
+      (body.oauth_query !== undefined && typeof body.oauth_query !== "string")
+    )
+      return malformed();
+    // Mail capture refuses a recipient or link it cannot send only once native
+    // has created the account, which then can never be verified. So both are
+    // held here, before native, to mail capture's own checks (mail.ts).
+    if (typeof body.email === "string" && !mailRecipientFits(body.email))
+      return json({ error: "invalid_email" }, 400);
+    // The link goes to the body's `email` only where native mails that
+    // address; a social start or link ignores the field and mails the
+    // provider's, so its callback is measured for the longest one.
+    const mailedTo =
+      typeof body.email === "string" &&
+      ["/sign-up/email", "/sign-in/email", "/send-verification-email"].includes(
+        path,
+      )
+        ? body.email
+        : undefined;
+    if (
+      typeof body.callbackURL === "string" &&
+      !(await verificationLinkFits(body.callbackURL, mailedTo))
+    )
+      return malformed();
     if (path === "/oauth2/register" && request.headers.has("authorization"))
       return json({ error: "public_registration_only" }, 403);
     if (
@@ -853,9 +919,10 @@ export function createProvider(
         body.dpop_jkt ||
         body.claims ||
         (body.token_endpoint_auth_method &&
-          !["none", "client_secret_post", "client_secret_basic"].includes(
-            String(body.token_endpoint_auth_method),
-          )))
+          (typeof body.token_endpoint_auth_method !== "string" ||
+            !["none", "client_secret_post", "client_secret_basic"].includes(
+              body.token_endpoint_auth_method,
+            ))))
     )
       return json({ error: "unsupported_oauth_profile" }, 400);
     if (
@@ -1052,6 +1119,8 @@ export function createProvider(
     // and the volatile CTE runs once.
     const statement = `with g as (select app, ${gate} as admitted from (select ${proof} as app) p) select case when not admitted then array[false] when app then array[${list(account)}] else array[${list([...account, ...scoped])}] end as allowed from g`;
     try {
+      // Client credentials from a Basic header, decoded above.
+      if (unusableInput([caller, callerSecret])) return malformed();
       const taken = await pool.query<{ allowed: boolean[] }>(statement, values);
       const allowed = taken.rows[0]?.allowed;
       if (!Array.isArray(allowed) || !allowed.every((a) => a === true))

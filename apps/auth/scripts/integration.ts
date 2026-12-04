@@ -30,7 +30,12 @@ import {
 import * as nodeFs from "node:fs";
 import { fixtureConfig } from "../test/fixture-config.ts";
 import { AUTH_MIGRATIONS } from "./migrations.ts";
-import { deliverMail, openMail, type MailJob } from "../src/mail.ts";
+import {
+  deliverMail,
+  openMail,
+  verificationLinkFits,
+  type MailJob,
+} from "../src/mail.ts";
 import { createProvider } from "../src/provider.ts";
 import { transport } from "../src/adapter.ts";
 import { AUTH_ORIGIN, ISSUER, safeError } from "../src/config.ts";
@@ -3700,6 +3705,52 @@ try {
     group(
       "reset issuance provenance, all generation advances, independence and atomic consumption rollback",
     );
+  }
+  // A callback at the mail step's link limit signs up and is mailed whole;
+  // one character more is refused before native, and no account is made.
+  // Apostrophes, which the link carries encoded, then letters to the limit.
+  {
+    const base = AUTH_ORIGIN + "/security?" + "'".repeat(2600);
+    const address = "callback-limit@example.com";
+    let pad = 0;
+    while (await verificationLinkFits(base + "a".repeat(pad + 1), address))
+      pad++;
+    const signUp = async (email: string, callbackURL: string) => {
+      await p.owner.query(
+        'delete from milton_auth."rateLimit"; delete from milton_guard.rate_bucket',
+      );
+      return service.handler(
+        new Request(ISSUER + "/sign-up/email", {
+          method: "POST",
+          headers: { origin: AUTH_ORIGIN, "content-type": "application/json" },
+          body: JSON.stringify({
+            email,
+            password: "Fictional callback limit password",
+            name: "Fictional limit",
+            callbackURL,
+          }),
+        }),
+        TEST_PEER,
+      );
+    };
+    const users = async (email: string) =>
+      (
+        await p.owner.query(
+          'select count(*)::int n from milton_auth."user" where email=$1',
+          [email],
+        )
+      ).rows[0].n;
+    const over = await signUp(address, base + "a".repeat(pad + 1));
+    assert.equal(over.status, 400);
+    assert.deepEqual(await over.json(), { error: "invalid_body" });
+    assert.equal(await users(address), 0);
+    const fits = await signUp(address, base + "a".repeat(pad));
+    assert.equal(fits.status, 200);
+    assert.equal(await users(address), 1);
+    await drain();
+    const mailed = mail.findLast((m) => m.to === address);
+    assert(mailed);
+    assert.equal(new URL(mailed.url).href.length, 8192);
   }
   // AR-01: one grouped real-native/PG regression; external provider only is fake.
   {

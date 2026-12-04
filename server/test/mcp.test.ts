@@ -1796,6 +1796,179 @@ test("in one JSON-RPC batch, only the admitted call records usage", async () => 
   }
 }, 30000);
 
+test("the calls of one request run one at a time, in order and past failures; separate requests still overlap; a disconnect starts nothing queued", async () => {
+  const local = await localStore();
+  // A report read held at its candidates statement until released.
+  const holds = new Map<
+    string,
+    { reach: () => void; released: Promise<void>; release: () => void }
+  >();
+  const hold = (situation: string) => {
+    let reach = () => {},
+      release = () => {};
+    const reached = new Promise<void>((resolve) => (reach = resolve));
+    const released = new Promise<void>((resolve) => (release = resolve));
+    holds.set(situation, { reach, released, release });
+    return { reached, release };
+  };
+  try {
+    await resolveIdentityAccount(local.env, {
+      provider: issuer,
+      subject: "one-at-a-time",
+    });
+    const fixture = await tokenFixture(local.pg);
+    const token = await fixture.token("one-at-a-time");
+    // Each statement or transaction of a request's own work in flight, as a
+    // connection would be held; the process's one usage writer is not counted.
+    const dialect = new PgDialect();
+    let inflight = 0,
+      peak = 0;
+    const started: string[] = [];
+    const named = ["first", "throws", "last", "left", "right", "stay", "gone"];
+    const watched = (
+      session: StoreSession,
+      counted: boolean,
+    ): StoreSession => ({
+      async query<Row extends Record<string, unknown>>(statement: SQL) {
+        const { sql: text, params } = dialect.sqlToQuery(statement);
+        if (/usage_calls/.test(text)) return session.query<Row>(statement);
+        if (counted) peak = Math.max(peak, ++inflight);
+        try {
+          const situation = params.find(
+            (p): p is string => typeof p === "string" && named.includes(p),
+          );
+          if (situation) {
+            started.push(situation);
+            holds.get(situation)?.reach();
+            await holds.get(situation)?.released;
+            if (situation === "throws") throw new Error("fictional outage");
+          }
+          return await session.query<Row>(statement);
+        } finally {
+          if (counted) inflight--;
+        }
+      },
+    });
+    const db: StoreDatabase = {
+      ...watched(local.db, true),
+      transaction: async (work) => {
+        peak = Math.max(peak, ++inflight);
+        try {
+          return await local.db.transaction((tx) => work(watched(tx, false)));
+        } finally {
+          inflight--;
+        }
+      },
+      withConnection: (work) => work(db),
+    };
+    const handler = createMiltonHandler(
+      { storeDatabase: db, issuer, resource, appOrigin: origin },
+      fixture.verify,
+      () => {},
+    );
+    const post = (body: unknown, signal?: AbortSignal) =>
+      handler(
+        new Request(resource, {
+          method: "POST",
+          headers: {
+            Host: "localhost:3001",
+            Authorization: "Bearer " + token,
+            Accept: "application/json, text/event-stream",
+            "Content-Type": "application/json",
+          },
+          body: JSON.stringify(body),
+          signal,
+        }),
+      );
+    const call = (id: number, name: string, args: unknown) => ({
+      jsonrpc: "2.0",
+      id,
+      method: "tools/call",
+      params: { name, arguments: args },
+    });
+    const report = (id: number, situation: string) =>
+      call(id, "get_report", { intent: { ...goodIntent, situation } });
+    const replies = async (response: Response) =>
+      new Map(
+        (await response.text())
+          .split("\n")
+          .filter((line) => line.startsWith("data: {"))
+          .map((line) => JSON.parse(line.slice(6)))
+          .filter((m) => "id" in m && !("method" in m))
+          .map((m) => [m.id, m.error ?? JSON.parse(m.result.content[0].text)]),
+      );
+
+    // A batch: two held reads with an unknown tool, a failing read and a
+    // refused save (whose receipt lookup reads the database) between them.
+    const first = hold("first"),
+      last = hold("last");
+    const batch = post([
+      report(1, "first"),
+      call(2, "no_such_tool", {}),
+      report(3, "throws"),
+      call(4, "create_memo", {
+        request_id: "one-at-a-time-removed",
+        memo: {
+          final: "Not this time, thanks.",
+          context: { summary: "a fictional decline", medium: "email" },
+        },
+        cover_sheet: {},
+      }),
+      report(5, "last"),
+    ]);
+    await first.reached;
+    first.release();
+    await last.reached;
+    last.release();
+    const answered = await replies(await batch);
+    expect([...answered.keys()].sort()).toEqual([1, 2, 3, 4, 5]);
+    expect(answered.get(1).memos).toBeNumber();
+    expect(answered.get(2).code).toBe(-32602);
+    expect(answered.get(3).error).toBe("store_unavailable");
+    expect(answered.get(4)).toMatchObject({
+      error: "invalid_input",
+      field: "removed_unsaved",
+    });
+    expect(answered.get(5).memos).toBeNumber();
+    expect(started).toEqual(["first", "throws", "last"]);
+    expect(peak).toBe(1);
+
+    // Two requests, one call each: their reads overlap.
+    started.length = 0;
+    peak = 0;
+    const left = hold("left"),
+      right = hold("right");
+    const both = [post(report(1, "left")), post(report(1, "right"))];
+    await Promise.all([left.reached, right.reached]);
+    expect(inflight).toBe(2);
+    left.release();
+    right.release();
+    for (const response of await Promise.all(both))
+      expect((await replies(response)).get(1).memos).toBeNumber();
+
+    // The client goes away during its first call: nothing queued starts.
+    started.length = 0;
+    const stay = hold("stay");
+    const gone = new AbortController();
+    const abandoned = await post(
+      [report(1, "stay"), report(2, "gone"), report(3, "gone")],
+      gone.signal,
+    );
+    await stay.reached;
+    gone.abort();
+    await abandoned.body?.cancel();
+    stay.release();
+    await backgroundSettled();
+    for (let turn = 0; turn < 20; turn++)
+      await new Promise((resolve) => setImmediate(resolve));
+    expect(started).toEqual(["stay"]);
+  } finally {
+    for (const { release } of holds.values()) release();
+    await backgroundSettled();
+    await local.dispose();
+  }
+}, 30000);
+
 test("invalid store limits refuse a tool call and record no usage; a stored retired key is ignored", async () => {
   const local = await localStore();
   try {

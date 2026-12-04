@@ -205,6 +205,17 @@ export function createMiltonServer(
         string | number,
         { tool: ToolCall["tool"]; started: number }
       >();
+      // The calls of one request run one at a time, in arrival order: the
+      // handler builds one server per HTTP request, and a JSON-RPC batch can
+      // carry many calls. A call's turn lasts from the start of its own work
+      // until its response is sent; notifications take no turn. Once the
+      // transport closes (the client went away), no waiting call starts. A
+      // call's own work holds at most one database connection at a time (its
+      // usage row goes through the process's one writer), so a request does
+      // too, however many calls it carries.
+      let turns = Promise.resolve();
+      let turn: { id: string | number; done: () => void } | undefined;
+      let closed = false;
       const send = transport.send.bind(transport);
       transport.send = async (...args) => {
         const message = args[0];
@@ -213,6 +224,7 @@ export function createMiltonServer(
           message.id !== undefined &&
           !("method" in message)
         ) {
+          if (turn?.id === message.id) turn.done();
           const call = pending.get(message.id);
           if (call) {
             pending.delete(message.id);
@@ -225,6 +237,12 @@ export function createMiltonServer(
       };
       await super.connect(transport);
       const dispatch = transport.onmessage;
+      const onclose = transport.onclose;
+      transport.onclose = () => {
+        closed = true;
+        turn?.done();
+        onclose?.();
+      };
       // Related to the call, so it travels on that call's response stream; a
       // failure to send never fails the call.
       let announce = options.announceToolsChanged ?? false;
@@ -237,7 +255,9 @@ export function createMiltonServer(
           )
           .catch(() => {});
       };
-      transport.onmessage = async (message, extra) => {
+      const serve = async (
+        ...[message, extra]: Parameters<NonNullable<Transport["onmessage"]>>
+      ) => {
         const first = announce;
         if ("method" in message && message.method === "tools/call") {
           if (first && "id" in message) await toolsChanged(message.id);
@@ -364,6 +384,33 @@ export function createMiltonServer(
           return;
         }
         dispatch?.(message, extra);
+      };
+      transport.onmessage = (message, extra) => {
+        if (
+          !("method" in message) ||
+          !("id" in message) ||
+          message.id === undefined
+        )
+          return void serve(message, extra);
+        const id = message.id;
+        turns = turns.then(() => {
+          if (closed) return;
+          return new Promise<void>((resolve) => {
+            const mine = {
+              id,
+              done: () => {
+                if (turn === mine) turn = undefined;
+                resolve();
+              },
+            };
+            turn = mine;
+            // A failure before any response is sent ends the turn too.
+            serve(message, extra).catch((error: unknown) => {
+              mine.done();
+              throw error;
+            });
+          });
+        });
       };
     }
   })(

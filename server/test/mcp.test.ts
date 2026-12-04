@@ -1044,7 +1044,7 @@ test("a memo sent flattened (the final as a string memo, its fields beside it) s
   }
 });
 
-test("a pasted request is refused with its own next step, before any write", async () => {
+test("a pasted request is refused with its own next step, and an id holding NUL or invalid Unicode as invalid input, before any write", async () => {
   const local = await localStore();
   const calls: ToolCall[] = [];
   const store = fixtureStore(local.db, "u");
@@ -1085,8 +1085,55 @@ test("a pasted request is refused with its own next step, before any write", asy
         text: "Send their own words, or one short line if they only agreed, without pasted or quoted text, or leave request out; send the rest unchanged with a new request_id.",
       },
     });
+    // An id holding NUL or invalid Unicode is refused by the schema, like
+    // every other field, before any database work: never an outage to retry.
+    const context = { summary: "a fictional note", medium: "email" };
+    const given = { final: "Friday works.", context };
+    const ids: string[][] = [];
+    for (const bad of ["a\u0000b", "a\ud800b"]) {
+      for (const [field, args] of [
+        ["forget_memos", { forget_memos: [bad] }],
+        ["replaces", { memo: { ...given, replaces: bad } }],
+        ["kind_id", { memo: { ...given, kind_id: bad } }],
+        ["memo_id", { memo_context: { memo_id: bad, context } }],
+        ["kind_id", { memo_context: { memo_id: "m", kind_id: bad, context } }],
+      ] as const) {
+        const value = read(
+          (await client.callTool({
+            name: "create_memo",
+            arguments: { request_id: crypto.randomUUID(), ...args },
+          })) as never,
+        );
+        ids.push([
+          field,
+          value.error,
+          value.next?.action,
+          String(value.message).includes(field) ? field : "",
+        ]);
+      }
+      const report = read(
+        (await client.callTool({
+          name: "get_report",
+          arguments: { intent: { ...goodIntent, kind_id: bad } },
+        })) as never,
+      );
+      ids.push([
+        "intent",
+        report.error,
+        report.next?.action,
+        String(report.message).includes("kind_id") ? "kind_id" : "",
+      ]);
+    }
+    const refusedIds = [
+      ...["forget_memos", "replaces", "kind_id", "memo_id", "kind_id"].map(
+        (field) => [field, "invalid_arguments", "fix_input", field],
+      ),
+      ["intent", "invalid_input", "fix_input", "kind_id"],
+    ];
+    expect(ids).toEqual([...refusedIds, ...refusedIds]);
     expect(calls.map((c) => [c.outcome, c.error_code])).toEqual([
       ["refused", "invalid_input"],
+      ...ids.map(([, error]) => ["refused", error]),
     ]);
     expect((await local.pg.query("SELECT 1 FROM save_requests")).rows).toEqual(
       [],

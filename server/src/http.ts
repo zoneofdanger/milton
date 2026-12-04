@@ -55,3 +55,39 @@ export const inOrder = async <T extends readonly unknown[]>(
     (done) => (done as PromiseFulfilledResult<unknown>).value,
   ) as unknown as T;
 };
+
+/** The one place a request, as the client shaped it, becomes the fetch Request
+ * Milton handles, on `url` (its own by default). Node's Request refuses some
+ * requests its HTTP parser lets through, with a TypeError as it is built: a
+ * target with credentials (also refused by name, whatever the runtime), or a
+ * URL it cannot parse from an odd Host. Those are the client's, an empty 400
+ * before any work. TRACE, which it cannot carry either, is handed on as
+ * @hono/node-server hands it over, a GET whose method reads TRACE, so each
+ * route answers it as it answers any method it does not serve. Anything else
+ * thrown here is Milton's own and goes on. */
+export function rebuildRequest(
+  request: Request,
+  url = request.url,
+): Request | Response {
+  const trace = request.method === "TRACE";
+  let rebuilt: Request;
+  try {
+    const target = new URL(request.url);
+    if (target.username || target.password)
+      return new Response(null, { status: 400 });
+    // Node requires duplex for a streamed body; the DOM type omits it.
+    const init: RequestInit & { duplex: "half" } = {
+      method: trace ? "GET" : request.method,
+      headers: request.headers,
+      body: request.body,
+      signal: request.signal,
+      duplex: "half",
+    };
+    rebuilt = new Request(url, init);
+  } catch (error) {
+    if (error instanceof TypeError) return new Response(null, { status: 400 });
+    throw error;
+  }
+  if (trace) Object.defineProperty(rebuilt, "method", { get: () => "TRACE" });
+  return rebuilt;
+}

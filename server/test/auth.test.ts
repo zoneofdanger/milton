@@ -2181,7 +2181,7 @@ test("an unexpected error shows a browser page PC LOAD LETTER and answers everyt
   }
 });
 
-test("a client's own mistake (TRACE on the app, a body that breaks off) gets a 4xx before any work and logs nothing; Milton's own socket error still logs", async () => {
+test("a client's own mistake (TRACE on the app, a body that breaks off, a target with credentials) gets a 4xx before any work and logs nothing; Milton's own errors still surface", async () => {
   const { createCloudApp } = await import("../src/cloud-app");
   const { createAdmitApp, createMcpApp } = await import("../src/index");
   const { admitRuntimeConfig } = await import("../src/config");
@@ -2230,64 +2230,86 @@ test("a client's own mistake (TRACE on the app, a body that breaks off) gets a 4
   };
   const json = { "Content-Type": "application/json" };
   const form = { "Content-Type": "application/x-www-form-urlencoded" };
+  // How the request arrives: whole; with a body that breaks off; with a
+  // target carrying credentials, as Bun's Request holds it ("userinfo"); or
+  // as @hono/node-server's request holds it under Node, refusing with a
+  // TypeError when its body is first read ("credentials").
+  type Arrival = "whole" | "broken" | "credentials" | "userinfo";
   type Case = [
     keyof typeof roles,
     string,
     string,
     Record<string, string>,
-    boolean,
+    Arrival,
     number,
     string | null,
     string,
   ];
-  // [role, method, path, headers, body breaks off, status, Allow, body]
+  const arrive = (
+    role: keyof typeof roles,
+    method: string,
+    path: string,
+    headers: Record<string, string>,
+    arrival: Arrival,
+  ) => {
+    const userinfo = arrival === "userinfo" ? "u:p@" : "";
+    const request = new Request(`http://${userinfo}${hosts[role]}${path}`, {
+      method,
+      headers: { Host: hosts[role], ...headers },
+      ...(arrival === "broken" ? { body: brokenBody(), duplex: "half" } : {}),
+      ...(arrival === "credentials" || arrival === "userinfo"
+        ? { body: "{}" }
+        : {}),
+    } as RequestInit);
+    if (arrival === "credentials")
+      Object.defineProperty(request, "body", {
+        get() {
+          throw new TypeError(
+            "Request cannot be constructed from a URL that includes credentials",
+          );
+        },
+      });
+    return roles[role](request);
+  };
+  const admitHeaders = {
+    ...json,
+    Authorization: "Bearer " + clientSettings.admissionSecret,
+  };
+  // [role, method, path, headers, arrival, status, Allow, body]
   const cases: Case[] = [
-    // Node's Request cannot carry TRACE; on the app it escaped as a 500.
-    ...["/tps-report", "/health", "/milton.css", "/no-such-page"].map(
-      (path): Case => [
-        "app",
-        "TRACE",
-        path,
-        {},
-        false,
-        405,
-        "GET, HEAD, POST, OPTIONS",
-        "",
-      ],
-    ),
     // The MCP endpoint keeps its own method answer.
     [
       "mcp",
       "TRACE",
       "/mcp",
       {},
-      false,
+      "whole",
       405,
       "POST, OPTIONS",
       '{"jsonrpc":"2.0","error":{"code":-32000,"message":"Method not allowed."},"id":null}',
     ],
-    // A body that breaks off, on every route that reads one.
+    // A body that breaks off, on every route that reads one, and a target
+    // with credentials on every role.
     ...(
       [
-        ["app", "/", form],
-        ["app", "/assistants/keys", form],
-        ["app", "/billing/webhook", json],
-        ["mcp", "/mcp", json],
-        [
-          "admit",
-          "/internal/auth/admit",
-          {
-            ...json,
-            Authorization: "Bearer " + clientSettings.admissionSecret,
-          },
-        ],
+        ["app", "/", form, "broken"],
+        ["app", "/assistants/keys", form, "broken"],
+        ["app", "/billing/webhook", json, "broken"],
+        ["mcp", "/mcp", json, "broken"],
+        ["admit", "/internal/auth/admit", admitHeaders, "broken"],
+        ["app", "/assistants/keys", form, "credentials"],
+        ["mcp", "/mcp", json, "credentials"],
+        ["admit", "/internal/auth/admit", admitHeaders, "credentials"],
+        ["app", "/assistants/keys", form, "userinfo"],
+        ["mcp", "/mcp", json, "userinfo"],
+        ["admit", "/internal/auth/admit", admitHeaders, "userinfo"],
       ] as const
-    ).map(([role, path, headers]): Case => [
+    ).map(([role, path, headers, arrival]): Case => [
       role,
       "POST",
       path,
       headers,
-      true,
+      arrival,
       400,
       null,
       "",
@@ -2301,26 +2323,42 @@ test("a client's own mistake (TRACE on the app, a body that breaks off) gets a 4
       method,
       path,
       headers,
-      broken,
+      arrival,
       status,
       allow,
       body,
     ] of cases) {
-      const response = await roles[role](
-        new Request(`http://${hosts[role]}${path}`, {
-          method,
-          headers: { Host: hosts[role], ...headers },
-          ...(broken ? { body: brokenBody(), duplex: "half" } : {}),
-        } as RequestInit),
-      );
+      const response = await arrive(role, method, path, headers, arrival);
       expect([
         role,
         method,
         path,
+        arrival,
         response.status,
         response.headers.get("Allow"),
         await response.text(),
-      ]).toEqual([role, method, path, status, allow, body]);
+      ]).toEqual([role, method, path, arrival, status, allow, body]);
+    }
+    // Node's Request cannot carry TRACE either; on the app it escaped as a
+    // 500. Each route now answers it as it answers PUT.
+    for (const path of [
+      "/tps-report",
+      "/health",
+      "/milton.css",
+      "/.well-known/oauth-protected-resource",
+      "/billing/webhook",
+      "/no-such-page",
+    ]) {
+      const [trace, put] = await Promise.all(
+        ["TRACE", "PUT"].map((method) =>
+          arrive("app", method, path, {}, "whole"),
+        ),
+      );
+      expect([path, trace!.status, trace!.headers.get("Allow")]).toEqual([
+        path,
+        put!.status,
+        put!.headers.get("Allow"),
+      ]);
     }
     expect([...errors.mock.calls, ...infos.mock.calls]).toEqual([]);
     // The same socket error from Milton's own side (here a Host read) is no
@@ -2347,6 +2385,19 @@ test("a client's own mistake (TRACE on the app, a body that breaks off) gets a 4
         },
       ],
     );
+    // Only the constructor's TypeError is the client's: anything else thrown
+    // while the request is rebuilt is Milton's and is not turned into a 400.
+    const own = new Request("http://app.example/assistants/keys", {
+      method: "POST",
+      headers: { Host: "app.example", ...form },
+      body: "a=1",
+    });
+    Object.defineProperty(own, "body", {
+      get() {
+        throw new RangeError("Fixture");
+      },
+    });
+    await expect(roles.app(own)).rejects.toThrow(RangeError);
   } finally {
     errors.mockRestore();
     infos.mockRestore();

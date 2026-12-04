@@ -8,7 +8,7 @@ import {
 } from "./handler";
 import { browserPages } from "./auth";
 import { stripeWebhook } from "./billing";
-import { boundRequest } from "./http";
+import { boundRequest, rebuildRequest } from "./http";
 import { logUnexpected } from "./error-log";
 import { unavailablePage } from "./pages";
 import { Hono } from "hono";
@@ -29,7 +29,9 @@ export function createMiltonApp(config: RuntimeConfig, browserOnly = false) {
  * the second check. */
 export function createAdmitApp(config: AdmitConfig) {
   const admission = authAdmission(config);
-  return async (request: Request): Promise<Response> => {
+  return async (received: Request): Promise<Response> => {
+    const request = rebuildRequest(received);
+    if (request instanceof Response) return request;
     if (!ADMISSION_PATHS.includes(new URL(request.url).pathname))
       return new Response(null, {
         status: 404,
@@ -55,7 +57,9 @@ export function createMcpApp(config: McpConfig) {
     const refusal = hostHeaderValidationResponse(request, [
       new URL(config.resource).hostname,
     ]);
-    return refusal ?? app(request);
+    if (refusal) return refusal;
+    const rebuilt = rebuildRequest(request);
+    return rebuilt instanceof Response ? rebuilt : app(rebuilt);
   };
 }
 

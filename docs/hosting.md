@@ -94,9 +94,11 @@ are in [server/README.md](../server/README.md).
 - The load balancer upgrades HTTP to HTTPS with a 308 redirect that keeps the method.
 - A request is refused unless its Host matches that service's canonical host; direct
   `run.app` requests to the app and MCP are refused.
-- The app rewrites each URL to its configured origin, because TLS ends upstream. It
-  answers TRACE, which Node's `Request` cannot carry, with a 405 and
-  `Allow: GET, HEAD, POST, OPTIONS`.
+- The app rewrites each URL to its configured origin, because TLS ends upstream. Each
+  service rebuilds the request in one place before any work; a request Node's `Request`
+  refuses there (a target with credentials, a URL it cannot parse) gets an empty 400.
+  TRACE, which it cannot carry either, gets what the route answers any method it does
+  not serve.
 - Bodies over 256 KiB get a 413 before parsing, auth or database work; the Stripe
   webhook keeps its own bound, also 256 KiB. A body that breaks off (the client hung
   up, sent malformed framing or ran out of time) gets an empty 400 at the same point,

@@ -6700,14 +6700,53 @@ try {
       ];
       const seen: string[] = [];
       try {
-        const trace = await send(
-          config.appOrigin,
-          ["TRACE /tps-report HTTP/1.1", "Connection: close"],
-          "",
-          "none",
-        );
-        seen.push(status(trace));
-        assert.match(trace, /\r\nallow: GET, HEAD, POST, OPTIONS\r\n/i);
+        // TRACE gets what each route answers any method it does not serve:
+        // the same status and Allow as PUT.
+        const answer = (head: string) =>
+          `${status(head)} allow=${/\r\nallow: ([^\r]*)/i.exec(head)?.[1] ?? "none"}`;
+        for (const path of [
+          "/tps-report",
+          "/health",
+          "/milton.css",
+          "/.well-known/oauth-protected-resource",
+          "/billing/webhook",
+          "/no-such-page",
+        ]) {
+          const asked = (method: string) =>
+            send(
+              config.appOrigin,
+              [
+                `${method} ${path} HTTP/1.1`,
+                "Content-Length: 0",
+                "Connection: close",
+              ],
+              "",
+              "none",
+            ).then(answer);
+          assert.equal(
+            await asked("TRACE"),
+            await asked("PUT"),
+            `TRACE ${path}`,
+          );
+        }
+        // A request target with credentials: Node's Request refuses the URL,
+        // as it refuses TRACE, so it is the client's 400 on every role.
+        for (const [origin, path, headers] of posts)
+          seen.push(
+            status(
+              await send(
+                origin,
+                [
+                  `POST ${new URL(origin).protocol}//u:p@${new URL(origin).host}${path} HTTP/1.1`,
+                  ...headers,
+                  "Content-Length: 2",
+                  "Connection: close",
+                ],
+                "{}",
+                "none",
+              ),
+            ),
+          );
         for (const [origin, path, headers] of posts) {
           const post = [`POST ${path} HTTP/1.1`, ...headers];
           const declared = [...post, "Content-Length: 1000"];
@@ -6725,13 +6764,13 @@ try {
       }
       assert.deepEqual(
         seen,
-        ["405", ...Array(3).fill(["none", "400", "400"]).flat()],
-        "TRACE is a 405; a broken body gets a 400 or no answer",
+        ["400", "400", "400", ...Array(3).fill(["none", "400", "400"]).flat()],
+        "a target with credentials is a 400; a broken body gets a 400 or no answer",
       );
       assert.deepEqual(logged, [], "a client's mistake logs nothing");
     }
     pass(
-      "over real HTTP under Node, TRACE on the app is a 405 with Allow, and a body that breaks off (a reset, a close mid-body, a malformed chunk) on the app, MCP and admit gets a 400 or no answer and logs nothing",
+      "over real HTTP under Node, TRACE on the app gets each route's answer to PUT, a request target with credentials gets a 400 on the app, MCP and admit, and a body that breaks off (a reset, a close mid-body, a malformed chunk) on each gets a 400 or no answer; nothing is logged",
     );
   }
   console.log(

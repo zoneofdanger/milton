@@ -21,10 +21,10 @@
     "@modelcontextprotocol/server": "2.4.0",
     "drizzle-orm": "0.45.4",
     "hono": "4.13.23",
-    "jose": "6.2.15",
+    "jose": "6.2.19",
     "stripe": "23.1.0",
     "zod": "4.6.7",
-    "openid-client": "6.8.9",
+    "openid-client": "6.9.1",
     "pg": "8.23.1"
   },
   "devDependencies": {

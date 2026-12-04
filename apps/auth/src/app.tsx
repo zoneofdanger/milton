@@ -5,7 +5,7 @@ import { getConnInfo } from "@hono/node-server/conninfo";
 import { serveStatic } from "@hono/node-server/serve-static";
 import { staticAssets } from "@milton/theme/assets";
 import type { AuthService } from "./provider.ts";
-import { AUTH_ORIGIN } from "./config.ts";
+import { AUTH_ORIGIN, safeError } from "./config.ts";
 import {
   boundedBody,
   guardRequest,
@@ -427,8 +427,25 @@ export function createApp(
     );
     return new Response(null, { status: 303, headers: redirectHeaders });
   });
-  app.onError((_error, c) =>
-    c.html(
+  app.onError((error, c) => {
+    // One line for a failure that is Milton's (the database, native), with
+    // the route's pattern from the table above, never the URL. None for the
+    // client's own mistake (a body too large or not UTF-8), a destination
+    // refused as unsafe, or a session lookup auth.handler refused or has
+    // already logged.
+    const notMilton =
+      error.message === "body_limit" ||
+      error.message === "unsafe_native_destination" ||
+      error.message === "native_session_unavailable" ||
+      (error instanceof TypeError &&
+        "code" in error &&
+        error.code === "ERR_ENCODING_INVALID_ENCODED_DATA");
+    if (!notMilton)
+      console.error("auth_request", {
+        ...safeError(error),
+        where: c.req.routePath,
+      });
+    return c.html(
       <Page title="Please try again">
         <p>
           Milton could not complete this request. Start a new sign-in or request
@@ -437,8 +454,8 @@ export function createApp(
         <a href="/login">Sign in</a>
       </Page>,
       503,
-    ),
-  );
+    );
+  });
   app.notFound((c) =>
     c.html(
       <Page title="Page not found">

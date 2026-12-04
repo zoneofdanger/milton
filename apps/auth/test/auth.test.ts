@@ -470,6 +470,78 @@ test("the security page's session lookup takes each client's own network bucket"
   expect(decisions).toEqual([true, false, true]);
 });
 
+test("a page or form that fails on Milton's side logs one auth_request line with its route; a client's own mistake and a refused lookup log none", async () => {
+  const { rmSync } = await import("node:fs");
+  const { createApp } = await import("../src/app.tsx");
+  const assets = await versionedAssets();
+  let session = 200;
+  const app = createApp(
+    {
+      pool: {
+        query: async () => {
+          throw Object.assign(
+            new Error("connect ECONNREFUSED canary-host-3307.invalid:6543"),
+            { code: "ECONNREFUSED" },
+          );
+        },
+      },
+      handler: async (request: Request) =>
+        request.url.endsWith("/oauth2/consent")
+          ? Response.json({ url: "javascript:alert(1)" })
+          : session === 200
+            ? Response.json({
+                user: {
+                  id: "u",
+                  email: "person@example.com",
+                  emailVerified: true,
+                },
+                session: { id: "s", createdAt: new Date().toISOString() },
+              })
+            : Response.json({ error: "fictional" }, { status: session }),
+    } as unknown as import("../src/provider.ts").AuthService,
+    assets,
+  );
+  rmSync(assets, { recursive: true, force: true });
+  const logged = spyOn(console, "error").mockImplementation(() => {});
+  const form = (action: string, body: BodyInit) =>
+    app.request("https://auth.meetmilton.com/form/" + action, {
+      method: "POST",
+      headers: {
+        origin: "https://auth.meetmilton.com",
+        "content-type": "application/x-www-form-urlencoded",
+      },
+      body,
+    });
+  try {
+    const line = (where: string) => [
+      "auth_request",
+      { class: "Error", code: "ECONNREFUSED", where },
+    ];
+    expect(
+      (await app.request("https://auth.meetmilton.com/security")).status,
+    ).toBe(503);
+    expect((await form("revoke", "sessionId=fictional")).status).toBe(503);
+    expect(logged.mock.calls).toEqual([
+      line("/security"),
+      line("/form/:action"),
+    ]);
+    logged.mockClear();
+    // Not Milton's failure: a body that is not UTF-8, a destination refused as
+    // unsafe, and a session lookup auth.handler refused or has already logged.
+    expect((await form("signup", new Uint8Array([0xff]))).status).toBe(503);
+    expect((await form("consent", "accept=true")).status).toBe(503);
+    for (const status of [429, 503]) {
+      session = status;
+      expect(
+        (await app.request("https://auth.meetmilton.com/security")).status,
+      ).toBe(503);
+    }
+    expect(logged.mock.calls).toEqual([]);
+  } finally {
+    logged.mockRestore();
+  }
+});
+
 test("a refused password form stays on its page, keeping email and reset token, never the password", async () => {
   const { rmSync } = await import("node:fs");
   const { createApp } = await import("../src/app.tsx");

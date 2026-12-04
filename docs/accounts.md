@@ -122,10 +122,10 @@ The app never handles passwords or native cookies.
   inconsistent inventory refuses without partial privilege loss.
 - Native UserInfo answers only while the token's binding is live, the same
   `binding_status` check MCP and the app make on every call. After the rate gate the
-  wrapper checks a JWT's signature against the service's own keys (read through native's
-  JWKS route and cached as MCP caches them: 10 minutes, and an unknown key ID reloads them
-  at most every 30 s), then reads its binding, subject, client (`azp`), scopes,
-  incarnation and generation; native checks the rest. An opaque token is looked up by its
+  wrapper checks a JWT's EdDSA signature against the service's own keys (read through
+  native's JWKS route and kept 10 minutes, as MCP keeps them; an unknown key ID reloads
+  them at most once a second, so a new key is accepted at once), then reads its binding,
+  subject, client (`azp`), scopes, incarnation and generation; native checks the rest. An opaque token is looked up by its
   stored hash. A bad signature, or a missing, revoked or superseded binding, gets 401
   `invalid_token` with no claims and native is not called; a database failure, or keys
   that cannot be read, is 503. So a disconnect or a begun deletion ends an AI token's

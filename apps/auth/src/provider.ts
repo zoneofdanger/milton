@@ -27,6 +27,7 @@ import {
   createRemoteJWKSet,
   customFetch,
   decodeJwt,
+  errors,
 } from "jose";
 import { z } from "zod";
 import {
@@ -259,11 +260,12 @@ export function createProvider(
     };
   }
   // The service's own signing keys, read through native's JWKS route and
-  // cached as MCP caches them (server/src/token.ts): kept 10 minutes, and a
-  // key ID not in the cache reloads them at most once every 30 s.
+  // kept 10 minutes, as MCP keeps them (server/src/token.ts). A key ID not in
+  // the cache reloads them at most once a second, so a new key is accepted
+  // at once; the read is in-process, one key-table read.
   const signingKeys = createRemoteJWKSet(new URL(ISSUER + "/jwks"), {
     cacheMaxAge: 600000,
-    cooldownDuration: 30000,
+    cooldownDuration: 1000,
     timeoutDuration: 5000,
     [customFetch]: (url: string, init: RequestInit) =>
       new Promise<Response>((resolve, reject) => {
@@ -287,6 +289,17 @@ export function createProvider(
           .then(resolve, reject);
       }),
   });
+  // jose's refusals of a token, as MCP lists them; any other failure is the
+  // keys', not the token's.
+  const tokenRefusals = new Set([
+    "ERR_JWT_INVALID",
+    "ERR_JWS_INVALID",
+    "ERR_JWS_SIGNATURE_VERIFICATION_FAILED",
+    "ERR_JOSE_ALG_NOT_ALLOWED",
+    "ERR_JOSE_NOT_SUPPORTED",
+    "ERR_JWKS_NO_MATCHING_KEY",
+    "ERR_JWKS_MULTIPLE_MATCHING_KEYS",
+  ]);
   // UserInfo answers only while the token's binding is live, the check MCP
   // and the app make on every call: native checks a JWT's signature and
   // session, never its binding. A JWT's signature is checked here first, so
@@ -299,13 +312,14 @@ export function createProvider(
   async function liveBinding(token: string | undefined, stored: string) {
     if (!token) return false;
     if (token.split(".").length === 3) {
-      if (!signingKeys.fresh) await signingKeys.reload();
       let c: Record<string, unknown>;
       try {
-        await compactVerify(token, signingKeys);
+        await compactVerify(token, signingKeys, { algorithms: ["EdDSA"] });
         c = decodeJwt(token);
-      } catch {
-        return false;
+      } catch (error) {
+        if (error instanceof errors.JOSEError && tokenRefusals.has(error.code))
+          return false;
+        throw error;
       }
       const text = (v: unknown) => (typeof v === "string" && v ? v : null);
       const [binding, subject, client, scope, incarnation, generation] = [

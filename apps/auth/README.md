@@ -35,6 +35,8 @@ Issuer `https://auth.meetmilton.com/api/auth`.
 | End session / confirm | `/oauth2/end-session`, `/oauth2/end-session/confirm` |
 | Public DCR            | `/oauth2/register`                                   |
 
+Both discovery documents are also served at their RFC 8414 path-insertion URLs ([accounts](../../docs/accounts.md#the-auth-service)).
+
 The one first-party app client's contract (grant, scopes, callback and logout return) and the app session, native SSO and fresh-proof rules are in [accounts](../../docs/accounts.md#app-sessions).
 
 AIs get only `https://mcp.meetmilton.com/mcp`. Access tokens are native EdDSA `at+jwt`, one-hour expiry; native rotating refresh tokens have a 30-day reference ceiling and zero replay grace. Read requires `milton:read`; write additionally requires `milton:write`. Refresh cannot widen the original binding. UserInfo answers only while the token's binding is live ([accounts](../../docs/accounts.md#the-auth-service)). The consent form offers Read only or Read and write and explains that a writing AI saves a memo when the person accepts a final and forgets one when they ask. Scope does not prove conversation approval.

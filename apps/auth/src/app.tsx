@@ -5,7 +5,7 @@ import { getConnInfo } from "@hono/node-server/conninfo";
 import { serveStatic } from "@hono/node-server/serve-static";
 import { staticAssets } from "@milton/theme/assets";
 import type { AuthService } from "./provider.ts";
-import { AUTH_ORIGIN } from "./config.ts";
+import { AUTH_ORIGIN, ISSUER } from "./config.ts";
 import {
   boundedBody,
   guardRequest,
@@ -113,6 +113,24 @@ export function createApp(
       return navigate(c, response, destination);
     return response;
   });
+  // RFC 8414 §3.1: an issuer with a path also has its metadata where the
+  // well-known prefix goes before that path, the first URLs MCP clients try.
+  // Each is the issuer-relative document itself, through the same handler,
+  // so its bytes, headers and request rules are that document's.
+  for (const name of ["oauth-authorization-server", "openid-configuration"])
+    app.all(`/.well-known/${name}/api/auth`, (c) =>
+      auth.handler(
+        new Request(
+          `${ISSUER}/.well-known/${name}${new URL(c.req.url).search}`,
+          {
+            method: c.req.method,
+            headers: c.req.raw.headers,
+            signal: c.req.raw.signal,
+          },
+        ),
+        peer(c),
+      ),
+    );
   const oauthQuery = (q: URLSearchParams) =>
     q.has("sig") && q.has("client_id") ? q.toString() : "";
   const notice = (value: string | undefined) =>

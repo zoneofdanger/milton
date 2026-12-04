@@ -127,6 +127,14 @@ The app never handles passwords or native cookies.
   stored hash. A missing, revoked or superseded binding gets 401 `invalid_token` with no
   claims and native is not called; a database failure is 503. So a disconnect or a begun
   deletion ends an AI token's UserInfo at once rather than at its expiry.
+- The issuer's metadata is served at its issuer-relative URLs
+  (`/api/auth/.well-known/openid-configuration` and `…/oauth-authorization-server`)
+  and at the RFC 8414 §3.1 path-insertion URLs
+  `/.well-known/oauth-authorization-server/api/auth` and
+  `/.well-known/openid-configuration/api/auth`, the first two an MCP client tries for
+  an issuer with a path. All four give the same document, issuer
+  `https://auth.meetmilton.com/api/auth`, with the same headers and request rules (a
+  foreign or `null` Origin is 403, any method but GET is refused).
 - Public dynamic registration (`/oauth2/register`) treats a client that leaves out
   `application_type`, as MCP clients written before the 2026-07-28 revision do, as
   native when any of its redirects is `http` on `localhost`, `127.0.0.1` or `[::1]` or

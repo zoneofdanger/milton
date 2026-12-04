@@ -30,30 +30,31 @@ import cast from "../data/milton-demo.cast?url";
       <a href="/setup">Set up Milton in your AI →</a>
     </p>
   </div>
+  {/* Deferred so it doesn't hold up the first paint; the module script below
+       still runs after it, in document order, once the page is parsed. */}
+  <script is:inline defer src={playerScript}></script>
+  <script>
+    type Player = {
+      create(src: string, element: HTMLElement, options: object): unknown;
+    };
+    const element = document.getElementById("demo-player");
+    const player = (window as unknown as { AsciinemaPlayer?: Player })
+      .AsciinemaPlayer;
+    if (element?.dataset.cast && player)
+      player.create(element.dataset.cast, element, {
+        cols: 100,
+        rows: 30,
+        // The published speed and idle limit, docs/demo.md.
+        speed: 1.5,
+        idleTimeLimit: 1,
+        fit: "width",
+        theme: "asciinema",
+        preload: true,
+        // The first card, "# Day 1", until the viewer presses play.
+        poster: "npt:0:1",
+      });
+  </script>
 </SiteLayout>
-
-<script is:inline src={playerScript}></script>
-<script>
-  type Player = {
-    create(src: string, element: HTMLElement, options: object): unknown;
-  };
-  const element = document.getElementById("demo-player");
-  const player = (window as unknown as { AsciinemaPlayer?: Player })
-    .AsciinemaPlayer;
-  if (element?.dataset.cast && player)
-    player.create(element.dataset.cast, element, {
-      cols: 100,
-      rows: 30,
-      // The published speed and idle limit, docs/demo.md.
-      speed: 1.5,
-      idleTimeLimit: 1,
-      fit: "width",
-      theme: "asciinema",
-      preload: true,
-      // The first card, "# Day 1", until the viewer presses play.
-      poster: "npt:0:1",
-    });
-</script>
 
 <style>
   .demo {

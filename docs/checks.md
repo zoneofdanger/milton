@@ -25,6 +25,8 @@ What to run before handing work back is in [agents/working](agents/working.md).
   migration guards, the concept docs check, types, tests, formatting, the site upload
   build, and both integration suites (the server's auth rehearsal and the `apps/auth`
   suite) on PostgreSQL 18 under Node 26. It holds no secrets and does not deploy.
+- Each action it uses is pinned to a full commit SHA, with its release tag in a
+  trailing comment, so a moved tag cannot change what CI runs.
 - `bun run build:site-upload` (`scripts/check-site-upload.sh`) builds the site from
   exactly the files `.vercelignore` keeps ([site](site.md)), so an import from outside
   that set fails in CI instead of in production.

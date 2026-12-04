@@ -7,9 +7,15 @@ import {
   withMcpCors,
   type McpConfig,
 } from "./handler";
+import { mcpUnavailable } from "./handler";
 import { browserPages } from "./auth";
 import { stripeWebhook } from "./billing";
-import { boundRequest } from "./http";
+import {
+  boundRequest,
+  emptyUnavailable,
+  loggedFront,
+  rebuildRequest,
+} from "./http";
 import { logUnexpected } from "./error-log";
 import { unavailablePage } from "./pages";
 import { Hono } from "hono";
@@ -30,34 +36,51 @@ export function createMiltonApp(config: RuntimeConfig, browserOnly = false) {
  * the second check. */
 export function createAdmitApp(config: AdmitConfig) {
   const admission = authAdmission(config);
-  return async (request: Request): Promise<Response> => {
+  return loggedFront(async (received) => {
+    const request = rebuildRequest(received);
+    if (request instanceof Response) return request;
     if (!ADMISSION_PATHS.includes(new URL(request.url).pathname))
       return new Response(null, {
         status: 404,
         headers: { "Cache-Control": "no-store" },
       });
-    try {
-      return await admission(request);
-    } catch (error) {
-      logUnexpected("http", error);
-      return new Response(null, {
-        status: 503,
-        headers: { "Cache-Control": "no-store" },
-      });
-    }
-  };
+    return await admission(request);
+  }, emptyUnavailable);
 }
 
 export function createMcpApp(config: McpConfig) {
   const app = createHttpApp(config);
-  return async (request: Request) => {
+  return loggedFront(async (request) => {
     // The load balancer preserves the canonical Host; run.app and app hosts
     // must not provide an alternate authenticated MCP endpoint.
     const refusal = hostHeaderValidationResponse(request, [
       new URL(config.resource).hostname,
     ]);
-    return refusal ?? app(request);
-  };
+    if (refusal) return refusal;
+    const rebuilt = rebuildRequest(request);
+    return rebuilt instanceof Response ? rebuilt : app(rebuilt);
+  }, mcpUnavailable);
+}
+
+/** The app's 503 for an error of Milton's own: the page for a browser asking
+ * for one, JSON otherwise. It never throws: if it cannot be built (it reads the
+ * request that failed), the error is already logged and the 503 is empty. */
+export function serverUnavailable(request: Request) {
+  try {
+    if (isPageRequest(request)) return unavailablePage();
+    return Response.json(
+      {
+        error: "server_unavailable",
+        message: "Milton is unavailable. Try again.",
+      },
+      {
+        status: 503,
+        headers: { "Cache-Control": "no-store" },
+      },
+    );
+  } catch {
+    return emptyUnavailable();
+  }
 }
 
 // A browser asking for a page: GET or HEAD, Accept lists text/html, and not
@@ -86,17 +109,7 @@ function createHttpApp(
   const app = new Hono();
   app.onError((error, context) => {
     logUnexpected("http", error);
-    if (isPageRequest(context.req.raw)) return unavailablePage();
-    return Response.json(
-      {
-        error: "server_unavailable",
-        message: "Milton is unavailable. Try again.",
-      },
-      {
-        status: 503,
-        headers: { "Cache-Control": "no-store" },
-      },
-    );
+    return serverUnavailable(context.req.raw);
   });
   // MCP owns its protocol, body bounds and bearer authentication.
   app.all("/mcp", (context) =>

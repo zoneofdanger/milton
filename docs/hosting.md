@@ -115,9 +115,18 @@ are in [server/README.md](../server/README.md).
 - The load balancer upgrades HTTP to HTTPS with a 308 redirect that keeps the method.
 - A request is refused unless its Host matches that service's canonical host; direct
   `run.app` requests to the app and MCP are refused.
-- The app rewrites each URL to its configured origin, because TLS ends upstream.
+- The app rewrites each URL to its configured origin, because TLS ends upstream. Each
+  service rebuilds the request before any other work (on the app and MCP, right after
+  the Host check): a target with credentials, which Node's `Request` refuses, or one
+  that is not a URL gets an empty 400. TRACE, which it cannot carry either, gets what
+  the route answers any method it does not serve.
+- An error thrown in a service's front, before its routes answer, is logged as an
+  unexpected error and gets that service's 503, never an unlogged 500.
 - Bodies over 256 KiB get a 413 before parsing, auth or database work; the Stripe
-  webhook keeps its own bound, also 256 KiB.
+  webhook keeps its own bound, also 256 KiB. A body that breaks off (the client hung
+  up, sent malformed framing or ran out of time, which Node reports as `ECONNRESET`)
+  is not logged: Node has already answered with its own 400 or closed the connection.
+  Any other failed read is logged as an unexpected error.
 - `/mcp` goes to the MCP handler on the MCP service ([mcp](mcp.md)) and returns 404 on
   the app.
 - `GET /health` returns ok.

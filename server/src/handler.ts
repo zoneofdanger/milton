@@ -1,3 +1,5 @@
+import { logUnexpected } from "./error-log";
+import { emptyUnavailable } from "./http";
 import {
   createMcpHandler,
   hostHeaderValidationResponse,
@@ -257,7 +259,10 @@ export function createMiltonHandler(
     };
     try {
       const bounded = await boundRequest(request);
-      // boundRequest's only refusal; MCP's body adds the code and next step.
+      // A body that broke off gets boundRequest's 400 as it is.
+      if (bounded instanceof Response && bounded.status === 400)
+        return withMcpCors(bounded);
+      // boundRequest's other refusal, 413; MCP's body adds the code and next step.
       if (bounded instanceof Response)
         return withMcpCors(
           Response.json(withNext({ error: "request_too_large" }), {
@@ -413,15 +418,27 @@ export function createMiltonHandler(
           ),
         );
       }
-      return withMcpCors(
-        Response.json(
-          withNext({
-            error: "server_unavailable",
-            message: "Milton is unavailable. Try again.",
-          }),
-          { status: 503 },
-        ),
-      );
+      logUnexpected("http", error);
+      return mcpUnavailable();
     }
   };
+}
+
+/** MCP's 503 for an error of Milton's own, with its code and next step. It
+ * never throws: if it cannot be built, the error is already logged and the 503
+ * is empty. */
+export function mcpUnavailable() {
+  try {
+    return withMcpCors(
+      Response.json(
+        withNext({
+          error: "server_unavailable",
+          message: "Milton is unavailable. Try again.",
+        }),
+        { status: 503 },
+      ),
+    );
+  } catch {
+    return emptyUnavailable();
+  }
 }

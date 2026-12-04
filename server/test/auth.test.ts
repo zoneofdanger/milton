@@ -2851,6 +2851,526 @@ test("an unexpected error shows a browser page PC LOAD LETTER and answers everyt
   }
 });
 
+/** The three services' fronts, as Cloud Run serves them. */
+async function serviceFronts() {
+  const { createCloudApp } = await import("../src/cloud-app");
+  const { createAdmitApp, createMcpApp } = await import("../src/index");
+  const { admitRuntimeConfig } = await import("../src/config");
+  const config = {
+    issuer,
+    resource: "https://mcp.example/mcp",
+    appOrigin: "https://app.example",
+    ...clientSettings,
+    billing: {
+      secretKey: "rk_test_fixtureNotAKey",
+      webhookSecret: "whsec_fixtureNotASecret",
+      priceId: "price_fixture",
+    },
+  };
+  const roles = {
+    app: createCloudApp(config),
+    mcp: createMcpApp(config),
+    admit: createAdmitApp(
+      admitRuntimeConfig({
+        NODE_ENV: "production",
+        AUTH_ISSUER: issuer,
+        AUTH_ADMISSION_SECRET: clientSettings.admissionSecret,
+        MILTON_TRIAL_FINGERPRINT_KEY: clientSettings.trialFingerprintKey,
+      }),
+    ),
+  };
+  const hosts = {
+    app: "app.example",
+    mcp: "mcp.example",
+    admit: "milton-admit.example.run.app",
+  };
+  return { roles, hosts };
+}
+
+test("a client's own mistake (TRACE on the app, a body that breaks off, a target with credentials) gets a 4xx before any work and logs nothing", async () => {
+  const { roles, hosts } = await serviceFronts();
+  // A body that breaks off as a client hanging up does: Node's request stream
+  // errors with ECONNRESET after the first chunk.
+  const brokenBody = () => {
+    let sent = false;
+    return new ReadableStream<Uint8Array>({
+      pull(controller) {
+        if (sent)
+          controller.error(
+            Object.assign(new Error("aborted"), { code: "ECONNRESET" }),
+          );
+        else controller.enqueue(new TextEncoder().encode('{"a":'));
+        sent = true;
+      },
+    });
+  };
+  const json = { "Content-Type": "application/json" };
+  const form = { "Content-Type": "application/x-www-form-urlencoded" };
+  // How the request arrives: whole; with a body that breaks off; or with a
+  // target carrying credentials, as Bun's Request holds it ("userinfo") or as
+  // @hono/node-server's request holds it under Node, whose body getter then
+  // throws Node's TypeError ("credentials").
+  type Arrival = "whole" | "broken" | "credentials" | "userinfo";
+  type Case = [
+    keyof typeof roles,
+    string,
+    string,
+    Record<string, string>,
+    Arrival,
+    number,
+    string | null,
+    string,
+  ];
+  const arrive = (
+    role: keyof typeof roles,
+    method: string,
+    path: string,
+    headers: Record<string, string>,
+    arrival: Arrival,
+  ) => {
+    const userinfo = arrival === "whole" || arrival === "broken" ? "" : "u:p@";
+    const request = new Request(`http://${userinfo}${hosts[role]}${path}`, {
+      method,
+      headers: { Host: hosts[role], ...headers },
+      ...(arrival === "broken" ? { body: brokenBody(), duplex: "half" } : {}),
+      ...((arrival === "credentials" || arrival === "userinfo") &&
+      method !== "GET"
+        ? { body: "{}" }
+        : {}),
+    } as RequestInit);
+    if (arrival === "credentials")
+      Object.defineProperty(request, "body", {
+        get() {
+          throw new TypeError(
+            "Request cannot be constructed from a URL that includes credentials",
+          );
+        },
+      });
+    return roles[role](request);
+  };
+  const admitHeaders = {
+    ...json,
+    Authorization: "Bearer " + clientSettings.admissionSecret,
+  };
+  // [role, method, path, headers, arrival, status, Allow, body]
+  const cases: Case[] = [
+    // The MCP endpoint keeps its own method answer.
+    [
+      "mcp",
+      "TRACE",
+      "/mcp",
+      {},
+      "whole",
+      405,
+      "POST, OPTIONS",
+      '{"jsonrpc":"2.0","error":{"code":-32000,"message":"Method not allowed."},"id":null}',
+    ],
+    // A body that breaks off, on every route that reads one, and a target
+    // with credentials on every role.
+    ...(
+      [
+        ["app", "/", form, "broken"],
+        ["app", "/assistants/keys", form, "broken"],
+        ["app", "/billing/webhook", json, "broken"],
+        ["mcp", "/mcp", json, "broken"],
+        ["admit", "/internal/auth/admit", admitHeaders, "broken"],
+        ["app", "/assistants/keys", form, "credentials"],
+        ["mcp", "/mcp", json, "credentials"],
+        ["admit", "/internal/auth/admit", admitHeaders, "credentials"],
+        ["app", "/assistants/keys", form, "userinfo"],
+        ["mcp", "/mcp", json, "userinfo"],
+        ["admit", "/internal/auth/admit", admitHeaders, "userinfo"],
+      ] as const
+    ).map(([role, path, headers, arrival]): Case => [
+      role,
+      "POST",
+      path,
+      headers,
+      arrival,
+      400,
+      null,
+      "",
+    ]),
+    // The check is each service's first step, ahead of a static asset, a
+    // route outside /mcp and admission's own path check.
+    ...(
+      [
+        ["app", "/milton.css"],
+        ["mcp", "/health"],
+        ["admit", "/no-such-path"],
+      ] as const
+    ).flatMap(([role, path]) =>
+      (["userinfo", "credentials"] as const).map((arrival): Case => [
+        role,
+        "GET",
+        path,
+        {},
+        arrival,
+        400,
+        null,
+        "",
+      ]),
+    ),
+  ];
+  const errors = spyOn(console, "error").mockImplementation(() => {});
+  const infos = spyOn(console, "info").mockImplementation(() => {});
+  try {
+    for (const [
+      role,
+      method,
+      path,
+      headers,
+      arrival,
+      status,
+      allow,
+      body,
+    ] of cases) {
+      const response = await arrive(role, method, path, headers, arrival);
+      expect([
+        role,
+        method,
+        path,
+        arrival,
+        response.status,
+        response.headers.get("Allow"),
+        await response.text(),
+      ]).toEqual([role, method, path, arrival, status, allow, body]);
+    }
+    // Node's Request cannot carry TRACE either; on the app it escaped as a
+    // 500. Each route now answers it as it answers PUT.
+    for (const path of [
+      "/tps-report",
+      "/health",
+      "/milton.css",
+      "/.well-known/oauth-protected-resource",
+      "/billing/webhook",
+      "/no-such-page",
+    ]) {
+      const [trace, put] = await Promise.all(
+        ["TRACE", "PUT"].map((method) =>
+          arrive("app", method, path, {}, "whole"),
+        ),
+      );
+      expect([path, trace!.status, trace!.headers.get("Allow")]).toEqual([
+        path,
+        put!.status,
+        put!.headers.get("Allow"),
+      ]);
+    }
+    expect([...errors.mock.calls, ...infos.mock.calls]).toEqual([]);
+    // The same socket error from Milton's own side (here a Host read) is no
+    // client's mistake: a 503, logged by class and code.
+    const failing = new Request(appOrigin + "/tps-report", {
+      method: "POST",
+      headers: form,
+      body: "a=1",
+    });
+    const get = failing.headers.get.bind(failing.headers);
+    failing.headers.get = (name) => {
+      if (name.toLowerCase() === "host")
+        throw Object.assign(new Error("Fixture"), { code: "ECONNRESET" });
+      return get(name);
+    };
+    expect((await appFor({})(failing)).status).toBe(503);
+    expect(errors.mock.calls.map(([line]) => JSON.parse(String(line)))).toEqual(
+      [
+        {
+          event: "unexpected_error",
+          where: "http",
+          class: "Error",
+          code: "ECONNRESET",
+        },
+      ],
+    );
+  } finally {
+    errors.mockRestore();
+    infos.mockRestore();
+  }
+});
+
+test("Milton's own error in front of the routes (a body locked before the rebuild, a failing getter, a failed body read, a throw right after the rebuild) is a logged 503 on every service, never a silent 400 or an unlogged 500", async () => {
+  const http = await import("../src/http");
+  const { roles, hosts } = await serviceFronts();
+  const paths = {
+    app: "/assistants/keys",
+    mcp: "/mcp",
+    admit: "/internal/auth/admit",
+  };
+  type Role = keyof typeof roles;
+  const roles3 = ["app", "mcp", "admit"] as const;
+  const post = (role: Role) =>
+    new Request(`http://${hosts[role]}${paths[role]}`, {
+      method: "POST",
+      headers: {
+        Host: hosts[role],
+        "Content-Type": "application/json",
+        Authorization: "Bearer " + clientSettings.admissionSecret,
+      },
+      body: "{}",
+    });
+  const throwing = (property: "url" | "body", error: Error) => (role: Role) => {
+    const request = post(role);
+    Object.defineProperty(request, property, {
+      get() {
+        throw error;
+      },
+    });
+    return request;
+  };
+  // [fault, the class logged, the request that carries it]
+  const faults: [string, string, (role: Role) => Request][] = [
+    // A later change that reads the body first, such as a middleware.
+    [
+      "body locked before the rebuild",
+      "TypeError",
+      (role) => {
+        const request = post(role);
+        request.body!.getReader();
+        return request;
+      },
+    ],
+    // Reading the request fails in Milton. Only a TypeError from parsing the
+    // client's target is the client's; one from a getter is not.
+    [
+      "url getter, RangeError",
+      "RangeError",
+      throwing("url", new RangeError("Fixture")),
+    ],
+    [
+      "url getter, TypeError",
+      "TypeError",
+      throwing("url", new TypeError("Fixture")),
+    ],
+    [
+      "body getter, RangeError",
+      "RangeError",
+      throwing("body", new RangeError("Fixture")),
+    ],
+    [
+      "body getter, TypeError",
+      "TypeError",
+      throwing("body", new TypeError("Fixture")),
+    ],
+    // A body read that fails other than by the client hanging up.
+    [
+      "failed body read",
+      "Error",
+      (role) => {
+        let sent = false;
+        return new Request(post(role), {
+          body: new ReadableStream<Uint8Array>({
+            pull(controller) {
+              if (sent)
+                controller.error(
+                  Object.assign(new Error("Premature close"), {
+                    code: "ERR_STREAM_PREMATURE_CLOSE",
+                  }),
+                );
+              else controller.enqueue(new TextEncoder().encode("{"));
+              sent = true;
+            },
+          }),
+          duplex: "half",
+        } as RequestInit);
+      },
+    ],
+  ];
+  // Each service's own 503. The app's is empty when it cannot read the URL of
+  // the request that failed, to choose its page or JSON.
+  const appJson =
+    '{"error":"server_unavailable","message":"Milton is unavailable. Try again."}';
+  const mcpJson =
+    '{"error":"server_unavailable","message":"Milton is unavailable. Try again.","code":"server_unavailable","next":{"action":"retry","text":"Retry once with exactly the same arguments (a save keeps its request_id). If it fails again, tell the person Milton is unavailable and nothing is confirmed."}}';
+  const body = (role: Role, fault: string) =>
+    role === "admit"
+      ? ""
+      : role === "mcp"
+        ? mcpJson
+        : fault.startsWith("url getter")
+          ? ""
+          : appJson;
+  const errors = spyOn(console, "error").mockImplementation(() => {});
+  const infos = spyOn(console, "info").mockImplementation(() => {});
+  const rebuild = http.rebuildRequest;
+  const after = spyOn(http, "rebuildRequest");
+  try {
+    const seen: unknown[] = [];
+    const answer = async (role: Role, fault: string, request: Request) => {
+      errors.mockClear();
+      const response = await roles[role](request).catch(() => null);
+      seen.push([
+        role,
+        fault,
+        response?.status ?? "threw",
+        errors.mock.calls.map(([line]) => JSON.parse(String(line)).class),
+        await response?.text(),
+      ]);
+    };
+    for (const [fault, , make] of faults)
+      for (const role of roles3) await answer(role, fault, make(role));
+    // A TypeError of Milton's own, thrown right after the rebuild succeeds.
+    after.mockImplementation((...args) => {
+      const rebuilt = rebuild(...args);
+      if (rebuilt instanceof Request) throw new TypeError("Fixture");
+      return rebuilt;
+    });
+    for (const role of roles3)
+      await answer(role, "after the rebuild", post(role));
+    expect(seen).toEqual(
+      [...faults, ["after the rebuild", "TypeError"] as const].flatMap(
+        ([fault, logged]) =>
+          roles3.map((role) => [role, fault, 503, [logged], body(role, fault)]),
+      ),
+    );
+  } finally {
+    after.mockRestore();
+    errors.mockRestore();
+    infos.mockRestore();
+  }
+});
+
+test("when a service's own 503 cannot be built, an error inside its routes still logs one line and answers an empty 503", async () => {
+  const http = await import("../src/http");
+  const { roles, hosts } = await serviceFronts();
+  const errors = spyOn(console, "error").mockImplementation(() => {});
+  const infos = spyOn(console, "info").mockImplementation(() => {});
+  // Milton's own error inside the routes: the app's form routes and MCP's
+  // handler both read the body through boundRequest.
+  const read = spyOn(http, "boundRequest").mockImplementation(() => {
+    throw new Error("Fixture");
+  });
+  // And the 503 builders fail too.
+  const json = spyOn(Response, "json").mockImplementation(() => {
+    throw new RangeError("Fixture");
+  });
+  try {
+    const seen: unknown[] = [];
+    for (const [role, path, headers] of [
+      [
+        "app",
+        "/assistants/keys",
+        {
+          "Content-Type": "application/x-www-form-urlencoded",
+          Accept: "application/json",
+        },
+      ],
+      [
+        "mcp",
+        "/mcp",
+        {
+          "Content-Type": "application/json",
+          Accept: "application/json, text/event-stream",
+        },
+      ],
+    ] as const) {
+      errors.mockClear();
+      const response = await roles[role](
+        new Request(`http://${hosts[role]}${path}`, {
+          method: "POST",
+          headers: { Host: hosts[role], ...headers },
+          body: "{}",
+        }),
+      );
+      seen.push([
+        role,
+        response.status,
+        response.headers.get("Cache-Control"),
+        await response.text(),
+        errors.mock.calls.map(([line]) => JSON.parse(String(line))),
+      ]);
+    }
+    expect(seen).toEqual(
+      ["app", "mcp"].map((role) => [
+        role,
+        503,
+        "no-store",
+        "",
+        [{ event: "unexpected_error", where: "http", class: "Error" }],
+      ]),
+    );
+  } finally {
+    json.mockRestore();
+    read.mockRestore();
+    errors.mockRestore();
+    infos.mockRestore();
+  }
+});
+
+test("only a body read the client broke off is the client's 400: any other failed read, and a failure of the size bound itself, still answers 503 and logs", async () => {
+  const app = appFor({});
+  const failing = (error: unknown) => {
+    let sent = false;
+    return new ReadableStream<Uint8Array>({
+      pull(controller) {
+        if (sent) controller.error(error);
+        else controller.enqueue(new TextEncoder().encode("a=1"));
+        sent = true;
+      },
+    });
+  };
+  // Over the bound, with a cancel that fails: an error inside the size bound.
+  const overWithFailingCancel = () =>
+    new ReadableStream<Uint8Array>({
+      pull(controller) {
+        controller.enqueue(new Uint8Array(200_000));
+      },
+      cancel() {
+        throw new Error("Fixture");
+      },
+    });
+  const post = (body: ReadableStream<Uint8Array>) =>
+    app(
+      new Request(appOrigin + "/logout", {
+        method: "POST",
+        headers: {
+          Host: "localhost:3001",
+          "Content-Type": "application/x-www-form-urlencoded",
+        },
+        body,
+        duplex: "half",
+      } as RequestInit),
+    );
+  const errors = spyOn(console, "error").mockImplementation(() => {});
+  try {
+    // The client's: what Node gives a request stream whose client hung up.
+    expect(
+      (
+        await post(
+          failing(Object.assign(new Error("aborted"), { code: "ECONNRESET" })),
+        )
+      ).status,
+    ).toBe(400);
+    expect(errors.mock.calls).toEqual([]);
+    // Milton's: memory pressure in the read, a bug in the stream code, an
+    // error with another code, and a failure inside the bound.
+    const own: [ReadableStream<Uint8Array>, object][] = [
+      [
+        failing(new RangeError("Array buffer allocation failed")),
+        { class: "RangeError" },
+      ],
+      [failing(new TypeError("Fixture")), { class: "TypeError" }],
+      [
+        failing(
+          Object.assign(new Error("Fixture"), {
+            code: "ERR_INTERNAL_ASSERTION",
+          }),
+        ),
+        { class: "Error", code: "ERR_INTERNAL_ASSERTION" },
+      ],
+      [overWithFailingCancel(), { class: "Error" }],
+    ];
+    for (const [body, logged] of own) {
+      errors.mockClear();
+      expect((await post(body)).status).toBe(503);
+      expect(
+        errors.mock.calls.map(([line]) => JSON.parse(String(line))),
+      ).toEqual([{ event: "unexpected_error", where: "http", ...logged }]);
+    }
+  } finally {
+    errors.mockRestore();
+  }
+});
+
 test("an unrecognized database failure logs its class and code once, never its message", async () => {
   const { databaseFailure } = await import("../src/store/database");
   const logged = spyOn(console, "error").mockImplementation(() => {});

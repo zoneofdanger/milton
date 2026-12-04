@@ -102,7 +102,9 @@ export function rebuildRequest(
 
 /** Each service's front, wrapped once: an error thrown before its routes
  * answer is Milton's own, so it is logged by class and code and answered with
- * the service's own 503, never node-server's unlogged 500. */
+ * the service's own 503, never node-server's unlogged 500. If that answer
+ * cannot be built either (it reads the request that just failed), the error is
+ * already logged and the 503 is empty. */
 export function loggedFront(
   front: (request: Request) => Promise<Response>,
   unavailable: (request: Request) => Response,
@@ -112,7 +114,14 @@ export function loggedFront(
       return await front(request);
     } catch (error) {
       logUnexpected("http", error);
-      return unavailable(request);
+      try {
+        return unavailable(request);
+      } catch {
+        return new Response(null, {
+          status: 503,
+          headers: { "Cache-Control": "no-store" },
+        });
+      }
     }
   };
 }

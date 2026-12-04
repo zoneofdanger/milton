@@ -2459,6 +2459,20 @@ test("Milton's own error in front of the routes (a body locked before the rebuil
       },
     ],
   ];
+  // Reading the request's own URL fails in Milton: only a TypeError from
+  // parsing it is the client's.
+  faults.push([
+    "RangeError",
+    (role) => {
+      const request = post(role);
+      Object.defineProperty(request, "url", {
+        get() {
+          throw new RangeError("Fixture");
+        },
+      });
+      return request;
+    },
+  ]);
   // A body read that fails other than by the client hanging up.
   faults.push([
     "Error",
@@ -2513,14 +2527,19 @@ test("Milton's own error in front of the routes (a body locked before the rebuil
     for (const role of ["app", "mcp", "admit"] as const)
       await answer(role, "after the rebuild", post(role));
     expect(seen).toEqual(
-      ["TypeError", "RangeError", "Error", "after the rebuild"].flatMap(
-        (fault) =>
-          ["app", "mcp", "admit"].map((role) => [
-            role,
-            fault,
-            503,
-            [fault === "after the rebuild" ? "TypeError" : fault],
-          ]),
+      [
+        "TypeError",
+        "RangeError",
+        "RangeError",
+        "Error",
+        "after the rebuild",
+      ].flatMap((fault) =>
+        ["app", "mcp", "admit"].map((role) => [
+          role,
+          fault,
+          503,
+          [fault === "after the rebuild" ? "TypeError" : fault],
+        ]),
       ),
     );
   } finally {

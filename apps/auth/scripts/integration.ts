@@ -926,10 +926,17 @@ try {
   assert.equal((await call("/get-session")).status, 200);
   password = "A different fictional password 123";
   group("native password CAS rotates current session even false flag");
-  await call("/request-password-reset", { email });
+  // The server chooses the reset link's destination, whatever the request named.
+  await call("/request-password-reset", {
+    email,
+    redirectTo: "/ACCOUNT-LOCKED-call-555-0100-now",
+  });
   const reset = mail.findLast((m) => m.kind === "reset");
   assert(reset);
-  assert(new URL(reset.url).pathname.startsWith("/api/auth/reset-password/"));
+  assert.equal(
+    reset.url,
+    `${ISSUER}/reset-password/${tokenOf(reset.url)}?callbackURL=${encodeURIComponent(AUTH_ORIGIN + "/reset-password")}`,
+  );
   const resetRowsBeforeGet = (
     await p.owner.query(
       "select count(*)::int n from milton_auth.verification where identifier like 'reset-password:%'",
@@ -959,10 +966,15 @@ try {
   );
   const unsafeReset = new URL(reset.url);
   unsafeReset.searchParams.set("callbackURL", "https://attacker.invalid/steal");
+  const unsafeRedirect = await service.handler(
+    new Request(unsafeReset),
+    TEST_PEER,
+  );
+  assert.equal(unsafeRedirect.status, 302);
   assert.equal(
-    (await service.handler(new Request(unsafeReset), TEST_PEER)).status,
-    403,
-    "native reset GET retains callback origin protection",
+    unsafeRedirect.headers.get("location"),
+    resetLocation.href,
+    "a reset link leads to the reset form whatever callback it names",
   );
   const resetToken = tokenOf(reset.url);
   assert(resetToken);
@@ -3706,7 +3718,8 @@ try {
       "reset issuance provenance, all generation advances, independence and atomic consumption rollback",
     );
   }
-  // A callback at the mail step's link limit signs up and is mailed whole;
+  // A callback at the mail step's link limit signs up, and its mail carries
+  // the security page (every mailed link's callbackURL is rewritten to it);
   // one character more is refused before native, and no account is made.
   // Apostrophes, which the link carries encoded, then letters to the limit.
   {
@@ -3750,7 +3763,10 @@ try {
     await drain();
     const mailed = mail.findLast((m) => m.to === address);
     assert(mailed);
-    assert.equal(new URL(mailed.url).href.length, 8192);
+    assert.equal(
+      new URL(mailed.url).searchParams.get("callbackURL"),
+      AUTH_ORIGIN + "/security",
+    );
   }
   // AR-01: one grouped real-native/PG regression; external provider only is fake.
   {
@@ -4737,6 +4753,246 @@ try {
     assert.equal(providerCalls, 0);
     group(
       "uniform durable native mail receipts, swallowed-callback/commit faults, social registration, bounded leased delivery/retry/fence/retention and real-role refusal",
+    );
+  }
+  // The server chooses where a mailed link leads: whatever a request carried,
+  // a verification link returns to account security, the destination the
+  // app's own forms send, and a followed link, valid or not, goes only there.
+  {
+    const security = AUTH_ORIGIN + "/security";
+    const hostile =
+      "/api/auth/oauth2/authorize?client_id=fictional-client&response_type=code";
+    const linkFor = (token: string) =>
+      ISSUER +
+      "/verify-email?token=" +
+      token +
+      "&callbackURL=" +
+      encodeURIComponent(security);
+    const guarded = createProvider(config, { pool: authPool, boundaries });
+    const ask = async (path: string, body: Record<string, unknown>) => {
+      await p.owner.query(
+        'delete from milton_auth."rateLimit"; delete from milton_guard.rate_bucket',
+      );
+      return guarded.handler(
+        new Request(ISSUER + path, {
+          method: "POST",
+          headers: { origin: AUTH_ORIGIN, "content-type": "application/json" },
+          body: JSON.stringify(body),
+        }),
+        TEST_PEER,
+      );
+    };
+    const seen = new Set<string>();
+    const mailed = async (address: string) => {
+      const job = (
+        await p.owner.query<MailJob>(
+          'select j.* from milton_guard.mail_job j join milton_auth."user" u on u.id=j.origin_user where u.email=$1 order by j.created_at desc,j.id desc limit 1',
+          [address],
+        )
+      ).rows[0]!;
+      // Each request queued its own message.
+      assert(!seen.has(job.id), address);
+      seen.add(job.id);
+      const url = (await openMail(config.AUTH_SECRET, job)).text
+        .split("\n")[0]!
+        .split(": ")
+        .slice(1)
+        .join(": ");
+      // The whole link, apart from its token, is the server's.
+      assert.equal(url, linkFor(tokenOf(url)), address);
+      return url;
+    };
+    const landing = async (url: string) => {
+      const response = await guarded.handler(new Request(url), TEST_PEER);
+      assert.equal(response.status, 302, url);
+      return response.headers.get("location");
+    };
+    const person = {
+      password: "Fictional callback password",
+      name: "Fictional callback",
+    };
+    // The sign-up form's own request: the honest link.
+    const honest = "callback-honest@example.com";
+    assert.equal(
+      (
+        await ask("/sign-up/email", {
+          ...person,
+          email: honest,
+          callbackURL: security,
+        })
+      ).status,
+      200,
+    );
+    await mailed(honest);
+    // A sign-up, a resend or a social registration carrying another
+    // destination (a same-origin path, free text, or none) mails the same link.
+    const other = "callback-other@example.com";
+    assert.equal(
+      (
+        await ask("/sign-up/email", {
+          ...person,
+          email: other,
+          callbackURL: hostile,
+        })
+      ).status,
+      200,
+    );
+    const otherLink = await mailed(other);
+    let resent = "";
+    for (const [email, callbackURL] of [
+      [honest, hostile],
+      [honest, "/ACCOUNT-LOCKED-call-555-0100-now"],
+      [other, undefined],
+    ] as const) {
+      assert.equal(
+        (await ask("/send-verification-email", { email, callbackURL })).status,
+        200,
+      );
+      const url = await mailed(email);
+      if (email === honest) resent = url;
+    }
+    const social = "callback-social@example.com";
+    const google = (await guarded.provider.$context).socialProviders.find(
+      (v) => v.id === "google",
+    )!;
+    google.validateAuthorizationCode = async () => ({
+      accessToken: "fictional-callback-access",
+    });
+    google.getUserInfo = async () => ({
+      user: { email: social, emailVerified: false, name: "Fictional social" },
+      data: {
+        sub: "fictional-callback-subject",
+        email: social,
+        email_verified: false,
+      },
+    });
+    const start = await ask("/sign-in/social", {
+      provider: "google",
+      callbackURL: hostile,
+    });
+    const state = new URL(
+      ((await start.json()) as { url: string }).url,
+    ).searchParams.get("state")!;
+    const callback = await guarded.handler(
+      new Request(
+        ISSUER +
+          "/callback/google?code=fictional&state=" +
+          encodeURIComponent(state),
+        {
+          headers: {
+            cookie: start.headers
+              .getSetCookie()
+              .map((v) => v.split(";")[0])
+              .join("; "),
+          },
+        },
+      ),
+      TEST_PEER,
+    );
+    assert.equal(callback.status, 302);
+    const socialLink = await mailed(social);
+    // Each followed link verifies and lands on account security.
+    for (const [url, email] of [
+      [resent, honest],
+      [otherLink, other],
+      [socialLink, social],
+    ] as const) {
+      assert.equal(await landing(url), security);
+      assert.equal(
+        (
+          await p.owner.query(
+            'select "emailVerified" v from milton_auth."user" where email=$1',
+            [email],
+          )
+        ).rows[0].v,
+        true,
+      );
+    }
+    // A social sign-in or link start's other destinations are the server's
+    // too: native sends whoever follows its callback with a foreign state to
+    // the start's error destination, so a start cannot name one.
+    const signedIn = await ask("/sign-in/email", {
+      email: other,
+      password: person.password,
+    });
+    assert.equal(signedIn.status, 200);
+    const session = signedIn.headers
+      .getSetCookie()
+      .map((v) => v.split(";")[0])
+      .join("; ");
+    for (const [path, cookie] of [
+      ["/sign-in/social", ""],
+      ["/link-social", session],
+    ] as const) {
+      await p.owner.query(
+        'delete from milton_auth."rateLimit"; delete from milton_guard.rate_bucket',
+      );
+      const started = await guarded.handler(
+        new Request(ISSUER + path, {
+          method: "POST",
+          headers: {
+            origin: AUTH_ORIGIN,
+            "content-type": "application/json",
+            ...(cookie ? { cookie } : {}),
+          },
+          body: JSON.stringify({
+            provider: "google",
+            callbackURL: hostile,
+            errorCallbackURL: hostile,
+            newUserCallbackURL: hostile,
+          }),
+        }),
+        TEST_PEER,
+      );
+      assert.equal(started.status, 200, path);
+      const planted = new URL(
+        ((await started.json()) as { url: string }).url,
+      ).searchParams.get("state")!;
+      // The stored start holds only the server's destination.
+      const stored = (
+        await p.owner.query<{ value: string }>(
+          "select value from milton_auth.verification",
+        )
+      ).rows
+        .map((r) => {
+          try {
+            return JSON.parse(r.value) as Record<string, unknown>;
+          } catch {
+            return {};
+          }
+        })
+        .filter((v) => v.oauthState === planted);
+      assert.equal(stored.length, 1, path);
+      assert.equal(stored[0]!.callbackURL, security, path);
+      assert.equal(stored[0]!.newUserURL, undefined, path);
+      assert.equal(stored[0]!.errorURL, undefined, path);
+      assert.equal(
+        await landing(
+          ISSUER + "/callback/google?state=" + encodeURIComponent(planted),
+        ),
+        ISSUER + "/error?error=state_mismatch",
+        path,
+      );
+    }
+    // A link with a dead token goes nowhere it names either.
+    assert.equal(
+      await landing(
+        ISSUER +
+          "/verify-email?token=fictional-dead&callbackURL=" +
+          encodeURIComponent(hostile),
+      ),
+      security + "?error=INVALID_TOKEN",
+    );
+    assert.equal(
+      await landing(
+        ISSUER +
+          "/reset-password/fictional-dead?callbackURL=" +
+          encodeURIComponent(hostile),
+      ),
+      AUTH_ORIGIN + "/reset-password?error=INVALID_TOKEN",
+    );
+    group(
+      "the server chooses where a mailed link leads: sign-up, resend and social registration mail one destination, and a followed link, live or dead, lands only there",
     );
   }
   for (const pool of [appPool, mcpPool])

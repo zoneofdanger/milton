@@ -1,4 +1,11 @@
-import { McpServer, type Transport } from "@modelcontextprotocol/server";
+import {
+  isJSONRPCErrorResponse,
+  isJSONRPCNotification,
+  isJSONRPCRequest,
+  isJSONRPCResultResponse,
+  McpServer,
+  type Transport,
+} from "@modelcontextprotocol/server";
 
 import type { TenantStore } from "./store";
 import {
@@ -209,8 +216,11 @@ export function createMiltonServer(
       // The calls of one request run one at a time, in arrival order: the
       // handler builds one server per HTTP request, and a JSON-RPC batch can
       // carry many calls. A call's turn lasts from the start of its own work
-      // until its response is sent; notifications take no turn. Once the
-      // transport closes (the client went away), no waiting call starts. A
+      // until its response is sent; notifications take no turn. The SDK
+      // answers every request it dispatches exactly once unless the request
+      // is aborted, and only two things abort one: a cancellation, which is
+      // ignored below, and the transport closing, which ends the turn. Once
+      // the transport closes (the client went away), no waiting call starts. A
       // call's own work holds at most one database connection at a time (its
       // usage row goes through the process's one writer), so a request does
       // too, however many calls it carries.
@@ -393,10 +403,20 @@ export function createMiltonServer(
       // unhandled: Node exits on an unhandled rejection.
       const unexpected = (error: unknown) => logUnexpected("mcp", error);
       transport.onmessage = (message, extra) => {
+        // A cancellation can only arrive in the body of the request it names
+        // (each HTTP request has its own server). The SDK would leave that
+        // request unanswered and the response open, so it is ignored and the
+        // call is answered like the rest.
         if (
-          !("method" in message) ||
-          !("id" in message) ||
-          message.id === undefined
+          isJSONRPCNotification(message) &&
+          message.method === "notifications/cancelled"
+        )
+          return;
+        // Requests as the SDK routes them: responses first, then requests.
+        if (
+          isJSONRPCResultResponse(message) ||
+          isJSONRPCErrorResponse(message) ||
+          !isJSONRPCRequest(message)
         )
           return void serve(message, extra).catch(unexpected);
         const id = message.id;

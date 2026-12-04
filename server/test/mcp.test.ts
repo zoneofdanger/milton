@@ -1948,6 +1948,50 @@ test("the calls of one request run one at a time, in order and past failures; se
     for (const response of await Promise.all(both))
       expect((await replies(response)).get(1).memos).toBeNumber();
 
+    // A cancellation can only arrive in the body of the request it names, and
+    // is ignored: every call is answered once and the response completes.
+    const cancel = (params: object) => ({
+      jsonrpc: "2.0",
+      method: "notifications/cancelled",
+      params,
+    });
+    const plain = (id: number) =>
+      call(id, "get_report", { intent: goodIntent });
+    const saved = (id: number) =>
+      call(id, "create_memo", {
+        request_id: crypto.randomUUID(),
+        memo: {
+          final: "Thursday works, thanks.",
+          context: { summary: "a fictional reply", medium: "email" },
+        },
+      });
+    for (const [body, ids] of [
+      [
+        [cancel({ requestId: 1 }), plain(1), plain(2)],
+        [1, 2],
+      ],
+      [
+        [plain(1), cancel({ requestId: 1 }), plain(2)],
+        [1, 2],
+      ],
+      [
+        [plain(1), plain(2), plain(3), cancel({ requestId: 3 })],
+        [1, 2, 3],
+      ],
+      [
+        [saved(1), cancel({ requestId: 1 }), plain(2)],
+        [1, 2],
+      ],
+      [[plain(1), cancel({ requestId: 1 })], [1]],
+      [
+        [plain(1), cancel({}), plain(2)],
+        [1, 2],
+      ],
+    ] as const)
+      expect([...(await replies(await post(body))).keys()].sort()).toEqual([
+        ...ids,
+      ]);
+
     // The client goes away during its first call: nothing queued starts.
     started.length = 0;
     const stay = hold("stay");

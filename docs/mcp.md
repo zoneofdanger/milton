@@ -39,6 +39,9 @@ call itself and the text AIs are served.
   is sent, and since a call's own work holds at most one database connection at a
   time, so does the request. Separate requests still run at once. Once the client goes
   away, calls still waiting never start.
+- A `notifications/cancelled` is ignored. It can only arrive in the body of the request
+  it names, since each request has its own server, so that call is answered like the
+  rest and the response completes.
 - The request body bound (256 KiB) is in [hosting](hosting.md); over it, MCP answers 413
   with `request_too_large` and its next step.
 

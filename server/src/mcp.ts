@@ -1,4 +1,8 @@
-import { McpServer, type Transport } from "@modelcontextprotocol/server";
+import {
+  McpServer,
+  SERVER_INFO_META_KEY,
+  type Transport,
+} from "@modelcontextprotocol/server";
 
 import type { TenantStore } from "./store";
 import {
@@ -31,6 +35,11 @@ export type { ToolCall } from "./mcp-outcomes";
  * the instructions. */
 export const serverDescription =
   "Holds the person's writing. Before drafting or editing words they'll use as their own, call get_report.";
+const serverInfo = {
+  name: "Milton",
+  version: "0.0.0",
+  description: serverDescription,
+};
 
 /** The clause for a request to remember a preference: Milton keeps no
  * standing rules (docs/memos.md). */
@@ -206,6 +215,13 @@ export function createMiltonServer(
         { tool: ToolCall["tool"]; started: number }
       >();
       const send = transport.send.bind(transport);
+      // Whether the last message in was classified 2026-07-28 or later: state
+      // of this server, not of each message. That is this request's revision
+      // because the handler builds one server per HTTP request, and
+      // createMcpHandler's classifyInboundRequest refuses the mixed cases
+      // first: a batch holding a 2026-07-28 message, or an
+      // MCP-Protocol-Version header naming another revision than the body.
+      let modern = false;
       transport.send = async (...args) => {
         const message = args[0];
         if (
@@ -221,6 +237,24 @@ export function createMiltonServer(
             args[0] = structuredToolError(message, event.error_code);
           }
         }
+        // A result sent here rather than by the SDK (a refusal at dispatch)
+        // carries what the SDK puts on its own results from 2026-07-28:
+        // resultType "complete", which the specification requires of every
+        // result, and the server's identity in _meta, which it recommends.
+        // Earlier revisions get it unchanged.
+        const reply = args[0];
+        if (modern && "result" in reply && !("resultType" in reply.result))
+          args[0] = {
+            ...reply,
+            result: {
+              ...reply.result,
+              resultType: "complete",
+              _meta: {
+                ...reply.result._meta,
+                [SERVER_INFO_META_KEY]: serverInfo,
+              },
+            },
+          };
         return send(...args);
       };
       await super.connect(transport);
@@ -238,6 +272,7 @@ export function createMiltonServer(
           .catch(() => {});
       };
       transport.onmessage = async (message, extra) => {
+        modern = extra?.classification?.era === "modern";
         const first = announce;
         if ("method" in message && message.method === "tools/call") {
           if (first && "id" in message) await toolsChanged(message.id);
@@ -366,12 +401,9 @@ export function createMiltonServer(
         dispatch?.(message, extra);
       };
     }
-  })(
-    { name: "Milton", version: "0.0.0", description: serverDescription },
-    {
-      instructions: options.readOnly ? readOnlyInstructions : storeInstructions,
-    },
-  );
+  })(serverInfo, {
+    instructions: options.readOnly ? readOnlyInstructions : storeInstructions,
+  });
   // openWorldHint is false: both tools reach only this person's own Milton
   // account, never outside entities. The title is in annotations too, for
   // clients that read only that; the specification shows the top-level first.

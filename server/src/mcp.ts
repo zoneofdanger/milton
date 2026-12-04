@@ -437,7 +437,6 @@ export function createMiltonServer(
               unexpected(error);
             });
           });
-        if (closed) return;
         // With nothing in flight or waiting, the call starts at once, as it
         // did before turns: the SDK gives an error raised before any handler
         // runs its own HTTP status only while the message is being delivered.

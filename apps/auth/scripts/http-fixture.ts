@@ -4,18 +4,19 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { createHmac } from "node:crypto";
 import { createServer, request } from "node:https";
+import type { AddressInfo } from "node:net";
 import { serve } from "@hono/node-server";
 import type { AuthService } from "../src/provider.ts";
 import { AUTH_ORIGIN } from "../src/config.ts";
 import { SECURITY_HEADERS } from "../src/http.ts";
-import { assertPortFree, selfSignedCertificate } from "./cluster.ts";
+import { selfSignedCertificate } from "./cluster.ts";
 export async function httpFixture(
   auth: AuthService,
   // Bucket keys are HMAC'd and readable only by the owner.
   buckets: { rateSecret: string; owner: import("pg").Pool },
 ) {
-  const port = 19911;
-  await assertPortFree(port, "owned_http_port_in_use");
+  // Listens on a port the system assigns, read back once listening.
+  let port = 0;
   const directory = mkdtempSync(join(tmpdir(), "milton-auth-local-tls-"));
   let server: ReturnType<typeof serve> | undefined;
   try {
@@ -43,6 +44,7 @@ export async function httpFixture(
       server!.once("listening", resolve);
       server!.once("error", reject);
     });
+    port = (server.address() as AddressInfo).port;
     async function call(
       path: string,
       body?: Record<string, string>,

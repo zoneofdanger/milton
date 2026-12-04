@@ -184,7 +184,10 @@ covers:
   holds one, then opens the session for the linked customer. Two checkouts either side
   of a minute boundary have different idempotency keys and make two customers; the one
   not linked is deleted at Stripe straight away, best effort: a failed delete is only
-  logged, and leaves that customer at Stripe.
+  logged, and leaves that customer at Stripe. When the link itself fails (a database
+  error or the lock timeout), nothing is deleted, since the link may still have
+  committed: a retry in the same minute gets and links the same customer, but once the
+  minute turns that customer can stay at Stripe linked nowhere.
 - `/billing/portal` sends an account with a stored customer to the Stripe portal, and
   answers 409 without one.
 - Before sending anyone to Stripe, both routes copy the sign-in email to a stored

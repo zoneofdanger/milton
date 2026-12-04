@@ -215,7 +215,12 @@ export function createMiltonServer(
         { tool: ToolCall["tool"]; started: number }
       >();
       const send = transport.send.bind(transport);
-      // Whether this request's revision is 2026-07-28 or later.
+      // Whether the last message in was classified 2026-07-28 or later: state
+      // of this server, not of each message. That is this request's revision
+      // because the handler builds one server per HTTP request, and
+      // createMcpHandler's classifyInboundRequest refuses the mixed cases
+      // first: a batch holding a 2026-07-28 message, or an
+      // MCP-Protocol-Version header naming another revision than the body.
       let modern = false;
       transport.send = async (...args) => {
         const message = args[0];

@@ -28,13 +28,13 @@
     "pg": "8.23.1"
   },
   "devDependencies": {
-    "@electric-sql/pglite": "0.5.13",
+    "@electric-sql/pglite": "0.5.17",
     "@modelcontextprotocol/sdk": "1.32.2",
     "@types/bun": "catalog:",
     "@types/node": "catalog:",
     "drizzle-kit": "0.31.11",
     "typescript": "catalog:",
     "vite": "8.4.1",
-    "@types/pg": "8.15.5"
+    "@types/pg": "8.23.1"
   }
 }

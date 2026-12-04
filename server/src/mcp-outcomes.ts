@@ -49,6 +49,7 @@ export const loggedErrorCodes = new Set([
   "unique_violation",
   "check_violation",
   "invalid_token",
+  "insufficient_scope",
   "session_required",
   "auth_unavailable",
   "server_unavailable",
@@ -68,6 +69,7 @@ const refusals = new Set([
   "request_id_reused",
   "assistant_required",
   "invalid_token",
+  "insufficient_scope",
   "session_required",
 ]);
 

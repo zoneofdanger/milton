@@ -101,13 +101,14 @@ const CLOUDFLARE_CODES = new Set([
   "internal-error",
 ]);
 const hash = (v: string) => createHash("sha256").update(v).digest("hex");
-// The field native builds a mailed link's destination from, and the page it
-// leads to, for each request that can mail a link.
-const MAILED_DESTINATIONS = new Map<string, [string, string]>([
+// The field native builds a destination from, and the page it leads to, for
+// each request that can mail a link or start a social callback.
+const DESTINATIONS = new Map<string, [string, string]>([
   ["/request-password-reset", ["redirectTo", "/reset-password"]],
   ["/sign-up/email", ["callbackURL", "/security"]],
   ["/send-verification-email", ["callbackURL", "/security"]],
   ["/sign-in/social", ["callbackURL", "/security"]],
+  ["/link-social", ["callbackURL", "/security"]],
 ]);
 export function createProvider(
   config: Config,
@@ -855,9 +856,13 @@ export function createProvider(
     // The server chooses where a mailed link leads, whatever the request
     // carried: a reset link to the reset form, a verification link (sign-up,
     // resend, or a social registration whose email is unverified) to account
-    // security, the destinations the app's own forms send.
-    const destination = MAILED_DESTINATIONS.get(path);
+    // security, the destinations the app's own forms send. A social sign-in or
+    // link start names no other destination: native sends whoever follows its
+    // callback with a foreign state to the start's error destination.
+    const destination = DESTINATIONS.get(path);
     if (destination) {
+      delete body.errorCallbackURL;
+      delete body.newUserCallbackURL;
       body[destination[0]] = AUTH_ORIGIN + destination[1];
       source =
         mediaType === "application/json"

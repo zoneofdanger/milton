@@ -4143,6 +4143,53 @@ try {
         true,
       );
     }
+    // A social sign-in or link start's other destinations are the server's
+    // too: native sends whoever follows its callback with a foreign state to
+    // the start's error destination, so a start cannot name one.
+    const signedIn = await ask("/sign-in/email", {
+      email: other,
+      password: person.password,
+    });
+    assert.equal(signedIn.status, 200);
+    const session = signedIn.headers
+      .getSetCookie()
+      .map((v) => v.split(";")[0])
+      .join("; ");
+    for (const [path, cookie] of [
+      ["/sign-in/social", ""],
+      ["/link-social", session],
+    ] as const) {
+      await p.owner.query(
+        'delete from milton_auth."rateLimit"; delete from milton_guard.rate_bucket',
+      );
+      const started = await guarded.handler(
+        new Request(ISSUER + path, {
+          method: "POST",
+          headers: {
+            origin: AUTH_ORIGIN,
+            "content-type": "application/json",
+            ...(cookie ? { cookie } : {}),
+          },
+          body: JSON.stringify({
+            provider: "google",
+            errorCallbackURL: hostile,
+            newUserCallbackURL: hostile,
+          }),
+        }),
+        TEST_PEER,
+      );
+      assert.equal(started.status, 200, path);
+      const planted = new URL(
+        ((await started.json()) as { url: string }).url,
+      ).searchParams.get("state")!;
+      assert.equal(
+        await landing(
+          ISSUER + "/callback/google?state=" + encodeURIComponent(planted),
+        ),
+        ISSUER + "/error?error=state_mismatch",
+        path,
+      );
+    }
     // A link with a dead token goes nowhere it names either.
     assert.equal(
       await landing(

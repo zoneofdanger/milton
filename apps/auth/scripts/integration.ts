@@ -708,9 +708,19 @@ try {
     assert.deepEqual(metadata.introspection_endpoint_auth_methods_supported, [
       "client_secret_post",
     ]);
+    // A public client revokes its own refresh token with its client ID.
     assert.deepEqual(metadata.revocation_endpoint_auth_methods_supported, [
+      "none",
       "client_secret_basic",
       "client_secret_post",
+    ]);
+    // The wrapper refuses the claims parameter, and native refuses
+    // prompt=select_account; prompt=create lands on sign-in, not sign-up.
+    assert.equal(metadata.claims_parameter_supported, false);
+    assert.deepEqual(metadata.prompt_values_supported, [
+      "login",
+      "consent",
+      "none",
     ]);
     for (const key of [
       "dpop_signing_alg_values_supported",
@@ -2096,6 +2106,34 @@ try {
         registered.client_id,
       );
       assert(issued.refresh_token);
+      // Revocation takes the public client's ID alone.
+      const revoke = await service.handler(
+        new Request(ISSUER + "/oauth2/revoke", {
+          method: "POST",
+          headers: { "content-type": "application/x-www-form-urlencoded" },
+          body: new URLSearchParams({
+            client_id: registered.client_id,
+            token: issued.refresh_token,
+            token_type_hint: "refresh_token",
+          }),
+        }),
+        TEST_PEER,
+      );
+      assert.equal(revoke.status, 200);
+      const refreshed = await service.handler(
+        new Request(ISSUER + "/oauth2/token", {
+          method: "POST",
+          headers: { "content-type": "application/x-www-form-urlencoded" },
+          body: new URLSearchParams({
+            grant_type: "refresh_token",
+            client_id: registered.client_id,
+            refresh_token: issued.refresh_token,
+            resource: mcp,
+          }),
+        }),
+        TEST_PEER,
+      );
+      assert.equal(refreshed.status, 400);
     }
     // Refused as today: dangerous or non-domain schemes whether
     // application_type is left out or native, http off loopback, and

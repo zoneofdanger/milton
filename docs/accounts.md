@@ -135,6 +135,11 @@ The app never handles passwords or native cookies.
   an issuer with a path. All four give the same document, issuer
   `https://auth.meetmilton.com/api/auth`, with the same headers and request rules (a
   foreign or `null` Origin is 403, any method but GET is refused).
+- The metadata claims only what the service does: revocation takes `none` as well as
+  Basic and post (a public client revokes its own token with its client ID),
+  `claims_parameter_supported` is false (the wrapper refuses `claims`), and the prompts
+  are `login`, `consent` and `none` (native refuses `select_account`, and sends
+  `create` to sign-in, which links to account creation).
 - Public dynamic registration (`/oauth2/register`) treats a client that leaves out
   `application_type`, as MCP clients written before the 2026-07-28 revision do, as
   native when any of its redirects is `http` on `localhost`, `127.0.0.1` or `[::1]` or

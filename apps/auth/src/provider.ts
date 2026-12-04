@@ -1093,10 +1093,17 @@ export function createProvider(
         metadata.introspection_endpoint_auth_methods_supported = [
           "client_secret_post",
         ];
+        // A public client revokes its own token with its client ID alone.
         metadata.revocation_endpoint_auth_methods_supported = [
+          "none",
           "client_secret_basic",
           "client_secret_post",
         ];
+        // The wrapper refuses the claims parameter above. Native refuses
+        // prompt=select_account (no account chooser), and sends
+        // prompt=create to sign-in, not account creation.
+        metadata.claims_parameter_supported = false;
+        metadata.prompt_values_supported = ["login", "consent", "none"];
         delete metadata.dpop_signing_alg_values_supported;
         delete metadata.token_endpoint_auth_signing_alg_values_supported;
         delete metadata.introspection_endpoint_auth_signing_alg_values_supported;

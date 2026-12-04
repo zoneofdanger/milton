@@ -49,7 +49,7 @@ export const assistants = async (ctx: PageContext): Promise<Response> => {
     <>
       <p>
         Disconnect cleanup is incomplete. Retry to finish disconnecting{" "}
-        {clientHost(op.client_id) || op.client_id}.
+        <bdi>{clientHost(op.client_id) || op.client_id}</bdi>.
       </p>
       <form method="post" action="/assistants/disconnect">
         {csrfField()}
@@ -118,7 +118,7 @@ export const assistants = async (ctx: PageContext): Promise<Response> => {
         <ul class="assistant-list">
           {listed.map((c) => (
             <li>
-              <p>
+              <p dir="auto">
                 <strong>{clientHost(c.client_id) || c.client_id}</strong>
               </p>
               <p>{accessSummary(c)}</p>

@@ -977,7 +977,9 @@ test("connection keys: create shows the key once, the list never shows secrets, 
       ...hashes.map((row) => row.secret_hash),
     ])
       expect(listed).not.toContain(secret);
-    expect(listed).toContain("Nightly &lt;job&gt;");
+    expect(listed).toContain(
+      '<p dir="auto"><strong>Nightly &lt;job&gt;</strong></p>',
+    );
     expect(listed).toContain("Read only · Created");
     expect(listed).toContain("Read and write · Created");
     expect(listed).toContain("Never used");
@@ -1514,7 +1516,7 @@ test("disconnect ends only a listed connection: another one is refused and start
     const failedPage = await failed.text();
     expect(failedPage).toContain("Finish disconnecting");
     expect(failedPage).toContain(
-      "Retry to finish disconnecting assistant.example.",
+      "Retry to finish disconnecting <bdi>assistant.example</bdi>.",
     );
     expect(operationIn(failedPage)).toBe(operation);
     await local.db.query(
@@ -1522,7 +1524,7 @@ test("disconnect ends only a listed connection: another one is refused and start
     );
     const pending = await listing();
     expect(pending).toContain(
-      "Retry to finish disconnecting assistant.example.",
+      "Retry to finish disconnecting <bdi>assistant.example</bdi>.",
     );
     // The retry form carries only the operation.
     const retry = await send("/assistants/disconnect", {
@@ -1565,9 +1567,10 @@ test("Connected AIs shows one row per client with its access per device, and its
     expect(page).toContain("<p>Read only</p>");
     expect(page).toContain("<p>Read and write</p>");
     expect(page.match(/name="connection"/g)).toHaveLength(3);
-    const row = /<li><p><strong>claude\.example<\/strong>[\s\S]*?<\/li>/.exec(
-      page,
-    )![0];
+    const row =
+      /<li><p dir="auto"><strong>claude\.example<\/strong>[\s\S]*?<\/li>/.exec(
+        page,
+      )![0];
     const connection = /name="connection" value="([^"]+)"/.exec(row)![1]!;
     expect(["a1", "a2", "a3"]).toContain(connection);
     const ended = await send("/assistants/disconnect", {
@@ -1727,14 +1730,14 @@ test("the TPS page lists memos newest first, escaped, opens each only for its ow
     const alpha = await otherAccount(fixture);
     const html = await (await fixture.send("/tps-report")).text();
     expect(html).not.toContain("<script>");
-    expect(html).toContain("Email · vendor decline");
+    expect(html).toContain("Email · <bdi>vendor decline</bdi>");
     expect(html).toContain("ai.example · steered by you");
     expect(html).toContain("ai.example · accepted untouched");
     expect(html).toContain("ai.example · your words");
     // Each memo shows its tweaks: the changes code found, escaped.
     expect(html).toContain('<span class="tweak-label">Tweaks:</span>');
     expect(html).toContain(
-      '<li class="change-row"><p><span class="typed">“&#39;draft&#39;”</span> → <span class="typed">“&#39;final&#39;”</span></p></li>',
+      '<li class="change-row"><p><span class="typed">“<bdi>&#39;draft&#39;</bdi>”</span> → <span class="typed">“<bdi>&#39;final&#39;</bdi>”</span></p></li>',
     );
     expect(html).toContain(
       "First drafts: 2 scored memos so far. 8 more to start the scoreboard.",
@@ -1832,6 +1835,50 @@ test("the TPS page counts exactly 200 memos as 200, and only more as 200+", asyn
   }
 }, 30000);
 
+test("right-to-left writing takes its own direction: memo texts and summaries per block, kind, request and change sides isolated", async () => {
+  const fixture = await memoPageFixture();
+  try {
+    const saved = await fixture.author.saveMemo(
+      memoSave({
+        first_draft: "مرحبًا سارة،\n\nلا شكرًا.\n\nسام",
+        final: "Hi Sara,\n\nشكرًا، لكن لا.\n\nسام",
+        mode: "draft",
+        new_kind: "رفض مورّد",
+        request: "اكتب ردًا قصيرًا!",
+        context: {
+          summary: "رفض طلب اجتماع، بلطف.",
+          medium: "email",
+          audience: "مورّد",
+          purpose: "رفض",
+        },
+      }),
+    );
+    const list = await (await fixture.send("/")).text();
+    for (const text of [
+      '<span class="memo-label">Email · <bdi>رفض مورّد</bdi></span>',
+      '<p class="typed" dir="auto">رفض طلب اجتماع، بلطف.</p>',
+      '<bdi class="typed">اكتب ردًا قصيرًا!</bdi>',
+      '<p>added: <span class="typed">“<bdi>لكن</bdi>”</span></p>',
+    ])
+      expect([text, list.includes(text)]).toEqual([text, true]);
+    const memo = await (
+      await fixture.send(`/tps/memo/${saved.memo!.memo_id}`)
+    ).text();
+    for (const text of [
+      '<p class="memo-label">Email · <bdi>رفض مورّد</bdi></p>',
+      "<dd><bdi>رفض مورّد</bdi></dd>",
+      '<p dir="auto">رفض طلب اجتماع، بلطف.</p>',
+      '<dd dir="auto">مورّد</dd>',
+      '<dd dir="auto">رفض</dd>',
+      '<pre class="memo-text" dir="auto"><span>اكتب ردًا قصيرًا!</span></pre>',
+      '<pre class="memo-text" dir="auto"><span>Hi Sara,\n\nشكرًا، لكن لا.\n\nسام</span></pre>',
+    ])
+      expect([text, memo.includes(text)]).toEqual([text, true]);
+  } finally {
+    await fixture.dispose();
+  }
+}, 30000);
+
 test("a memo page lists code's changes unlabelled and what the person asked, and Remove clears the request", async () => {
   const fixture = await memoPageFixture();
   try {
@@ -1850,7 +1897,7 @@ test("a memo page lists code's changes unlabelled and what the person asked, and
     const id = saved.memo!.memo_id;
     const list = await (await fixture.send("/")).text();
     expect(list).toContain(
-      `<span class="tweak-label">You asked:</span> <span class="typed">${"Say no to the call, politely. ".repeat(4)}…</span>`,
+      `<span class="tweak-label">You asked:</span> <bdi class="typed">${"Say no to the call, politely. ".repeat(4)}…</bdi>`,
     );
     const page = await (await fixture.send(`/tps/memo/${id}`)).text();
     // The list shows every row the memo page lists, formatting included.
@@ -1864,10 +1911,10 @@ test("a memo page lists code's changes unlabelled and what the person asked, and
       "Keep it short.",
       'action="/tps/request/remove"',
       '<h2 id="memo-changes">Tweaks</h2>',
-      '<span class="typed">“Hi Dana, I hope you&#39;re well! Thanks so much”</span> → <span class="typed">“Dana — thanks”</span>',
+      '<span class="typed">“<bdi>Hi Dana, I hope you&#39;re well! Thanks so much</bdi>”</span> → <span class="typed">“<bdi>Dana — thanks</bdi>”</span>',
       // A Markdown-only spot says so; a side cut at 300 characters says so.
       "<span>formatting</span>",
-      "…”</span>",
+      "…</bdi>”</span>",
       "<span>shortened to 300 characters</span>",
     ])
       expect(page).toContain(text);

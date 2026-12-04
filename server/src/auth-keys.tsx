@@ -48,7 +48,7 @@ const keyItems = (keys: ConnectionKey[]) => (
   <ul class="assistant-list">
     {keys.map((key) => (
       <li>
-        <p>
+        <p dir="auto">
           <strong>{key.name}</strong>
         </p>
         <p class="small-note">
@@ -227,8 +227,10 @@ export const connectionKeyRoutes = async (
           <code>{key}</code>
         </pre>
         <p>
-          <strong>{record.name}</strong> · {access(record.scope)} ·{" "}
-          {expiry(record)}
+          <strong>
+            <bdi>{record.name}</bdi>
+          </strong>{" "}
+          · {access(record.scope)} · {expiry(record)}
         </p>
         <section aria-labelledby="use-key">
           <h2 id="use-key">Use it</h2>
@@ -278,8 +280,10 @@ export const connectionKeyRoutes = async (
       "Revoke this key?",
       <>
         <p>
-          <strong>{target.name}</strong> · {access(target.scope)} · Created{" "}
-          {when(target.createdAt)}
+          <strong>
+            <bdi>{target.name}</bdi>
+          </strong>{" "}
+          · {access(target.scope)} · Created {when(target.createdAt)}
         </p>
         <p>
           Agents using this key are refused from their next request. This cannot

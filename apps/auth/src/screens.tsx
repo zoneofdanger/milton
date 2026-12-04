@@ -77,7 +77,7 @@ export function Page({
             {children}
           </div>
           <footer>
-            <a href="https://meetmilton.com/privacy">Privacy</a>
+            <a href="https://www.meetmilton.com/privacy">Privacy</a>
             <a href="/security">Account security</a>
           </footer>
         </main>

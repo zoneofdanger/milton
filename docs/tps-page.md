@@ -34,6 +34,12 @@ What each change does to memos and their tweaks is in [memos](memos.md) and
   which the browser gives `unicode-bidi: plaintext`, so each line takes its own. A short
   value (a kind, an audience or purpose, a key or AI name, a change's side, "You
   asked:") is in `<bdi>`, so it stays under its label or beside its app text.
+- Each value is isolated from its neighbours' direction. A value that itself holds
+  U+2069, which closes an isolate early, and then an embedding or override control can
+  still reorder the rest of its own line. Saves refuse those controls in a kind,
+  summary, audience and purpose ([memos](memos.md#bounds)), and the key form refuses
+  them in a key name ([accounts](accounts.md)), but a request, first draft and final are
+  stored as sent, so a change's side can carry them.
 - A page route that fails shows "Unable to continue" at the error's status, with a link
   back where one applies. An unknown error there reads as a 503 and is logged.
 - Each view makes one structured read; a failed read fails the page, with no plain-text

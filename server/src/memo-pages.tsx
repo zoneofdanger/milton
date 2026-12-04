@@ -452,8 +452,11 @@ const notFound = (ctx: MemoPageContext, message: string) =>
   );
 
 /** One side of a change, verbatim; "…" where it was cut at 300 characters.
- * Each quoted side is isolated, so a right-to-left side keeps its own
- * punctuation and the two sides stay in before → after order. */
+ * Each quoted side is a <bdi>, isolated from its neighbours' direction, so a
+ * right-to-left side keeps its own punctuation and the two sides stay in
+ * before → after order. A side that itself holds U+2069 and then an
+ * embedding or override control closes that isolate early and can still
+ * reorder the rest of its line (docs/tps-page.md). */
 const side = (text: string, c: TpsChange) => (
   <bdi class="typed">{`“${text}${c.truncated && Array.from(text).length >= 300 ? "…" : ""}”`}</bdi>
 );

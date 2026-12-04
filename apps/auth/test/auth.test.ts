@@ -543,7 +543,7 @@ test("a page or form that fails on Milton's side logs one auth_request line with
   }
 });
 
-test("a body the client breaks off is the client's: no line on a form or the API", async () => {
+test("a body the client breaks off is the client's: no line on a form or the API; Milton's own failure while reading still logs", async () => {
   const { rmSync } = await import("node:fs");
   const { createProvider } = await import("../src/provider.ts");
   const { createApp } = await import("../src/app.tsx");
@@ -560,14 +560,16 @@ test("a body the client breaks off is the client's: no line on a form or the API
     assets,
   );
   rmSync(assets, { recursive: true, force: true });
-  // As a reset connection arrives: some bytes, then the stream fails.
-  const brokenOff = () =>
+  // Some bytes, then the stream fails: by default as a reset connection does.
+  const brokenOff = (
+    error: Error = Object.assign(new Error("aborted"), {
+      code: "ECONNRESET",
+    }),
+  ) =>
     new ReadableStream<Uint8Array>({
       start(controller) {
         controller.enqueue(new TextEncoder().encode("email=person%40exa"));
-        controller.error(
-          Object.assign(new Error("aborted"), { code: "ECONNRESET" }),
-        );
+        controller.error(error);
       },
     });
   const logged = spyOn(console, "error").mockImplementation(() => {});
@@ -588,6 +590,42 @@ test("a body the client breaks off is the client's: no line on a form or the API
       expect(r.status).toBe(status);
     }
     expect(logged.mock.calls).toEqual([]);
+    // A failure in the read that is not the client's is Milton's: logged.
+    const own = [
+      new RangeError("Array buffer allocation failed"),
+      Object.assign(new Error("internal"), { code: "ERR_INTERNAL_ASSERTION" }),
+      Object.assign(new Error("not enough memory"), { code: "ENOMEM" }),
+    ];
+    for (const error of own) {
+      const r = await app.request("https://auth.meetmilton.com/form/signin", {
+        method: "POST",
+        headers: {
+          origin: "https://auth.meetmilton.com",
+          "content-type": "application/x-www-form-urlencoded",
+        },
+        body: brokenOff(error),
+        duplex: "half",
+      } as RequestInit);
+      expect(r.status).toBe(503);
+    }
+    expect(logged.mock.calls).toEqual([
+      [
+        "auth_request",
+        { class: "Error", code: "UNCLASSIFIED", where: "/form/:action" },
+      ],
+      [
+        "auth_request",
+        {
+          class: "Error",
+          code: "ERR_INTERNAL_ASSERTION",
+          where: "/form/:action",
+        },
+      ],
+      [
+        "auth_request",
+        { class: "Error", code: "ENOMEM", where: "/form/:action" },
+      ],
+    ]);
   } finally {
     logged.mockRestore();
   }

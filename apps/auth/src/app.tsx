@@ -260,10 +260,19 @@ export function createApp(
   app.post("/form/:action", async (c) => {
     if (c.req.header("origin") !== AUTH_ORIGIN)
       return json({ error: "same_origin_required" }, 403);
-    // Reading the request is the client's part: whatever fails while reading
-    // it (cut short, reset, over the limit, not UTF-8) is theirs, not logged.
-    const raw = await boundedBody(c.req.raw).catch(() => {
-      throw new Error("client_request");
+    // The three failures a client causes while sending the body (a reset or
+    // cut-short connection, a body over the limit, bytes not UTF-8) are theirs,
+    // not logged. Anything else failing in the read is Milton's and logs.
+    const raw = await boundedBody(c.req.raw).catch((error: unknown) => {
+      const code =
+        error instanceof Error && "code" in error ? error.code : undefined;
+      if (
+        code === "ECONNRESET" ||
+        code === "ERR_ENCODING_INVALID_ENCODED_DATA" ||
+        (error instanceof Error && error.message === "body_limit")
+      )
+        throw new Error("client_request");
+      throw error;
     });
     const f = new URLSearchParams(raw);
     if ([...new Set(f.keys())].some((k) => f.getAll(k).length > 1))

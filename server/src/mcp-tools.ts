@@ -213,7 +213,10 @@ export function bidiFields(args: unknown): string | undefined {
     (i) => i.message === BIDI_MESSAGE,
   );
   if (!issues.length) return;
-  return `${[...new Set(issues.map((i) => i.path.join(".")))].join(", ")} ${BIDI_MESSAGE} (U+202A to U+202E or U+2066 to U+2069); send it without them.`;
+  const fields = [...new Set(issues.map((i) => i.path.join(".")))];
+  const message =
+    fields.length === 1 ? BIDI_MESSAGE : BIDI_MESSAGE.replace("holds", "hold");
+  return `${fields.join(", ")} ${message} (U+202A to U+202E or U+2066 to U+2069); send it without them.`;
 }
 export type MemoInput = z.infer<typeof memoInput>;
 export type MemoContextInput = z.infer<typeof memoContextInput>;

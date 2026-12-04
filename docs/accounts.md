@@ -73,7 +73,10 @@ The app never handles passwords or native cookies.
   paragraph, refilling the typed name, email, sign-in continuation and reset token but
   never a password. A reset refused for a dead token (`INVALID_TOKEN`), any 5xx
   (including "could not confirm the outcome") and every other form keep the separate
-  try-again page.
+  try-again page. A used, expired or mangled reset link, which native redirects to
+  `/reset-password?error=INVALID_TOKEN`, and a reset page opened with no token open on
+  that same page (status 400, the dead token's message, "Try again" to
+  `/forgot-password`) instead of the form; the `error` value is never shown.
 - With both `AUTH_TURNSTILE_SITE_KEY` and `AUTH_TURNSTILE_SECRET_KEY` set (one alone
   fails startup), email sign-up needs a Cloudflare Turnstile token. Only `/signup` loads
   the widget, and only its CSP adds `https://challenges.cloudflare.com` to `script-src`

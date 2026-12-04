@@ -175,6 +175,26 @@ export function createApp(
       </Page>,
       status ?? 200,
     );
+  // A refusal that cannot stay on its form; a dead reset link opens on it too.
+  const refused =
+    "This request could not be completed. Check your details or request a new link.";
+  const tryAgain = (
+    c: Context,
+    message: string,
+    retry: string,
+    status: 400 | 429 | 503,
+  ) =>
+    c.html(
+      <Page title="Please try again">
+        <p role="alert">{message}</p>
+        <a href={retry}>Try again</a>
+        <p>
+          <a href="/verify">Resend verification</a> ·{" "}
+          <a href="/forgot-password">Reset password</a>
+        </p>
+      </Page>,
+      status,
+    );
   app.get("/login", (c) => signIn(c, new URL(c.req.url).searchParams));
   app.get("/signup", (c) => signUp(c, new URL(c.req.url).searchParams));
   app.get("/verify", (c) =>
@@ -191,9 +211,14 @@ export function createApp(
       </Page>,
     ),
   );
-  app.get("/reset-password", (c) =>
-    resetPassword(c, c.req.query("token") ?? ""),
-  );
+  // Native sends a used, expired or unknown link here with `error` and no
+  // token: answer as a dead token's submission would, without the form.
+  app.get("/reset-password", (c) => {
+    const token = c.req.query("token");
+    return token && c.req.query("error") === undefined
+      ? resetPassword(c, token)
+      : tryAgain(c, refused, "/forgot-password", 400);
+  });
   app.get("/consent", (c) =>
     c.html(
       <Page title="Connect an AI">
@@ -361,7 +386,7 @@ export function createApp(
         messages[key] ??
         (response.status === 429
           ? "Too many attempts. Wait a minute and try again."
-          : "This request could not be completed. Check your details or request a new link.");
+          : refused);
       // A password form's refusal shows on that same form, with what was typed
       // except the password. Not a 5xx (its outcome is uncertain), nor a dead
       // reset link, which needs a new email.
@@ -394,21 +419,14 @@ export function createApp(
             : action === "reset"
               ? "/forgot-password"
               : "/security";
-      return c.html(
-        <Page title="Please try again">
-          <p role="alert">
-            {key === "captcha_unavailable"
-              ? messages[key]
-              : response.status === 503
-                ? "Milton could not confirm the outcome. Try signing in or request a new link before repeating a security change."
-                : alert}
-          </p>
-          <a href={retry}>Try again</a>
-          <p>
-            <a href="/verify">Resend verification</a> ·{" "}
-            <a href="/forgot-password">Reset password</a>
-          </p>
-        </Page>,
+      return tryAgain(
+        c,
+        key === "captcha_unavailable"
+          ? alert
+          : response.status === 503
+            ? "Milton could not confirm the outcome. Try signing in or request a new link before repeating a security change."
+            : alert,
+        retry,
         response.status === 503 ? 503 : response.status === 429 ? 429 : 400,
       );
     }

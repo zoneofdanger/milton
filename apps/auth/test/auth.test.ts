@@ -528,6 +528,51 @@ test("a refused password form stays on its page, keeping email and reset token, 
   expect(busy).toContain("Milton could not confirm the outcome.");
 });
 
+test("a dead or tokenless reset link opens on the try-again page, not the form", async () => {
+  const { rmSync } = await import("node:fs");
+  const { createApp } = await import("../src/app.tsx");
+  const assets = await versionedAssets();
+  const app = createApp(
+    {} as unknown as import("../src/provider.ts").AuthService,
+    assets,
+  );
+  rmSync(assets, { recursive: true, force: true });
+  const get = async (query: string) => {
+    const r = await app.request(
+      "https://auth.meetmilton.com/reset-password" + query,
+    );
+    return [r.status, r.headers.get("cache-control"), await r.text()] as const;
+  };
+  const hostile = '"><script>';
+  for (const query of [
+    "?error=INVALID_TOKEN",
+    "",
+    "?error=" + encodeURIComponent(hostile),
+    "?token=fictional-reset-token&error=INVALID_TOKEN",
+  ]) {
+    const [status, cache, html] = await get(query);
+    // What a dead token's POST answers: its page, status and links.
+    expect(status).toBe(400);
+    expect(cache).toBe("no-store");
+    expect(html).toContain("<title>Please try again · Milton</title>");
+    expect(html).toMatch(
+      /role="alert"[^>]*>This request could not be completed\. Check your details or request a new link\.</,
+    );
+    expect(html).toContain('<a href="/forgot-password">Try again</a>');
+    expect(html).not.toContain("<form");
+    expect(html).not.toContain("fictional-reset-token");
+    expect(html).not.toContain("INVALID_TOKEN");
+    expect(html).not.toContain(hostile);
+    expect(html).not.toContain("&quot;&gt;&lt;script&gt;");
+  }
+  const [status, , html] = await get("?token=fictional-reset-token");
+  expect(status).toBe(200);
+  expect(html).toContain("<title>Set a new password · Milton</title>");
+  expect(html).toContain('<form method="post" action="/form/reset">');
+  expect(html).toContain('name="token" value="fictional-reset-token"');
+  expect(html).not.toContain('role="alert"');
+});
+
 test("consent preselects Read and write when the AI asks for milton:write, else Read only", async () => {
   const { rmSync } = await import("node:fs");
   const { createApp } = await import("../src/app.tsx");

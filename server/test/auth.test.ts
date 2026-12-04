@@ -2181,7 +2181,8 @@ test("an unexpected error shows a browser page PC LOAD LETTER and answers everyt
   }
 });
 
-test("a client's own mistake (TRACE on the app, a body that breaks off, a target with credentials) gets a 4xx before any work and logs nothing; Milton's own errors still surface", async () => {
+/** The three services' fronts, as Cloud Run serves them. */
+async function serviceFronts() {
   const { createCloudApp } = await import("../src/cloud-app");
   const { createAdmitApp, createMcpApp } = await import("../src/index");
   const { admitRuntimeConfig } = await import("../src/config");
@@ -2213,6 +2214,11 @@ test("a client's own mistake (TRACE on the app, a body that breaks off, a target
     mcp: "mcp.example",
     admit: "milton-admit.example.run.app",
   };
+  return { roles, hosts };
+}
+
+test("a client's own mistake (TRACE on the app, a body that breaks off, a target with credentials) gets a 4xx before any work and logs nothing", async () => {
+  const { roles, hosts } = await serviceFronts();
   // A body that breaks off as a client hanging up does: Node's request stream
   // errors with ECONNRESET after the first chunk.
   const brokenBody = () => {
@@ -2230,10 +2236,10 @@ test("a client's own mistake (TRACE on the app, a body that breaks off, a target
   };
   const json = { "Content-Type": "application/json" };
   const form = { "Content-Type": "application/x-www-form-urlencoded" };
-  // How the request arrives: whole; with a body that breaks off; with a
-  // target carrying credentials, as Bun's Request holds it ("userinfo"); or
-  // as @hono/node-server's request holds it under Node, refusing with a
-  // TypeError when its body is first read ("credentials").
+  // How the request arrives: whole; with a body that breaks off; or with a
+  // target carrying credentials, as Bun's Request holds it ("userinfo") or as
+  // @hono/node-server's request holds it under Node, whose body getter then
+  // throws Node's TypeError ("credentials").
   type Arrival = "whole" | "broken" | "credentials" | "userinfo";
   type Case = [
     keyof typeof roles,
@@ -2252,12 +2258,13 @@ test("a client's own mistake (TRACE on the app, a body that breaks off, a target
     headers: Record<string, string>,
     arrival: Arrival,
   ) => {
-    const userinfo = arrival === "userinfo" ? "u:p@" : "";
+    const userinfo = arrival === "whole" || arrival === "broken" ? "" : "u:p@";
     const request = new Request(`http://${userinfo}${hosts[role]}${path}`, {
       method,
       headers: { Host: hosts[role], ...headers },
       ...(arrival === "broken" ? { body: brokenBody(), duplex: "half" } : {}),
-      ...(arrival === "credentials" || arrival === "userinfo"
+      ...((arrival === "credentials" || arrival === "userinfo") &&
+      method !== "GET"
         ? { body: "{}" }
         : {}),
     } as RequestInit);
@@ -2385,20 +2392,119 @@ test("a client's own mistake (TRACE on the app, a body that breaks off, a target
         },
       ],
     );
-    // Only the constructor's TypeError is the client's: anything else thrown
-    // while the request is rebuilt is Milton's and is not turned into a 400.
-    const own = new Request("http://app.example/assistants/keys", {
-      method: "POST",
-      headers: { Host: "app.example", ...form },
-      body: "a=1",
-    });
-    Object.defineProperty(own, "body", {
-      get() {
-        throw new RangeError("Fixture");
-      },
-    });
-    await expect(roles.app(own)).rejects.toThrow(RangeError);
   } finally {
+    errors.mockRestore();
+    infos.mockRestore();
+  }
+});
+
+test("Milton's own error in front of the routes (a body locked before the rebuild, a failing getter, a failed body read, a throw right after the rebuild) is a logged 503 on every service, never a silent 400 or an unlogged 500", async () => {
+  const http = await import("../src/http");
+  const { roles, hosts } = await serviceFronts();
+  const paths = {
+    app: "/assistants/keys",
+    mcp: "/mcp",
+    admit: "/internal/auth/admit",
+  };
+  const post = (role: keyof typeof roles) =>
+    new Request(`http://${hosts[role]}${paths[role]}`, {
+      method: "POST",
+      headers: {
+        Host: hosts[role],
+        "Content-Type": "application/json",
+        Authorization: "Bearer " + clientSettings.admissionSecret,
+      },
+      body: "{}",
+    });
+  const faults: [string, (role: keyof typeof roles) => Request][] = [
+    // A later change that reads the body first, such as a middleware.
+    [
+      "TypeError",
+      (role) => {
+        const request = post(role);
+        request.body!.getReader();
+        return request;
+      },
+    ],
+    [
+      "RangeError",
+      (role) => {
+        const request = post(role);
+        Object.defineProperty(request, "body", {
+          get() {
+            throw new RangeError("Fixture");
+          },
+        });
+        return request;
+      },
+    ],
+  ];
+  // A body read that fails other than by the client hanging up.
+  faults.push([
+    "Error",
+    (role) => {
+      let sent = false;
+      return new Request(post(role), {
+        body: new ReadableStream<Uint8Array>({
+          pull(controller) {
+            if (sent)
+              controller.error(
+                Object.assign(new Error("Premature close"), {
+                  code: "ERR_STREAM_PREMATURE_CLOSE",
+                }),
+              );
+            else controller.enqueue(new TextEncoder().encode("{"));
+            sent = true;
+          },
+        }),
+        duplex: "half",
+      } as RequestInit);
+    },
+  ]);
+  const errors = spyOn(console, "error").mockImplementation(() => {});
+  const infos = spyOn(console, "info").mockImplementation(() => {});
+  const rebuild = http.rebuildRequest;
+  const after = spyOn(http, "rebuildRequest");
+  try {
+    const seen: unknown[] = [];
+    const answer = async (
+      role: keyof typeof roles,
+      fault: string,
+      request: Request,
+    ) => {
+      errors.mockClear();
+      const response = await roles[role](request).catch(() => null);
+      seen.push([
+        role,
+        fault,
+        response?.status ?? "threw",
+        errors.mock.calls.map(([line]) => JSON.parse(String(line)).class),
+      ]);
+    };
+    for (const [fault, make] of faults)
+      for (const role of ["app", "mcp", "admit"] as const)
+        await answer(role, fault, make(role));
+    // A TypeError of Milton's own, thrown right after the rebuild succeeds.
+    after.mockImplementation((...args) => {
+      const rebuilt = rebuild(...args);
+      if (rebuilt instanceof Request) throw new TypeError("Fixture");
+      return rebuilt;
+    });
+    for (const role of ["app", "mcp", "admit"] as const)
+      await answer(role, "after the rebuild", post(role));
+    expect(seen).toEqual(
+      ["TypeError", "RangeError", "Error", "after the rebuild"].flatMap(
+        (fault) =>
+          ["app", "mcp", "admit"].map((role) => [
+            role,
+            fault,
+            503,
+            [fault === "after the rebuild" ? "TypeError" : fault],
+          ]),
+      ),
+    );
+  } finally {
+    after.mockRestore();
     errors.mockRestore();
     infos.mockRestore();
   }

@@ -1,3 +1,4 @@
+import { logUnexpected } from "./error-log";
 import {
   createMcpHandler,
   hostHeaderValidationResponse,
@@ -396,15 +397,21 @@ export function createMiltonHandler(
           ),
         );
       }
-      return withMcpCors(
-        Response.json(
-          withNext({
-            error: "server_unavailable",
-            message: "Milton is unavailable. Try again.",
-          }),
-          { status: 503 },
-        ),
-      );
+      logUnexpected("http", error);
+      return mcpUnavailable();
     }
   };
+}
+
+/** MCP's 503 for an error of Milton's own, with its code and next step. */
+export function mcpUnavailable() {
+  return withMcpCors(
+    Response.json(
+      withNext({
+        error: "server_unavailable",
+        message: "Milton is unavailable. Try again.",
+      }),
+      { status: 503 },
+    ),
+  );
 }

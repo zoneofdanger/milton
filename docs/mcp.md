@@ -199,9 +199,9 @@ a reconnect.
 - Every error result and every MCP HTTP refusal body (invalid token, scope, rate and busy
   limits, oversized request, outage) keeps `error` and `message` and adds `code` (the
   `error`, or `version_conflict` for a replayed historical cover sheet conflict) and
-  `next`: `{action, text}`. A request Node's `Request` refuses, such as a target with
-  credentials, gets the empty 400 in [hosting](hosting.md) instead, and a request whose
-  body breaks off is answered by Node itself, if at all.
+  `next`: `{action, text}`. A request target with credentials, or one that is not a URL,
+  gets the empty 400 in [hosting](hosting.md) instead, and a request whose body breaks
+  off is answered by Node itself, if at all.
 - The action is one of `retry` (repeat the identical call, a save with its request ID),
   `reread` (read again, then save with a new request ID), `fix_input`, `ask_user` or
   `tell_user`. The mapping is one table, `nextSteps` in `mcp-outcomes.ts`; a test checks
@@ -239,6 +239,9 @@ a reconnect.
 - Each call logs the tool, outcome, time and an error code from a fixed list, never text
   or identity.
 - The tool name is read early, so calls refused before dispatch are still logged.
+- An error of Milton's own that is not an auth or store refusal (a failed body read
+  other than the client hanging up, for example) is also logged as an unexpected error,
+  by class and code, before its `server_unavailable` 503.
 
 ## Served text
 

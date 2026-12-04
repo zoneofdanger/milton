@@ -1620,9 +1620,10 @@ try {
         "/oauth2/end-session?" + new URLSearchParams({ client_id: id }),
       );
       assert.deepEqual(
-        [r.status, await r.json()],
+        [r.status, r.headers.get("pragma"), await r.json()],
         [
           400,
+          "no-cache",
           {
             error: "invalid_client",
             error_description: "The logout client does not exist",
@@ -1644,6 +1645,26 @@ try {
         ],
       );
     }
+    // A repeated client_id keeps native's own refusal, before any fetch.
+    const repeated = await call(
+      "/oauth2/end-session?" +
+        new URLSearchParams([
+          ["client_id", "https://documents.example.invalid/honest.json"],
+          ["client_id", "fictional-other-client"],
+        ]),
+      undefined,
+      { accept: "text/html", "sec-fetch-mode": "navigate" },
+    );
+    assert.deepEqual(
+      [repeated.status, await repeated.json()],
+      [
+        400,
+        {
+          error: "invalid_request",
+          error_description: "client_id must not appear more than once",
+        },
+      ],
+    );
     assert.equal(documentFetches.length, fetched);
   }
   group(

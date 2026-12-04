@@ -861,10 +861,13 @@ export function createProvider(
     // plugin refuses a document holding enable_end_session, and a refresh
     // never sets it. So end-session gives native's own refusal of an unknown
     // logout client before native would fetch the document: to a browser
-    // navigation, as native decides one, native's logout error page.
+    // navigation, as native decides one, native's logout error page. A
+    // repeated client_id is left to native, which refuses it before any
+    // fetch.
     if (
       path === "/oauth2/end-session" &&
-      u.searchParams.getAll("client_id").some(isCimdClientIdUrlCandidate)
+      u.searchParams.getAll("client_id").length === 1 &&
+      isCimdClientIdUrlCandidate(u.searchParams.get("client_id")!)
     ) {
       const unknown = "The logout client does not exist";
       const accept = request.headers.get("accept") ?? "";
@@ -888,7 +891,12 @@ export function createProvider(
             },
           },
         );
-      return json({ error: "invalid_client", error_description: unknown }, 400);
+      const refused = json(
+        { error: "invalid_client", error_description: unknown },
+        400,
+      );
+      refused.headers.set("pragma", "no-cache");
+      return refused;
     }
     if (
       path === "/oauth2/introspect" &&

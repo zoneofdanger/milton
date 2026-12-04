@@ -98,6 +98,10 @@ checked-out commit itself, which would count no migration as new.
   page's host-only cookie claim stops holding for either service. Each claim and each
   SQL or setting value must be found exactly once in its expected shape, so rewording
   either side fails the check instead of passing it.
+- The connection-facts check fails, listing the files, when a tracked file under
+  `apps/site` or `packages/theme` (everything the site builds from) other than
+  `apps/site/src/data/connect.ts` contains `mcp.meetmilton.com`, in any case
+  ([site](site.md)).
 
 ## Theme
 

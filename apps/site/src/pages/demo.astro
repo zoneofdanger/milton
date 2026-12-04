@@ -7,6 +7,7 @@ import SiteLayout from "../layouts/SiteLayout.astro";
 import "asciinema-player/dist/bundle/asciinema-player.css";
 import playerScript from "asciinema-player/dist/bundle/asciinema-player.min.js?url";
 import cast from "../data/milton-demo.cast?url";
+import { CLAUDE_CODE_COMMAND } from "../data/connect";
 ---
 
 <SiteLayout
@@ -25,7 +26,7 @@ import cast from "../data/milton-demo.cast?url";
       </figcaption>
     </figure>
     <p>Add Milton to Claude Code:</p>
-    <pre><code>claude mcp add --transport http --scope user milton https://mcp.meetmilton.com/mcp</code></pre>
+    <pre><code>{CLAUDE_CODE_COMMAND}</code></pre>
     <p>
       <a href="/setup">Set up Milton in your AI →</a>
     </p>

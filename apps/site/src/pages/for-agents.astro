@@ -1,5 +1,6 @@
 ---
 import SiteLayout from "../layouts/SiteLayout.astro";
+import { MCP_URL } from "../data/connect";
 ---
 
 <SiteLayout
@@ -44,10 +45,9 @@ import SiteLayout from "../layouts/SiteLayout.astro";
     <section aria-labelledby="connection">
       <h2 id="connection">Connection and tools</h2>
       <p>
-        MCP server: <code class="mcp-url">https://mcp.meetmilton.com/mcp</code>.
-        Connect with remote MCP and OAuth sign-in; read/save tools are required.
-        Client plans and workspace policies may restrict access. See{" "}
-        <a href="/setup">Setup</a>.
+        MCP server: <code class="mcp-url">{MCP_URL}</code>. Connect with remote
+        MCP and OAuth sign-in; read/save tools are required. Client plans and
+        workspace policies may restrict access. See <a href="/setup">Setup</a>.
       </p>
       <p>
         Check for existing Milton tools before setup. Verify a successful{" "}
@@ -84,9 +84,8 @@ import SiteLayout from "../layouts/SiteLayout.astro";
         <li>
           Claude Code:{" "}
           <code>
-            claude mcp add --transport http milton
-            https://mcp.meetmilton.com/mcp --header "Authorization: Bearer
-            &lt;key&gt;"
+            claude mcp add --transport http milton {MCP_URL} --header
+            "Authorization: Bearer &lt;key&gt;"
           </code>
         </li>
         <li>

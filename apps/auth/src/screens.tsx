@@ -285,6 +285,15 @@ export function ResetForm({
     </>
   );
 }
+/** The mailed verification link's page: its button posts the token. */
+export function VerifyEmail({ token }: { token: string }) {
+  return (
+    <form method="post" action="/form/verify-email">
+      <input type="hidden" name="token" value={token} />
+      <button type="submit">Continue</button>
+    </form>
+  );
+}
 export function Consent({ query }: { query: URLSearchParams }) {
   const requested = (query.get("scope") ?? "").split(" ");
   const canWrite = requested.includes("milton:write");

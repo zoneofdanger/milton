@@ -5914,11 +5914,28 @@ try {
       });
       assert.equal(signedUp.status, 200, "native sign-up");
       await drainMail();
-      const verified = await p.web(
-        mail.findLast((m) => m.kind === "verify")!.url,
-        { method: "GET" },
+      // The mailed link shows a page; its button's POST verifies.
+      const page = await p.web(mail.findLast((m) => m.kind === "verify")!.url, {
+        method: "GET",
+      });
+      assert.equal(page.status, 200, "verification link");
+      const token = /name="token" value="([^"]*)"/.exec(await page.text())?.[1];
+      assert(token, "verification page");
+      const verified = await p.web(AUTH_ORIGIN + "/form/verify-email", {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/x-www-form-urlencoded",
+          Origin: AUTH_ORIGIN,
+        },
+        body: new URLSearchParams({ token }),
+      });
+      assert.equal(verified.status, 200, "verification");
+      assert(
+        (await verified.text()).includes(
+          `<a href="${AUTH_ORIGIN}/security">Continue</a>`,
+        ),
+        "verification lands on account security",
       );
-      assert.equal(verified.status, 302, "verification link");
       const subject = (
         await owner.query<{ id: string }>(
           'SELECT id FROM milton_auth."user" WHERE email=$1',

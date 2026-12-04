@@ -141,6 +141,7 @@ export async function httpFixture(
       for (const path of [
         "/login",
         "/signup",
+        "/api/auth/verify-email?token=fictional.jwt.token",
         "/verify",
         "/forgot-password",
         "/reset-password?token=fictional-form-token",
@@ -149,7 +150,8 @@ export async function httpFixture(
         const r = await call(path);
         assert.equal(r.status, 200);
         assert(r.body.includes("/auth.css"));
-        assert(!r.body.includes("<script>"));
+        // No page runs script or moves itself (nothing presses a button).
+        assert(!/<script|\son\w+=|http-equiv="refresh"/i.test(r.body), path);
         assert.equal(r.headers["referrer-policy"], "strict-origin", path);
         assert(
           r.body.includes('<meta name="referrer" content="strict-origin"'),

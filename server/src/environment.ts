@@ -6,8 +6,18 @@ import { config } from "@dotenvx/dotenvx";
 export function loadEnvironment(env: NodeJS.ProcessEnv = process.env) {
   const path = env.MILTON_ENCRYPTED_ENV_FILE;
   if (!path) return env; // Local development and staged rollout.
+  // Each refusal's code says which step failed: the file or its decryption.
+  const unavailable = (code: "env_file_unreadable" | "env_decrypt_failed") =>
+    Object.assign(new Error("Milton runtime secrets are unavailable."), {
+      code,
+    });
+  let value: string;
   try {
-    const value = readFileSync(path, "utf8");
+    value = readFileSync(path, "utf8");
+  } catch {
+    throw unavailable("env_file_unreadable");
+  }
+  try {
     const resolved: Record<string, string> = {};
     for (const [key, value] of Object.entries(env))
       if (value !== undefined) resolved[key] = value;
@@ -23,6 +33,6 @@ export function loadEnvironment(env: NodeJS.ProcessEnv = process.env) {
     });
     return resolved;
   } catch {
-    throw new Error("Milton runtime secrets are unavailable.");
+    throw unavailable("env_decrypt_failed");
   }
 }

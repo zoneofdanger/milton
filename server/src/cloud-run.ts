@@ -6,12 +6,18 @@ import { createCloudApp } from "./cloud-app";
 import { logUnexpected } from "./error-log";
 import { closeDatabasePools } from "./store/database";
 
+// The startup check under way, logged as the refusal's reason: a fixed name,
+// never the value it refused.
+let check: "environment" | "port" | "service" | "configuration" = "environment";
 try {
   const env = loadEnvironment();
+  check = "port";
   const port = Number(env.PORT ?? 8080);
   if (!Number.isInteger(port) || port < 1 || port > 65535) throw new Error();
+  check = "service";
   if (!["app", "mcp", "admit"].includes(env.MILTON_SERVICE ?? ""))
     throw new Error();
+  check = "configuration";
   const fetch =
     env.MILTON_SERVICE === "app"
       ? createCloudApp(runtimeConfig(env))
@@ -30,6 +36,6 @@ try {
   process.once("SIGINT", shutdown);
 } catch (error) {
   // Runtime configuration unavailable or invalid; never log its values.
-  logUnexpected("startup", error);
+  logUnexpected("startup", error, check);
   process.exitCode = 1;
 }

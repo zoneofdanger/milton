@@ -1,5 +1,7 @@
 import { expect, test, spyOn } from "bun:test";
 import { brotliDecompressSync, gunzipSync } from "node:zlib";
+import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
 import { sql } from "drizzle-orm";
 import { createMiltonApp } from "../src/index";
 import { navigation, page } from "../src/pages";
@@ -329,6 +331,92 @@ test("the admission role serves auth's two calls and nothing else", async () => 
     expect((await request(path)).status).toBe(404);
     expect((await request(path, "GET")).status).toBe(404);
   }
+});
+
+// The Cloud Run entry point, run as its own process with only the variables
+// given and planted values that must never reach its output. `$DIR` in a value
+// is a fresh directory holding `payload.env`. A start that does not refuse is
+// stopped after 10 s.
+const plantedDatabaseUrl =
+  "postgresql://canary_role_5821:canary-pass-9147@canary-host-3307.invalid:6543/milton";
+function startup(env: Record<string, string>) {
+  const dir = mkdtempSync(`${tmpdir()}/milton-startup-`);
+  try {
+    // A value under a key nothing else sets, so decryption is not skipped.
+    writeFileSync(`${dir}/payload.env`, 'FICTIONAL_EXTRA="encrypted:BAAA"\n');
+    const run = Bun.spawnSync(
+      [
+        process.execPath,
+        "--no-env-file",
+        new URL("../src/cloud-run.ts", import.meta.url).pathname,
+      ],
+      {
+        cwd: dir,
+        env: Object.fromEntries(
+          Object.entries({
+            PATH: process.env.PATH!,
+            MILTON_SERVICE: "app",
+            PORT: "18440",
+            APP_ORIGIN: appOrigin,
+            AUTH_ISSUER: issuer,
+            MCP_RESOURCE: resource,
+            AUTH_APP_CLIENT_ID: "fictional-app-client",
+            AUTH_APP_CLIENT_SECRET: "fictional-app-secret-".repeat(2),
+            MILTON_TRIAL_FINGERPRINT_KEY: "fictional-fingerprint-key-".repeat(
+              2,
+            ),
+            DATABASE_URL: plantedDatabaseUrl,
+            ...env,
+          })
+            .filter(([, v]) => v !== "")
+            .map(([k, v]) => [k, v.replace("$DIR", dir)]),
+        ),
+        stdout: "pipe",
+        stderr: "pipe",
+        timeout: 10000,
+      },
+    );
+    const output = run.stdout.toString() + run.stderr.toString();
+    for (const planted of ["canary", "5821", "9147", "3307", "6543", dir])
+      expect(output).not.toContain(planted);
+    return { exit: run.exitCode, lines: output.trim().split("\n") };
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+}
+const refusal = (
+  reason: string,
+  fields: { class?: string; code?: string } = {},
+) =>
+  JSON.stringify({
+    event: "unexpected_error",
+    where: "startup",
+    reason,
+    class: fields.class ?? "Error",
+    ...(fields.code ? { code: fields.code } : {}),
+  });
+
+test("each startup refusal names the check that refused, never its value, and exits 1", () => {
+  for (const [env, line] of [
+    [{ MILTON_SERVICE: "canary-service" }, refusal("service")],
+    [{ PORT: "65536" }, refusal("port")],
+    [
+      { MILTON_ENCRYPTED_ENV_FILE: "$DIR/canary-missing.env" },
+      refusal("environment", { code: "env_file_unreadable" }),
+    ],
+    [
+      {
+        MILTON_ENCRYPTED_ENV_FILE: "$DIR/payload.env",
+        DOTENV_PRIVATE_KEY: "1".repeat(64),
+      },
+      refusal("environment", { code: "env_decrypt_failed" }),
+    ],
+    [
+      { APP_ORIGIN: "ftp://canary-host-3307.invalid" },
+      refusal("configuration", { class: "StoreError", code: "configuration" }),
+    ],
+  ] as const)
+    expect(startup(env)).toEqual({ exit: 1, lines: [line] });
 });
 
 test("page fonts and favicons are local while other browser restrictions stay closed", async () => {

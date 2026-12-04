@@ -53,8 +53,8 @@ call itself and the text AIs are served.
   up the account; invalid or inactive is 401, a real status or key outage is 503, with no
   stale-positive fallback. A bad binding refuses before scope, and scope before the
   account.
-- Both reads require `milton:read`; `create_memo` requires read and write, including
-  direct calls. Read grants list one tool; write grants list two.
+- Every call requires `milton:read`; `create_memo` also requires `milton:write`,
+  including direct calls. Read grants list one tool; write grants list two.
 - A bad token gets a 401 whose `WWW-Authenticate` points the client to the sign-in
   metadata.
 - Each request looks up the active writing account by exact verified issuer and subject
@@ -164,8 +164,10 @@ a reconnect.
   `rounds` or `report_id`, in the nested memo, a memo sent as a JSON-object string, or
   beside a flattened memo. Only key names are looked at, never the words of a final,
   first draft or request. Unknown keys elsewhere meet the strict schema.
-- A one-line field holding a bidi span control is refused the same way, in every form
-  (object, JSON-object string, flattened, `memo_context`).
+- A one-line field holding a bidi span control is refused at dispatch too, in every form
+  (object, JSON-object string, flattened, `memo_context`), but answered directly: it
+  sends no `notifications/tools/list_changed` of its own, only the first-call one
+  ([below](#served-text)) when it is the AI's first call.
 - Each such refusal names its guidance, and its words follow a receipt lookup under the
   call's request id ([saves](saves.md#rollout-boundary)): with no receipt, `field` is
   `removed_unsaved` or `bidi_unsaved` and the message says no save under this

@@ -191,12 +191,14 @@ const deletionUnderway = () =>
   );
 
 // Stored before anything else happens with it, so a later failure leaves it
-// findable. A refused link means the account's deletion has begun (or its row is
-// gone with it). Two creates in the same minute share an idempotency key, so
-// Stripe may have answered with the customer another request already linked:
-// that one (`held` reads the row's) is the deletion's to end. Any other is
-// linked nowhere and may hold the email, so it is deleted at Stripe straight
-// away, best effort: a failed delete is only logged, and leaves it at Stripe.
+// findable. Two creates in the same minute share an idempotency key, so Stripe
+// may have answered with the customer another request already linked; two in
+// different minutes make two customers, and the link keeps the one stored first
+// and answers it. A refused link means the account's deletion has begun (or its
+// row is gone with it), and a customer the row holds (`held`) is the deletion's
+// to end. Any customer made here that the row does not hold is linked nowhere
+// and may hold the email, so it is deleted at Stripe straight away, best
+// effort: a failed delete is only logged, and leaves it at Stripe.
 async function createCustomer(
   billing: StripeApiConfig,
   userId: string,
@@ -214,12 +216,16 @@ async function createCustomer(
     stripeCustomer,
     idempotencyKey("customer", userId),
   );
-  const customer = await link(created.id);
-  if (customer) return customer;
-  if ((await held()) !== created.id)
-    await deleteCustomer(billing, created.id).catch((error: unknown) =>
+  const discard = () =>
+    deleteCustomer(billing, created.id).catch((error: unknown) =>
       logUnexpected("billing", error),
     );
+  const customer = await link(created.id);
+  if (customer) {
+    if (customer !== created.id) await discard();
+    return customer;
+  }
+  if ((await held()) !== created.id) await discard();
   throw deletionUnderway();
 }
 

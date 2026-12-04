@@ -180,6 +180,11 @@ covers:
 - Any other status gets Checkout in subscription mode, card required, no trial; each
   session expires after 31 minutes (Stripe's 30-minute minimum plus a minute), not 24
   hours.
+- Without a stored customer, Checkout creates one and links it unless the row already
+  holds one, then opens the session for the linked customer. Two checkouts either side
+  of a minute boundary have different idempotency keys and make two customers; the one
+  not linked is deleted at Stripe straight away, best effort: a failed delete is only
+  logged, and leaves that customer at Stripe.
 - `/billing/portal` sends an account with a stored customer to the Stripe portal, and
   answers 409 without one.
 - Before sending anyone to Stripe, both routes copy the sign-in email to a stored

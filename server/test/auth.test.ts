@@ -1,4 +1,4 @@
-import { expect, test, spyOn } from "bun:test";
+import { expect, setSystemTime, test, spyOn } from "bun:test";
 import { brotliDecompressSync, gunzipSync } from "node:zlib";
 import { sql } from "drizzle-orm";
 import { createMiltonApp } from "../src/index";
@@ -151,6 +151,8 @@ function fakeStripe() {
     subscriptions: [] as Record<string, unknown>[],
     // Runs as Stripe creates or updates a customer, before it answers.
     onCustomer: async () => {},
+    // The ids the next customer creates answer, in order; then cus_fixture.
+    customerIds: [] as string[],
     // Runs as Stripe creates a Checkout session, before it answers.
     onSession: async () => {},
     calls: [] as Record<string, unknown>[],
@@ -187,7 +189,9 @@ function fakeStripe() {
       }
       if (path === "/v1/customers") {
         await stripe.onCustomer();
-        return Response.json({ id: "cus_fixture" });
+        return Response.json({
+          id: stripe.customerIds.shift() ?? "cus_fixture",
+        });
       }
       if (path === "/v1/customers/cus_fixture" && method === "POST") {
         await stripe.onCustomer();
@@ -1327,6 +1331,52 @@ test("account deletion: a refused link leaves alone the customer an earlier requ
     ]);
   } finally {
     quiet.mockRestore();
+    await fixture.dispose();
+  }
+}, 30000);
+
+test("checkout: of two customers made in different minutes, the one not linked is deleted at once and the linked one is kept", async () => {
+  const fixture = await deletionFixture();
+  const { local, send, stripe } = fixture;
+  const start = Date.now();
+  try {
+    // A returning identity: a status but no customer, so checkout makes one.
+    await local.db.query(
+      sql`UPDATE trial_accounts SET stripe_customer_id=NULL,subscription_status='canceled'`,
+    );
+    // While Stripe creates this checkout's customer, a second checkout in the
+    // next minute, so under another idempotency key, makes its own and links it.
+    await send("/");
+    setSystemTime(new Date(start));
+    stripe.customerIds = ["cus_fixture", "cus_fixtureUnlinked"];
+    let earlier: Response | undefined;
+    stripe.onCustomer = async () => {
+      stripe.onCustomer = async () => {};
+      setSystemTime(new Date(start + 60_000));
+      earlier = await send("/billing/checkout", {});
+    };
+    const later = await send("/billing/checkout", {});
+    expect(earlier?.status).toBe(200);
+    expect(later.status).toBe(200);
+    const creates = stripe.calls.filter(
+      ({ call }) => call === "POST /v1/customers",
+    );
+    expect(creates).toHaveLength(2);
+    expect(creates[0]!.idempotency).not.toBe(creates[1]!.idempotency);
+    // Both sessions open for the linked customer; only the other is deleted.
+    expect(
+      stripe.calls
+        .filter(({ call }) => call === "POST /v1/checkout/sessions")
+        .map(({ customer }) => customer),
+    ).toEqual(["cus_fixture", "cus_fixture"]);
+    expect(
+      stripe.calls
+        .map(({ call }) => String(call))
+        .filter((call) => call.startsWith("DELETE")),
+    ).toEqual(["DELETE /v1/customers/cus_fixtureUnlinked"]);
+    expect((await fixture.remains()).customer).toBe("cus_fixture");
+  } finally {
+    setSystemTime();
     await fixture.dispose();
   }
 }, 30000);

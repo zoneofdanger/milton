@@ -203,8 +203,8 @@ covers:
 
 - Limits live in a single `store_config` row and are validated on read; invalid limits
   refuse every MCP call and sign-in, but no memo bound reads them ([memos](memos.md)).
-- The runtime role can read and lock the `store_config` row but cannot change its
-  settings.
+- The runtime roles can only read the `store_config` row: they hold `SELECT` on it and
+  nothing else, so they can neither lock nor change it.
 
 ## Usage
 

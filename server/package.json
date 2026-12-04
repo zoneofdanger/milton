@@ -15,26 +15,26 @@
   },
   "dependencies": {
     "@dotenvx/dotenvx": "2.38.2",
-    "@hono/node-server": "2.1.5",
+    "@hono/node-server": "2.1.11",
     "@milton/forwarded-client": "workspace:*",
     "@milton/theme": "workspace:*",
     "@modelcontextprotocol/server": "2.4.0",
     "drizzle-orm": "0.45.4",
-    "hono": "4.13.16",
-    "jose": "6.2.15",
-    "stripe": "23.1.0",
+    "hono": "4.13.23",
+    "jose": "6.2.19",
+    "stripe": "23.2.0",
     "zod": "4.6.7",
-    "openid-client": "6.8.9",
+    "openid-client": "6.9.1",
     "pg": "8.23.1"
   },
   "devDependencies": {
-    "@electric-sql/pglite": "0.5.13",
+    "@electric-sql/pglite": "0.5.17",
     "@modelcontextprotocol/sdk": "1.32.2",
     "@types/bun": "catalog:",
     "@types/node": "catalog:",
     "drizzle-kit": "0.31.11",
     "typescript": "catalog:",
-    "vite": "8.3.5",
-    "@types/pg": "8.15.5"
+    "vite": "8.4.1",
+    "@types/pg": "8.23.1"
   }
 }

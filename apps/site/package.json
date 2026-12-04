@@ -14,10 +14,10 @@
     "@milton/theme": "workspace:*",
     "@vercel/analytics": "2.0.1",
     "asciinema-player": "3.17.0",
-    "astro": "7.3.5"
+    "astro": "7.4.14"
   },
   "devDependencies": {
-    "@astrojs/check": "0.9.10",
+    "@astrojs/check": "0.9.12",
     "typescript": "6.0.3"
   },
   "engines": {

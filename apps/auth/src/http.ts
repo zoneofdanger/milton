@@ -49,7 +49,9 @@ export function nativeEndpointEnabled(path: string) {
   );
 }
 /** What the wrapper throws for an authorization error native would send to an
- * app's own scheme; the app answers it with its error page, status 400. A
+ * app's own scheme, or for an authorize naming a redirect URI no Location
+ * header can carry as written; the app answers it
+ * with its error page, status 400. A
  * message, not a class: the app bundle and the wrapper may load separately. */
 export const APP_SCHEME_ERROR = "authorization_error_to_app_scheme";
 export function json(value: unknown, status = 200) {

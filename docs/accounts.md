@@ -138,6 +138,13 @@ The app never handles passwords or native cookies.
   to the app, and Allow still sends the code: the person chose on Milton's screen. A
   `prompt=none` never yields a code: each new authorize needs its own consent, and
   repeating an approved one is refused (400 `invalid_grant`).
+- Registration refuses (400 `invalid_redirect_uri`) a redirect URI whose query already
+  has an `error` key, which would read as an error even beside a code, or that holds a
+  character outside printable ASCII, which no Location header carries as written (native
+  would answer 500 or 503). An authorize naming such a URI, from a client registered
+  earlier or a document client (which skips registration), gets the "Please try again"
+  page, 400, before native runs. A document client whose own redirect URI has an `error`
+  key is not refused: after Allow or Deny its person sees that page, not a launch.
 - The consent screen offers Read only, and Read and write only when the AI's request
   includes `milton:write`. It preselects Read and write when that is offered, otherwise
   Read only; the person can still choose Read only. Read only reads memos as reports;

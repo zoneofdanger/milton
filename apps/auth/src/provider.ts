@@ -884,6 +884,31 @@ export function createProvider(
       )
     )
       return json({ error: "client_capability_refused" }, 400);
+    // A redirect URI whose query already has an `error` key would read as an
+    // error even when it carries a code (so its app would get the error page
+    // after Allow). One with a character outside printable ASCII (a control
+    // character, or any non-ASCII) cannot be sent as written in a Location
+    // header: native answers its error redirect with a 5xx. So registration
+    // refuses both, and an authorize naming such a URI (a client registered
+    // before this rule, or a document client, which skips registration) gets
+    // the error page before native runs.
+    const unsendable = /[^\x20-\x7e]/;
+    if (
+      path === "/oauth2/register" &&
+      Array.isArray(body.redirect_uris) &&
+      body.redirect_uris.some(
+        (uri) =>
+          typeof uri === "string" &&
+          (unsendable.test(uri) ||
+            (URL.canParse(uri) && new URL(uri).searchParams.has("error"))),
+      )
+    )
+      return json({ error: "invalid_redirect_uri" }, 400);
+    if (
+      path === "/oauth2/authorize" &&
+      u.searchParams.getAll("redirect_uri").some((uri) => unsendable.test(uri))
+    )
+      throw new Error(APP_SCHEME_ERROR);
     if (
       path === "/oauth2/introspect" &&
       (request.method !== "POST" ||

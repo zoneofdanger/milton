@@ -1328,6 +1328,41 @@ try {
       ),
       "https://assistant.example.invalid/callback" + shapes[0]![1] + iss,
     );
+    // Registration refuses a redirect URI whose query already has an `error`
+    // key (read as the error it would carry) or with a character outside
+    // printable ASCII (no Location header carries it as written).
+    for (const uri of [
+      "ms-msdt://host/x?error=0",
+      "https://assistant.example.invalid/callback?state=s&error",
+      "http://127.0.0.1:33418/callback?%65rror=x",
+      "https://assistant.example.invalid/call\u0001back",
+      "ms-msdt://host/\u007fx",
+      "http://127.0.0.1:33418/call\tback",
+      "https://assistant.example.invalid/日本",
+    ]) {
+      await clear();
+      const r = await call("/oauth2/register", {
+        client_name: "Fictional native assistant",
+        token_endpoint_auth_method: "none",
+        grant_types: ["authorization_code"],
+        application_type: "native",
+        redirect_uris: ["ms-msdt://host/x", uri],
+      });
+      assert.equal(r.status, 400, JSON.stringify(uri));
+      assert.equal(
+        ((await r.json()) as { error: string }).error,
+        "invalid_redirect_uri",
+      );
+    }
+    // A client registered before that rule keeps its URI, and its own
+    // `error=access_denied` exempts nothing: only a Deny on consent is.
+    const earlier = "ms-msdt://host/x?error=access_denied";
+    clients.set(earlier, clients.get("search-ms://host/x")!);
+    await p.owner.query(
+      `update milton_auth."oauthClient" set "redirectUris"=$1 where "clientId"=$2`,
+      [JSON.stringify([earlier]), clients.get(earlier)],
+    );
+    await refused(ask(earlier, { prompt: "none" }));
     for (const [k, v] of jar) cookies.set(k, v);
     cookie = jarHeader;
     // Signed in, no approval yet: prompt=none is consent_required.

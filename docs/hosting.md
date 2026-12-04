@@ -91,7 +91,9 @@ are in [server/README.md](../server/README.md).
   backoff for about 15 seconds, while a role refusal fails at once. App and MCP startup
   do no database work.
 - A failed start, on any service, prints one line and exits 1 once the line is written
-  (auth first closes its database pool, waiting at most 1 s):
+  (auth first closes its database pool, waiting at most 1 s). A line that cannot be
+  written (stderr a full pipe nobody reads) does not hold the exit: it comes after 2 s
+  (auth: 3 s). SIGTERM during that wait keeps exit 1:
   `{"event":"unexpected_error","where":"startup","reason":…,"class":…,"code":…}`.
   `reason` names the check that refused: `environment`, `port`, `service`,
   `configuration`, `database_url` or `listen` (auth: `environment`, `configuration`,
@@ -130,10 +132,11 @@ are in [server/README.md](../server/README.md).
   Auth's `auth_request` line also names `where`: for an API call the step that failed
   (`rate_limit`, `userinfo`, `native`, `admission`, `mail_capture`, `mail_queue` or
   `response`); for a page or form, its route pattern (`/security`, `/form/:action`).
-  Only failures of Milton's dependencies log. A failure while reading the request (a
-  body cut short, reset, over the limit or not UTF-8) is the client's and logs nothing,
-  on a form or an API call (which answers 400); nor do a destination refused as unsafe
-  or a session lookup auth refused or has already logged.
+  Only Milton's own failures log. The three a client causes while sending a form body
+  (a connection reset or cut short, a body over the limit, bytes not UTF-8) log
+  nothing; any other failure while reading it does. An API call answers any failure
+  reading its body with 400 and no line. Nor do a destination refused as unsafe or a
+  session lookup auth refused or has already logged.
 - The client address for per-network limits comes from `packages/forwarded-client`: the
   second-to-last `X-Forwarded-For` entry Google's load balancer appends, never the first.
 

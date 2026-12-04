@@ -193,7 +193,7 @@ test("a draft accepted with only spacing changed is untouched, stored byte for b
     ["trailing newline", d, `${d}\n`, "untouched"],
     ["trailing newline and spaces", d, `${d}  \n`, "untouched"],
     ["CRLF line endings", d, d.replaceAll("\n", "\r\n"), "untouched"],
-    ["NBSP for one space", d, d.replace("for us", "for us"), "untouched"],
+    ["NBSP for one space", d, d.replace("for us", "for\u00a0us"), "untouched"],
     ["double space after a period", d, d.replace(". C", ".  C"), "untouched"],
     ["a blank line removed", d, d.replace("Dana,\n\n", "Dana,\n"), "untouched"],
     [
@@ -209,13 +209,19 @@ test("a draft accepted with only spacing changed is untouched, stored byte for b
       quoted.replace('"Friday"', "“Friday”"),
       "steered",
     ],
-    ["zero-width space", d, d.replace("Friday", "Fri​day"), "steered"],
+    ["zero-width space", d, d.replace("Friday", "Fri\u200bday"), "steered"],
   ];
   const local = await localStore();
   try {
     // Each row alone on an account, for its report; all of them on "board",
-    // oldest first, for the scoreboard.
-    await seedUsers(local.pg, "board", ...rows.map((_, i) => `row${i}`));
+    // oldest first, for the scoreboard, and again in edit mode on "edits".
+    await seedUsers(
+      local.pg,
+      "board",
+      "edits",
+      "paths",
+      ...rows.map((_, i) => `row${i}`),
+    );
     for (const [i, [name, first, accepted, expected]] of rows.entries()) {
       const memo = {
         first_draft: first,
@@ -223,6 +229,9 @@ test("a draft accepted with only spacing changed is untouched, stored byte for b
         mode: "draft",
       } as const;
       await fixtureStore(local.db, "board").saveMemo(memoSave(memo));
+      await fixtureStore(local.db, "edits").saveMemo(
+        memoSave({ ...memo, mode: "edit" }),
+      );
       const store = fixtureStore(local.db, `row${i}`);
       const saved = await store.saveMemo(memoSave(memo));
       expect([name, saved.memo!.tier]).toEqual([name, expected]);
@@ -248,14 +257,59 @@ test("a draft accepted with only spacing changed is untouched, stored byte for b
       ]);
       expect(change(first, accepted) === 0).toBe(expected === "untouched");
     }
-    // The scoreboard's "accepted as-is" is the same test: the first five
-    // rows only change spacing; of the latest five, only the blank line.
-    const [drafts] = (await tpsStore(local.db, "board").read()).scoreboard;
-    expect(drafts).toMatchObject({
+    // A pair too large to itemize, or a kept draft with no list, is steered.
+    const many = (p: string) =>
+      Array.from({ length: 2001 }, (_, i) => `${p}${i}`).join(" ");
+    const large = changeList(many("w"), many("v"));
+    expect(large.state).toBe("too_large");
+    expect(tier({ state: "kept", mode: "draft", changes: large })).toBe(
+      "steered",
+    );
+    expect(tier({ state: "kept", mode: "draft" })).toBe("steered");
+    // A replace standing in for its kept draft, and an edit started from a
+    // final on file, are judged from the stored draft to the new final.
+    const paths = fixtureStore(local.db, "paths");
+    const edited = "Hi Dana,\n\nThursday is out. Friday?\n\nSam";
+    const kept = await paths.saveMemo(
+      memoSave({ first_draft: d, final: edited, mode: "draft" }),
+    );
+    expect(kept.memo!.tier).toBe("steered");
+    const replaced = await paths.saveMemo(
+      memoSave({
+        first_draft_missing: true,
+        mode: "draft",
+        final: `${d}\n`,
+        replaces: kept.memo!.memo_id,
+      }),
+    );
+    expect(replaced.memo).toMatchObject({
+      memo_id: kept.memo!.memo_id,
+      tier: "untouched",
+    });
+    const started = await paths.saveMemo(
+      memoSave({
+        first_draft: edited,
+        mode: "edit",
+        final: d.replaceAll("\n", "\r\n"),
+        started_from: `${d}\n`,
+      }),
+    );
+    expect(started.memo).toMatchObject({
+      memo_id: kept.memo!.memo_id,
+      tier: "untouched",
+    });
+    // The scoreboard's "accepted as-is" is the same test, in edit mode too:
+    // the first five rows only change spacing; of the latest five, only the
+    // blank line.
+    const shares = {
       count: rows.length,
       earlier: { accepted: 1 },
       latest: { accepted: 0.2 },
-    });
+    };
+    const [drafts] = (await tpsStore(local.db, "board").read()).scoreboard;
+    expect(drafts).toMatchObject(shares);
+    const [, edits] = (await tpsStore(local.db, "edits").read()).scoreboard;
+    expect(edits).toMatchObject(shares);
   } finally {
     await local.dispose();
   }

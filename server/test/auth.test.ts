@@ -1088,7 +1088,11 @@ test("account deletion needs the exact phrase and a fresh sign-in; either refusa
       confirm: "delete my acount",
     });
     expect(wrong.status).toBe(400);
-    expect(await wrong.text()).toContain("Nothing was deleted.");
+    const refused = await wrong.text();
+    expect(refused).toContain("Nothing was deleted.");
+    expect(refused).toContain(
+      '<a href="/account/delete">Back to account deletion</a>',
+    );
     await local.db.query(
       sql`UPDATE milton_guard.fixture_authority SET fresh=false`,
     );

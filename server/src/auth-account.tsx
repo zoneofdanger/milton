@@ -99,7 +99,12 @@ export const accountDeletion = async (ctx: PageContext): Promise<Response> => {
   if (form.get("confirm") !== phrase)
     return page(
       "Confirmation required",
-      <p>Type {phrase} exactly. Nothing was deleted.</p>,
+      <>
+        <p>Type {phrase} exactly. Nothing was deleted.</p>
+        <p>
+          <a href="/account/delete">Back to account deletion</a>
+        </p>
+      </>,
       400,
     );
   const { operation, failed } = await deletion.run(

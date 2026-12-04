@@ -17,7 +17,10 @@ import {
   getOAuthProviderState,
   oauthProvider,
 } from "@better-auth/oauth-provider";
-import { cimd } from "@better-auth/cimd";
+import {
+  createCimdClientDiscovery,
+  validateClientIdUrl,
+} from "@better-auth/cimd";
 import { fetchClientMetadataResource } from "@better-auth/cimd/node";
 import type { DBFieldAttribute } from "@better-auth/core/db";
 import { PostgresDialect } from "kysely";
@@ -338,6 +341,34 @@ export function createProvider(
         error: "admission_retry_required",
       });
   }
+  // Client metadata documents (an https client ID is its document's URL).
+  // The resolver takes a fetch permit (its per-minute, per-origin and
+  // concurrency budgets) before it checks the URL, so a client ID no
+  // document could ever be fetched for is refused here first, with the
+  // refusal the fetch would have given, and spends none of them.
+  const documents = createCimdClientDiscovery({
+    fetchClientMetadataResource:
+      options.boundaries?.clientDocument ?? fetchClientMetadataResource,
+    originBoundFields: ["post_logout_redirect_uris"],
+    metadataProfile: "mcp-2026-07-28",
+    isMetadataDocumentUrlAllowed: metadataDocumentUrlAllowed,
+  });
+  const clientDocuments: typeof documents = {
+    ...documents,
+    resolve: (ctx, clientId, existing) => {
+      const refused =
+        validateClientIdUrl(clientId) ??
+        (metadataDocumentUrlAllowed(clientId)
+          ? null
+          : "client_id URL is not permitted by the server's fetch policy");
+      if (refused)
+        throw new APIError("BAD_REQUEST", {
+          error: "invalid_client",
+          error_description: refused,
+        });
+      return documents.resolve(ctx, clientId, existing);
+    },
+  };
   const provider = betterAuth({
     baseURL: AUTH_ORIGIN,
     basePath: "/api/auth",
@@ -595,6 +626,12 @@ export function createProvider(
       oauthProvider({
         loginPage: "/login",
         consentPage: "/consent",
+        extensions: options.owner
+          ? [{ clientDiscovery: clientDocuments }]
+          : [
+              { claims: { accessToken: claims, idToken: claims } },
+              { clientDiscovery: clientDocuments },
+            ],
         ...(options.owner
           ? {}
           : {
@@ -606,9 +643,6 @@ export function createProvider(
                 },
                 consentReferenceId: (c) => correlate(c, false),
               },
-              extensions: [
-                { claims: { accessToken: claims, idToken: claims } },
-              ],
             }),
         scopes: SCOPES,
         resources: [
@@ -664,13 +698,6 @@ export function createProvider(
           rotateClientKeys: false,
           userinfo: false,
         },
-      }),
-      cimd({
-        fetchClientMetadataResource:
-          options.boundaries?.clientDocument ?? fetchClientMetadataResource,
-        originBoundFields: ["post_logout_redirect_uris"],
-        metadataProfile: "mcp-2026-07-28",
-        isMetadataDocumentUrlAllowed: metadataDocumentUrlAllowed,
       }),
     ],
   });

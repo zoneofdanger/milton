@@ -1895,13 +1895,15 @@ test("the calls of one request run one at a time, in order and past failures; se
       await checking;
       return fixture.verify(...args);
     };
-    const handler = createMiltonHandler(
-      { storeDatabase: db, issuer, resource, appOrigin: origin },
-      verify,
-      (logged) => {
-        if (logged.tool === "create_memo") saveLogged();
-      },
-    );
+    const newHandler = () =>
+      createMiltonHandler(
+        { storeDatabase: db, issuer, resource, appOrigin: origin },
+        verify,
+        (logged) => {
+          if (logged.tool === "create_memo") saveLogged();
+        },
+      );
+    let handler = newHandler();
     const post = (
       body: unknown,
       signal?: AbortSignal,
@@ -1921,7 +1923,7 @@ test("the calls of one request run one at a time, in order and past failures; se
           signal,
         }),
       );
-    const call = (id: number, name: string, args: unknown) => ({
+    const call = (id: number | string, name: string, args: unknown) => ({
       jsonrpc: "2.0",
       id,
       method: "tools/call",
@@ -2034,7 +2036,7 @@ test("the calls of one request run one at a time, in order and past failures; se
       method: "notifications/cancelled",
       params,
     });
-    const plain = (id: number) =>
+    const plain = (id: number | string) =>
       call(id, "get_report", { intent: goodIntent });
     const saved = (id: number) =>
       call(id, "create_memo", {
@@ -2108,19 +2110,29 @@ test("the calls of one request run one at a time, in order and past failures; se
 
     // The client goes away while its token is checked, before any call has
     // been handed on: no call starts.
+    const leaveDuringCheck = async (body: unknown) => {
+      let checked = () => {};
+      checking = new Promise<void>((resolve) => (checked = resolve));
+      const early = new AbortController();
+      const unchecked = post(body, early.signal);
+      early.abort();
+      checked();
+      checking = undefined;
+      return (await unchecked).status;
+    };
     started.length = 0;
-    let checked = () => {};
-    checking = new Promise<void>((resolve) => (checked = resolve));
-    const early = new AbortController();
-    const unchecked = post(
-      [report(1, "gone"), report(2, "gone")],
-      early.signal,
+    expect(await leaveDuringCheck([report(1, "gone"), report(2, "gone")])).toBe(
+      499,
     );
-    early.abort();
-    checked();
-    checking = undefined;
-    expect((await unchecked).status).toBe(499);
     await settled();
+    expect(started).toEqual([]);
+    // Such a request uses up nothing: on a fresh handler, the next call is
+    // still the client's first and announces the tool list.
+    handler = newHandler();
+    expect(await leaveDuringCheck(report(1, "gone"))).toBe(499);
+    expect(await (await post(plain(1))).text()).toContain(
+      "notifications/tools/list_changed",
+    );
     expect(started).toEqual([]);
 
     // A second answer to an id already answered is dropped, never logged:

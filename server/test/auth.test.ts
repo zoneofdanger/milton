@@ -1031,6 +1031,30 @@ test("connection keys: create shows the key once, the list never shows secrets, 
       "Nightly &lt;job&gt;",
     );
     expect((await send(`/assistants/keys/revoke?key=${id}`)).status).toBe(404);
+    // Another account's 20 keys are its own: never found here, and never
+    // counted toward this account's cap.
+    const other = await resolveIdentityAccount(local.env, {
+      provider: issuer,
+      subject: "other-keys",
+    });
+    await local.db
+      .query(sql`INSERT INTO connection_keys(id,user_id,issuer,subject,incarnation,generation,secret_hash,name,scope)
+      SELECT 'other-key-'||lpad(n::text,12,'0'),${other.miltonUserId},${issuer},'other-keys','f:1','f:2',repeat('0',64),'Other job '||n,'read'
+      FROM generate_series(1,20) n`);
+    const foreign = await send(
+      "/assistants/keys/revoke?key=other-key-000000000001",
+    );
+    expect(foreign.status).toBe(404);
+    expect(await foreign.text()).not.toContain("Other job");
+    expect(
+      (
+        await send("/assistants/keys", {
+          name: "After",
+          scope: "read",
+          expiry: "90",
+        })
+      ).status,
+    ).toBe(200);
   } finally {
     quiet.mockRestore();
     await fixture.dispose();
@@ -1661,12 +1685,16 @@ async function otherAccount(
       first_draft: "Alpha's first draft.",
       final: "Alpha's final.",
       mode: "draft",
+      new_kind: "alpha follow-up",
+      request: "alpha asked for this",
     }),
   );
   const [tweak] = await seedLegacy(fixture.pg, userId, {
     notes: ["alpha signs as Ada"],
     citedBy: saved.memo!.memo_id,
   });
+  // A note no memo cites any more, as an earlier release could leave one.
+  await seedLegacy(fixture.pg, userId, { notes: ["alpha uncited note"] });
   return { userId, memo: saved.memo!.memo_id, tweak: tweak! };
 }
 
@@ -1793,7 +1821,7 @@ test("the TPS page lists memos newest first, escaped, opens each only for its ow
     const text = await download.text();
     expect(text).toBe(await fixture.store.exportTps());
     expect(text).toContain("> No, thanks. <script>alert('final')</script>");
-    expect(text).not.toContain("Alpha");
+    expect(text).not.toMatch(/alpha/i);
     expect(text).toContain("## Earlier notes from your edits (no longer used)");
   } finally {
     await fixture.dispose();
@@ -1964,6 +1992,7 @@ test("forget changes only the session account's memos; the retired tweak and cov
       ["/tps/tweaks/delete", { tweak: alpha.tweak }],
       ["/tps/cover-sheet", { text: "Mine.", expected_version: "1" }],
       ["/tps/forget", { memo: alpha.memo }],
+      ["/tps/request/remove", { memo: alpha.memo }],
       ["/tps/forget", { memo: "not-a-memo" }],
     ] as const)
       expect([path, (await fixture.send(path, fields)).status]).toEqual([
@@ -1973,6 +2002,11 @@ test("forget changes only the session account's memos; the retired tweak and cov
     expect([await legacy(alpha.userId), await legacy(fixture.userId)]).toEqual(
       before,
     );
+    expect(
+      await fixture.db.query(
+        sql`SELECT request FROM memos WHERE user_id=${alpha.userId}`,
+      ),
+    ).toEqual([{ request: "alpha asked for this" }]);
     // Forgetting a memo takes its changes and the notes only it cited.
     const forgot = await fixture.send("/tps/forget", { memo });
     expect(forgot.status).toBe(303);
@@ -2071,7 +2105,7 @@ test("Keep memos turns off and on, and Delete all memos asks first, then keeps a
       { memos: 0, tweaks: 0, kinds: 0, covers: 1 },
     ]);
     expect(await counts(alpha.userId)).toEqual([
-      { memos: 1, tweaks: 1, kinds: 0, covers: 0 },
+      { memos: 1, tweaks: 2, kinds: 1, covers: 0 },
     ]);
     expect(await fixture.store.exportTps()).toContain(
       "## Cover sheet (no longer used)\n\n~~~text\nSign off –P\n~~~",

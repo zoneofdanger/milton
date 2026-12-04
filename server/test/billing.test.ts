@@ -268,6 +268,16 @@ test("the gate follows the subscription status: unknown or missing is allowed, p
     expect((await claimTrialNotice(local.db, userId, appOrigin))?.code).toBe(
       "trial_ending_7_days",
     );
+    // The claim is the account's own: another account's reminder stays due.
+    const other = "m_00000000-0000-4000-8000-000000000026";
+    await local.db.query(sql`INSERT INTO users(id) VALUES (${other})`);
+    await local.db
+      .query(sql`INSERT INTO trial_accounts(user_id,started_at,subscription_status,trial_end)
+      VALUES (${other},clock_timestamp(),'trialing',clock_timestamp()+interval '6 days')`);
+    expect(await claimTrialNotice(local.db, userId, appOrigin)).toBeUndefined();
+    expect((await claimTrialNotice(local.db, other, appOrigin))?.code).toBe(
+      "trial_ending_7_days",
+    );
     await local.db.query(
       sql`DELETE FROM trial_accounts WHERE user_id=${userId}`,
     );

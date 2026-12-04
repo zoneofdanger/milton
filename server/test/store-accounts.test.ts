@@ -350,13 +350,33 @@ test("tenants with overlapping memo, kind and request IDs never read, change or 
     expect(alphaMemoSaved.status).toBe("saved");
     const memoId: string = alphaMemoSaved.memo.memo_id;
     const kindId: string = alphaMemoSaved.memo.kind_id;
-    // Beta holds a memo and a kind under Alpha's exact IDs.
+    // Alpha's kind and memo IDs name nothing of Beta's: a save or a report
+    // naming them is refused.
+    for (const [memo, error] of [
+      [{ kind_id: kindId }, "invalid_kind"],
+      [
+        { replaces: memoId, first_draft_missing: true, mode: "draft" },
+        "replace_unknown",
+      ],
+    ] as const)
+      expect(read(await beta.tools.create_memo(memoSave(memo))).error).toBe(
+        error,
+      );
+    expect(
+      read(
+        await beta.tools.get_report({
+          intent: { ...vendorIntent, kind_id: kindId },
+        }),
+      ).error,
+    ).toBe("invalid_kind");
+    // Beta holds a memo and a kind under Alpha's exact IDs, with Alpha's
+    // request_id, tier and final length too.
     await local.db.query(
-      sql`INSERT INTO memo_kinds(user_id,id,label) VALUES (${beta.id},${kindId},'follow-up')`,
+      sql`INSERT INTO memo_kinds(user_id,id,label) VALUES (${beta.id},${kindId},'reminder')`,
     );
     await local.db
       .query(sql`INSERT INTO memos(user_id,id,kind_id,medium,summary,mode,first_draft,first_draft_state,final,tier,client_json,request_id)
-      VALUES (${beta.id},${memoId},${kindId},'email','Beta context','draft','Beta first draft.','kept','Beta memo body.','steered','{}',${crypto.randomUUID()})`);
+      VALUES (${beta.id},${memoId},${kindId},'email','Beta context','draft','Beta first draft.','kept','Beta memo body!.','steered','{}',${alphaMemo.request_id})`);
     // (c) The report shows only the caller's own memos, kinds and changes,
     // and counts only the caller's memos.
     const alphaOwn = ["Alpha memo body", "Alpha context", "warm-up opener"];
@@ -448,6 +468,14 @@ test("tenants with overlapping memo, kind and request IDs never read, change or 
       { summary: "Alpha context", medium: "email" },
     ]);
     expect(await context(beta.id)).toEqual([]);
+    // Alpha's kind label makes Beta a kind of its own.
+    const labelled = read(
+      await beta.tools.create_memo(
+        memoSave({ final: "Beta labelled body.", new_kind: "follow-up" }),
+      ),
+    );
+    expect(labelled.status).toBe("saved");
+    expect(labelled.memo.kind_id).not.toBe(kindId);
     // Alpha's reads are byte-identical after all of Beta's activity.
     expect(await alpha.everything()).toBe(alphaSees);
     const betaAfter = await beta.everything();

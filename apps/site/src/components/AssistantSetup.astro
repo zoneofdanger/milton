@@ -104,6 +104,19 @@ const encodedPrompt = encodeURIComponent(prompt);
       if (event.target instanceof Node && !setup.contains(event.target))
         setup.open = false;
     });
+    // Close whenever an element outside the panel takes focus, from inside it or from
+    // anywhere else, so focus never lands on an element the open panel covers. An ancestor
+    // taking focus (a click on the panel's plain text focuses <main>) keeps it open, and
+    // so does the window losing focus, which focuses nothing.
+    document.addEventListener("focusin", (event) => {
+      const next = event.target;
+      if (
+        next instanceof Node &&
+        !setup.contains(next) &&
+        !next.contains(setup)
+      )
+        setup.open = false;
+    });
   }
 </script>
 

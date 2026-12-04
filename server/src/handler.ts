@@ -1,4 +1,5 @@
 import { logUnexpected } from "./error-log";
+import { emptyUnavailable } from "./http";
 import {
   createMcpHandler,
   hostHeaderValidationResponse,
@@ -20,7 +21,6 @@ import {
 } from "./token";
 import { isLoopback } from "./config";
 import { boundRequest, MAX_REQUEST_BYTES } from "./http";
-import { emptyUnavailable } from "./http";
 import { forwardedClient } from "@milton/forwarded-client";
 import { z } from "zod";
 import {

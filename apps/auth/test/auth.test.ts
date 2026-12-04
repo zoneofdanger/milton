@@ -82,7 +82,9 @@ describe("auth product boundaries", () => {
           ),
           stdout: "pipe",
           stderr: "pipe",
-          timeout: 4000,
+          // Each refuses in about 1 s, but a Bun start on a loaded machine
+          // has taken over 4 s; a hung refusal still reaches this bound.
+          timeout: 15000,
         },
       );
       const output = run.stdout.toString() + run.stderr.toString();
@@ -127,7 +129,167 @@ describe("auth product boundaries", () => {
     } finally {
       rmSync(dir, { recursive: true, force: true });
     }
-  });
+  }, 70000);
+  test("a refused start exits 1 when stderr is a full pipe nobody reads, writes its whole line when it drains late, and closes its pool within 1 s", async () => {
+    const { constants, openSync, readSync, writeSync } =
+      await import("node:fs");
+    const dir = mkdtempSync(join(tmpdir(), "milton-auth-startup-"));
+    // Marked on stdout: the refusal starting its write, and every Pool.end
+    // with its time; with `HANG_END` set, Pool.end never settles.
+    writeFileSync(
+      join(dir, "pool.ts"),
+      `import { writeSync } from "node:fs";
+import pg from ${JSON.stringify(import.meta.resolve("pg"))};
+const write = process.stderr.write.bind(process.stderr);
+process.stderr.write = (...args) => (writeSync(1, "writing\\n"), write(...args));
+const end = pg.Pool.prototype.end;
+pg.Pool.prototype.end = function (...args) {
+  writeSync(1, "pool_end " + Date.now() + "\\n");
+  return process.env.HANG_END ? new Promise(() => {}) : end.apply(this, args);
+};`,
+    );
+    // stderr a FIFO already full. The reader has its own open, so the child
+    // cannot make it blocking; `drain` returns what arrived, without the fill.
+    const fullPipe = (path: string) => {
+      Bun.spawnSync(["mkfifo", path]);
+      const reader = openSync(path, constants.O_RDONLY | constants.O_NONBLOCK);
+      const writer = openSync(path, constants.O_WRONLY | constants.O_NONBLOCK);
+      const fill = Buffer.alloc(1024);
+      for (const size of [1024, 1])
+        for (;;)
+          try {
+            writeSync(writer, fill, 0, size);
+          } catch {
+            break;
+          }
+      const chunk = Buffer.alloc(65536);
+      let text = "";
+      const drain = () => {
+        for (;;) {
+          let n = 0;
+          try {
+            n = readSync(reader, chunk);
+          } catch {
+            break;
+          }
+          if (n <= 0) break;
+          text += chunk.subarray(0, n).toString();
+        }
+        return text.replaceAll("\0", "");
+      };
+      return { writer, drain, close: () => [writer, reader].map(closeSync) };
+    };
+    let runs = 0;
+    const start = async (
+      env: Record<string, string | undefined>,
+      after?: number,
+    ) => {
+      const pipe = fullPipe(join(dir, `stderr-${runs++}`));
+      try {
+        const child = Bun.spawn(
+          [
+            process.execPath,
+            "--no-env-file",
+            "--preload",
+            join(dir, "pool.ts"),
+            fileURLToPath(new URL("../src/cloud-run.ts", import.meta.url)),
+          ],
+          {
+            cwd: dir,
+            env: Object.fromEntries(
+              Object.entries({
+                ...Object.fromEntries(
+                  Object.entries(fixtureConfig()).map(([k, v]) => [
+                    k,
+                    String(v),
+                  ]),
+                ),
+                PATH: process.env.PATH,
+                ...env,
+              }).flatMap(([k, v]) =>
+                v === undefined ? [] : [[k, v.replace("$DIR", dir)]],
+              ),
+            ),
+            stdout: "pipe",
+            stderr: pipe.writer,
+          },
+        );
+        const stop = setTimeout(() => child.kill("SIGKILL"), 15000);
+        let exited = false;
+        void child.exited.then(() => (exited = true));
+        let marks = "";
+        const marked = (async () => {
+          for await (const part of child.stdout)
+            marks += Buffer.from(part).toString();
+        })();
+        if (after !== undefined) {
+          // Reading starts `after` ms once the write has met the full pipe.
+          while (!exited && !marks.includes("writing")) await Bun.sleep(5);
+          await Bun.sleep(after);
+          while (!exited) {
+            pipe.drain();
+            await Bun.sleep(10);
+          }
+        }
+        const exit = await child.exited;
+        const at = Date.now();
+        clearTimeout(stop);
+        await marked;
+        const ended = /pool_end (\d+)/.exec(marks);
+        return {
+          exit,
+          // From Pool.end to exit, when the pool was closed.
+          afterEnd: ended ? at - Number(ended[1]) : undefined,
+          written: pipe.drain(),
+        };
+      } finally {
+        pipe.close();
+      }
+    };
+    const line = (reason: string, code: string) =>
+      JSON.stringify({
+        event: "unexpected_error",
+        where: "startup",
+        reason,
+        class: "Error",
+        code,
+      }) + "\n";
+    // The driver reads the CA file before it connects: refused at once.
+    const caMissing = {
+      AUTH_DATABASE_URL:
+        "postgresql://fixture:fixture@127.0.0.1:9/fixture?sslrootcert=$DIR/missing-ca.pem",
+    };
+    try {
+      // Never read: the line cannot be written, and the refusal exits 1
+      // after its 3 s bound (with room for a loaded machine).
+      for (const env of [{ AUTH_SECRET: undefined }, caMissing]) {
+        const started = Date.now();
+        expect((await start(env)).exit).toBe(1);
+        expect(Date.now() - started).toBeLessThan(10000);
+      }
+      // Read from 500 ms after the write: the exit waits for it, so the whole
+      // line arrives; an exit right after the write would lose it.
+      expect(await start({ AUTH_SECRET: undefined }, 500)).toMatchObject({
+        exit: 1,
+        written: line("configuration", "AUTH_CONFIG_INVALID"),
+      });
+      // The pool the role check opened is closed after the line, then exit.
+      const closed = await start(caMissing, 0);
+      expect(closed).toMatchObject({
+        exit: 1,
+        written: line("runtime_role", "ENOENT"),
+      });
+      expect(closed.afterEnd).toBeLessThan(1000);
+      // A close that never settles is waited on for 1 s, not until the 3 s
+      // bound.
+      const hung = await start({ ...caMissing, HANG_END: "1" }, 0);
+      expect(hung.exit).toBe(1);
+      expect(hung.afterEnd).toBeGreaterThanOrEqual(900);
+      expect(hung.afterEnd).toBeLessThan(2000);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  }, 90000);
   test("admission goes only to a run.app origin in production, or loopback elsewhere", () => {
     const env = Object.fromEntries(
       Object.entries(fixtureConfig()).map(([k, v]) => [k, String(v)]),

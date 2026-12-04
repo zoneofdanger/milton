@@ -14,6 +14,9 @@ let check: "environment" | "configuration" | "runtime_role" | "server" =
 let auth: ReturnType<typeof createProvider> | undefined;
 const refuse = async (reason: typeof check | "listen", error: unknown) => {
   process.exitCode = 1;
+  // At most 3 s in all: a write that never completes (stderr a full pipe
+  // nobody reads) must not keep a refused start alive.
+  setTimeout(() => process.exit(1), 3000).unref();
   await new Promise((written) =>
     process.stderr.write(
       JSON.stringify({

@@ -157,6 +157,7 @@ fieldset {
   width: 1.25rem;
   min-height: 1.25rem;
   margin: 0;
+  accent-color: var(--accent);
 }
 .choice span {
   grid-column: 2;

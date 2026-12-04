@@ -89,9 +89,9 @@ async function receipt(tx: StoreSession, userId: string, id: string) {
   )[0];
 }
 
-/** What a memo save with a kept first draft brings beyond its words: the
- * spots code found between it and its final, each an unlabelled row. */
-export type Evidence = { state: ChangeList["state"]; rows: ChangeRow[] };
+/** What a memo save with a kept first draft brings beyond its words: code's
+ * list of the spots between it and its final, and each as an unlabelled row. */
+export type Evidence = ChangeList & { rows: ChangeRow[] };
 export type MemoCheck =
   | { ok: true }
   | {
@@ -182,7 +182,7 @@ class DiffFailure {
 /** Code's list of what changed from a kept first draft to its final. */
 function evidenceFor(firstDraft: string, final: string): Evidence {
   const list = changeList(firstDraft, final);
-  return { state: list.state, rows: changeRows(firstDraft, final, list) };
+  return { ...list, rows: changeRows(firstDraft, final, list) };
 }
 
 export async function runSave(
@@ -534,12 +534,9 @@ async function saveMemo(save: Save, sent: MemoInput): Promise<SaveOutcome> {
   }
   const kind =
     named ?? (await resolveKind(tx, userId, { new_kind: memo.new_kind }));
-  const memoTier = tier({
-    state,
-    mode: memo.mode,
-    firstDraft: memo.first_draft,
-    final: memo.final,
-  });
+  // The evidence is code's list from memo.first_draft to memo.final, so the
+  // tier and the stored changes never disagree.
+  const memoTier = tier({ state, mode: memo.mode, changes: evidence });
   const score =
     memo.first_draft !== undefined
       ? change(memo.first_draft, memo.final)

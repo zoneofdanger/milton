@@ -369,8 +369,8 @@ export const memos = pgTable(
     rounds: integer("rounds"),
     // Normalized token Levenshtein, first draft to final, over the longer.
     change: doublePrecision("change"),
-    // own: the person's words; steered: a drafted final that differs from
-    // its first draft; untouched: a drafted final equal to it.
+    // own: the person's words; steered: a drafted final in which code finds
+    // a change from its first draft; untouched: one in which it finds none.
     tier: text("tier").notNull(),
     // The get_report read before the draft, and the tweak ids it served.
     reportId: text("report_id"),

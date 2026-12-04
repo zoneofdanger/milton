@@ -137,17 +137,17 @@ test("a resave of words already on file is unchanged, keeps the first memo's kin
 });
 
 test("tiers come from the memo's source; shapes that contradict it are refused before any write", async () => {
-  expect(tier({ state: "none", final })).toBe("own");
-  expect(tier({ state: "kept", mode: "edit", firstDraft: draft, final })).toBe(
-    "own",
-  );
-  expect(tier({ state: "kept", mode: "draft", firstDraft: final, final })).toBe(
-    "untouched",
-  );
+  expect(tier({ state: "none" })).toBe("own");
+  expect(
+    tier({ state: "kept", mode: "edit", changes: changeList(draft, final) }),
+  ).toBe("own");
+  expect(
+    tier({ state: "kept", mode: "draft", changes: changeList(final, final) }),
+  ).toBe("untouched");
   // Rule D: a missing first draft in draft mode is steered; in edit mode,
   // the person's own words.
-  expect(tier({ state: "missing", mode: "draft", final })).toBe("steered");
-  expect(tier({ state: "missing", mode: "edit", final })).toBe("own");
+  expect(tier({ state: "missing", mode: "draft" })).toBe("steered");
+  expect(tier({ state: "missing", mode: "edit" })).toBe("own");
   expect(change("a b c d", "a b c d")).toBe(0);
   expect(change("a b c d", "a x c d")).toBe(0.25);
   expect(change("", "one two")).toBe(1);
@@ -179,6 +179,137 @@ test("tiers come from the memo's source; shapes that contradict it are refused b
     expect(
       (await local.pg.query("SELECT 1 FROM save_requests")).rows.length,
     ).toBe(0);
+  } finally {
+    await local.dispose();
+  }
+});
+
+test("a draft accepted with only spacing changed is untouched, stored byte for byte and never served; any token change stays steered", async () => {
+  const d =
+    "Hi Dana,\n\nThursday doesn't work for us. Could we do Friday?\n\nThanks,\nSam";
+  const quoted = 'Could we do "Friday" at the café?';
+  const rows: [string, string, string, "untouched" | "steered"][] = [
+    ["identical", d, d, "untouched"],
+    ["trailing newline", d, `${d}\n`, "untouched"],
+    ["trailing newline and spaces", d, `${d}  \n`, "untouched"],
+    ["CRLF line endings", d, d.replaceAll("\n", "\r\n"), "untouched"],
+    ["NBSP for one space", d, d.replace("for us", "for\u00a0us"), "untouched"],
+    ["double space after a period", d, d.replace(". C", ".  C"), "untouched"],
+    ["a blank line removed", d, d.replace("Dana,\n\n", "Dana,\n"), "untouched"],
+    [
+      "NFD against NFC",
+      quoted.normalize("NFC"),
+      quoted.normalize("NFD"),
+      "steered",
+    ],
+    ["curly apostrophe", d, d.replace("doesn't", "doesn’t"), "steered"],
+    [
+      "straight to curly quotes",
+      quoted,
+      quoted.replace('"Friday"', "“Friday”"),
+      "steered",
+    ],
+    ["zero-width space", d, d.replace("Friday", "Fri\u200bday"), "steered"],
+  ];
+  const local = await localStore();
+  try {
+    // Each row alone on an account, for its report; all of them on "board",
+    // oldest first, for the scoreboard, and again in edit mode on "edits".
+    await seedUsers(
+      local.pg,
+      "board",
+      "edits",
+      "paths",
+      ...rows.map((_, i) => `row${i}`),
+    );
+    for (const [i, [name, first, accepted, expected]] of rows.entries()) {
+      const memo = {
+        first_draft: first,
+        final: accepted,
+        mode: "draft",
+      } as const;
+      await fixtureStore(local.db, "board").saveMemo(memoSave(memo));
+      await fixtureStore(local.db, "edits").saveMemo(
+        memoSave({ ...memo, mode: "edit" }),
+      );
+      const store = fixtureStore(local.db, `row${i}`);
+      const saved = await store.saveMemo(memoSave(memo));
+      expect([name, saved.memo!.tier]).toEqual([name, expected]);
+      expect(saved.receipt).toBe("Kept memo: email.");
+      // Milton keeps what it is sent: the final's exact bytes.
+      const [stored] = (
+        await local.pg.query<{ final: string; tier: string }>(
+          `SELECT final,tier FROM memos WHERE user_id='row${i}'`,
+        )
+      ).rows;
+      expect(stored).toEqual({ final: accepted, tier: expected });
+      const report = await store.readReport(vendorIntent);
+      expect([name, report.is_empty]).toEqual([name, expected === "untouched"]);
+      // One source: the tier is untouched exactly when code finds no change
+      // and the change score is 0.
+      const list = changeList(first, accepted);
+      expect(tier({ state: "kept", mode: "draft", changes: list })).toBe(
+        expected,
+      );
+      expect([name, list.state === "itemized" && list.spots.length]).toEqual([
+        name,
+        expected === "untouched" ? 0 : expect.any(Number),
+      ]);
+      expect(change(first, accepted) === 0).toBe(expected === "untouched");
+    }
+    // A pair too large to itemize, or a kept draft with no list, is steered.
+    const many = (p: string) =>
+      Array.from({ length: 2001 }, (_, i) => `${p}${i}`).join(" ");
+    const large = changeList(many("w"), many("v"));
+    expect(large.state).toBe("too_large");
+    expect(tier({ state: "kept", mode: "draft", changes: large })).toBe(
+      "steered",
+    );
+    expect(tier({ state: "kept", mode: "draft" })).toBe("steered");
+    // A replace standing in for its kept draft, and an edit started from a
+    // final on file, are judged from the stored draft to the new final.
+    const paths = fixtureStore(local.db, "paths");
+    const edited = "Hi Dana,\n\nThursday is out. Friday?\n\nSam";
+    const kept = await paths.saveMemo(
+      memoSave({ first_draft: d, final: edited, mode: "draft" }),
+    );
+    expect(kept.memo!.tier).toBe("steered");
+    const replaced = await paths.saveMemo(
+      memoSave({
+        first_draft_missing: true,
+        mode: "draft",
+        final: `${d}\n`,
+        replaces: kept.memo!.memo_id,
+      }),
+    );
+    expect(replaced.memo).toMatchObject({
+      memo_id: kept.memo!.memo_id,
+      tier: "untouched",
+    });
+    const started = await paths.saveMemo(
+      memoSave({
+        first_draft: edited,
+        mode: "edit",
+        final: d.replaceAll("\n", "\r\n"),
+        started_from: `${d}\n`,
+      }),
+    );
+    expect(started.memo).toMatchObject({
+      memo_id: kept.memo!.memo_id,
+      tier: "untouched",
+    });
+    // The scoreboard's "accepted as-is" is the same test, in edit mode too:
+    // the first five rows only change spacing; of the latest five, only the
+    // blank line.
+    const shares = {
+      count: rows.length,
+      earlier: { accepted: 1 },
+      latest: { accepted: 0.2 },
+    };
+    const [drafts] = (await tpsStore(local.db, "board").read()).scoreboard;
+    expect(drafts).toMatchObject(shares);
+    const [, edits] = (await tpsStore(local.db, "edits").read()).scoreboard;
+    expect(edits).toMatchObject(shares);
   } finally {
     await local.dispose();
   }

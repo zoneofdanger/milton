@@ -1,6 +1,7 @@
 /** @jsxImportSource hono/jsx */
 import type { Child } from "hono/jsx";
 import type { StaticAssets } from "@milton/theme/assets";
+import { APP_ORIGIN } from "./config.ts";
 
 // Both faces render on every page; preloading lets them arrive before first
 // paint under font-display: optional. Only the Latin JetBrains Mono is
@@ -58,7 +59,7 @@ export function Page({
           <a href="/login" aria-label="Milton home">
             Milton<span>YOUR WRITING, KEPT.</span>
           </a>
-          <a href="https://app.meetmilton.com/">Back to Milton</a>
+          <a href={APP_ORIGIN + "/"}>Back to Milton</a>
         </header>
         <main>
           <div class="sheet">
@@ -70,7 +71,7 @@ export function Page({
               </p>
             ) : null}
             {alert ? (
-              <p role="alert" class="notice">
+              <p role="alert" class="notice" id="refusal">
                 {alert}
               </p>
             ) : null}
@@ -85,6 +86,22 @@ export function Page({
     </html>
   );
 }
+/** A refusal about what was typed, shown above its form: `field` names the one
+ * input it is about; with none it is about every input, as sign-in's wrong
+ * email or password is, so it does not say which was wrong. A refusal about no
+ * input is not passed: its alert announces it once. */
+export type Refused = { field?: string };
+/** The ids an input is described by: the refusal when it is about this input,
+ * then the input's hint. */
+const describedBy = (name: string, refused?: Refused, hint?: string) =>
+  [
+    refused && (!refused.field || refused.field === name)
+      ? "refusal"
+      : undefined,
+    hint,
+  ]
+    .filter(Boolean)
+    .join(" ") || undefined;
 export function Input({
   name,
   label,
@@ -92,6 +109,8 @@ export function Input({
   autocomplete,
   required = true,
   value,
+  refused,
+  hint,
 }: {
   name: string;
   label: string;
@@ -100,6 +119,9 @@ export function Input({
   required?: boolean;
   /** What the person typed before a refusal; a password is never refilled. */
   value?: string;
+  refused?: Refused;
+  /** The id of the hint about this input. */
+  hint?: string;
 }) {
   return (
     <label>
@@ -114,6 +136,8 @@ export function Input({
         // submitting (it counts code units; the server counts characters).
         minlength={autocomplete === "new-password" ? 8 : undefined}
         maxlength={type === "password" ? 256 : 320}
+        aria-describedby={describedBy(name, refused, hint)}
+        aria-invalid={refused?.field === name ? "true" : undefined}
       />
     </label>
   );
@@ -124,6 +148,7 @@ export function SignIn({
   turnstile,
   name,
   email,
+  refused,
 }: {
   signup?: boolean;
   query?: string;
@@ -132,6 +157,7 @@ export function SignIn({
   /** The name and email typed before a refusal. */
   name?: string;
   email?: string;
+  refused?: Refused;
 }) {
   return (
     <>
@@ -155,7 +181,13 @@ export function SignIn({
       <form method="post" action={signup ? "/form/signup" : "/form/signin"}>
         <input type="hidden" name="oauth_query" value={query} />
         {signup ? (
-          <Input name="name" label="Name" autocomplete="name" value={name} />
+          <Input
+            name="name"
+            label="Name"
+            autocomplete="name"
+            value={name}
+            refused={refused}
+          />
         ) : null}
         <Input
           name="email"
@@ -163,12 +195,15 @@ export function SignIn({
           type="email"
           autocomplete="username"
           value={email}
+          refused={refused}
         />
         <Input
           name="password"
           label="Password"
           type="password"
           autocomplete={signup ? "new-password" : "current-password"}
+          refused={refused}
+          hint={signup ? "password-policy" : undefined}
         />
         {signup ? (
           <p class="hint" id="password-policy">
@@ -215,7 +250,13 @@ export function EmailForm({ reset = false }: { reset?: boolean }) {
     </>
   );
 }
-export function ResetForm({ token }: { token: string }) {
+export function ResetForm({
+  token,
+  refused,
+}: {
+  token: string;
+  refused?: Refused;
+}) {
   return (
     <>
       <p>
@@ -229,8 +270,10 @@ export function ResetForm({ token }: { token: string }) {
           label="New password"
           type="password"
           autocomplete="new-password"
+          refused={refused}
+          hint="password-policy"
         />
-        <p class="hint">
+        <p class="hint" id="password-policy">
           Use 8–128 Unicode characters. Spaces are preserved; equivalent Unicode
           forms share a password.
         </p>
@@ -328,11 +371,14 @@ export function Security({
   fresh,
   methods,
   sessions,
+  refused,
 }: {
   email: string;
   fresh: boolean;
   methods: MethodSummary[];
   sessions: SessionSummary[];
+  /** A refused password change. */
+  refused?: Refused;
 }) {
   return (
     <>
@@ -390,14 +436,17 @@ export function Security({
               label="Current password"
               type="password"
               autocomplete="current-password"
+              refused={refused}
             />
             <Input
               name="newPassword"
               label="New password"
               type="password"
               autocomplete="new-password"
+              refused={refused}
+              hint="password-policy"
             />
-            <p class="hint">
+            <p class="hint" id="password-policy">
               8–128 Unicode characters. Other sessions and all AI connections
               end.
             </p>
@@ -439,7 +488,7 @@ export function Security({
       <p>
         Ending browser sessions leaves AIs with offline access connected. Manage
         AI connections and account deletion in{" "}
-        <a href="https://app.meetmilton.com/account">Milton</a>.
+        <a href={APP_ORIGIN + "/assistants"}>Milton</a>.
       </p>
       <form method="post" action="/form/signout">
         <button class="secondary">Sign out</button>

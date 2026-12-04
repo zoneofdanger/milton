@@ -697,9 +697,12 @@ describe("OAuth profile refusals before database access", () => {
             post("/sign-in/email", stream(error) as RequestInit),
           )),
         ]).toEqual([String(error), 503, "retryable_dependency_failure"]);
-      expect(
-        logged.mock.calls.filter(([line]) => line === "auth_request"),
-      ).toHaveLength(internal.length);
+      // One line each, with the class and a safe code only.
+      expect(logged.mock.calls).toEqual([
+        ["auth_request", { class: "Error", code: "UNCLASSIFIED" }],
+        ["auth_request", { class: "Error", code: "ERR_INTERNAL_ASSERTION" }],
+        ["auth_request", { class: "Error", code: "ENOMEM" }],
+      ]);
       expect(queries).toHaveLength(0);
     } finally {
       logged.mockRestore();
@@ -1239,6 +1242,19 @@ describe("OAuth profile refusals before database access", () => {
       ),
       post("/oauth2/consent", json({ accept: true, oauth_query: "sig=x" })),
       post("/sign-up/email", json(atLimit(0))),
+      // The routes that mail the body's own address measure with it.
+      post(
+        "/send-verification-email",
+        json({ email: signUp.email, callbackURL: atLimit(0).callbackURL }),
+      ),
+      post(
+        "/sign-in/email",
+        json({
+          email: signUp.email,
+          password: signUp.password,
+          callbackURL: atLimit(0).callbackURL,
+        }),
+      ),
       post("/sign-in/email", {
         headers: { "content-type": "application/json", origin },
         body: exactly(16384),
@@ -1252,7 +1268,7 @@ describe("OAuth profile refusals before database access", () => {
       }),
     ])
       expect(await refused(reply)).toEqual([429, "rate_limited"]);
-    expect(queries).toHaveLength(6);
+    expect(queries).toHaveLength(8);
   });
 });
 
@@ -1411,6 +1427,8 @@ test("the mail step's limits are one check, shared by the request guard", async 
   expect(mailRecipientFits(address(321))).toBe(false);
   // Native stores the address lowercased, and İ lowercases to two units.
   expect(mailRecipientFits("İ".repeat(200) + "@example.com")).toBe(false);
+  // One İ at the limit: 320 units as sent, 321 lowercased.
+  expect(mailRecipientFits("İ" + "a".repeat(307) + "@example.com")).toBe(false);
   // Measured as the message carries the link: parsed, so `'` is `%27`.
   const link = (n: number, fill = "a") =>
     "https://auth.meetmilton.com/api/auth/verify-email?token=" + fill.repeat(n);
@@ -1445,6 +1463,10 @@ test("the mail step's limits are one check, shared by the request guard", async 
       await verificationLinkFits(callback(m), local + "@example.com"),
     ]).toEqual([unit, true]);
   }
+  // The default itself: the longest token any address the mail step takes.
+  expect(await verificationLinkFits(callback(m), "\u0001".repeat(320))).toBe(
+    true,
+  );
 });
 
 test("form fields refuse an escape that is not UTF-8 or a % that starts none", async () => {
@@ -1458,6 +1480,7 @@ test("form fields refuse an escape that is not UTF-8 or a % that starts none", a
   expect(formFields("a=%ZZ")).toBeUndefined();
   expect(formFields("b=100%")).toBeUndefined();
   expect(formFields("a=%g0")).toBeUndefined();
+  expect(formFields("a=%0g")).toBeUndefined();
   expect(formFields("name=字典%zz%41")).toBeUndefined();
   expect(formFields("a=100%25&b=%25zz")?.get("b")).toBe("%zz");
   expect(formFields("a=%E2%82%AC+%F0%9F%94%92&b=🔒")?.get("a")).toBe("€ 🔒");
@@ -1479,7 +1502,14 @@ test("form fields refuse an escape that is not UTF-8 or a % that starts none", a
     expect([bad, formFields("a=" + bad)]).toEqual([bad, undefined]);
   for (const bad of ["%F4%90%80%80", "%F5%80%80%80", "%80", "%C2"])
     expect([bad, formFields("a=" + bad)]).toEqual([bad, undefined]);
-  for (const good of ["%C2%80", "%E0%A0%80", "%ED%9F%BF", "%EE%80%80"])
+  for (const good of [
+    "%C2%80",
+    "%DF%BF",
+    "%E0%A0%80",
+    "%ED%9F%BF",
+    "%EE%80%80",
+    "%EF%BF%BF",
+  ])
     expect([good, formFields("a=" + good)?.get("a")]).toEqual([
       good,
       decodeURIComponent(good),

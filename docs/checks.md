@@ -29,6 +29,20 @@ What to run before handing work back is in [agents/working](agents/working.md).
   exactly the files `.vercelignore` keeps ([site](site.md)), so an import from outside
   that set fails in CI instead of in production.
 
+## Images
+
+- CI's `images` job runs `scripts/check-images.sh` (locally too, with Docker): it builds
+  `server/Dockerfile` and `apps/auth/Dockerfile` for linux/amd64 from a copy of the
+  tracked files, as a release builds them, without pushing or loading either image and
+  with no registry login or shared cache, so a broken Dockerfile or an ignore file that
+  leaves out a needed file fails the pull request.
+- First it plants fictional `.env`, `.dev.vars`, `.key`, `.pem` and `.DS_Store` files in
+  the directories the ignore files name and elsewhere. It fails if any of them, or any
+  other hidden, `.key` or `.pem` file, is in either build context or among an image's
+  application files, or if a planted file's text is anywhere in an image.
+- Each ignore file is an allowlist ([hosting](hosting.md)): a file a build newly reads
+  must be named in it.
+
 ## Migration guards
 
 `scripts/check-migrations.ts` runs on every pull request, against the merge base with

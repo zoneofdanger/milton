@@ -263,7 +263,8 @@ what exists and how it is used.
   (assuming `milton_auth_owner`); `milton_app_delegate` is NOLOGIN. The guide roles
   (`milton_guide_worker`, `milton_guide_runtime`) were dropped by owner file 015 on
   2026-11-10.
-- The migration runner keeps the `neondb_owner` connection and refuses any other role.
+- The migration runner keeps the `neondb_owner` connection and refuses any other role,
+  except `milton_app_owner` under explicit `--app-auth` ([hosting](../hosting.md)).
   `server/drizzle/0000_baseline.sql` is for empty installations and refuses a populated
   older database; the legacy schema cleanup script for a known-0033 database
   (`server/scripts/transition-baseline.sql`, applied 2026-11-04) is in git history.

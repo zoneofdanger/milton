@@ -80,8 +80,9 @@ CI that fails.
   drops its disclosure that an exact resend of a pre-release save returns that stored
   receipt, marked as a past receipt ([saves](saves.md#receipts)).
 - The connection-facts check fails, listing the files, when a tracked file under
-  `apps/site/src` other than `apps/site/src/data/connect.ts` contains
-  `mcp.meetmilton.com` ([site](site.md)).
+  `apps/site` or `packages/theme` (everything the site builds from) other than
+  `apps/site/src/data/connect.ts` contains `mcp.meetmilton.com`, in any case
+  ([site](site.md)).
 
 ## Theme
 

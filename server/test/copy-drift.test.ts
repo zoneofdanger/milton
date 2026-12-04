@@ -157,8 +157,9 @@ test("the homepage demo's footer qualifies the same-request claim as its provena
 
 test("site pages take Milton's MCP server URL from connect.ts", () => {
   // One home for connection facts (docs/site.md), so pages can't drift apart.
-  const hits = tracked("apps/site/src")
+  // Scans everything the site builds from: the site and the theme it imports.
+  const hits = tracked("apps/site", "packages/theme")
     .filter((file) => file !== "apps/site/src/data/connect.ts")
-    .filter((file) => read(file).includes("mcp.meetmilton.com"));
+    .filter((file) => /mcp\.meetmilton\.com/i.test(read(file)));
   expect(hits).toEqual([]);
 });

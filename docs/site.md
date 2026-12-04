@@ -42,7 +42,8 @@ Local commands and landing content are in [apps/site/README.md](../apps/site/REA
 - `apps/site/src/data/connect.ts` holds the server URL and the setup commands and links.
   `/setup`, `/agents.md`, `/llms.txt`, `/for-agents`, `/tools` and `/demo` take them from
   it; `/for-agents` writes its headless Claude Code command around the URL it imports.
-  No other site file may contain the server's host ([checks](checks.md#copy-drift)).
+  No other file in the site or the theme may contain the server's host
+  ([checks](checks.md#copy-drift)).
 - `/llms.txt` (`text/plain; charset=utf-8`) is a short index for AIs that look for one:
   Milton in one line with its server URL, then links to `/agents.md`, `/for-agents`,
   `/tools`, `/pricing` and `/write-like-me` (copy approved by Peter, 2026-11-19). Agents

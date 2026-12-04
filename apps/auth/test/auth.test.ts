@@ -218,6 +218,8 @@ describe("auth product boundaries", () => {
         ["com.example.app:/callback", true],
         ["http://192.0.2.1/callback", true],
         ["http://127.0.0.2/callback", true],
+        ["http://127.0.0.1.evil.example/callback", true],
+        ["http://localhost.evil.example/callback", true],
       ] as const) {
         const scheme = target.slice(0, target.indexOf(":"));
         const url = cased(scheme, mask) + target.slice(scheme.length);
@@ -234,6 +236,8 @@ describe("auth product boundaries", () => {
       }
     // Milton's own pages are relative: on the auth origin, so on the web.
     expect(appSchemeError("/consent?error=x")).toBeUndefined();
+    // A destination no parser reads is refused, not let through.
+    expect(appSchemeError("ms-msdt://[bad/x?error=a")).toBeDefined();
   });
 });
 

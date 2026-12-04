@@ -73,10 +73,11 @@ export function metadataDocumentUrlAllowed(clientIdUrl: string): boolean {
 }
 /** The authorization error a destination would carry to an app's own scheme:
  * its `error` (query or fragment) when the destination is not https and not
- * http on a loopback name (the only http a client may register). Undefined for
- * a web destination, one without an error, or one no browser could parse. */
+ * http on a loopback name (the only http a client may register), and
+ * "unparsable" for one no parser reads. Undefined for a web destination or
+ * one without an error. */
 export function appSchemeError(destination: string): string | undefined {
-  if (!URL.canParse(destination, AUTH_ORIGIN)) return undefined;
+  if (!URL.canParse(destination, AUTH_ORIGIN)) return "unparsable";
   const url = new URL(destination, AUTH_ORIGIN);
   if (
     url.protocol === "https:" ||

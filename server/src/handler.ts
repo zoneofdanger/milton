@@ -19,7 +19,8 @@ import {
   type AccessTokenVerifier,
 } from "./token";
 import { isLoopback } from "./config";
-import { boundRequest, emptyUnavailable, MAX_REQUEST_BYTES } from "./http";
+import { boundRequest, MAX_REQUEST_BYTES } from "./http";
+import { emptyUnavailable } from "./http";
 import { forwardedClient } from "@milton/forwarded-client";
 import { z } from "zod";
 import {

@@ -152,6 +152,11 @@ fieldset {
   padding: var(--space-4);
   border: 1px solid var(--hairline);
 }
+/* A legend sizes to its text, so at large text sizes it needs a cap to wrap inside its box. */
+legend {
+  max-width: 100%;
+  overflow-wrap: anywhere;
+}
 .choice {
   grid-template-columns: auto 1fr;
   align-items: center;

@@ -1027,6 +1027,7 @@ test("a refused password form stays on its page, keeping email and reset token, 
   });
   expect(spentStatus).toBe(400);
   expect(spent).toContain("<title>Please try again · Milton</title>");
+  expect(spent).toContain('<p role="alert" class="notice">');
   expect(spent).toContain('<a href="/forgot-password">Try again</a>');
   const [busyStatus, busy] = await post("reset", {
     token: "fictional-unknown",
@@ -1366,6 +1367,8 @@ test("static assets cache by content version and keep the other security headers
     app.request("https://auth.meetmilton.com" + path, { headers });
   const login = await call("/login");
   const html = await login.text();
+  // Without a doctype the browser renders in quirks mode.
+  expect(html).toStartWith('<!doctype html><html lang="en">');
   const css = html.match(/href="(\/auth\.css\?v=[\w-]{16})"/)?.[1];
   // Only the Latin JetBrains Mono is preloaded; the master loads on demand.
   expect(html).not.toContain("jetbrains-mono-regular");

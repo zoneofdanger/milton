@@ -1,5 +1,6 @@
 /** @jsxImportSource hono/jsx */
 import { Hono, type Context } from "hono";
+import { raw } from "hono/html";
 import type { HttpBindings } from "@hono/node-server";
 import { getConnInfo } from "@hono/node-server/conninfo";
 import { serveStatic } from "@hono/node-server/serve-static";
@@ -32,8 +33,14 @@ export function createApp(
   assets = new URL("../public/", import.meta.url).pathname,
 ) {
   const statics = staticAssets(assets);
-  const Page = (props: Omit<Parameters<typeof Shell>[0], "assets">) =>
-    Shell({ ...props, assets: statics });
+  // Every HTML response renders through here; the doctype keeps each page in
+  // standards mode, as the app's pages are.
+  const Page = (props: Omit<Parameters<typeof Shell>[0], "assets">) => (
+    <>
+      {raw("<!doctype html>")}
+      {Shell({ ...props, assets: statics })}
+    </>
+  );
   const app = new Hono<{
     Bindings: HttpBindings;
     Variables: { staticAsset: boolean; turnstile: boolean };
@@ -426,7 +433,7 @@ export function createApp(
               : "/security";
       return c.html(
         <Page title="Please try again">
-          <p role="alert">
+          <p role="alert" class="notice">
             {key === "captcha_unavailable"
               ? messages[key]
               : response.status === 503

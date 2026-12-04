@@ -98,11 +98,15 @@ button:hover {
 button.secondary {
   background: var(--surface);
   color: var(--ink);
-  border-color: var(--hairline);
+  border-color: var(--ink);
 }
 button:disabled {
   color: var(--muted);
   cursor: default;
+}
+/* A disabled secondary button keeps a faint edge, so it does not read as a working control. */
+button.secondary:disabled {
+  border-color: var(--hairline);
 }
 input:focus-visible,
 button:focus-visible,
@@ -143,8 +147,15 @@ footer {
 }
 fieldset {
   margin: 0;
+  /* The default min-content width let a long word widen the form past a narrow screen. */
+  min-inline-size: 0;
   padding: var(--space-4);
   border: 1px solid var(--hairline);
+}
+/* A legend sizes to its text, so at large text sizes it needs a cap to wrap inside its box. */
+legend {
+  max-width: 100%;
+  overflow-wrap: anywhere;
 }
 .choice {
   grid-template-columns: auto 1fr;
@@ -155,10 +166,12 @@ fieldset {
   width: 1.25rem;
   min-height: 1.25rem;
   margin: 0;
+  accent-color: var(--accent);
 }
 .choice span {
   grid-column: 2;
   color: var(--muted);
+  overflow-wrap: anywhere;
 }
 .records {
   padding: 0;

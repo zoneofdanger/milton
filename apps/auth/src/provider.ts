@@ -8,6 +8,7 @@ import {
   getSessionFromCtx,
 } from "better-auth/api";
 import { getCurrentAuthEndpointContext } from "@better-auth/core/context";
+import { isBrowserFetchRequest } from "@better-auth/core/utils/fetch-metadata";
 import {
   decodeBasicCredentials,
   parseAccessTokenAuthorization,
@@ -17,7 +18,11 @@ import {
   getOAuthProviderState,
   oauthProvider,
 } from "@better-auth/oauth-provider";
-import { cimd } from "@better-auth/cimd";
+import {
+  createCimdClientDiscovery,
+  isCimdClientIdUrlCandidate,
+  validateClientIdUrl,
+} from "@better-auth/cimd";
 import { fetchClientMetadataResource } from "@better-auth/cimd/node";
 import type { DBFieldAttribute } from "@better-auth/core/db";
 import { PostgresDialect } from "kysely";
@@ -54,6 +59,9 @@ export type Boundaries = {
   beforeMailStash?: (state: RequestState) => void;
   /** Whether DNS says a domain takes mail; real DNS (mailDomain) by default. */
   mailDomain?: (domain: string) => Promise<MailDomain>;
+  /** Fetches a client metadata document; the pinned public-address
+   * transport (fetchClientMetadataResource) by default. */
+  clientDocument?: typeof fetchClientMetadataResource;
 };
 /** Any https client metadata URL on a DNS name. The plugin also refuses
  * private hosts, and fetchClientMetadataResource pins public addresses. */
@@ -354,6 +362,34 @@ export function createProvider(
         error: "admission_retry_required",
       });
   }
+  // Client metadata documents (an https client ID is its document's URL).
+  // The resolver takes a fetch permit (its per-minute, per-origin and
+  // concurrency budgets) before it checks the URL, so a client ID no
+  // document could ever be fetched for is refused here first, with the
+  // refusal the fetch would have given, and spends none of them.
+  const documents = createCimdClientDiscovery({
+    fetchClientMetadataResource:
+      options.boundaries?.clientDocument ?? fetchClientMetadataResource,
+    originBoundFields: ["post_logout_redirect_uris"],
+    metadataProfile: "mcp-2026-07-28",
+    isMetadataDocumentUrlAllowed: metadataDocumentUrlAllowed,
+  });
+  const clientDocuments: typeof documents = {
+    ...documents,
+    resolve: (ctx, clientId, existing) => {
+      const refused =
+        validateClientIdUrl(clientId) ??
+        (metadataDocumentUrlAllowed(clientId)
+          ? null
+          : "client_id URL is not permitted by the server's fetch policy");
+      if (refused)
+        throw new APIError("BAD_REQUEST", {
+          error: "invalid_client",
+          error_description: refused,
+        });
+      return documents.resolve(ctx, clientId, existing);
+    },
+  };
   const provider = betterAuth({
     baseURL: AUTH_ORIGIN,
     basePath: "/api/auth",
@@ -611,6 +647,12 @@ export function createProvider(
       oauthProvider({
         loginPage: "/login",
         consentPage: "/consent",
+        extensions: options.owner
+          ? [{ clientDiscovery: clientDocuments }]
+          : [
+              { claims: { accessToken: claims, idToken: claims } },
+              { clientDiscovery: clientDocuments },
+            ],
         ...(options.owner
           ? {}
           : {
@@ -622,9 +664,6 @@ export function createProvider(
                 },
                 consentReferenceId: (c) => correlate(c, false),
               },
-              extensions: [
-                { claims: { accessToken: claims, idToken: claims } },
-              ],
             }),
         scopes: SCOPES,
         resources: [
@@ -685,12 +724,6 @@ export function createProvider(
           rotateClientKeys: false,
           userinfo: false,
         },
-      }),
-      cimd({
-        fetchClientMetadataResource,
-        originBoundFields: ["post_logout_redirect_uris"],
-        metadataProfile: "mcp-2026-07-28",
-        isMetadataDocumentUrlAllowed: metadataDocumentUrlAllowed,
       }),
     ],
   });
@@ -848,6 +881,47 @@ export function createProvider(
       )
     )
       return json({ error: "client_capability_refused" }, 400);
+    // A document client (an https client ID) can never end a session: the
+    // plugin refuses a document holding enable_end_session, and a refresh
+    // never sets it. So end-session gives native's own refusal of an unknown
+    // logout client before native would fetch the document: to a browser
+    // navigation, as native decides one, native's logout error page. A
+    // repeated client_id is left to native, which refuses it before any
+    // fetch.
+    if (
+      path === "/oauth2/end-session" &&
+      u.searchParams.getAll("client_id").length === 1 &&
+      isCimdClientIdUrlCandidate(u.searchParams.get("client_id")!)
+    ) {
+      const unknown = "The logout client does not exist";
+      const accept = request.headers.get("accept") ?? "";
+      if (
+        !isBrowserFetchRequest(request.headers) &&
+        (request.headers.get("sec-fetch-mode") === "navigate" ||
+          accept.includes("text/html") ||
+          accept.includes("application/xhtml+xml"))
+      )
+        return new Response(
+          `<!doctype html><html><head><meta charset="utf-8"><title>Logout error</title></head><body><main><h1>Logout error</h1><p data-oidc-logout-state="error">${unknown}</p></main></body></html>`,
+          {
+            status: 400,
+            headers: {
+              "cache-control": "no-store",
+              "content-security-policy":
+                "default-src 'none'; form-action 'self'; base-uri 'none'; frame-ancestors 'none'",
+              "content-type": "text/html; charset=utf-8",
+              pragma: "no-cache",
+              "x-content-type-options": "nosniff",
+            },
+          },
+        );
+      const refused = json(
+        { error: "invalid_client", error_description: unknown },
+        400,
+      );
+      refused.headers.set("pragma", "no-cache");
+      return refused;
+    }
     if (
       path === "/oauth2/introspect" &&
       (request.method !== "POST" ||

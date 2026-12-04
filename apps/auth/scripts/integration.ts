@@ -87,7 +87,17 @@ const boundaries = {
     }
     throw new Error("external_network_refused");
   },
+  // Client metadata documents served by fictional AIs, by URL; every fetch
+  // is recorded.
+  clientDocument: async (url: RequestInfo | URL) => {
+    documentFetches.push(String(url));
+    const document = clientDocuments.get(String(url));
+    if (!document) throw new Error("external_network_refused");
+    return Response.json(document);
+  },
 };
+const clientDocuments = new Map<string, Record<string, unknown>>();
+const documentFetches: string[] = [];
 const pools: pg.Pool[] = [];
 let groups = 0;
 const group = (name: string) => {
@@ -1782,6 +1792,192 @@ try {
   }
   group(
     "UserInfo refuses a JWT (with or without sid) or opaque token at once after a disconnect or a begun deletion",
+  );
+  // An AI whose client ID is its metadata document's https URL connects as
+  // it does in production: authorize, consent, a code exchange with no
+  // secret, then UserInfo. The document is fetched once.
+  const documentClient = async (name: string) => {
+    const id = `https://documents.example.invalid/${name}.json`;
+    clientDocuments.set(id, {
+      client_id: id,
+      client_name: "Fictional document assistant " + name,
+      redirect_uris: ["https://documents.example.invalid/callback"],
+      token_endpoint_auth_method: "none",
+      grant_types: ["authorization_code", "refresh_token"],
+      response_types: ["code"],
+    });
+    return id;
+  };
+  const documentAuthorize = async (id: string) => {
+    const verifier = secret();
+    const q = new URLSearchParams({
+      client_id: id,
+      redirect_uri: "https://documents.example.invalid/callback",
+      response_type: "code",
+      scope: "openid offline_access milton:read",
+      code_challenge: createHash("sha256").update(verifier).digest("base64url"),
+      code_challenge_method: "S256",
+      state: secret(),
+      resource: "https://mcp.meetmilton.com/mcp",
+    });
+    const r = await call("/oauth2/authorize?" + q.toString());
+    return { r, q, verifier };
+  };
+  {
+    await p.owner.query(
+      'delete from milton_auth."rateLimit"; delete from milton_guard.rate_bucket',
+    );
+    const id = await documentClient("honest");
+    const { r, q, verifier } = await documentAuthorize(id);
+    const target = new URL(r.headers.get("location")!, AUTH_ORIGIN);
+    assert.equal(target.pathname, "/consent");
+    const chosen = await call("/oauth2/consent", {
+      accept: true,
+      scope: q.get("scope"),
+      oauth_query: target.searchParams.toString(),
+    });
+    assert.equal(chosen.status, 200);
+    const code = new URL(
+      ((await chosen.json()) as { url: string }).url,
+    ).searchParams.get("code");
+    assert(code);
+    const exchanged = await service.handler(
+      new Request(ISSUER + "/oauth2/token", {
+        method: "POST",
+        headers: { "content-type": "application/x-www-form-urlencoded" },
+        body: new URLSearchParams({
+          grant_type: "authorization_code",
+          code,
+          code_verifier: verifier,
+          redirect_uri: q.get("redirect_uri")!,
+          client_id: id,
+          resource: q.get("resource")!,
+        }),
+      }),
+      TEST_PEER,
+    );
+    assert.equal(exchanged.status, 200);
+    const tokens = (await exchanged.json()) as { access_token: string };
+    assert.equal(decodeJwt(tokens.access_token).azp, id);
+    const read = await call("/oauth2/userinfo", undefined, {
+      authorization: "Bearer " + tokens.access_token,
+    });
+    assert.equal(read.status, 200);
+    assert.deepEqual(
+      documentFetches.filter((u) => u === id),
+      [id],
+    );
+  }
+  group(
+    "a client metadata document client authorizes, exchanges its code without a secret and reads UserInfo; its document is fetched once",
+  );
+  // A client ID no document could ever be fetched for gets the refusal it
+  // always got, without spending the process's per-minute document fetch
+  // budget (120) or its per-origin one (30), so a new honest document client
+  // still connects afterwards. 125 public IP literals fail only Milton's
+  // rule; 35 dot-segment paths on one DNS host fail only the plugin's.
+  {
+    await p.owner.query(
+      'delete from milton_auth."rateLimit"; delete from milton_guard.rate_bucket',
+    );
+    const answers = new Set<string>();
+    for (let k = 0; k < 160; k++) {
+      const r = await service.handler(
+        new Request(ISSUER + "/oauth2/token", {
+          method: "POST",
+          headers: { "content-type": "application/x-www-form-urlencoded" },
+          body: new URLSearchParams({
+            grant_type: "authorization_code",
+            code: "fictional-code",
+            code_verifier: secret(),
+            redirect_uri: "https://documents.example.invalid/callback",
+            client_id:
+              k < 125
+                ? `https://93.184.216.${k}/never.json`
+                : `https://documents.example.invalid/never/../${k}.json`,
+          }),
+        }),
+        `198.51.100.${20 + (k % 8)}`,
+      );
+      answers.add(
+        `${r.status} ${((await r.json()) as { error?: string }).error}`,
+      );
+    }
+    assert.deepEqual([...answers], ["400 invalid_client"]);
+    const { r } = await documentAuthorize(await documentClient("afterwards"));
+    assert.equal(
+      new URL(r.headers.get("location") ?? "/", AUTH_ORIGIN).pathname,
+      "/consent",
+    );
+  }
+  group(
+    "client IDs no document could be fetched for are refused without spending the document fetch budget; a new document client still connects",
+  );
+  // A document client can never end a session: the plugin refuses a
+  // document holding enable_end_session and never sets it on a refresh. So
+  // end-session refuses an https client ID before native runs, with
+  // native's own refusal of an unknown logout client, and fetches nothing:
+  // the connected client above, an unknown one, an unfetchable one.
+  {
+    const fetched = documentFetches.length;
+    for (const id of [
+      "https://documents.example.invalid/honest.json",
+      "https://documents.example.invalid/unknown.json",
+      "https://127.0.0.1/never.json",
+    ]) {
+      const r = await call(
+        "/oauth2/end-session?" + new URLSearchParams({ client_id: id }),
+      );
+      assert.deepEqual(
+        [r.status, r.headers.get("pragma"), await r.json()],
+        [
+          400,
+          "no-cache",
+          {
+            error: "invalid_client",
+            error_description: "The logout client does not exist",
+          },
+        ],
+      );
+      // A person's browser sent there gets native's logout error page.
+      const page = await call(
+        "/oauth2/end-session?" + new URLSearchParams({ client_id: id }),
+        undefined,
+        { accept: "text/html", "sec-fetch-mode": "navigate" },
+      );
+      assert.deepEqual(
+        [page.status, page.headers.get("content-type"), await page.text()],
+        [
+          400,
+          "text/html; charset=utf-8",
+          '<!doctype html><html><head><meta charset="utf-8"><title>Logout error</title></head><body><main><h1>Logout error</h1><p data-oidc-logout-state="error">The logout client does not exist</p></main></body></html>',
+        ],
+      );
+    }
+    // A repeated client_id keeps native's own refusal, before any fetch.
+    const repeated = await call(
+      "/oauth2/end-session?" +
+        new URLSearchParams([
+          ["client_id", "https://documents.example.invalid/honest.json"],
+          ["client_id", "fictional-other-client"],
+        ]),
+      undefined,
+      { accept: "text/html", "sec-fetch-mode": "navigate" },
+    );
+    assert.deepEqual(
+      [repeated.status, await repeated.json()],
+      [
+        400,
+        {
+          error: "invalid_request",
+          error_description: "client_id must not appear more than once",
+        },
+      ],
+    );
+    assert.equal(documentFetches.length, fetched);
+  }
+  group(
+    "end-session refuses a document client's https client ID before native, fetching nothing",
   );
   // Native 009: one client ID on several machines. A consent keeps the
   // client's other active approvals and its pending ones; past 10 active, it

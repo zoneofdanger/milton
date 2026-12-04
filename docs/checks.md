@@ -32,8 +32,12 @@ What to run before handing work back is in [agents/working](agents/working.md).
 ## Migration guards
 
 `scripts/check-migrations.ts` runs on every pull request, against the merge base with
-`origin/main`. Without origin/main it checks only the lock and journal and says so; in
-CI that fails.
+`origin/main`, and on every push to main, against the commit main pointed at before the
+push (`github.event.before`, passed as `MIGRATIONS_BASE`). Its PASS line names the
+commit it compared against. Without origin/main it checks only the lock and journal and
+says so; in CI that fails, as does a push that created main or one whose earlier main is
+not an ancestor of the pushed commit (a force-push), and a comparison against the
+checked-out commit itself, which would count no migration as new.
 
 - A new migration in `server/drizzle/`, `server/migrations/` or
   `apps/auth/migrations/` is numbered above main's highest in its track, with a number

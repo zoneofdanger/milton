@@ -27,7 +27,11 @@ jobs:
         with:
           bun-version: 1.4.4
       # Numbering, the released-migration lock and drop order (scripts/check-migrations.ts).
+      # On a push, origin/main is the pushed commit, so the guard compares with the
+      # commit main pointed at before it; a pull request uses the merge base.
       - run: bun scripts/check-migrations.ts
+        env:
+          MIGRATIONS_BASE: ${{ github.event_name == 'push' && github.event.before || '' }}
       # The auth tests run one regression under Node, as production does.
       - uses: actions/setup-node@v7
         with:

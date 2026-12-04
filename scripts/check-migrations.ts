@@ -14,9 +14,10 @@
  *    `-- code-stopped-by: #NN` line naming the merged PR that stopped all code using
  *    it (AGENTS.md: release the code first).
  *
- * "Main" is the merge base with origin/main. Without origin/main (a local clone
+ * "Main" is the merge base with origin/main, or on a push the commit main pointed at
+ * before it, which CI names in MIGRATIONS_BASE. Without origin/main (a local clone
  * that never fetched it) only the lock and journal are checked, and this says so;
- * in CI that is a failure. */
+ * in CI that is a failure, as is a main that is HEAD itself. */
 import { spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import { readdirSync, readFileSync, writeFileSync } from "node:fs";
@@ -438,10 +439,31 @@ function workingFiles(): Files {
       }
   return new Map([...files].sort(([a], [b]) => (a < b ? -1 : 1)));
 }
-function mainInputs(): Inputs["base"] {
+/** The commit that is "main": on a push, the one main pointed at before it
+ * (`explicit`, which CI sets from github.event.before); otherwise the merge base
+ * with origin/main, or undefined without origin/main. Throws when the named commit
+ * cannot be compared, rather than falling back to one that hides what is new. */
+export function mainCommit(explicit = process.env.MIGRATIONS_BASE) {
+  if (explicit) {
+    if (/^0+$/.test(explicit))
+      throw new Error(
+        "MIGRATIONS_BASE is all zeros: this push created main, so there is no earlier main to compare its migrations with; check numbering by hand",
+      );
+    if (!/^[0-9a-f]{40}([0-9a-f]{24})?$/.test(explicit))
+      throw new Error(
+        `MIGRATIONS_BASE "${explicit}" is not a full commit id; set it to the commit main pointed at before the push`,
+      );
+    if (git("merge-base", "--is-ancestor", explicit, "HEAD") === undefined)
+      throw new Error(
+        `MIGRATIONS_BASE ${explicit.slice(0, 7)}, the main this push replaced, is missing or not an ancestor of HEAD: main was force-pushed, so this push's new migrations cannot be told apart; check them by hand against that commit`,
+      );
+    return { sha: explicit, from: "main before this push" };
+  }
   if (!git("rev-parse", "--verify", "-q", "origin/main")) return undefined;
-  const base = git("merge-base", "HEAD", "origin/main")?.trim();
-  if (!base) return undefined;
+  const sha = git("merge-base", "HEAD", "origin/main")?.trim();
+  return sha ? { sha, from: "the merge base with origin/main" } : undefined;
+}
+function mainInputs(base: string): NonNullable<Inputs["base"]> {
   const dirs = TRACKS.map((t) => t.dir);
   const paths = git("ls-tree", "-r", "--name-only", base, "--", ...dirs)!;
   const files: Files = new Map();
@@ -455,7 +477,16 @@ function mainInputs(): Inputs["base"] {
 }
 
 if (import.meta.main) {
-  const base = mainInputs();
+  let main: ReturnType<typeof mainCommit>;
+  try {
+    main = mainCommit();
+  } catch (error) {
+    console.error(`FAIL ${(error as Error).message}`);
+    process.exit(1);
+  }
+  const base = main && mainInputs(main.sha);
+  const atHead = main?.sha === git("rev-parse", "HEAD")?.trim();
+  const short = main?.sha.slice(0, 7);
   const manifest = () => {
     try {
       return readFileSync(join(root, MANIFEST), "utf8");
@@ -483,11 +514,15 @@ if (import.meta.main) {
       "origin/main not found: checked the lock and the journal only, not numbering against main or code-stopped-by PRs. Run `git fetch origin main` for the full check.";
     if (process.env.CI) failures.push(note);
     else console.log(`NOTE: ${note}`);
-  }
+  } else if (atHead && process.env.CI)
+    // A CI checkout is clean, so against HEAD nothing at all is new.
+    failures.push(
+      `main is ${short} (${main!.from}), which is HEAD itself, so no migration counts as new and numbering and drop order went unchecked; on a push, set MIGRATIONS_BASE to the commit main pointed at before it`,
+    );
   for (const failure of failures) console.error(`FAIL ${failure}`);
   if (failures.length) process.exitCode = 1;
   else
     console.log(
-      `PASS migrations: ${[...inputs.files.keys()].filter(locked).length} files locked${base ? ", numbering and drop order checked against main" : ""}.`,
+      `PASS migrations: ${[...inputs.files.keys()].filter(locked).length} files locked${!base ? "" : atHead ? `; main is HEAD (${short}), so only uncommitted migrations were checked for numbering and drop order` : `, numbering and drop order checked against ${short} (${main!.from})`}.`,
     );
 }

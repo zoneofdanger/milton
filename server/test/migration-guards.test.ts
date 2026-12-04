@@ -1,6 +1,8 @@
 import { expect, test } from "bun:test";
+import { spawnSync } from "node:child_process";
 import {
   checkMigrations,
+  mainCommit,
   updatedManifest,
   type Files,
   type Inputs,
@@ -291,4 +293,18 @@ test("a migration that drops or renames needs a merged code-stopped-by PR", () =
     "server/migrations/002-drop.sql names #41 in code-stopped-by, but no commit on main merges #41; merge and release that PR before this migration",
   ]);
   expect(drop("-- code-stopped-by: #40")).toEqual([]);
+});
+
+test("a push is checked against the main it replaced, never a guess", () => {
+  const head = spawnSync("git", ["rev-parse", "HEAD"], {
+    cwd: new URL("../..", import.meta.url),
+    encoding: "utf8",
+  }).stdout.trim();
+  expect(mainCommit(head)).toEqual({
+    sha: head,
+    from: "main before this push",
+  });
+  expect(() => mainCommit("0".repeat(40))).toThrow("this push created main");
+  expect(() => mainCommit("f".repeat(40))).toThrow("force-pushed");
+  expect(() => mainCommit("HEAD")).toThrow("not a full commit id");
 });

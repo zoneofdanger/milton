@@ -160,7 +160,7 @@ export function keysSection(
       <p>
         For agents that run without a browser, such as scheduled tasks, cloud
         agents and CI jobs. The agent sends the key with every request. Treat a
-        key like a password: choose read only unless the agent needs to save,
+        key like a password: choose Read only unless the agent needs to save,
         and revoke keys you no longer use.
       </p>
       {keys.active.length === 0 ? (

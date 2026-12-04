@@ -513,7 +513,7 @@ export function createApp(
   app.notFound((c) =>
     c.html(
       <Page title="Page not found">
-        <a href="/login">Return to sign in</a>
+        <a href="/login">Back to sign-in</a>
       </Page>,
       404,
     ),

@@ -127,7 +127,7 @@ export function browserPages(config: RuntimeConfig) {
           ) : isMemoSettingsRoute(url.pathname) &&
             failure.code !== "account_unavailable" ? (
             <p>
-              <a href="/account/memos">Back to memo settings</a>
+              <a href="/account/memos">Back to Memo settings</a>
             </p>
           ) : (
             isMemoRoute(url.pathname) && (

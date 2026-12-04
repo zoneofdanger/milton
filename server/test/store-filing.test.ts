@@ -13,6 +13,7 @@ import {
 import { change, scoreboard, tier } from "../src/store/score";
 import { LISTED_MEMOS, tpsStore } from "../src/store/tps";
 import {
+  bidiFields,
   createStoreMemoTools,
   intentInput,
   memoContextInput,
@@ -164,6 +165,11 @@ test("tiers come from the memo's source; shapes that contradict it are refused b
         /not both/,
       ],
       [{ kind_id: "k", new_kind: "vendor decline" }, /not both/],
+      // Two issues on one field: the verb agrees with the one path printed.
+      [
+        { context: { summary: "x".repeat(300) + "\u0007", medium: "email" } },
+        /: memo\.context\.summary is malformed;/,
+      ],
     ];
     for (const [memo, message] of cases)
       await expect(store.saveMemo(memoSave(memo))).rejects.toMatchObject({
@@ -2346,6 +2352,27 @@ test("one-line fields turn each run of U+2028 and U+2029 into one space, then tr
     expect([input, oneLine(200).safeParse(input).data]).toEqual([input, value]);
     expect(oneLineRule(input, 200)).toBe(value);
   }
+  // The refusal's verb agrees with the fields it names.
+  expect(
+    bidiFields(
+      memoSave({
+        context: { summary: `a${BIDI[4]}b`, medium: "email", audience: "c" },
+      }),
+    ),
+  ).toStartWith("memo.context.summary holds a bidirectional");
+  expect(
+    bidiFields(
+      memoSave({
+        context: {
+          summary: `a${BIDI[4]}b`,
+          medium: "email",
+          audience: `c${BIDI[4]}d`,
+        },
+      }),
+    ),
+  ).toStartWith(
+    "memo.context.summary, memo.context.audience hold a bidirectional",
+  );
   // The request, final and first draft are longer text: kept as sent,
   // separators and bidi controls included.
   const request = `Decline it${LS}politely.\nShort ${BIDI[4]}abc${BIDI[2]}.`;

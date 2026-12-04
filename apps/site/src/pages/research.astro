@@ -2,11 +2,11 @@
 import SiteLayout from "../layouts/SiteLayout.astro";
 ---
 
-<SiteLayout title="Research" description="What we tested. What we didn't.">
+<SiteLayout title="Research" description="What we tested. What we didn’t.">
   <div class="report-page">
     <header class="page-head">
       <h1>What we’ve tested</h1>
-      <p class="page-note">What we tested. What we didn't.</p>
+      <p class="page-note">What we tested. What we didn’t.</p>
     </header>
 
     <div class="report-wrap">
@@ -34,7 +34,7 @@ import SiteLayout from "../layouts/SiteLayout.astro";
             </p>
             <p>
               <strong>Working conclusion:</strong> capable models may be able to
-              follow a person's style from good examples, without an elaborate
+              follow a person’s style from good examples, without an elaborate
               written guide. That is our hypothesis. We have not measured it.
             </p>
             <p>
@@ -103,7 +103,7 @@ import SiteLayout from "../layouts/SiteLayout.astro";
               requested word ranges.
             </p>
             <p>
-              <strong>What this doesn't show:</strong>
+              <strong>What this doesn’t show:</strong>
             </p>
             <ul class="instruction-list">
               <li>
@@ -121,7 +121,7 @@ import SiteLayout from "../layouts/SiteLayout.astro";
               {/* retired-words: on */}
               <li>
                 That all GPT or Claude models work equally well, or that Milton
-                achieves any percentage of Spiral's quality.
+                achieves any percentage of Spiral’s quality.
               </li>
               <li>
                 How a real person writes email or DMs. Those drafts carry a
@@ -142,7 +142,7 @@ import SiteLayout from "../layouts/SiteLayout.astro";
           </section>
 
           <section class="report-section" aria-labelledby="no-model">
-            <h3 id="no-model">Why Milton doesn't rewrite your writing</h3>
+            <h3 id="no-model">Why Milton doesn’t rewrite your writing</h3>
             <p>
               Milton stores your memos exactly as your AI sends them. Reading
               them back is a database query, with no model call. Milton itself
@@ -167,7 +167,7 @@ import SiteLayout from "../layouts/SiteLayout.astro";
             </p>
             <p>
               We tested that against two alternatives: the newest eight, and
-              Google's embedding model, which matches by meaning. We ran it
+              Google’s embedding model, which matches by meaning. We ran it
               twice, on fictional writers, with drafts scored blind:
             </p>
             <ul class="instruction-list">
@@ -196,12 +196,12 @@ import SiteLayout from "../layouts/SiteLayout.astro";
                   <td>3.77</td>
                 </tr>
                 <tr>
-                  <th scope="row">Milton's ranking</th>
+                  <th scope="row">Milton’s ranking</th>
                   <td>0.70</td>
                   <td>3.72</td>
                 </tr>
                 <tr>
-                  <th scope="row">Embeddings plus Milton's ranking</th>
+                  <th scope="row">Embeddings plus Milton’s ranking</th>
                   <td>0.73</td>
                   <td>3.68</td>
                 </tr>
@@ -214,7 +214,7 @@ import SiteLayout from "../layouts/SiteLayout.astro";
               every read. We left them out.
             </p>
             <p>
-              The result we didn't expect:{" "}
+              The result we didn’t expect:{" "}
               <strong>
                 finding better samples did not produce better drafts.
               </strong>{" "}
@@ -231,7 +231,7 @@ import SiteLayout from "../layouts/SiteLayout.astro";
             <h3 id="sample-count">How many samples</h3>
             <p>
               Real writing teaches an AI more than nothing. In one study, five
-              real emails roughly doubled how often a model's email could be
+              real emails roughly doubled how often a model’s email could be
               traced to the person it was imitating, from 29% to 60%, and two
               emails did about as well as ten. That is why setup asks for about
               five pieces you wrote and sent.
@@ -246,7 +246,7 @@ import SiteLayout from "../layouts/SiteLayout.astro";
           </section>
 
           <section class="report-section" aria-labelledby="untested">
-            <h3 id="untested">What we haven't tested yet</h3>
+            <h3 id="untested">What we haven’t tested yet</h3>
             <ul class="instruction-list">
               <li>Drafts for real people, judged by those people.</li>
               {/* retired-words: off: the pilot's samples */}
@@ -282,7 +282,7 @@ import SiteLayout from "../layouts/SiteLayout.astro";
                 No person has scored them yet. People are generous judges of
                 their own voice: in one study, they rated drafts they had edited
                 as just as much their own as text they wrote alone, though the
-                drafts were measurably closer to the model's. So a person's
+                drafts were measurably closer to the model’s. So a person’s
                 score needs to be blind too.
               </li>
               <li>We set the pass mark before each run.</li>

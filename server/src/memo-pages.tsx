@@ -74,7 +74,7 @@ function billingNote(
   const days = status?.days_left;
   if (status?.status !== "trial" || days === undefined || days > 7) return null;
   return banner(
-    `${days} ${days === 1 ? "day" : "days"} left in your Milton trial, then it's $5.01/month. Unless you've already added a card, add one by then.`,
+    `${days} ${days === 1 ? "day" : "days"} left in your Milton trial, then it’s $5.01/month. Unless you’ve already added a card, add one by then.`,
   );
 }
 

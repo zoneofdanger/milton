@@ -78,7 +78,7 @@ export function Page({
             {children}
           </div>
           <footer>
-            <a href="https://meetmilton.com/privacy">Privacy</a>
+            <a href="https://www.meetmilton.com/privacy">Privacy</a>
             <a href="/security">Account security</a>
           </footer>
         </main>
@@ -245,7 +245,7 @@ export function EmailForm({ reset = false }: { reset?: boolean }) {
         </button>
       </form>
       <p>
-        <a href="/login">Return to sign in</a>
+        <a href="/login">Back to sign-in</a>
       </p>
     </>
   );

@@ -180,7 +180,7 @@ export const memoSettings = async (ctx: PageContext): Promise<Response> => {
         <>
           <p>Confirm from the delete page. Nothing was deleted.</p>
           <p>
-            <a href="/account/memos">Back to memo settings</a>
+            <a href="/account/memos">Back to Memo settings</a>
           </p>
         </>,
         400,

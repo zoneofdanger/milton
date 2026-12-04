@@ -30,6 +30,7 @@ import {
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
+import { format } from "node:util";
 import { fixtureConfig } from "./fixture-config.ts";
 describe("auth product boundaries", () => {
   test("native NFKC policy has predictable Unicode bounds without trimming", () => {
@@ -637,13 +638,14 @@ test("a page or form that fails on Milton's side logs one auth_request line with
   const { createApp } = await import("../src/app.tsx");
   const assets = await versionedAssets();
   let session = 200;
+  let databaseCode = "ECONNREFUSED";
   const app = createApp(
     {
       pool: {
         query: async () => {
           throw Object.assign(
             new Error("connect ECONNREFUSED canary-host-3307.invalid:6543"),
-            { code: "ECONNREFUSED" },
+            { code: databaseCode },
           );
         },
       },
@@ -677,7 +679,7 @@ test("a page or form that fails on Milton's side logs one auth_request line with
   try {
     const line = (where: string) => [
       "auth_request",
-      { class: "Error", code: "ECONNREFUSED", where },
+      JSON.stringify({ class: "Error", code: "ECONNREFUSED", where }),
     ];
     expect(
       (await app.request("https://auth.meetmilton.com/security")).status,
@@ -686,6 +688,14 @@ test("a page or form that fails on Milton's side logs one auth_request line with
     expect(logged.mock.calls).toEqual([
       line("/security"),
       line("/form/:action"),
+    ]);
+    logged.mockClear();
+    // The longest code safeError keeps still prints as one physical line
+    // (an inspected object would break across lines).
+    databaseCode = "E".repeat(40);
+    expect((await form("revoke", "sessionId=fictional")).status).toBe(503);
+    expect(logged.mock.calls.map((call) => format(...call))).toEqual([
+      `auth_request {"class":"Error","code":"${databaseCode}","where":"/form/:action"}`,
     ]);
     logged.mockClear();
     // Not Milton's failure: a body that is not UTF-8, a destination refused as
@@ -710,9 +720,11 @@ test("a body the client breaks off is the client's: no line on a form or the API
   const { createProvider } = await import("../src/provider.ts");
   const { createApp } = await import("../src/app.tsx");
   const assets = await versionedAssets();
-  // The database is never reached: reading the request fails first.
+  // Reached only by the last request: the others fail reading the body.
   const refused = async () => {
-    throw new Error("fixture_database_refused");
+    throw Object.assign(new Error("fixture_database_refused"), {
+      code: "E".repeat(40),
+    });
   };
   const pool = { on: () => pool, query: refused, connect: refused };
   const app = createApp(
@@ -770,23 +782,29 @@ test("a body the client breaks off is the client's: no line on a form or the API
       } as RequestInit);
       expect(r.status).toBe(503);
     }
-    expect(logged.mock.calls).toEqual([
-      [
+    expect(logged.mock.calls).toEqual(
+      ["UNCLASSIFIED", "ERR_INTERNAL_ASSERTION", "ENOMEM"].map((code) => [
         "auth_request",
-        { class: "Error", code: "UNCLASSIFIED", where: "/form/:action" },
-      ],
-      [
-        "auth_request",
-        {
-          class: "Error",
-          code: "ERR_INTERNAL_ASSERTION",
-          where: "/form/:action",
+        JSON.stringify({ class: "Error", code, where: "/form/:action" }),
+      ]),
+    );
+    logged.mockClear();
+    // An API call the database fails, with the longest code safeError
+    // keeps: one physical line naming the step.
+    const sent = await app.request(
+      "https://auth.meetmilton.com/api/auth/sign-in/email",
+      {
+        method: "POST",
+        headers: {
+          origin: "https://auth.meetmilton.com",
+          "content-type": "application/json",
         },
-      ],
-      [
-        "auth_request",
-        { class: "Error", code: "ENOMEM", where: "/form/:action" },
-      ],
+        body: JSON.stringify({ email: "person@example.com", password: "x" }),
+      },
+    );
+    expect(sent.status).toBe(503);
+    expect(logged.mock.calls.map((call) => format(...call))).toEqual([
+      `auth_request {"class":"Error","code":"${"E".repeat(40)}","where":"rate_limit"}`,
     ]);
   } finally {
     logged.mockRestore();

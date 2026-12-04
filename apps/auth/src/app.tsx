@@ -5,7 +5,7 @@ import { getConnInfo } from "@hono/node-server/conninfo";
 import { serveStatic } from "@hono/node-server/serve-static";
 import { staticAssets } from "@milton/theme/assets";
 import type { AuthService } from "./provider.ts";
-import { AUTH_ORIGIN, safeError } from "./config.ts";
+import { AUTH_ORIGIN, logLine, safeError } from "./config.ts";
 import {
   boundedBody,
   guardRequest,
@@ -451,7 +451,7 @@ export function createApp(
       "native_session_unavailable",
     ].includes(error.message);
     if (!notMilton)
-      console.error("auth_request", {
+      logLine("auth_request", {
         ...safeError(error),
         where: c.req.routePath,
       });

@@ -1,6 +1,6 @@
 import { Server } from "node:http";
 import { serve } from "@hono/node-server";
-import { readConfig, safeError } from "./config.ts";
+import { logLine, readConfig, safeError } from "./config.ts";
 import { createProvider } from "./provider.ts";
 import { createCloudApp } from "./cloud-app.ts";
 import { loadEnvironment } from "./environment.ts";
@@ -61,7 +61,7 @@ try {
   // it was logged and the process lived on without listening. Once listening,
   // a server error is logged and serving goes on, as before.
   server.on("error", (error) => {
-    if (server.listening) console.error("auth_listener", safeError(error));
+    if (server.listening) logLine("auth_listener", safeError(error));
     else void refuse("listen", error);
   });
   for (const signal of ["SIGTERM", "SIGINT"])

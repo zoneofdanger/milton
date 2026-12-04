@@ -44,7 +44,7 @@ async function requestWheres<T>(run: () => Promise<T>) {
   const original = console.error;
   console.error = (...args: unknown[]) => {
     if (args[0] === "auth_request")
-      wheres.push((args[1] as { where?: unknown }).where);
+      wheres.push((JSON.parse(String(args[1])) as { where?: unknown }).where);
     else original(...args);
   };
   try {

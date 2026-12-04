@@ -30,6 +30,7 @@ import {
   ISSUER,
   MCP_RESOURCE,
   SCOPES,
+  logLine,
   safeError,
   type Config,
 } from "./config.ts";
@@ -1185,7 +1186,7 @@ export function createProvider(
           ACCOUNT_DELETING.error
       )
         return json(ACCOUNT_DELETING, 403);
-      console.error("auth_request", {
+      logLine("auth_request", {
         ...safeError(error),
         where: state?.admissionFailed ? "admission" : stage,
       });

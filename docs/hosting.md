@@ -129,7 +129,9 @@ are in [server/README.md](../server/README.md).
 - Errors that escape the routes show browsers a "PC LOAD LETTER" page, and everything
   else gets a JSON 503.
 - Error logs hold only the location, class name and code, never messages or tokens.
-  Auth's `auth_request` line also names `where`: for an API call the step that failed
+  Auth's `auth_request` and `auth_listener` lines print as one line of plain text, the
+  name then the fields as JSON: `auth_request {"class":…,"code":…,"where":…}`.
+  `auth_request` also names `where`: for an API call the step that failed
   (`rate_limit`, `userinfo`, `native`, `admission`, `mail_capture`, `mail_queue` or
   `response`); for a page or form, its route pattern (`/security`, `/form/:action`).
   Only Milton's own failures log. The three a client causes while sending a form body

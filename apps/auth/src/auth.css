@@ -104,6 +104,10 @@ button:disabled {
   color: var(--muted);
   cursor: default;
 }
+/* A disabled secondary button keeps a faint edge, so it does not read as a working control. */
+button.secondary:disabled {
+  border-color: var(--hairline);
+}
 input:focus-visible,
 button:focus-visible,
 a:focus-visible {

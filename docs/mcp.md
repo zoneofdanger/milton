@@ -33,6 +33,21 @@ call itself and the text AIs are served.
   check stops DNS rebinding and tokens authenticate every call, but this departs from the
   MCP spec's rule that servers validate Origin.
 - Each request builds a fresh stateless MCP server, with no sessions or subscriptions.
+- The calls of one request run one at a time, in the order they arrive. A JSON-RPC
+  batch (up to the SDK's 100 messages; the 2025-03-26 revision requires servers to
+  accept batches) is answered call by call: each call's turn lasts until its response
+  is sent, and since a call's own work holds at most one database connection at a
+  time, so does the request. Separate requests still run at once.
+- A client that goes away stops the calls not yet started. If it leaves before its calls
+  are handed on (during the token check), none starts and the request gets 499, which
+  no one reads and nothing counts as a failure. If it leaves later, the call in flight
+  finishes its work and the calls waiting behind it never start.
+- A body may repeat an id. Only the first answer to that id is sent, but every call
+  still runs: a repeated save is saved, logged and counted, and the client sees only the
+  first call's answer.
+- A `notifications/cancelled` is ignored. It can only arrive in the body of the request
+  it names, since each request has its own server, so that call is answered like the
+  rest and the response completes.
 - The request body bound (256 KiB) is in [hosting](hosting.md); over it, MCP answers 413
   with `request_too_large` and its next step.
 - Within the bound, the body is decoded once, strictly, as UTF-8 (a leading byte order

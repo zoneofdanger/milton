@@ -1,4 +1,6 @@
 import { randomBytes } from "node:crypto";
+import { mkdirSync, mkdtempSync, rmSync } from "node:fs";
+import { join } from "node:path";
 import { sql, type SQL } from "drizzle-orm";
 import { expect, setSystemTime, test } from "bun:test";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
@@ -1946,6 +1948,416 @@ test("in one JSON-RPC batch, only the admitted call records usage", async () => 
     await local.dispose();
   }
 }, 30000);
+
+test("the calls of one request run one at a time, in order and past failures; separate requests still overlap; a disconnect starts nothing queued", async () => {
+  const local = await localStore();
+  const unhandled: unknown[] = [];
+  const onUnhandled = (reason: unknown) => unhandled.push(reason);
+  process.on("unhandledRejection", onUnhandled);
+  // Lines this request path logs as unexpected (a disconnect is expected).
+  const logged: string[] = [];
+  const consoleError = console.error;
+  console.error = (...args: unknown[]) => {
+    logged.push(String(args[0]));
+    consoleError(...args);
+  };
+  // A report read held at its candidates statement until released.
+  const holds = new Map<
+    string,
+    { reach: () => void; released: Promise<void>; release: () => void }
+  >();
+  const hold = (situation: string) => {
+    let reach = () => {},
+      release = () => {};
+    const reached = new Promise<void>((resolve) => (reach = resolve));
+    const released = new Promise<void>((resolve) => (release = resolve));
+    holds.set(situation, { reach, released, release });
+    return { reached, release };
+  };
+  try {
+    await appSchema(local.pg);
+    await resolveIdentityAccount(local.env, {
+      provider: issuer,
+      subject: "one-at-a-time",
+    });
+    const fixture = await tokenFixture(local.pg);
+    const token = await fixture.token("one-at-a-time");
+    // Each statement or transaction of a request's own work in flight, as a
+    // connection would be held; the process's one usage writer is not counted.
+    const dialect = new PgDialect();
+    let inflight = 0,
+      peak = 0,
+      entered = 0;
+    const started: string[] = [];
+    const named = [
+      "first",
+      "throws",
+      "last",
+      "left",
+      "right",
+      "stay",
+      "stay-receipt",
+      "gone",
+    ];
+    const watched = (
+      session: StoreSession,
+      counted: boolean,
+    ): StoreSession => ({
+      async query<Row extends Record<string, unknown>>(statement: SQL) {
+        const { sql: text, params } = dialect.sqlToQuery(statement);
+        if (/usage_calls/.test(text)) return session.query<Row>(statement);
+        if (counted) {
+          entered++;
+          peak = Math.max(peak, ++inflight);
+        }
+        try {
+          const situation = params.find(
+            (p): p is string => typeof p === "string" && named.includes(p),
+          );
+          if (situation) {
+            started.push(situation);
+            holds.get(situation)?.reach();
+            await holds.get(situation)?.released;
+            if (situation === "throws") throw new Error("fictional outage");
+          }
+          return await session.query<Row>(statement);
+        } finally {
+          if (counted) inflight--;
+        }
+      },
+    });
+    const db: StoreDatabase = {
+      ...watched(local.db, true),
+      transaction: async (work) => {
+        entered++;
+        peak = Math.max(peak, ++inflight);
+        try {
+          return await local.db.transaction((tx) => work(watched(tx, false)));
+        } finally {
+          inflight--;
+        }
+      },
+      withConnection: (work) => work(db),
+    };
+    // Resolves at the next logged save outcome.
+    let saveLogged = () => {};
+    // While set, the token check waits on it.
+    let checking: Promise<void> | undefined;
+    const verify: typeof fixture.verify = async (...args) => {
+      await checking;
+      return fixture.verify(...args);
+    };
+    const newHandler = () =>
+      createMiltonHandler(
+        { storeDatabase: db, issuer, resource, appOrigin: origin },
+        verify,
+        (logged) => {
+          if (logged.tool === "create_memo") saveLogged();
+        },
+      );
+    let handler = newHandler();
+    const post = (
+      body: unknown,
+      signal?: AbortSignal,
+      headers: Record<string, string> = {},
+    ) =>
+      handler(
+        new Request(resource, {
+          method: "POST",
+          headers: {
+            Host: "localhost:3001",
+            Authorization: "Bearer " + token,
+            Accept: "application/json, text/event-stream",
+            "Content-Type": "application/json",
+            ...headers,
+          },
+          body: JSON.stringify(body),
+          signal,
+        }),
+      );
+    const call = (id: number | string, name: string, args: unknown) => ({
+      jsonrpc: "2.0",
+      id,
+      method: "tools/call",
+      params: { name, arguments: args },
+    });
+    const report = (id: number, situation: string) =>
+      call(id, "get_report", { intent: { ...goodIntent, situation } });
+    const replies = async (response: Response) =>
+      new Map(
+        (await response.text())
+          .split("\n")
+          .filter((line) => line.startsWith("data: {"))
+          .map((line) => JSON.parse(line.slice(6)))
+          .filter((m) => "id" in m && !("method" in m))
+          .map((m) => [m.id, m.error ?? JSON.parse(m.result.content[0].text)]),
+      );
+
+    const removedField = (id: number, requestId: string) =>
+      call(id, "create_memo", {
+        request_id: requestId,
+        memo: {
+          final: "Not this time, thanks.",
+          context: { summary: "a fictional decline", medium: "email" },
+        },
+        cover_sheet: {},
+      });
+
+    // A batch: a refusal that announces a tool list change, then two held
+    // reads with an unknown tool, a notification, a failing read and a
+    // refused save (whose receipt lookup reads the database) between them.
+    const first = hold("first"),
+      last = hold("last");
+    const batch = post([
+      call(6, "get_report", {}),
+      report(1, "first"),
+      call(2, "no_such_tool", {}),
+      { jsonrpc: "2.0", method: "notifications/initialized" },
+      report(3, "throws"),
+      removedField(4, "one-at-a-time-removed"),
+      report(5, "last"),
+    ]);
+    await first.reached;
+    first.release();
+    await last.reached;
+    last.release();
+    const answered = await replies(await batch);
+    expect([...answered.keys()].sort()).toEqual([1, 2, 3, 4, 5, 6]);
+    expect(answered.get(6).error).toBe("invalid_input");
+    expect(answered.get(1).memos).toBeNumber();
+    expect(answered.get(2).code).toBe(-32602);
+    expect(answered.get(3).error).toBe("store_unavailable");
+    expect(answered.get(4)).toMatchObject({
+      error: "invalid_input",
+      field: "removed_unsaved",
+    });
+    expect(answered.get(5).memos).toBeNumber();
+    expect(started).toEqual(["first", "throws", "last"]);
+    expect(peak).toBe(1);
+
+    // Two requests, one call each: their reads overlap.
+    started.length = 0;
+    peak = 0;
+    const left = hold("left"),
+      right = hold("right");
+    const both = [post(report(1, "left")), post(report(1, "right"))];
+    await Promise.all([left.reached, right.reached]);
+    expect(inflight).toBe(2);
+    left.release();
+    right.release();
+    for (const response of await Promise.all(both))
+      expect((await replies(response)).get(1).memos).toBeNumber();
+
+    // A single call on the 2026-07-28 revision answers with the status it
+    // always did: an error before any handler runs keeps its own status.
+    const modern = (method: string, params: object = {}) =>
+      post(
+        {
+          jsonrpc: "2.0",
+          id: 1,
+          method,
+          params: {
+            ...params,
+            _meta: {
+              "io.modelcontextprotocol/protocolVersion": "2026-07-28",
+              "io.modelcontextprotocol/clientInfo": {
+                name: "fixture",
+                version: "1",
+              },
+              "io.modelcontextprotocol/clientCapabilities": {},
+            },
+          },
+        },
+        undefined,
+        { "MCP-Protocol-Version": "2026-07-28", "Mcp-Method": method },
+      );
+    const statuses: Record<string, number> = {};
+    for (const method of ["tools/list", "ping", "foo/bar", "resources/list"])
+      statuses[method] = (await modern(method)).status;
+    expect(statuses).toEqual({
+      "tools/list": 200,
+      ping: 404,
+      "foo/bar": 404,
+      "resources/list": 404,
+    });
+
+    // A cancellation can only arrive in the body of the request it names, and
+    // is ignored: every call is answered once and the response completes.
+    const cancel = (params: object) => ({
+      jsonrpc: "2.0",
+      method: "notifications/cancelled",
+      params,
+    });
+    const plain = (id: number | string) =>
+      call(id, "get_report", { intent: goodIntent });
+    const saved = (id: number) =>
+      call(id, "create_memo", {
+        request_id: crypto.randomUUID(),
+        memo: {
+          final: "Thursday works, thanks.",
+          context: { summary: "a fictional reply", medium: "email" },
+        },
+      });
+    for (const [body, ids] of [
+      [
+        [cancel({ requestId: 1 }), plain(1), plain(2)],
+        [1, 2],
+      ],
+      [
+        [plain(1), cancel({ requestId: 1 }), plain(2)],
+        [1, 2],
+      ],
+      [
+        [plain(1), plain(2), plain(3), cancel({ requestId: 3 })],
+        [1, 2, 3],
+      ],
+      [
+        [saved(1), cancel({ requestId: 1 }), plain(2)],
+        [1, 2],
+      ],
+      [[plain(1), cancel({ requestId: 1 })], [1]],
+      [
+        [plain(1), cancel({}), plain(2)],
+        [1, 2],
+      ],
+    ] as const)
+      expect([...(await replies(await post(body))).keys()].sort()).toEqual([
+        ...ids,
+      ]);
+
+    // The client goes away during its first call, a read or a save's
+    // receipt lookup: nothing queued starts. Starting the next call reaches
+    // its first statement without waiting on the database, so once every
+    // pending callback has run (one setImmediate), a start would be counted.
+    const settled = () => new Promise((resolve) => setImmediate(resolve));
+    const leave = async (body: unknown[], held: string) => {
+      const stay = hold(held);
+      const gone = new AbortController();
+      const abandoned = await post(body, gone.signal);
+      await stay.reached;
+      const before = entered;
+      gone.abort();
+      await abandoned.body?.cancel();
+      await settled();
+      return { stay, before };
+    };
+    started.length = 0;
+    const read = await leave(
+      [report(1, "stay"), report(2, "gone"), report(3, "gone")],
+      "stay",
+    );
+    expect(entered).toBe(read.before);
+    read.stay.release();
+    const lookup = await leave(
+      [removedField(1, "stay-receipt"), report(2, "gone"), report(3, "gone")],
+      "stay-receipt",
+    );
+    // The save's refusal still finishes (and is logged); then nothing starts.
+    const refused = new Promise<void>((resolve) => (saveLogged = resolve));
+    lookup.stay.release();
+    await refused;
+    await settled();
+    expect(entered).toBe(lookup.before);
+    expect(started).toEqual(["stay", "stay-receipt"]);
+
+    // The client goes away while its token is checked, before any call has
+    // been handed on: no call starts.
+    const leaveDuringCheck = async (body: unknown) => {
+      let checked = () => {};
+      checking = new Promise<void>((resolve) => (checked = resolve));
+      const early = new AbortController();
+      const unchecked = post(body, early.signal);
+      early.abort();
+      checked();
+      checking = undefined;
+      return (await unchecked).status;
+    };
+    started.length = 0;
+    expect(await leaveDuringCheck([report(1, "gone"), report(2, "gone")])).toBe(
+      499,
+    );
+    await settled();
+    expect(started).toEqual([]);
+    // Such a request uses up nothing: on a fresh handler, the next call is
+    // still the client's first and announces the tool list.
+    handler = newHandler();
+    expect(await leaveDuringCheck(report(1, "gone"))).toBe(499);
+    expect(await (await post(plain(1))).text()).toContain(
+      "notifications/tools/list_changed",
+    );
+    expect(started).toEqual([]);
+
+    // A repeated id gets one answer, and is never logged: the client sent the
+    // id twice. 1 and "1" are different ids.
+    const answers = (
+      await (
+        await post([plain(1), call(1, "get_report", {}), plain("1"), plain(2)])
+      ).text()
+    )
+      .split("\n")
+      .filter((line) => line.startsWith("data: {"))
+      .map((line) => JSON.parse(line.slice(6)))
+      .filter((m) => "id" in m && !("method" in m))
+      .map((m) => m.id);
+    expect(answers).toEqual([1, "1", 2]);
+    await backgroundSettled();
+    expect(unhandled).toEqual([]);
+    expect(logged.filter((line) => line.includes('"where":"mcp"'))).toEqual([]);
+  } finally {
+    console.error = consoleError;
+    process.off("unhandledRejection", onUnhandled);
+    for (const { release } of holds.values()) release();
+    await backgroundSettled();
+    await local.dispose();
+  }
+}, 30000);
+
+test("under Node's default flags, a body whose second answer to one id cannot be sent leaves the process serving", async () => {
+  // Node exits on an unhandled rejection; Bun does not, so this runs the
+  // handler in Node (test/mcp-node.ts), as production does.
+  const out = new URL("../dist/", import.meta.url).pathname;
+  mkdirSync(out, { recursive: true });
+  const dir = mkdtempSync(join(out, "mcp-node-"));
+  try {
+    const built = await Bun.build({
+      entrypoints: [new URL("./mcp-node.ts", import.meta.url).pathname],
+      target: "node",
+      format: "esm",
+      outdir: dir,
+      external: ["@electric-sql/pglite"],
+    });
+    expect(built.success).toBe(true);
+    const run = Bun.spawnSync(
+      [
+        "node",
+        join(dir, "mcp-node.js"),
+        new URL("../drizzle/", import.meta.url).pathname,
+      ],
+      {
+        env: { PATH: process.env.PATH },
+        stdout: "pipe",
+        stderr: "pipe",
+        timeout: 50000,
+      },
+    );
+    const lines = run.stdout.toString().trim().split("\n");
+    // A dropped second answer is the client's mistake, never logged.
+    const unexpected = run.stderr
+      .toString()
+      .split("\n")
+      .filter((line) => line.includes("unexpected_error"));
+    expect({ exit: run.exitCode, lines, unexpected }).toEqual({
+      exit: 0,
+      lines: [
+        ...Array(3).fill(JSON.stringify({ status: 200, answered: true })),
+        "alive",
+      ],
+      unexpected: [],
+    });
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+}, 60000);
 
 test("invalid store limits refuse a tool call and record no usage; a stored retired key is ignored", async () => {
   const local = await localStore();

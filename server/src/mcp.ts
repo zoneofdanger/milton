@@ -1,4 +1,8 @@
 import {
+  isJSONRPCErrorResponse,
+  isJSONRPCNotification,
+  isJSONRPCRequest,
+  isJSONRPCResultResponse,
   McpServer,
   SERVER_INFO_META_KEY,
   type Transport,
@@ -22,6 +26,7 @@ import {
 } from "./mcp-tools";
 import { z } from "zod";
 import type { StoreError } from "./store/errors";
+import { logUnexpected } from "./error-log";
 
 import {
   finalToolCall,
@@ -214,6 +219,25 @@ export function createMiltonServer(
         string | number,
         { tool: ToolCall["tool"]; started: number }
       >();
+      // The calls of one request run one at a time, in arrival order: the
+      // handler builds one server per HTTP request, and a JSON-RPC batch can
+      // carry many calls. A call's turn lasts from the start of its own work
+      // until its response is sent; notifications take no turn. The SDK
+      // answers every request it dispatches exactly once unless the request
+      // is aborted, and only two things abort one: a cancellation, which is
+      // ignored below, and the transport closing, which ends the turn. Once
+      // the transport closes (the client went away), no waiting call starts. A
+      // call's own work holds at most one database connection at a time (its
+      // usage row goes through the process's one writer), so a request does
+      // too, however many calls it carries.
+      let turns = Promise.resolve();
+      let turn: { id: string | number; done: () => void } | undefined;
+      let waiting = 0;
+      let closed = false;
+      // A body may repeat an id. Only the first answer to an id is sent: the
+      // SDK forgets the request's stream once every id is answered, so a
+      // repeat could otherwise fail to send, depending on timing.
+      const answered = new Set<string | number>();
       const send = transport.send.bind(transport);
       // Whether the last message in was classified 2026-07-28 or later: state
       // of this server, not of each message. That is this request's revision
@@ -224,19 +248,22 @@ export function createMiltonServer(
       let modern = false;
       transport.send = async (...args) => {
         const message = args[0];
-        if (
-          "id" in message &&
-          message.id !== undefined &&
-          !("method" in message)
-        ) {
-          const call = pending.get(message.id);
+        // A response's id; requests and notifications carry a method.
+        const id =
+          "id" in message && !("method" in message) ? message.id : undefined;
+        if (id !== undefined) {
+          if (turn?.id === id) turn.done();
+          const call = pending.get(id);
           if (call) {
-            pending.delete(message.id);
+            pending.delete(id);
             const event = finalToolCall(call.tool, call.started, message);
             safeToolLog(log, event);
             args[0] = structuredToolError(message, event.error_code);
           }
         }
+        // After the client went away there is no stream left to write to.
+        if (closed || (id !== undefined && answered.has(id))) return;
+        if (id !== undefined) answered.add(id);
         // A result sent here rather than by the SDK (a refusal at dispatch)
         // carries what the SDK puts on its own results from 2026-07-28:
         // resultType "complete", which the specification requires of every
@@ -259,6 +286,12 @@ export function createMiltonServer(
       };
       await super.connect(transport);
       const dispatch = transport.onmessage;
+      const onclose = transport.onclose;
+      transport.onclose = () => {
+        closed = true;
+        turn?.done();
+        onclose?.();
+      };
       // Related to the call, so it travels on that call's response stream; a
       // failure to send never fails the call.
       let announce = options.announceToolsChanged ?? false;
@@ -271,7 +304,9 @@ export function createMiltonServer(
           )
           .catch(() => {});
       };
-      transport.onmessage = async (message, extra) => {
+      const serve = async (
+        ...[message, extra]: Parameters<NonNullable<Transport["onmessage"]>>
+      ) => {
         modern = extra?.classification?.era === "modern";
         const first = announce;
         if ("method" in message && message.method === "tools/call") {
@@ -399,6 +434,57 @@ export function createMiltonServer(
           return;
         }
         dispatch?.(message, extra);
+      };
+      // The transport never awaits onmessage, so a failure here (a second
+      // answer to one id has no stream to go to) is logged, never left
+      // unhandled: Node exits on an unhandled rejection.
+      const unexpected = (error: unknown) => logUnexpected("mcp", error);
+      transport.onmessage = (message, extra) => {
+        // A cancellation can only arrive in the body of the request it names
+        // (each HTTP request has its own server). The SDK would leave that
+        // request unanswered and the response open, so it is ignored and the
+        // call is answered like the rest.
+        if (
+          isJSONRPCNotification(message) &&
+          message.method === "notifications/cancelled"
+        )
+          return;
+        // Requests as the SDK routes them: responses first, then requests.
+        if (
+          isJSONRPCResultResponse(message) ||
+          isJSONRPCErrorResponse(message) ||
+          !isJSONRPCRequest(message)
+        )
+          return void serve(message, extra).catch(unexpected);
+        const id = message.id;
+        const take = () =>
+          new Promise<void>((resolve) => {
+            const mine = {
+              id,
+              done: () => {
+                if (turn === mine) turn = undefined;
+                resolve();
+              },
+            };
+            turn = mine;
+            // A failure before any response is sent ends the turn too.
+            serve(message, extra).catch((error: unknown) => {
+              mine.done();
+              unexpected(error);
+            });
+          });
+        // With nothing in flight or waiting, the call starts at once, as it
+        // did before turns: the SDK gives an error raised before any handler
+        // runs its own HTTP status only while the message is being delivered.
+        if (!turn && !waiting) {
+          turns = take();
+          return;
+        }
+        waiting++;
+        turns = turns.then(() => {
+          waiting--;
+          if (!closed) return take();
+        });
       };
     }
   })(serverInfo, {

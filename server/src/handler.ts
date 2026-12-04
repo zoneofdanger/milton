@@ -330,6 +330,11 @@ export function createMiltonHandler(
         assistant = { issuer: identity.issuer, clientId: identity.clientId };
         announcedAs = `${auth.userId}\n${identity.clientId}`;
       }
+      // A client that left before its calls are handed on gets nothing
+      // started, since the SDK stops a request's calls only on an abort it
+      // hears, and uses up nothing (not the first call's announcement).
+      if (request.signal.aborted)
+        return withMcpCors(new Response(null, { status: 499 }));
       // `auth` comes from this request's identity or key statement, which
       // requires an active account and reads the store limits, so building the
       // store makes no query (invalid limits refuse here, before any work);

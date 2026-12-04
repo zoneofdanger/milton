@@ -3,6 +3,7 @@ import type { AdmitConfig, RuntimeConfig } from "./config";
 import {
   allowedHosts,
   createMiltonHandler,
+  MCP_SCOPES,
   withMcpCors,
   type McpConfig,
 } from "./handler";
@@ -132,7 +133,7 @@ function createHttpApp(
           resource: config.resource,
           authorization_servers: [config.issuer],
           bearer_methods_supported: ["header"],
-          scopes_supported: ["milton:read", "milton:write"],
+          scopes_supported: MCP_SCOPES,
         }),
         "GET, OPTIONS",
       );
@@ -148,6 +149,10 @@ function createHttpApp(
     const request = context.req.raw;
     const resourceHost = new URL(config.resource).host;
     const url = new URL(request.url);
+    // A trailing slash is not the MCP endpoint, whose one URL is the resource;
+    // an MCP POST is never sent on to the app host.
+    if (url.host === resourceHost && url.pathname === "/mcp/")
+      return new Response(null, { status: 404 });
     // The MCP host serves assistants only; people use the app host.
     if (
       url.host === resourceHost &&

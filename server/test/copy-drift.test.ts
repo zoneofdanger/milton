@@ -79,6 +79,9 @@ const TRIAL_CLAIMS = [
   /\bthe\s+(\d+)\s+days\b(?![’']?\s+before)/gi,
 ];
 const PRICES = /\$(\d+\.\d{2})(?!\d)/g;
+/** The server's own code, where text an AI relays, such as the
+ * subscription_required message, can state the price or trial too. */
+const SERVER_CODE = [":(glob)server/src/**/*.ts"];
 
 test("copy states the standing line, trial length and price that code uses", () => {
   expect(read("README.md")).toContain(STANDING_LINE);
@@ -90,6 +93,7 @@ test("copy states the standing line, trial length and price that code uses", () 
     ":(glob)server/src/*.tsx",
     // The demo clip's closing card states the trial too.
     "apps/site/src/data/milton-demo.cast",
+    ...SERVER_CODE,
   )) {
     const text = read(file);
     for (const claim of TRIAL_CLAIMS)

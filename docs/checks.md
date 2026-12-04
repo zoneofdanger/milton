@@ -79,6 +79,9 @@ CI that fails.
 - The privacy check fails when the privacy page claims legacy data is never served or
   drops its disclosure that an exact resend of a pre-release save returns that stored
   receipt, marked as a past receipt ([saves](saves.md#receipts)).
+- The shared-facts check also reads the server's TypeScript (`server/src/**/*.ts`), where
+  text an AI relays, such as the `subscription_required` message, can state the price or
+  trial; that message builds its price from `facts.ts`.
 
 ## Theme
 

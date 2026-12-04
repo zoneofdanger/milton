@@ -214,6 +214,11 @@ secret is in the file you named.
 - Native mail callbacks capture one original message; every generic sign-up, reset or
   resend success commits the same encrypted-job or no-op receipt outside native
   swallowing, with no provider I/O during HTTP; failure is an uncertain, retryable 503.
+- The server chooses where a mailed link leads, whatever the request carried: a
+  verification link (sign-up, resend, or a Google or GitHub registration whose email is
+  unverified) returns to `/security` and a reset link to `/reset-password`, the
+  destinations the app's own forms send. A followed link goes only there too, whatever
+  destination it names and whether its token is live or dead.
 - A message to a reserved `.invalid` address is never queued: it commits the no-op
   receipt an unknown address gets, so the answer is the same and delivery has nothing to
   send. Nor is one to a domain DNS says takes no mail (a null MX, NXDOMAIN, or no MX and

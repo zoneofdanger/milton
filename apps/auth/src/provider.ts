@@ -101,6 +101,14 @@ const CLOUDFLARE_CODES = new Set([
   "internal-error",
 ]);
 const hash = (v: string) => createHash("sha256").update(v).digest("hex");
+// The field native builds a mailed link's destination from, and the page it
+// leads to, for each request that can mail a link.
+const MAILED_DESTINATIONS = new Map<string, [string, string]>([
+  ["/request-password-reset", ["redirectTo", "/reset-password"]],
+  ["/sign-up/email", ["callbackURL", "/security"]],
+  ["/send-verification-email", ["callbackURL", "/security"]],
+  ["/sign-in/social", ["callbackURL", "/security"]],
+]);
 export function createProvider(
   config: Config,
   options: { pool?: pg.Pool; owner?: boolean; boundaries?: Boundaries } = {},
@@ -844,12 +852,31 @@ export function createProvider(
       if ([...new Set(f.keys())].some((k) => f.getAll(k).length > 1))
         return json({ error: "ambiguous_form" }, 400);
     }
-    if (path === "/request-password-reset") {
-      body.redirectTo = AUTH_ORIGIN + "/reset-password";
+    // The server chooses where a mailed link leads, whatever the request
+    // carried: a reset link to the reset form, a verification link (sign-up,
+    // resend, or a social registration whose email is unverified) to account
+    // security, the destinations the app's own forms send.
+    const destination = MAILED_DESTINATIONS.get(path);
+    if (destination) {
+      body[destination[0]] = AUTH_ORIGIN + destination[1];
       source =
         mediaType === "application/json"
           ? JSON.stringify(body)
           : new URLSearchParams(body as Record<string, string>).toString();
+    }
+    // So is where a followed link leads, whatever destination it names, live
+    // token or dead: native sends a dead token to the link's own callback.
+    let target = request.url;
+    const followed =
+      path === "/verify-email"
+        ? "/security"
+        : /^\/reset-password\/[^/]+$/.test(path)
+          ? "/reset-password"
+          : undefined;
+    if (followed) {
+      const t = new URL(request.url);
+      t.searchParams.set("callbackURL", AUTH_ORIGIN + followed);
+      target = t.href;
     }
     // Re-encoding can grow the body, so the rebuilt body meets the incoming
     // limit too, before any database work.
@@ -999,7 +1026,7 @@ export function createProvider(
         "content-digest",
       ])
         headers.delete(k);
-      const native = new Request(request.url, {
+      const native = new Request(target, {
         method: request.method,
         headers,
         ...(request.method === "POST" ? { body: source } : {}),

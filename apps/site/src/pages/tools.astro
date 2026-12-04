@@ -1,5 +1,6 @@
 ---
 import SiteLayout from "../layouts/SiteLayout.astro";
+import { MCP_URL } from "../data/connect";
 ---
 
 <SiteLayout
@@ -27,11 +28,11 @@ import SiteLayout from "../layouts/SiteLayout.astro";
     <section aria-labelledby="setup">
       <h2 id="setup">Setup and permissions</h2>
       <p>
-        MCP server: <code class="mcp-url">https://mcp.meetmilton.com/mcp</code>,
-        over Streamable HTTP. Sign in with OAuth (email and password, Google or
-        GitHub); clients that can’t open a browser use a connection key from the
-        app’s Connected AIs page as a bearer token. Step-by-step guides for each
-        AI are on <a href="/setup">Setup</a>.
+        MCP server: <code class="mcp-url">{MCP_URL}</code>, over Streamable
+        HTTP. Sign in with OAuth (email and password, Google or GitHub); clients
+        that can’t open a browser use a connection key from the app’s Connected
+        AIs page as a bearer token. Step-by-step guides for each AI are on{" "}
+        <a href="/setup">Setup</a>.
       </p>
       <ul class="instruction-list">
         <li>

@@ -37,9 +37,12 @@ Local commands and landing content are in [apps/site/README.md](../apps/site/REA
   it: check for the tools, add the server the way its client does (Claude Code, Codex,
   Cursor's install link, VS Code, Claude's prefilled custom connector link, or ChatGPT
   through the person), the person's sign-in and the trial, then `get_report`, whose setup
-  script takes over (copy approved by Peter, 2026-11-19). Its server URL and commands come
-  from `apps/site/src/data/connect.ts`, which `/setup` also reads, and its trial and price
-  from the shared facts ([setup](setup.md#shared-facts)).
+  script takes over (copy approved by Peter, 2026-11-19). Its trial and price come from
+  the shared facts ([setup](setup.md#shared-facts)).
+- `apps/site/src/data/connect.ts` holds the server URL and the setup commands and links.
+  `/setup`, `/agents.md`, `/llms.txt`, `/for-agents`, `/tools` and `/demo` take them from
+  it; `/for-agents` writes its headless Claude Code command around the URL it imports.
+  No other site file may contain the server's host ([checks](checks.md#copy-drift)).
 - `/llms.txt` (`text/plain; charset=utf-8`) is a short index for AIs that look for one:
   Milton in one line with its server URL, then links to `/agents.md`, `/for-agents`,
   `/tools`, `/pricing` and `/write-like-me` (copy approved by Peter, 2026-11-19). Agents

@@ -797,10 +797,17 @@ try {
   assert.equal((await call("/get-session")).status, 200);
   password = "A different fictional password 123";
   group("native password CAS rotates current session even false flag");
-  await call("/request-password-reset", { email });
+  // The server chooses the reset link's destination, whatever the request named.
+  await call("/request-password-reset", {
+    email,
+    redirectTo: "/ACCOUNT-LOCKED-call-555-0100-now",
+  });
   const reset = mail.findLast((m) => m.kind === "reset");
   assert(reset);
-  assert(new URL(reset.url).pathname.startsWith("/api/auth/reset-password/"));
+  assert.equal(
+    reset.url,
+    `${ISSUER}/reset-password/${tokenOf(reset.url)}?callbackURL=${encodeURIComponent(AUTH_ORIGIN + "/reset-password")}`,
+  );
   const resetRowsBeforeGet = (
     await p.owner.query(
       "select count(*)::int n from milton_auth.verification where identifier like 'reset-password:%'",

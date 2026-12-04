@@ -30,7 +30,8 @@ are in [serving](serving.md); applied one-time migrations are recorded in
   a service or job.
 - **When a migration drops something the running code reads, release the code first.** The
   dropping file carries `-- code-stopped-by: #NN`, the change that stopped reading it (CI's
-  migration guard checks the order). Apply it only once nothing at or above the rollback
+  migration guard checks only that the named PR is merged on main, not that it is released).
+  Apply it only once nothing at or above the rollback
   floor reads it; afterwards the floor is at least `#NN`, so record the new floor in
   [serving](serving.md).
 - Applied files are never edited (CI locks released-migration hashes). There are no down

@@ -2017,6 +2017,19 @@ describe("owner script refusals", () => {
         );
         expect(tls.stderr).not.toContain("fixture.invalid");
       }
+      // An argument after the explicit ones is refused too. The URL names a
+      // closed loopback port, so a run past the check fails with ECONNREFUSED.
+      for (const [script, args] of [
+        ["migrate.ts", ["up", "--apply", "--dry-run"]],
+      ] as const) {
+        const extra = run(script, [...args], "postgresql://o@127.0.0.1:9/x");
+        expect([extra.exit, extra.stderr]).toEqual([
+          1,
+          expect.stringMatching(
+            new RegExp(label(script) + ".*APPLY_ARGS_REQUIRED"),
+          ),
+        ]);
+      }
       // Checks that need no database or file refuse before the output exists.
       const config = run(
         "provision.ts",

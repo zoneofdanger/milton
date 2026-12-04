@@ -94,9 +94,13 @@ are in [server/README.md](../server/README.md).
 - The load balancer upgrades HTTP to HTTPS with a 308 redirect that keeps the method.
 - A request is refused unless its Host matches that service's canonical host; direct
   `run.app` requests to the app and MCP are refused.
-- The app rewrites each URL to its configured origin, because TLS ends upstream.
+- The app rewrites each URL to its configured origin, because TLS ends upstream. It
+  answers TRACE, which Node's `Request` cannot carry, with a 405 and
+  `Allow: GET, HEAD, POST, OPTIONS`.
 - Bodies over 256 KiB get a 413 before parsing, auth or database work; the Stripe
-  webhook keeps its own bound, also 256 KiB.
+  webhook keeps its own bound, also 256 KiB. A body that breaks off (the client hung
+  up, sent malformed framing or ran out of time) gets an empty 400 at the same point,
+  and nothing is logged: it is the client's mistake, not an unexpected error.
 - `/mcp` goes to the MCP handler on the MCP service ([mcp](mcp.md)) and returns 404 on
   the app.
 - `GET /health` returns ok.

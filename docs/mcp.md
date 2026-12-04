@@ -199,7 +199,9 @@ a reconnect.
 - Every error result and every MCP HTTP refusal body (invalid token, scope, rate and busy
   limits, oversized request, outage) keeps `error` and `message` and adds `code` (the
   `error`, or `version_conflict` for a replayed historical cover sheet conflict) and
-  `next`: `{action, text}`.
+  `next`: `{action, text}`. A request whose body breaks off gets the empty 400 in
+  [hosting](hosting.md) instead, since its client has hung up or sent what Node cannot
+  read.
 - The action is one of `retry` (repeat the identical call, a save with its request ID),
   `reread` (read again, then save with a new request ID), `fix_input`, `ask_user` or
   `tell_user`. The mapping is one table, `nextSteps` in `mcp-outcomes.ts`; a test checks

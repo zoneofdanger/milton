@@ -13,7 +13,16 @@ export async function boundRequest(
   const chunks: Uint8Array[] = [];
   let length = 0;
   while (true) {
-    const { value, done } = await reader.read();
+    let read: Awaited<ReturnType<typeof reader.read>>;
+    try {
+      read = await reader.read();
+    } catch {
+      // The body broke off: the client hung up, its framing was malformed or
+      // it ran out of time. That is the client's mistake, so a 400, before
+      // any work, and never logged as an unexpected error.
+      return new Response(null, { status: 400 });
+    }
+    const { value, done } = read;
     if (done) break;
     length += value.byteLength;
     if (length > maximum) {

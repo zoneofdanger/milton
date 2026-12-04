@@ -20,6 +20,13 @@ export function cloudRequests(
       new URL(config.appOrigin).hostname,
     ]);
     if (refusal) return refusal;
+    // Node's Request cannot carry TRACE (CONNECT and TRACK never get here), so
+    // it gets the 405 a static asset gives a method it does not serve.
+    if (request.method === "TRACE")
+      return new Response(null, {
+        status: 405,
+        headers: { Allow: "GET, HEAD, POST, OPTIONS" },
+      });
     // TLS ends at Google's front end, so Node sees http:. Once the Host is
     // canonical, the request URL is the configured origin, never a proxy header.
     const url = new URL(request.url);

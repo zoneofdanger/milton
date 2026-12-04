@@ -248,7 +248,10 @@ export function createMiltonHandler(
     };
     try {
       const bounded = await boundRequest(request);
-      // boundRequest's only refusal; MCP's body adds the code and next step.
+      // A body that broke off gets boundRequest's 400 as it is.
+      if (bounded instanceof Response && bounded.status === 400)
+        return withMcpCors(bounded);
+      // boundRequest's other refusal, 413; MCP's body adds the code and next step.
       if (bounded instanceof Response)
         return withMcpCors(
           Response.json(withNext({ error: "request_too_large" }), {

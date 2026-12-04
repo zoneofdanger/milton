@@ -546,7 +546,10 @@ test("behind Cloud Run, a same-origin Origin: null form post passes on the canon
   });
   const csrf = "a".repeat(43);
   // TLS ends at Google's front end, so Node sees http: and the Host header.
-  const post = (headers: Record<string, string>) =>
+  const post = (
+    headers: Record<string, string>,
+    body = new URLSearchParams({ csrf }),
+  ) =>
     app(
       new Request("http://app.example/assistants/disconnect", {
         method: "POST",
@@ -558,7 +561,7 @@ test("behind Cloud Run, a same-origin Origin: null form post passes on the canon
           "Content-Type": "application/x-www-form-urlencoded",
           ...headers,
         },
-        body: new URLSearchParams({ csrf }),
+        body,
       }),
     );
   try {
@@ -571,11 +574,26 @@ test("behind Cloud Run, a same-origin Origin: null form post passes on the canon
     const offHost = await post({ Host: "revision.run.app" });
     expect(offHost.status).toBe(403);
     expect(await offHost.text()).toContain("Invalid Host");
-    const foreign = await post({ Origin: "https://evil.example" });
-    expect(foreign.status).toBe(403);
-    expect(await foreign.text()).toContain(
-      "Reload the page before submitting this form.",
-    );
+    // Refused too: a null Origin from another site, a body not sent as a
+    // form, and a field sent twice.
+    for (const [headers, body] of [
+      [{ Origin: "https://evil.example" }],
+      [{ "Sec-Fetch-Site": "cross-site" }],
+      [{ "Content-Type": "text/plain" }],
+      [
+        {},
+        new URLSearchParams([
+          ["csrf", csrf],
+          ["csrf", csrf],
+        ]),
+      ],
+    ] as [Record<string, string>, URLSearchParams?][]) {
+      const refused = await post(headers, body);
+      expect([headers, refused.status]).toEqual([headers, 403]);
+      expect(await refused.text()).toContain(
+        "Reload the page before submitting this form.",
+      );
+    }
   } finally {
   }
 });
@@ -2076,6 +2094,11 @@ test("Keep memos turns off and on, and Delete all memos asks first, then keeps a
     expect(
       (await fixture.send("/account/memos", { keep: "maybe" })).status,
     ).toBe(400);
+    // A page's body is bounded before it is read.
+    expect(
+      (await fixture.send("/account/memos", { keep: "x".repeat(300_000) }))
+        .status,
+    ).toBe(413);
     expect(
       (
         await fixture.send(
@@ -2323,7 +2346,9 @@ test("OIDC callback is correlated once, checks native proof on every use, and cl
     await local.db.query(sql`UPDATE milton_app.flow SET expires_at=now()`);
     expect((await send(late)).status).toBe(401);
     let callback = await start();
-    expect((await send(callback)).status).toBe(303);
+    const signedIn = await send(callback);
+    expect(signedIn.status).toBe(303);
+    expect(signedIn.headers.get("Cache-Control")).toBe("no-store");
     // The native access token proves the sign-in and is never stored: no field
     // of the fixture's session or the new one holds it.
     const stored = await local.db.query<{ row: string }>(

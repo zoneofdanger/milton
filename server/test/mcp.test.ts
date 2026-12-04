@@ -1366,6 +1366,7 @@ test("scopes control discovery and direct calls; original binding revocation sur
       }),
     );
     expect(refused.status).toBe(401);
+    expect(refused.headers.get("Cache-Control")).toBe("no-store");
     const reader = await connect(readToken);
     expect(reader.getInstructions()).toBe(readOnlyInstructions);
     // Over HTTP too, read only or not, server info carries the description.

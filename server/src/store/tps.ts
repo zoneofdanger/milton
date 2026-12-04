@@ -14,7 +14,7 @@ import {
 } from "./memos";
 import { changeLine, servableRow } from "./changes";
 import { utf8Bytes } from "./limits";
-import { fenced } from "./literal";
+import { codeSpan, fenced } from "./literal";
 import { deleteMemos } from "./save";
 import { scoreboard, type Scoreboard, type Tier } from "./score";
 
@@ -139,12 +139,6 @@ const memo = (row: MemoRow): TpsMemo => {
   };
 };
 
-/** One line Markdown shows literally inside a heading: CommonMark reads a
- * backslash-escaped ASCII punctuation character as itself, and only those
- * characters start inline structure. The text is one line by its column's
- * check. */
-const escaped = (line: string) => line.replace(/[!-/:-@[-`{-~]/g, "\\$&");
-
 export function tpsStore(db: StoreDatabase, userId: string) {
   /** One change in one transaction under the account lock. */
   const change = <T>(work: (tx: StoreSession) => Promise<T>) =>
@@ -264,7 +258,7 @@ export function tpsStore(db: StoreDatabase, userId: string) {
         for (const m of mine) {
           const listed = tweaks(m);
           parts.push(
-            `### ${[m.kind && escaped(m.kind), m.at].filter(Boolean).join(" · ")}\n${fenced(m.summary)}${m.request !== null ? `\nAsked:\n${fenced(m.request)}` : ""}\n\n${fenced(m.final)}${listed ? `\n\n${listed}` : ""}`,
+            `### ${[m.kind && codeSpan(m.kind), m.at].filter(Boolean).join(" · ")}\n${fenced(m.summary)}${m.request !== null ? `\nAsked:\n${fenced(m.request)}` : ""}\n\n${fenced(m.final)}${listed ? `\n\n${listed}` : ""}`,
           );
         }
       }

@@ -718,6 +718,7 @@ test("TPS.md shows every memo's kind, summary, request, final and tweaks as lite
       "\r",
       "\r\n",
       "\n~~~~~~~~~~~~\n",
+      "www.x.io a@x.io :+1: ",
     ];
     const lineEnding = /[\r\n]/;
     const kinds: string[] = [];
@@ -760,19 +761,25 @@ test("TPS.md shows every memo's kind, summary, request, final and tweaks as lite
       blocks.push(body.join("\n"));
     }
     // Outside fences there is only the export's own text and each heading.
-    const punctuation = /[!-/:-@[-`{-~]/;
-    const unescape = (s: string) => s.replace(/\\([!-/:-@[-`{-~])/g, "$1");
     const headings: string[] = [];
     for (const line of outside) {
       const heading = /^### (.*) · \d{4}-\d\d-\d\d$/.exec(line);
       if (heading) {
-        // Every ASCII punctuation character in a kind is backslash-escaped,
-        // so CommonMark reads none of it as structure.
-        const kind = heading[1]!;
-        expect(
-          kind.replace(/\\[!-/:-@[-`{-~]/g, "").match(punctuation),
-        ).toBeNull();
-        headings.push(unescape(kind));
+        // The kind is one code span, read as CommonMark reads one: it opens
+        // with a run of n backticks and closes at the next run of exactly
+        // n, which must be the heading's own; one space is stripped from
+        // each side when both are spaces and not all of it is.
+        const span = heading[1]!;
+        expect(span).toMatch(/^`/);
+        const n = /^`+/.exec(span)![0].length;
+        const close = [...span.slice(n).matchAll(/`+/g)].find(
+          (r) => r[0].length === n,
+        )!;
+        expect(n + close.index + n).toBe(span.length);
+        const inner = span.slice(n, n + close.index);
+        headings.push(
+          /^ .* $/.test(inner) && inner.trim() ? inner.slice(1, -1) : inner,
+        );
         continue;
       }
       expect(["", "# TPS report", "## Email", "Asked:", "Tweaks:"]).toContain(

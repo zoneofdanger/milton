@@ -100,13 +100,16 @@ async function tokenFixture(
       subject: string,
       clientId = "verified-client",
       scope = "openid milton:read milton:write",
+      // Claims that replace or join the usual ones, and the header's type.
+      extra: Record<string, unknown> = {},
+      typ = "at+jwt",
     ) => {
       const binding = crypto.randomUUID();
       await pg.query(
         `INSERT INTO milton_guard.fixture_binding(reference,subject,client_id) VALUES($1,$2,$3)`,
         [binding, subject, clientId],
       );
-      return new SignJWT({
+      const jwt = new SignJWT({
         sub: subject,
         client_id: clientId,
         azp: clientId,
@@ -114,14 +117,13 @@ async function tokenFixture(
         miltonBinding: binding,
         miltonIdentityIncarnation: "f:1",
         miltonSecurityGeneration: "f:2",
-      })
-        .setProtectedHeader({ alg: "EdDSA", kid: "fixture", typ: "at+jwt" })
-        .setIssuer(issuer)
-        .setAudience(target)
-        .setExpirationTime("1h")
-        .setIssuedAt()
-        .setJti(crypto.randomUUID())
-        .sign(key.privateKey);
+        ...extra,
+      }).setProtectedHeader({ alg: "EdDSA", kid: "fixture", typ });
+      if (!("iss" in extra)) jwt.setIssuer(issuer);
+      if (!("aud" in extra)) jwt.setAudience(target);
+      if (!("exp" in extra)) jwt.setExpirationTime("1h");
+      if (!("iat" in extra)) jwt.setIssuedAt();
+      return jwt.setJti(crypto.randomUUID()).sign(key.privateKey);
     },
   };
 }
@@ -1281,6 +1283,51 @@ test("two authenticated clients isolate tenants and save once", async () => {
   }
 }, 30000);
 
+test("the verifier refuses an access token that breaks any one of its rules", async () => {
+  const local = await localStore();
+  try {
+    const fixture = await tokenFixture(local.pg);
+    const scope = "openid milton:read milton:write";
+    const now = Math.floor(Date.now() / 1000);
+    const outcome = async (extra: Record<string, unknown>, typ?: string) =>
+      fixture
+        .verify(
+          "Bearer " +
+            (await fixture.token(
+              "alpha",
+              "verified-client",
+              scope,
+              extra,
+              typ,
+            )),
+        )
+        .then(
+          () => "accepted",
+          (error: { code: string }) => error.code,
+        );
+    expect(await outcome({})).toBe("accepted");
+    for (const [why, extra, typ] of [
+      ["another issuer", { iss: "https://other.example/auth" }],
+      ["an ID token's type", {}, "JWT"],
+      [
+        "expired, inside JOSE's 30 s tolerance",
+        { iat: now - 600, exp: now - 5 },
+      ],
+      ["azp other than client_id", { azp: "another-client" }],
+      ["sender-constrained (cnf)", { cnf: { jkt: "fixture" } }],
+      [
+        "an audience beside MCP's",
+        { aud: [resource, "https://other.example/api"] },
+      ],
+      ["a scope Milton never grants", { scope: scope + " admin" }],
+      ["a lifetime over an hour", { iat: now, exp: now + 7200 }],
+    ] as [string, Record<string, unknown>, string?][])
+      expect([why, await outcome(extra, typ)]).toEqual([why, "invalid_token"]);
+  } finally {
+    await local.dispose();
+  }
+});
+
 test("scopes control discovery and direct calls; original binding revocation survives reconnection and status outages stay 503", async () => {
   const local = await localStore();
   const clients: Client[] = [];
@@ -1316,6 +1363,24 @@ test("scopes control discovery and direct calls; original binding revocation sur
       );
       return client;
     };
+    // Claims naming another security generation than the live binding's.
+    const moved = await fixture.token("alpha", "reader", "openid milton:read", {
+      miltonSecurityGeneration: "f:1",
+    });
+    const refused = await handler(
+      new Request(resource, {
+        method: "POST",
+        headers: {
+          Host: "localhost:3001",
+          Authorization: "Bearer " + moved,
+          Accept: "application/json, text/event-stream",
+          "Content-Type": "application/json",
+        },
+        body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/list" }),
+      }),
+    );
+    expect(refused.status).toBe(401);
+    expect(refused.headers.get("Cache-Control")).toBe("no-store");
     const reader = await connect(readToken);
     expect(reader.getInstructions()).toBe(readOnlyInstructions);
     // Over HTTP too, read only or not, server info carries the description.
@@ -2163,7 +2228,8 @@ test("connection keys get exactly their scope's tools; revoked, expired, malform
     const shape = async (response: Response) => ({
       status: response.status,
       challenge: response.headers.get("WWW-Authenticate"),
-      body: await response.json(),
+      // Text, so an accepted key's event stream fails as a 200, not a parse.
+      body: await response.text(),
     });
     const invalid = await shape(await post("Bearer not.a.token", list));
     expect(invalid.status).toBe(401);
@@ -2182,9 +2248,20 @@ test("connection keys get exactly their scope's tools; revoked, expired, malform
       expiry: 30,
     });
     await keys.revoke(revoked.record.id);
+    // A key whose native binding moved on (a recovery or security change).
+    const stopped = await keys.create({
+      name: "Stopped",
+      scope: "read",
+      expiry: 30,
+    });
+    await local.pg.query(
+      "UPDATE connection_keys SET generation='f:0' WHERE id=$1",
+      [stopped.record.id],
+    );
     for (const authorization of [
       "Bearer " + expired.key,
       "Bearer " + revoked.key,
+      "Bearer " + stopped.key,
       "Bearer " + reader.key.slice(0, -1),
       "Bearer " + reader.key + "A",
       "Bearer mk_",

@@ -158,6 +158,7 @@ function fakeStripe() {
     inTransaction: [] as string[],
     onDelete: async () => {},
     onList: async () => {},
+    sessionUrl: "https://checkout.stripe.com/c/pay/cs_test_fixture",
   };
   const billing = {
     secretKey: "rk_test_fixtureNotAKey",
@@ -212,7 +213,7 @@ function fakeStripe() {
         await stripe.onSession();
         return Response.json({
           id: "cs_test_fixture",
-          url: "https://checkout.stripe.com/c/pay/cs_test_fixture",
+          url: stripe.sessionUrl,
         });
       }
       if (path === "/v1/checkout/sessions/cs_test_fixture/expire")
@@ -545,7 +546,10 @@ test("behind Cloud Run, a same-origin Origin: null form post passes on the canon
   });
   const csrf = "a".repeat(43);
   // TLS ends at Google's front end, so Node sees http: and the Host header.
-  const post = (headers: Record<string, string>) =>
+  const post = (
+    headers: Record<string, string>,
+    body = new URLSearchParams({ csrf }),
+  ) =>
     app(
       new Request("http://app.example/assistants/disconnect", {
         method: "POST",
@@ -557,7 +561,7 @@ test("behind Cloud Run, a same-origin Origin: null form post passes on the canon
           "Content-Type": "application/x-www-form-urlencoded",
           ...headers,
         },
-        body: new URLSearchParams({ csrf }),
+        body,
       }),
     );
   try {
@@ -570,11 +574,26 @@ test("behind Cloud Run, a same-origin Origin: null form post passes on the canon
     const offHost = await post({ Host: "revision.run.app" });
     expect(offHost.status).toBe(403);
     expect(await offHost.text()).toContain("Invalid Host");
-    const foreign = await post({ Origin: "https://evil.example" });
-    expect(foreign.status).toBe(403);
-    expect(await foreign.text()).toContain(
-      "Reload the page before submitting this form.",
-    );
+    // Refused too: a null Origin from another site, a body not sent as a
+    // form, and a field sent twice.
+    for (const [headers, body] of [
+      [{ Origin: "https://evil.example" }],
+      [{ "Sec-Fetch-Site": "cross-site" }],
+      [{ "Content-Type": "text/plain" }],
+      [
+        {},
+        new URLSearchParams([
+          ["csrf", csrf],
+          ["csrf", csrf],
+        ]),
+      ],
+    ] as [Record<string, string>, URLSearchParams?][]) {
+      const refused = await post(headers, body);
+      expect([headers, refused.status]).toEqual([headers, 403]);
+      expect(await refused.text()).toContain(
+        "Reload the page before submitting this form.",
+      );
+    }
   } finally {
   }
 });
@@ -642,6 +661,11 @@ test("billing checkout and portal: 503 without config; signed-in CSRF forms; the
     await local.db.query(
       sql`INSERT INTO trial_accounts(user_id,started_at) SELECT id,clock_timestamp() FROM users`,
     );
+    // A test account gets no Checkout, whatever its row.
+    await local.db.query(sql`UPDATE users SET test_account=true`);
+    expect((await send("/billing/checkout", {})).status).toBe(409);
+    expect(stripe.calls).toEqual([]);
+    await local.db.query(sql`UPDATE users SET test_account=false`);
     // Forms only: GET, a foreign origin or a missing CSRF token start nothing.
     expect((await send("/billing/checkout")).status).toBe(405);
     expect(
@@ -747,6 +771,12 @@ test("billing checkout and portal: 503 without config; signed-in CSRF forms; the
     logged.mockRestore();
     stripe.down = false;
     stripe.subscriptions = [];
+    // A Checkout URL off Stripe's host is never sent to the browser.
+    stripe.sessionUrl = "https://checkout.stripe.com.evil.example/c/pay/cs_x";
+    const offHost = spyOn(console, "error").mockImplementation(() => {});
+    expect((await send("/billing/checkout", {})).status).toBe(503);
+    offHost.mockRestore();
+    stripe.sessionUrl = checkoutUrl;
     // A returning deleted identity has no customer yet.
     await local.db.query(
       sql`UPDATE trial_accounts SET stripe_customer_id=NULL,subscription_status='canceled'`,
@@ -1031,6 +1061,30 @@ test("connection keys: create shows the key once, the list never shows secrets, 
       "Nightly &lt;job&gt;",
     );
     expect((await send(`/assistants/keys/revoke?key=${id}`)).status).toBe(404);
+    // Another account's 20 keys are its own: never found here, and never
+    // counted toward this account's cap.
+    const other = await resolveIdentityAccount(local.env, {
+      provider: issuer,
+      subject: "other-keys",
+    });
+    await local.db
+      .query(sql`INSERT INTO connection_keys(id,user_id,issuer,subject,incarnation,generation,secret_hash,name,scope)
+      SELECT 'other-key-'||lpad(n::text,12,'0'),${other.miltonUserId},${issuer},'other-keys','f:1','f:2',repeat('0',64),'Other job '||n,'read'
+      FROM generate_series(1,20) n`);
+    const foreign = await send(
+      "/assistants/keys/revoke?key=other-key-000000000001",
+    );
+    expect(foreign.status).toBe(404);
+    expect(await foreign.text()).not.toContain("Other job");
+    expect(
+      (
+        await send("/assistants/keys", {
+          name: "After",
+          scope: "read",
+          expiry: "90",
+        })
+      ).status,
+    ).toBe(200);
   } finally {
     quiet.mockRestore();
     await fixture.dispose();
@@ -1069,7 +1123,7 @@ async function deletionFixture() {
   return { ...fixture, stripe, userId, remains };
 }
 
-test("account deletion needs the exact phrase and a fresh sign-in; either refusal starts nothing and changes nothing", async () => {
+test("account deletion needs the exact phrase and a fresh sign-in; either refusal starts nothing and changes nothing; with a customer on record and billing unconfigured it erases nothing", async () => {
   const fixture = await deletionFixture();
   const { local, send, stripe } = fixture;
   try {
@@ -1105,7 +1159,25 @@ test("account deletion needs the exact phrase and a fresh sign-in; either refusa
     expect((await send("/tps-report")).status).toBe(200);
     const again = await send("/account/delete");
     expect(again.status).toBe(200);
-    expect(await again.text()).toContain("Type <code>delete my account</code>");
+    const offered = await again.text();
+    expect(offered).toContain("Type <code>delete my account</code>");
+    // With a customer on record and billing unconfigured, the deletion stops
+    // before erasing anything.
+    await local.db.query(
+      sql`UPDATE milton_guard.fixture_authority SET fresh=true`,
+    );
+    const unbilled = browser(
+      appFor({ ...local.config, billing: undefined }),
+      fixture.jar,
+    );
+    const quiet = spyOn(console, "error").mockImplementation(() => {});
+    const stopped = await unbilled("/account/delete", {
+      operation: operationIn(offered),
+      confirm: "delete my account",
+    });
+    quiet.mockRestore();
+    expect(stopped.status).toBe(503);
+    expect(await fixture.remains()).toEqual(before);
   } finally {
     await fixture.dispose();
   }
@@ -1661,12 +1733,16 @@ async function otherAccount(
       first_draft: "Alpha's first draft.",
       final: "Alpha's final.",
       mode: "draft",
+      new_kind: "alpha follow-up",
+      request: "alpha asked for this",
     }),
   );
   const [tweak] = await seedLegacy(fixture.pg, userId, {
     notes: ["alpha signs as Ada"],
     citedBy: saved.memo!.memo_id,
   });
+  // A note no memo cites any more, as an earlier release could leave one.
+  await seedLegacy(fixture.pg, userId, { notes: ["alpha uncited note"] });
   return { userId, memo: saved.memo!.memo_id, tweak: tweak! };
 }
 
@@ -1793,7 +1869,7 @@ test("the TPS page lists memos newest first, escaped, opens each only for its ow
     const text = await download.text();
     expect(text).toBe(await fixture.store.exportTps());
     expect(text).toContain("> No, thanks. <script>alert('final')</script>");
-    expect(text).not.toContain("Alpha");
+    expect(text).not.toMatch(/alpha/i);
     expect(text).toContain("## Earlier notes from your edits (no longer used)");
   } finally {
     await fixture.dispose();
@@ -1964,6 +2040,7 @@ test("forget changes only the session account's memos; the retired tweak and cov
       ["/tps/tweaks/delete", { tweak: alpha.tweak }],
       ["/tps/cover-sheet", { text: "Mine.", expected_version: "1" }],
       ["/tps/forget", { memo: alpha.memo }],
+      ["/tps/request/remove", { memo: alpha.memo }],
       ["/tps/forget", { memo: "not-a-memo" }],
     ] as const)
       expect([path, (await fixture.send(path, fields)).status]).toEqual([
@@ -1973,6 +2050,11 @@ test("forget changes only the session account's memos; the retired tweak and cov
     expect([await legacy(alpha.userId), await legacy(fixture.userId)]).toEqual(
       before,
     );
+    expect(
+      await fixture.db.query(
+        sql`SELECT request FROM memos WHERE user_id=${alpha.userId}`,
+      ),
+    ).toEqual([{ request: "alpha asked for this" }]);
     // Forgetting a memo takes its changes and the notes only it cited.
     const forgot = await fixture.send("/tps/forget", { memo });
     expect(forgot.status).toBe(303);
@@ -2012,6 +2094,11 @@ test("Keep memos turns off and on, and Delete all memos asks first, then keeps a
     expect(
       (await fixture.send("/account/memos", { keep: "maybe" })).status,
     ).toBe(400);
+    // A page's body is bounded before it is read.
+    expect(
+      (await fixture.send("/account/memos", { keep: "x".repeat(300_000) }))
+        .status,
+    ).toBe(413);
     expect(
       (
         await fixture.send(
@@ -2071,7 +2158,7 @@ test("Keep memos turns off and on, and Delete all memos asks first, then keeps a
       { memos: 0, tweaks: 0, kinds: 0, covers: 1 },
     ]);
     expect(await counts(alpha.userId)).toEqual([
-      { memos: 1, tweaks: 1, kinds: 0, covers: 0 },
+      { memos: 1, tweaks: 2, kinds: 1, covers: 0 },
     ]);
     expect(await fixture.store.exportTps()).toContain(
       "## Cover sheet (no longer used)\n\n~~~text\nSign off –P\n~~~",
@@ -2250,8 +2337,18 @@ test("OIDC callback is correlated once, checks native proof on every use, and cl
     );
   };
   try {
+    // A callback completes only in the browser that started it, and only
+    // while its flow is unexpired.
+    const other = browser(app, new Map());
+    await other("/login");
+    expect((await other(await start())).status).toBe(401);
+    const late = await start();
+    await local.db.query(sql`UPDATE milton_app.flow SET expires_at=now()`);
+    expect((await send(late)).status).toBe(401);
     let callback = await start();
-    expect((await send(callback)).status).toBe(303);
+    const signedIn = await send(callback);
+    expect(signedIn.status).toBe(303);
+    expect(signedIn.headers.get("Cache-Control")).toBe("no-store");
     // The native access token proves the sign-in and is never stored: no field
     // of the fixture's session or the new one holds it.
     const stored = await local.db.query<{ row: string }>(
@@ -2279,6 +2376,15 @@ test("OIDC callback is correlated once, checks native proof on every use, and cl
     await local.db.query(
       sql`UPDATE milton_guard.fixture_authority SET active=true`,
     );
+    // An app session past its expiry signs nothing in, whatever the cookie.
+    await local.db.query(
+      sql`UPDATE milton_app.session SET expires_at=created_at`,
+    );
+    expect((await send("/tps-report")).status).toBe(403);
+    await local.db.query(
+      sql`UPDATE milton_app.session SET expires_at=created_at+interval '1 hour'`,
+    );
+    expect((await send("/tps-report")).status).toBe(200);
     for (const fault of ["/oauth2/token", "/oauth2/userinfo", "network"]) {
       callback = await start();
       protocol.state.down = fault;
@@ -2317,6 +2423,8 @@ test("OIDC callback is correlated once, checks native proof on every use, and cl
       "wrongIssuer",
       "wrongAudience",
       "wrongSid",
+      "unverified",
+      "refresh",
     ] as const) {
       callback = await start();
       protocol.state[fault] = true;

@@ -17,8 +17,12 @@
 !packages/
 !packages/theme/**
 !packages/forwarded-client/**
+# Secrets stay last: the last matching line wins, and the directory lines above re-include whole trees.
 **/.env*
 **/*.pem
+**/*.key
+**/.dev.vars
+**/.dev.vars.*
 **/node_modules
 **/dist
 **/.vercel

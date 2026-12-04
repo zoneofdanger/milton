@@ -42,7 +42,9 @@ MCP and admit roles and the browser assets.
    `us-east4-docker.pkg.dev/milton-510506/milton/runtime` and record its digest. Verify the
    built artifact under Node 26. The container runs as the unprivileged `node` user and
    contains a self-contained runtime bundle. Do not copy local dependencies, environment
-   files or private keys into the image.
+   files or private keys into the image. `server/Dockerfile` pins both base images by
+   digest; to move one, take the tag's current index digest from
+   `docker buildx imagetools inspect <image:tag>` and change its `FROM` line in a reviewed PR.
 2. **Admission first:** set the image digest in
    [admit.service.json](../../server/deploy/admit.service.json), which is kept at the serving
    image, and apply it with `gcloud run services replace server/deploy/admit.service.json`

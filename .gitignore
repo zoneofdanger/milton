@@ -1,6 +1,7 @@
 # Secrets. Never commit a plaintext env file.
 .env*
 .dev.vars
+*.key
 !.env.example
 
 # Dependencies and build output

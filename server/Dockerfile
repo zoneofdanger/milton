@@ -1,4 +1,5 @@
-FROM oven/bun:1.4.4 AS build
+# Build from repository root. Release must select/pin both base images by digest.
+FROM oven/bun:1.4.4@sha256:1d22548f177f4ff38e0c15baa3c2c46c6c2060ba2d1bc573bb4720b407548f1d AS build
 WORKDIR /repo
 COPY package.json bun.lock ./
 COPY server/package.json server/package.json
@@ -18,7 +19,7 @@ COPY packages/theme packages/theme
 COPY packages/forwarded-client packages/forwarded-client
 RUN bun run --cwd server build
 
-FROM node:26-bookworm-slim
+FROM node:26-bookworm-slim@sha256:c54438ba7af5c051f986abcbd084d07111a0c442343f3c27941806a4dddcb57c
 ENV NODE_ENV=production
 WORKDIR /repo
 COPY server/package.json ./server/package.json

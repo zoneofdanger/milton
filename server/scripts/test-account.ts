@@ -309,17 +309,28 @@ export async function provisionTestAccount(options: {
 }
 
 if (import.meta.main) {
-  const args = process.argv.slice(2);
-  const email = args.includes("--email")
-    ? args[args.indexOf("--email") + 1]
-    : TEST_EMAIL;
-  const output = args.at(-1);
-  const resume = args.includes("--resume");
+  // Exactly the usage: --apply first, the file last, each option at most once
+  // between them. Anything else, such as --dry-run, is refused before any work.
+  const [apply, ...args] = process.argv.slice(2);
+  const output = args.pop();
+  let email: string | undefined = TEST_EMAIL;
+  let emailGiven = false;
+  let resume = false;
+  let known = apply === "--apply";
+  while (known && args.length) {
+    const arg = args.shift();
+    if (arg === "--resume" && !resume) resume = true;
+    else if (arg === "--email" && !emailGiven && args.length) {
+      email = args.shift();
+      emailGiven = true;
+    } else known = false;
+  }
   const nativeUrl = process.env.AUTH_OWNER_DATABASE_URL;
   const writingUrl = process.env.MILTON_OWNER_DATABASE_URL;
   if (
-    args[0] !== "--apply" ||
+    !known ||
     !email ||
+    email.startsWith("--") ||
     !output ||
     output.startsWith("--") ||
     !nativeUrl ||

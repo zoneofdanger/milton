@@ -2034,6 +2034,33 @@ describe("owner script refusals", () => {
       expect(inside.exit).toBe(1);
       expect(inside.stderr).toMatch(/auth_provision.*OUTPUT_PATH_NOT_ALLOWED/);
       expect(existsSync(join(root, "milton-unused.json"))).toBe(false);
+      // test-account (server/scripts) refuses an argument outside its usage
+      // with exit 2. The output exists and both URLs name a closed loopback
+      // port, so a run past the usage stops at its own refusals with exit 1.
+      writeFileSync(join(outDir, "account.env"), "");
+      const account = Bun.spawnSync(
+        [
+          "bun",
+          "--no-env-file",
+          join(root, "server/scripts/test-account.ts"),
+          "--apply",
+          "--dry-run",
+          join(outDir, "account.env"),
+        ],
+        {
+          env: {
+            PATH: process.env.PATH,
+            AUTH_OWNER_DATABASE_URL: "postgresql://owner@127.0.0.1:9/milton",
+            MILTON_OWNER_DATABASE_URL: "postgresql://owner@127.0.0.1:9/milton",
+          },
+          stdout: "pipe",
+          stderr: "pipe",
+        },
+      );
+      expect([account.exitCode, account.stderr.toString()]).toEqual([
+        2,
+        expect.stringMatching(/^Usage:\n/),
+      ]);
     } finally {
       rmSync(outDir, { recursive: true, force: true });
     }

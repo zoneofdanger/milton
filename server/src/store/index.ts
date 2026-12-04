@@ -8,6 +8,7 @@ import {
   type StoreSession,
 } from "./database";
 import { StoreError } from "./errors";
+import { AuthError } from "../token";
 import { accountUnavailable } from "./accounts";
 import {
   claimTrialNotice,
@@ -126,7 +127,7 @@ export async function resolveIdentityAccount(
   fingerprints: readonly string[] = [],
 ) {
   const { provider, subject } = parseIdentity(identity);
-  return database(bindings)
+  const resolved = await database(bindings)
     .transaction(async (tx) => {
       await readLimits(tx);
       const lookup = () =>
@@ -138,6 +139,17 @@ export async function resolveIdentityAccount(
       WHERE i.provider = ${provider} AND i.subject = ${subject} FOR UPDATE OF u`);
       let account = (await lookup())[0];
       if (!account) {
+        // No account is made again for an identity whose deletion has begun: a
+        // sign-in native read before the refusal can arrive once the erase has
+        // removed the account. Native never reuses a subject, so a later sign-up
+        // by the same person is a new subject. The lookup above waited for an
+        // erase holding the account, and the refusal committed before the erase
+        // began and never goes back, so this statement sees it. Nothing has
+        // been written, so the transaction ends with nothing to keep.
+        const deleted = await tx.query(sql`
+          SELECT 1 FROM milton_app.lifecycle WHERE kind='delete'
+          AND issuer=${provider} AND subject=${subject} AND progress<>'pending'`);
+        if (deleted.length) return undefined;
         // Every sign-in creates or finds its account. The identity's primary key
         // admits one account: a sign-in that loses the race for it drops the
         // users row it made, before its trial row, and finds the winner's account
@@ -192,6 +204,14 @@ export async function resolveIdentityAccount(
       // as before the database layer started mapping errors itself.
       throw databaseFailure(error);
     });
+  // Admission answers this 410, which native refuses as final.
+  if (!resolved)
+    throw new AuthError(
+      "account_deleting",
+      "This Milton account is being deleted.",
+      410,
+    );
+  return resolved;
 }
 
 const verifiedStoreIdentity = Symbol("verifiedStoreIdentity");

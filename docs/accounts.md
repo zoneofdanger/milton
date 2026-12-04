@@ -319,6 +319,14 @@ secret is in the file you named.
 - An admission for an account whose deletion has begun answers 410, and native refuses
   that sign-in, consent or explicit link with 403 `account_deleting`, not a retry;
   native's own identity read already refuses one that starts after the deletion begins.
+- A sign-in native read before the deletion's refusal can reach admission after the
+  erase has removed the account. Admission makes no account for an issuer and subject
+  whose deletion has passed `pending`; it answers 410 too. The lookup waits for an
+  erase holding the account, and the refusal commits before the erase and never goes
+  back, so the check that follows always sees it. Incarnation is not compared:
+  admission is not sent it, and native never reuses a subject (each native user gets a
+  new random ID and one incarnation), so the person's later sign-up, a new native user,
+  is admitted as a new account.
 
 ## Connection keys
 

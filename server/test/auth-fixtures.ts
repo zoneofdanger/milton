@@ -19,9 +19,9 @@ export const clientSettings = {
   trialFingerprintKey: "fictional-trial-key-32-characters",
 };
 
-/** Protocol unit fixture only. Native SQL/roles are exercised separately by the
- * explicit real-PostgreSQL rehearsal; these functions are not native evidence. */
-export async function appStorage(pg: PGlite) {
+/** The app's own schema (`milton_app`) from its owner files, as every
+ * production database has it: account creation reads its deletions. */
+export async function appSchema(pg: PGlite) {
   await pg.exec(
     `CREATE ROLE milton_auth_runtime; CREATE ROLE milton_app_runtime; CREATE ROLE milton_mcp_runtime;`,
   );
@@ -33,6 +33,12 @@ export async function appStorage(pg: PGlite) {
     await pg.exec(
       await Bun.file(new URL(`../migrations/${file}`, import.meta.url)).text(),
     );
+}
+
+/** Protocol unit fixture only. Native SQL/roles are exercised separately by the
+ * explicit real-PostgreSQL rehearsal; these functions are not native evidence. */
+export async function appStorage(pg: PGlite) {
+  await appSchema(pg);
   // `fail` names one lifecycle function (begin_operation or cleanup_operation)
   // that raises for this subject, as a native outage would.
   await pg.exec(`CREATE SCHEMA milton_guard;

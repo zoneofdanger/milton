@@ -1111,10 +1111,40 @@ test("account deletion needs the exact phrase and a fresh sign-in; either refusa
   }
 }, 30000);
 
-test("account deletion: a Stripe failure keeps the account and its writing; retries of the same operation resume where it stopped, end the customer once and finish, and the identity gets no second trial", async () => {
+test("account deletion: a Stripe failure keeps the account and its writing; retries of the same operation resume where it stopped, end the customer once and finish; a sign-in admitted after the erase makes no account, and the person's later sign-up gets no second trial", async () => {
   const fixture = await deletionFixture();
   const { local, send, stripe, jar } = fixture;
   const quiet = spyOn(console, "error").mockImplementation(() => {});
+  // Native's admission of a sign-in by `subject`, with the deleted account's
+  // verified email.
+  const admit = authAdmission(local.config);
+  const signIn = (subject: string) =>
+    admit(
+      new Request(appOrigin + "/internal/auth/admit", {
+        method: "POST",
+        headers: {
+          Authorization: "Bearer " + local.config.admissionSecret,
+          "Content-Type": "application/json",
+        },
+        body: JSON.stringify({
+          issuer,
+          subject,
+          continuation: "c".repeat(64),
+          verifiedEmail: "fixture@example.invalid",
+          verifiedIdentities: [],
+        }),
+      }),
+    );
+  // Every row account creation writes; the fixture holds no other account.
+  const created = async () => ({
+    users: (await local.db.query(sql`SELECT 1 FROM users`)).length,
+    identities: (await local.db.query(sql`SELECT 1 FROM identities`)).length,
+    trials: (await local.db.query(sql`SELECT 1 FROM trial_accounts`)).length,
+    fingerprints: (
+      await local.db.query(sql`SELECT 1 FROM milton_app.account_fingerprint`)
+    ).length,
+  });
+  const none = { users: 0, identities: 0, trials: 0, fingerprints: 0 };
   try {
     const operation = operationIn(await (await send("/account/delete")).text());
     const before = await fixture.remains();
@@ -1171,6 +1201,11 @@ test("account deletion: a Stripe failure keeps the account and its writing; retr
       customer: undefined,
     });
     expect(stripe.calls).toEqual([]);
+    // A sign-in whose native identity read came before the refusal reaches
+    // admission only now, the writing erased and the native user still there:
+    // it is refused as final and makes no account for the deleted identity.
+    expect((await signIn("account")).status).toBe(410);
+    expect(await created()).toEqual(none);
     // The next retry finishes without asking Stripe again, and signs out.
     await local.db.query(
       sql`UPDATE milton_guard.fixture_authority SET fail=NULL`,
@@ -1184,17 +1219,12 @@ test("account deletion: a Stripe failure keeps the account and its writing; retr
       expect.stringMatching(/^milton-session=; .*Max-Age=0/),
     );
     expect(jar.get("milton-session")).toBe("");
-    // A later sign-in with the same identity and verified email gets a new,
-    // empty account whose trial starts canceled: deletion kept the email's
-    // trial-eligibility fingerprint (the account itself was made without one).
-    await resolveIdentityAccount(
-      local.env,
-      { provider: issuer, subject: "account" },
-      trialFingerprints(local.config.trialFingerprintKey, {
-        verifiedEmail: "fixture@example.invalid",
-        verifiedIdentities: [],
-      }),
-    );
+    expect((await signIn("account")).status).toBe(410);
+    expect(await created()).toEqual(none);
+    // Signing up again makes a new native user, so a new subject: it gets a
+    // new, empty account whose trial starts canceled, as deletion kept the
+    // email's trial-eligibility fingerprint (the account was made without one).
+    expect((await signIn("account-again")).status).toBe(204);
     const returning = await local.db.query<{
       user_id: string;
       subscription_status: string | null;
@@ -1202,6 +1232,7 @@ test("account deletion: a Stripe failure keeps the account and its writing; retr
     expect(returning).toHaveLength(1);
     expect(returning[0]!.user_id).not.toBe(fixture.userId);
     expect(returning[0]!.subscription_status).toBe("canceled");
+    expect(stripe.calls).toEqual([]);
   } finally {
     quiet.mockRestore();
     await fixture.dispose();

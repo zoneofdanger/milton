@@ -80,6 +80,9 @@ covers:
 - Account erasure removes memos (with their requests and changes), kinds, legacy notes
   and citations, served-report records, any cover sheet and its versions, save
   receipts, the Keep memos switch and usage rows, through cascades from `users`.
+- No sign-in recreates a deleted account: once the deletion is past `pending`,
+  admission makes no account for that identity, even for a sign-in native read before
+  the refusal ([accounts](accounts.md#admission)).
 - A save's receipt outlives forgetting, so it holds only the changes' state and count,
   never a change's text or a request ([saves](saves.md#receipts)).
 - Native refusal and the progress billing reads commit in one transaction. Once they do,

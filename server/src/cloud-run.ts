@@ -3,9 +3,21 @@ import { loadEnvironment } from "./environment";
 import { admitRuntimeConfig, mcpRuntimeConfig, runtimeConfig } from "./config";
 import { createAdmitApp, createMcpApp } from "./index";
 import { createCloudApp } from "./cloud-app";
-import { logUnexpected } from "./error-log";
+import { unexpectedLine } from "./error-log";
 import { closeDatabasePools, validateDatabaseUrl } from "./store/database";
 
+// Every refusal writes its line, then exits 1 once the write completes (a
+// write to a pipe can finish after process.exit would have ended it).
+const refuse = (
+  where: "startup" | "listener",
+  error: unknown,
+  reason?: string,
+) => {
+  process.exitCode = 1;
+  process.stderr.write(unexpectedLine(where, error, reason) + "\n", () =>
+    process.exit(1),
+  );
+};
 // The startup check under way, logged as the refusal's reason: a fixed name,
 // never the value it refused.
 let check:
@@ -40,12 +52,8 @@ try {
   // refusal like the checks above. A server error once listening still ends
   // the process, as it did unhandled, with the same kind of line.
   server.on("error", (error) => {
-    if (server.listening) {
-      logUnexpected("listener", error);
-      process.exit(1);
-    }
-    logUnexpected("startup", error, "listen");
-    process.exitCode = 1;
+    if (server.listening) refuse("listener", error);
+    else refuse("startup", error, "listen");
   });
   const shutdown = () => {
     // In-flight requests finish first, then pooled connections close.
@@ -58,6 +66,5 @@ try {
   process.once("SIGINT", shutdown);
 } catch (error) {
   // Runtime configuration unavailable or invalid; never log its values.
-  logUnexpected("startup", error, check);
-  process.exitCode = 1;
+  refuse("startup", error, check);
 }

@@ -334,23 +334,40 @@ test("the admission role serves auth's two calls and nothing else", async () => 
 });
 
 // The Cloud Run entry point, run as its own process with only the variables
-// given and planted values that must never reach its output. `$DIR` in a value
-// is a fresh directory holding `payload.env`. A start that does not refuse is
-// stopped after 4 s.
+// given and planted values that must never reach its output: the source under
+// Bun, then the bundle check-types builds (server/dist) under Node, as
+// production runs it; both must print the same. `$DIR` in a value is a fresh
+// directory holding `payload.env`; `preload` is a module Node imports first.
+// A start that does not refuse is stopped after 4 s.
 const plantedDatabaseUrl =
   "postgresql://canary_role_5821:canary-pass-9147@canary-host-3307.invalid:6543/milton";
-function startup(env: Record<string, string>) {
+function startup(
+  env: Record<string, string>,
+  { preload, nodeOnly = false }: { preload?: string; nodeOnly?: boolean } = {},
+) {
   const dir = mkdtempSync(`${tmpdir()}/milton-startup-`);
   try {
     // A value under a key nothing else sets, so decryption is not skipped.
     writeFileSync(`${dir}/payload.env`, 'FICTIONAL_EXTRA="encrypted:BAAA"\n');
-    const run = Bun.spawnSync(
+    if (preload) writeFileSync(`${dir}/preload.mjs`, preload);
+    const runs = [
+      ...(nodeOnly
+        ? []
+        : [
+            [
+              process.execPath,
+              "--no-env-file",
+              new URL("../src/cloud-run.ts", import.meta.url).pathname,
+            ],
+          ]),
       [
-        process.execPath,
-        "--no-env-file",
-        new URL("../src/cloud-run.ts", import.meta.url).pathname,
+        "node",
+        ...(preload ? ["--import", `${dir}/preload.mjs`] : []),
+        new URL("../dist/cloud-run.js", import.meta.url).pathname,
       ],
-      {
+    ].map((command) => {
+      const started = Date.now();
+      const run = Bun.spawnSync(command, {
         cwd: dir,
         env: Object.fromEntries(
           Object.entries({
@@ -365,6 +382,7 @@ function startup(env: Record<string, string>) {
             MILTON_TRIAL_FINGERPRINT_KEY: "fictional-fingerprint-key-".repeat(
               2,
             ),
+            AUTH_ADMISSION_SECRET: "fictional-admission-secret-".repeat(2),
             DATABASE_URL: plantedDatabaseUrl,
             ...env,
           })
@@ -374,12 +392,16 @@ function startup(env: Record<string, string>) {
         stdout: "pipe",
         stderr: "pipe",
         timeout: 4000,
-      },
-    );
-    const output = run.stdout.toString() + run.stderr.toString();
-    for (const planted of ["canary", "5821", "9147", "3307", "6543", dir])
-      expect(output).not.toContain(planted);
-    return { exit: run.exitCode, lines: output.trim().split("\n") };
+      });
+      const output = run.stdout.toString() + run.stderr.toString();
+      for (const planted of ["canary", "5821", "9147", "3307", "6543", dir])
+        expect(output).not.toContain(planted);
+      // A refusal exits promptly; nothing it opened keeps it alive.
+      if (run.exitCode === 1) expect(Date.now() - started).toBeLessThan(3000);
+      return { exit: run.exitCode, lines: output.trim().split("\n") };
+    });
+    if (runs.length === 2) expect(runs[0]).toEqual(runs[1]!);
+    return runs.at(-1)!;
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }
@@ -417,11 +439,11 @@ test("each startup refusal names the check that refused, never its value, and ex
     ],
   ] as const)
     expect(startup(env)).toEqual({ exit: 1, lines: [line] });
-});
+}, 30000);
 
 test("a missing or malformed DATABASE_URL refuses startup, without its value", () => {
   const malformed = plantedDatabaseUrl + "?sslmode=disable";
-  for (const service of ["app", "mcp"])
+  for (const service of ["app", "mcp", "admit"])
     for (const DATABASE_URL of ["", malformed, "canary not a url"])
       expect(startup({ MILTON_SERVICE: service, DATABASE_URL })).toEqual({
         exit: 1,
@@ -432,7 +454,7 @@ test("a missing or malformed DATABASE_URL refuses startup, without its value", (
           }),
         ],
       });
-});
+}, 30000);
 
 test("a listen failure is a startup refusal, without the address or port, and exits 1", async () => {
   const { createServer } = await import("node:net");
@@ -449,7 +471,37 @@ test("a listen failure is a startup refusal, without the address or port, and ex
   } finally {
     await new Promise((resolve) => holder.close(resolve));
   }
-});
+}, 30000);
+
+test("a server error once listening logs one listener line, without its address, and exits 1", async () => {
+  const { createServer } = await import("node:net");
+  const holder = createServer();
+  await new Promise<void>((resolve) => holder.listen(0, "127.0.0.1", resolve));
+  const { port } = holder.address() as import("node:net").AddressInfo;
+  await new Promise((resolve) => holder.close(resolve));
+  // The seam: once the server listens, it emits an accept failure as libuv
+  // would, with planted values in its message and fields.
+  const preload = `import net from "node:net";
+const listen = net.Server.prototype.listen;
+net.Server.prototype.listen = function (...args) {
+  this.once("listening", () => setTimeout(() => this.emit("error", Object.assign(
+    new Error("accept EMFILE canary-host-3307.invalid:6543"),
+    { code: "EMFILE", syscall: "accept", address: "canary-host-3307.invalid", port: 6543 },
+  )), 50));
+  return listen.apply(this, args);
+};`;
+  expect(startup({ PORT: String(port) }, { preload, nodeOnly: true })).toEqual({
+    exit: 1,
+    lines: [
+      JSON.stringify({
+        event: "unexpected_error",
+        where: "listener",
+        class: "Error",
+        code: "EMFILE",
+      }),
+    ],
+  });
+}, 30000);
 
 test("page fonts and favicons are local while other browser restrictions stay closed", async () => {
   const response = page("Example", "<p>Example</p>");

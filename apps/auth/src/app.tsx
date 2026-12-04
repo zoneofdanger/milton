@@ -5,7 +5,7 @@ import { getConnInfo } from "@hono/node-server/conninfo";
 import { serveStatic } from "@hono/node-server/serve-static";
 import { staticAssets } from "@milton/theme/assets";
 import type { AuthService } from "./provider.ts";
-import { AUTH_ORIGIN } from "./config.ts";
+import { AUTH_ORIGIN, logLine, safeError } from "./config.ts";
 import {
   boundedBody,
   guardRequest,
@@ -260,7 +260,20 @@ export function createApp(
   app.post("/form/:action", async (c) => {
     if (c.req.header("origin") !== AUTH_ORIGIN)
       return json({ error: "same_origin_required" }, 403);
-    const raw = await boundedBody(c.req.raw);
+    // The three failures a client causes while sending the body (a reset or
+    // cut-short connection, a body over the limit, bytes not UTF-8) are theirs,
+    // not logged. Anything else failing in the read is Milton's and logs.
+    const raw = await boundedBody(c.req.raw).catch((error: unknown) => {
+      const code =
+        error instanceof Error && "code" in error ? error.code : undefined;
+      if (
+        code === "ECONNRESET" ||
+        code === "ERR_ENCODING_INVALID_ENCODED_DATA" ||
+        (error instanceof Error && error.message === "body_limit")
+      )
+        throw new Error("client_request");
+      throw error;
+    });
     const f = new URLSearchParams(raw);
     if ([...new Set(f.keys())].some((k) => f.getAll(k).length > 1))
       return json({ error: "ambiguous_form" }, 400);
@@ -427,8 +440,22 @@ export function createApp(
     );
     return new Response(null, { status: 303, headers: redirectHeaders });
   });
-  app.onError((_error, c) =>
-    c.html(
+  app.onError((error, c) => {
+    // One line for a failure of Milton's dependencies (the database, native),
+    // with the route's pattern from the table above, never the URL. None for
+    // a failure reading the request (the client's), a destination refused as
+    // unsafe, or a session lookup auth.handler refused or has already logged.
+    const notMilton = [
+      "client_request",
+      "unsafe_native_destination",
+      "native_session_unavailable",
+    ].includes(error.message);
+    if (!notMilton)
+      logLine("auth_request", {
+        ...safeError(error),
+        where: c.req.routePath,
+      });
+    return c.html(
       <Page title="Please try again">
         <p>
           Milton could not complete this request. Start a new sign-in or request
@@ -437,8 +464,8 @@ export function createApp(
         <a href="/login">Sign in</a>
       </Page>,
       503,
-    ),
-  );
+    );
+  });
   app.notFound((c) =>
     c.html(
       <Page title="Page not found">

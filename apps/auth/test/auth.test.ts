@@ -30,6 +30,7 @@ import {
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
+import { format } from "node:util";
 import { fixtureConfig } from "./fixture-config.ts";
 describe("auth product boundaries", () => {
   test("native NFKC policy has predictable Unicode bounds without trimming", () => {
@@ -50,6 +51,246 @@ describe("auth product boundaries", () => {
   test("missing production capabilities fail startup without secret output", () => {
     expect(() => readConfig({})).toThrow("invalid_auth_configuration");
   });
+  test("a failed start prints one line naming its check, never the driver's dump, and exits 1", () => {
+    // Planted values that must never reach the output; `$DIR` is a fresh
+    // directory holding `payload.env`.
+    const planted =
+      "canary_role_5821:canary-pass-9147@canary-host-3307.invalid";
+    const dir = mkdtempSync(join(tmpdir(), "milton-auth-startup-"));
+    writeFileSync(
+      join(dir, "payload.env"),
+      'FICTIONAL_EXTRA="encrypted:BAAA"\n',
+    );
+    const start = (env: Record<string, string | undefined>) => {
+      const run = Bun.spawnSync(
+        [
+          process.execPath,
+          "--no-env-file",
+          fileURLToPath(new URL("../src/cloud-run.ts", import.meta.url)),
+        ],
+        {
+          cwd: dir,
+          env: Object.fromEntries(
+            Object.entries({
+              ...Object.fromEntries(
+                Object.entries(fixtureConfig()).map(([k, v]) => [k, String(v)]),
+              ),
+              PATH: process.env.PATH,
+              ...env,
+            }).flatMap(([k, v]) =>
+              v === undefined ? [] : [[k, v.replace("$DIR", dir)]],
+            ),
+          ),
+          stdout: "pipe",
+          stderr: "pipe",
+          // Each refuses in about 1 s, but a Bun start on a loaded machine
+          // has taken over 4 s; a hung refusal still reaches this bound.
+          timeout: 15000,
+        },
+      );
+      const output = run.stdout.toString() + run.stderr.toString();
+      for (const value of ["canary", "5821", "9147", "3307", "6543", dir])
+        expect(output).not.toContain(value);
+      return { exit: run.exitCode, lines: output.trim().split("\n") };
+    };
+    const line = (reason: string, code: string) =>
+      JSON.stringify({
+        event: "unexpected_error",
+        where: "startup",
+        reason,
+        class: "Error",
+        code,
+      });
+    try {
+      for (const [env, expected] of [
+        [
+          { AUTH_ENCRYPTED_ENV_FILE: "$DIR/canary-missing.env" },
+          line("environment", "ENV_FILE_UNREADABLE"),
+        ],
+        [
+          {
+            AUTH_ENCRYPTED_ENV_FILE: "$DIR/payload.env",
+            DOTENV_PRIVATE_KEY: "1".repeat(64),
+          },
+          line("environment", "ENV_DECRYPT_FAILED"),
+        ],
+        [
+          { AUTH_SECRET: undefined },
+          line("configuration", "AUTH_CONFIG_INVALID"),
+        ],
+        [
+          // The driver reads the CA file before it connects: not retried.
+          {
+            AUTH_DATABASE_URL: `postgresql://${planted}:6543/fixture?sslrootcert=$DIR/canary-ca.pem`,
+          },
+          line("runtime_role", "ENOENT"),
+        ],
+      ] as const)
+        expect(start(env)).toEqual({ exit: 1, lines: [expected] });
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  }, 70000);
+  test("a refused start exits 1 when stderr is a full pipe nobody reads, writes its whole line when it drains late, and closes its pool within 1 s", async () => {
+    const { constants, openSync, readSync, writeSync } =
+      await import("node:fs");
+    const dir = mkdtempSync(join(tmpdir(), "milton-auth-startup-"));
+    // Marked on stdout: the refusal starting its write, and every Pool.end
+    // with its time; with `HANG_END` set, Pool.end never settles.
+    writeFileSync(
+      join(dir, "pool.ts"),
+      `import { writeSync } from "node:fs";
+import pg from ${JSON.stringify(import.meta.resolve("pg"))};
+const write = process.stderr.write.bind(process.stderr);
+process.stderr.write = (...args) => (writeSync(1, "writing\\n"), write(...args));
+const end = pg.Pool.prototype.end;
+pg.Pool.prototype.end = function (...args) {
+  writeSync(1, "pool_end " + Date.now() + "\\n");
+  return process.env.HANG_END ? new Promise(() => {}) : end.apply(this, args);
+};`,
+    );
+    // stderr a FIFO already full. The reader has its own open, so the child
+    // cannot make it blocking; `drain` returns what arrived, without the fill.
+    const fullPipe = (path: string) => {
+      Bun.spawnSync(["mkfifo", path]);
+      const reader = openSync(path, constants.O_RDONLY | constants.O_NONBLOCK);
+      const writer = openSync(path, constants.O_WRONLY | constants.O_NONBLOCK);
+      const fill = Buffer.alloc(1024);
+      for (const size of [1024, 1])
+        for (;;)
+          try {
+            writeSync(writer, fill, 0, size);
+          } catch {
+            break;
+          }
+      const chunk = Buffer.alloc(65536);
+      let text = "";
+      const drain = () => {
+        for (;;) {
+          let n = 0;
+          try {
+            n = readSync(reader, chunk);
+          } catch {
+            break;
+          }
+          if (n <= 0) break;
+          text += chunk.subarray(0, n).toString();
+        }
+        return text.replaceAll("\0", "");
+      };
+      return { writer, drain, close: () => [writer, reader].map(closeSync) };
+    };
+    let runs = 0;
+    const start = async (
+      env: Record<string, string | undefined>,
+      after?: number,
+    ) => {
+      const pipe = fullPipe(join(dir, `stderr-${runs++}`));
+      try {
+        const child = Bun.spawn(
+          [
+            process.execPath,
+            "--no-env-file",
+            "--preload",
+            join(dir, "pool.ts"),
+            fileURLToPath(new URL("../src/cloud-run.ts", import.meta.url)),
+          ],
+          {
+            cwd: dir,
+            env: Object.fromEntries(
+              Object.entries({
+                ...Object.fromEntries(
+                  Object.entries(fixtureConfig()).map(([k, v]) => [
+                    k,
+                    String(v),
+                  ]),
+                ),
+                PATH: process.env.PATH,
+                ...env,
+              }).flatMap(([k, v]) =>
+                v === undefined ? [] : [[k, v.replace("$DIR", dir)]],
+              ),
+            ),
+            stdout: "pipe",
+            stderr: pipe.writer,
+          },
+        );
+        const stop = setTimeout(() => child.kill("SIGKILL"), 15000);
+        let exited = false;
+        void child.exited.then(() => (exited = true));
+        let marks = "";
+        const marked = (async () => {
+          for await (const part of child.stdout)
+            marks += Buffer.from(part).toString();
+        })();
+        if (after !== undefined) {
+          // Reading starts `after` ms once the write has met the full pipe.
+          while (!exited && !marks.includes("writing")) await Bun.sleep(5);
+          await Bun.sleep(after);
+          while (!exited) {
+            pipe.drain();
+            await Bun.sleep(10);
+          }
+        }
+        const exit = await child.exited;
+        const at = Date.now();
+        clearTimeout(stop);
+        await marked;
+        const ended = /pool_end (\d+)/.exec(marks);
+        return {
+          exit,
+          // From Pool.end to exit, when the pool was closed.
+          afterEnd: ended ? at - Number(ended[1]) : undefined,
+          written: pipe.drain(),
+        };
+      } finally {
+        pipe.close();
+      }
+    };
+    const line = (reason: string, code: string) =>
+      JSON.stringify({
+        event: "unexpected_error",
+        where: "startup",
+        reason,
+        class: "Error",
+        code,
+      }) + "\n";
+    // The driver reads the CA file before it connects: refused at once.
+    const caMissing = {
+      AUTH_DATABASE_URL:
+        "postgresql://fixture:fixture@127.0.0.1:9/fixture?sslrootcert=$DIR/missing-ca.pem",
+    };
+    try {
+      // Never read: the line cannot be written, and the refusal exits 1
+      // after its 3 s bound (with room for a loaded machine).
+      for (const env of [{ AUTH_SECRET: undefined }, caMissing]) {
+        const started = Date.now();
+        expect((await start(env)).exit).toBe(1);
+        expect(Date.now() - started).toBeLessThan(10000);
+      }
+      // Read from 500 ms after the write: the exit waits for it, so the whole
+      // line arrives; an exit right after the write would lose it.
+      expect(await start({ AUTH_SECRET: undefined }, 500)).toMatchObject({
+        exit: 1,
+        written: line("configuration", "AUTH_CONFIG_INVALID"),
+      });
+      // The pool the role check opened is closed after the line, then exit.
+      const closed = await start(caMissing, 0);
+      expect(closed).toMatchObject({
+        exit: 1,
+        written: line("runtime_role", "ENOENT"),
+      });
+      expect(closed.afterEnd).toBeLessThan(1000);
+      // A close that never settles is waited on for 1 s, not until the 3 s
+      // bound.
+      const hung = await start({ ...caMissing, HANG_END: "1" }, 0);
+      expect(hung.exit).toBe(1);
+      expect(hung.afterEnd).toBeGreaterThanOrEqual(900);
+      expect(hung.afterEnd).toBeLessThan(2000);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  }, 90000);
   test("admission goes only to a run.app origin in production, or loopback elsewhere", () => {
     const env = Object.fromEntries(
       Object.entries(fixtureConfig()).map(([k, v]) => [k, String(v)]),
@@ -432,6 +673,184 @@ test("the security page's session lookup takes each client's own network bucket"
   quiet.mockRestore();
   // Client A's second load is refused; client B's first is still allowed.
   expect(decisions).toEqual([true, false, true]);
+});
+
+test("a page or form that fails on Milton's side logs one auth_request line with its route; a client's own mistake and a refused lookup log none", async () => {
+  const { rmSync } = await import("node:fs");
+  const { createApp } = await import("../src/app.tsx");
+  const assets = await versionedAssets();
+  let session = 200;
+  let databaseCode = "ECONNREFUSED";
+  const app = createApp(
+    {
+      pool: {
+        query: async () => {
+          throw Object.assign(
+            new Error("connect ECONNREFUSED canary-host-3307.invalid:6543"),
+            { code: databaseCode },
+          );
+        },
+      },
+      handler: async (request: Request) =>
+        request.url.endsWith("/oauth2/consent")
+          ? Response.json({ url: "javascript:alert(1)" })
+          : session === 200
+            ? Response.json({
+                user: {
+                  id: "u",
+                  email: "person@example.com",
+                  emailVerified: true,
+                },
+                session: { id: "s", createdAt: new Date().toISOString() },
+              })
+            : Response.json({ error: "fictional" }, { status: session }),
+    } as unknown as import("../src/provider.ts").AuthService,
+    assets,
+  );
+  rmSync(assets, { recursive: true, force: true });
+  const logged = spyOn(console, "error").mockImplementation(() => {});
+  const form = (action: string, body: BodyInit) =>
+    app.request("https://auth.meetmilton.com/form/" + action, {
+      method: "POST",
+      headers: {
+        origin: "https://auth.meetmilton.com",
+        "content-type": "application/x-www-form-urlencoded",
+      },
+      body,
+    });
+  try {
+    const line = (where: string) => [
+      "auth_request",
+      JSON.stringify({ class: "Error", code: "ECONNREFUSED", where }),
+    ];
+    expect(
+      (await app.request("https://auth.meetmilton.com/security")).status,
+    ).toBe(503);
+    expect((await form("revoke", "sessionId=fictional")).status).toBe(503);
+    expect(logged.mock.calls).toEqual([
+      line("/security"),
+      line("/form/:action"),
+    ]);
+    logged.mockClear();
+    // The longest code safeError keeps still prints as one physical line
+    // (an inspected object would break across lines).
+    databaseCode = "E".repeat(40);
+    expect((await form("revoke", "sessionId=fictional")).status).toBe(503);
+    expect(logged.mock.calls.map((call) => format(...call))).toEqual([
+      `auth_request {"class":"Error","code":"${databaseCode}","where":"/form/:action"}`,
+    ]);
+    logged.mockClear();
+    // Not Milton's failure: a body that is not UTF-8, a destination refused as
+    // unsafe, and a session lookup auth.handler refused or has already logged.
+    expect((await form("signup", new Uint8Array([0xff]))).status).toBe(503);
+    expect((await form("signup", "a".repeat(16385))).status).toBe(503);
+    expect((await form("consent", "accept=true")).status).toBe(503);
+    for (const status of [429, 503]) {
+      session = status;
+      expect(
+        (await app.request("https://auth.meetmilton.com/security")).status,
+      ).toBe(503);
+    }
+    expect(logged.mock.calls).toEqual([]);
+  } finally {
+    logged.mockRestore();
+  }
+});
+
+test("a body the client breaks off is the client's: no line on a form or the API; Milton's own failure while reading still logs", async () => {
+  const { rmSync } = await import("node:fs");
+  const { createProvider } = await import("../src/provider.ts");
+  const { createApp } = await import("../src/app.tsx");
+  const assets = await versionedAssets();
+  // Reached only by the last request: the others fail reading the body.
+  const refused = async () => {
+    throw Object.assign(new Error("fixture_database_refused"), {
+      code: "E".repeat(40),
+    });
+  };
+  const pool = { on: () => pool, query: refused, connect: refused };
+  const app = createApp(
+    createProvider(fixtureConfig(), {
+      pool: pool as unknown as import("pg").Pool,
+    }),
+    assets,
+  );
+  rmSync(assets, { recursive: true, force: true });
+  // Some bytes, then the stream fails: by default as a reset connection does.
+  const brokenOff = (
+    error: Error = Object.assign(new Error("aborted"), {
+      code: "ECONNRESET",
+    }),
+  ) =>
+    new ReadableStream<Uint8Array>({
+      start(controller) {
+        controller.enqueue(new TextEncoder().encode("email=person%40exa"));
+        controller.error(error);
+      },
+    });
+  const logged = spyOn(console, "error").mockImplementation(() => {});
+  try {
+    for (const [path, type, status] of [
+      ["/form/signin", "application/x-www-form-urlencoded", 503],
+      ["/api/auth/sign-in/email", "application/json", 400],
+    ] as const) {
+      const r = await app.request("https://auth.meetmilton.com" + path, {
+        method: "POST",
+        headers: {
+          origin: "https://auth.meetmilton.com",
+          "content-type": type,
+        },
+        body: brokenOff(),
+        duplex: "half",
+      } as RequestInit);
+      expect(r.status).toBe(status);
+    }
+    expect(logged.mock.calls).toEqual([]);
+    // A failure in the read that is not the client's is Milton's: logged.
+    const own = [
+      new RangeError("Array buffer allocation failed"),
+      Object.assign(new Error("internal"), { code: "ERR_INTERNAL_ASSERTION" }),
+      Object.assign(new Error("not enough memory"), { code: "ENOMEM" }),
+    ];
+    for (const error of own) {
+      const r = await app.request("https://auth.meetmilton.com/form/signin", {
+        method: "POST",
+        headers: {
+          origin: "https://auth.meetmilton.com",
+          "content-type": "application/x-www-form-urlencoded",
+        },
+        body: brokenOff(error),
+        duplex: "half",
+      } as RequestInit);
+      expect(r.status).toBe(503);
+    }
+    expect(logged.mock.calls).toEqual(
+      ["UNCLASSIFIED", "ERR_INTERNAL_ASSERTION", "ENOMEM"].map((code) => [
+        "auth_request",
+        JSON.stringify({ class: "Error", code, where: "/form/:action" }),
+      ]),
+    );
+    logged.mockClear();
+    // An API call the database fails, with the longest code safeError
+    // keeps: one physical line naming the step.
+    const sent = await app.request(
+      "https://auth.meetmilton.com/api/auth/sign-in/email",
+      {
+        method: "POST",
+        headers: {
+          origin: "https://auth.meetmilton.com",
+          "content-type": "application/json",
+        },
+        body: JSON.stringify({ email: "person@example.com", password: "x" }),
+      },
+    );
+    expect(sent.status).toBe(503);
+    expect(logged.mock.calls.map((call) => format(...call))).toEqual([
+      `auth_request {"class":"Error","code":"${"E".repeat(40)}","where":"rate_limit"}`,
+    ]);
+  } finally {
+    logged.mockRestore();
+  }
 });
 
 test("a refused password form stays on its page, keeping email and reset token, never the password", async () => {

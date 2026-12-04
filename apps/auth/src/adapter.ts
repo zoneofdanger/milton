@@ -34,6 +34,8 @@ export type RequestState = {
   credentials: Map<string, Credential>;
   /** This request's admissions of OAuth flows, by admission's inputs. */
   admissions: Map<string, Promise<void>>;
+  /** Set when a call to the admission service failed or was refused. */
+  admissionFailed?: boolean;
   subject?: string;
   noCredentialObserved?: string;
   originalRefresh?: OriginalToken;

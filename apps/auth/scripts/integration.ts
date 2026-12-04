@@ -37,6 +37,22 @@ import { AUTH_ORIGIN, ISSUER, safeError } from "../src/config.ts";
 
 const p = await disposable();
 const secret = () => randomBytes(32).toString("hex");
+/** The `where` of each auth_request line `run` logs (src/provider.ts); the
+ * rest of console.error passes through. */
+async function requestWheres<T>(run: () => Promise<T>) {
+  const wheres: unknown[] = [];
+  const original = console.error;
+  console.error = (...args: unknown[]) => {
+    if (args[0] === "auth_request")
+      wheres.push((JSON.parse(String(args[1])) as { where?: unknown }).where);
+    else original(...args);
+  };
+  try {
+    return { result: await run(), wheres };
+  } finally {
+    console.error = original;
+  }
+}
 // Direct handler calls come from one fixed client; network buckets key on it.
 const TEST_PEER = "127.0.0.1";
 const config = fixtureConfig();
@@ -1234,10 +1250,11 @@ try {
       });
     try {
       admitStatus = 503;
-      const refused = await counted(() =>
-        call("/oauth2/authorize?" + start().toString()),
+      const { result: refused, wheres } = await requestWheres(() =>
+        counted(() => call("/oauth2/authorize?" + start().toString())),
       );
       admitStatus = 204;
+      assert.deepEqual(wheres, ["admission"]);
       assert.equal(refused.response.status, 503);
       assert.equal(refused.response.headers.get("location"), null);
       // Refused at the app, before any binding, and never asked again.
@@ -3425,7 +3442,10 @@ try {
         await p.owner.query("select count(*)::int n from milton_guard.mail_job")
       ).rows[0].n;
       for (const [_label, path, address] of states("db-failure")) {
-        const r = await post(noNetwork.handler, path, address);
+        const { result: r, wheres } = await requestWheres(() =>
+          post(noNetwork.handler, path, address),
+        );
+        assert.deepEqual(wheres, ["mail_queue"]);
         assert.equal(r.status, 503);
         assert.deepEqual(await r.json(), {
           error: "retryable_dependency_failure",
@@ -3459,10 +3479,11 @@ try {
           },
         },
       });
-      assert.equal(
-        (await post(faulty.handler, "/request-password-reset", known)).status,
-        503,
+      const { result: r, wheres } = await requestWheres(() =>
+        post(faulty.handler, "/request-password-reset", known),
       );
+      assert.equal(r.status, 503);
+      assert.deepEqual(wheres, ["mail_capture"]);
     }
     const nativeContext = await noNetwork.provider.$context;
     const originalSend =

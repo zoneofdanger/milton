@@ -60,24 +60,80 @@ export async function bundleFixture(
         : delivery.stdout.includes("Dry run:"),
     );
   }
+  const startEnv = {
+    PATH: process.env.PATH,
+    NODE_ENV: "production",
+    NODE_EXTRA_CA_CERTS: caPath,
+    ...Object.fromEntries(
+      Object.entries(config).map(([k, v]) => [k, String(v)]),
+    ),
+    AUTH_DATABASE_URL: dsn.href,
+    AUTH_ADMISSION_URL: admission,
+    PORT: String(port),
+  };
   const child = spawn(
     process.execPath,
     [new URL("../dist/cloud-run.js", import.meta.url).pathname],
-    {
-      env: {
-        PATH: process.env.PATH,
-        NODE_ENV: "production",
-        NODE_EXTRA_CA_CERTS: caPath,
-        ...Object.fromEntries(
-          Object.entries(config).map(([k, v]) => [k, String(v)]),
-        ),
-        AUTH_DATABASE_URL: dsn.href,
-        AUTH_ADMISSION_URL: admission,
-        PORT: String(port),
-      },
-      stdio: ["ignore", "pipe", "pipe"],
-    },
+    { env: startEnv, stdio: ["ignore", "pipe", "pipe"] },
   );
+  // Another start of the bundle, which must refuse with one startup line
+  // (src/cloud-run.ts) and exit 1, printing no role, password, host or port.
+  const refused = async (
+    env: Record<string, string>,
+    reason: string,
+    planted: string[] = [],
+  ) => {
+    const again = spawn(
+      process.execPath,
+      [new URL("../dist/cloud-run.js", import.meta.url).pathname],
+      { env: { ...startEnv, ...env }, stdio: ["ignore", "pipe", "pipe"] },
+    );
+    const started = Date.now();
+    let printed = "";
+    again.stdout.on("data", (part) => (printed += String(part)));
+    again.stderr.on("data", (part) => (printed += String(part)));
+    const exit = await new Promise<number | null>((resolve, reject) => {
+      const timer = setTimeout(() => {
+        again.kill("SIGKILL");
+        reject(new Error("bundle_refusal_timeout"));
+      }, 10000);
+      again.once("exit", (code) => {
+        clearTimeout(timer);
+        resolve(code);
+      });
+    });
+    assert.equal(exit, 1, reason);
+    // Exits promptly: nothing the refused start opened keeps it alive.
+    assert(Date.now() - started < 5000, `${reason}: exit took over 5 s`);
+    let line: Record<string, unknown> = {};
+    try {
+      line = JSON.parse(printed.trim()) as Record<string, unknown>;
+    } catch {
+      // Not printed: a dump may hold the disposable login.
+      assert.fail(`${reason}: not one JSON line`);
+    }
+    assert.deepEqual(
+      { ...line, code: undefined },
+      {
+        event: "unexpected_error",
+        where: "startup",
+        reason,
+        class: "Error",
+        code: undefined,
+      },
+      printed,
+    );
+    for (const value of [
+      database.user!,
+      String(database.password),
+      "127.0.0.1",
+      String(database.port),
+      String(port),
+      ...planted,
+    ])
+      assert(!printed.includes(value), reason);
+    return line.code as string;
+  };
   let output = "";
   child.stdout.on("data", (part) => {
     output += String(part);
@@ -124,6 +180,25 @@ export async function bundleFixture(
     assert(ready, "compiled bundle must start and serve canonical health");
     assert(!output.includes("SERVER_ERROR"));
     assert(!output.includes("ZodLazy"));
+    // A wrong password is refused by PostgreSQL (28P01) and not retried.
+    const wrong = new URL(dsn.href);
+    wrong.password = "fictional-wrong-password";
+    assert.equal(
+      await refused({ AUTH_DATABASE_URL: wrong.href }, "runtime_role", [
+        wrong.password,
+      ]),
+      "28P01",
+    );
+    // No password: SCRAM fails in the driver mid-handshake, which leaves that
+    // connection's socket open; the refusal still exits.
+    const nopassword = new URL(dsn.href);
+    nopassword.password = "";
+    assert.equal(
+      await refused({ AUTH_DATABASE_URL: nopassword.href }, "runtime_role"),
+      "UNCLASSIFIED",
+    );
+    // The port the first bundle holds: refused once listening fails.
+    assert.equal(await refused({}, "listen"), "EADDRINUSE");
   } finally {
     child.kill("SIGTERM");
     if (child.exitCode === null)

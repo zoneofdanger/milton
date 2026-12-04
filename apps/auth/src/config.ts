@@ -85,6 +85,13 @@ export function readConfig(env: NodeJS.ProcessEnv): Config {
     throw refusal("AUTH_SECRETS_NOT_DISTINCT", "auth_secrets_must_be_distinct");
   return r.data;
 }
+/** Prints one log line: the event's name, then its fields as JSON. One
+ * physical line however long the values (console.error would inspect an
+ * object across several, each its own Cloud Logging entry), and plain text as
+ * before, not a structured entry, so its severity is unchanged. */
+export const logLine = (name: string, fields: object) =>
+  console.error(name, JSON.stringify(fields));
+
 export function safeError(error: unknown) {
   const e = error instanceof Error ? error : null;
   const code =

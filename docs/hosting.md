@@ -83,10 +83,29 @@ are in [server/README.md](../server/README.md).
   environment directly.
 - Startup fails on bad URLs, a missing or short app client or eligibility secret (admit:
   a missing or short admission or eligibility secret or a bad issuer), a bad support
-  email, a bad port, or an unknown service name.
+  email, a bad port, an unknown service name, a missing or malformed `DATABASE_URL`, or
+  a port already in use. The `DATABASE_URL` check is syntax only, the one each
+  connection makes: a `postgres:` or `postgresql:` URL with a host, the `milton`
+  database and a TLS `sslmode`. Startup does not connect, so a wrong password, a closed
+  port or a host that does not resolve still starts, and answers 503 to each request
+  that needs the database.
 - Auth startup checks its runtime role before listening; connection failures retry with
   backoff for about 15 seconds, while a role refusal fails at once. App and MCP startup
   do no database work.
+- A failed start, on any service, prints one line and exits 1 once the line is written
+  (auth first closes its database pool, waiting at most 1 s). A line that cannot be
+  written (stderr a full pipe nobody reads) does not hold the exit: it comes after 2 s
+  (auth: 3 s). SIGTERM during that wait keeps exit 1:
+  `{"event":"unexpected_error","where":"startup","reason":…,"class":…,"code":…}`.
+  `reason` names the check that refused: `environment`, `port`, `service`,
+  `configuration`, `database_url` or `listen` (auth: `environment`, `configuration`,
+  `runtime_role`, `server` or `listen`). `code` is the error's own, when it has a safe
+  one: `env_file_unreadable` or `env_decrypt_failed` for the payload (auth: in
+  capitals), `configuration`, auth's refusal codes, or a PostgreSQL or system code such
+  as `28P01`, `ENOENT` or `EADDRINUSE`. Never a value, message, path, role, host or
+  port. Once listening, a server error on app, MCP or admit prints the same line with
+  `where: "listener"` and no reason, and exits 1; on auth it logs `auth_listener` and
+  serving goes on.
 - Plain HTTP is allowed only on loopback outside production.
 - The server listens on `0.0.0.0:$PORT`. On SIGTERM it stops accepting requests, closes
   the database pools after in-flight requests, and force-exits after 8 seconds.
@@ -113,6 +132,16 @@ are in [server/README.md](../server/README.md).
   page, and everything else gets a JSON 503. The admission service answers them with an
   empty 503.
 - Error logs hold only the location, class name and code, never messages or tokens.
+  Auth's `auth_request` and `auth_listener` lines print as one line of plain text, the
+  name then the fields as JSON: `auth_request {"class":…,"code":…,"where":…}`.
+  `auth_request` also names `where`: for an API call the step that failed
+  (`rate_limit`, `userinfo`, `native`, `admission`, `mail_capture`, `mail_queue` or
+  `response`); for a page or form, its route pattern (`/security`, `/form/:action`).
+  Only Milton's own failures log. The three a client causes while sending a form body
+  (a connection reset or cut short, a body over the limit, bytes not UTF-8) log
+  nothing; any other failure while reading it does. An API call answers any failure
+  reading its body with 400 and no line. Nor do a destination refused as unsafe or a
+  session lookup auth refused or has already logged.
 - The client address for per-network limits comes from `packages/forwarded-client`: the
   second-to-last `X-Forwarded-For` entry Google's load balancer appends, never the first.
 

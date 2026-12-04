@@ -836,7 +836,7 @@ test("the account menu offers the way to pay on every signed-in page, and the no
     const ending = await read();
     expect(ending.menu).toEqual(["checkout", "Add a card"]);
     expect(ending.note).toContain("7 days left in your Milton trial");
-    expect(ending.note).toContain("Unless you&#39;ve already added a card");
+    expect(ending.note).toContain("Unless you’ve already added a card");
     expect(ending.note).toContain('action="/billing/checkout"');
     expect(ending.note).toContain(">Add a card</button>");
     await set("trialing", "2 hours");

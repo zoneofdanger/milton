@@ -118,8 +118,10 @@ export const assistants = async (ctx: PageContext): Promise<Response> => {
         <ul class="assistant-list">
           {listed.map((c) => (
             <li>
-              <p dir="auto">
-                <strong>{clientHost(c.client_id) || c.client_id}</strong>
+              <p>
+                <strong>
+                  <bdi>{clientHost(c.client_id) || c.client_id}</bdi>
+                </strong>
               </p>
               <p>{accessSummary(c)}</p>
               <form method="post" action="/assistants/disconnect">

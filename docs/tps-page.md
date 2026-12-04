@@ -29,11 +29,11 @@ What each change does to memos and their tweaks is in [memos](memos.md) and
   The full JetBrains Mono master loads only for other characters, and the theme uses
   `font-display: optional` to avoid a late font swap.
 - The person's text takes its own direction, so Arabic or Hebrew lays out right to
-  left: a block holding one of their values (a summary, audience, purpose, key or AI
-  name) has `dir="auto"`; a memo's request, first draft and final are a `pre` with
-  `dir="auto"`, which the browser gives `unicode-bidi: plaintext`, so each line takes
-  its own direction; and a value inline beside app text or a separator (a kind, a
-  change's side, "You asked:", a key name beside its details) is in `<bdi>`.
+  left. A summary is a paragraph with `dir="auto"`, so it takes its own direction and
+  alignment; a memo's request, first draft and final are a `pre` with `dir="auto"`,
+  which the browser gives `unicode-bidi: plaintext`, so each line takes its own. A short
+  value (a kind, an audience or purpose, a key or AI name, a change's side, "You
+  asked:") is in `<bdi>`, so it stays under its label or beside its app text.
 - A page route that fails shows "Unable to continue" at the error's status, with a link
   back where one applies. An unknown error there reads as a 503 and is logged.
 - Each view makes one structured read; a failed read fails the page, with no plain-text

@@ -978,7 +978,7 @@ test("connection keys: create shows the key once, the list never shows secrets, 
     ])
       expect(listed).not.toContain(secret);
     expect(listed).toContain(
-      '<p dir="auto"><strong>Nightly &lt;job&gt;</strong></p>',
+      "<p><strong><bdi>Nightly &lt;job&gt;</bdi></strong></p>",
     );
     expect(listed).toContain("Read only · Created");
     expect(listed).toContain("Read and write · Created");
@@ -1490,7 +1490,7 @@ test("disconnect ends only a listed connection: another one is refused and start
       sql`INSERT INTO milton_guard.fixture_connection(reference,subject,client_id,scopes) VALUES('listed-ref','account','https://assistant.example/client','["milton:read","milton:write"]'),('elsewhere-ref','another-person','https://elsewhere.example/client','["milton:read"]')`,
     );
     const page = await listing();
-    expect(page).toContain("<strong>assistant.example</strong>");
+    expect(page).toContain("<strong><bdi>assistant.example</bdi></strong>");
     expect(page).toContain('name="connection" value="listed-ref"');
     expect(page).not.toContain("elsewhere");
     const operation = operationIn(page);
@@ -1560,7 +1560,9 @@ test("Connected AIs shows one row per client with its access per device, and its
         ('c1','account','https://solo.example/client','["milton:read","milton:write"]')`,
     );
     const page = await (await send("/assistants")).text();
-    expect(page.match(/<strong>claude\.example<\/strong>/g)).toHaveLength(1);
+    expect(
+      page.match(/<strong><bdi>claude\.example<\/bdi><\/strong>/g),
+    ).toHaveLength(1);
     expect(page).toContain(
       "<p>Read and write on 2 devices · Read only on 1 device</p>",
     );
@@ -1568,7 +1570,7 @@ test("Connected AIs shows one row per client with its access per device, and its
     expect(page).toContain("<p>Read and write</p>");
     expect(page.match(/name="connection"/g)).toHaveLength(3);
     const row =
-      /<li><p dir="auto"><strong>claude\.example<\/strong>[\s\S]*?<\/li>/.exec(
+      /<li><p><strong><bdi>claude\.example<\/bdi><\/strong>[\s\S]*?<\/li>/.exec(
         page,
       )![0];
     const connection = /name="connection" value="([^"]+)"/.exec(row)![1]!;
@@ -1868,8 +1870,8 @@ test("right-to-left writing takes its own direction: memo texts and summaries pe
       '<p class="memo-label">Email · <bdi>رفض مورّد</bdi></p>',
       "<dd><bdi>رفض مورّد</bdi></dd>",
       '<p dir="auto">رفض طلب اجتماع، بلطف.</p>',
-      '<dd dir="auto">مورّد</dd>',
-      '<dd dir="auto">رفض</dd>',
+      "<dd><bdi>مورّد</bdi></dd>",
+      "<dd><bdi>رفض</bdi></dd>",
       '<pre class="memo-text" dir="auto"><span>اكتب ردًا قصيرًا!</span></pre>',
       '<pre class="memo-text" dir="auto"><span>Hi Sara,\n\nشكرًا، لكن لا.\n\nسام</span></pre>',
     ])

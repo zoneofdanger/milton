@@ -591,13 +591,17 @@ function memoPage(ctx: MemoPageContext, m: FullMemo, notice?: Child) {
             {m.audience && (
               <div>
                 <dt>Audience</dt>
-                <dd dir="auto">{m.audience}</dd>
+                <dd>
+                  <bdi>{m.audience}</bdi>
+                </dd>
               </div>
             )}
             {m.purpose && (
               <div>
                 <dt>Purpose</dt>
-                <dd dir="auto">{m.purpose}</dd>
+                <dd>
+                  <bdi>{m.purpose}</bdi>
+                </dd>
               </div>
             )}
           </dl>

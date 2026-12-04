@@ -48,8 +48,10 @@ const keyItems = (keys: ConnectionKey[]) => (
   <ul class="assistant-list">
     {keys.map((key) => (
       <li>
-        <p dir="auto">
-          <strong>{key.name}</strong>
+        <p>
+          <strong>
+            <bdi>{key.name}</bdi>
+          </strong>
         </p>
         <p class="small-note">
           {access(key.scope)} · Created {when(key.createdAt)} ·{" "}

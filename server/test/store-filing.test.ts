@@ -633,6 +633,7 @@ test("the TPS read lists each memo with its tweaks and no retired data; TPS.md l
     expect(Object.keys(view).sort()).toEqual([
       "keep_memos",
       "memos",
+      "more_memos",
       "scoreboard",
     ]);
     const listed = view.memos.find((m) => m.id === drafted.memo!.memo_id)!;

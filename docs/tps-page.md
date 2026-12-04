@@ -29,6 +29,18 @@ What each change does to memos and their tweaks is in [memos](memos.md) and
   link content-versioned assets and preload Geist and the Latin JetBrains Mono subset.
   The full JetBrains Mono master loads only for other characters, and the theme uses
   `font-display: optional` to avoid a late font swap.
+- The person's text takes its own direction, so Arabic or Hebrew lays out right to
+  left. A summary is a paragraph with `dir="auto"`, so it takes its own direction and
+  alignment; a memo's request, first draft and final are a `pre` with `dir="auto"`,
+  which the browser gives `unicode-bidi: plaintext`, so each line takes its own. A short
+  value (a kind, an audience or purpose, a key or AI name, a change's side, "You
+  asked:") is in `<bdi>`, so it stays under its label or beside its app text.
+- Each value is isolated from its neighbours' direction. A value that itself holds
+  U+2069, which closes an isolate early, and then an embedding or override control can
+  still reorder the rest of its own line. Saves refuse those controls in a kind,
+  summary, audience and purpose ([memos](memos.md#bounds)), and the key form refuses
+  them in a key name ([accounts](accounts.md)), but a request, first draft and final are
+  stored as sent, so a change's side can carry them.
 - A page route that fails shows "Unable to continue" at the error's status, with a link
   back where one applies. An unknown error there reads as a 503 and is logged.
 - Each view makes one structured read; a failed read fails the page, with no plain-text
@@ -43,8 +55,9 @@ What each change does to memos and their tweaks is in [memos](memos.md) and
 ## The TPS page
 
 - It reads in one statement: the Keep memos switch, the newest 200 memos (older ones
-  stay in the export), each with its stored change rows, and the scoreboard
-  ([memos](memos.md)).
+  stay in the export), each with its stored change rows, whether there are more, and
+  the scoreboard ([memos](memos.md)). Its memo count reads "200+" and a note points to
+  TPS.md only when there are more than 200; exactly 200 reads "200".
 - Each listed memo shows its medium, kind, time and summary; "You asked:" with its
   request's first line cut to 120 characters; one line with its AI and tier; and its
   tweaks, every stored change row as its memo page lists them (a `too_large` memo says

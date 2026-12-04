@@ -79,8 +79,11 @@ function billingNote(
 }
 
 // A child span prevents HTML's pre parser from swallowing a leading newline.
+// dir="auto" on a pre makes each line take its own direction (the browser's
+// pre[dir=auto] { unicode-bidi: plaintext }), so a final mixing English and
+// Arabic or Hebrew lines lays out each line by its own text.
 const plain = (text: string) => (
-  <pre class="memo-text">
+  <pre class="memo-text" dir="auto">
     <span>{text}</span>
   </pre>
 );
@@ -183,6 +186,19 @@ const TIER = {
 /** "Email · vendor decline": the row's medium and kind. */
 const memoLabel = (m: TpsMemo) =>
   [MEDIUM[m.medium], m.kind].filter(Boolean).join(" · ");
+/** memoLabel shown on a page: the kind isolated, so a right-to-left kind
+ * leaves the separator where it is. */
+const shownLabel = (m: TpsMemo) => (
+  <>
+    {MEDIUM[m.medium]}
+    {m.kind && (
+      <>
+        {" · "}
+        <bdi>{m.kind}</bdi>
+      </>
+    )}
+  </>
+);
 /** Which AI saved it: the host of a connected AI's client, a connection key,
  * or a neutral label when neither is known. */
 const clientLabel = (client: TpsMemo["client"]) =>
@@ -194,7 +210,7 @@ const askedLine = (m: TpsMemo) =>
   m.asked !== undefined && (
     <p class="memo-tweaks">
       <span class="tweak-label">You asked:</span>{" "}
-      <span class="typed">{m.asked}</span>
+      <bdi class="typed">{m.asked}</bdi>
     </p>
   );
 
@@ -248,10 +264,9 @@ type SheetView = {
  * memos newest first, each with its tweaks. */
 function sheet({ view, email, date, comment, csrf, notices }: SheetView) {
   const empty = view.memos.length === 0;
-  const listed =
-    view.memos.length >= LISTED_MEMOS
-      ? `${LISTED_MEMOS}+`
-      : String(view.memos.length);
+  const listed = view.more_memos
+    ? `${LISTED_MEMOS}+`
+    : String(view.memos.length);
   return (
     <article class="sheet tps-form" aria-label="TPS report">
       <header class="form-title">
@@ -332,10 +347,12 @@ function sheet({ view, email, date, comment, csrf, notices }: SheetView) {
             {view.memos.map((m) => (
               <li class="memo-row">
                 <p class="memo-head">
-                  <span class="memo-label">{memoLabel(m)}</span>
+                  <span class="memo-label">{shownLabel(m)}</span>
                   <span class="report-counts">{when(m.at)}</span>
                 </p>
-                <p class="typed">{m.summary}</p>
+                <p class="typed" dir="auto">
+                  {m.summary}
+                </p>
                 {askedLine(m)}
                 <p class="report-counts">
                   {[clientLabel(m.client), TIER[m.tier]].join(" · ")}
@@ -349,7 +366,7 @@ function sheet({ view, email, date, comment, csrf, notices }: SheetView) {
             ))}
           </ol>
         )}
-        {view.memos.length >= LISTED_MEMOS && (
+        {view.more_memos && (
           <p class="small-note">
             This page lists your newest {LISTED_MEMOS} memos.{" "}
             <a href="/download">TPS.md</a> has every final.
@@ -434,9 +451,14 @@ const notFound = (ctx: MemoPageContext, message: string) =>
     { ...chrome(ctx), wide: true },
   );
 
-/** One side of a change, verbatim; "…" where it was cut at 300 characters. */
+/** One side of a change, verbatim; "…" where it was cut at 300 characters.
+ * Each quoted side is a <bdi>, isolated from its neighbours' direction, so a
+ * right-to-left side keeps its own punctuation and the two sides stay in
+ * before → after order. A side that itself holds U+2069 and then an
+ * embedding or override control closes that isolate early and can still
+ * reorder the rest of its line (docs/tps-page.md). */
 const side = (text: string, c: TpsChange) => (
-  <span class="typed">{`“${text}${c.truncated && Array.from(text).length >= 300 ? "…" : ""}”`}</span>
+  <bdi class="typed">{`“${text}${c.truncated && Array.from(text).length >= 300 ? "…" : ""}”`}</bdi>
 );
 /** One spot code found, unlabelled: before → after, or added or cut when a
  * side is empty; a Markdown-only spot says "formatting", and a cut side says
@@ -535,7 +557,7 @@ function whatChanged(m: FullMemo) {
 function memoPage(ctx: MemoPageContext, m: FullMemo, notice?: Child) {
   const facts: [string, Child][] = [
     ["Medium", MEDIUM[m.medium]],
-    ...(m.kind ? [["Kind", m.kind] as [string, Child]] : []),
+    ...(m.kind ? [["Kind", <bdi>{m.kind}</bdi>] as [string, Child]] : []),
     ["Date", when(m.at)],
     ["From", clientLabel(m.client)],
     [
@@ -555,7 +577,7 @@ function memoPage(ctx: MemoPageContext, m: FullMemo, notice?: Child) {
     "Memo",
     <>
       {backLink}
-      <p class="memo-label">{memoLabel(m)}</p>
+      <p class="memo-label">{shownLabel(m)}</p>
       <dl class="memo-facts">
         {facts.map(([label, value]) => (
           <div>
@@ -566,19 +588,23 @@ function memoPage(ctx: MemoPageContext, m: FullMemo, notice?: Child) {
       </dl>
       <section aria-labelledby="memo-context">
         <h2 id="memo-context">Context</h2>
-        <p>{m.summary}</p>
+        <p dir="auto">{m.summary}</p>
         {(m.audience || m.purpose) && (
           <dl class="memo-facts">
             {m.audience && (
               <div>
                 <dt>Audience</dt>
-                <dd>{m.audience}</dd>
+                <dd>
+                  <bdi>{m.audience}</bdi>
+                </dd>
               </div>
             )}
             {m.purpose && (
               <div>
                 <dt>Purpose</dt>
-                <dd>{m.purpose}</dd>
+                <dd>
+                  <bdi>{m.purpose}</bdi>
+                </dd>
               </div>
             )}
           </dl>

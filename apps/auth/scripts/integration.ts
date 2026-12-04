@@ -70,7 +70,17 @@ const boundaries = {
     }
     throw new Error("external_network_refused");
   },
+  // Client metadata documents served by fictional AIs, by URL; every fetch
+  // is recorded.
+  clientDocument: async (url: RequestInfo | URL) => {
+    documentFetches.push(String(url));
+    const document = clientDocuments.get(String(url));
+    if (!document) throw new Error("external_network_refused");
+    return Response.json(document);
+  },
 };
+const clientDocuments = new Map<string, Record<string, unknown>>();
+const documentFetches: string[] = [];
 const pools: pg.Pool[] = [];
 let groups = 0;
 const group = (name: string) => {
@@ -1473,6 +1483,84 @@ try {
   }
   group(
     "UserInfo refuses a JWT (with or without sid) or opaque token at once after a disconnect or a begun deletion",
+  );
+  // An AI whose client ID is its metadata document's https URL connects as
+  // it does in production: authorize, consent, a code exchange with no
+  // secret, then UserInfo. The document is fetched once.
+  const documentClient = async (name: string) => {
+    const id = `https://documents.example.invalid/${name}.json`;
+    clientDocuments.set(id, {
+      client_id: id,
+      client_name: "Fictional document assistant " + name,
+      redirect_uris: ["https://documents.example.invalid/callback"],
+      token_endpoint_auth_method: "none",
+      grant_types: ["authorization_code", "refresh_token"],
+      response_types: ["code"],
+    });
+    return id;
+  };
+  const documentAuthorize = async (id: string) => {
+    const verifier = secret();
+    const q = new URLSearchParams({
+      client_id: id,
+      redirect_uri: "https://documents.example.invalid/callback",
+      response_type: "code",
+      scope: "openid offline_access milton:read",
+      code_challenge: createHash("sha256").update(verifier).digest("base64url"),
+      code_challenge_method: "S256",
+      state: secret(),
+      resource: "https://mcp.meetmilton.com/mcp",
+    });
+    const r = await call("/oauth2/authorize?" + q.toString());
+    return { r, q, verifier };
+  };
+  {
+    await p.owner.query(
+      'delete from milton_auth."rateLimit"; delete from milton_guard.rate_bucket',
+    );
+    const id = await documentClient("honest");
+    const { r, q, verifier } = await documentAuthorize(id);
+    const target = new URL(r.headers.get("location")!, AUTH_ORIGIN);
+    assert.equal(target.pathname, "/consent");
+    const chosen = await call("/oauth2/consent", {
+      accept: true,
+      scope: q.get("scope"),
+      oauth_query: target.searchParams.toString(),
+    });
+    assert.equal(chosen.status, 200);
+    const code = new URL(
+      ((await chosen.json()) as { url: string }).url,
+    ).searchParams.get("code");
+    assert(code);
+    const exchanged = await service.handler(
+      new Request(ISSUER + "/oauth2/token", {
+        method: "POST",
+        headers: { "content-type": "application/x-www-form-urlencoded" },
+        body: new URLSearchParams({
+          grant_type: "authorization_code",
+          code,
+          code_verifier: verifier,
+          redirect_uri: q.get("redirect_uri")!,
+          client_id: id,
+          resource: q.get("resource")!,
+        }),
+      }),
+      TEST_PEER,
+    );
+    assert.equal(exchanged.status, 200);
+    const tokens = (await exchanged.json()) as { access_token: string };
+    assert.equal(decodeJwt(tokens.access_token).azp, id);
+    const read = await call("/oauth2/userinfo", undefined, {
+      authorization: "Bearer " + tokens.access_token,
+    });
+    assert.equal(read.status, 200);
+    assert.deepEqual(
+      documentFetches.filter((u) => u === id),
+      [id],
+    );
+  }
+  group(
+    "a client metadata document client authorizes, exchanges its code without a secret and reads UserInfo; its document is fetched once",
   );
   // Native 009: one client ID on several machines. A consent keeps the
   // client's other active approvals and its pending ones; past 10 active, it

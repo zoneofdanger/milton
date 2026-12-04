@@ -53,6 +53,9 @@ export type Boundaries = {
   beforeMailStash?: (state: RequestState) => void;
   /** Whether DNS says a domain takes mail; real DNS (mailDomain) by default. */
   mailDomain?: (domain: string) => Promise<MailDomain>;
+  /** Fetches a client metadata document; the pinned public-address
+   * transport (fetchClientMetadataResource) by default. */
+  clientDocument?: typeof fetchClientMetadataResource;
 };
 /** Any https client metadata URL on a DNS name. The plugin also refuses
  * private hosts, and fetchClientMetadataResource pins public addresses. */
@@ -663,7 +666,8 @@ export function createProvider(
         },
       }),
       cimd({
-        fetchClientMetadataResource,
+        fetchClientMetadataResource:
+          options.boundaries?.clientDocument ?? fetchClientMetadataResource,
         originBoundFields: ["post_logout_redirect_uris"],
         metadataProfile: "mcp-2026-07-28",
         isMetadataDocumentUrlAllowed: metadataDocumentUrlAllowed,

@@ -828,11 +828,15 @@ test("account deletion removes every tenant row, waits for an in-flight save and
       ]),
     ).rejects.toThrow("user_id_is_immutable");
     expect((await kept.store.readReport(vendorIntent)).memos).toBe(1);
-    // Re-signup with the same fingerprint: a fresh, empty account already
-    // marked canceled, so assistant reads pause; a never-deleted identity's
-    // row still waits for its trial.
-    await resolveIdentityAccount(local.env, neon("leaving"), print("leaving"));
-    const again = await lookupIdentityAccount(local.env, neon("leaving"));
+    // Re-signup (a new native user, so a new subject) with the same
+    // fingerprint: a fresh, empty account already marked canceled, so assistant
+    // reads pause; a never-deleted identity's row still waits for its trial.
+    await resolveIdentityAccount(
+      local.env,
+      neon("leaving-again"),
+      print("leaving"),
+    );
+    const again = await lookupIdentityAccount(local.env, neon("leaving-again"));
     expect(again.userId).not.toBe(gone.auth.userId);
     const fresh = await personStoreForCurrentRequest(local.env, again);
     expect(await fresh.read()).toMatchObject({ memos: [] });
@@ -877,12 +881,16 @@ test("account deletion removes every tenant row, waits for an in-flight save and
       ).status,
     ).toBe("early_access");
     // Re-signup while trials are off: no effect until trials are enabled.
-    await eraseAccount(local.db, neon("leaving"));
+    await eraseAccount(local.db, neon("leaving-again"));
     await local.pg.exec("UPDATE store_config SET trials_enabled=false");
-    await resolveIdentityAccount(local.env, neon("leaving"), print("leaving"));
+    await resolveIdentityAccount(
+      local.env,
+      neon("leaving-third"),
+      print("leaving"),
+    );
     const third = await personStoreForCurrentRequest(
       local.env,
-      await lookupIdentityAccount(local.env, neon("leaving")),
+      await lookupIdentityAccount(local.env, neon("leaving-third")),
     );
     expect((await third.trialStatus()).status).toBe("early_access");
     await local.pg.exec("UPDATE store_config SET trials_enabled=true");

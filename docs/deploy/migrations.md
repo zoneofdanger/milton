@@ -111,10 +111,13 @@ pending migration in one transaction, so the scan would still run under the add'
   from owner file 007) in one direct-TLS query. It prints only `ok` or `fail`; a driver
   failure adds the usual one-line error log (class and code, never the URL) on stderr. Run
   it through a service payload, from the repository checkout (`<dir>` is a private temporary
-  directory holding the encrypted payload, `DOTENV_PRIVATE_KEY` exported):
+  directory holding the encrypted payload, that payload's `DOTENV_PRIVATE_KEY` exported).
+  Set `MILTON_SERVICE` on the command, as Cloud Run sets it on each service; without it the
+  audit prints `fail`. Once per service, each with its own payload and key:
 
   ```sh
-  dotenvx run -f <dir>/app-next.env -- bun --no-env-file server/scripts/check-runtime-role.ts
+  MILTON_SERVICE=app dotenvx run -f <dir>/app-next.env -- bun --no-env-file server/scripts/check-runtime-role.ts
+  MILTON_SERVICE=mcp dotenvx run -f <dir>/mcp-next.env -- bun --no-env-file server/scripts/check-runtime-role.ts
   ```
 
   Admission uses the app's login, so its audit runs as the app's

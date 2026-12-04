@@ -44,6 +44,7 @@ const admissions: Record<string, unknown>[] = [];
 // The app's answer to each admission; a test sets 503 to refuse one, and
 // onAdmit runs inside the admitting request.
 let admitStatus = 204;
+let preserveStatus = 204;
 let onAdmit: ((subject: string) => void) | undefined;
 const mail: { to: string; url: string; kind: "reset" | "verify" }[] = [];
 // No real DNS: no-mail.example stands for a domain that takes no mail.
@@ -58,7 +59,7 @@ const boundaries = {
       String(input) ===
       config.AUTH_ADMISSION_URL + "/internal/auth/preserve-eligibility"
     )
-      return new Response(null, { status: 204 });
+      return new Response(null, { status: preserveStatus });
     if (String(input) === config.AUTH_ADMISSION_URL + "/internal/auth/admit") {
       const admission = JSON.parse(String(init?.body)) as Record<
         string,
@@ -781,6 +782,50 @@ try {
   assert.equal(renewed.g, originalFence.g);
   assert.equal(renewed.rolling, true);
   {
+    // An account holds at most 64 sessions: the 65th sign-in is refused.
+    const c = await p.owner.connect();
+    try {
+      await c.query("begin");
+      await c.query("select set_config('credential.locked',$1,true)", [
+        session.user.id,
+      ]);
+      await c.query(
+        `insert into milton_auth.session(id,"userId",token,"expiresAt","createdAt","updatedAt","miltonIdentityIncarnation","miltonSecurityGeneration")
+         select 'fictional-filler-'||n,u.id,md5(random()::text||n),now()+interval '1 hour',now(),now(),u."miltonIdentityIncarnation",u."miltonSecurityGeneration"
+         from generate_series(1,63) n cross join milton_auth."user" u where u.id=$1`,
+        [session.user.id],
+      );
+      await c.query("commit");
+    } finally {
+      c.release();
+    }
+    // From its own address, so the sign-in bucket the suite uses is untouched.
+    const refused = await service.handler(
+      new Request(ISSUER + "/sign-in/email", {
+        method: "POST",
+        headers: {
+          origin: AUTH_ORIGIN,
+          "content-type": "application/json",
+        },
+        body: JSON.stringify({ email, password }),
+      }),
+      "198.51.100.64",
+    );
+    assert.notEqual(refused.status, 200, "a 65th session");
+    const count = async () =>
+      (
+        await p.owner.query(
+          'select count(*)::int as n from milton_auth.session where "userId"=$1',
+          [session.user.id],
+        )
+      ).rows[0].n;
+    assert.equal(await count(), 64);
+    await p.owner.query(
+      "delete from milton_auth.session where id like 'fictional-filler-%'",
+    );
+    assert.equal(await count(), 1);
+  }
+  {
     // One address takes at most 10 attempts a minute, however many networks
     // ask: the 11th, from an eleventh network, is refused.
     const guessed: number[] = [];
@@ -805,6 +850,23 @@ try {
       );
     assert(guessed.slice(0, 10).every((s) => s !== 429));
     assert.equal(guessed[10], 429);
+  }
+  {
+    // A signed-in, verified person asking to resend to their own address gets
+    // the generic answer, not native's "already verified".
+    const resent = await service.handler(
+      new Request(ISSUER + "/send-verification-email", {
+        method: "POST",
+        headers: {
+          origin: AUTH_ORIGIN,
+          "content-type": "application/json",
+          cookie,
+        },
+        body: JSON.stringify({ email }),
+      }),
+      "198.51.100.65",
+    );
+    assert.equal(resent.status, 200);
   }
 
   group(
@@ -982,6 +1044,21 @@ try {
     )
   ).rows[0];
   assert(relinked);
+  // The app keeps the identity's trial history before native removes it; if
+  // it cannot, the unlink waits and the link stays.
+  preserveStatus = 503;
+  const unpreserved = await call("/unlink-account", { accountId: relinked.id });
+  preserveStatus = 204;
+  assert.equal(unpreserved.status, 503);
+  assert.equal(
+    (
+      await authPool.query(
+        `select count(*)::int as n from milton_auth.account where id=$1`,
+        [relinked.id],
+      )
+    ).rows[0].n,
+    1,
+  );
   assert.equal(
     (await call("/unlink-account", { accountId: relinked.id })).status,
     200,
@@ -3951,12 +4028,18 @@ try {
       TEST_PEER,
     );
     assert.equal(redemption.status, 200);
+    // deliverMail swallows a failed send as a retry, so count the attempts:
+    // a fenced message is never handed to the provider at all.
+    let fencedSends = 0;
     await worker(async () => {
+      fencedSends++;
       throw new Error("fenced_generation_must_not_send");
     });
     await worker(async () => {
+      fencedSends++;
       throw new Error("fenced_generation_must_not_send");
     });
+    assert.equal(fencedSends, 0);
     assert.equal(
       (
         await p.owner.query(

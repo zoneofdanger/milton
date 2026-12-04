@@ -557,8 +557,8 @@ function fullPipe(path: string) {
   };
 }
 // The bundle under Node with stderr a full pipe: never read (`after`
-// undefined), or read from `after` ms on. `signal` is sent once the refusal
-// has started its write, which a preload marks on stdout.
+// undefined), or read from `after` ms after the refusal starts its write
+// (which a preload marks on stdout). `signal` is sent at that mark.
 async function refusedOnFullPipe(
   env: Record<string, string>,
   { after, signal }: { after?: number; signal?: "SIGTERM" } = {},
@@ -583,15 +583,15 @@ process.stderr.write = (...args) => (writeSync(1, "writing\\n"), write(...args))
     const stop = setTimeout(() => child.kill("SIGKILL"), 15000);
     let exited = false;
     void child.exited.then(() => (exited = true));
-    if (signal) {
-      let marked = "";
-      for await (const part of child.stdout) {
-        marked += Buffer.from(part).toString();
-        if (marked.includes("writing")) break;
-      }
-      child.kill(signal);
-    }
+    let marks = "";
+    void (async () => {
+      for await (const part of child.stdout)
+        marks += Buffer.from(part).toString();
+    })();
+    while (!exited && !marks.includes("writing")) await Bun.sleep(5);
+    if (signal) child.kill(signal);
     if (after !== undefined) {
+      // Reading starts `after` ms once the write has met the full pipe.
       await Bun.sleep(after);
       while (!exited) {
         pipe.drain();
@@ -622,8 +622,8 @@ test("a refusal exits 1 when stderr is a full pipe nobody reads, and writes its 
       const never = await refusedOnFullPipe(env);
       expect(never.exit).toBe(1);
       expect(never.ms).toBeLessThan(8000);
-      // Read from 500 ms: the exit waits for the write, so the whole line
-      // arrives; an exit right after the write would lose it.
+      // Read from 500 ms after the write: the exit waits for it, so the whole
+      // line arrives; an exit right after the write would lose it.
       expect(await refusedOnFullPipe(env, { after: 500 })).toMatchObject({
         exit: 1,
         written: line + "\n",

@@ -1449,6 +1449,12 @@ test("scopes control discovery and direct calls; original binding revocation sur
       await fixture.token("alpha", "identity-only", "openid"),
     );
     expect(unscoped.status).toBe(403);
+    // The step-up challenge names what this action needs and, as a 401 does,
+    // where the sign-in metadata is.
+    const metadata = `resource_metadata="${origin}/.well-known/oauth-protected-resource/mcp"`;
+    expect(unscoped.headers.get("WWW-Authenticate")).toBe(
+      `Bearer error="insufficient_scope", scope="milton:read", ${metadata}`,
+    );
     // A scope refusal names the permission the attempted action needed: a
     // read needs only read, so its next never asks for write.
     const needsRead = await unscoped.json();
@@ -1480,6 +1486,9 @@ test("scopes control discovery and direct calls; original binding revocation sur
       }),
     );
     expect(save.status).toBe(403);
+    expect(save.headers.get("WWW-Authenticate")).toBe(
+      `Bearer error="insufficient_scope", scope="milton:read milton:write", ${metadata}`,
+    );
     const needsWrite = await save.json();
     expect(needsWrite).toMatchObject({
       code: "insufficient_scope",
@@ -2128,6 +2137,9 @@ test("connection keys get exactly their scope's tools; revoked, expired, malform
     // A direct save with a read key is refused before the tools run.
     const refusedSave = await post("Bearer " + reader.key, save);
     expect(refusedSave.status).toBe(403);
+    expect(refusedSave.headers.get("WWW-Authenticate")).toBe(
+      `Bearer error="insufficient_scope", scope="milton:read milton:write", resource_metadata="${origin}/.well-known/oauth-protected-resource/mcp"`,
+    );
     expect((await refusedSave.json()).error).toBe("insufficient_scope");
     expect(await (await post("Bearer " + writer.key, save)).text()).toContain(
       '\\"status\\":\\"saved\\"',
@@ -2153,6 +2165,9 @@ test("connection keys get exactly their scope's tools; revoked, expired, malform
     });
     const invalid = await shape(await post("Bearer not.a.token", list));
     expect(invalid.status).toBe(401);
+    expect(invalid.challenge).toBe(
+      `Bearer resource_metadata="${origin}/.well-known/oauth-protected-resource/mcp", scope="milton:read milton:write", error="invalid_token"`,
+    );
     const expired = await keys.create({
       name: "Short",
       scope: "read",
@@ -2197,7 +2212,7 @@ test("connection keys get exactly their scope's tools; revoked, expired, malform
     const anonymous = await post(null, list);
     expect(anonymous.status).toBe(401);
     expect(anonymous.headers.get("WWW-Authenticate")).toBe(
-      `Bearer resource_metadata="${origin}/.well-known/oauth-protected-resource/mcp"`,
+      `Bearer resource_metadata="${origin}/.well-known/oauth-protected-resource/mcp", scope="milton:read milton:write"`,
     );
   } finally {
     await Promise.all(clients.map((c) => c.close()));
@@ -2462,10 +2477,12 @@ test("MCP refuses unsafe transports and oversized bodies before database access"
       );
       expect(queries).toBe(0);
       if (expected === 401) {
-        expect(reply.headers.get("WWW-Authenticate")).toContain(
-          "resource_metadata=",
+        // Without a token: the metadata, and the scopes scopes_supported
+        // lists, so a client asks for what it asked for before the challenge
+        // named them.
+        expect(reply.headers.get("WWW-Authenticate")).toBe(
+          'Bearer resource_metadata="https://mcp.meetmilton.com/.well-known/oauth-protected-resource/mcp", scope="milton:read milton:write"',
         );
-        expect(reply.headers.get("WWW-Authenticate")).not.toContain("scope=");
       }
     }
     // Over the bound, an authorized call is refused once, before parsing, auth,

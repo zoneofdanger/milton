@@ -41,6 +41,10 @@ export interface McpConfig extends StoreBindings {
   resource: string;
   appOrigin: string;
 }
+/** The scopes the protected-resource metadata lists, in its order. A 401
+ * challenge names the same set, so a client following the challenge asks for
+ * what it asked for when it fell back to scopes_supported. */
+export const MCP_SCOPES = ["milton:read", "milton:write"];
 const cors = {
   "Access-Control-Allow-Origin": "*",
   "Access-Control-Allow-Headers":
@@ -359,13 +363,14 @@ export function createMiltonHandler(
       );
       if (error instanceof AuthError || error instanceof StoreError) {
         const headers = new Headers();
+        const metadata = `resource_metadata="${new URL("/.well-known/oauth-protected-resource/mcp", config.resource).href}"`;
         if (error.status === 401) {
           const invalid = request.headers.has("Authorization")
             ? ', error="invalid_token"'
             : "";
           headers.set(
             "WWW-Authenticate",
-            `Bearer resource_metadata="${new URL("/.well-known/oauth-protected-resource/mcp", config.resource).href}"${invalid}`,
+            `Bearer ${metadata}, scope="${MCP_SCOPES.join(" ")}"${invalid}`,
           );
         }
         if (error.code === "server_busy") headers.set("Retry-After", "1");
@@ -374,7 +379,7 @@ export function createMiltonHandler(
         if (error.code === "insufficient_scope")
           headers.set(
             "WWW-Authenticate",
-            `Bearer error="insufficient_scope", scope="milton:read${pending === "create_memo" ? " milton:write" : ""}"`,
+            `Bearer error="insufficient_scope", scope="milton:read${pending === "create_memo" ? " milton:write" : ""}", ${metadata}`,
           );
         return withMcpCors(
           Response.json(

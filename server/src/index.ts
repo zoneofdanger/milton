@@ -3,6 +3,7 @@ import type { AdmitConfig, RuntimeConfig } from "./config";
 import {
   allowedHosts,
   createMiltonHandler,
+  MCP_SCOPES,
   withMcpCors,
   type McpConfig,
 } from "./handler";
@@ -132,7 +133,7 @@ function createHttpApp(
           resource: config.resource,
           authorization_servers: [config.issuer],
           bearer_methods_supported: ["header"],
-          scopes_supported: ["milton:read", "milton:write"],
+          scopes_supported: MCP_SCOPES,
         }),
         "GET, OPTIONS",
       );

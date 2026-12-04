@@ -55,8 +55,14 @@ call itself and the text AIs are served.
   account.
 - Both reads require `milton:read`; `create_memo` requires read and write, including
   direct calls. Read grants list one tool; write grants list two.
-- A bad token gets a 401 whose `WWW-Authenticate` points the client to the sign-in
-  metadata.
+- A missing or bad token gets a 401 whose `WWW-Authenticate` carries the sign-in
+  metadata (`resource_metadata`) and `scope="milton:read milton:write"`, the set and
+  order `scopes_supported` lists, so a client that follows the challenge asks for what
+  it asked for when the challenge named no scope; never `offline_access`, which the spec
+  keeps out of challenges. A bad token adds `error="invalid_token"`.
+- A scope refusal is a 403 whose challenge carries `error="insufficient_scope"`, the
+  scope the attempted action needs (`milton:read`, or `milton:read milton:write` for a
+  save) and the same `resource_metadata`, on both connection kinds.
 - Each request looks up the active writing account by exact verified issuer and subject
   (a key's lookup requires it too); MCP never provisions an account. That lookup is the
   request's account check, so the store is built without a query and `initialize`,

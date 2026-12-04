@@ -74,6 +74,14 @@ The app never handles passwords or native cookies.
   never a password. A reset refused for a dead token (`INVALID_TOKEN`), any 5xx
   (including "could not confirm the outcome") and every other form keep the separate
   try-again page.
+- Following the mailed verification link shows a page; the button verifies. The link
+  (`/api/auth/verify-email?token=…`, its shape unchanged) only renders that page, the same
+  for any token, carrying it in a hidden field: the token is not checked, spent or
+  logged, so the page can be fetched any number of times, and a link without exactly one
+  token gets the try-again page. The button POSTs to `/form/verify-email` (same-origin
+  Origin required, as on every form), which asks native's verification with the token
+  and `/security` as the destination, so a live, dead, expired or used link lands where a
+  followed link always did. Neither signs in.
 - With both `AUTH_TURNSTILE_SITE_KEY` and `AUTH_TURNSTILE_SECRET_KEY` set (one alone
   fails startup), email sign-up needs a Cloudflare Turnstile token. Only `/signup` loads
   the widget, and only its CSP adds `https://challenges.cloudflare.com` to `script-src`

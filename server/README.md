@@ -147,7 +147,7 @@ bun --no-env-file test server/test
 ```
 
 The rehearsal builds actual server and native product modules with Bun, executes Node 26
-and creates its own PostgreSQL 18 cluster on 55623 with distinct TLS/SCRAM runtime
+and creates its own PostgreSQL 18 cluster on a free local port with distinct TLS/SCRAM runtime
 credentials. It checks the dispatched ports 20201 to 20204 too and refuses occupied
 ports. Set `PG_BIN` to PostgreSQL's bin directory where needed. It removes only its own
 cluster, TLS files and bundle. No external social, mail or Stripe calls occur. Protocol

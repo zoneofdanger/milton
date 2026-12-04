@@ -10,13 +10,12 @@ export async function disposable(
     import.meta.url,
   ),
 ) {
-  const port = 55543;
   const cluster = await startCluster({
-    port,
     prefix: "milton-auth-disposable-",
     portRefusal: "disposable_port_in_use",
     hba: "host all all 127.0.0.1/32 scram-sha-256\n",
   });
+  const port = cluster.port;
   const cert = cluster.cert;
   try {
     const admin = new pg.Pool({

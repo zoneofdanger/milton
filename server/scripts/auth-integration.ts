@@ -98,7 +98,6 @@ import {
 import { readSecrets, runE2E, type Line } from "./e2e";
 import { runE2E as runReleasedE2E } from "./e2e-released";
 
-const port = 55623;
 // The milton-admit service's deterministic run.app URL; never fetched here.
 const ADMIT_ORIGIN = "https://milton-admit-419545871671.us-east4.run.app";
 const sourceRoot = pathToFileURL(process.cwd() + "/");
@@ -106,11 +105,11 @@ for (const port of [20201, 20202, 20203, 20204])
   await assertPortFree(port, "owned_fixture_port_in_use");
 assert.match(process.version, /^v26\./);
 const cluster = await startCluster({
-  port,
   prefix: "milton-app-auth-",
   portRefusal: "owned_fixture_port_in_use",
   hba: "hostssl all all 127.0.0.1/32 scram-sha-256\n",
 });
+const port = cluster.port;
 const root = cluster.dir,
   cert = cluster.cert;
 const secret = () => randomBytes(32).toString("hex");

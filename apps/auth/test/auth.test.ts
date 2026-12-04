@@ -519,6 +519,7 @@ test("a refused password form stays on its page, keeping email and reset token, 
   });
   expect(spentStatus).toBe(400);
   expect(spent).toContain("<title>Please try again · Milton</title>");
+  expect(spent).toContain('<p role="alert" class="notice">');
   expect(spent).toContain('<a href="/forgot-password">Try again</a>');
   const [busyStatus, busy] = await post("reset", {
     token: "fictional-unknown",

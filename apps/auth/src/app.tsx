@@ -403,7 +403,7 @@ export function createApp(
               : "/security";
       return c.html(
         <Page title="Please try again">
-          <p role="alert">
+          <p role="alert" class="notice">
             {key === "captcha_unavailable"
               ? messages[key]
               : response.status === 503

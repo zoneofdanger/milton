@@ -441,7 +441,9 @@ export function createApp(
             ? "/login"
             : action === "reset"
               ? "/forgot-password"
-              : "/security";
+              : action === "verify-email"
+                ? "/verify"
+                : "/security";
       return tryAgain(
         c,
         key === "captcha_unavailable"

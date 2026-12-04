@@ -75,7 +75,8 @@ The app never handles passwords or native cookies.
   token gets the try-again page. The button POSTs to `/form/verify-email` (same-origin
   Origin required, as on every form), which asks native's verification with the token
   and `/security` as the destination, so a live, dead, expired or used link lands where a
-  followed link always did. Neither signs in.
+  followed link always did. A press refused for rate (429) or with an uncertain outcome
+  (503) gets the try-again page, its "Try again" leading to `/verify`. Neither signs in.
 - A 4xx refusal of the sign-up, sign-in, reset or change-password form re-renders that
   page (status 400, or 429 when rate-limited) with the message in a `role="alert"`
   paragraph, refilling the typed name, email, sign-in continuation and reset token but

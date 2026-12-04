@@ -572,6 +572,15 @@ test("a mailed verification link shows a page and changes nothing; only its same
     {
       handler: async (request: Request) => {
         asked.push(request);
+        // A spent network bucket, and an outage.
+        const token = new URL(request.url).searchParams.get("token");
+        if (token === "fictional-limited")
+          return Response.json({ error: "rate_limited" }, { status: 429 });
+        if (token === "fictional-outage")
+          return Response.json(
+            { error: "retryable_dependency_failure" },
+            { status: 503 },
+          );
         return new Response(null, {
           status: 302,
           headers: { location: "https://auth.meetmilton.com/security" },
@@ -675,6 +684,16 @@ test("a mailed verification link shows a page and changes nothing; only its same
     ["callbackURL", origin + "/security"],
   ]);
   expect([...asked[0]!.headers]).toEqual([]);
+  // Refused or uncertain, the page's "Try again" goes back to asking for a
+  // verification email, not to sign-in, which an unverified address cannot use.
+  for (const [token, status] of [
+    ["fictional-limited", 429],
+    ["fictional-outage", 503],
+  ] as const) {
+    const refused = await post({ origin }, { token });
+    expect(refused.status).toBe(status);
+    expect(await refused.text()).toContain('<a href="/verify">Try again</a>');
+  }
 });
 
 describe("OAuth profile refusals before database access", () => {

@@ -41,8 +41,9 @@ What each change does to memos and their tweaks is in [memos](memos.md) and
 ## The TPS page
 
 - It reads in one statement: the Keep memos switch, the newest 200 memos (older ones
-  stay in the export), each with its stored change rows, and the scoreboard
-  ([memos](memos.md)).
+  stay in the export), each with its stored change rows, whether there are more, and
+  the scoreboard ([memos](memos.md)). Its memo count reads "200+" and a note points to
+  TPS.md only when there are more than 200; exactly 200 reads "200".
 - Each listed memo shows its medium, kind, time and summary; "You asked:" with its
   request's first line cut to 120 characters; one line with its AI and tier; and its
   tweaks, every stored change row as its memo page lists them (a `too_large` memo says

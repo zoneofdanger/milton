@@ -1800,6 +1800,34 @@ test("the TPS page lists memos newest first, escaped, opens each only for its ow
   }
 }, 30000);
 
+test("the TPS page counts exactly 200 memos as 200, and only more as 200+", async () => {
+  const fixture = await memoPageFixture();
+  try {
+    const add = (from: number, to: number) =>
+      fixture.pg.query(
+        `INSERT INTO memos(user_id,id,medium,summary,first_draft_state,final,tier,client_json,request_id,created_at)
+         SELECT $1,gen_random_uuid(),'email','fictional note '||i,'none','Fictional final.','own','{}',gen_random_uuid(),
+           timestamptz '2026-01-01T00:00:00Z'+i*interval '1 hour'
+         FROM generate_series($2::int,$3::int) i`,
+        [fixture.userId, from, to],
+      );
+    await add(1, 200);
+    const exact = await (await fixture.send("/tps-report")).text();
+    expect(exact).toContain('<dd class="fill">200</dd>');
+    expect(exact).toContain('<span class="report-counts">200</span>');
+    expect(exact).not.toContain("200+");
+    expect(exact).not.toContain("This page lists your newest");
+    await add(201, 201);
+    const more = await (await fixture.send("/tps-report")).text();
+    expect(more).toContain('<dd class="fill">200+</dd>');
+    expect(more).toContain('<span class="report-counts">200+</span>');
+    expect(more).toContain("This page lists your newest 200 memos.");
+    expect(more.match(/class="memo-row"/g)).toHaveLength(200);
+  } finally {
+    await fixture.dispose();
+  }
+}, 30000);
+
 test("a memo page lists code's changes unlabelled and what the person asked, and Remove clears the request", async () => {
   const fixture = await memoPageFixture();
   try {

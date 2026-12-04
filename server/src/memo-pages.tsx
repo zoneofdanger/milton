@@ -248,10 +248,9 @@ type SheetView = {
  * memos newest first, each with its tweaks. */
 function sheet({ view, email, date, comment, csrf, notices }: SheetView) {
   const empty = view.memos.length === 0;
-  const listed =
-    view.memos.length >= LISTED_MEMOS
-      ? `${LISTED_MEMOS}+`
-      : String(view.memos.length);
+  const listed = view.more_memos
+    ? `${LISTED_MEMOS}+`
+    : String(view.memos.length);
   return (
     <article class="sheet tps-form" aria-label="TPS report">
       <header class="form-title">
@@ -349,7 +348,7 @@ function sheet({ view, email, date, comment, csrf, notices }: SheetView) {
             ))}
           </ol>
         )}
-        {view.memos.length >= LISTED_MEMOS && (
+        {view.more_memos && (
           <p class="small-note">
             This page lists your newest {LISTED_MEMOS} memos.{" "}
             <a href="/download">TPS.md</a> has every final.

@@ -41,7 +41,10 @@ export type TpsMemo = {
 };
 export type TpsView = {
   keep_memos: boolean;
+  /** The newest LISTED_MEMOS memos. */
   memos: TpsMemo[];
+  /** The account holds more memos than are listed. */
+  more_memos: boolean;
   scoreboard: Scoreboard[];
 };
 /** One stored change, code's own spot, as the memo page lists it
@@ -166,6 +169,7 @@ export function tpsStore(db: StoreDatabase, userId: string) {
           open: boolean;
           keep_memos: boolean;
           memos: MemoRow[];
+          more_memos: boolean;
           scored: {
             mode: "draft" | "edit";
             change: number;
@@ -177,6 +181,7 @@ export function tpsStore(db: StoreDatabase, userId: string) {
           (SELECT coalesce(json_agg(to_jsonb(r)-'created' ORDER BY r.created DESC,r.id),'[]'::json) FROM (
             SELECT ${memoColumns},m.created_at AS created FROM memos m LEFT JOIN memo_kinds k ON k.user_id=m.user_id AND k.id=m.kind_id
             WHERE m.user_id=${userId} ORDER BY m.created_at DESC,m.id LIMIT ${LISTED_MEMOS}) r) AS memos,
+          EXISTS(SELECT 1 FROM memos WHERE user_id=${userId} OFFSET ${LISTED_MEMOS}) AS more_memos,
           (SELECT coalesce(json_agg(json_build_object('mode',mode,'change',change,
             'untouched',final=first_draft,'at',created_at) ORDER BY created_at),'[]'::json)
             FROM memos WHERE user_id=${userId} AND first_draft_state='kept' AND change IS NOT NULL) AS scored`)
@@ -185,6 +190,7 @@ export function tpsStore(db: StoreDatabase, userId: string) {
       return {
         keep_memos: row.keep_memos,
         memos: row.memos.map(memo),
+        more_memos: row.more_memos,
         scoreboard: scoreboard(
           row.scored.map((s) => ({ ...s, at: new Date(s.at) })),
         ),

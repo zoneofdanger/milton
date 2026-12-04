@@ -503,6 +503,12 @@ main > nav + .tps-form {
 .memo-actions form {
   margin: 0;
 }
+/* Open memo is as tall a target as Forget beside it. */
+.memo-actions a {
+  display: inline-flex;
+  align-items: center;
+  min-height: var(--touch-target);
+}
 button.compact {
   min-height: var(--touch-target);
   padding: 0 var(--space-4);

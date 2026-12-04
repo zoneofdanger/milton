@@ -107,19 +107,25 @@ const TRIAL_CLAIMS = [
   /\bthe\s+(\d+)\s+days\b(?![’']?\s+before)/gi,
 ];
 const PRICES = /\$(\d+\.\d{2})(?!\d)/g;
+/** The server's own code, where text an AI relays, such as the
+ * subscription_required message, can state the price or trial too. */
+const SERVER_CODE = [":(glob)server/src/**/*.ts"];
 
 test("copy states the standing line, trial length and price that code uses", () => {
   expect(read("README.md")).toContain(STANDING_LINE);
   const wrong: string[] = [];
   let trials = 0;
   let prices = 0;
+  const scanned: string[] = [];
   for (const file of tracked(
     ":(glob)apps/site/src/pages/*.astro",
     ":(glob)server/src/*.tsx",
     ...AI_COPY,
     // The demo clip's closing card states the trial too.
     "apps/site/src/data/milton-demo.cast",
+    ...SERVER_CODE,
   )) {
+    scanned.push(file);
     const text = read(file);
     for (const claim of TRIAL_CLAIMS)
       for (const match of text.matchAll(claim)) {
@@ -137,6 +143,8 @@ test("copy states the standing line, trial length and price that code uses", () 
   // The patterns still find the claims they guard.
   expect(trials).toBeGreaterThan(5);
   expect(prices).toBeGreaterThan(5);
+  // The server's TypeScript is scanned, served text included.
+  expect(scanned).toContain("server/src/store/trials.ts");
 });
 
 /** Agent notes live in the ignored .agents folder, so a tracked link into its

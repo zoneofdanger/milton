@@ -124,6 +124,9 @@ checked-out commit itself, which would count no migration as new.
   `apps/site` or `packages/theme` (everything the site builds from) other than
   `apps/site/src/data/connect.ts` contains `mcp.meetmilton.com`, in any case
   ([site](site.md)).
+- The shared-facts check also reads the server's TypeScript (`server/src/**/*.ts`), where
+  text an AI relays, such as the `subscription_required` message, can state the price or
+  trial; that message builds its price from `facts.ts`.
 
 ## Theme
 

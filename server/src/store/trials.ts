@@ -1,4 +1,4 @@
-import { BILLING_EMAIL } from "@milton/theme/facts";
+import { BILLING_EMAIL, PRICE_USD } from "@milton/theme/facts";
 import { sql, type SQL } from "drizzle-orm";
 import type { StoreSession } from "./database";
 import { StoreError } from "./errors";
@@ -94,7 +94,7 @@ export async function trialStatus(
 export function subscriptionRequired(appOrigin?: string) {
   return new StoreError(
     "subscription_required",
-    `Milton is paused until you subscribe for $5.01/month. Your memos stay available to view and download. Billing questions: ${BILLING_EMAIL}.` +
+    `Milton is paused until you subscribe for $${PRICE_USD}/month. Your memos stay available to view and download. Billing questions: ${BILLING_EMAIL}.` +
       (appOrigin ? ` Subscribe at ${appOrigin}/` : ""),
     402,
     { retryable: false },

@@ -278,7 +278,8 @@ secret is in the file you named.
 - New logins reclaim at most 16 expired flows or sessions each; admission correlations
   expire after 24 hours with bounded reclaim, while eligibility and key policy and
   original operation associations remain indefinitely for their stated purposes.
-- Forms require same origin, an ASCII CSRF token and unique fields; sign-in rotates CSRF.
+- Forms require same origin, an ASCII CSRF token and unique fields; sign-in and
+  creating a connection key rotate CSRF.
 - Browser logout removes local authority and navigates through fixed-client native RP
   logout with exact return and native confirmation, leaving offline AI grants
   independent. "Switch account" adds the one fixed logout `state` native echoes back, and
@@ -340,6 +341,9 @@ How MCP checks a key is in [mcp](mcp.md).
 - Creating a key takes a name (1 to 60 characters, one line), Read only (default) or Read
   and write, and 30, 90 (default) or 365 days or Never. It needs the form's CSRF and
   Origin checks and a sign-in within 5 minutes, since a key outlives the browser session.
+  A name it refuses (only spaces, or any control or format character, such as the
+  zero-width joiner inside many emoji) comes back on the form, as typed, with the access
+  and expiry chosen.
 - An account can have 20 active (unrevoked, unexpired) keys; creation takes the account
   lock so the cap holds.
 - Under that lock, creation asks native SQL that the session's snapshot is still current
@@ -349,7 +353,10 @@ How MCP checks a key is in [mcp](mcp.md).
   incarnation and security generation of the validated fresh session; no runtime can
   change that binding, and it is never moved to a newer generation.
 - The created key is shown once, with a Claude Code command, on a no-store page; only
-  its hash is stored.
+  its hash is stored. Creating a key rotates the CSRF token, so reloading that page,
+  which sends the same form again, is refused ("Reload the page before submitting this
+  form.") and makes no second key; forms in other open tabs need a reload too. Two
+  sends of one form that both arrive before the first response can still make two.
 - Revoking asks on a separate page with a plain form, revokes one key, and the key is
   refused from its next request; both look the key up by id and owning account,
   independent of the list.

@@ -345,9 +345,13 @@ export function createMiltonHandler(
       );
       // The SDK gets the parsed message and none of the bytes, so boundRequest
       // is the only size bound; a body that is not JSON, or not UTF-8, reaches
-      // it empty and gets its parse error.
+      // it empty and gets its parse error. Only POST gets here (the 405 comes
+      // first), and a GET or HEAD gets no body: Node, unlike Bun, refuses one.
       const result = await sdk.fetch(
-        new Request(bounded, { body: "" }),
+        new Request(
+          bounded,
+          ["GET", "HEAD"].includes(bounded.method) ? {} : { body: "" },
+        ),
         message === undefined ? undefined : { parsedBody: message },
       );
       if (result.status >= 400) recordFailure("protocol_error");

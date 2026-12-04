@@ -725,9 +725,19 @@ try {
     assert.deepEqual(metadata.introspection_endpoint_auth_methods_supported, [
       "client_secret_post",
     ]);
+    // A public client revokes its own refresh token with its client ID.
     assert.deepEqual(metadata.revocation_endpoint_auth_methods_supported, [
+      "none",
       "client_secret_basic",
       "client_secret_post",
+    ]);
+    // The wrapper refuses the claims parameter, and native refuses
+    // prompt=select_account; prompt=create lands on sign-in, not sign-up.
+    assert.equal(metadata.claims_parameter_supported, false);
+    assert.deepEqual(metadata.prompt_values_supported, [
+      "login",
+      "consent",
+      "none",
     ]);
     for (const key of [
       "dpop_signing_alg_values_supported",
@@ -2298,6 +2308,196 @@ try {
   );
   group(
     "native Basic client authentication keeps original caller/reference across refresh without body client_id",
+  );
+  // A dynamic registration that leaves out application_type, as MCP clients
+  // written before the 2026-07-28 revision do, is native when any redirect is
+  // loopback http or a private-use scheme (Better Auth's "infer"), and every
+  // redirect then meets native's rules. A sent application_type still decides.
+  {
+    await p.owner.query(
+      'delete from milton_auth."rateLimit"; delete from milton_guard.rate_bucket',
+    );
+    const mcp = "https://mcp.meetmilton.com/mcp";
+    const scope = "openid offline_access milton:read";
+    const register = (body: Record<string, unknown>) =>
+      call("/oauth2/register", {
+        client_name: "Fictional native assistant",
+        token_endpoint_auth_method: "none",
+        scope,
+        grant_types: ["authorization_code", "refresh_token"],
+        ...body,
+      });
+    const shapes: [string[], string][] = [
+      [["http://localhost/callback"], "http://localhost:49231/callback"],
+      [["http://127.0.0.1:33418/callback"], "http://127.0.0.1:50412/callback"],
+      [
+        ["cursor://anysphere.cursor-mcp/oauth/callback"],
+        "cursor://anysphere.cursor-mcp/oauth/callback",
+      ],
+      [
+        ["http://127.0.0.1:33418", "https://vscode.dev/redirect"],
+        "http://127.0.0.1:61007",
+      ],
+    ];
+    for (const [redirect_uris, redirect_uri] of shapes) {
+      const r = await register({ redirect_uris });
+      assert.equal(r.status, 201, redirect_uris.join(" "));
+      const registered = (await r.json()) as {
+        client_id: string;
+        application_type?: string;
+      };
+      assert.equal(registered.application_type, "native");
+      // Authorize with PKCE on a loopback port chosen now, consent, then
+      // exchange the code as a public client: client_id and verifier only.
+      const verifier = secret();
+      const q = new URLSearchParams({
+        client_id: registered.client_id,
+        redirect_uri,
+        response_type: "code",
+        scope,
+        code_challenge: createHash("sha256")
+          .update(verifier)
+          .digest("base64url"),
+        code_challenge_method: "S256",
+        state: secret(),
+        resource: mcp,
+      });
+      const started = await call("/oauth2/authorize?" + q.toString());
+      const consent = new URL(started.headers.get("location")!, AUTH_ORIGIN);
+      assert.equal(consent.pathname, "/consent", redirect_uri);
+      const chosen = await call("/oauth2/consent", {
+        accept: true,
+        scope,
+        oauth_query: consent.searchParams.toString(),
+      });
+      assert.equal(chosen.status, 200);
+      const back = new URL(((await chosen.json()) as { url: string }).url);
+      const bare = (u: string) => {
+        const url = new URL(u);
+        url.search = "";
+        return url.href;
+      };
+      assert.equal(bare(back.href), bare(redirect_uri));
+      const code = back.searchParams.get("code");
+      assert(code);
+      const exchanged = await service.handler(
+        new Request(ISSUER + "/oauth2/token", {
+          method: "POST",
+          headers: { "content-type": "application/x-www-form-urlencoded" },
+          body: new URLSearchParams({
+            grant_type: "authorization_code",
+            client_id: registered.client_id,
+            code,
+            code_verifier: verifier,
+            redirect_uri,
+            resource: mcp,
+          }),
+        }),
+        TEST_PEER,
+      );
+      assert.equal(exchanged.status, 200, redirect_uri);
+      const issued = (await exchanged.json()) as {
+        access_token: string;
+        refresh_token?: string;
+      };
+      assert.equal(
+        decodeJwt(issued.access_token).client_id,
+        registered.client_id,
+      );
+      assert(issued.refresh_token);
+      // Revocation takes the public client's ID alone.
+      const revoke = await service.handler(
+        new Request(ISSUER + "/oauth2/revoke", {
+          method: "POST",
+          headers: { "content-type": "application/x-www-form-urlencoded" },
+          body: new URLSearchParams({
+            client_id: registered.client_id,
+            token: issued.refresh_token,
+            token_type_hint: "refresh_token",
+          }),
+        }),
+        TEST_PEER,
+      );
+      assert.equal(revoke.status, 200);
+      const refreshed = await service.handler(
+        new Request(ISSUER + "/oauth2/token", {
+          method: "POST",
+          headers: { "content-type": "application/x-www-form-urlencoded" },
+          body: new URLSearchParams({
+            grant_type: "refresh_token",
+            client_id: registered.client_id,
+            refresh_token: issued.refresh_token,
+            resource: mcp,
+          }),
+        }),
+        TEST_PEER,
+      );
+      assert.equal(refreshed.status, 400);
+    }
+    // Refused as today: dangerous or non-domain schemes whether
+    // application_type is left out or native, http off loopback, and
+    // loopback for a client that says it is web.
+    for (const uri of [
+      "javascript://anysphere.cursor-mcp/%0aalert(1)",
+      "data://anysphere.cursor-mcp/text",
+      "file:///etc/passwd",
+      "file://anysphere.cursor-mcp/callback",
+      "vbscript://anysphere.cursor-mcp/callback",
+      "blob://anysphere.cursor-mcp/callback",
+      "about://anysphere.cursor-mcp/callback",
+      "view-source://anysphere.cursor-mcp/callback",
+      "ws://127.0.0.1:33418/callback",
+      "myapp:/callback",
+      "http://assistant.example.invalid/callback",
+    ]) {
+      // Registration allows 20 a minute per network; reset fixture windows.
+      await p.owner.query(
+        'delete from milton_auth."rateLimit"; delete from milton_guard.rate_bucket',
+      );
+      for (const declared of [{}, { application_type: "native" }]) {
+        const r = await register({ redirect_uris: [uri], ...declared });
+        assert.deepEqual(
+          [r.status, ((await r.json()) as { error?: string }).error],
+          [400, "invalid_redirect_uri"],
+          `${uri} ${JSON.stringify(declared)}`,
+        );
+      }
+    }
+    const web = await register({
+      application_type: "web",
+      redirect_uris: ["http://127.0.0.1:33418/callback"],
+    });
+    assert.equal(web.status, 400);
+    // An https-only registration is web, byte for byte as before but for
+    // its new client ID and issue time.
+    const https = await register({
+      redirect_uris: ["https://assistant.example.invalid/callback"],
+    });
+    assert.equal(https.status, 201);
+    const { client_id, client_id_issued_at, ...rest } =
+      (await https.json()) as {
+        client_id: string;
+        client_id_issued_at: number;
+      };
+    assert(client_id && client_id_issued_at);
+    assert.equal(
+      JSON.stringify(rest),
+      JSON.stringify({
+        scope: "openid offline_access milton:read profile email milton:write",
+        client_name: "Fictional native assistant",
+        redirect_uris: ["https://assistant.example.invalid/callback"],
+        token_endpoint_auth_method: "none",
+        grant_types: ["authorization_code", "refresh_token"],
+        response_types: ["code"],
+        application_type: "web",
+        disabled: false,
+        dpop_bound_access_tokens: false,
+        resources: [mcp],
+      }),
+    );
+  }
+  group(
+    "dynamic registration without application_type: loopback and private-use redirects register native and complete a PKCE flow on a port chosen at authorize; dangerous schemes and web loopback stay refused",
   );
   // Independent session/social-only group uses real native state, with the external profile/token boundary mocked.
   await p.owner.query(

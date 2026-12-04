@@ -7,7 +7,7 @@ import { createServer, request } from "node:https";
 import type { AddressInfo } from "node:net";
 import { serve } from "@hono/node-server";
 import type { AuthService } from "../src/provider.ts";
-import { AUTH_ORIGIN } from "../src/config.ts";
+import { AUTH_ORIGIN, ISSUER } from "../src/config.ts";
 import { SECURITY_HEADERS } from "../src/http.ts";
 import { selfSignedCertificate } from "./cluster.ts";
 export async function httpFixture(
@@ -109,6 +109,32 @@ export async function httpFixture(
       (await call("/health", undefined, { host: "app.meetmilton.com" })).status,
       421,
     );
+    // RFC 8414 §3.1 path insertion, the first URLs MCP clients try for an
+    // issuer with a path: the same document as the issuer-relative one, with
+    // the same headers and the same request rules.
+    for (const name of ["oauth-authorization-server", "openid-configuration"]) {
+      const appended = `/api/auth/.well-known/${name}`;
+      const inserted = `/.well-known/${name}/api/auth`;
+      const { date: _a, ...expected } = (await call(appended)).headers;
+      const served = await call(inserted);
+      const { date: _i, ...headers } = served.headers;
+      assert.equal(served.status, 200, inserted);
+      assert.equal(served.body, (await call(appended)).body, inserted);
+      assert.equal(JSON.parse(served.body).issuer, ISSUER, inserted);
+      assert.deepEqual(headers, expected, inserted);
+      for (const [body, extra] of [
+        [undefined, { origin: "https://app.meetmilton.com" }],
+        [undefined, { origin: "null" }],
+        [{}, {}],
+      ] as const) {
+        const a = await call(appended, body, extra);
+        const i = await call(inserted, body, extra);
+        assert.deepEqual([i.status, i.body], [a.status, a.body], inserted);
+        assert.notEqual(i.status, 200, inserted);
+      }
+      // Only the exact path: nothing deeper reaches the handler.
+      assert.equal((await call(inserted + "/x")).status, 404, inserted);
+    }
     // F-3: form documents must retain same-origin POST Origin without exposing
     // URL paths/proofs in Referer. This checks policy, not browser serialization.
     {

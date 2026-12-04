@@ -608,7 +608,12 @@ describe("OAuth profile refusals before database access", () => {
       const r = await reply;
       return [r.status, ((await r.json()) as { error: string }).error];
     };
-    return { post, json, form, refused, queries };
+    const get = (pathAndQuery: string) =>
+      handler(
+        new Request("https://auth.meetmilton.com/api/auth" + pathAndQuery),
+        "127.0.0.1",
+      );
+    return { post, get, json, form, refused, queries };
   };
   const client = {
     redirect_uris: ["https://client.example/callback"],
@@ -840,6 +845,238 @@ describe("OAuth profile refusals before database access", () => {
       },
     ]);
   });
+
+  test("a malformed request is refused before database access: unstorable text, bad bytes, an over-size body, an over-long email or callback", async () => {
+    const { post, get, form, refused, queries } = await fixture();
+    // Every case is same-origin, as a browser's would be.
+    const origin = "https://auth.meetmilton.com";
+    const json = (body: unknown) => ({
+      headers: { "content-type": "application/json", origin },
+      body: JSON.stringify(body),
+    });
+    const signUp = {
+      name: "Fictional Person",
+      email: "person@example.com",
+      password: "Fictional password 4417 horse",
+    };
+    const bytes = (...parts: (string | number[])[]) =>
+      new Uint8Array(
+        parts.flatMap((p) =>
+          typeof p === "string" ? [...new TextEncoder().encode(p)] : p,
+        ),
+      );
+    const basic = (id: string) => ({
+      headers: {
+        "content-type": "application/x-www-form-urlencoded",
+        authorization:
+          "Basic " + Buffer.from(id + ":secret").toString("base64"),
+      },
+      body: "grant_type=authorization_code&code=x",
+    });
+    const chunked = (size: number) =>
+      new ReadableStream<Uint8Array>({
+        start(c) {
+          c.enqueue(new TextEncoder().encode('{"name":"'));
+          for (let n = 0; n < size; n += 4096) c.enqueue(new Uint8Array(4096));
+          c.close();
+        },
+      });
+    const cases: [Promise<Response>, number, string][] = [
+      // NUL, which PostgreSQL text cannot hold, in any field, key or depth.
+      [
+        post("/sign-up/email", json({ ...signUp, name: "a\0b" })),
+        400,
+        "invalid_body",
+      ],
+      [
+        post("/sign-up/email", json({ ...signUp, ["x\0"]: "v" })),
+        400,
+        "invalid_body",
+      ],
+      [
+        post(
+          "/oauth2/register",
+          json({
+            client_name: "a\0b",
+            redirect_uris: ["https://client.example/callback"],
+          }),
+        ),
+        400,
+        "invalid_client_metadata",
+      ],
+      [
+        post(
+          "/oauth2/register",
+          json({
+            client_name: "a",
+            redirect_uris: ["https://client.example/\0"],
+          }),
+        ),
+        400,
+        "invalid_client_metadata",
+      ],
+      [
+        post(
+          "/oauth2/token",
+          form({ grant_type: "authorization_code", client_id: "a\0b" }),
+        ),
+        400,
+        "invalid_request",
+      ],
+      [post("/oauth2/token", basic("a\0b")), 400, "invalid_request"],
+      [
+        get("/oauth2/authorize?client_id=a%00b&response_type=code"),
+        400,
+        "invalid_request",
+      ],
+      [get("/verify-email?token=a%00b"), 400, "invalid_body"],
+      // An unpaired surrogate, which a driver would store replaced.
+      [
+        post("/sign-up/email", json({ ...signUp, name: "a\ud800" })),
+        400,
+        "invalid_body",
+      ],
+      [
+        post("/sign-up/email", json({ ...signUp, name: "\udc00a" })),
+        400,
+        "invalid_body",
+      ],
+      // A field native reads as text before checking its type.
+      [
+        post("/oauth2/consent", json({ accept: true, oauth_query: ["x"] })),
+        400,
+        "invalid_request",
+      ],
+      // An email past mail capture's bound, and a callback that would push
+      // the verification link past its bound.
+      [
+        post(
+          "/sign-up/email",
+          json({ ...signUp, email: "e".repeat(309) + "@example.com" }),
+        ),
+        400,
+        "invalid_email",
+      ],
+      [
+        post(
+          "/send-verification-email",
+          json({ email: "e".repeat(309) + "@example.com" }),
+        ),
+        400,
+        "invalid_email",
+      ],
+      [
+        post(
+          "/sign-up/email",
+          json({
+            ...signUp,
+            callbackURL:
+              "https://auth.meetmilton.com/security?" + "c".repeat(4060),
+          }),
+        ),
+        400,
+        "invalid_body",
+      ],
+      // Bytes that are not UTF-8, and a chunked body past the 16 KiB bound.
+      [
+        post("/sign-up/email", {
+          headers: { "content-type": "application/json", origin },
+          body: bytes('{"name":"', [0xed, 0xa0, 0x80], '"}'),
+        }),
+        400,
+        "invalid_body",
+      ],
+      [
+        post("/sign-up/email", {
+          headers: { "content-type": "application/json", origin },
+          body: chunked(16384),
+        }),
+        413,
+        "request_too_large",
+      ],
+    ];
+    for (const [reply, status, error] of cases)
+      expect(await refused(reply)).toEqual([status, error]);
+    expect(queries).toEqual([]);
+    // At the bounds the request goes on to the rate limit.
+    for (const reply of [
+      post(
+        "/sign-up/email",
+        json({ ...signUp, email: "e".repeat(308) + "@example.com" }),
+      ),
+      post(
+        "/sign-up/email",
+        json({
+          ...signUp,
+          name: "Fictional é 🔒",
+          callbackURL:
+            "https://auth.meetmilton.com/security?" + "c".repeat(4000),
+        }),
+      ),
+      post("/oauth2/consent", json({ accept: true, oauth_query: "sig=x" })),
+    ])
+      expect(await refused(reply)).toEqual([429, "rate_limited"]);
+    expect(queries).toHaveLength(3);
+  });
+});
+
+test("an auth form whose body is not UTF-8, over 16 KiB or holds NUL is refused before database access", async () => {
+  const { createApp } = await import("../src/app.tsx");
+  const assets = await versionedAssets();
+  let touched = 0;
+  const app = createApp(
+    {
+      pool: {
+        query: async () => {
+          touched++;
+          throw new Error("fixture_database_refused");
+        },
+      },
+      handler: async () => {
+        touched++;
+        throw new Error("fixture_native_refused");
+      },
+    } as unknown as import("../src/provider.ts").AuthService,
+    assets,
+  );
+  rmSync(assets, { recursive: true, force: true });
+  const post = async (action: string, body: BodyInit) => {
+    const r = await app.request("https://auth.meetmilton.com/form/" + action, {
+      method: "POST",
+      headers: {
+        origin: "https://auth.meetmilton.com",
+        "content-type": "application/x-www-form-urlencoded",
+      },
+      body,
+    });
+    return [r.status, ((await r.json()) as { error: string }).error];
+  };
+  const over = new ReadableStream<Uint8Array>({
+    start(c) {
+      for (let n = 0; n <= 16384; n += 4096) c.enqueue(new Uint8Array(4096));
+      c.close();
+    },
+  });
+  expect(
+    await post(
+      "signup",
+      new Uint8Array([0x65, 0x6d, 0x61, 0x69, 0x6c, 0x3d, 0xff]),
+    ),
+  ).toEqual([400, "invalid_body"]);
+  expect(await post("signup", over)).toEqual([413, "request_too_large"]);
+  // A body that breaks off mid-stream, as a client's abort does.
+  const broken = new ReadableStream<Uint8Array>({
+    start(c) {
+      c.enqueue(new TextEncoder().encode("email="));
+      c.error(new Error("fixture_client_aborted"));
+    },
+  });
+  expect(await post("signup", broken)).toEqual([400, "invalid_body"]);
+  expect(await post("revoke", "sessionId=a%00b")).toEqual([
+    400,
+    "invalid_body",
+  ]);
+  expect(touched).toBe(0);
 });
 
 test("static assets cache by content version and keep the other security headers", async () => {

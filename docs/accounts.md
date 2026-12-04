@@ -57,6 +57,18 @@ The app never handles passwords or native cookies.
   later decode finds a field the guards missed. A POST that is not exactly
   `application/json` or `application/x-www-form-urlencoded` (including an empty one with
   no type, or a combined comma-joined header) gets 415 before any database work.
+- A request a client made wrong gets a 4xx before any database work, so a 5xx stays for
+  Milton's own failures. A body over 16 KiB, declared or chunked, is 413
+  `request_too_large`, and one that is not UTF-8 is 400 `invalid_body`, on the native
+  routes and the account forms alike. Text holding a NUL, which PostgreSQL text cannot
+  hold, or an unpaired surrogate, which the driver would store replaced, is 400 wherever
+  it is: any key or value of a body or query at any depth, or a Basic client credential;
+  so is an `oauth_query` that is not text. The code is `invalid_client_metadata` on
+  registration, `invalid_request` on the other OAuth routes and `invalid_body` elsewhere.
+- An `email` over 320 characters is 400 `invalid_email`, and a `callbackURL` over 4,096
+  characters once encoded is 400 as above. Mail capture refuses a longer recipient or a
+  link over 8,192 characters only after native has created the account, which then
+  could never be verified.
 - A new password (sign-up, reset or change) is 8 to 128 Unicode characters in both its
   original and NFKC forms, spaces kept and never truncated, and is refused if it is one
   repeated character or on the inline or pinned common-password lists. The before-hook

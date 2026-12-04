@@ -43,6 +43,7 @@ import {
   guardRequest,
   json,
   nativeEndpointEnabled,
+  unstorableText,
 } from "./http.ts";
 
 export type Boundaries = {
@@ -767,7 +768,9 @@ export function createProvider(
     )
       return json({ error: "unsupported_media_type" }, 415);
     try {
-      source = await boundedBody(request);
+      const read = await boundedBody(request);
+      if (read instanceof Response) return read;
+      source = read;
       // Native is sent the body re-serialised from what the guards read, so
       // no later decode (a BOM strip, another parser) can find a field the
       // guards did not see.
@@ -784,6 +787,41 @@ export function createProvider(
     } catch {
       return json({ error: "invalid_body" }, 400);
     }
+    // A request a client made wrong is refused before any database work, so a
+    // 5xx stays for Milton's own failures. Its answer is the invalid-request
+    // code of its kind: OAuth's own on OAuth paths (RFC 7591 §3.2.2 for
+    // registration, RFC 6749 §5.2 otherwise), the wrapper's elsewhere.
+    const malformed = () =>
+      json(
+        {
+          error:
+            path === "/oauth2/register"
+              ? "invalid_client_metadata"
+              : path.startsWith("/oauth2/")
+                ? "invalid_request"
+                : "invalid_body",
+        },
+        400,
+      );
+    if (
+      unstorableText(body) ||
+      unstorableText([...u.searchParams]) ||
+      // Native's OAuth hook reads it as text before any type check.
+      (body.oauth_query !== undefined && typeof body.oauth_query !== "string")
+    )
+      return malformed();
+    // Mail capture (mail.ts) refuses a recipient over 320 characters or a link
+    // over 8,192 only once native has created the account, which then can
+    // never be verified. So an email is held to that same 320 here, and a
+    // callback, which native puts in the link encoded, to 4,096 encoded: room
+    // left for the token of any email that passes (under 1,000 characters).
+    if (typeof body.email === "string" && body.email.length > 320)
+      return json({ error: "invalid_email" }, 400);
+    if (
+      typeof body.callbackURL === "string" &&
+      encodeURIComponent(body.callbackURL).length > 4096
+    )
+      return malformed();
     if (path === "/oauth2/register" && request.headers.has("authorization"))
       return json({ error: "public_registration_only" }, 403);
     if (
@@ -944,6 +982,8 @@ export function createProvider(
     // and the volatile CTE runs once.
     const statement = `with g as (select app, ${gate} as admitted from (select ${proof} as app) p) select case when not admitted then array[false] when app then array[${list(account)}] else array[${list([...account, ...scoped])}] end as allowed from g`;
     try {
+      // Client credentials from a Basic header, decoded above.
+      if (unstorableText([caller, callerSecret])) return malformed();
       const taken = await pool.query<{ allowed: boolean[] }>(statement, values);
       const allowed = taken.rows[0]?.allowed;
       if (!Array.isArray(allowed) || !allowed.every((a) => a === true))

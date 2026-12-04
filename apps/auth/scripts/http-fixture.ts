@@ -218,6 +218,275 @@ export async function httpFixture(
     assert.equal(security.status, 200);
     assert(security.body.includes("Browser sessions"));
     assert(security.body.includes("Account security"));
+    // A request a client made wrong gets a 4xx with the service's existing
+    // answer and writes no row; each of these answered 503 before, some
+    // after writing an account. The body goes as raw bytes, in chunks when
+    // given as a list (a chunked body), so bytes that are not UTF-8 arrive.
+    {
+      const raw = (
+        method: string,
+        path: string,
+        headers: Record<string, string>,
+        body?: Buffer | Buffer[],
+      ) =>
+        new Promise<{ status: number; body: string }>((resolve, reject) => {
+          const r = request(
+            {
+              hostname: "127.0.0.1",
+              port,
+              servername: "auth.meetmilton.com",
+              ca: readFileSync(certificate),
+              path,
+              method,
+              headers: { host: "auth.meetmilton.com", ...headers },
+            },
+            (res) => {
+              let data = "";
+              res.setEncoding("utf8");
+              res.on("data", (part) => (data += part));
+              res.on("end", () =>
+                resolve({ status: res.statusCode ?? 0, body: data }),
+              );
+            },
+          );
+          r.once("error", reject);
+          r.setTimeout(5000, () => r.destroy(new Error("local_http_timeout")));
+          if (Array.isArray(body)) for (const part of body) r.write(part);
+          else if (body) r.setHeader("content-length", body.byteLength);
+          r.end(Array.isArray(body) ? undefined : body);
+        });
+      const tables = (
+        await buckets.owner.query<{ name: string }>(
+          `select format('%I.%I', table_schema, table_name) as name from information_schema.tables where table_schema in ('milton_auth','milton_guard') and table_type='BASE TABLE' and table_name not in ('rateLimit','rate_bucket')`,
+        )
+      ).rows.map((t) => `select count(*)::int from ${t.name}`);
+      const rows = async () =>
+        (
+          await buckets.owner.query<{ n: number }>(
+            `select (${tables.join(") + (")}) as n`,
+          )
+        ).rows[0]!.n;
+      const form = {
+        origin: AUTH_ORIGIN,
+        "content-type": "application/x-www-form-urlencoded",
+        accept: "text/html",
+      };
+      const api = { origin: AUTH_ORIGIN, "content-type": "application/json" };
+      const signUp = {
+        name: "Fictional Person",
+        password: "Fictional password 4417 horse",
+      };
+      const longEmail = "e".repeat(309) + "@example.com";
+      const tryAgain =
+        "This request could not be completed. Check your details or request a new link.";
+      const jsonError = (error: string) => (body: string) =>
+        assert.deepEqual(JSON.parse(body), { error });
+      const page = (title: string) => (body: string) => {
+        assert(body.includes(`<h1>${title}</h1>`), title);
+        assert(body.includes(tryAgain), title);
+      };
+      const cases: [
+        string,
+        Parameters<typeof raw>,
+        number,
+        (body: string) => void,
+      ][] = [
+        [
+          "form not UTF-8",
+          [
+            "POST",
+            "/form/signup",
+            form,
+            Buffer.from([...Buffer.from("name=a&email="), 0xed, 0xa0, 0x80]),
+          ],
+          400,
+          jsonError("invalid_body"),
+        ],
+        [
+          "form chunked past 16 KiB",
+          [
+            "POST",
+            "/form/signup",
+            form,
+            [
+              Buffer.from("name="),
+              Buffer.alloc(9000, 97),
+              Buffer.alloc(9000, 97),
+            ],
+          ],
+          413,
+          jsonError("request_too_large"),
+        ],
+        [
+          "form NUL read by the form route",
+          [
+            "POST",
+            "/form/revoke",
+            { ...form, cookie },
+            Buffer.from("sessionId=a%00b"),
+          ],
+          400,
+          jsonError("invalid_body"),
+        ],
+        [
+          "form NUL in a field native reads",
+          [
+            "POST",
+            "/form/reset",
+            form,
+            Buffer.from("token=a%00b&newPassword=Fictional+new+password+9921"),
+          ],
+          400,
+          jsonError("invalid_body"),
+        ],
+        [
+          "form email past 320",
+          [
+            "POST",
+            "/form/signup",
+            form,
+            Buffer.from(
+              new URLSearchParams({ ...signUp, email: longEmail }).toString(),
+            ),
+          ],
+          400,
+          page("Create your account"),
+        ],
+        [
+          "sign-up email past 320",
+          [
+            "POST",
+            "/api/auth/sign-up/email",
+            api,
+            Buffer.from(JSON.stringify({ ...signUp, email: longEmail })),
+          ],
+          400,
+          jsonError("invalid_email"),
+        ],
+        [
+          "sign-up callback past its bound",
+          [
+            "POST",
+            "/api/auth/sign-up/email",
+            api,
+            Buffer.from(
+              JSON.stringify({
+                ...signUp,
+                email: "callback-bound@example.com",
+                callbackURL: AUTH_ORIGIN + "/security?" + "c".repeat(8000),
+              }),
+            ),
+          ],
+          400,
+          jsonError("invalid_body"),
+        ],
+        [
+          "sign-up unpaired surrogate",
+          [
+            "POST",
+            "/api/auth/sign-up/email",
+            api,
+            Buffer.from(
+              JSON.stringify({
+                ...signUp,
+                name: "a\ud800",
+                email: "surrogate@example.com",
+              }),
+            ),
+          ],
+          400,
+          jsonError("invalid_body"),
+        ],
+        [
+          "reset token NUL",
+          [
+            "POST",
+            "/api/auth/reset-password",
+            api,
+            Buffer.from(
+              JSON.stringify({
+                token: "a\0b",
+                newPassword: "Fictional new password 9921",
+              }),
+            ),
+          ],
+          400,
+          jsonError("invalid_body"),
+        ],
+        [
+          "registration NUL",
+          [
+            "POST",
+            "/api/auth/oauth2/register",
+            api,
+            Buffer.from(
+              JSON.stringify({
+                client_name: "Fictional\0assistant",
+                redirect_uris: ["https://assistant.example.invalid/callback"],
+                token_endpoint_auth_method: "none",
+              }),
+            ),
+          ],
+          400,
+          jsonError("invalid_client_metadata"),
+        ],
+        [
+          "authorize query NUL",
+          [
+            "GET",
+            "/api/auth/oauth2/authorize?response_type=code&client_id=a%00b",
+            {},
+          ],
+          400,
+          jsonError("invalid_request"),
+        ],
+        [
+          "token Basic NUL",
+          [
+            "POST",
+            "/api/auth/oauth2/token",
+            {
+              "content-type": "application/x-www-form-urlencoded",
+              authorization:
+                "Basic " + Buffer.from("a\0b:secret").toString("base64"),
+            },
+            Buffer.from("grant_type=authorization_code&code=fictional"),
+          ],
+          400,
+          jsonError("invalid_request"),
+        ],
+        [
+          "consent oauth_query not text",
+          [
+            "POST",
+            "/api/auth/oauth2/consent",
+            { ...api, cookie },
+            Buffer.from(JSON.stringify({ accept: true, oauth_query: ["x"] })),
+          ],
+          400,
+          jsonError("invalid_request"),
+        ],
+      ];
+      for (const [label, sent, status, check] of cases) {
+        const before = await rows();
+        const r = await raw(...sent);
+        assert.equal(r.status, status, label);
+        check(r.body);
+        assert.equal(await rows(), before, `${label} writes no row`);
+      }
+      // At the bound the same sign-up is an honest one, and creates its
+      // account. A reserved address, so no message is left queued.
+      const atBound = "e".repeat(304) + "@example.invalid";
+      const before = await rows();
+      const honest = await raw(
+        "POST",
+        "/api/auth/sign-up/email",
+        api,
+        Buffer.from(JSON.stringify({ ...signUp, email: atBound })),
+      );
+      assert.equal(honest.status, 200);
+      assert((await rows()) > before);
+    }
     // F-2: actual native logout expires multiple cookies; every finalized response
     // kind must receive the same headers without changing native body/status.
     const signout = await call(

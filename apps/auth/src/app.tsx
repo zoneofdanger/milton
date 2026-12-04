@@ -14,6 +14,7 @@ import {
   SECURITY_HEADERS,
   TURNSTILE_CSP,
   TURNSTILE_SCRIPT,
+  unstorableText,
 } from "./http.ts";
 import {
   Page as Shell,
@@ -261,9 +262,12 @@ export function createApp(
     if (c.req.header("origin") !== AUTH_ORIGIN)
       return json({ error: "same_origin_required" }, 403);
     const raw = await boundedBody(c.req.raw);
+    if (raw instanceof Response) return raw;
     const f = new URLSearchParams(raw);
     if ([...new Set(f.keys())].some((k) => f.getAll(k).length > 1))
       return json({ error: "ambiguous_form" }, 400);
+    // Some actions read the database here, before native's own guards.
+    if (unstorableText([...f])) return json({ error: "invalid_body" }, 400);
     const action = c.req.param("action");
     const mapping: Record<string, string> = {
       signin: "/sign-in/email",

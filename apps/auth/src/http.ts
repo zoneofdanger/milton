@@ -123,7 +123,13 @@ export function guardRequest(request: Request): Response | undefined {
   if (path === "/reset-password" && request.method === "GET")
     return json({ error: "use_reset_form" }, 405);
 }
-export async function boundedBody(request: Request): Promise<string> {
+/** The body as text, read within the 16 KiB bound and decoded strictly as
+ * UTF-8, or the refusal a client's malformed body gets: 413 past the bound
+ * (as a declared length is), 400 for bytes that are not UTF-8 or a body that
+ * ends in a stream error. */
+export async function boundedBody(
+  request: Request,
+): Promise<string | Response> {
   if (!request.body) return "";
   const reader = request.body.getReader();
   let size = 0;
@@ -133,11 +139,13 @@ export async function boundedBody(request: Request): Promise<string> {
       const r = await reader.read();
       if (r.done) break;
       size += r.value.byteLength;
-      if (size > 16384) throw new Error("body_limit");
+      if (size > 16384) return json({ error: "request_too_large" }, 413);
       chunks.push(r.value);
     }
+  } catch {
+    return json({ error: "invalid_body" }, 400);
   } finally {
-    await reader.cancel();
+    await reader.cancel().catch(() => undefined);
     reader.releaseLock();
   }
   const bytes = new Uint8Array(size);
@@ -146,7 +154,27 @@ export async function boundedBody(request: Request): Promise<string> {
     bytes.set(part, offset);
     offset += part.length;
   }
-  return new TextDecoder("utf-8", { fatal: true }).decode(bytes);
+  try {
+    return new TextDecoder("utf-8", { fatal: true }).decode(bytes);
+  } catch {
+    return json({ error: "invalid_body" }, 400);
+  }
+}
+/** Whether a client's value holds text PostgreSQL cannot take as sent: a NUL,
+ * which no text value holds (the write fails), or an unpaired surrogate, which
+ * the driver would store replaced. Every string is checked, keys included, at
+ * any depth. */
+export function unstorableText(value: unknown): boolean {
+  const pending = [value];
+  while (pending.length) {
+    const v = pending.pop();
+    if (typeof v === "string") {
+      if (v.includes("\0") || !v.isWellFormed()) return true;
+    } else if (Array.isArray(v)) pending.push(...v);
+    else if (v && typeof v === "object")
+      for (const [k, item] of Object.entries(v)) pending.push(k, item);
+  }
+  return false;
 }
 export const SECURITY_HEADERS = {
   "cache-control": "no-store",

@@ -2353,6 +2353,81 @@ test("a client's own mistake (TRACE on the app, a body that breaks off) gets a 4
   }
 });
 
+test("only a body read the client broke off is the client's 400: any other failed read, and a failure of the size bound itself, still answers 503 and logs", async () => {
+  const app = appFor({});
+  const failing = (error: unknown) => {
+    let sent = false;
+    return new ReadableStream<Uint8Array>({
+      pull(controller) {
+        if (sent) controller.error(error);
+        else controller.enqueue(new TextEncoder().encode("a=1"));
+        sent = true;
+      },
+    });
+  };
+  // Over the bound, with a cancel that fails: an error inside the size bound.
+  const overWithFailingCancel = () =>
+    new ReadableStream<Uint8Array>({
+      pull(controller) {
+        controller.enqueue(new Uint8Array(200_000));
+      },
+      cancel() {
+        throw new Error("Fixture");
+      },
+    });
+  const post = (body: ReadableStream<Uint8Array>) =>
+    app(
+      new Request(appOrigin + "/logout", {
+        method: "POST",
+        headers: {
+          Host: "localhost:3001",
+          "Content-Type": "application/x-www-form-urlencoded",
+        },
+        body,
+        duplex: "half",
+      } as RequestInit),
+    );
+  const errors = spyOn(console, "error").mockImplementation(() => {});
+  try {
+    // The client's: what Node gives a request stream whose client hung up.
+    expect(
+      (
+        await post(
+          failing(Object.assign(new Error("aborted"), { code: "ECONNRESET" })),
+        )
+      ).status,
+    ).toBe(400);
+    expect(errors.mock.calls).toEqual([]);
+    // Milton's: memory pressure in the read, a bug in the stream code, an
+    // error with another code, and a failure inside the bound.
+    const own: [ReadableStream<Uint8Array>, object][] = [
+      [
+        failing(new RangeError("Array buffer allocation failed")),
+        { class: "RangeError" },
+      ],
+      [failing(new TypeError("Fixture")), { class: "TypeError" }],
+      [
+        failing(
+          Object.assign(new Error("Fixture"), {
+            code: "ERR_INTERNAL_ASSERTION",
+          }),
+        ),
+        { class: "Error", code: "ERR_INTERNAL_ASSERTION" },
+      ],
+      [overWithFailingCancel(), { class: "Error" }],
+    ];
+    for (const [body, logged] of own) {
+      errors.mockClear();
+      expect((await post(body)).status).toBe(503);
+      expect(
+        errors.mock.calls.map(([line]) => JSON.parse(String(line))),
+      ).toEqual([{ event: "unexpected_error", where: "http", ...logged }]);
+    }
+  } finally {
+    errors.mockRestore();
+  }
+});
+
 test("an unrecognized database failure logs its class and code once, never its message", async () => {
   const { databaseFailure } = await import("../src/store/database");
   const logged = spyOn(console, "error").mockImplementation(() => {});

@@ -16,10 +16,14 @@ export async function boundRequest(
     let read: Awaited<ReturnType<typeof reader.read>>;
     try {
       read = await reader.read();
-    } catch {
-      // The body broke off: the client hung up, its framing was malformed or
-      // it ran out of time. That is the client's mistake, so a 400, before
-      // any work, and never logged as an unexpected error.
+    } catch (error) {
+      // Node ends a request's body stream with ECONNRESET when the client
+      // hangs up, sends framing it cannot parse or runs out of time; under
+      // Node 26 no client fault was seen to end it any other way. That is the
+      // client's mistake: a 400, before any work, never logged. Any other
+      // failure is Milton's own and goes on to be logged.
+      if ((error as { code?: unknown } | null)?.code !== "ECONNRESET")
+        throw error;
       return new Response(null, { status: 400 });
     }
     const { value, done } = read;

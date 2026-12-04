@@ -1605,6 +1605,18 @@ try {
         await answered(disconnected.tokens, disconnected.subject);
       });
       assert.equal(accepted.reads, 1);
+      // Tokens jose refuses for their form get the one 401 and no log line:
+      // no key ID once two keys exist, an unknown critical header, no JSON.
+      for (const t of [
+        [b64({ alg: "EdDSA" }), payload, "A".repeat(86)].join("."),
+        [b64({ ...header, crit: ["zz"], zz: 1 }), payload, "A".repeat(86)].join(
+          ".",
+        ),
+        "a.b.c",
+      ]) {
+        const seen = await observe(t0 + 3000, () => raw(t));
+        assert.deepEqual([seen.result, seen.logs], [unknown, []]);
+      }
       // Keys that cannot be read are the request's 503 with one log line,
       // never a refusal: a key ID not cached, and keys 11 minutes old.
       for (const [at, t] of [

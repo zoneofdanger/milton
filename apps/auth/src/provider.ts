@@ -262,7 +262,8 @@ export function createProvider(
   // The service's own signing keys, read through native's JWKS route and
   // kept 10 minutes, as MCP keeps them (server/src/token.ts). A key ID not in
   // the cache reloads them at most once a second, so a new key is accepted
-  // at once; the read is in-process, one key-table read.
+  // within a second (a second rotation within 30 s also waits for native's
+  // own 30 s refetch); the read is in-process, one key-table read.
   const signingKeys = createRemoteJWKSet(new URL(ISSUER + "/jwks"), {
     cacheMaxAge: 600000,
     cooldownDuration: 1000,

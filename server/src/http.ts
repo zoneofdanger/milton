@@ -72,9 +72,11 @@ export function rebuildRequest(
   request: Request,
   origin?: string,
 ): Request | Response {
+  // Read outside the guard: only parsing the client's target is the client's.
+  const href = request.url;
   let target: URL;
   try {
-    target = new URL(request.url);
+    target = new URL(href);
   } catch (error) {
     if (error instanceof TypeError) return new Response(null, { status: 400 });
     throw error;
@@ -91,9 +93,7 @@ export function rebuildRequest(
     duplex: "half",
   };
   const rebuilt = new Request(
-    origin === undefined
-      ? request.url
-      : origin + target.pathname + target.search,
+    origin === undefined ? href : origin + target.pathname + target.search,
     init,
   );
   if (trace) Object.defineProperty(rebuilt, "method", { get: () => "TRACE" });

@@ -2426,7 +2426,9 @@ test("Milton's own error in front of the routes (a body locked before the rebuil
     mcp: "/mcp",
     admit: "/internal/auth/admit",
   };
-  const post = (role: keyof typeof roles) =>
+  type Role = keyof typeof roles;
+  const roles3 = ["app", "mcp", "admit"] as const;
+  const post = (role: Role) =>
     new Request(`http://${hosts[role]}${paths[role]}`, {
       method: "POST",
       headers: {
@@ -2436,9 +2438,20 @@ test("Milton's own error in front of the routes (a body locked before the rebuil
       },
       body: "{}",
     });
-  const faults: [string, (role: keyof typeof roles) => Request][] = [
+  const throwing = (property: "url" | "body", error: Error) => (role: Role) => {
+    const request = post(role);
+    Object.defineProperty(request, property, {
+      get() {
+        throw error;
+      },
+    });
+    return request;
+  };
+  // [fault, the class logged, the request that carries it]
+  const faults: [string, string, (role: Role) => Request][] = [
     // A later change that reads the body first, such as a middleware.
     [
+      "body locked before the rebuild",
       "TypeError",
       (role) => {
         const request = post(role);
@@ -2446,66 +2459,73 @@ test("Milton's own error in front of the routes (a body locked before the rebuil
         return request;
       },
     ],
+    // Reading the request fails in Milton. Only a TypeError from parsing the
+    // client's target is the client's; one from a getter is not.
     [
+      "url getter, RangeError",
       "RangeError",
+      throwing("url", new RangeError("Fixture")),
+    ],
+    [
+      "url getter, TypeError",
+      "TypeError",
+      throwing("url", new TypeError("Fixture")),
+    ],
+    [
+      "body getter, RangeError",
+      "RangeError",
+      throwing("body", new RangeError("Fixture")),
+    ],
+    [
+      "body getter, TypeError",
+      "TypeError",
+      throwing("body", new TypeError("Fixture")),
+    ],
+    // A body read that fails other than by the client hanging up.
+    [
+      "failed body read",
+      "Error",
       (role) => {
-        const request = post(role);
-        Object.defineProperty(request, "body", {
-          get() {
-            throw new RangeError("Fixture");
-          },
-        });
-        return request;
+        let sent = false;
+        return new Request(post(role), {
+          body: new ReadableStream<Uint8Array>({
+            pull(controller) {
+              if (sent)
+                controller.error(
+                  Object.assign(new Error("Premature close"), {
+                    code: "ERR_STREAM_PREMATURE_CLOSE",
+                  }),
+                );
+              else controller.enqueue(new TextEncoder().encode("{"));
+              sent = true;
+            },
+          }),
+          duplex: "half",
+        } as RequestInit);
       },
     ],
   ];
-  // Reading the request's own URL fails in Milton: only a TypeError from
-  // parsing it is the client's.
-  faults.push([
-    "RangeError",
-    (role) => {
-      const request = post(role);
-      Object.defineProperty(request, "url", {
-        get() {
-          throw new RangeError("Fixture");
-        },
-      });
-      return request;
-    },
-  ]);
-  // A body read that fails other than by the client hanging up.
-  faults.push([
-    "Error",
-    (role) => {
-      let sent = false;
-      return new Request(post(role), {
-        body: new ReadableStream<Uint8Array>({
-          pull(controller) {
-            if (sent)
-              controller.error(
-                Object.assign(new Error("Premature close"), {
-                  code: "ERR_STREAM_PREMATURE_CLOSE",
-                }),
-              );
-            else controller.enqueue(new TextEncoder().encode("{"));
-            sent = true;
-          },
-        }),
-        duplex: "half",
-      } as RequestInit);
-    },
-  ]);
+  // Each service's own 503. The app's is empty when it cannot read the URL of
+  // the request that failed, to choose its page or JSON.
+  const appJson =
+    '{"error":"server_unavailable","message":"Milton is unavailable. Try again."}';
+  const mcpJson =
+    '{"error":"server_unavailable","message":"Milton is unavailable. Try again.","code":"server_unavailable","next":{"action":"retry","text":"Retry once with exactly the same arguments (a save keeps its request_id). If it fails again, tell the person Milton is unavailable and nothing is confirmed."}}';
+  const body = (role: Role, fault: string) =>
+    role === "admit"
+      ? ""
+      : role === "mcp"
+        ? mcpJson
+        : fault.startsWith("url getter")
+          ? ""
+          : appJson;
   const errors = spyOn(console, "error").mockImplementation(() => {});
   const infos = spyOn(console, "info").mockImplementation(() => {});
   const rebuild = http.rebuildRequest;
   const after = spyOn(http, "rebuildRequest");
   try {
     const seen: unknown[] = [];
-    const answer = async (
-      role: keyof typeof roles,
-      fault: string,
-      request: Request,
-    ) => {
+    const answer = async (role: Role, fault: string, request: Request) => {
       errors.mockClear();
       const response = await roles[role](request).catch(() => null);
       seen.push([
@@ -2513,33 +2533,23 @@ test("Milton's own error in front of the routes (a body locked before the rebuil
         fault,
         response?.status ?? "threw",
         errors.mock.calls.map(([line]) => JSON.parse(String(line)).class),
+        await response?.text(),
       ]);
     };
-    for (const [fault, make] of faults)
-      for (const role of ["app", "mcp", "admit"] as const)
-        await answer(role, fault, make(role));
+    for (const [fault, , make] of faults)
+      for (const role of roles3) await answer(role, fault, make(role));
     // A TypeError of Milton's own, thrown right after the rebuild succeeds.
     after.mockImplementation((...args) => {
       const rebuilt = rebuild(...args);
       if (rebuilt instanceof Request) throw new TypeError("Fixture");
       return rebuilt;
     });
-    for (const role of ["app", "mcp", "admit"] as const)
+    for (const role of roles3)
       await answer(role, "after the rebuild", post(role));
     expect(seen).toEqual(
-      [
-        "TypeError",
-        "RangeError",
-        "RangeError",
-        "Error",
-        "after the rebuild",
-      ].flatMap((fault) =>
-        ["app", "mcp", "admit"].map((role) => [
-          role,
-          fault,
-          503,
-          [fault === "after the rebuild" ? "TypeError" : fault],
-        ]),
+      [...faults, ["after the rebuild", "TypeError"] as const].flatMap(
+        ([fault, logged]) =>
+          roles3.map((role) => [role, fault, 503, [logged], body(role, fault)]),
       ),
     );
   } finally {

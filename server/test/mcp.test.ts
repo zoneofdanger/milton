@@ -1800,6 +1800,16 @@ test("in one JSON-RPC batch, only the admitted call records usage", async () => 
 
 test("the calls of one request run one at a time, in order and past failures; separate requests still overlap; a disconnect starts nothing queued", async () => {
   const local = await localStore();
+  const unhandled: unknown[] = [];
+  const onUnhandled = (reason: unknown) => unhandled.push(reason);
+  process.on("unhandledRejection", onUnhandled);
+  // Lines this request path logs as unexpected (a disconnect is expected).
+  const logged: string[] = [];
+  const consoleError = console.error;
+  console.error = (...args: unknown[]) => {
+    logged.push(String(args[0]));
+    consoleError(...args);
+  };
   // A report read held at its candidates statement until released.
   const holds = new Map<
     string,
@@ -1824,9 +1834,19 @@ test("the calls of one request run one at a time, in order and past failures; se
     // connection would be held; the process's one usage writer is not counted.
     const dialect = new PgDialect();
     let inflight = 0,
-      peak = 0;
+      peak = 0,
+      entered = 0;
     const started: string[] = [];
-    const named = ["first", "throws", "last", "left", "right", "stay", "gone"];
+    const named = [
+      "first",
+      "throws",
+      "last",
+      "left",
+      "right",
+      "stay",
+      "stay-receipt",
+      "gone",
+    ];
     const watched = (
       session: StoreSession,
       counted: boolean,
@@ -1834,7 +1854,10 @@ test("the calls of one request run one at a time, in order and past failures; se
       async query<Row extends Record<string, unknown>>(statement: SQL) {
         const { sql: text, params } = dialect.sqlToQuery(statement);
         if (/usage_calls/.test(text)) return session.query<Row>(statement);
-        if (counted) peak = Math.max(peak, ++inflight);
+        if (counted) {
+          entered++;
+          peak = Math.max(peak, ++inflight);
+        }
         try {
           const situation = params.find(
             (p): p is string => typeof p === "string" && named.includes(p),
@@ -1854,6 +1877,7 @@ test("the calls of one request run one at a time, in order and past failures; se
     const db: StoreDatabase = {
       ...watched(local.db, true),
       transaction: async (work) => {
+        entered++;
         peak = Math.max(peak, ++inflight);
         try {
           return await local.db.transaction((tx) => work(watched(tx, false)));
@@ -1863,10 +1887,14 @@ test("the calls of one request run one at a time, in order and past failures; se
       },
       withConnection: (work) => work(db),
     };
+    // Resolves at the next logged save outcome.
+    let saveLogged = () => {};
     const handler = createMiltonHandler(
       { storeDatabase: db, issuer, resource, appOrigin: origin },
       fixture.verify,
-      () => {},
+      (logged) => {
+        if (logged.tool === "create_memo") saveLogged();
+      },
     );
     const post = (
       body: unknown,
@@ -1905,22 +1933,28 @@ test("the calls of one request run one at a time, in order and past failures; se
           .map((m) => [m.id, m.error ?? JSON.parse(m.result.content[0].text)]),
       );
 
-    // A batch: two held reads with an unknown tool, a failing read and a
-    // refused save (whose receipt lookup reads the database) between them.
-    const first = hold("first"),
-      last = hold("last");
-    const batch = post([
-      report(1, "first"),
-      call(2, "no_such_tool", {}),
-      report(3, "throws"),
-      call(4, "create_memo", {
-        request_id: "one-at-a-time-removed",
+    const removedField = (id: number, requestId: string) =>
+      call(id, "create_memo", {
+        request_id: requestId,
         memo: {
           final: "Not this time, thanks.",
           context: { summary: "a fictional decline", medium: "email" },
         },
         cover_sheet: {},
-      }),
+      });
+
+    // A batch: a refusal that announces a tool list change, then two held
+    // reads with an unknown tool, a notification, a failing read and a
+    // refused save (whose receipt lookup reads the database) between them.
+    const first = hold("first"),
+      last = hold("last");
+    const batch = post([
+      call(6, "get_report", {}),
+      report(1, "first"),
+      call(2, "no_such_tool", {}),
+      { jsonrpc: "2.0", method: "notifications/initialized" },
+      report(3, "throws"),
+      removedField(4, "one-at-a-time-removed"),
       report(5, "last"),
     ]);
     await first.reached;
@@ -1928,7 +1962,8 @@ test("the calls of one request run one at a time, in order and past failures; se
     await last.reached;
     last.release();
     const answered = await replies(await batch);
-    expect([...answered.keys()].sort()).toEqual([1, 2, 3, 4, 5]);
+    expect([...answered.keys()].sort()).toEqual([1, 2, 3, 4, 5, 6]);
+    expect(answered.get(6).error).toBe("invalid_input");
     expect(answered.get(1).memos).toBeNumber();
     expect(answered.get(2).code).toBe(-32602);
     expect(answered.get(3).error).toBe("store_unavailable");
@@ -2030,23 +2065,46 @@ test("the calls of one request run one at a time, in order and past failures; se
         ...ids,
       ]);
 
-    // The client goes away during its first call: nothing queued starts.
+    // The client goes away during its first call, a read or a save's
+    // receipt lookup: nothing queued starts. Starting the next call reaches
+    // its first statement without waiting on the database, so once every
+    // pending callback has run (one setImmediate), a start would be counted.
+    const settled = () => new Promise((resolve) => setImmediate(resolve));
+    const leave = async (body: unknown[], held: string) => {
+      const stay = hold(held);
+      const gone = new AbortController();
+      const abandoned = await post(body, gone.signal);
+      await stay.reached;
+      const before = entered;
+      gone.abort();
+      await abandoned.body?.cancel();
+      await settled();
+      return { stay, before };
+    };
     started.length = 0;
-    const stay = hold("stay");
-    const gone = new AbortController();
-    const abandoned = await post(
+    const read = await leave(
       [report(1, "stay"), report(2, "gone"), report(3, "gone")],
-      gone.signal,
+      "stay",
     );
-    await stay.reached;
-    gone.abort();
-    await abandoned.body?.cancel();
-    stay.release();
+    expect(entered).toBe(read.before);
+    read.stay.release();
+    const lookup = await leave(
+      [removedField(1, "stay-receipt"), report(2, "gone"), report(3, "gone")],
+      "stay-receipt",
+    );
+    // The save's refusal still finishes (and is logged); then nothing starts.
+    const refused = new Promise<void>((resolve) => (saveLogged = resolve));
+    lookup.stay.release();
+    await refused;
+    await settled();
+    expect(entered).toBe(lookup.before);
+    expect(started).toEqual(["stay", "stay-receipt"]);
     await backgroundSettled();
-    for (let turn = 0; turn < 20; turn++)
-      await new Promise((resolve) => setImmediate(resolve));
-    expect(started).toEqual(["stay"]);
+    expect(unhandled).toEqual([]);
+    expect(logged.filter((line) => line.includes('"where":"mcp"'))).toEqual([]);
   } finally {
+    console.error = consoleError;
+    process.off("unhandledRejection", onUnhandled);
     for (const { release } of holds.values()) release();
     await backgroundSettled();
     await local.dispose();

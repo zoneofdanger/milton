@@ -31,6 +31,28 @@ What to run before handing work back is in [agents/working](agents/working.md).
   exactly the files `.vercelignore` keeps ([site](site.md)), so an import from outside
   that set fails in CI instead of in production.
 
+## Images
+
+- CI's `images` job runs `scripts/check-images.sh` (locally too, with Docker): it builds
+  `server/Dockerfile` and `apps/auth/Dockerfile` for linux/amd64 from a copy of the
+  tracked files, as a release builds them, without pushing or loading either image and
+  with no registry login or shared cache, so a broken Dockerfile or an ignore file that
+  leaves out a needed file fails the pull request.
+- First it plants fictional local files: env, key, pem and other secret-shaped files in
+  and beside the directories the ignore files name, and source files under hidden, key,
+  `node_modules` and `dist` directories. It fails if a planted file, or any path with a
+  hidden, key, pem, `node_modules` or `dist` part or a test file, is in either build
+  context, even as the empty name-only entry BuildKit sends for a file under an excluded
+  directory; if such a path still gets in when everything above an ignore file's
+  `# Never` lines is allowed, so each of those lines is tested; or if a hidden, key or
+  pem file is among an image's application files, or a planted file's text is anywhere
+  in an image.
+- It also fails when an image's built CSS keeps a `url()` the build could not resolve or
+  version (Vite only warns when the file it names was left out of the context), or when
+  a tracked theme file the build copies whole is missing from an image.
+- Each ignore file is an allowlist ([hosting](hosting.md)): a file a build newly reads
+  must be named in it.
+
 ## Migration guards
 
 `scripts/check-migrations.ts` runs on every pull request, against the merge base with

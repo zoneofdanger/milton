@@ -64,10 +64,10 @@ are in [server/README.md](../server/README.md).
 - One Docker image runs as the app, MCP and admission services, and `MILTON_SERVICE`
   picks `app`, `mcp` or `admit`; any other value fails startup. The image builds with
   Bun, then ships only the bundle and public assets to a non-root Node container.
-  Its build context is what `.dockerignore` keeps from the repository root, which can be
-  more than the image needs; the build stage gets only the paths the Dockerfile copies. The
-  auth service has its own
-  image (`apps/auth/Dockerfile`).
+  Its build context is an allowlist: `.dockerignore` (for auth,
+  `apps/auth/Dockerfile.dockerignore`) names each file the build reads and leaves out
+  hidden files such as `.env*` and `.dev.vars`, keys, tests, dependencies and build
+  output at any depth. The auth service has its own image (`apps/auth/Dockerfile`).
 - The app role serves browser pages and an exact list of public assets; the MCP role
   needs no browser cookie secret.
 - `admit` (`milton-admit`) serves only auth's `POST /internal/auth/admit` and

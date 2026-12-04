@@ -1,5 +1,5 @@
-# Migration guards, types, tests, formatting and both integration suites on every
-# push and pull request to main.
+# Migration guards, types, tests, formatting, both integration suites and both image
+# builds on every push and pull request to main.
 # No secrets and no deploy: deploys run from the command line.
 name: checks
 
@@ -79,3 +79,15 @@ jobs:
       # The auth suite runs the built bundle as well as the source.
       - run: bun --no-env-file run --cwd apps/auth build
       - run: bun --no-env-file run --cwd apps/auth test:integration
+
+  # Both images built as a release builds them, never pushed, with fictional local files
+  # planted to prove the ignore files keep them out (scripts/check-images.sh).
+  # No registry login and no build cache: every run builds from the public base images.
+  images:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
+        with:
+          persist-credentials: false
+      - run: bash scripts/check-images.sh

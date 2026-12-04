@@ -226,6 +226,7 @@ export function createMiltonServer(
       // too, however many calls it carries.
       let turns = Promise.resolve();
       let turn: { id: string | number; done: () => void } | undefined;
+      let waiting = 0;
       let closed = false;
       const send = transport.send.bind(transport);
       transport.send = async (...args) => {
@@ -420,9 +421,8 @@ export function createMiltonServer(
         )
           return void serve(message, extra).catch(unexpected);
         const id = message.id;
-        turns = turns.then(() => {
-          if (closed) return;
-          return new Promise<void>((resolve) => {
+        const take = () =>
+          new Promise<void>((resolve) => {
             const mine = {
               id,
               done: () => {
@@ -437,6 +437,18 @@ export function createMiltonServer(
               unexpected(error);
             });
           });
+        if (closed) return;
+        // With nothing in flight or waiting, the call starts at once, as it
+        // did before turns: the SDK gives an error raised before any handler
+        // runs its own HTTP status only while the message is being delivered.
+        if (!turn && !waiting) {
+          turns = take();
+          return;
+        }
+        waiting++;
+        turns = turns.then(() => {
+          waiting--;
+          if (!closed) return take();
         });
       };
     }

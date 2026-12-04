@@ -1868,7 +1868,11 @@ test("the calls of one request run one at a time, in order and past failures; se
       fixture.verify,
       () => {},
     );
-    const post = (body: unknown, signal?: AbortSignal) =>
+    const post = (
+      body: unknown,
+      signal?: AbortSignal,
+      headers: Record<string, string> = {},
+    ) =>
       handler(
         new Request(resource, {
           method: "POST",
@@ -1877,6 +1881,7 @@ test("the calls of one request run one at a time, in order and past failures; se
             Authorization: "Bearer " + token,
             Accept: "application/json, text/event-stream",
             "Content-Type": "application/json",
+            ...headers,
           },
           body: JSON.stringify(body),
           signal,
@@ -1947,6 +1952,39 @@ test("the calls of one request run one at a time, in order and past failures; se
     right.release();
     for (const response of await Promise.all(both))
       expect((await replies(response)).get(1).memos).toBeNumber();
+
+    // A single call on the 2026-07-28 revision answers with the status it
+    // always did: an error before any handler runs keeps its own status.
+    const modern = (method: string, params: object = {}) =>
+      post(
+        {
+          jsonrpc: "2.0",
+          id: 1,
+          method,
+          params: {
+            ...params,
+            _meta: {
+              "io.modelcontextprotocol/protocolVersion": "2026-07-28",
+              "io.modelcontextprotocol/clientInfo": {
+                name: "fixture",
+                version: "1",
+              },
+              "io.modelcontextprotocol/clientCapabilities": {},
+            },
+          },
+        },
+        undefined,
+        { "MCP-Protocol-Version": "2026-07-28", "Mcp-Method": method },
+      );
+    const statuses: Record<string, number> = {};
+    for (const method of ["tools/list", "ping", "foo/bar", "resources/list"])
+      statuses[method] = (await modern(method)).status;
+    expect(statuses).toEqual({
+      "tools/list": 200,
+      ping: 404,
+      "foo/bar": 404,
+      "resources/list": 404,
+    });
 
     // A cancellation can only arrive in the body of the request it names, and
     // is ignored: every call is answered once and the response completes.

@@ -2424,6 +2424,27 @@ test("authenticated admission requires verified provider IDs, converges and pres
     ])
       expect((await post(body)).status).toBe(400);
     expect((await post(payload, "incorrect")).status).toBe(401);
+    // A body that is not UTF-8 is invalid, never read with replacement characters.
+    const [head, tail] = JSON.stringify({ ...payload, subject: "?" }).split(
+      "?",
+    );
+    const text = new TextEncoder();
+    const notUtf8 = await admit(
+      new Request(appOrigin + "/internal/auth/admit", {
+        method: "POST",
+        headers: {
+          Authorization: "Bearer " + local.config.admissionSecret,
+          "Content-Type": "application/json",
+        },
+        body: new Uint8Array([
+          ...text.encode(head),
+          0x66,
+          0xff,
+          ...text.encode(tail),
+        ]),
+      }),
+    );
+    expect(notUtf8.status).toBe(400);
     expect((await local.db.query(sql`SELECT 1 FROM users`)).length).toBe(0);
     expect((await post(payload)).status).toBe(204);
     expect((await post(payload)).status).toBe(204);

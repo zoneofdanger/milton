@@ -12,7 +12,7 @@ import {
 import type { StoreSession } from "./store/database";
 import { ensureSubscription } from "./billing";
 import { AuthError } from "./token";
-import { boundRequest } from "./http";
+import { bodyJson, boundRequest } from "./http";
 import {
   authoritySchema,
   securityStatus,
@@ -105,7 +105,7 @@ export function authAdmission(config: AdmitConfig) {
       return new Response(null, { status: 400, headers });
     const bounded = await boundRequest(request);
     if (bounded instanceof Response) return bounded;
-    const body: unknown = await bounded.json().catch(() => null);
+    const body = bodyJson(await bounded.arrayBuffer());
     if (
       new URL(request.url).pathname === "/internal/auth/preserve-eligibility"
     ) {

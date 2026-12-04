@@ -31,7 +31,8 @@ What each change does to memos and their tweaks is in [memos](memos.md) and
 - A page route that fails shows "Unable to continue" at the error's status, with a link
   back where one applies. An unknown error there reads as a 503 and is logged.
 - Each view makes one structured read; a failed read fails the page, with no plain-text
-  fallback. The web view reads no store limits and makes no account check of its own:
+  fallback. The billing status read beside it is page chrome: if it fails, the page
+  still renders without it ([billing](billing.md#in-the-app)). The web view reads no store limits and makes no account check of its own:
   its account lookup and each read require an active account.
 - The home page shows a marketing page signed out and the TPS page signed in;
   `/tps-report` shows the same TPS page.
@@ -75,8 +76,8 @@ What each change does to memos and their tweaks is in [memos](memos.md) and
   their forms: a stale POST to one meets the browser router's not-found answer and
   changes nothing.
 - An empty TPS page links to the Connected AIs page and shows the shared setup prompt
-  ([setup](setup.md)) to copy; an account with memos gets a shorter prompt for the next
-  draft instead.
+  ([setup](setup.md)) to copy; a TPS page with memos shows no prompt. The Connected AIs
+  page always shows a shorter prompt for the next draft.
 - Every TPS page change is a POST with the CSRF and Origin checks, then redirects back
   with a notice.
 - Every TPS page change runs in its own transaction under the account lock

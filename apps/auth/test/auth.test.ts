@@ -881,7 +881,8 @@ describe("OAuth profile refusals before database access", () => {
           c.close();
         },
       });
-    // A JSON body of exactly `size` bytes, sent in chunks with no length.
+    // A JSON body of exactly `size` bytes, sent in chunks with no length, to
+    // a route whose body the wrapper sends on unchanged.
     // Leading spaces, which re-serialising drops, so it is the read that
     // must refuse it, not the check on the rebuilt body.
     const exactly = (size: number, spaces = 0) => {
@@ -1100,7 +1101,7 @@ describe("OAuth profile refusals before database access", () => {
         "request_too_large",
       ],
       [
-        post("/sign-up/email", {
+        post("/sign-in/email", {
           headers: { "content-type": "application/json", origin },
           body: exactly(16385, 1),
         }),
@@ -1128,7 +1129,7 @@ describe("OAuth profile refusals before database access", () => {
       ),
       post("/oauth2/consent", json({ accept: true, oauth_query: "sig=x" })),
       post("/sign-up/email", json(atLimit(0))),
-      post("/sign-up/email", {
+      post("/sign-in/email", {
         headers: { "content-type": "application/json", origin },
         body: exactly(16384),
       }),

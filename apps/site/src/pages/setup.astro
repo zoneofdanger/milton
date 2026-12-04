@@ -286,10 +286,11 @@ approval_mode = "approve"`}</code></pre>
     button.hidden = false;
     button.addEventListener("click", async () => {
       track("Setup prompt copy");
+      // Clear first, so a failed copy leaves no earlier message, then set on the
+      // next frame, so a repeat press changes the status again.
+      status.textContent = "";
       try {
         await navigator.clipboard.writeText(text.textContent ?? "");
-        // Clear, then set on the next frame, so a repeat press changes the status again.
-        status.textContent = "";
         requestAnimationFrame(() => {
           status.textContent = "Copied. Paste it into your AI.";
         });

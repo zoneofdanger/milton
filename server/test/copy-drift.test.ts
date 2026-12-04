@@ -15,9 +15,19 @@ const read = (path: string) => readFileSync(root + path, "utf8");
 const lineOf = (text: string, index: number) =>
   text.slice(0, index).split("\n").length;
 
-/** The site, the consent screen, the app's pages and the docs read first. */
+/** Copy served to AIs: /agents.md, /llms.txt, the connect commands and the
+ * setup prompt. */
+const AI_COPY = [
+  ":(glob)apps/site/src/pages/*.ts",
+  "apps/site/src/data/connect.ts",
+  "packages/theme/setup-prompt.ts",
+];
+
+/** The site, the consent screen, the app's pages, copy served to AIs and the
+ * docs read first. */
 const COPY = [
   ":(glob)apps/site/src/**/*.astro",
+  ...AI_COPY,
   "apps/auth/src/screens.tsx",
   ":(glob)server/src/*.tsx",
   "README.md",
@@ -89,6 +99,7 @@ test("copy states the standing line, trial length and price that code uses", () 
   for (const file of tracked(
     ":(glob)apps/site/src/pages/*.astro",
     ":(glob)server/src/*.tsx",
+    ...AI_COPY,
     // The demo clip's closing card states the trial too.
     "apps/site/src/data/milton-demo.cast",
   )) {

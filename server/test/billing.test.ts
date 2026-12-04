@@ -230,6 +230,14 @@ test("the gate follows the subscription status: unknown or missing is allowed, p
     expect(await status()).toBe("paid");
     await set("past_due", "3 days 1 minute");
     expect(await status()).toBe("expired");
+    // A test account stays outside billing, whatever its row says.
+    await local.db.query(
+      sql`UPDATE users SET test_account=true WHERE id=${userId}`,
+    );
+    expect(await status()).toBe("early_access");
+    await local.db.query(
+      sql`UPDATE users SET test_account=false WHERE id=${userId}`,
+    );
     // An assistant read refuses it, with or without a caller watching the gate.
     await expect(
       fixtureStore(local.db, userId).readReport(vendorIntent),

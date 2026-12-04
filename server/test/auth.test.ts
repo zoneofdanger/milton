@@ -158,6 +158,7 @@ function fakeStripe() {
     inTransaction: [] as string[],
     onDelete: async () => {},
     onList: async () => {},
+    sessionUrl: "https://checkout.stripe.com/c/pay/cs_test_fixture",
   };
   const billing = {
     secretKey: "rk_test_fixtureNotAKey",
@@ -212,7 +213,7 @@ function fakeStripe() {
         await stripe.onSession();
         return Response.json({
           id: "cs_test_fixture",
-          url: "https://checkout.stripe.com/c/pay/cs_test_fixture",
+          url: stripe.sessionUrl,
         });
       }
       if (path === "/v1/checkout/sessions/cs_test_fixture/expire")
@@ -642,6 +643,11 @@ test("billing checkout and portal: 503 without config; signed-in CSRF forms; the
     await local.db.query(
       sql`INSERT INTO trial_accounts(user_id,started_at) SELECT id,clock_timestamp() FROM users`,
     );
+    // A test account gets no Checkout, whatever its row.
+    await local.db.query(sql`UPDATE users SET test_account=true`);
+    expect((await send("/billing/checkout", {})).status).toBe(409);
+    expect(stripe.calls).toEqual([]);
+    await local.db.query(sql`UPDATE users SET test_account=false`);
     // Forms only: GET, a foreign origin or a missing CSRF token start nothing.
     expect((await send("/billing/checkout")).status).toBe(405);
     expect(
@@ -747,6 +753,12 @@ test("billing checkout and portal: 503 without config; signed-in CSRF forms; the
     logged.mockRestore();
     stripe.down = false;
     stripe.subscriptions = [];
+    // A Checkout URL off Stripe's host is never sent to the browser.
+    stripe.sessionUrl = "https://checkout.stripe.com.evil.example/c/pay/cs_x";
+    const offHost = spyOn(console, "error").mockImplementation(() => {});
+    expect((await send("/billing/checkout", {})).status).toBe(503);
+    offHost.mockRestore();
+    stripe.sessionUrl = checkoutUrl;
     // A returning deleted identity has no customer yet.
     await local.db.query(
       sql`UPDATE trial_accounts SET stripe_customer_id=NULL,subscription_status='canceled'`,
@@ -1093,7 +1105,7 @@ async function deletionFixture() {
   return { ...fixture, stripe, userId, remains };
 }
 
-test("account deletion needs the exact phrase and a fresh sign-in; either refusal starts nothing and changes nothing", async () => {
+test("account deletion needs the exact phrase and a fresh sign-in; either refusal starts nothing and changes nothing; with a customer on record and billing unconfigured it erases nothing", async () => {
   const fixture = await deletionFixture();
   const { local, send, stripe } = fixture;
   try {
@@ -1129,7 +1141,25 @@ test("account deletion needs the exact phrase and a fresh sign-in; either refusa
     expect((await send("/tps-report")).status).toBe(200);
     const again = await send("/account/delete");
     expect(again.status).toBe(200);
-    expect(await again.text()).toContain("Type <code>delete my account</code>");
+    const offered = await again.text();
+    expect(offered).toContain("Type <code>delete my account</code>");
+    // With a customer on record and billing unconfigured, the deletion stops
+    // before erasing anything.
+    await local.db.query(
+      sql`UPDATE milton_guard.fixture_authority SET fresh=true`,
+    );
+    const unbilled = browser(
+      appFor({ ...local.config, billing: undefined }),
+      fixture.jar,
+    );
+    const quiet = spyOn(console, "error").mockImplementation(() => {});
+    const stopped = await unbilled("/account/delete", {
+      operation: operationIn(offered),
+      confirm: "delete my account",
+    });
+    quiet.mockRestore();
+    expect(stopped.status).toBe(503);
+    expect(await fixture.remains()).toEqual(before);
   } finally {
     await fixture.dispose();
   }

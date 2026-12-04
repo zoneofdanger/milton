@@ -289,11 +289,20 @@ const footerColumns: {
       gap: var(--space-3);
       padding-block: var(--space-4);
     }
+    /* Heading and links share a row while the links keep 9rem (one row
+       down to a 320px screen); with larger text the heading goes above, and
+       a heading wider than the screen may shrink to it. */
     .footer-column {
-      display: grid;
-      grid-template-columns: 7rem minmax(0, 1fr);
+      display: flex;
+      flex-wrap: wrap;
       align-items: baseline;
-      gap: var(--space-4);
+      gap: 0 var(--space-4);
+    }
+    .footer-column > .eyebrow {
+      flex: 0 1 7rem;
+    }
+    .footer-column > ul {
+      flex: 1 1 9rem;
     }
     .footer-grid ul {
       display: flex;

@@ -13,13 +13,14 @@ import {
   isMemoSettingsRoute,
   memoSettings,
 } from "./auth-account";
-import { signInRoutes } from "./auth-login";
+import { loginStartGate, signInRoutes } from "./auth-login";
 import { logUnexpected } from "./error-log";
 import { billingRoutes } from "./billing";
 
 export function browserPages(config: RuntimeConfig) {
   const secure = !isLoopback(new URL(config.appOrigin).hostname);
   const csrfName = secure ? "__Host-milton-csrf" : "milton-csrf";
+  const loginStarts = loginStartGate();
   return async (request: Request): Promise<Response> => {
     const ctx = pageContext(config, request, secure, csrfName);
     const { url, cookies, renderMemos } = ctx;
@@ -68,7 +69,7 @@ export function browserPages(config: RuntimeConfig) {
           <p>Use the page's controls to continue.</p>,
           405,
         );
-      return signInRoutes(ctx);
+      return signInRoutes(ctx, loginStarts);
     };
     let response: Response;
     try {

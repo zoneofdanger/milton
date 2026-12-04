@@ -4654,17 +4654,16 @@ try {
   ]);
   const authPages = createAuthPages(nativeService, authAssets);
   // Each run is its own client behind the load balancer, as daily runs are
-  // for the key-lookup limits.
+  // for the key-lookup limits and the app's sign-in starts.
   let checkClient = 200,
     mcpRequests = 0;
   const dispatch: Fetch = async (target, init) => {
     const u = new URL(target);
     const headers = new Headers(init.headers);
     headers.set("Host", u.host);
-    if (u.host === "mcp.meetmilton.com") {
-      mcpRequests++;
+    if (u.host === "mcp.meetmilton.com") mcpRequests++;
+    if (u.host === "mcp.meetmilton.com" || u.origin === config.appOrigin)
       headers.set("X-Forwarded-For", `198.51.100.${checkClient}, 192.0.2.1`);
-    }
     const forwarded = new Request(u, {
       method: init.method,
       headers,

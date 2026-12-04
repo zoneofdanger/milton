@@ -305,6 +305,18 @@ secret is in the file you named.
   uncertain spent callback recovers through a new login, never a replay. Every
   discovery, token, UserInfo or introspection failure and any discovery metadata mismatch
   is logged (class and code only); a person declining sign-in (`access_denied`) is not.
+- Each `GET /login` writes a flow in one transaction on the shared pool, whoever asks
+  and whether or not they are signed in (a `HEAD` gets 405 first). So a network (its
+  IPv4 address or IPv6 /64, by the same load-balancer rule as auth's limits) starts at
+  most 30 sign-ins a minute: a burst of 30, refilled at 30 a minute. Auth refuses a
+  network's 31st authorize request in a minute and every start leads to at least one, so
+  more would buy nothing, and 30 from one office or carrier address is what auth already
+  allows. The 31st gets 429 with `Retry-After` and auth's own "Too many attempts. Wait a
+  minute and try again." before any database work. The gate is MCP's connection-key gate
+  with these numbers, in memory per instance and remembering 10,000 networks (least
+  recently used evicted), so across the app's three instances a network can start up to
+  90 a minute: it bounds write load, not an exact quota. The callback, sign-out and every
+  other route are not gated.
 - New logins reclaim at most 16 expired flows or sessions each; admission correlations
   expire after 24 hours with bounded reclaim, while eligibility and key policy and
   original operation associations remain indefinitely for their stated purposes.

@@ -146,6 +146,8 @@ are in [server/README.md](../server/README.md).
   session lookup auth refused or has already logged.
 - The client address for per-network limits comes from `packages/forwarded-client`: the
   second-to-last `X-Forwarded-For` entry Google's load balancer appends, never the first.
+  On the app the one such limit is `GET /login`, 30 sign-in starts a minute per network
+  per instance, auth's own authorize limit ([accounts](accounts.md#app-sessions)).
 
 ## Operation scripts
 

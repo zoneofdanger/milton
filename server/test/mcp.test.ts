@@ -2123,6 +2123,12 @@ test("the calls of one request run one at a time, in order and past failures; se
     await settled();
     expect(started).toEqual([]);
 
+    // A second answer to an id already answered is dropped, never logged:
+    // the client sent the id twice.
+    const twice = await replies(
+      await post([call(1, "get_report", {}), call(1, "get_report", {})]),
+    );
+    expect([...twice.keys()]).toEqual([1]);
     await backgroundSettled();
     expect(unhandled).toEqual([]);
     expect(logged.filter((line) => line.includes('"where":"mcp"'))).toEqual([]);
@@ -2156,15 +2162,25 @@ test("under Node's default flags, a body whose second answer to one id cannot be
         join(dir, "mcp-node.js"),
         new URL("../drizzle/", import.meta.url).pathname,
       ],
-      { env: { PATH: process.env.PATH }, stdout: "pipe", stderr: "pipe" },
+      {
+        env: { PATH: process.env.PATH },
+        stdout: "pipe",
+        stderr: "pipe",
+      },
     );
     const lines = run.stdout.toString().trim().split("\n");
-    expect({ exit: run.exitCode, lines }).toEqual({
+    // A dropped second answer is the client's mistake, never logged.
+    const unexpected = run.stderr
+      .toString()
+      .split("\n")
+      .filter((line) => line.includes("unexpected_error"));
+    expect({ exit: run.exitCode, lines, unexpected }).toEqual({
       exit: 0,
       lines: [
         ...Array(3).fill(JSON.stringify({ status: 200, answered: true })),
         "alive",
       ],
+      unexpected: [],
     });
   } finally {
     rmSync(dir, { recursive: true, force: true });

@@ -228,25 +228,29 @@ export function createMiltonServer(
       let turn: { id: string | number; done: () => void } | undefined;
       let waiting = 0;
       let closed = false;
+      // A body may repeat an id. Only the first answer to an id is sent: the
+      // SDK forgets the request's stream once every id is answered, so a
+      // repeat could otherwise fail to send, depending on timing.
+      const answered = new Set<string | number>();
       const send = transport.send.bind(transport);
       transport.send = async (...args) => {
         const message = args[0];
-        if (
-          "id" in message &&
-          message.id !== undefined &&
-          !("method" in message)
-        ) {
-          if (turn?.id === message.id) turn.done();
-          const call = pending.get(message.id);
+        // A response's id; requests and notifications carry a method.
+        const id =
+          "id" in message && !("method" in message) ? message.id : undefined;
+        if (id !== undefined) {
+          if (turn?.id === id) turn.done();
+          const call = pending.get(id);
           if (call) {
-            pending.delete(message.id);
+            pending.delete(id);
             const event = finalToolCall(call.tool, call.started, message);
             safeToolLog(log, event);
             args[0] = structuredToolError(message, event.error_code);
           }
         }
         // After the client went away there is no stream left to write to.
-        if (closed) return;
+        if (closed || (id !== undefined && answered.has(id))) return;
+        if (id !== undefined) answered.add(id);
         return send(...args);
       };
       await super.connect(transport);

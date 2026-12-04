@@ -28,9 +28,9 @@ or not at all.
   ([memos](memos.md#the-request)). Every such refusal comes first, in that order; code's
   list of what changed waits for the trial gate ([the transaction](#the-transaction)),
   and no client sends a change, label or link.
-- Only AIs can call `create_memo`: a save through the web app's store is refused with
-  `assistant_required`. The TPS page's own changes go through its store, under the same
-  account lock ([TPS page](tps-page.md)).
+- Only AIs can call `create_memo`: the web app's store has no save path, and a store
+  built without an AI refuses a save with `assistant_required`. The TPS page's own
+  changes go through its store, under the same account lock ([TPS page](tps-page.md)).
 
 ## Request ids
 

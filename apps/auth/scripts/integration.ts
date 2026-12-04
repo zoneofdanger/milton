@@ -780,6 +780,32 @@ try {
   assert.equal(renewed.i, originalFence.i);
   assert.equal(renewed.g, originalFence.g);
   assert.equal(renewed.rolling, true);
+  {
+    // One address takes at most 10 attempts a minute, however many networks
+    // ask: the 11th, from an eleventh network, is refused.
+    const guessed: number[] = [];
+    for (let n = 1; n <= 11; n++)
+      guessed.push(
+        (
+          await service.handler(
+            new Request(ISSUER + "/sign-in/email", {
+              method: "POST",
+              headers: {
+                origin: AUTH_ORIGIN,
+                "content-type": "application/json",
+              },
+              body: JSON.stringify({
+                email: "fictional-guessed@example.com",
+                password: "A fictional wrong password " + n,
+              }),
+            }),
+            "203.0.113." + n,
+          )
+        ).status,
+      );
+    assert(guessed.slice(0, 10).every((s) => s !== 429));
+    assert.equal(guessed[10], 429);
+  }
 
   group(
     "native signup/verification GET without login and verified password signin",
@@ -1254,6 +1280,33 @@ try {
     ).rows[0].active,
     true,
   );
+  {
+    // The app session lives only while its native session does.
+    const expire = (at: string) =>
+      p.owner.query(
+        `update milton_auth.session set "expiresAt"=${at} where id=$1`,
+        [identity.payload.sid],
+      );
+    await expire("now()-interval '1 second'");
+    assert.equal(
+      (
+        await appPool.query(
+          "select milton_guard.app_status($1,$2,$3,$4,$5,$6) as active",
+          [
+            identity.payload.miltonBinding,
+            identity.payload.sub,
+            client.AUTH_APP_CLIENT_ID,
+            identity.payload.sid,
+            identity.payload.miltonIdentityIncarnation,
+            identity.payload.miltonSecurityGeneration,
+          ],
+        )
+      ).rows[0].active,
+      false,
+      "the app session after its native session expired",
+    );
+    await expire("now()+interval '1 day'");
+  }
   await call("/sign-out", {});
   await token({
     grant_type: "refresh_token",
@@ -1458,12 +1511,42 @@ try {
       { disconnect: refused, deletion: refused },
       "UserInfo refuses with no claims once the binding is revoked",
     );
+    // The begun deletion advanced the generation, so the browser session it
+    // left behind is stale and native no longer answers with it.
+    assert.notEqual(
+      (await call("/get-session")).status,
+      200,
+      "the session a deletion left behind",
+    );
+    // Nor can the person sign in again while the deletion is under way.
+    const sessions = async () =>
+      (
+        await p.owner.query(
+          'select count(*)::int as n from milton_auth.session where "userId"=$1',
+          [deleting.subject],
+        )
+      ).rows[0].n;
+    const before = await sessions();
+    assert.notEqual(
+      (
+        await call("/sign-in/email", {
+          email: "userinfo-deletion@example.com",
+          password: "Fictional UserInfo binding password",
+        })
+      ).status,
+      200,
+      "a sign-in during a deletion",
+    );
+    assert.equal(await sessions(), before);
+    // One row a call: the account goes only after every token, consent and
+    // code of its approvals is gone, however many calls that takes.
     for (const operation of operations)
       for (let n = 0; n < 64; n++) {
-        const r = await appPool.query(
-          "select milton_guard.cleanup_operation($1,16) as progress",
-          [operation],
-        );
+        const r = await appPool
+          .query("select milton_guard.cleanup_operation($1,1) as progress", [
+            operation,
+          ])
+          .catch((e) => assert.fail("cleanup refused mid-way: " + e.code));
         if (r.rows[0].progress === "complete") break;
         if (n === 63) throw new Error("bounded_cleanup_did_not_finish");
       }

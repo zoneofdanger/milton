@@ -41,6 +41,9 @@ call itself and the text AIs are served.
 - JOSE checks EdDSA `at+jwt` against the exact configured issuer and MCP audience;
   native's fixed implicit UserInfo audience is allowed only with `openid`, and JWKS keys
   cache for 10 minutes.
+- Anything in the token itself that fails is a bad token (401), including a key that
+  can't be picked: an unknown `kid`, or no `kid` while the key set holds several keys.
+  Only failing to read the key set (network, timeout, a bad response) is a 503.
 - Clocks: a token issued up to 30 seconds in the future (`iat`) is accepted, for skew
   between auth's clock and MCP's, but expiry gets no tolerance: `server/src/token.ts`
   refuses a token once `exp` passes on MCP's own clock, even though JOSE's

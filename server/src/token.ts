@@ -133,6 +133,8 @@ export function createAccessTokenVerifier(
           "ERR_JOSE_ALG_NOT_ALLOWED",
           "ERR_JOSE_NOT_SUPPORTED",
           "ERR_JWKS_NO_MATCHING_KEY",
+          // A token without kid matches every key in a set holding several.
+          "ERR_JWKS_MULTIPLE_MATCHING_KEYS",
         ].includes(error.code)
       )
         throw new AuthError(

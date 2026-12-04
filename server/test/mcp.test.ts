@@ -126,6 +126,40 @@ async function tokenFixture(
   };
 }
 
+test("a token without kid is a 401 when the key set holds several keys; key-read failures stay 503", async () => {
+  const keys = await Promise.all(
+    ["current", "previous"].map(async (kid) => ({
+      ...(await exportJWK((await generateKeyPair("EdDSA")).publicKey)),
+      kid,
+      alg: "EdDSA",
+    })),
+  );
+  const verify = createAccessTokenVerifier({ issuer, resource }, async () =>
+    Response.json({ keys }),
+  );
+  // Matches both keys before any signature check; no key is needed to send it.
+  const header = Buffer.from(
+    JSON.stringify({ alg: "EdDSA", typ: "at+jwt" }),
+  ).toString("base64url");
+  await expect(verify(`Bearer ${header}.e30.AAAA`)).rejects.toMatchObject({
+    code: "invalid_token",
+    status: 401,
+  });
+  for (const keySet of [
+    async () => new Response("", { status: 500 }),
+    async () => Response.json({ keys: "fictional" }),
+    async () => {
+      throw new TypeError("fictional network failure");
+    },
+  ])
+    await expect(
+      createAccessTokenVerifier(
+        { issuer, resource },
+        keySet,
+      )(`Bearer ${header}.e30.AAAA`),
+    ).rejects.toMatchObject({ code: "auth_unavailable", status: 503 });
+});
+
 test("both instruction variants stay under 4,000 characters, keep every topic and leave error handling to results", () => {
   // Claude Code truncates MCP server instructions at 4,096 characters; 4,000
   // keeps room for growth. Raised from 3,500 for the tested posted-writing

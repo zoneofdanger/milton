@@ -25,6 +25,8 @@ What to run before handing work back is in [agents/working](agents/working.md).
   migration guards, the concept docs check, types, tests, formatting, the site upload
   build, and both integration suites (the server's auth rehearsal and the `apps/auth`
   suite) on PostgreSQL 18 under Node 26. It holds no secrets and does not deploy.
+- Each action it uses is pinned to a full commit SHA, with its release tag in a
+  trailing comment, so a moved tag cannot change what CI runs.
 - `bun run build:site-upload` (`scripts/check-site-upload.sh`) builds the site from
   exactly the files `.vercelignore` keeps ([site](site.md)), so an import from outside
   that set fails in CI instead of in production.
@@ -32,8 +34,12 @@ What to run before handing work back is in [agents/working](agents/working.md).
 ## Migration guards
 
 `scripts/check-migrations.ts` runs on every pull request, against the merge base with
-`origin/main`. Without origin/main it checks only the lock and journal and says so; in
-CI that fails.
+`origin/main`, and on every push to main, against the commit main pointed at before the
+push (`github.event.before`, passed as `MIGRATIONS_BASE`). Its PASS line names the
+commit it compared against. Without origin/main it checks only the lock and journal and
+says so; in CI that fails, as does a push that created main or one whose earlier main is
+not an ancestor of the pushed commit (a force-push), and a comparison against the
+checked-out commit itself, which would count no migration as new.
 
 - A new migration in `server/drizzle/`, `server/migrations/` or
   `apps/auth/migrations/` is numbered above main's highest in its track, with a number

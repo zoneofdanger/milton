@@ -117,7 +117,7 @@ export async function httpFixture(
         "/signup",
         "/verify",
         "/forgot-password",
-        "/reset-password",
+        "/reset-password?token=fictional-form-token",
         "/consent?client_id=%3Cscript%3E&scope=milton%3Aread",
       ]) {
         const r = await call(path);
@@ -251,9 +251,16 @@ export async function httpFixture(
       AUTH_ORIGIN + "/reset-password?error=INVALID_TOKEN",
     );
     assert.equal(invalidReset.body, "");
+    // The dead link lands on the try-again page at once, never the form.
+    const landing = new URL(invalidReset.headers.location!);
+    const deadLink = await call(landing.pathname + landing.search);
+    assert.equal(deadLink.status, 400);
+    assert(deadLink.body.includes('<a href="/forgot-password">Try again</a>'));
+    assert(!deadLink.body.includes("<form"));
     for (const r of [
       signout,
       invalidReset,
+      deadLink,
       await call("/api/auth/ok"),
       await call("/health", undefined, { host: "app.meetmilton.com" }),
     ])

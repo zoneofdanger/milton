@@ -98,12 +98,12 @@ const encodedPrompt = encodeURIComponent(prompt);
       if (event.target instanceof Node && !setup.contains(event.target))
         setup.open = false;
     });
-    // Close when focus moves to a control outside, so the open panel never covers it.
-    // It stays open when focus goes nowhere (the window lost focus, so switching apps to
-    // paste the prompt doesn't close it) or to an ancestor (a click on the panel's plain
-    // text focuses <main>).
-    setup.addEventListener("focusout", (event) => {
-      const next = event.relatedTarget;
+    // Close whenever an element outside the panel takes focus, from inside it or from
+    // anywhere else, so focus never lands on an element the open panel covers. An ancestor
+    // taking focus (a click on the panel's plain text focuses <main>) keeps it open, and
+    // so does the window losing focus, which focuses nothing.
+    document.addEventListener("focusin", (event) => {
+      const next = event.target;
       if (
         next instanceof Node &&
         !setup.contains(next) &&

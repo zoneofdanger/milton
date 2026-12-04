@@ -3,6 +3,7 @@
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
 import http, { request as httpRequest } from "node:http";
+import { connect } from "node:net";
 import https from "node:https";
 import { syncBuiltinESMExports } from "node:module";
 import {
@@ -6638,6 +6639,99 @@ try {
     }
     pass(
       "account deletion through the app leaves no row referencing the account or its native user (catalog-derived, every one populated first, one listed exclusion), no sign-in grant binding, only pinned id-only leftovers (table, column, rows) and none of its email or text; its key, assistant grant, unredeemed code, app session, native session and password stop working; the assistant registration only it authorized is deleted and a shared one keeps working for the other account without its name or contacts; the other account is untouched",
+    );
+    stage = "a client's own mistake over real HTTP";
+    {
+      // Raw bytes on a socket, as an anonymous client can send them: TRACE,
+      // which Node's Request cannot carry, and bodies that break off (a reset,
+      // a close mid-body, a malformed chunk). The answer is a 4xx, or none
+      // when the client is gone, and nothing is logged at all.
+      const logged: string[] = [];
+      const saved = { ...console };
+      const capture = (...args: unknown[]) => {
+        logged.push(args.map(String).join(" "));
+      };
+      Object.assign(console, {
+        error: capture,
+        info: capture,
+        warn: capture,
+        log: capture,
+      });
+      const send = (
+        origin: string,
+        head: string[],
+        body: string,
+        end: "reset" | "close" | "none",
+      ) =>
+        new Promise<string>((resolve) => {
+          const socket = connect(ports.get(origin)!, "127.0.0.1");
+          const chunks: Buffer[] = [];
+          socket.on("data", (chunk: Buffer) => chunks.push(chunk));
+          socket.on("error", () => {});
+          socket.on("close", () =>
+            resolve(
+              Buffer.concat(chunks).toString("latin1").split("\r\n\r\n")[0]!,
+            ),
+          );
+          socket.write(
+            [...head, `Host: ${new URL(origin).host}`, "", body].join("\r\n"),
+            () =>
+              setTimeout(() => {
+                if (end === "reset") socket.resetAndDestroy();
+                if (end === "close") socket.end();
+              }, 100),
+          );
+        });
+      const status = (head: string) =>
+        /^HTTP\/1\.1 (\d{3})/.exec(head)?.[1] ?? "none";
+      const mcpOrigin = new URL(config.resource).origin;
+      const posts: [string, string, string[]][] = [
+        [config.appOrigin, "/", ["Content-Type: text/plain"]],
+        [mcpOrigin, "/mcp", ["Content-Type: application/json"]],
+        [
+          ADMIT_ORIGIN,
+          "/internal/auth/admit",
+          [
+            `X-Serverless-Authorization: Bearer ${idToken}`,
+            `Authorization: Bearer ${nativeConfig.AUTH_ADMISSION_SECRET}`,
+            "Content-Type: application/json",
+          ],
+        ],
+      ];
+      const seen: string[] = [];
+      try {
+        const trace = await send(
+          config.appOrigin,
+          ["TRACE /tps-report HTTP/1.1", "Connection: close"],
+          "",
+          "none",
+        );
+        seen.push(status(trace));
+        assert.match(trace, /\r\nallow: GET, HEAD, POST, OPTIONS\r\n/i);
+        for (const [origin, path, headers] of posts) {
+          const post = [`POST ${path} HTTP/1.1`, ...headers];
+          const declared = [...post, "Content-Length: 1000"];
+          const chunked = [...post, "Transfer-Encoding: chunked"];
+          seen.push(
+            status(await send(origin, declared, '{"a":', "reset")),
+            status(await send(origin, declared, '{"a":', "close")),
+            status(await send(origin, chunked, "3\r\n{}\n\r\nzz\r\n", "none")),
+          );
+        }
+        // Logging follows the closed socket.
+        await new Promise((resolve) => setTimeout(resolve, 500));
+      } finally {
+        Object.assign(console, saved);
+      }
+      assert.deepEqual(
+        seen,
+        ["405", ...Array(3).fill(["none", "400", "400"]).flat()],
+        "TRACE is a 405; a broken body gets a 400 or no answer",
+      );
+      assert.deepEqual(logged, [], "a client's mistake logs nothing");
+    }
+    pass(
+      "over real HTTP under Node, TRACE on the app is a 405 with Allow, and a body that breaks off (a reset, a close mid-body, a malformed chunk) on the app, MCP and admit gets a 400 or no answer and logs nothing",
     );
   }
   console.log(

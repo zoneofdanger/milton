@@ -2321,6 +2321,26 @@ test("a client's own mistake (TRACE on the app, a body that breaks off, a target
       null,
       "",
     ]),
+    // The check is each service's first step, ahead of a static asset, a
+    // route outside /mcp and admission's own path check.
+    ...(
+      [
+        ["app", "/milton.css"],
+        ["mcp", "/health"],
+        ["admit", "/no-such-path"],
+      ] as const
+    ).flatMap(([role, path]) =>
+      (["userinfo", "credentials"] as const).map((arrival): Case => [
+        role,
+        "GET",
+        path,
+        {},
+        arrival,
+        400,
+        null,
+        "",
+      ]),
+    ),
   ];
   const errors = spyOn(console, "error").mockImplementation(() => {});
   const infos = spyOn(console, "info").mockImplementation(() => {});

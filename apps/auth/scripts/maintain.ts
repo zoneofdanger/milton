@@ -21,6 +21,9 @@ try {
   // One checked-out connection: each expiry pass and each prune batch is a
   // transaction on it.
   const client = await pool.connect();
+  // A dropped connection fails the query in flight and reaches the catch
+  // below; without a listener the client's error event crashes the run.
+  client.on("error", () => {});
   try {
     // One JSON line per run (Cloud Logging's jsonPayload), counts only.
     const expired = await cleanupExpired((text, values) =>

@@ -287,6 +287,10 @@ test("an SDK client receives instructions, discovers the two tools, and reads th
   }
 });
 
+// About 95 tool calls on one connection: 0.8 s alone (median 1.27 s in the
+// full suite), but past the 5 s default in 14 of 40 copies with eight suites
+// at once. Its read-only pass takes about 10 ms, so splitting that off saves
+// nothing; it gets 30 s, as its neighbours have.
 test("a stale client's get_cover_sheet, and each removed create_memo field in every supported form, is refused at dispatch with its guidance and a tool list change; nothing is written, and writing strings are never searched", async () => {
   const local = await localStore();
   const calls: ToolCall[] = [];
@@ -299,9 +303,19 @@ test("a stale client's get_cover_sheet, and each removed create_memo field in ev
     );
     const client = new Client({ name: "sdk-test", version: "0.0.0" });
     const changed: unknown[] = [];
+    const waiting: (() => void)[] = [];
     client.setNotificationHandler(ToolListChangedNotificationSchema, (n) => {
       changed.push(n);
+      for (const check of waiting.splice(0)) check();
     });
+    // Resolves once `count` tool list changes have arrived; a missing one
+    // fails the test at its timeout.
+    const arrived = (count: number) =>
+      new Promise<void>((resolve) => {
+        const check = () =>
+          changed.length >= count ? resolve() : waiting.push(check);
+        check();
+      });
     const [clientTransport, serverTransport] =
       InMemoryTransport.createLinkedPair();
     try {
@@ -327,7 +341,7 @@ test("a stale client's get_cover_sheet, and each removed create_memo field in ev
           next: expect.objectContaining({ action: "reread" }),
         },
       });
-      await Bun.sleep(5);
+      await arrived(before + 1);
       expect(changed.length).toBe(before + 1);
       if (readOnly) continue;
       const memo = {
@@ -439,7 +453,7 @@ test("a stale client's get_cover_sheet, and each removed create_memo field in ev
             );
             expect(refused.value.message).not.toContain("TPS");
           }
-          await Bun.sleep(5);
+          await arrived(changes + 1);
           expect(changed.length).toBe(changes + 1);
         }
       expect(await receiptCount()).toBe(heldReceipts);
@@ -616,7 +630,7 @@ test("a stale client's get_cover_sheet, and each removed create_memo field in ev
     }),
   ]);
   await local.dispose();
-});
+}, 30000);
 
 test("a removed-field or bidi refusal whose receipt lookup fails takes the cautious branch; a closing account gets account_unavailable", async () => {
   const local = await localStore();

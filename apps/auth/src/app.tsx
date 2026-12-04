@@ -14,7 +14,8 @@ import {
   SECURITY_HEADERS,
   TURNSTILE_CSP,
   TURNSTILE_SCRIPT,
-  unstorableText,
+  formFields,
+  unusableInput,
 } from "./http.ts";
 import {
   Page as Shell,
@@ -202,6 +203,8 @@ export function createApp(
       </Page>,
     ),
   );
+  // Native's post-login page, reached only when shouldRedirect is true, and
+  // Milton's is never: no flow leads here, so a visit is a client's mistake.
   app.get("/admission", (c) =>
     c.html(
       <Page title="Connection needs a retry">
@@ -211,7 +214,7 @@ export function createApp(
         </p>
         <a href="/login">Sign in</a>
       </Page>,
-      503,
+      400,
     ),
   );
   async function current(c: Context) {
@@ -263,11 +266,12 @@ export function createApp(
       return json({ error: "same_origin_required" }, 403);
     const raw = await boundedBody(c.req.raw);
     if (raw instanceof Response) return raw;
-    const f = new URLSearchParams(raw);
+    const f = formFields(raw);
+    if (!f) return json({ error: "invalid_body" }, 400);
     if ([...new Set(f.keys())].some((k) => f.getAll(k).length > 1))
       return json({ error: "ambiguous_form" }, 400);
     // Some actions read the database here, before native's own guards.
-    if (unstorableText([...f])) return json({ error: "invalid_body" }, 400);
+    if (unusableInput([...f])) return json({ error: "invalid_body" }, 400);
     const action = c.req.param("action");
     const mapping: Record<string, string> = {
       signin: "/sign-in/email",

@@ -60,15 +60,23 @@ The app never handles passwords or native cookies.
 - A request a client made wrong gets a 4xx before any database work, so a 5xx stays for
   Milton's own failures. A body over 16 KiB, declared or chunked, is 413
   `request_too_large`, and one that is not UTF-8 is 400 `invalid_body`, on the native
-  routes and the account forms alike. Text holding a NUL, which PostgreSQL text cannot
-  hold, or an unpaired surrogate, which the driver would store replaced, is 400 wherever
-  it is: any key or value of a body or query at any depth, or a Basic client credential;
-  so is an `oauth_query` that is not text. The code is `invalid_client_metadata` on
-  registration, `invalid_request` on the other OAuth routes and `invalid_body` elsewhere.
-- An `email` over 320 characters is 400 `invalid_email`, and a `callbackURL` over 4,096
-  characters once encoded is 400 as above. Mail capture refuses a longer recipient or a
-  link over 8,192 characters only after native has created the account, which then
-  could never be verified.
+  routes and the account forms alike; so is a form escape that does not decode as UTF-8,
+  as the same text in JSON is. Text holding a NUL, which PostgreSQL text cannot hold, or
+  an unpaired surrogate, which the driver would store replaced, is 400 wherever it is:
+  any key or value of a body or query at any depth, or a Basic client credential; so is
+  an object key naming a built-in member (`toString`, `valueOf`, `__proto__`), with
+  which a value read as text throws, and an `oauth_query` that is not text. The code is
+  `invalid_client_metadata` on registration, `invalid_request` on the other OAuth routes
+  and `invalid_body` elsewhere.
+- Mail capture refuses a recipient or a link it cannot send only after native has
+  created the account, which then could never be verified. So the request is held to
+  mail capture's own checks first (`mail.ts`): an `email` it would refuse is 400
+  `invalid_email`, and a `callbackURL` is 400 as above when the verification link native
+  would build around it, with the token for that address (or the longest address, when
+  the provider names it later), is one mail capture would refuse.
+- A method the Fetch standard forbids (TRACE; Node itself answers TRACK with 400 and
+  takes CONNECT as a tunnel) gets 403 `method_not_available`, as any method auth does not
+  serve does. Native's post-login page `/admission`, which no Milton flow reaches, is 400.
 - A new password (sign-up, reset or change) is 8 to 128 Unicode characters in both its
   original and NFKC forms, spaces kept and never truncated, and is refused if it is one
   repeated character or on the inline or pinned common-password lists. The before-hook
@@ -136,8 +144,9 @@ The app never handles passwords or native cookies.
   `binding_status` check MCP and the app make on every call. After the rate gate the
   wrapper reads a JWT's binding, subject, client (`azp`), scopes, incarnation and
   generation (native then verifies its signature) or looks an opaque token up by its
-  stored hash. A missing, revoked or superseded binding gets 401 `invalid_token` with no
-  claims and native is not called; a database failure is 503. So a disconnect or a begun
+  stored hash; a claim that is not text, or holds a NUL or an unpaired surrogate, is
+  unreadable. A missing, revoked or superseded binding, or an unreadable claim, gets 401
+  `invalid_token` with no claims and native is not called; a database failure is 503. So a disconnect or a begun
   deletion ends an AI token's UserInfo at once rather than at its expiry.
 - The consent screen offers Read only, and Read and write only when the AI's request
   includes `milton:write`. It preselects Read and write when that is offered, otherwise

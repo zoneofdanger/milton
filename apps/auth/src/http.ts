@@ -160,11 +160,41 @@ export async function boundedBody(
     return json({ error: "invalid_body" }, 400);
   }
 }
-/** Whether a client's value holds text PostgreSQL cannot take as sent: a NUL,
- * which no text value holds (the write fails), or an unpaired surrogate, which
- * the driver would store replaced. Every string is checked, keys included, at
- * any depth. */
-export function unstorableText(value: unknown): boolean {
+/** A form body's fields, or undefined when a percent-escape does not decode
+ * as UTF-8: URLSearchParams would put U+FFFD in its place, where a JSON body
+ * with the same text is refused. Escapes that are not hex stay literal, as
+ * URLSearchParams leaves them. */
+export function formFields(raw: string): URLSearchParams | undefined {
+  const strict = new TextDecoder("utf-8", { fatal: true });
+  for (const part of raw.split(/[&=]/)) {
+    if (!part.includes("%")) continue;
+    const bytes: number[] = [];
+    for (let i = 0; i < part.length; i++) {
+      const hex = part.slice(i + 1, i + 3);
+      if (part[i] === "%" && /^[0-9a-f]{2}$/i.test(hex)) {
+        bytes.push(parseInt(hex, 16));
+        i += 2;
+      } else {
+        const c = String.fromCodePoint(part.codePointAt(i)!);
+        bytes.push(...new TextEncoder().encode(c));
+        i += c.length - 1;
+      }
+    }
+    try {
+      strict.decode(new Uint8Array(bytes));
+    } catch {
+      return undefined;
+    }
+  }
+  return new URLSearchParams(raw);
+}
+/** Whether a client's value holds what neither PostgreSQL nor the code that
+ * reads it can take as sent: text with a NUL, which no text value holds (the
+ * write fails), or an unpaired surrogate, which the driver would store
+ * replaced; or an object key naming a built-in member (`toString`,
+ * `valueOf`, `__proto__`), with which a value read as text throws. Every
+ * string and key is checked, at any depth. */
+export function unusableInput(value: unknown): boolean {
   const pending = [value];
   while (pending.length) {
     const v = pending.pop();
@@ -172,7 +202,10 @@ export function unstorableText(value: unknown): boolean {
       if (v.includes("\0") || !v.isWellFormed()) return true;
     } else if (Array.isArray(v)) pending.push(...v);
     else if (v && typeof v === "object")
-      for (const [k, item] of Object.entries(v)) pending.push(k, item);
+      for (const [k, item] of Object.entries(v)) {
+        if (k in Object.prototype) return true;
+        pending.push(k, item);
+      }
   }
   return false;
 }

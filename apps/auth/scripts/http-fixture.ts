@@ -285,6 +285,22 @@ export async function httpFixture(
         assert(body.includes(`<h1>${title}</h1>`), title);
         assert(body.includes(tryAgain), title);
       };
+      // A token no one signed, whose claims would pass the wrapper's reading
+      // but for one NUL.
+      const unsigned = (claim: string) => {
+        const claims: Record<string, string> = {
+          miltonBinding: "fictional-binding",
+          sub: "fictional-subject",
+          azp: "fictional-client",
+          scope: "openid",
+          miltonIdentityIncarnation: "1",
+          miltonSecurityGeneration: "1",
+        };
+        claims[claim] += "\0";
+        const part = (v: unknown) =>
+          Buffer.from(JSON.stringify(v)).toString("base64url");
+        return `${part({ alg: "HS256" })}.${part(claims)}.fictional`;
+      };
       const cases: [
         string,
         Parameters<typeof raw>,
@@ -373,7 +389,8 @@ export async function httpFixture(
               JSON.stringify({
                 ...signUp,
                 email: "callback-bound@example.com",
-                callbackURL: AUTH_ORIGIN + "/security?" + "c".repeat(8000),
+                // 2,747 characters encoded; 8,100 in the mailed link.
+                callbackURL: AUTH_ORIGIN + "/security?" + "'".repeat(2700),
               }),
             ),
           ],
@@ -465,6 +482,106 @@ export async function httpFixture(
           ],
           400,
           jsonError("invalid_request"),
+        ],
+        [
+          "resend callback past its bound",
+          [
+            "POST",
+            "/api/auth/send-verification-email",
+            api,
+            Buffer.from(
+              JSON.stringify({
+                email: "callback-bound@example.com",
+                callbackURL: AUTH_ORIGIN + "/security?" + "'".repeat(2700),
+              }),
+            ),
+          ],
+          400,
+          jsonError("invalid_body"),
+        ],
+        [
+          "sign-up NUL in a nested object",
+          [
+            "POST",
+            "/api/auth/sign-up/email",
+            api,
+            Buffer.from(
+              JSON.stringify({
+                ...signUp,
+                email: "nested@example.com",
+                extra: { k: "a\0b" },
+              }),
+            ),
+          ],
+          400,
+          jsonError("invalid_body"),
+        ],
+        ...(["/api/auth/sign-in/social", "/api/auth/link-social"].map(
+          (path) => [
+            `${path} provider with its own toString`,
+            [
+              "POST",
+              path,
+              api,
+              Buffer.from(
+                JSON.stringify({
+                  provider: { toString: "google" },
+                  callbackURL: "/",
+                }),
+              ),
+            ],
+            400,
+            jsonError("invalid_body"),
+          ],
+        ) as typeof cases),
+        [
+          "registration auth method with its own valueOf",
+          [
+            "POST",
+            "/api/auth/oauth2/register",
+            api,
+            Buffer.from(
+              JSON.stringify({
+                client_name: "Fictional client",
+                redirect_uris: ["https://client.example/callback"],
+                token_endpoint_auth_method: { valueOf: "none" },
+              }),
+            ),
+          ],
+          400,
+          jsonError("invalid_client_metadata"),
+        ],
+        ...(["sub", "azp", "scope", "miltonBinding"] as const).map(
+          (claim) =>
+            [
+              `userinfo unsigned token, NUL in ${claim}`,
+              [
+                "GET",
+                "/api/auth/oauth2/userinfo",
+                { authorization: "Bearer " + unsigned(claim) },
+              ],
+              401,
+              jsonError("invalid_token"),
+            ] as (typeof cases)[number],
+        ),
+        [
+          "form escape not UTF-8",
+          [
+            "POST",
+            "/form/signup",
+            form,
+            Buffer.from(
+              "name=%FF&email=escape%40example.com&password=Fictional+password+4417+horse",
+            ),
+          ],
+          400,
+          jsonError("invalid_body"),
+        ],
+        [
+          "post-login page no flow reaches",
+          ["GET", "/admission", { accept: "text/html" }],
+          400,
+          (body) => assert(body.includes("<h1>Connection needs a retry</h1>")),
         ],
       ];
       for (const [label, sent, status, check] of cases) {

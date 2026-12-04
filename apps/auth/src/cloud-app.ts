@@ -17,6 +17,11 @@ export function createCloudApp(auth: AuthService, assets: string) {
         request.headers.get("host") !== "auth.meetmilton.com")
     )
       return json({ error: "canonical_auth_host_required" }, 421);
+    // A method the Fetch standard forbids (CONNECT, TRACE, TRACK) cannot be
+    // rebuilt as a Request below, so it gets the refusal of any method auth
+    // does not serve rather than a thrown 500.
+    if (/^(connect|trace|track)$/i.test(request.method))
+      return json({ error: "method_not_available" }, 403);
     // Cloud Run terminates TLS. After canonical Host validation, use the fixed
     // configured HTTPS origin, never Forwarded/X-Forwarded-Host/Proto values.
     const init: RequestInit & { duplex: "half" } = {

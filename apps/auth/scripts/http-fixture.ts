@@ -130,6 +130,8 @@ export async function httpFixture(
         assert.deepEqual([i.status, i.body], [a.status, a.body], inserted);
         assert.notEqual(i.status, 200, inserted);
       }
+      // Only the exact path: nothing deeper reaches the handler.
+      assert.equal((await call(inserted + "/x")).status, 404, inserted);
     }
     // F-3: form documents must retain same-origin POST Origin without exposing
     // URL paths/proofs in Referer. This checks policy, not browser serialization.

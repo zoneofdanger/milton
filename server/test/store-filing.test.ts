@@ -712,6 +712,7 @@ test("TPS.md shows every memo's kind, summary, request, final and tweaks as lite
       "> ",
       "~~~",
       "```",
+      "` `` ",
       "[a](b) ",
       "*x* ",
       "&amp; \\",
@@ -719,7 +720,7 @@ test("TPS.md shows every memo's kind, summary, request, final and tweaks as lite
       "\r\n",
       "\n~~~~~~~~~~~~\n",
       "\n   ~~~~~~~~~~~~~~ \t\n",
-      "www.x.io a@x.io :+1: ",
+      "www.a.test a@a.test :+1: ",
     ];
     const lineEnding = /[\r\n]/;
     const kinds: string[] = [];

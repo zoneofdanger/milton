@@ -119,7 +119,9 @@ are served as examples, and their size cap, is in [reports](reports.md#examples)
 
 A memo's words (its final and first draft) are stored exactly as sent, and its request
 as sent less surrounding whitespace ([the request](#the-request)); invalid Unicode and
-NUL are refused before a driver could replace them. A one-line field (an intent's
+NUL are refused before a driver could replace them: bytes that are not UTF-8 at the
+request body ([mcp](mcp.md#transport)), and an escaped lone surrogate or a NUL by the
+tool's input check. A one-line field (an intent's
 situation, audience and purpose, a memo's or `memo_context`'s summary, audience and
 purpose, and `new_kind`) follows the one-line rule instead: each run of the invisible
 line and paragraph separators U+2028 and U+2029 becomes one space, then the value is

@@ -965,6 +965,32 @@ test("connection keys: create shows the key once, the list never shows secrets, 
       { name: "Odd", scope: "read", expiry: "7" },
     ])
       expect((await send("/assistants/keys", bad)).status).toBe(400);
+    // A refused name comes back on the form, escaped, with the other choices
+    // kept, so it can be corrected and sent again.
+    for (const name of ["   ", "Family 👨‍👩‍👧", '"><script>alert(1)</script>‮']) {
+      const refused = await send("/assistants/keys", {
+        name,
+        scope: "read_write",
+        expiry: "never",
+      });
+      expect(refused.status).toBe(400);
+      const page = await refused.text();
+      expect(page).toContain("Name the key in 1 to 60 characters on one line");
+      expect(page).toMatch(
+        /<form method="post" action="\/assistants\/keys" class="key-form"><input type="hidden" name="csrf"/,
+      );
+      const echoed = name
+        .replaceAll("&", "&amp;")
+        .replaceAll("<", "&lt;")
+        .replaceAll(">", "&gt;")
+        .replaceAll('"', "&quot;");
+      expect(page).toContain(`value="${echoed}"`);
+      expect(page).not.toContain("<script>alert");
+      expect(page).toContain('value="read_write" checked=""');
+      expect(page).toContain('value="never" checked=""');
+      expect(page).not.toContain('value="read" checked=""');
+      expect(page).toContain('href="/assistants#connection-keys"');
+    }
     // The list shows each key's details, never a secret or hash.
     const listed = await (await send("/assistants")).text();
     const hashes = await local.db.query<{ secret_hash: string }>(

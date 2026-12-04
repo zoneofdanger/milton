@@ -80,6 +80,71 @@ const keyItems = (keys: ConnectionKey[]) => (
   </ul>
 );
 
+const expiryValue = (days: KeyExpiry) =>
+  days === null ? "never" : String(days);
+
+/** The create form, with the defaults or, after a refused name, what was sent. */
+const keyForm = (
+  csrfField: () => Child,
+  sent: { name: string; scope: KeyScope; expiry: KeyExpiry } = {
+    name: "",
+    scope: "read",
+    expiry: 90,
+  },
+) => (
+  <form method="post" action="/assistants/keys" class="key-form">
+    {csrfField()}
+    <h3>Create a key</h3>
+    <label>
+      Name
+      <input
+        name="name"
+        required
+        maxlength={60}
+        autocomplete="off"
+        placeholder="Nightly summary job"
+        value={sent.name || undefined}
+      />
+    </label>
+    <fieldset>
+      <legend>Access</legend>
+      <label class="choice">
+        <input
+          type="radio"
+          name="scope"
+          value="read"
+          checked={sent.scope === "read"}
+        />
+        Read only
+      </label>
+      <label class="choice">
+        <input
+          type="radio"
+          name="scope"
+          value="read_write"
+          checked={sent.scope === "read_write"}
+        />
+        Read and write
+      </label>
+    </fieldset>
+    <fieldset>
+      <legend>Expires</legend>
+      {keyExpiries.map((days) => (
+        <label class="choice">
+          <input
+            type="radio"
+            name="expiry"
+            value={expiryValue(days)}
+            checked={days === sent.expiry}
+          />
+          {days === null ? "Never" : `In ${days} days`}
+        </label>
+      ))}
+    </fieldset>
+    <button>Create key</button>
+  </form>
+);
+
 /** The Connected AIs page's section: every active key, the most
  * recently expired ones, and the create form. */
 export function keysSection(
@@ -121,46 +186,7 @@ export function keysSection(
           Revoke one to create another.
         </p>
       ) : (
-        <form method="post" action="/assistants/keys" class="key-form">
-          {csrfField()}
-          <h3>Create a key</h3>
-          <label>
-            Name
-            <input
-              name="name"
-              required
-              maxlength={60}
-              autocomplete="off"
-              placeholder="Nightly summary job"
-            />
-          </label>
-          <fieldset>
-            <legend>Access</legend>
-            <label class="choice">
-              <input type="radio" name="scope" value="read" checked />
-              Read only
-            </label>
-            <label class="choice">
-              <input type="radio" name="scope" value="read_write" />
-              Read and write
-            </label>
-          </fieldset>
-          <fieldset>
-            <legend>Expires</legend>
-            {keyExpiries.map((days) => (
-              <label class="choice">
-                <input
-                  type="radio"
-                  name="expiry"
-                  value={days === null ? "never" : String(days)}
-                  checked={days === 90}
-                />
-                {days === null ? "Never" : `In ${days} days`}
-              </label>
-            ))}
-          </fieldset>
-          <button>Create key</button>
-        </form>
+        keyForm(csrfField)
       )}
     </section>
   );
@@ -200,9 +226,7 @@ export const connectionKeyRoutes = async (
     await ctx.fresh(user);
     const scope = form.get("scope");
     const days = form.get("expiry");
-    const chosen = keyExpiries.find(
-      (value) => (value === null ? "never" : String(value)) === days,
-    );
+    const chosen = keyExpiries.find((value) => expiryValue(value) === days);
     if ((scope !== "read" && scope !== "read_write") || chosen === undefined)
       throw new StoreError(
         "invalid_input",
@@ -210,11 +234,33 @@ export const connectionKeyRoutes = async (
         400,
       );
     const keys = await accountKeys(ctx, user);
-    const { key, record } = await keys.create({
+    const sent: { name: string; scope: KeyScope; expiry: KeyExpiry } = {
       name: form.get("name") ?? "",
       scope,
-      expiry: chosen as KeyExpiry,
-    });
+      expiry: chosen,
+    };
+    let created: Awaited<ReturnType<typeof keys.create>>;
+    try {
+      created = await keys.create(sent);
+    } catch (error) {
+      // A refused name comes back on the form with what was sent, so it can
+      // be corrected; the form's own controls only ever send a valid access
+      // and expiry.
+      if (!(error instanceof StoreError) || error.code !== "invalid_input")
+        throw error;
+      return page(
+        "Unable to continue",
+        <>
+          <p>{error.message}</p>
+          {keyForm(csrfField, sent)}
+          {backLink}
+        </>,
+        400,
+        null,
+        await chrome(user),
+      );
+    }
+    const { key, record } = created;
     const command = `claude mcp add --transport http milton ${config.resource} --header "Authorization: Bearer ${key}"`;
     return page(
       "Connection key created",

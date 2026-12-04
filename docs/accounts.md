@@ -331,6 +331,9 @@ How MCP checks a key is in [mcp](mcp.md).
 - Creating a key takes a name (1 to 60 characters, one line), Read only (default) or Read
   and save, and 30, 90 (default) or 365 days or Never. It needs the form's CSRF and
   Origin checks and a sign-in within 5 minutes, since a key outlives the browser session.
+  A name it refuses (only spaces, or any control or format character, such as the
+  zero-width joiner inside many emoji) comes back on the form, as typed, with the access
+  and expiry chosen.
 - An account can have 20 active (unrevoked, unexpired) keys; creation takes the account
   lock so the cap holds.
 - Under that lock, creation asks native SQL that the session's snapshot is still current

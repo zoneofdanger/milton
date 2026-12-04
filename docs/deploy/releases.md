@@ -237,7 +237,10 @@ Off until both `AUTH_TURNSTILE_SITE_KEY` and `AUTH_TURNSTILE_SECRET_KEY` are in 
 environment; the image starts with neither. To turn it on: create the widget for hostname
 `auth.meetmilton.com` in Cloudflare; mint the next `milton-auth-env` version with the secret
 key added (the site key is public and may go in the payload or as a plain variable); deploy
-`milton-auth` with that pinned version. The mail and maintenance jobs do not need it. Then
+`milton-auth` with that pinned version. The mail and maintenance jobs do not use Turnstile,
+but the mail job reads the same config, which refuses either key without the other
+(`apps/auth/src/config.ts`): every auth service and job that loads it must see both keys or
+neither, so a mail job on a payload version holding the secret key needs the site key too. Then
 load `/signup` (the widget renders, no CSP error in the console) and complete one real
 sign-up; milton-auth's log should have no `auth_turnstile` line (each one is a siteverify
 failure, logged with Cloudflare's code names or a fixed label; `http_error`, `network`,

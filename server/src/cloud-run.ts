@@ -25,6 +25,17 @@ try {
         ? createAdmitApp(admitRuntimeConfig(env))
         : createMcpApp(mcpRuntimeConfig(env));
   const server = serve({ fetch, port, hostname: "0.0.0.0" });
+  // A port in use fails after serve returns, as an 'error' event: a startup
+  // refusal like the checks above. A server error once listening still ends
+  // the process, as it did unhandled, with the same kind of line.
+  server.on("error", (error) => {
+    if (server.listening) {
+      logUnexpected("listener", error);
+      process.exit(1);
+    }
+    logUnexpected("startup", error, "listen");
+    process.exitCode = 1;
+  });
   const shutdown = () => {
     // In-flight requests finish first, then pooled connections close.
     server.close(() => void closeDatabasePools().then(() => process.exit(0)));

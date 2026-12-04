@@ -419,6 +419,23 @@ test("each startup refusal names the check that refused, never its value, and ex
     expect(startup(env)).toEqual({ exit: 1, lines: [line] });
 });
 
+test("a listen failure is a startup refusal, without the address or port, and exits 1", async () => {
+  const { createServer } = await import("node:net");
+  const holder = createServer();
+  await new Promise<void>((resolve) => holder.listen(0, "0.0.0.0", resolve));
+  const { port } = holder.address() as import("node:net").AddressInfo;
+  try {
+    const started = startup({ PORT: String(port) });
+    expect(started).toEqual({
+      exit: 1,
+      lines: [refusal("listen", { code: "EADDRINUSE" })],
+    });
+    expect(started.lines.join("\n")).not.toContain(String(port));
+  } finally {
+    await new Promise((resolve) => holder.close(resolve));
+  }
+});
+
 test("page fonts and favicons are local while other browser restrictions stay closed", async () => {
   const response = page("Example", "<p>Example</p>");
   expect(response.headers.get("Content-Security-Policy")).toBe(

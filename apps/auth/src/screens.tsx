@@ -210,7 +210,7 @@ export function EmailForm({ reset = false }: { reset?: boolean }) {
         </button>
       </form>
       <p>
-        <a href="/login">Return to sign in</a>
+        <a href="/login">Back to sign-in</a>
       </p>
     </>
   );

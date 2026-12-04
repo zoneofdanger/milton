@@ -31,6 +31,18 @@ export async function boundRequest(
   return new Request(request, { body: bytes.buffer });
 }
 
+const utf8 = new TextDecoder("utf-8", { fatal: true });
+/** A bounded body as JSON, decoded strictly (a leading byte order mark is
+ * dropped); undefined when it is not UTF-8 or not JSON, never a value read
+ * with replacement characters. */
+export function bodyJson(bytes: ArrayBuffer): unknown {
+  try {
+    return JSON.parse(utf8.decode(bytes));
+  } catch {
+    return undefined;
+  }
+}
+
 /** Awaits work started together, and fails as awaiting it one after another
  * would: with the first listed failure, once all of it has settled. */
 export const inOrder = async <T extends readonly unknown[]>(

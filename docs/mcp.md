@@ -35,6 +35,12 @@ call itself and the text AIs are served.
 - Each request builds a fresh stateless MCP server, with no sessions or subscriptions.
 - The request body bound (256 KiB) is in [hosting](hosting.md); over it, MCP answers 413
   with `request_too_large` and its next step.
+- Within the bound, the body is decoded once, strictly, as UTF-8 (a leading byte order
+  mark is dropped) and parsed as JSON; the SDK is handed that parsed message, never the
+  bytes. Bytes that are not UTF-8 are not JSON, so they get what a body that is not JSON
+  gets: after the token or key is checked, the SDK's 400 with JSON-RPC error -32700
+  ("Parse error: Invalid JSON"). Nothing runs or is stored, and no text is read with
+  replacement characters.
 
 ## Tokens
 

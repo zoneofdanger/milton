@@ -2024,6 +2024,86 @@ test("refused tool calls record no usage; each admitted call records one row", a
     });
     refused(forgetNothing, "invalid_memo", "reread");
     expect(await used()).toBe(4);
+    // A body that is not UTF-8 is not JSON: it gets the answer a body that is
+    // not JSON gets, before any tool runs, and nothing is stored. A leading
+    // byte order mark is dropped as before, and a valid character saves byte
+    // for byte, even split across chunks.
+    const text = new TextEncoder();
+    const post = (body: Uint8Array | ReadableStream<Uint8Array>) =>
+      handler(
+        new Request(resource, {
+          method: "POST",
+          headers: {
+            Host: "localhost:3001",
+            Authorization: "Bearer " + token,
+            Accept: "application/json, text/event-stream",
+            "Content-Type": "application/json",
+          },
+          body,
+        }),
+      );
+    const saveBytes = (inner: number[], tail: number[] = []) =>
+      new Uint8Array([
+        ...text.encode(
+          JSON.stringify({
+            jsonrpc: "2.0",
+            id: 1,
+            method: "tools/call",
+            params: {
+              name: "create_memo",
+              arguments: {
+                request_id: crypto.randomUUID(),
+                memo: {
+                  context: { summary: "a fictional note", medium: "email" },
+                  final: "Sign as Sam ",
+                },
+              },
+            },
+          }).replace(/"\}\}\}\}$/, ""),
+        ),
+        ...inner,
+        ...text.encode('"}}}}'),
+        ...tail,
+      ]);
+    const notJson = await post(text.encode("{not json"));
+    const parseError = await notJson.text();
+    expect([notJson.status, JSON.parse(parseError).error.code]).toEqual([
+      400, -32700,
+    ]);
+    for (const body of [
+      saveBytes([0xff, 0xfe]), // an invalid lead byte
+      saveBytes([0xc0, 0x80]), // an overlong NUL
+      saveBytes([0xed, 0xa0, 0x80]), // an encoded surrogate
+      saveBytes([0xe2, 0x82]), // a truncated sequence inside the final
+      saveBytes([0x41], [0xf0, 0x9f, 0x98]), // one ending the body
+    ]) {
+      const reply = await post(body);
+      expect([reply.status, await reply.text()]).toEqual([400, parseError]);
+    }
+    expect(await used()).toBe(4);
+    const valid = saveBytes([0xf0, 0x9f, 0x98, 0x80]);
+    const split = valid.indexOf(0xf0) + 2;
+    for (const body of [
+      new ReadableStream<Uint8Array>({
+        start(c) {
+          c.enqueue(valid.slice(0, split));
+          c.enqueue(valid.slice(split));
+          c.close();
+        },
+      }),
+      new Uint8Array([0xef, 0xbb, 0xbf, ...saveBytes([0x42])]),
+    ])
+      expect(await (await post(body)).text()).toContain('\\"status\\":\\"saved');
+    expect(
+      (
+        await local.db.query<{ final: string }>(
+          sql`SELECT final FROM memos WHERE user_id=${miltonUserId} AND final LIKE 'Sign as Sam%' ORDER BY created_at`,
+        )
+      ).map((row) => Buffer.from(row.final).toString("hex")),
+    ).toEqual([
+      Buffer.from("Sign as Sam \u{1F600}").toString("hex"),
+      Buffer.from("Sign as Sam B").toString("hex"),
+    ]);
   } finally {
     await local.dispose();
   }
@@ -2497,6 +2577,19 @@ test("MCP refuses unsafe transports and oversized bodies before database access"
     expect(queries).toBe(0);
     expect(logged).toEqual([]);
     expect(verified).toBe(0);
+    // At the bound the body is read in full, and an unsigned call gets its 401.
+    const atBound = await handler(
+      new Request(resource, {
+        method: "POST",
+        headers: {
+          Host: "mcp.meetmilton.com",
+          "Content-Type": "application/json",
+        },
+        body: new Uint8Array(262144).fill(0xff),
+      }),
+    );
+    expect(atBound.status).toBe(401);
+    expect(queries).toBe(0);
   } finally {
     await local.dispose();
   }

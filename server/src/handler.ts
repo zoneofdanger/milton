@@ -18,7 +18,7 @@ import {
   type AccessTokenVerifier,
 } from "./token";
 import { isLoopback } from "./config";
-import { boundRequest, MAX_REQUEST_BYTES } from "./http";
+import { bodyJson, boundRequest, MAX_REQUEST_BYTES } from "./http";
 import { forwardedClient } from "@milton/forwarded-client";
 import { z } from "zod";
 import {
@@ -255,14 +255,13 @@ export function createMiltonHandler(
             status: bounded.status,
           }),
         );
-      // Parse only an already bounded clone. Retain a whitelisted name, never
-      // the input/task, so access/DB refusals before SDK dispatch are observed.
-      const call = incomingTool.safeParse(
-        await bounded
-          .clone()
-          .json()
-          .catch(() => undefined),
-      );
+      // The bounded body is decoded once, here, strictly: bytes that are not
+      // UTF-8 are not JSON, so they are never read with replacement
+      // characters. A leading byte order mark is dropped, as before.
+      const message = bodyJson(await bounded.arrayBuffer());
+      // Retain a whitelisted name, never the input/task, so access/DB
+      // refusals before SDK dispatch are observed.
+      const call = incomingTool.safeParse(message);
       if (call.success) pending = knownTool(call.data.params.name);
       const authorization = request.headers.get("Authorization");
       let auth: AssistantAuth,
@@ -345,7 +344,12 @@ export function createMiltonHandler(
           maxRequestBodySize: MAX_REQUEST_BYTES,
         },
       );
-      const result = await sdk.fetch(bounded);
+      // The SDK gets the parsed message and none of the bytes; a body that is
+      // not JSON, or not UTF-8, reaches it empty and gets its parse error.
+      const result = await sdk.fetch(
+        new Request(bounded, { body: "" }),
+        message === undefined ? undefined : { parsedBody: message },
+      );
       if (result.status >= 400)
         recordFailure(
           result.status === 413 ? "request_too_large" : "protocol_error",

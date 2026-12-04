@@ -439,7 +439,7 @@ export function Security({
       <p>
         Ending browser sessions leaves AIs with offline access connected. Manage
         AI connections and account deletion in{" "}
-        <a href="https://app.meetmilton.com/account">Milton</a>.
+        <a href="https://app.meetmilton.com/assistants">Milton</a>.
       </p>
       <form method="post" action="/form/signout">
         <button class="secondary">Sign out</button>

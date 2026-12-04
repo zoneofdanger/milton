@@ -512,6 +512,14 @@ test("a refused password form stays on its page, keeping email and reset token, 
     newPassword: secret,
   });
   expect(reset).toContain('name="token" value="fictional-reset-token"');
+  // The security page's Milton link opens a page the app serves.
+  const [, security] = await post("change", {
+    currentPassword: secret,
+    newPassword: secret,
+  });
+  expect(security).toContain(
+    '<a href="https://app.meetmilton.com/assistants">Milton</a>',
+  );
   // A dead link still points to a new request; 503 keeps its own wording.
   const [spentStatus, spent] = await post("reset", {
     token: "fictional-spent",

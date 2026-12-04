@@ -110,12 +110,13 @@ What each change does to memos and their tweaks is in [memos](memos.md) and
   id), each under a heading of its kind and date, then its summary, `Asked:` and its
   request when it has one, and its final. A memo's words show literally in any
   CommonMark viewer: its summary, request, final and tweaks each go in their own
-  `~~~text` fence longer than any run of tildes in that text, its line endings written
-  as `\n`, so none can close its fence and no heading, list, quote, link, emphasis, HTML
-  or comment comes from it. The kind is a code span in the heading, its backtick run one
-  longer than any in the kind and padded with one space each side, so only its own run
-  closes it and nothing in it is read as Markdown, GitHub's autolinks and emoji
-  included.
+  `~~~text` fence longer than any run of tildes in that text, so none can close its
+  fence and no heading, list, quote, link, emphasis, HTML or comment comes from it.
+  Every fenced text, the legacy cover sheet and notes included, has its line endings
+  (`\r\n`, a lone `\r`) written as `\n`. The kind is a code span in the heading, its
+  backtick run one longer than any in the kind and padded with one space each side, so
+  only its own run closes it and nothing in it is read as Markdown, GitHub's autolinks
+  and emoji included.
 - Then its tweaks: every stored change row, formatting and edit-mode rows included,
   without the report's filters or budget, in order, as the report's `changeLine` prints
   it, under `Tweaks:` in such a fence. A cut row ends " … [shortened]", outside the

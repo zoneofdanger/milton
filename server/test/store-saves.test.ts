@@ -1,5 +1,6 @@
 import { expect, spyOn, test } from "bun:test";
 import { localStore } from "./local-store";
+import { appSchema } from "./auth-fixtures";
 import {
   fixtureStore,
   memoSave,
@@ -1006,6 +1007,7 @@ test("a diff that throws answers as it did before the gate moved: Milton is unav
     throw new Error("injected diff failure");
   });
   try {
+    await appSchema(local.pg);
     const identity = { provider: "neon", subject: "diff-throws" };
     await resolveIdentityAccount(local.env, identity);
     const auth = await lookupIdentityAccount(local.env, identity);

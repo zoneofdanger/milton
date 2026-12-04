@@ -30,6 +30,7 @@ import {
   storeForCurrentRequest,
 } from "./store-fixtures";
 import { localStore } from "./local-store";
+import { appSchema } from "./auth-fixtures";
 import { PgDialect } from "drizzle-orm/pg-core";
 import {
   backgroundSettled,
@@ -1118,6 +1119,7 @@ test("two authenticated clients isolate tenants and save once", async () => {
   const local = await localStore();
   const clients: Client[] = [];
   try {
+    await appSchema(local.pg);
     for (const subject of ["alpha", "beta"])
       await resolveIdentityAccount(local.env, { provider: issuer, subject });
     const fixture = await tokenFixture(local.pg);
@@ -1332,6 +1334,7 @@ test("scopes control discovery and direct calls; original binding revocation sur
   const local = await localStore();
   const clients: Client[] = [];
   try {
+    await appSchema(local.pg);
     await resolveIdentityAccount(local.env, {
       provider: issuer,
       subject: "alpha",
@@ -1581,6 +1584,7 @@ const TRIPS = { report: 5, save: 13 };
 test("a setup request makes one database round trip and a tool call four, by token or connection key", async () => {
   const local = await localStore();
   try {
+    await appSchema(local.pg);
     await resolveIdentityAccount(local.env, {
       provider: issuer,
       subject: "counted",
@@ -1717,6 +1721,7 @@ test("an admitted call appends its usage alongside its work without a blocking l
   const local = await localStore();
   let release = () => {};
   try {
+    await appSchema(local.pg);
     const { miltonUserId } = await resolveIdentityAccount(local.env, {
       provider: issuer,
       subject: "usage",
@@ -1827,6 +1832,7 @@ test("in one JSON-RPC batch, only the admitted call records usage", async () => 
   const local = await localStore();
   let client: Client | undefined;
   try {
+    await appSchema(local.pg);
     const { miltonUserId } = await resolveIdentityAccount(local.env, {
       provider: issuer,
       subject: "batched",
@@ -1878,6 +1884,7 @@ test("in one JSON-RPC batch, only the admitted call records usage", async () => 
 test("invalid store limits refuse a tool call and record no usage; a stored retired key is ignored", async () => {
   const local = await localStore();
   try {
+    await appSchema(local.pg);
     const { miltonUserId } = await resolveIdentityAccount(local.env, {
       provider: issuer,
       subject: "limited",
@@ -1966,6 +1973,7 @@ test("invalid store limits refuse a tool call and record no usage; a stored reti
 test("refused tool calls record no usage; each admitted call records one row", async () => {
   const local = await localStore();
   try {
+    await appSchema(local.pg);
     await local.db.query(sql`UPDATE store_config SET trials_enabled=true`);
     const { miltonUserId } = await resolveIdentityAccount(local.env, {
       provider: issuer,
@@ -2194,6 +2202,7 @@ test("connection keys get exactly their scope's tools; revoked, expired, malform
   const local = await localStore();
   const clients: Client[] = [];
   try {
+    await appSchema(local.pg);
     await resolveIdentityAccount(local.env, {
       provider: issuer,
       subject: "keyed",
@@ -2389,6 +2398,7 @@ test("key lookups are bounded before database access: 8 at once, then a quick 50
   let queries = 0;
   let hold: Promise<void> | undefined;
   try {
+    await appSchema(local.pg);
     await local.pg.exec(`CREATE SCHEMA IF NOT EXISTS milton_guard;
       CREATE FUNCTION milton_guard.connection_key_status(text,text,text) RETURNS boolean
         LANGUAGE sql AS $$ SELECT ($1,$2,$3)=('bounded','f:1','f:2') $$`);
@@ -2465,6 +2475,7 @@ test("key attempts are limited per load-balancer client before database access: 
     stalled = 0,
     peak = 0;
   try {
+    await appSchema(local.pg);
     await local.pg.exec(`CREATE SCHEMA IF NOT EXISTS milton_guard;
       CREATE FUNCTION milton_guard.connection_key_status(text,text,text) RETURNS boolean
         LANGUAGE sql AS $$ SELECT ($1,$2,$3)=('sourced','s:1','s:2') $$`);
@@ -2747,6 +2758,7 @@ test("final outcomes include early refusal/read failure and a logging failure ca
   let server: ReturnType<typeof createMiltonServer> | undefined,
     client: Client | undefined;
   try {
+    await appSchema(local.pg);
     await resolveIdentityAccount(local.env, {
       provider: issuer,
       subject: "outcome-fixture",

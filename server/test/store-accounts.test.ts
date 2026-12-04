@@ -2,7 +2,7 @@ import { expect, jest, spyOn, test } from "bun:test";
 import { sql } from "drizzle-orm";
 import { PgDialect } from "drizzle-orm/pg-core";
 import { localStore } from "./local-store";
-import { appStorage } from "./auth-fixtures";
+import { appSchema, appStorage } from "./auth-fixtures";
 import {
   eraseAccount,
   insideTransactions,
@@ -28,6 +28,7 @@ import {
 test("trial transition preserves saves and TPS while notices and access follow the Stripe subscription state", async () => {
   const local = await localStore();
   try {
+    await appSchema(local.pg);
     const identity = (subject: string) => ({ provider: "neon", subject });
     await resolveIdentityAccount(local.env, identity("early"));
     await local.pg.exec("UPDATE store_config SET trials_enabled=true");
@@ -344,6 +345,7 @@ const steered = (who: string) =>
 test("tenants with overlapping memo, kind and request IDs never read, change or replay each other", async () => {
   const local = await localStore();
   try {
+    await appSchema(local.pg);
     const [alpha, beta] = await tenantPair(local);
     const alphaMemo = steered("Alpha");
     const alphaMemoSaved = read(await alpha.tools.create_memo(alphaMemo));
@@ -516,6 +518,7 @@ test("identity lookup never admits or seeds an MCP caller", async () => {
   const local = await localStore();
   const identity = { provider: "neon", subject: "lookup-fixture" };
   try {
+    await appSchema(local.pg);
     await expect(
       lookupIdentityAccount(local.env, identity),
     ).rejects.toMatchObject({ code: "account_unavailable", status: 403 });
@@ -591,6 +594,7 @@ test("identity lookup never admits or seeds an MCP caller", async () => {
 test("a first sign-in that loses the identity race returns the winner's account and keeps no second account or trial", async () => {
   const local = await localStore();
   try {
+    await appSchema(local.pg);
     await local.pg.exec("UPDATE store_config SET trials_enabled=true");
     const identity = { provider: "neon", subject: "race-fixture" };
     const dialect = new PgDialect();
@@ -640,6 +644,7 @@ test("a first sign-in that loses the identity race returns the winner's account 
 test("closing an account refuses its reads, saves and replays, fences a pending save, and spares other tenants", async () => {
   const local = await localStore();
   try {
+    await appSchema(local.pg);
     const [alpha, beta] = await tenantPair(local);
     // Tools are built while Alpha is active, so every refusal below comes from
     // the per-call account lock, not from sign-in.
@@ -851,11 +856,15 @@ test("account deletion removes every tenant row, waits for an in-flight save and
       ]),
     ).rejects.toThrow("user_id_is_immutable");
     expect((await kept.store.readReport(vendorIntent)).memos).toBe(1);
-    // Re-signup with the same fingerprint: a fresh, empty account already
-    // marked canceled, so assistant reads pause; a never-deleted identity's
-    // row still waits for its trial.
-    await resolveIdentityAccount(local.env, neon("leaving"), print("leaving"));
-    const again = await lookupIdentityAccount(local.env, neon("leaving"));
+    // Re-signup (a new native user, so a new subject) with the same
+    // fingerprint: a fresh, empty account already marked canceled, so assistant
+    // reads pause; a never-deleted identity's row still waits for its trial.
+    await resolveIdentityAccount(
+      local.env,
+      neon("leaving-again"),
+      print("leaving"),
+    );
+    const again = await lookupIdentityAccount(local.env, neon("leaving-again"));
     expect(again.userId).not.toBe(gone.auth.userId);
     const fresh = await personStoreForCurrentRequest(local.env, again);
     expect(await fresh.read()).toMatchObject({ memos: [] });
@@ -900,12 +909,16 @@ test("account deletion removes every tenant row, waits for an in-flight save and
       ).status,
     ).toBe("early_access");
     // Re-signup while trials are off: no effect until trials are enabled.
-    await eraseAccount(local.db, neon("leaving"));
+    await eraseAccount(local.db, neon("leaving-again"));
     await local.pg.exec("UPDATE store_config SET trials_enabled=false");
-    await resolveIdentityAccount(local.env, neon("leaving"), print("leaving"));
+    await resolveIdentityAccount(
+      local.env,
+      neon("leaving-third"),
+      print("leaving"),
+    );
     const third = await personStoreForCurrentRequest(
       local.env,
-      await lookupIdentityAccount(local.env, neon("leaving")),
+      await lookupIdentityAccount(local.env, neon("leaving-third")),
     );
     expect((await third.trialStatus()).status).toBe("early_access");
     await local.pg.exec("UPDATE store_config SET trials_enabled=true");
@@ -940,6 +953,7 @@ test("connection keys store only a hash, list without secrets, expire, revoke, c
   const local = await localStore();
   const quiet = spyOn(console, "error").mockImplementation(() => {});
   try {
+    await appSchema(local.pg);
     const neon = (subject: string) => ({ provider: "neon", subject });
     const native = await nativeKeyStatus(local);
     const env = { ...local.env, issuer: "neon" };
@@ -1115,6 +1129,7 @@ test("connection keys store only a hash, list without secrets, expire, revoke, c
 test("an active key older than many expired keys stays listed, confirmable and revocable", async () => {
   const local = await localStore();
   try {
+    await appSchema(local.pg);
     const native = await nativeKeyStatus(local);
     const identity = { provider: "neon", subject: "rotating" };
     await resolveIdentityAccount(local.env, identity);

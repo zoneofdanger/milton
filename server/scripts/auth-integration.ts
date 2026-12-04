@@ -1473,6 +1473,32 @@ try {
       assert.equal(cut.passes, 1);
       assert.equal(cut.budget_exhausted, true);
       assert(cut.removed >= 3 * CLEANUP_BATCH);
+      // While another run holds the cleanup's lock, a run stops at once and
+      // says it overlapped, not that it caught up; the rows stay for the
+      // holder (counted below).
+      const holder = await authOwner.connect();
+      try {
+        await holder.query("BEGIN");
+        await holder.query(
+          "SELECT pg_advisory_xact_lock(hashtext('milton_auth_expiry'))",
+        );
+        const overlapped = await cleanupExpired((text, values) =>
+          ownerClient.query(text, values),
+        );
+        assert.deepEqual(
+          { ...overlapped, elapsed_ms: 0 },
+          {
+            removed: 0,
+            passes: 1,
+            elapsed_ms: 0,
+            budget_exhausted: false,
+            overlapped: true,
+          },
+        );
+      } finally {
+        await holder.query("ROLLBACK");
+        holder.release();
+      }
     } finally {
       ownerClient.release();
     }

@@ -1,24 +1,34 @@
+# The build context of apps/auth/Dockerfile, built from the repository root: everything
+# is left out, then each file or source tree the build reads is named back. A file not
+# named here stays on the operator's machine. CI builds the image (scripts/check-images.sh).
 **
 !package.json
 !bun.lock
 !tsconfig.base.json
-!server/
 !server/package.json
-!apps/
-!apps/site/
 !apps/site/package.json
-!apps/auth/
 !apps/auth/package.json
 !apps/auth/tsconfig.json
-!apps/auth/src/**
+!apps/auth/src/**/*.ts
+!apps/auth/src/**/*.tsx
+!apps/auth/src/**/*.css
+!apps/auth/src/common-passwords.json
 !apps/auth/scripts/build.ts
 !apps/auth/scripts/deliver.ts
 !apps/auth/scripts/maintain.ts
-!packages/
-!packages/theme/**
-!packages/forwarded-client/**
-**/.env*
+!apps/auth/scripts/prune-usage.ts
+!packages/theme/package.json
+!packages/theme/*.ts
+!packages/theme/*.css
+!packages/theme/public/**
+!packages/forwarded-client/package.json
+!packages/forwarded-client/*.ts
+# Never, at any depth, even under a line above (the last matching line wins, so these
+# stay last): hidden files (.env*, .dev.vars, .DS_Store, editor swap files), keys, tests,
+# dependencies and build output.
+**/.*
+**/*.key
 **/*.pem
+**/*.test.ts
 **/node_modules
 **/dist
-**/.vercel

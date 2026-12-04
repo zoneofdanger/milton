@@ -1,27 +1,33 @@
+# The build context of server/Dockerfile, built from the repository root: everything is
+# left out, then each file or source tree the build reads is named back. A file not named
+# here stays on the operator's machine. CI builds the image (scripts/check-images.sh).
 **
 !package.json
 !bun.lock
-!server/
 !server/package.json
-!server/Dockerfile
 !server/tsconfig.json
 !server/vite.config.ts
-!server/src/**
+!server/src/**/*.ts
+!server/src/**/*.tsx
+!server/src/**/*.css
 !server/scripts/build.ts
-!packages/
-!packages/theme/
+!server/scripts/e2e.ts
+!server/scripts/e2e-http.ts
+!apps/site/package.json
+!apps/auth/package.json
+!apps/auth/src/recipient.ts
 !packages/theme/package.json
 !packages/theme/*.ts
 !packages/theme/*.css
 !packages/theme/public/**
-!packages/forwarded-client/
 !packages/forwarded-client/package.json
 !packages/forwarded-client/*.ts
-!apps/
-!apps/site/
-!apps/site/package.json
-**/.env*
+# Never, at any depth, even under a line above (the last matching line wins, so these
+# stay last): hidden files (.env*, .dev.vars, .DS_Store, editor swap files), keys, tests,
+# dependencies and build output.
+**/.*
+**/*.key
 **/*.pem
+**/*.test.ts
 **/node_modules
 **/dist
-**/.vercel

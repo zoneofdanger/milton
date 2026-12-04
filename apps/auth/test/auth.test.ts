@@ -529,12 +529,63 @@ test("a page or form that fails on Milton's side logs one auth_request line with
     // Not Milton's failure: a body that is not UTF-8, a destination refused as
     // unsafe, and a session lookup auth.handler refused or has already logged.
     expect((await form("signup", new Uint8Array([0xff]))).status).toBe(503);
+    expect((await form("signup", "a".repeat(16385))).status).toBe(503);
     expect((await form("consent", "accept=true")).status).toBe(503);
     for (const status of [429, 503]) {
       session = status;
       expect(
         (await app.request("https://auth.meetmilton.com/security")).status,
       ).toBe(503);
+    }
+    expect(logged.mock.calls).toEqual([]);
+  } finally {
+    logged.mockRestore();
+  }
+});
+
+test("a body the client breaks off is the client's: no line on a form or the API", async () => {
+  const { rmSync } = await import("node:fs");
+  const { createProvider } = await import("../src/provider.ts");
+  const { createApp } = await import("../src/app.tsx");
+  const assets = await versionedAssets();
+  // The database is never reached: reading the request fails first.
+  const refused = async () => {
+    throw new Error("fixture_database_refused");
+  };
+  const pool = { on: () => pool, query: refused, connect: refused };
+  const app = createApp(
+    createProvider(fixtureConfig(), {
+      pool: pool as unknown as import("pg").Pool,
+    }),
+    assets,
+  );
+  rmSync(assets, { recursive: true, force: true });
+  // As a reset connection arrives: some bytes, then the stream fails.
+  const brokenOff = () =>
+    new ReadableStream<Uint8Array>({
+      start(controller) {
+        controller.enqueue(new TextEncoder().encode("email=person%40exa"));
+        controller.error(
+          Object.assign(new Error("aborted"), { code: "ECONNRESET" }),
+        );
+      },
+    });
+  const logged = spyOn(console, "error").mockImplementation(() => {});
+  try {
+    for (const [path, type, status] of [
+      ["/form/signin", "application/x-www-form-urlencoded", 503],
+      ["/api/auth/sign-in/email", "application/json", 400],
+    ] as const) {
+      const r = await app.request("https://auth.meetmilton.com" + path, {
+        method: "POST",
+        headers: {
+          origin: "https://auth.meetmilton.com",
+          "content-type": type,
+        },
+        body: brokenOff(),
+        duplex: "half",
+      } as RequestInit);
+      expect(r.status).toBe(status);
     }
     expect(logged.mock.calls).toEqual([]);
   } finally {

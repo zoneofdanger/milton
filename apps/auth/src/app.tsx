@@ -260,7 +260,11 @@ export function createApp(
   app.post("/form/:action", async (c) => {
     if (c.req.header("origin") !== AUTH_ORIGIN)
       return json({ error: "same_origin_required" }, 403);
-    const raw = await boundedBody(c.req.raw);
+    // Reading the request is the client's part: whatever fails while reading
+    // it (cut short, reset, over the limit, not UTF-8) is theirs, not logged.
+    const raw = await boundedBody(c.req.raw).catch(() => {
+      throw new Error("client_request");
+    });
     const f = new URLSearchParams(raw);
     if ([...new Set(f.keys())].some((k) => f.getAll(k).length > 1))
       return json({ error: "ambiguous_form" }, 400);
@@ -428,18 +432,15 @@ export function createApp(
     return new Response(null, { status: 303, headers: redirectHeaders });
   });
   app.onError((error, c) => {
-    // One line for a failure that is Milton's (the database, native), with
-    // the route's pattern from the table above, never the URL. None for the
-    // client's own mistake (a body too large or not UTF-8), a destination
-    // refused as unsafe, or a session lookup auth.handler refused or has
-    // already logged.
-    const notMilton =
-      error.message === "body_limit" ||
-      error.message === "unsafe_native_destination" ||
-      error.message === "native_session_unavailable" ||
-      (error instanceof TypeError &&
-        "code" in error &&
-        error.code === "ERR_ENCODING_INVALID_ENCODED_DATA");
+    // One line for a failure of Milton's dependencies (the database, native),
+    // with the route's pattern from the table above, never the URL. None for
+    // a failure reading the request (the client's), a destination refused as
+    // unsafe, or a session lookup auth.handler refused or has already logged.
+    const notMilton = [
+      "client_request",
+      "unsafe_native_destination",
+      "native_session_unavailable",
+    ].includes(error.message);
     if (!notMilton)
       console.error("auth_request", {
         ...safeError(error),

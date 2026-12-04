@@ -107,8 +107,9 @@ are in [server/README.md](../server/README.md).
   three fonts), never arbitrary paths. A URL whose `?v=` matches the bytes' build hash
   caches for a year as immutable; any other URL revalidates by ETag; CSS and SVG go out
   brotli or gzip per Accept-Encoding.
-- Errors that escape the routes show browsers a "PC LOAD LETTER" page, and everything
-  else gets a JSON 503.
+- On the app and MCP, errors that escape the routes show browsers a "PC LOAD LETTER"
+  page, and everything else gets a JSON 503. The admission service answers them with an
+  empty 503.
 - Error logs hold only the location, class name and code, never messages or tokens.
 - The client address for per-network limits comes from `packages/forwarded-client`: the
   second-to-last `X-Forwarded-For` entry Google's load balancer appends, never the first.
@@ -124,8 +125,9 @@ All under `server/scripts/`.
 - `migrate.ts` applies writing migrations only as `neondb_owner`; explicit `--app-auth`
   applies the app-only migration 005 after native 004 as an approved app migration
   owner, with no runtime startup migration. It takes the owner connection from
-  `MILTON_OWNER_DATABASE_URL` for a release (set but empty is refused), otherwise from
-  `server/.dev.vars`, and never from an inherited `DATABASE_URL`.
+  `MILTON_OWNER_DATABASE_URL` for a release (set but empty is refused), and never from
+  an inherited `DATABASE_URL`. Only the writing migrations fall back to
+  `server/.dev.vars` when it is unset; `--app-auth` reads only the environment variable.
 - `check-mcp.ts` holds the SDK client check `mcp.test.ts` runs ([mcp](mcp.md)).
 - `check-auth-integration.ts` builds actual product modules with production
   minification under Node 26 and PostgreSQL 18 and mocks only external boundaries.

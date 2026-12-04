@@ -301,8 +301,9 @@ secret is in the file you named.
   ask with the same admission inputs shares the first's outcome, a refusal included, and
   still runs its own `bind_flow`, so a session or binding that ends between the two is
   refused; nothing carries to another request.
-- The auth service waits 5 s, ID token fetch included, for the admission. Revisit that
-  when billing is turned on, since the app's worst case with Stripe is about 15 s.
+- The auth service waits 5 s, ID token fetch included, for the admission. Billing is on,
+  and the app's worst case with Stripe is about 15 s (up to three 5 s Stripe calls at an
+  account's first sign-in, TODO #31). Whether to raise the wait is an open question.
 - Admission (on the app's database login) checks the dedicated eligibility-key policy,
   then creates or finds one stable internal `m_*` account and its trial and applies
   existing subscription admission ([billing](billing.md)); untrusted or invalid handoffs
@@ -329,7 +330,7 @@ How MCP checks a key is in [mcp](mcp.md).
   say so), then under "Expired keys" the 20 most recently expired, never a secret or
   hash.
 - Creating a key takes a name (1 to 60 characters, one line), Read only (default) or Read
-  and save, and 30, 90 (default) or 365 days or Never. It needs the form's CSRF and
+  and write, and 30, 90 (default) or 365 days or Never. It needs the form's CSRF and
   Origin checks and a sign-in within 5 minutes, since a key outlives the browser session.
 - An account can have 20 active (unrevoked, unexpired) keys; creation takes the account
   lock so the cap holds.

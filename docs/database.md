@@ -174,9 +174,9 @@ production order and snapshots are in [migrations](deploy/migrations.md).
   triggers' account lock from `FOR UPDATE` to `FOR NO KEY UPDATE`, so no save waits on a
   usage row's foreign-key check.
 - The native auth migrator applies each migration file and its ledger row in one
-  transaction under an advisory lock, so a crash leaves both or neither; a file that
-  commits or rolls back the transaction itself fails after running and gets no ledger
-  row.
+  transaction under an advisory lock, so a crash leaves both or neither. A file with a line that
+  is only `BEGIN;`, `COMMIT;` or `ROLLBACK;` is refused before it runs; one that ends
+  the transaction any other way fails after running. Neither gets a ledger row.
 
 ## Migrations
 
@@ -204,8 +204,8 @@ production order and snapshots are in [migrations](deploy/migrations.md).
   [migrations](deploy/migrations.md#additive-and-incompatible-changes).
   `0017_request_rules` added one check, validating every memo without rewriting it,
   after the request preflight in the same section.
-- The unread `deleted_identities` table (`0005`), the legacy mapping tables (owner file
-  `008`), the generated `payload_bytes` columns (`0006`), the daily allowance's
+- The unread `deleted_identities` table (`0005`), the legacy mapping table
+  `milton_app.legacy_mapping` (owner file `008`), the generated `payload_bytes` columns (`0006`), the daily allowance's
   `usage_daily` table and `daily_calls` key (`0008`) and the app session's stored native
   access token (owner file `013`) are gone. Saves reserve nothing and no runtime reads
   model or spend settings.

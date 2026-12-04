@@ -101,8 +101,10 @@ pending migration in one transaction, so the scan would still run under the add'
   pending files in order, each in one transaction with its ledger row.
 - **Owner grant files** in `server/migrations/` run with
   `psql -X -v ON_ERROR_STOP=1 -f <file>`, as `neondb_owner`, or as the `milton_app` owner
-  `milton_app_owner` for files that change the `milton_app` schema. Each is one transaction,
-  and most revoke before granting, so rerunning converges. As `milton_app_owner`, go
+  `milton_app_owner` for files that change the `milton_app` schema. Each is one transaction
+  except `000-app-owner.sql` and `005-app-roles.sql`, which have no `BEGIN`/`COMMIT`, so
+  psql commits each of their statements as it runs. Most revoke before granting, so
+  rerunning converges. As `milton_app_owner`, go
   **through the direct host**: Neon's pooler refuses the `role` startup option.
 - **Then the role audit:** `server/scripts/check-runtime-role.ts` must print `ok` for app and
   MCP before rolling out code that needs the change. With `MILTON_SERVICE=app` or `mcp` it

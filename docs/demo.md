@@ -238,8 +238,8 @@ an invite offer ("earn $10 in usage credits") or a new-model announcement. No do
 setting or environment variable turns these off (checked against the settings and
 environment variable docs, 2026-11-13). Each one stops after a few showings on a
 profile, so `record` launches the client unrecorded first and records only once the
-banner shows nothing under its fixed lines; it relaunches up to three times, then
-refuses. The take therefore has no cut. Starting the cast after the banner was tried
+banner shows nothing under its fixed lines; it launches it at most three times in
+all, then refuses. The take therefore has no cut. Starting the cast after the banner was tried
 and rejected: with capture paused during the launch, the player received only Claude
 Code's partial redraws, so the input box never appeared.
 
@@ -248,8 +248,11 @@ Code's partial redraws, so the input box never appeared.
 - The working folder must name no home folder or user; support files (shell rc, MCP
   config, tmux config) live in `/private/tmp/milton-demo-support`, off screen.
 - The shell prompt is `$ `, history is off, and the shell, tmux and client start from a
-  clean environment holding only the path, home, locale, the key and the profile (and,
-  for Claude Code, `CLAUDE_CODE_DISABLE_AUTO_MEMORY=1`). The typed `claude` and `codex`
+  clean environment holding only the path, home, locale, temporary folder, user name
+  (`USER`, `LOGNAME`), `SHELL=/bin/zsh`, `TERM`, Sam's git config
+  (`GIT_CONFIG_GLOBAL`, `GIT_CONFIG_NOSYSTEM=1`), the key, `ZDOTDIR` pointing at the
+  support folder and the profile (and, for Claude Code,
+  `CLAUDE_CODE_DISABLE_AUTO_MEMORY=1`). The typed `claude` and `codex`
   are shell functions that add the MCP config, the two allowed Milton tools, Claude
   Code's `--disable-slash-commands` and Codex's update-check switch off screen.
 - `scan` reads the cast's header, its raw events and its screen text with escape codes

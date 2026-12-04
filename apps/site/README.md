@@ -1,11 +1,11 @@
 # Milton landing page
 
-The public site is a static Astro app with a home page, `/setup`, `/privacy` and
-`/terms`. It uses the shared theme, fonts, folder mark and printer favicon from
+The public site is a static Astro app; its pages are described in
+[site](../../docs/site.md). It uses the shared theme, fonts, folder mark and printer favicon from
 `packages/theme`.
-It has no server, database or environment variables. A small browser script handles
-copying the public setup prompt and dismissing its disclosure; AI links and
-manual prompt selection still work without JavaScript.
+It has no server, database or environment variables. Small browser scripts handle
+copying the setup prompts and dismissing the setup disclosure, among other page
+behaviour; AI links and manual prompt selection still work without JavaScript.
 
 From the repository root:
 
@@ -27,16 +27,11 @@ states the plan: 30 days free with no credit card, then $5.01 USD a month. That 
 is true only once trials are switched on, so it is published in the same hour as the
 billing release; the site itself has no billing. `/setup` provides
 client-specific guidance and links to official documentation; no connection is
-created merely by visiting the guide. `AssistantSetup.astro` owns the shared public
-setup prompt and encoded Claude/ChatGPT launch links. No account data goes into
+created merely by visiting the guide. `AssistantSetup.astro` shows the shared public
+setup prompt from `packages/theme/setup-prompt.ts` and builds the encoded
+Claude/ChatGPT launch links. No account data goes into
 the links. The providers control login and prompt handling; manual copying is the
 fallback. The prompt requires approval before saving and preserves existing preferences.
-
-Grok Bot, Muse and Claude Duet have documentation-based setup guides, explicitly
-marked as not yet verified with Milton. Do not promote them as verified clients
-until sign-in, reading, saving and reconnecting have passed in real client sessions.
-The shared copy-prompt flow works as a manual starting point; no unverified
-provider-specific prompt-prefill URLs are generated for these clients.
 
 ## Hosting
 
@@ -58,8 +53,8 @@ main builds and publishes the site, whatever it touches (an ignored-build-step c
 was tried on 2026-11-03 and failed: git is not available to that step on this project,
 so every push builds; a build takes about a minute). A branch can only produce a preview: build one with
 `vercel deploy --project milton-site --scope zoneofdanger` (never `--prod`) from the
-repository root, where `.vercelignore` keeps only `apps/site`, `packages/theme` and the
-workspace manifests. Never promote a branch build; land it and let the push publish.
+repository root, which uploads only what `.vercelignore` keeps
+([site](../../docs/site.md#build-and-publish)). Never promote a branch build; land it and let the push publish.
 
 The site build must stay inside that upload set: importing from `server/` or another
 excluded path builds locally but fails on Vercel. `bun run build:site-upload` (also

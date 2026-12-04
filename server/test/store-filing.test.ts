@@ -164,6 +164,11 @@ test("tiers come from the memo's source; shapes that contradict it are refused b
         /not both/,
       ],
       [{ kind_id: "k", new_kind: "vendor decline" }, /not both/],
+      // Two issues on one field: the verb agrees with the one path printed.
+      [
+        { context: { summary: "x".repeat(300) + "\u0007", medium: "email" } },
+        /: memo\.context\.summary is malformed;/,
+      ],
     ];
     for (const [memo, message] of cases)
       await expect(store.saveMemo(memoSave(memo))).rejects.toMatchObject({

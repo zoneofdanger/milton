@@ -104,22 +104,22 @@ export function compiledMemos(
         });
       }
       const parsed = saveMemoInput.safeParse(raw);
-      if (!parsed.success)
+      if (!parsed.success) {
+        const malformed = [
+          ...new Set(
+            parsed.error.issues.map((i) => i.path.join(".") || i.message),
+          ),
+        ].slice(0, 5);
         throw new StoreError(
           "invalid_input",
           parsed.error.issues.find((i) => i.message === oneChange)
             ? oneChange + " Nothing was changed."
-            : `create_memo: ${[
-                ...new Set(
-                  parsed.error.issues.map((i) => i.path.join(".") || i.message),
-                ),
-              ]
-                .slice(0, 5)
-                .join(", ")} ${
-                parsed.error.issues.length === 1 ? "is" : "are"
+            : `create_memo: ${malformed.join(", ")} ${
+                malformed.length === 1 ? "is" : "are"
               } malformed; see the input schema. Nothing was changed.`,
           400,
         );
+      }
       const checked = parsed.data.memo && checkMemo(parsed.data.memo);
       if (checked && !checked.ok)
         throw new StoreError(

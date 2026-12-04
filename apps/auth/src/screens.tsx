@@ -1,6 +1,7 @@
 /** @jsxImportSource hono/jsx */
 import type { Child } from "hono/jsx";
 import type { StaticAssets } from "@milton/theme/assets";
+import { APP_ORIGIN } from "./config.ts";
 
 // Both faces render on every page; preloading lets them arrive before first
 // paint under font-display: optional. Only the Latin JetBrains Mono is
@@ -58,7 +59,7 @@ export function Page({
           <a href="/login" aria-label="Milton home">
             Milton<span>YOUR WRITING, KEPT.</span>
           </a>
-          <a href="https://app.meetmilton.com/">Back to Milton</a>
+          <a href={APP_ORIGIN + "/"}>Back to Milton</a>
         </header>
         <main>
           <div class="sheet">
@@ -487,7 +488,7 @@ export function Security({
       <p>
         Ending browser sessions leaves AIs with offline access connected. Manage
         AI connections and account deletion in{" "}
-        <a href="https://app.meetmilton.com/assistants">Milton</a>.
+        <a href={APP_ORIGIN + "/assistants"}>Milton</a>.
       </p>
       <form method="post" action="/form/signout">
         <button class="secondary">Sign out</button>

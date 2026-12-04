@@ -2284,6 +2284,14 @@ test("OIDC callback is correlated once, checks native proof on every use, and cl
     );
   };
   try {
+    // A callback completes only in the browser that started it, and only
+    // while its flow is unexpired.
+    const other = browser(app, new Map());
+    await other("/login");
+    expect((await other(await start())).status).toBe(401);
+    const late = await start();
+    await local.db.query(sql`UPDATE milton_app.flow SET expires_at=now()`);
+    expect((await send(late)).status).toBe(401);
     let callback = await start();
     expect((await send(callback)).status).toBe(303);
     // The native access token proves the sign-in and is never stored: no field
@@ -2313,6 +2321,15 @@ test("OIDC callback is correlated once, checks native proof on every use, and cl
     await local.db.query(
       sql`UPDATE milton_guard.fixture_authority SET active=true`,
     );
+    // An app session past its expiry signs nothing in, whatever the cookie.
+    await local.db.query(
+      sql`UPDATE milton_app.session SET expires_at=created_at`,
+    );
+    expect((await send("/tps-report")).status).toBe(403);
+    await local.db.query(
+      sql`UPDATE milton_app.session SET expires_at=created_at+interval '1 hour'`,
+    );
+    expect((await send("/tps-report")).status).toBe(200);
     for (const fault of ["/oauth2/token", "/oauth2/userinfo", "network"]) {
       callback = await start();
       protocol.state.down = fault;
@@ -2351,6 +2368,8 @@ test("OIDC callback is correlated once, checks native proof on every use, and cl
       "wrongIssuer",
       "wrongAudience",
       "wrongSid",
+      "unverified",
+      "refresh",
     ] as const) {
       callback = await start();
       protocol.state[fault] = true;

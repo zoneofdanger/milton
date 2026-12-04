@@ -119,6 +119,8 @@ export async function protocolFixture(config: RuntimeConfig) {
     wrongIssuer: false,
     wrongAudience: false,
     wrongSid: false,
+    unverified: false,
+    refresh: false,
     expires: 3600,
     calls: [] as string[],
   };
@@ -186,13 +188,14 @@ export async function protocolFixture(config: RuntimeConfig) {
         expires_in: state.expires,
         id_token: id,
         scope: "openid profile email",
+        ...(state.refresh ? { refresh_token: "fictional-refresh" } : {}),
       });
     }
     if (path === "/oauth2/userinfo")
       return Response.json({
         sub: state.wrongSubject ? "another" : state.subject,
         email: "person@example.invalid",
-        email_verified: true,
+        email_verified: !state.unverified,
       });
     if (path === "/oauth2/introspect")
       return Response.json({

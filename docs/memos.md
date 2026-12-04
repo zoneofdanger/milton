@@ -204,7 +204,7 @@ changes: the AI-labelled changes and quote matching the spec proposed were left 
   own marker, and NULL otherwise; `by` and `tweak_id` stay NULL ([database](database.md)).
   No client-supplied change row, label or link is accepted.
 - A saved or unchanged result's `memo` carries `changes: {state, found}`: the state and
-  the rows that are not format. A save's stored receipt holds only these, never a side
+  the count of rows that are not format. A save's stored receipt holds only these, never a side
   ([saves](saves.md#receipts)).
 - Changes never rank or score anything. Which are served, and how, is in
   [reports](reports.md#what-they-changed).
@@ -328,9 +328,11 @@ measured per client before any claim of reliability.
   instead of keeping two; never for a draft it wrote, new writing or a new piece built
   from an old one as a template, and not when the text holds a secret or other people's
   words (Peter, 2026-11-18, [saves](saves.md#starting-text)). The field's description
-  and one clause of `create_memo`'s say so; the server instructions don't. Before
-  release, a fictional two-session run measures whether AIs send it byte-exact
-  ([spec](research/starting-text-spec-2026-11-18.md#check-before-release)).
+  and one clause of `create_memo`'s say so; the server instructions don't. A fictional
+  two-session check on 2026-11-18 found every `started_from` that named stored text
+  sent byte-exact, and the right memo updated in 36 of 36 edits in Claude Code and in
+  Codex, with no other memo overwritten
+  ([check](research/starting-text-check-2026-11-18.md)).
 - Don't save abandoned drafts, writing not in the person's own voice (for someone else,
   a template), a final holding a secret (say why; never redact), saves the person
   declines, or, with `keep_memos` false, anything but replaces and what they asked to

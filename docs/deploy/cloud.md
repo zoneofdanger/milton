@@ -127,7 +127,10 @@ After propagation, verify TLS 1.0/1.1 refusal and trusted TLS 1.2/1.3 connection
 authorization CNAMEs for app, MCP and auth. Apex, www and mail records stay unchanged.
 Validate URL maps with
 `gcloud compute url-maps validate --global --load-balancing-scheme=EXTERNAL_MANAGED --source=<file>`
-before importing them.
+before importing them. ⚠ Neither file holds the `auth.meetmilton.com` host rule:
+`https-routing.yaml` sends every host but app to `milton-mcp`, and `http-redirect.yaml`
+redirects every host but app to `mcp.meetmilton.com`. Importing either as it is would route
+the auth host to MCP, so export the live map first and work from that.
 
 **DMARC (Peter's go, 2026-11-09):** Cloudflare DMARC Management is enabled for
 meetmilton.com, at `p=none` with reports in the Cloudflare dashboard (`notifications.`
@@ -210,11 +213,12 @@ versioned release storage and the corresponding private keys in platform secret 
 Keep `.env*` and `.env.keys` out of git, images, command arguments and logs. Never add an
 application endpoint to extract nonexportable secrets.
 
-- Cloud Run mounts `milton-<role>-env:<version>` at `/run/milton/.env`, sets
-  `MILTON_ENCRYPTED_ENV_FILE` to that path, and receives `DOTENV_PRIVATE_KEY` from its own
-  key secret. Pin numeric secret versions; changing `latest` would make rollback ambiguous.
-  The versions each service mounts now are in [serving](serving.md); record what the
-  serving revisions mount before each release.
+- Cloud Run mounts `milton-<role>-env:<version>` as a file and receives
+  `DOTENV_PRIVATE_KEY` from its own key secret. App, MCP and admission read the file's path
+  from `MILTON_ENCRYPTED_ENV_FILE` (`/run/milton/.env` in their manifests); the auth service
+  and its mail job read it from `AUTH_ENCRYPTED_ENV_FILE`. Pin numeric secret versions;
+  changing `latest` would make rollback ambiguous. The versions each service mounts now are
+  in [serving](serving.md); record what the serving revisions mount before each release.
 - Auth has its own pair, `milton-auth-env` and `milton-auth-key`; admission has
   `milton-admit-env` and `milton-admit-key`. At the 2026-11-07 cutover the services mounted
   `milton-app-env` 4 / `milton-app-key` 2, `milton-mcp-env` 4 / `milton-mcp-key` 2 and

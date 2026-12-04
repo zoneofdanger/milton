@@ -68,7 +68,8 @@ release's record goes in [history](../history.md). How to release and roll back:
 - **Site:** Vercel production deployment of main at `723de1d` (#184: `/write-like-me`, its
   footer link and its `/llms.txt` line; #183: the preference lines on `/setup` and
   `/for-agents`).
-  Rollback: Vercel's previous production deployment.
+  Rollback: Vercel's previous production deployment, which stops automatic publishing
+  until undone ([releases](releases.md#rollback)).
 - **Secrets:** app `milton-app-env` 4 / `milton-app-key` 2, MCP `milton-mcp-env` 4 /
   `milton-mcp-key` 2 and auth `milton-auth-env` 2 / `milton-auth-key` 1, as at the 2026-11-07
   cutover (no release since recorded a change; confirm before the next one); admission

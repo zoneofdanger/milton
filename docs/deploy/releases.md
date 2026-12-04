@@ -22,7 +22,9 @@ release's record to [history](../history.md).
 ## Before a release
 
 1. Validate the app and MCP with fictional data in an explicitly isolated environment.
-   Never copy personal memos into staging.
+   None is standing: the validation hosting was decommissioned and is recreated explicitly
+   for validation ([cloud](cloud.md#cloud-resources)). Never copy personal memos into
+   staging.
 2. Record the current revision IDs, image digests and numeric secret versions before a
    release (they should match [serving](serving.md)). Preserve those resources for
    rollback.
@@ -120,8 +122,9 @@ in production without it.
    ([e2e](e2e.md)) is the one that may be written.
 3. After an app release, run `bun scripts/probe-forms.ts https://app.meetmilton.com` from
    `server/`. It posts a signed-out form the way Chrome does (`Origin: null`). `PASS`
-   (exit 0) means the form reached the sign-in check; `FAIL` means `csrf_refused`, so roll
-   back the app.
+   (exit 0) means the form reached the sign-in check; `FAIL` (exit 1) means `csrf_refused`,
+   so roll back the app; `UNEXPECTED: form post answered <status>` (exit 1) means the answer
+   was neither. Only `PASS` with exit 0 passes.
 4. The usual live checks, as each release record lists them: health 200 on app, MCP and
    auth (`/api/auth/ok`), app home 200, MCP 401 unauthenticated, the forms probe, one manual
    `milton-e2e-daily` run passing
@@ -140,8 +143,9 @@ in production without it.
      --format='table(state,openTime,policy.displayName,resource.labels)'
    ```
 
-   No output passes. Any row (gate or page, open or opened since the deploy) means
-   investigate before calling the release done; a gate row names its condition's service or
+   No output with exit 0 passes; a query that fails also prints no rows. Any row (gate or
+   page, open or opened since the deploy) means investigate before calling the release
+   done; a gate row names its condition's service or
    job. The filter runs on the server (`state`, `open_time`, `policy.display_name`). This
    replaces the manual 5-minute watch. An alert whose policy was deleted can stay `OPEN`
    (seen 2026-11-08 with the delivery test's policy); judge such a row by its policy name.
@@ -180,6 +184,10 @@ gcloud run revisions list --service=milton-app --project=milton-510506 --region=
 - If a revision is no longer available, restore its saved service manifest with its pinned
   image and matching secret versions using the release procedure above.
 - Do not restore the old Vercel CNAME: the project and its deployments no longer exist.
+- The site rolls back to Vercel's previous production deployment (Instant Rollback). After
+  one, Vercel stops putting new pushes to main live until a deployment is promoted again,
+  so once the fix is on main, promote its deployment (`vercel promote <deployment>`, or
+  undo the rollback in the dashboard) to restore automatic publishing.
 
 See [Google's revision rollback guide](https://docs.cloud.google.com/run/docs/rollouts-rollbacks-traffic-migration).
 
@@ -216,7 +224,8 @@ unused grants and dropping the retired tables and columns); after it, fix forwar
 3. **The old app** (with admission), then drain the new app.
 4. **The job image**, under the forward conditions (no active or pending execution, no
    manual start, finished before the next scheduled run), then one manual execution.
-5. **The previous auth revision**, then **the previous site deployment**.
+5. **The previous auth revision**, then **the previous site deployment** (which stops
+   automatic publishing until undone, [above](#rollback)).
 
 After a rollback, AIs still holding the new contract may fail drafted saves even as fresh
 saves until their tools refresh, and old reports, the old writing tools and the old export
@@ -228,7 +237,10 @@ Off until both `AUTH_TURNSTILE_SITE_KEY` and `AUTH_TURNSTILE_SECRET_KEY` are in 
 environment; the image starts with neither. To turn it on: create the widget for hostname
 `auth.meetmilton.com` in Cloudflare; mint the next `milton-auth-env` version with the secret
 key added (the site key is public and may go in the payload or as a plain variable); deploy
-`milton-auth` with that pinned version. The mail and maintenance jobs do not need it. Then
+`milton-auth` with that pinned version. The mail and maintenance jobs do not use Turnstile,
+but the mail job reads the same config, which refuses either key without the other
+(`apps/auth/src/config.ts`): every auth service and job that loads it must see both keys or
+neither, so a mail job on a payload version holding the secret key needs the site key too. Then
 load `/signup` (the widget renders, no CSP error in the console) and complete one real
 sign-up; milton-auth's log should have no `auth_turnstile` line (each one is a siteverify
 failure, logged with Cloudflare's code names or a fixed label; `http_error`, `network`,

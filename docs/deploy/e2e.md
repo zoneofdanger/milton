@@ -91,7 +91,8 @@ code (`TEST_*` or `OWNER_ROLE_REQUIRED`,
 its message.
 
 If any step fails, never sign in by hand. Fix the cause and run the same command with
-`--resume` added and the same file: it reads the file's password, refuses a file that
+`--resume` after `--apply` and the same file still last (the script takes its last argument
+as the file, so `--resume` after it is refused with the usage): it reads the file's password, refuses a file that
 already holds a key, binds or finds the marked, trial-free account (adopting the one marked
 account a failed run left without its native user, refusing an unmarked one), creates the
 native user only if it is missing, verifies the binding and only then signs in and mints the
@@ -296,8 +297,11 @@ afterwards.
 ## Renew the key
 
 Renew the key before it expires (the check warns from 30 days out): sign in to the app as
-the test account with the file's password, create a new 365-day read-and-write key, replace
-`E2E_CONNECTION_KEY` and revoke the old one. A renewed key is a new secret version:
+the test account with the file's password, create a new 365-day read-and-write key and
+replace `E2E_CONNECTION_KEY`. A renewed key is a new secret version:
 `gcloud secrets versions add` from the updated file, then
 `gcloud run jobs update milton-e2e-daily --set-secrets=/run/milton-e2e/account.env=milton-e2e-account:<n>`
-(region and project as above), then disable the old version.
+(region and project as above), then one manual run passing
+(`gcloud run jobs execute milton-e2e-daily --project=milton-510506 --region=us-east4 --wait`),
+and only then revoke the old key and disable the old version. The job reads the old version
+until it is updated, so a key revoked earlier fails any scheduled run in between.

@@ -157,6 +157,29 @@ export async function saveCustomerState(
     WHERE stripe_customer_id=${customer} AND ${billable}`);
 }
 
+/** Whether the customer's row already holds what Stripe answered: every column
+ * saveCustomerState would set has that value. */
+export async function customerHolds(
+  db: StoreSession,
+  customer: string,
+  state: StripeSubscriptionState | "canceled",
+) {
+  const holds =
+    state === "canceled"
+      ? sql`subscription_status='canceled'`
+      : sql`(stripe_subscription_id,subscription_status,trial_end,current_period_start,
+          current_period_end) IS NOT DISTINCT FROM (${state.id}::text,${state.status}::text,
+          to_timestamp(${state.trialEnd}::double precision),
+          to_timestamp(${state.periodStart}::double precision),
+          to_timestamp(${state.periodEnd}::double precision))`;
+  return (
+    (
+      await db.query(sql`SELECT 1 FROM trial_accounts
+    WHERE stripe_customer_id=${customer} AND ${billable} AND ${holds}`)
+    ).length > 0
+  );
+}
+
 /** Every stored Stripe customer of an account billing serves (not a test
  * account), for the owner's resync. */
 export async function storedCustomers(db: StoreSession) {

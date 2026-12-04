@@ -2579,22 +2579,25 @@ test("checkout's live read never lands over a newer write, an empty one included
       sql`UPDATE trial_accounts SET subscription_status='trialing'`,
     );
     const paid = stripeSubscription("active");
+    const paidState = {
+      id: paid.id,
+      status: paid.status,
+      trialEnd: paid.trial_end,
+      periodStart: paid.items.data[0]!.current_period_start,
+      periodEnd: paid.items.data[0]!.current_period_end,
+    };
+    const webhook = (id: string, read: () => Promise<typeof paidState>) =>
+      applyStripeEvent(
+        local.env,
+        { id, type: "invoice.paid", payloadSha256: "0".repeat(64) },
+        "cus_fixture",
+        read,
+      );
     conflicts = 1;
     stripe.onList = async () => {
       if (conflicts-- <= 0) return;
       stripe.subscriptions = [paid];
-      await applyStripeEvent(
-        local.env,
-        { id: "evt_paid", type: "invoice.paid", payloadSha256: "0".repeat(64) },
-        "cus_fixture",
-        async () => ({
-          id: paid.id,
-          status: paid.status,
-          trialEnd: paid.trial_end,
-          periodStart: paid.items.data[0]!.current_period_start,
-          periodEnd: paid.items.data[0]!.current_period_end,
-        }),
-      );
+      await webhook("evt_paid", async () => paidState);
     };
     stripe.subscriptions = [stripeSubscription("canceled")];
     stripe.calls.length = 0;
@@ -2636,6 +2639,56 @@ test("checkout's live read never lands over a newer write, an empty one included
       "POST /v1/customers/cus_fixture",
       "POST /v1/customers/cus_fixture",
     ]);
+    // Three overlapping clicks while Stripe agrees with the row: Stripe answers
+    // a list only once every click still running is waiting on one, so each
+    // read overlaps the others. A read the row already holds writes nothing,
+    // so none conflicts and all three reach the portal.
+    const revision = async () =>
+      (
+        await local.db.query<{ revision: string }>(
+          sql`SELECT stripe_revision::text AS revision FROM trial_accounts`,
+        )
+      )[0]!.revision;
+    stripe.subscriptions = [paid];
+    expect(await (await send("/billing/checkout", {})).text()).toContain(
+      "billing.stripe.com",
+    );
+    const agreed = await revision();
+    let running = 3;
+    const waiting: (() => void)[] = [];
+    const answer = () => {
+      if (waiting.length >= running) for (const go of waiting.splice(0)) go();
+    };
+    stripe.onList = () =>
+      new Promise<void>((go) => {
+        waiting.push(go);
+        answer();
+      });
+    const three = await Promise.all(
+      [1, 2, 3].map(() =>
+        send("/billing/checkout", {}).finally(() => {
+          running--;
+          answer();
+        }),
+      ),
+    );
+    stripe.onList = async () => {};
+    expect(three.map(({ status }) => status)).toEqual([200, 200, 200]);
+    for (const response of three)
+      expect(await response.text()).toContain("billing.stripe.com");
+    expect(await revision()).toBe(agreed);
+    // A webhook whose read is out while a click finds Stripe agreeing with the
+    // row: the click writes nothing, so the webhook lands on its first read.
+    let reads = 0;
+    let during: Response | undefined;
+    expect(
+      await webhook("evt_duringClick", async () => {
+        if (reads++ === 0) during = await send("/billing/checkout", {});
+        return paidState;
+      }),
+    ).toEqual({ recorded: true });
+    expect(reads).toBe(1);
+    expect(await during!.text()).toContain("billing.stripe.com");
   } finally {
     await fixture.dispose();
   }
@@ -2736,18 +2789,28 @@ test("checkout reads Stripe before trusting a stored subscription, stores what i
     });
     expect((await row()).status).toBe("active");
     expect(await access()).toBe("paid");
-    // Stored and Stripe agree: one extra read, and the same values written
-    // again, which advances the revision as every write does.
+    // Stored and Stripe agree: one extra read, and nothing written, the
+    // revision included.
     const before = await row();
     expect(await click()).toMatchObject({
       status: 200,
       to: portalUrl,
       calls: [listCall, emailCall, "POST /v1/billing_portal/sessions"],
     });
-    expect(await row()).toEqual({
-      ...before,
-      revision: String(Number(before.revision) + 1),
+    expect(await row()).toEqual(before);
+    // Stripe lists nothing for a customer whose subscription is stored: as
+    // with the webhook, the row reads canceled and the person reaches Checkout.
+    stripe.subscriptions = [];
+    expect(await click()).toMatchObject({
+      status: 200,
+      to: checkoutUrl,
+      calls: [listCall, emailCall, "POST /v1/checkout/sessions"],
     });
+    expect(await row()).toMatchObject({
+      status: "canceled",
+      subscription: before.subscription,
+    });
+    expect(await access()).toBe("expired");
     // A failed read answers today's 503, sells nothing and changes neither the
     // stored state nor access: a paying person is never locked out by it.
     const failures = [

@@ -27,6 +27,7 @@ import {
   recordStripeEvent,
   saveStripeSubscription,
   saveCustomerState,
+  customerHolds,
   storedCustomers,
   stripeCustomerRow,
   stripeEventRecorded,
@@ -477,8 +478,11 @@ export function billingForAccount(bindings: StoreBindings, userId: string) {
     clearCustomer: () => clearStripeCustomer(db, userId),
     /** Reads Stripe with no transaction open, as the webhook does, and returns
      * what the read found, storing it if anything, only over an unchanged row (see
-     * stripeConflict). An empty answer is checked too: it is what lets checkout
-     * sell a subscription. `read` gets the stored subscription. */
+     * stripeConflict). A read the row already holds writes nothing and stands
+     * whatever the revision, so a click that agrees with the row never makes
+     * another writer read again, and is never made to. An empty answer is checked
+     * too: it is what lets checkout sell a subscription. `read` gets the stored
+     * subscription. */
     syncSubscription: async (
       customer: string,
       read: (
@@ -493,6 +497,10 @@ export function billingForAccount(bindings: StoreBindings, userId: string) {
           if (state) await saveCustomerState(tx, customer, state);
           return state;
         },
+        async (tx, state) =>
+          state && (await customerHolds(tx, customer, state))
+            ? { written: state }
+            : undefined,
       );
       return result ? result.written : read(null);
     },
@@ -543,12 +551,15 @@ const stripeConflict = () =>
 
 /** Reads the customer's Stripe state with no transaction open and writes it over
  * an unchanged revision, reading again once on a conflict (see stripeConflict).
- * Nothing, without reading, when no billable row holds the customer. */
+ * Nothing, without reading, when no billable row holds the customer. `held`, if
+ * given, answers instead of writing when the locked row already holds the read,
+ * whatever its revision: nothing would change, so nothing older can land. */
 async function overUnchanged<S, T>(
   db: StoreDatabase,
   customer: string,
   read: (row: { subscription: string | null }) => Promise<S>,
   write: (tx: StoreSession, state: S) => Promise<T>,
+  held?: (tx: StoreSession, state: S) => Promise<{ written: T } | undefined>,
 ): Promise<{ written: T } | undefined> {
   for (let attempt = 0; attempt < 2; attempt++) {
     const before = await stripeCustomerRow(db, customer);
@@ -556,6 +567,8 @@ async function overUnchanged<S, T>(
     const state = await read(before);
     const result = await db.transaction(async (tx) => {
       const row = await stripeCustomerRow(tx, customer, true);
+      const kept = row && (await held?.(tx, state));
+      if (kept) return kept;
       if (row?.revision !== before.revision) return undefined;
       return { written: await write(tx, state) };
     });

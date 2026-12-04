@@ -446,7 +446,8 @@ async function billingRoute(ctx: PageContext): Promise<Response> {
   // The stored status can lag Stripe by hours while a webhook retries, or for
   // good when webhooks stop arriving, so Stripe decides: a managed subscription
   // there goes to the portal, anything else to Checkout, and what was read is
-  // stored, as the webhook stores it. A failed read changes nothing. Two
+  // stored through the webhook's compare-and-set, unless the row already holds
+  // it (docs/billing.md). A failed read changes nothing. Two
   // sessions opened before either is paid stay possible, but each expires after
   // 31 minutes instead of Stripe's default 24 hours, so an abandoned tab cannot
   // pay a day later.

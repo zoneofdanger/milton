@@ -171,12 +171,16 @@ covers:
   portal, as Stripe holds them: the stored status can lag Stripe for as long as webhooks
   fail to arrive, so it is not trusted.
 - With a stored customer, every click lists Stripe first, with no transaction open, and
-  goes to the portal if any such subscription exists. It stores what it read as the
-  webhook does (over an unchanged revision, one re-read, then 503): the deciding such
-  subscription, else the deciding one of the rest, else canceled when the list is empty
-  and a subscription was stored. Values Stripe left unchanged are written again,
-  advancing the revision. An empty answer is checked against the revision too, so a
-  late webhook or a write during the read cannot sell a second subscription.
+  goes to the portal if any such subscription exists. It stores what it read through
+  the webhook's compare-and-set (over an unchanged revision, one re-read, then 503):
+  the deciding such subscription, else the deciding one of the rest, else canceled
+  when the list is empty and a subscription was stored. Putting such a subscription
+  first is checkout's own: for an older unpaid and a newer incomplete_expired,
+  checkout stores unpaid and the webhook incomplete_expired, both expired. A read the
+  row already holds writes nothing and stands whatever the revision, so a click that
+  agrees with the row never makes another click or the webhook read again. An empty
+  answer is checked against the revision too, so a late webhook or a write during the
+  read cannot sell a second subscription.
 - A failed read (a non-2xx, no answer, or the 5-second timeout) answers 503 try again,
   opens nothing and changes neither the stored status nor access.
 - An account still waiting on its trial takes it first, then the portal with no second

@@ -261,6 +261,10 @@ export const connectionKeyRoutes = async (
       );
     }
     const { key, record } = created;
+    // A new CSRF token spends this form: a reload sends the same form again
+    // and is refused, so it cannot make a second key. Forms rendered from here
+    // on, the account menu's included, carry the new token.
+    ctx.rotateCsrf();
     const command = `claude mcp add --transport http milton ${config.resource} --header "Authorization: Bearer ${key}"`;
     return page(
       "Connection key created",

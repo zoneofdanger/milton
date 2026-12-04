@@ -1063,6 +1063,52 @@ test("connection keys: create shows the key once, the list never shows secrets, 
   }
 }, 30000);
 
+test("connection keys: sending the same create form again, as a reload does, makes no second key", async () => {
+  const fixture = await accountFixture();
+  const { local, send, jar } = fixture;
+  const count = async () =>
+    (await local.db.query(sql`SELECT 1 FROM connection_keys`)).length;
+  const quiet = spyOn(console, "error").mockImplementation(() => {});
+  try {
+    await send("/assistants");
+    const form = new URLSearchParams({
+      csrf: jar.get("milton-csrf")!,
+      name: "Nightly summary job",
+      scope: "read",
+      expiry: "90",
+    });
+    expect((await send("/assistants/keys", form)).status).toBe(200);
+    const resent = await send("/assistants/keys", form);
+    expect(resent.status).toBe(403);
+    expect(await resent.text()).toContain("Reload the page");
+    expect(await count()).toBe(1);
+    // A new submission from the page still works, up to the cap.
+    for (let n = 2; n <= 20; n++)
+      expect(
+        (
+          await send("/assistants/keys", {
+            name: `Job ${n}`,
+            scope: "read",
+            expiry: "90",
+          })
+        ).status,
+      ).toBe(200);
+    expect(
+      (
+        await send("/assistants/keys", {
+          name: "One too many",
+          scope: "read",
+          expiry: "90",
+        })
+      ).status,
+    ).toBe(409);
+    expect(await count()).toBe(20);
+  } finally {
+    quiet.mockRestore();
+    await fixture.dispose();
+  }
+}, 30000);
+
 // Deletion and disconnect run against the native lifecycle stand-ins in
 // auth-fixtures.ts; check-auth-integration.ts runs the native functions.
 const operationIn = (html: string) =>

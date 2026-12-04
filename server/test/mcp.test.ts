@@ -2166,6 +2166,7 @@ test("under Node's default flags, a body whose second answer to one id cannot be
         env: { PATH: process.env.PATH },
         stdout: "pipe",
         stderr: "pipe",
+        timeout: 50000,
       },
     );
     const lines = run.stdout.toString().trim().split("\n");

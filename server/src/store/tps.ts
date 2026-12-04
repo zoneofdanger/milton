@@ -14,6 +14,7 @@ import {
 } from "./memos";
 import { changeLine, servableRow } from "./changes";
 import { utf8Bytes } from "./limits";
+import { fenced } from "./literal";
 import { deleteMemos } from "./save";
 import { scoreboard, type Scoreboard, type Tier } from "./score";
 
@@ -138,15 +139,6 @@ const memo = (row: MemoRow): TpsMemo => {
   };
 };
 
-/** Text Markdown shows literally: a fenced block whose fence is longer than
- * any run of tildes inside it, so no heading, list, quote or inline HTML can
- * come from it. Its line endings are written as \n, so a final lone \r
- * cannot join the fence's own line ending. */
-const fenced = (text: string) => {
-  const runs = text.match(/~+/g) ?? [];
-  const fence = "~".repeat(Math.max(3, ...runs.map((r) => r.length + 1)));
-  return `${fence}text\n${text.replace(/\r\n?/g, "\n")}\n${fence}`;
-};
 /** One line Markdown shows literally inside a heading: CommonMark reads a
  * backslash-escaped ASCII punctuation character as itself, and only those
  * characters start inline structure. The text is one line by its column's

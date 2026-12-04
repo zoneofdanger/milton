@@ -6,6 +6,7 @@ covers:
   - server/src/pages.tsx
   - server/src/memo-pages.tsx
   - server/src/store/tps.ts
+  - server/src/store/literal.ts
   - server/src/auth-assistants.tsx
   - server/src/*.css
   - server/src/auth-account.tsx

@@ -793,6 +793,22 @@ test("TPS.md shows every memo's kind, summary, request, final and tweaks as lite
         expect(blocks).toContain(shown(text));
     }
     expect(blocks).toHaveLength(payloads.length * 4);
+    // Under Node, production's runtime, a text with many tilde runs is
+    // fenced without overflowing the stack. A final holds at most 131,072
+    // such runs; Node 26 on macOS overflowed near 124,000 when the fence was
+    // a Math.max spread, so this uses more to hold on any stack size.
+    const node = Bun.spawnSync(
+      [
+        "node",
+        "--input-type=module",
+        "-e",
+        `import { fenced } from ${JSON.stringify(new URL("../src/store/literal.ts", import.meta.url).pathname)};
+        console.log(fenced("~a".repeat(500000)).length);`,
+      ],
+      { env: { PATH: process.env.PATH }, stderr: "pipe" },
+    );
+    expect(node.stderr.toString()).toBe("");
+    expect(node.stdout.toString().trim()).toBe(String(1000000 + 12));
   } finally {
     await local.dispose();
   }

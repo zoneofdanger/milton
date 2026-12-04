@@ -2811,10 +2811,12 @@ test("checkout reads Stripe before trusting a stored subscription, stores what i
       subscription: before.subscription,
     });
     expect(await access()).toBe("expired");
-    // A failed read answers today's 503, sells nothing and changes neither the
-    // stored state nor access: a paying person is never locked out by it.
+    // A failed read changes neither the stored state nor access. A stored
+    // subscription the portal manages goes there, as before this read, since
+    // the portal never sells a second one: a paying person is never locked
+    // out by it. Anything else answers today's 503, and nothing is sold.
     const failures = [
-      ...["trialing", "active", "past_due"].flatMap((status) => [
+      ...["trialing", "active", "past_due", "canceled"].flatMap((status) => [
         [status, "5xx"],
         [status, "unreachable"],
       ]),
@@ -2829,18 +2831,25 @@ test("checkout reads Stripe before trusting a stored subscription, stores what i
       failure = how;
       const failed = await click();
       failure = undefined;
-      expect([status, how, failed.status, failed.calls]).toEqual([
-        status,
-        how,
-        503,
-        [listCall],
-      ]);
-      expect(failed.html).toContain(
-        "Billing is unavailable right now. Nothing was charged. Try again.",
+      expect([status, how, failed.status, failed.to, failed.calls]).toEqual(
+        status === "canceled"
+          ? [status, how, 503, undefined, [listCall]]
+          : [
+              status,
+              how,
+              200,
+              portalUrl,
+              [listCall, emailCall, "POST /v1/billing_portal/sessions"],
+            ],
       );
+      if (status === "canceled")
+        expect(failed.html).toContain(
+          "Billing is unavailable right now. Nothing was charged. Try again.",
+        );
       expect(await row()).toEqual(stored);
       expect(await access()).toBe(had);
     }
+    // Logged either way, so a read that keeps failing stays visible.
     expect(quiet.mock.calls.map(([line]) => String(line))).toEqual(
       Array(failures.length).fill(
         '{"event":"unexpected_error","where":"billing","class":"AuthError","code":"billing_unavailable"}',

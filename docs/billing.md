@@ -181,8 +181,10 @@ covers:
   agrees with the row never makes another click or the webhook read again. An empty
   answer is checked against the revision too, so a late webhook or a write during the
   read cannot sell a second subscription.
-- A failed read (a non-2xx, no answer, or the 5-second timeout) answers 503 try again,
-  opens nothing and changes neither the stored status nor access.
+- A failed read (a non-2xx, no answer, or the 5-second timeout) changes neither the
+  stored status nor access, and is logged. A stored trialing, active, past_due, unpaid
+  or paused status then goes to the portal, which never sells a second subscription;
+  anything else answers 503 try again and opens nothing.
 - An account still waiting on its trial takes it first, then the portal with no second
   read, or a 503 if it did not start, so paying early cannot lose the 30 days. In the
   portal, a card takes effect at `trial_end`.

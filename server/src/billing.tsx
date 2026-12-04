@@ -452,18 +452,38 @@ async function billingRoute(ctx: PageContext): Promise<Response> {
   // 31 minutes instead of Stripe's default 24 hours, so an abandoned tab cannot
   // pay a day later.
   if (account.customer) {
-    const { customer } = account;
-    const live = await store.syncSubscription(customer, async (stored) => {
-      const subscriptions = await listSubscriptions(billing, customer);
-      return (
-        decidingSubscription(
-          subscriptions.filter(({ status }) => MANAGED.has(status)),
-        ) ??
-        decidingSubscription(subscriptions) ??
-        (stored ? "canceled" : undefined)
-      );
-    });
-    if (live && live !== "canceled" && MANAGED.has(live.status))
+    const { customer, status: storedStatus } = account;
+    const live = await store
+      .syncSubscription(customer, async (stored) => {
+        const subscriptions = await listSubscriptions(billing, customer);
+        return (
+          decidingSubscription(
+            subscriptions.filter(({ status }) => MANAGED.has(status)),
+          ) ??
+          decidingSubscription(subscriptions) ??
+          (stored ? "canceled" : undefined)
+        );
+      })
+      .catch((error: unknown) => {
+        // A failed read sends a stored subscription the portal manages there,
+        // as before this read: the portal never sells a second one, so a
+        // paying person is not locked out while Stripe's list fails. Checkout
+        // still needs a successful read. Logged, so a read that keeps failing
+        // stays visible.
+        if (
+          !(
+            error instanceof AuthError && error.code === "billing_unavailable"
+          ) ||
+          !MANAGED.has(storedStatus)
+        )
+          throw error;
+        logUnexpected("billing", error);
+        return "unread" as const;
+      });
+    if (
+      live === "unread" ||
+      (live && live !== "canceled" && MANAGED.has(live.status))
+    )
       return portal(customer);
     await copyEmail(billing, customer, user.email);
   }

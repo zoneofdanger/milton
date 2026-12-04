@@ -112,9 +112,8 @@ on `trial_accounts.stripe_revision`, with no event; it prints total, reconciled 
 calls Stripe for nothing without `--apply`, and exits nonzero when any failed (a read failed
 or a write conflicted twice): rerun it until it exits 0. Run it after any window in which a
 stored Stripe state may be stale, such as old and new code writing it side by side (as at
-#70's release, [history](../history.md)): checkout sends a stored trialing, active, past_due,
-unpaid or paused status to the portal without reading Stripe, so a stale state would last
-until that customer's next Stripe event.
+#70's release, [history](../history.md)): a stale state lasts until that customer's next
+Stripe event or checkout click.
 
 ```sh
 bun --no-env-file scripts/backfill-subscriptions.ts --resync

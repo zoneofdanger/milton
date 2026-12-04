@@ -545,7 +545,7 @@ test("the resync repairs a stale managed status an old-style writer left: dry ru
   const pause = async () => {};
   try {
     // Stripe holds active; an old revision's write (no revision bump) left a
-    // stale past_due, which checkout sends to the portal without reading Stripe.
+    // stale past_due, which the gate reads as expired.
     await local.db.query(
       sql`UPDATE trial_accounts SET subscription_status='past_due',current_period_start=clock_timestamp()-interval '10 days'`,
     );

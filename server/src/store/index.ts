@@ -28,6 +28,7 @@ import {
   recordStripeEvent,
   saveStripeSubscription,
   saveCustomerState,
+  customerHolds,
   storedCustomers,
   stripeCustomerRow,
   stripeEventRecorded,
@@ -497,22 +498,31 @@ export function billingForAccount(bindings: StoreBindings, userId: string) {
     clearCustomer: () => clearStripeCustomer(db, userId),
     /** Reads Stripe with no transaction open, as the webhook does, and returns
      * what the read found, storing it if anything, only over an unchanged row (see
-     * stripeConflict). An empty answer is checked too: it is what lets checkout
-     * sell a subscription. */
+     * stripeConflict). A read the row already holds writes nothing and stands
+     * whatever the revision, so a click that agrees with the row never makes
+     * another writer read again, and is never made to. An empty answer is checked
+     * too: it is what lets checkout sell a subscription. `read` gets the stored
+     * subscription. */
     syncSubscription: async (
       customer: string,
-      read: () => Promise<StripeSubscriptionState | undefined>,
+      read: (
+        stored: string | null,
+      ) => Promise<StripeSubscriptionState | "canceled" | undefined>,
     ) => {
       const result = await overUnchanged(
         db,
         customer,
-        read,
+        (row) => read(row.subscription),
         async (tx, state) => {
-          if (state) await saveStripeSubscription(tx, userId, state);
+          if (state) await saveCustomerState(tx, customer, state);
           return state;
         },
+        async (tx, state) =>
+          state && (await customerHolds(tx, customer, state))
+            ? { written: state }
+            : undefined,
       );
-      return result ? result.written : read();
+      return result ? result.written : read(null);
     },
     /** Runs `work` holding the row, only while it has no subscription. What it
      * stored before failing still commits: a customer must stay findable when the
@@ -547,7 +557,7 @@ export function billingForAccount(bindings: StoreBindings, userId: string) {
 // no row held. The write then runs in a short transaction that holds the
 // customer's row and lands only if the row's stripe_revision is what it was
 // before the read. Every write Milton's code makes of the Stripe state advances it, values unchanged
-// included. So an older read cannot land after a newer one: any write that landed
+// included. So an older read cannot land after a newer write: any write that landed
 // between this read's snapshot and its write moved the revision, and this one
 // reads Stripe again instead. A second conflict refuses: checkout answers try
 // again, and the webhook leaves the event unrecorded, so Stripe redelivers it.
@@ -561,12 +571,17 @@ const stripeConflict = () =>
 
 /** Reads the customer's Stripe state with no transaction open and writes it over
  * an unchanged revision, reading again once on a conflict (see stripeConflict).
- * Nothing, without reading, when no billable row holds the customer. */
+ * Nothing, without reading, when no billable row holds the customer. `held`, if
+ * given, answers instead of writing when the locked row already holds the read,
+ * whatever its revision. Such a read writes nothing and does not advance the
+ * revision, so an older read still in flight (a webhook's, the resync's or
+ * another click's) can land after it; that customer's next write corrects it. */
 async function overUnchanged<S, T>(
   db: StoreDatabase,
   customer: string,
   read: (row: { subscription: string | null }) => Promise<S>,
   write: (tx: StoreSession, state: S) => Promise<T>,
+  held?: (tx: StoreSession, state: S) => Promise<{ written: T } | undefined>,
 ): Promise<{ written: T } | undefined> {
   for (let attempt = 0; attempt < 2; attempt++) {
     const before = await stripeCustomerRow(db, customer);
@@ -574,6 +589,8 @@ async function overUnchanged<S, T>(
     const state = await read(before);
     const result = await db.transaction(async (tx) => {
       const row = await stripeCustomerRow(tx, customer, true);
+      const kept = row && (await held?.(tx, state));
+      if (kept) return kept;
       if (row?.revision !== before.revision) return undefined;
       return { written: await write(tx, state) };
     });

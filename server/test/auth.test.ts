@@ -16,6 +16,7 @@ import { sql } from "drizzle-orm";
 import { createMiltonApp } from "../src/index";
 import { navigation, page } from "../src/pages";
 import {
+  applyStripeEvent,
   resolveIdentityAccount,
   lookupIdentityAccount,
   personStoreForCurrentRequest,
@@ -41,6 +42,7 @@ import {
 import { authAdmission, trialFingerprints } from "../src/auth-admission";
 import { accessSummary } from "../src/auth-assistants";
 import { ensureSubscription } from "../src/billing";
+import { trialStatus } from "../src/store/trials";
 import { backfillSubscriptions } from "../scripts/backfill-subscriptions";
 
 const appFor = (env: Partial<Parameters<typeof createMiltonApp>[0]>) =>
@@ -1011,27 +1013,29 @@ test("billing checkout and portal: 503 without config; signed-in CSRF forms; the
       "POST /v1/billing_portal/sessions",
     ]);
     // Any subscription Stripe counts as existing, plus a trial, is managed in
-    // the portal; anything else subscribes, no trial, after Stripe confirms it.
+    // the portal; anything else subscribes, no trial. Stripe is asked first
+    // whatever the stored status, and agrees with it here.
     const listCall = stripeCall(
       "GET /v1/subscriptions?customer=cus_fixture&status=all&limit=100",
     );
-    stripe.subscriptions = [];
     for (const [status, location, calls] of [
-      ["trialing", portalUrl, [emailCall, portalCall]],
-      ["active", portalUrl, [emailCall, portalCall]],
-      ["past_due", portalUrl, [emailCall, portalCall]],
-      ["unpaid", portalUrl, [emailCall, portalCall]],
-      ["paused", portalUrl, [emailCall, portalCall]],
+      ["trialing", portalUrl, [listCall, emailCall, portalCall]],
+      ["active", portalUrl, [listCall, emailCall, portalCall]],
+      ["past_due", portalUrl, [listCall, emailCall, portalCall]],
+      ["unpaid", portalUrl, [listCall, emailCall, portalCall]],
+      ["paused", portalUrl, [listCall, emailCall, portalCall]],
       ["canceled", checkoutUrl, [listCall, emailCall, sessionCall]],
       ["incomplete_expired", checkoutUrl, [listCall, emailCall, sessionCall]],
     ] as const) {
       await local.db.query(
         sql`UPDATE trial_accounts SET subscription_status=${status}`,
       );
+      stripe.subscriptions = [stripeSubscription(status)];
       stripe.calls.length = 0;
       const now = Math.floor(Date.now() / 1000);
       await leavesFor(await send("/billing/checkout", {}), location);
       expect([status, stripe.calls]).toEqual([status, [...calls]]);
+      expect((await clock())?.status).toBe(status);
       // An abandoned tab stops being payable soon after Stripe's 30-minute
       // minimum, with headroom so Stripe's later creation time never undercuts it.
       for (const { call, expires_at } of stripe.calls)
@@ -3272,8 +3276,421 @@ test("checkout's live read never lands over a newer write, an empty one included
       "POST /v1/billing_portal/sessions",
     ]);
     expect(await status()).toBe("active");
+    // A click racing a webhook: Stripe ended the stored trial, and while the
+    // click's read is out a webhook stores the payment that just landed. The
+    // stale read never lands; the click reads again and goes to the portal.
+    await local.db.query(
+      sql`UPDATE trial_accounts SET subscription_status='trialing'`,
+    );
+    const paid = stripeSubscription("active");
+    const paidState = {
+      id: paid.id,
+      status: paid.status,
+      trialEnd: paid.trial_end,
+      periodStart: paid.items.data[0]!.current_period_start,
+      periodEnd: paid.items.data[0]!.current_period_end,
+    };
+    const webhook = (id: string, read: () => Promise<typeof paidState>) =>
+      applyStripeEvent(
+        local.env,
+        { id, type: "invoice.paid", payloadSha256: "0".repeat(64) },
+        "cus_fixture",
+        read,
+      );
+    conflicts = 1;
+    stripe.onList = async () => {
+      if (conflicts-- <= 0) return;
+      stripe.subscriptions = [paid];
+      await webhook("evt_paid", async () => paidState);
+    };
+    stripe.subscriptions = [stripeSubscription("canceled")];
+    stripe.calls.length = 0;
+    const raced = await send("/billing/checkout", {});
+    expect(await raced.text()).toContain("billing.stripe.com");
+    expect(stripe.calls.map(({ call }) => call)).toEqual([
+      "GET /v1/subscriptions?customer=cus_fixture&status=all&limit=100",
+      "GET /v1/subscriptions?customer=cus_fixture&status=all&limit=100",
+      "POST /v1/customers/cus_fixture",
+      "POST /v1/billing_portal/sessions",
+    ]);
+    expect(await status()).toBe("active");
+    // Checked before the two clicks below, whose transactions would count
+    // against each other's calls.
     expect(stripe.inTransaction).toEqual([]);
+    // Two clicks at once on a trial Stripe has ended: the row ends canceled,
+    // and each click opens one Checkout session, as two clicks on a stored
+    // canceled status already do. Nothing else is created.
+    await local.db.query(
+      sql`UPDATE trial_accounts SET subscription_status='trialing'`,
+    );
+    stripe.onList = async () => {};
+    stripe.subscriptions = [stripeSubscription("canceled")];
+    stripe.calls.length = 0;
+    for (const response of await Promise.all([
+      send("/billing/checkout", {}),
+      send("/billing/checkout", {}),
+    ]))
+      expect(await response.text()).toContain("checkout.stripe.com");
+    expect(await status()).toBe("canceled");
+    expect(
+      stripe.calls
+        .map(({ call }) => String(call))
+        .filter((call) => call.startsWith("POST"))
+        .toSorted(),
+    ).toEqual([
+      "POST /v1/checkout/sessions",
+      "POST /v1/checkout/sessions",
+      "POST /v1/customers/cus_fixture",
+      "POST /v1/customers/cus_fixture",
+    ]);
+    // Three overlapping clicks while Stripe agrees with the row: Stripe answers
+    // a list only once every click still running is waiting on one, so each
+    // read overlaps the others. A read the row already holds writes nothing,
+    // so none conflicts and all three reach the portal.
+    const revision = async () =>
+      (
+        await local.db.query<{ revision: string }>(
+          sql`SELECT stripe_revision::text AS revision FROM trial_accounts`,
+        )
+      )[0]!.revision;
+    stripe.subscriptions = [paid];
+    expect(await (await send("/billing/checkout", {})).text()).toContain(
+      "billing.stripe.com",
+    );
+    const agreed = await revision();
+    // Three clicks at once; each list answers when every click still running
+    // is waiting on one.
+    const overlapping = async () => {
+      let running = 3;
+      const waiting: (() => void)[] = [];
+      const answer = () => {
+        if (waiting.length >= running) for (const go of waiting.splice(0)) go();
+      };
+      stripe.onList = () =>
+        new Promise<void>((go) => {
+          waiting.push(go);
+          answer();
+        });
+      const three = await Promise.all(
+        [1, 2, 3].map(() =>
+          send("/billing/checkout", {}).finally(() => {
+            running--;
+            answer();
+          }),
+        ),
+      );
+      stripe.onList = async () => {};
+      return Promise.all(
+        three.map(async (response) => ({
+          status: response.status,
+          text: await response.text(),
+        })),
+      );
+    };
+    for (const { status, text } of await overlapping()) {
+      expect(status).toBe(200);
+      expect(text).toContain("billing.stripe.com");
+    }
+    expect(await revision()).toBe(agreed);
+    // A webhook whose read is out while a click finds Stripe agreeing with the
+    // row: the click writes nothing, so the webhook lands on its first read.
+    let reads = 0;
+    let during: Response | undefined;
+    expect(
+      await webhook("evt_duringClick", async () => {
+        if (reads++ === 0) during = await send("/billing/checkout", {});
+        return paidState;
+      }),
+    ).toEqual({ recorded: true });
+    expect(reads).toBe(1);
+    expect(await during!.text()).toContain("billing.stripe.com");
+    // An agreeing read stands even when the revision moved under it: a webhook
+    // rewrites the same state while the click's read is out, and the click
+    // reads once.
+    conflicts = 1;
+    stripe.onList = async () => {
+      if (conflicts-- > 0)
+        await webhook("evt_sameAgain", async () => paidState);
+    };
+    stripe.calls.length = 0;
+    expect(await (await send("/billing/checkout", {})).text()).toContain(
+      "billing.stripe.com",
+    );
+    expect(
+      stripe.calls.filter(({ call }) => String(call).startsWith("GET")),
+    ).toHaveLength(1);
+    stripe.onList = async () => {};
+    // Three clicks at once on a stored canceled row Stripe lists nothing for:
+    // canceled is held too, so all three reach Checkout, nothing written.
+    await local.db.query(
+      sql`UPDATE trial_accounts SET subscription_status='canceled',stripe_revision=stripe_revision+1`,
+    );
+    stripe.subscriptions = [];
+    const canceled = await revision();
+    for (const { status, text } of await overlapping()) {
+      expect(status).toBe(200);
+      expect(text).toContain("checkout.stripe.com");
+    }
+    expect(await revision()).toBe(canceled);
+    // A stored subscription the portal manages, and a failure that is not
+    // Stripe's: two conflicts, or a database error, are answered as errors,
+    // never by the portal.
+    await local.db.query(
+      sql`UPDATE trial_accounts SET subscription_status='active',stripe_revision=stripe_revision+1`,
+    );
+    stripe.subscriptions = [paid];
+    conflicts = 2;
+    stripe.onList = async () => {
+      if (conflicts-- > 0) await newer("past_due");
+    };
+    stripe.calls.length = 0;
+    expect((await send("/billing/checkout", {})).status).toBe(503);
+    expect(stripe.calls.map(({ call }) => call)).toEqual([
+      "GET /v1/subscriptions?customer=cus_fixture&status=all&limit=100",
+      "GET /v1/subscriptions?customer=cus_fixture&status=all&limit=100",
+    ]);
+    await local.db.query(
+      sql`UPDATE trial_accounts SET subscription_status='active'`,
+    );
+    stripe.onList = () =>
+      local.pg
+        .exec(
+          `ALTER TABLE trial_accounts RENAME COLUMN stripe_revision TO hidden_revision`,
+        )
+        .then(() => {});
+    stripe.calls.length = 0;
+    const quiet = spyOn(console, "error").mockImplementation(() => {});
+    const broken = await send("/billing/checkout", {});
+    quiet.mockRestore();
+    stripe.onList = async () => {};
+    await local.pg.exec(
+      `ALTER TABLE trial_accounts RENAME COLUMN hidden_revision TO stripe_revision`,
+    );
+    expect(broken.status).toBe(503);
+    expect(stripe.calls.map(({ call }) => call)).toEqual([
+      "GET /v1/subscriptions?customer=cus_fixture&status=all&limit=100",
+    ]);
   } finally {
+    await fixture.dispose();
+  }
+}, 30000);
+
+test("checkout reads Stripe before trusting a stored subscription, stores what it found and decides from it; a failed read changes nothing", async () => {
+  const { stripe, billing } = fakeStripe();
+  const fixture = await accountFixture({ billing });
+  const { send, local } = fixture;
+  const listCall =
+    "GET /v1/subscriptions?customer=cus_fixture&status=all&limit=100";
+  const emailCall = "POST /v1/customers/cus_fixture";
+  const portalUrl = "https://billing.stripe.com/p/session/test_fixture";
+  const checkoutUrl = "https://checkout.stripe.com/c/pay/cs_test_fixture";
+  const row = async () =>
+    (
+      await local.db.query<Record<string, string>>(
+        sql`SELECT subscription_status AS status,stripe_subscription_id AS subscription,
+          stripe_revision::text AS revision,trial_end::text AS trial_end,
+          current_period_start::text AS period_start,
+          current_period_end::text AS period_end FROM trial_accounts`,
+      )
+    )[0]!;
+  // One click: its status, where it leaves for, its page and every Stripe call.
+  const click = async () => {
+    stripe.calls.length = 0;
+    const response = await send("/billing/checkout", {});
+    const html = await response.text();
+    return {
+      status: response.status,
+      to: html.match(/content="0;url=([^"]+)"/)?.[1],
+      html,
+      calls: stripe.calls.map(({ call }) => call),
+    };
+  };
+  // A list read that fails as Stripe can: a 5xx, unreachable, or slower than
+  // the 5 s timeout. Every other call answers as usual.
+  const answer = billing.fetch;
+  let failure: string | undefined;
+  billing.fetch = async (url: string, init: RequestInit) => {
+    const answered = await answer(url, init);
+    if (!failure || !url.includes("/v1/subscriptions")) return answered;
+    if (failure === "5xx") return Response.json({}, { status: 502 });
+    if (failure === "unreachable") throw new TypeError("fetch failed");
+    return new Promise<Response>((_, reject) =>
+      init.signal!.addEventListener("abort", () => reject(init.signal!.reason)),
+    );
+  };
+  const quiet = spyOn(console, "error").mockImplementation(() => {});
+  try {
+    await send("/");
+    const { userId } = await lookupIdentityAccount(local.env, {
+      provider: issuer,
+      subject: "account",
+    });
+    const access = async () => (await trialStatus(local.db, userId)).status;
+    await local.db.query(sql`UPDATE store_config SET trials_enabled=true`);
+    // What the last webhook left before webhooks stopped arriving: a trial
+    // that ended 40 days ago and still reads as a trial.
+    await local.db
+      .query(sql`INSERT INTO trial_accounts(user_id,started_at,stripe_customer_id,stripe_subscription_id,subscription_status,trial_end,current_period_start,current_period_end)
+      VALUES (${userId},clock_timestamp()-interval '70 days','cus_fixture','sub_fixture','trialing',
+        clock_timestamp()-interval '40 days',clock_timestamp()-interval '70 days',clock_timestamp()-interval '40 days')`);
+    expect(await access()).toBe("trial");
+    // Stripe canceled it when the trial ended with no card: the person reaches
+    // Checkout, and the row learns it.
+    stripe.subscriptions = [stripeSubscription("canceled")];
+    expect(await click()).toMatchObject({
+      status: 200,
+      to: checkoutUrl,
+      calls: [listCall, emailCall, "POST /v1/checkout/sessions"],
+    });
+    expect((await row()).status).toBe("canceled");
+    expect(await access()).toBe("expired");
+    // A trial Stripe says was paid: the portal, and the row reads active.
+    await local.db.query(
+      sql`UPDATE trial_accounts SET subscription_status='trialing'`,
+    );
+    stripe.subscriptions = [stripeSubscription("active")];
+    expect(await click()).toMatchObject({
+      status: 200,
+      to: portalUrl,
+      calls: [listCall, emailCall, "POST /v1/billing_portal/sessions"],
+    });
+    expect((await row()).status).toBe("active");
+    expect(await access()).toBe("paid");
+    // A past_due past its grace that was in fact paid: access comes back, it
+    // goes to the portal to manage the subscription it has, and nothing is
+    // created.
+    await local.db.query(
+      sql`UPDATE trial_accounts SET subscription_status='past_due',current_period_start=clock_timestamp()-interval '10 days'`,
+    );
+    expect(await access()).toBe("expired");
+    expect(await click()).toMatchObject({
+      status: 200,
+      to: portalUrl,
+      calls: [listCall, emailCall, "POST /v1/billing_portal/sessions"],
+    });
+    expect((await row()).status).toBe("active");
+    expect(await access()).toBe("paid");
+    // Stored and Stripe agree: one extra read, and nothing written, the
+    // revision included.
+    const before = await row();
+    expect(await click()).toMatchObject({
+      status: 200,
+      to: portalUrl,
+      calls: [listCall, emailCall, "POST /v1/billing_portal/sessions"],
+    });
+    expect(await row()).toEqual(before);
+    // A read that differs from the row in one column alone is written; read
+    // again, it agrees and writes nothing. The row holds a read only when every
+    // column matches, a trial end missing on both sides included.
+    type Sub = Omit<ReturnType<typeof stripeSubscription>, "trial_end"> & {
+      trial_end: number | null;
+    };
+    let current = stripe.subscriptions[0] as Sub;
+    const period = (change: Partial<Sub["items"]["data"][number]>) => ({
+      ...current,
+      items: { data: [{ ...current.items.data[0]!, ...change }] },
+    });
+    for (const [column, change] of [
+      ["subscription", () => ({ ...current, id: "sub_fixtureRenewed" })],
+      [
+        "trial_end",
+        () => ({ ...current, trial_end: current.trial_end! + 86400 }),
+      ],
+      [
+        "period_start",
+        () =>
+          period({
+            current_period_start:
+              current.items.data[0]!.current_period_start + 1,
+          }),
+      ],
+      [
+        "period_end",
+        () =>
+          period({
+            current_period_end: current.items.data[0]!.current_period_end + 1,
+          }),
+      ],
+      ["trial_end", () => ({ ...current, trial_end: null })],
+    ] as const) {
+      const stored = await row();
+      current = change();
+      stripe.subscriptions = [current];
+      expect(await click()).toMatchObject({ status: 200, to: portalUrl });
+      const written = await row();
+      expect([
+        column,
+        written[column] === stored[column],
+        written.revision,
+      ]).toEqual([column, false, String(Number(stored.revision) + 1)]);
+      expect(await click()).toMatchObject({ status: 200, to: portalUrl });
+      expect(await row()).toEqual(written);
+    }
+    // Stripe lists nothing for a customer whose subscription is stored: as
+    // with the webhook, the row reads canceled and the person reaches Checkout.
+    const last = await row();
+    stripe.subscriptions = [];
+    expect(await click()).toMatchObject({
+      status: 200,
+      to: checkoutUrl,
+      calls: [listCall, emailCall, "POST /v1/checkout/sessions"],
+    });
+    expect(await row()).toMatchObject({
+      status: "canceled",
+      subscription: last.subscription,
+    });
+    expect(await access()).toBe("expired");
+    // A failed read changes neither the stored state nor access. A stored
+    // subscription the portal manages goes there, as before this read, since
+    // the portal never sells a second one: a paying person is never locked
+    // out by it. Anything else answers today's 503, and nothing is sold.
+    const failures = [
+      ...["trialing", "active", "past_due", "canceled"].flatMap((status) => [
+        [status, "5xx"],
+        [status, "unreachable"],
+      ]),
+      ["past_due", "slow"],
+    ];
+    for (const [status, how] of failures) {
+      await local.db.query(
+        sql`UPDATE trial_accounts SET subscription_status=${status},current_period_start=clock_timestamp()-interval '1 day'`,
+      );
+      const stored = await row();
+      const had = await access();
+      failure = how;
+      const failed = await click();
+      failure = undefined;
+      expect([status, how, failed.status, failed.to, failed.calls]).toEqual(
+        status === "canceled"
+          ? [status, how, 503, undefined, [listCall]]
+          : [
+              status,
+              how,
+              200,
+              portalUrl,
+              [listCall, emailCall, "POST /v1/billing_portal/sessions"],
+            ],
+      );
+      if (status === "canceled")
+        expect(failed.html).toContain(
+          "Billing is unavailable right now. Nothing was charged. Try again.",
+        );
+      expect(await row()).toEqual(stored);
+      expect(await access()).toBe(had);
+    }
+    // Logged either way, so a read that keeps failing stays visible.
+    expect(quiet.mock.calls.map(([line]) => String(line))).toEqual(
+      Array(failures.length).fill(
+        '{"event":"unexpected_error","where":"billing","class":"AuthError","code":"billing_unavailable"}',
+      ),
+    );
+    // A test account is refused before any Stripe call, whatever it holds.
+    await local.db.query(
+      sql`UPDATE users SET test_account=true WHERE id=${userId}`,
+    );
+    expect(await click()).toMatchObject({ status: 409, calls: [] });
+  } finally {
+    quiet.mockRestore();
     await fixture.dispose();
   }
 }, 30000);

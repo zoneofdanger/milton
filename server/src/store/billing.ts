@@ -96,9 +96,8 @@ export async function lockWaitingSubscription(
   )[0];
 }
 
-/** Writes what Stripe answered. Enrolment holds the row across its Stripe calls;
- * checkout writes only while the row's revision is what it was before its read
- * (see stripeCustomerRow). */
+/** Writes what Stripe answered, for enrolment, which holds the row across its
+ * Stripe calls. */
 export async function saveStripeSubscription(
   db: StoreSession,
   userId: string,
@@ -146,9 +145,9 @@ const reconciledColumns = (state: StripeSubscriptionState | "canceled") =>
     ? sql`subscription_status='canceled',${advanced}`
     : subscriptionColumns(state);
 
-/** Writes what Stripe answered for this customer, with no event: the owner's
- * resync (scripts/backfill-subscriptions.ts --resync). Callers write only over an
- * unchanged revision. */
+/** Writes what Stripe answered for this customer, with no event: checkout's read
+ * and the owner's resync (scripts/backfill-subscriptions.ts --resync). Callers
+ * write only over an unchanged revision. */
 export async function saveCustomerState(
   db: StoreSession,
   customer: string,
@@ -156,6 +155,29 @@ export async function saveCustomerState(
 ) {
   await db.query(sql`UPDATE trial_accounts SET ${reconciledColumns(state)}
     WHERE stripe_customer_id=${customer} AND ${billable}`);
+}
+
+/** Whether the customer's row already holds what Stripe answered: every column
+ * saveCustomerState would set has that value. */
+export async function customerHolds(
+  db: StoreSession,
+  customer: string,
+  state: StripeSubscriptionState | "canceled",
+) {
+  const holds =
+    state === "canceled"
+      ? sql`subscription_status='canceled'`
+      : sql`(stripe_subscription_id,subscription_status,trial_end,current_period_start,
+          current_period_end) IS NOT DISTINCT FROM (${state.id}::text,${state.status}::text,
+          to_timestamp(${state.trialEnd}::double precision),
+          to_timestamp(${state.periodStart}::double precision),
+          to_timestamp(${state.periodEnd}::double precision))`;
+  return (
+    (
+      await db.query(sql`SELECT 1 FROM trial_accounts
+    WHERE stripe_customer_id=${customer} AND ${billable} AND ${holds}`)
+    ).length > 0
+  );
 }
 
 /** Every stored Stripe customer of an account billing serves (not a test

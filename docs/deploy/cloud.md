@@ -69,8 +69,12 @@ Auth runs as Cloud Run `milton-auth` with service account `milton-auth@` and ing
 `internal-and-cloud-load-balancing`. Two Cloud Run jobs run on the auth image:
 `milton-auth-mail` (every minute) and `milton-auth-maint` (every 15 minutes, service account
 `milton-auth-maint@`, secret `milton-auth-owner-url` 1, which also prunes usage rows older
-than 90 days). Cloud Scheduler triggers both as `milton-auth-cron@`. An auth release moves
-both jobs to the new image too. Check a trigger's URL ends in `:run`: a shell expansion once
+than 90 days). Maintenance removes expired auth rows for at most 240 s a run, then prunes; a
+run can last about 7½ minutes at worst, which assumes the job keeps Cloud Run's default
+600 s task timeout (not recorded here; check it before lowering it)
+([apps/auth/README.md](../../apps/auth/README.md#live-authority-admission-and-lifecycle)).
+Cloud Scheduler triggers both as `milton-auth-cron@`. An auth release moves both jobs to the
+new image too. Check a trigger's URL ends in `:run`: a shell expansion once
 turned it into `un`, and the jobs silently got 404s. For mail throttling, use the
 [owner-only throttle procedure](../../apps/auth/README.md#throttle-inspection-and-recovery-prepared-not-enabled).
 The daily end-to-end check is its own job, `milton-e2e-daily` ([e2e](e2e.md)).

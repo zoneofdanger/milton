@@ -3,6 +3,7 @@ import pg from "pg";
 import { safeError } from "../src/config.ts";
 import { refusal } from "../src/refusal.ts";
 import { pruneUsage } from "./prune-usage.ts";
+import { cleanupExpired } from "./cleanup-expired.ts";
 // Every refusal prints its code through safeError (docs/accounts.md).
 let pool: pg.Pool | undefined;
 try {
@@ -17,13 +18,15 @@ try {
   const role = await pool.query("select current_user");
   if (role.rows[0].current_user !== "milton_auth_owner")
     throw refusal("OWNER_ROLE_REQUIRED", "owner_required");
-  const r = await pool.query(
-    "select milton_guard.cleanup_expired(16) as removed",
-  );
-  console.log("Bounded auth expiry rows removed:", r.rows[0].removed);
-  // One checked-out connection: each prune batch is a transaction on it.
+  // One checked-out connection: each expiry pass and each prune batch is a
+  // transaction on it.
   const client = await pool.connect();
   try {
+    // One JSON line per run (Cloud Logging's jsonPayload), counts only.
+    const expired = await cleanupExpired((text, values) =>
+      client.query(text, values),
+    );
+    console.log(JSON.stringify({ message: "auth_expiry_cleanup", ...expired }));
     const pruned = await pruneUsage((text, values) =>
       client.query(text, values),
     );

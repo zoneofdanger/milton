@@ -79,6 +79,10 @@ import {
 } from "../../apps/auth/scripts/cluster";
 import { fixtureConfig } from "../../apps/auth/test/fixture-config";
 import { AUTH_MIGRATIONS } from "../../apps/auth/scripts/migrations";
+import {
+  CLEANUP_BATCH,
+  cleanupExpired,
+} from "../../apps/auth/scripts/cleanup-expired";
 import { createApp as createAuthPages } from "../../apps/auth/src/app";
 import { createCloudApp as createAuthCloudApp } from "../../apps/auth/src/cloud-app";
 import { versionAssets } from "@milton/theme/assets";
@@ -1382,7 +1386,59 @@ try {
       erasure.release();
     }
   }
-  child(
+  // Expired auth rows, more than one cleanup batch (64) in each rate table and
+  // in verification, all go in one run; rows inside the day's grace, unexpired
+  // rows and other tables' rows stay.
+  const seedExpired = async (count: number) => {
+    await authOwner.query(
+      "INSERT INTO milton_guard.rate_bucket(key,started_at,hits) SELECT 'fictional-expired-'||n,now()-interval '25 hours',1 FROM generate_series(1,$1) n",
+      [count],
+    );
+    await authOwner.query(
+      `INSERT INTO milton_auth."rateLimit"(id,key,count,"lastRequest") SELECT 'fictional-expired-'||n,'fictional-expired-'||n,1,(extract(epoch from now()-interval '25 hours')*1000)::bigint FROM generate_series(1,$1) n`,
+      [count],
+    );
+    await authOwner.query(
+      `INSERT INTO milton_auth.verification(id,identifier,value,"expiresAt") SELECT 'fictional-expired-'||n,'fictional-maintenance','fictional',now()-interval '25 hours' FROM generate_series(1,$1) n`,
+      [count],
+    );
+  };
+  const expiredLeft = async () =>
+    (
+      await authOwner.query(
+        `SELECT (SELECT count(*)::int FROM milton_guard.rate_bucket WHERE key LIKE 'fictional-expired-%') buckets,
+          (SELECT count(*)::int FROM milton_auth."rateLimit" WHERE id LIKE 'fictional-expired-%') limits,
+          (SELECT count(*)::int FROM milton_auth.verification WHERE id LIKE 'fictional-expired-%') codes`,
+      )
+    ).rows[0];
+  // Every row the cleanup may not remove: inside the grace or unexpired in
+  // the tables it cleans, and every user and live session.
+  const notEligible = async () =>
+    (
+      await authOwner.query<{ k: string }>(
+        `SELECT 'bucket:'||key k FROM milton_guard.rate_bucket WHERE started_at>=now()-interval '1 day'
+         UNION ALL SELECT 'limit:'||id FROM milton_auth."rateLimit" WHERE "lastRequest">=extract(epoch from now()-interval '1 day')*1000
+         UNION ALL SELECT 'code:'||id FROM milton_auth.verification WHERE "expiresAt">=now()-interval '1 day'
+         UNION ALL SELECT 'session:'||id FROM milton_auth.session WHERE "expiresAt">=now()-interval '1 day'
+         UNION ALL SELECT 'user:'||id FROM milton_auth."user" ORDER BY 1`,
+      )
+    ).rows.map((r) => r.k);
+  const seeded = 150;
+  await seedExpired(seeded);
+  await authOwner.query(
+    "INSERT INTO milton_guard.rate_bucket(key,started_at,hits) VALUES('fictional-grace',now()-interval '23 hours',1),('fictional-live',now(),1)",
+  );
+  await authOwner.query(
+    `INSERT INTO milton_auth."rateLimit"(id,key,count,"lastRequest") VALUES('fictional-grace','fictional-grace',1,(extract(epoch from now()-interval '23 hours')*1000)::bigint),('fictional-live','fictional-live',1,(extract(epoch from now())*1000)::bigint)`,
+  );
+  await authOwner.query(
+    `INSERT INTO milton_auth.verification(id,identifier,value,"expiresAt") VALUES('fictional-grace','fictional-maintenance','fictional',now()-interval '23 hours'),('fictional-live','fictional-maintenance','fictional',now()+interval '1 hour')`,
+  );
+  const keptBefore = await notEligible();
+  for (const k of ["bucket", "limit", "code"])
+    for (const id of ["fictional-grace", "fictional-live"])
+      assert(keptBefore.includes(`${k}:${id}`));
+  const maintained = child(
     [
       new URL("../apps/auth/scripts/maintain.ts", sourceRoot).pathname,
       "--apply",
@@ -1390,12 +1446,58 @@ try {
     ownerEnv,
   );
   assert.deepEqual(
+    await expiredLeft(),
+    { buckets: 0, limits: 0, codes: 0 },
+    "one maintenance run removes every expired row, past one batch",
+  );
+  assert.deepEqual(await notEligible(), keptBefore);
+  const runLine = JSON.parse(
+    maintained.stdout
+      .split("\n")
+      .find((line) => line.includes('"auth_expiry_cleanup"'))!,
+  );
+  assert.equal(runLine.budget_exhausted, false);
+  assert(runLine.removed >= 3 * seeded, "the run reports what it removed");
+  assert(runLine.passes >= Math.ceil(seeded / CLEANUP_BATCH) + 1);
+  assert(Number.isInteger(runLine.elapsed_ms));
+  // A spent budget stops after the pass in flight and says so; the rest is
+  // left for the next run.
+  await seedExpired(seeded);
+  {
+    const ownerClient = await authOwner.connect();
+    try {
+      const cut = await cleanupExpired(
+        (text, values) => ownerClient.query(text, values),
+        0,
+      );
+      assert.equal(cut.passes, 1);
+      assert.equal(cut.budget_exhausted, true);
+      assert(cut.removed >= 3 * CLEANUP_BATCH);
+    } finally {
+      ownerClient.release();
+    }
+  }
+  assert.deepEqual(await expiredLeft(), {
+    buckets: seeded - CLEANUP_BATCH,
+    limits: seeded - CLEANUP_BATCH,
+    codes: seeded - CLEANUP_BATCH,
+  });
+  await authOwner.query(
+    "DELETE FROM milton_guard.rate_bucket WHERE key LIKE 'fictional-%'",
+  );
+  await authOwner.query(
+    `DELETE FROM milton_auth."rateLimit" WHERE id LIKE 'fictional-%'`,
+  );
+  await authOwner.query(
+    "DELETE FROM milton_auth.verification WHERE identifier='fictional-maintenance'",
+  );
+  assert.deepEqual(
     (await owner.query("SELECT tool FROM usage_calls ORDER BY at")).rows,
     [{ tool: "get_cover_sheet" }],
   );
   await owner.query("DELETE FROM usage_calls");
   pass(
-    "the maintenance job, as milton_auth_owner, prunes usage rows past 90 days and skips locked rows; no runtime may prune",
+    "the maintenance job, as milton_auth_owner, removes every expired auth row past one batch until it catches up or its budget is spent, keeping rows inside the grace, and prunes usage rows past 90 days, skipping locked rows; no runtime may prune",
   );
   const ledger = async () =>
     (

@@ -79,6 +79,12 @@ unverified against live entries until the first throttle. After a domain check o
 per-address cap refuses a send, milton-auth's log shows `auth_mail_skipped`
 (`undeliverable_domain`) or `account_cap`.
 
+**Maintenance job logs.** `milton-auth-maint` logs one JSON line per run,
+`{"message":"auth_expiry_cleanup","removed":…,"passes":…,"elapsed_ms":…,"budget_exhausted":…}`.
+`budget_exhausted: true` means the run stopped at its 240 s budget with expired rows left;
+the run still succeeds, so no failed-execution condition sees it, and no policy keys on
+it yet ([apps/auth/README.md](../../apps/auth/README.md#live-authority-admission-and-lifecycle)).
+
 **Missed runs.** A metric-absence condition can look back at most one day in total
 (alignment period plus duration; the API refuses durations over 23h30m), so the 26-hour
 window a once-a-day run needed was refused. The check runs every 12 hours, and the policy

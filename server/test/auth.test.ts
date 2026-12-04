@@ -2549,6 +2549,73 @@ test("Milton's own error in front of the routes (a body locked before the rebuil
   }
 });
 
+test("when a service's own 503 cannot be built, an error inside its routes still logs one line and answers an empty 503", async () => {
+  const http = await import("../src/http");
+  const { roles, hosts } = await serviceFronts();
+  const errors = spyOn(console, "error").mockImplementation(() => {});
+  const infos = spyOn(console, "info").mockImplementation(() => {});
+  // Milton's own error inside the routes: the app's form routes and MCP's
+  // handler both read the body through boundRequest.
+  const read = spyOn(http, "boundRequest").mockImplementation(() => {
+    throw new Error("Fixture");
+  });
+  // And the 503 builders fail too.
+  const json = spyOn(Response, "json").mockImplementation(() => {
+    throw new RangeError("Fixture");
+  });
+  try {
+    const seen: unknown[] = [];
+    for (const [role, path, headers] of [
+      [
+        "app",
+        "/assistants/keys",
+        {
+          "Content-Type": "application/x-www-form-urlencoded",
+          Accept: "application/json",
+        },
+      ],
+      [
+        "mcp",
+        "/mcp",
+        {
+          "Content-Type": "application/json",
+          Accept: "application/json, text/event-stream",
+        },
+      ],
+    ] as const) {
+      errors.mockClear();
+      const response = await roles[role](
+        new Request(`http://${hosts[role]}${path}`, {
+          method: "POST",
+          headers: { Host: hosts[role], ...headers },
+          body: "{}",
+        }),
+      );
+      seen.push([
+        role,
+        response.status,
+        response.headers.get("Cache-Control"),
+        await response.text(),
+        errors.mock.calls.map(([line]) => JSON.parse(String(line))),
+      ]);
+    }
+    expect(seen).toEqual(
+      ["app", "mcp"].map((role) => [
+        role,
+        503,
+        "no-store",
+        "",
+        [{ event: "unexpected_error", where: "http", class: "Error" }],
+      ]),
+    );
+  } finally {
+    json.mockRestore();
+    read.mockRestore();
+    errors.mockRestore();
+    infos.mockRestore();
+  }
+});
+
 test("only a body read the client broke off is the client's 400: any other failed read, and a failure of the size bound itself, still answers 503 and logs", async () => {
   const app = appFor({});
   const failing = (error: unknown) => {

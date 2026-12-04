@@ -19,7 +19,7 @@ import {
   type AccessTokenVerifier,
 } from "./token";
 import { isLoopback } from "./config";
-import { boundRequest, MAX_REQUEST_BYTES } from "./http";
+import { boundRequest, emptyUnavailable, MAX_REQUEST_BYTES } from "./http";
 import { forwardedClient } from "@milton/forwarded-client";
 import { z } from "zod";
 import {
@@ -403,15 +403,21 @@ export function createMiltonHandler(
   };
 }
 
-/** MCP's 503 for an error of Milton's own, with its code and next step. */
+/** MCP's 503 for an error of Milton's own, with its code and next step. It
+ * never throws: if it cannot be built, the error is already logged and the 503
+ * is empty. */
 export function mcpUnavailable() {
-  return withMcpCors(
-    Response.json(
-      withNext({
-        error: "server_unavailable",
-        message: "Milton is unavailable. Try again.",
-      }),
-      { status: 503 },
-    ),
-  );
+  try {
+    return withMcpCors(
+      Response.json(
+        withNext({
+          error: "server_unavailable",
+          message: "Milton is unavailable. Try again.",
+        }),
+        { status: 503 },
+      ),
+    );
+  } catch {
+    return emptyUnavailable();
+  }
 }

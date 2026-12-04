@@ -9,7 +9,12 @@ import {
 import { mcpUnavailable } from "./handler";
 import { browserPages } from "./auth";
 import { stripeWebhook } from "./billing";
-import { boundRequest, loggedFront, rebuildRequest } from "./http";
+import {
+  boundRequest,
+  emptyUnavailable,
+  loggedFront,
+  rebuildRequest,
+} from "./http";
 import { logUnexpected } from "./error-log";
 import { unavailablePage } from "./pages";
 import { Hono } from "hono";
@@ -30,23 +35,16 @@ export function createMiltonApp(config: RuntimeConfig, browserOnly = false) {
  * the second check. */
 export function createAdmitApp(config: AdmitConfig) {
   const admission = authAdmission(config);
-  return loggedFront(
-    async (received) => {
-      const request = rebuildRequest(received);
-      if (request instanceof Response) return request;
-      if (!ADMISSION_PATHS.includes(new URL(request.url).pathname))
-        return new Response(null, {
-          status: 404,
-          headers: { "Cache-Control": "no-store" },
-        });
-      return await admission(request);
-    },
-    () =>
-      new Response(null, {
-        status: 503,
+  return loggedFront(async (received) => {
+    const request = rebuildRequest(received);
+    if (request instanceof Response) return request;
+    if (!ADMISSION_PATHS.includes(new URL(request.url).pathname))
+      return new Response(null, {
+        status: 404,
         headers: { "Cache-Control": "no-store" },
-      }),
-  );
+      });
+    return await admission(request);
+  }, emptyUnavailable);
 }
 
 export function createMcpApp(config: McpConfig) {
@@ -64,19 +62,24 @@ export function createMcpApp(config: McpConfig) {
 }
 
 /** The app's 503 for an error of Milton's own: the page for a browser asking
- * for one, JSON otherwise. */
+ * for one, JSON otherwise. It never throws: if it cannot be built (it reads the
+ * request that failed), the error is already logged and the 503 is empty. */
 export function serverUnavailable(request: Request) {
-  if (isPageRequest(request)) return unavailablePage();
-  return Response.json(
-    {
-      error: "server_unavailable",
-      message: "Milton is unavailable. Try again.",
-    },
-    {
-      status: 503,
-      headers: { "Cache-Control": "no-store" },
-    },
-  );
+  try {
+    if (isPageRequest(request)) return unavailablePage();
+    return Response.json(
+      {
+        error: "server_unavailable",
+        message: "Milton is unavailable. Try again.",
+      },
+      {
+        status: 503,
+        headers: { "Cache-Control": "no-store" },
+      },
+    );
+  } catch {
+    return emptyUnavailable();
+  }
 }
 
 // A browser asking for a page: GET or HEAD, Accept lists text/html, and not

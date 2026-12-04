@@ -2044,7 +2044,7 @@ test("on protocol revision 2026-07-28 a refusal sent at dispatch carries what th
       () => {},
     );
     const modern = "2026-07-28";
-    const call = async (revision: string, name: string, args: unknown) => {
+    const post = async (revision: string, name: string, args: unknown) => {
       const params: Record<string, unknown> = { name, arguments: args };
       // 2026-07-28 carries its revision in a per-request envelope, named
       // again in the headers.
@@ -2075,7 +2075,10 @@ test("on protocol revision 2026-07-28 a refusal sent at dispatch carries what th
         }),
       );
       expect(reply.status).toBe(200);
-      const body = await reply.text();
+      return reply.text();
+    };
+    const call = async (revision: string, name: string, args: unknown) => {
+      const body = await post(revision, name, args);
       return JSON.parse(
         body.startsWith("{") ? body : body.split("data: ").at(-1)!,
       ).result as Record<string, unknown>;
@@ -2146,6 +2149,42 @@ test("on protocol revision 2026-07-28 a refusal sent at dispatch carries what th
     // The served words are the same on every revision.
     for (const sent of texts.values())
       for (const content of sent) expect(content).toEqual(sent[0]);
+    // Only a result lacking resultType gains it: an error, and the tool list
+    // notification ahead of a refusal, go out exactly as written.
+    expect(await post(modern, "no_such_tool", {})).toBe(
+      '{"jsonrpc":"2.0","id":1,"error":{"code":-32602,"message":"Tool no_such_tool not found"}}',
+    );
+    expect(
+      (await post(modern, "get_cover_sheet", {}))
+        .split("\n")
+        .filter((line) => line.startsWith("data: ")),
+    ).toEqual([
+      'data: {"jsonrpc":"2.0","method":"notifications/tools/list_changed"}',
+      expect.stringContaining('"resultType":"complete"'),
+    ]);
+    // A result that already carries a resultType keeps it, whatever it is.
+    const sent: unknown[] = [];
+    const transport = {
+      start: async () => {},
+      close: async () => {},
+      send: async (message: unknown) => {
+        sent.push(message);
+      },
+    } as unknown as Parameters<
+      ReturnType<typeof createMiltonServer>["connect"]
+    >[0];
+    await createMiltonServer(stubStore(), () => {}).connect(transport);
+    await transport.onmessage!(
+      { jsonrpc: "2.0", method: "notifications/initialized" },
+      { classification: { era: "modern", revision: modern } },
+    );
+    const asked = {
+      jsonrpc: "2.0" as const,
+      id: 9,
+      result: { content: [], resultType: "input_required", requestState: "s" },
+    };
+    await transport.send(asked);
+    expect(sent).toEqual([asked]);
   } finally {
     await local.dispose();
   }

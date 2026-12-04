@@ -259,6 +259,11 @@ summary {
   display: block;
   margin: 0;
 }
+/* Menu items span the scrolling panel, which would clip the theme's outset
+   ring to two lines that read as dividers; draw it inside the item. */
+.menu-panel :focus-visible {
+  outline-offset: -3px;
+}
 .menu-item,
 button.menu-item {
   display: flex;

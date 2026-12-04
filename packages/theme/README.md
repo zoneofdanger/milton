@@ -14,8 +14,8 @@ carry the office-paperwork treatment across both products.
   quarter-rems). Use it for margins, padding and gaps; keep layout widths and
   breakpoints local to the page.
 - `--text-caption`, `--text-small`, `--text-body`, `--text-lead`, `--text-subtitle` and `--text-title`
-  define the everyday type scale. Caption text starts at 12px. Page, report,
-  section and hero tokens provide fluid display sizes for their different roles.
+  define the everyday type scale. Caption text starts at 12px. Page, section,
+  hero and form-title tokens provide fluid display sizes for their different roles.
 - `--font-display` aliases the mono family for headings and branding; `--font-display-weight`
   uses its real regular weight. `--radius-button` keeps square buttons separate from rounded text fields.
 - `--leading-*`, `--radius-*`, `--control-height`, `--touch-target` and
@@ -36,7 +36,7 @@ same CSS without a client runtime or framework-specific wrapper library:
 | Documents   | `.sheet`, `.sheet-bar`, `.sheet-content`.                                         | Document semantics and app-specific cover-sheet layout.                     |
 
 Use a local class alongside these shared classes when positioning a component.
-For example, the site's `class="access-note small-note"` sets its margin locally;
+For example, the site's `class="setup-hint small-note"` sets its margin locally;
 the app uses `class="small-note"` with its normal paragraph rhythm. Keep semantic
 roles separate from presentation: the site's inline copy status should not
 inherit the app's boxed status notices. App-only notices, form layout, and report
@@ -109,8 +109,9 @@ copy the same assets into their public directories; no runtime font service is u
 
 `brand.ts` owns the plain folder navigation SVG and shared favicon links. The
 Office Space-inspired printer favicon lives in `public/favicon.svg`, with an ICO
-fallback containing transparent 16, 32, 48 and 64px renders of that SVG. Both builds
-copy these same masters, so www, app and mcp serve identical icons. When editing
+fallback containing transparent 16, 32, 48 and 64px renders of that SVG. The site and
+the app serve both from these same masters, and auth serves the same SVG without the
+ICO; the MCP host serves no assets. When editing
 the SVG, regenerate the ICO frames and update the site's cache revision in `faviconLinks`;
 the app and auth link content-versioned URLs instead (the app through `faviconLinksFor`).
 App pages allow only same-origin images and fonts (`img-src 'self'`,

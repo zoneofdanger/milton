@@ -22,7 +22,9 @@ release's record to [history](../history.md).
 ## Before a release
 
 1. Validate the app and MCP with fictional data in an explicitly isolated environment.
-   Never copy personal memos into staging.
+   None is standing: the validation hosting was decommissioned and is recreated explicitly
+   for validation ([cloud](cloud.md#cloud-resources)). Never copy personal memos into
+   staging.
 2. Record the current revision IDs, image digests and numeric secret versions before a
    release (they should match [serving](serving.md)). Preserve those resources for
    rollback.

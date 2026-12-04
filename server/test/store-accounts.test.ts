@@ -1077,6 +1077,17 @@ test("connection keys store only a hash, list without secrets, expire, revoke, c
     await expect(
       keys.create({ name: "One more", scope: "read", expiry: 30 }),
     ).rejects.toMatchObject({ code: "connection_key_limit", status: 409 });
+    // A session snapshot that native authority has moved past creates nothing
+    // and retires none of the current keys.
+    await expect(
+      connectionKeysForAccount(local.env, auth, {
+        issuer: "neon",
+        subject: "keys",
+        incarnation: "f:1",
+        generation: "f:1",
+      }).create({ name: "Stale", scope: "read", expiry: 30 }),
+    ).rejects.toMatchObject({ code: "session_required", status: 403 });
+    expect((await keys.list()).active).toHaveLength(20);
     // A closing account's keys are refused; deletion removes them.
     await keys.revoke((await keys.list()).active[0]!.id);
     const last = await keys.create({ name: "Last", scope: "read", expiry: 30 });

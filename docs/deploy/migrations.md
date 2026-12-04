@@ -93,8 +93,14 @@ pending migration in one transaction, so the scan would still run under the add'
 ## The runners
 
 - **Writing (Drizzle):** as `neondb_owner` (`MILTON_OWNER_DATABASE_URL`),
-  `bun run --cwd server db:migrate`. Check the journal count afterwards
-  (`SELECT count(*) FROM drizzle.__drizzle_migrations;`).
+  `bun run --cwd server db:migrate`. It applies; there is no dry run. Any argument but
+  `--app-auth` is refused with a usage line and exit 2 before it connects. Its result line
+  keeps `PASS: milton schema and Drizzle migration journal are current.` and adds the
+  database and host from the URL (never the user, password or query), where the URL came
+  from (`MILTON_OWNER_DATABASE_URL`, or `server/.dev.vars` when that variable is unset) and
+  how many journal entries are applied. Check that it names the production host and
+  `MILTON_OWNER_DATABASE_URL`, and check the journal count
+  (`SELECT count(*) FROM drizzle.__drizzle_migrations;` returns the same number).
 - **Native auth:** as the delegated NOINHERIT login `milton_auth_delegate`, assuming
   `milton_auth_owner` (`AUTH_OWNER_DATABASE_URL` with `options=-c%20role%3Dmilton_auth_owner`),
   `node --experimental-strip-types apps/auth/scripts/migrate.ts up --apply` applies the

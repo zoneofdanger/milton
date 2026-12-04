@@ -121,6 +121,33 @@ test("a release passes the owner URL in its own variable, checked, and an empty 
   }
 });
 
+test("db:migrate refuses an argument it does not define before any connection", () => {
+  // The URL names a closed loopback port: had the script connected first, it
+  // would fail there with exit 1 instead.
+  const run = Bun.spawnSync(
+    [
+      "bun",
+      "--no-env-file",
+      new URL("../scripts/migrate.ts", import.meta.url).pathname,
+      "--dry-run",
+    ],
+    {
+      env: {
+        PATH: process.env.PATH,
+        MILTON_OWNER_DATABASE_URL:
+          "postgresql://owner:fixture@127.0.0.1:9/milton",
+      },
+      stdout: "pipe",
+      stderr: "pipe",
+    },
+  );
+  expect([run.exitCode, run.stdout.toString(), run.stderr.toString()]).toEqual([
+    2,
+    "",
+    "Usage: bun run --cwd server db:migrate [--app-auth] (it applies; there is no dry run)\n",
+  ]);
+});
+
 test("the fresh baseline installs once and refuses populated pre-baseline databases atomically", async () => {
   const folder = new URL("../drizzle/", import.meta.url).pathname;
   const pg = new PGlite();

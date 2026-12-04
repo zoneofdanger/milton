@@ -59,11 +59,25 @@ async function migrateStore(url: string) {
     await migrate(drizzle(client), {
       migrationsFolder: new URL("../drizzle", import.meta.url).pathname,
     });
+    return (
+      await client.query<{ applied: number }>(
+        "SELECT count(*)::int AS applied FROM drizzle.__drizzle_migrations",
+      )
+    ).rows[0]?.applied;
   } finally {
     await client.end();
   }
 }
 if (import.meta.main) {
+  // Only --app-auth is defined. Anything else is refused before any connection,
+  // so a mistyped or wishful flag such as --dry-run never migrates.
+  const args = process.argv.slice(2);
+  if (args.length > 1 || (args.length === 1 && args[0] !== "--app-auth")) {
+    console.error(
+      "Usage: bun run --cwd server db:migrate [--app-auth] (it applies; there is no dry run)",
+    );
+    process.exit(2);
+  }
   try {
     const url = process.argv.includes("--app-auth")
       ? process.env.MILTON_OWNER_DATABASE_URL
@@ -75,11 +89,17 @@ if (import.meta.main) {
         "configuration",
         "db:migrate requires MILTON_OWNER_DATABASE_URL, or DATABASE_URL in server/.dev.vars.",
       );
-    await migrateStore(url);
+    const applied = await migrateStore(url);
+    // Names the target without the user, password or query string.
+    const target = new URL(url);
+    const source =
+      process.env.MILTON_OWNER_DATABASE_URL === undefined
+        ? "server/.dev.vars"
+        : "MILTON_OWNER_DATABASE_URL";
     console.log(
       process.argv.includes("--app-auth")
         ? "PASS: app-only auth migration applied after native004."
-        : "PASS: milton schema and Drizzle migration journal are current.",
+        : `PASS: milton schema and Drizzle migration journal are current. Database ${decodeURIComponent(target.pathname.slice(1))} on ${target.host} (from ${source}); ${applied} journal entries applied.`,
     );
   } catch (error) {
     console.error(

@@ -1,6 +1,16 @@
 import { expect, test, spyOn } from "bun:test";
 import { brotliDecompressSync, gunzipSync } from "node:zlib";
-import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import {
+  closeSync,
+  constants,
+  existsSync,
+  mkdtempSync,
+  openSync,
+  readSync,
+  rmSync,
+  writeFileSync,
+  writeSync,
+} from "node:fs";
 import { tmpdir } from "node:os";
 import { sql } from "drizzle-orm";
 import { createMiltonApp } from "../src/index";
@@ -338,13 +348,43 @@ test("the admission role serves auth's two calls and nothing else", async () => 
 // Bun, then the bundle check-types builds (server/dist) under Node, as
 // production runs it; both must print the same. `$DIR` in a value is a fresh
 // directory holding `payload.env`; `preload` is a module Node imports first.
-// A start that does not refuse is stopped after 4 s.
+// A start that does not refuse is stopped after 15 s: on a loaded machine a
+// Bun start alone has taken over 4 s.
 const plantedDatabaseUrl =
   "postgresql://canary_role_5821:canary-pass-9147@canary-host-3307.invalid:6543/milton";
+const bundle = new URL("../dist/cloud-run.js", import.meta.url).pathname;
+const startupEnv = (env: Record<string, string>, dir: string) =>
+  Object.fromEntries(
+    Object.entries({
+      PATH: process.env.PATH!,
+      MILTON_SERVICE: "app",
+      PORT: "18440",
+      APP_ORIGIN: appOrigin,
+      AUTH_ISSUER: issuer,
+      MCP_RESOURCE: resource,
+      AUTH_APP_CLIENT_ID: "fictional-app-client",
+      AUTH_APP_CLIENT_SECRET: "fictional-app-secret-".repeat(2),
+      MILTON_TRIAL_FINGERPRINT_KEY: "fictional-fingerprint-key-".repeat(2),
+      AUTH_ADMISSION_SECRET: "fictional-admission-secret-".repeat(2),
+      DATABASE_URL: plantedDatabaseUrl,
+      ...env,
+    })
+      .filter(([, v]) => v !== "")
+      .map(([k, v]) => [k, v.replace("$DIR", dir)]),
+  );
+// Like the server's other tests that read server/dist, these need the build
+// that `bun run check-types` makes (CI runs it first).
+const needBundle = () => {
+  if (!existsSync(bundle))
+    throw new Error(
+      "server/dist/cloud-run.js is missing: run `bun run check-types` first",
+    );
+};
 function startup(
   env: Record<string, string>,
   { preload, nodeOnly = false }: { preload?: string; nodeOnly?: boolean } = {},
 ) {
+  needBundle();
   const dir = mkdtempSync(`${tmpdir()}/milton-startup-`);
   try {
     // A value under a key nothing else sets, so decryption is not skipped.
@@ -360,44 +400,21 @@ function startup(
               new URL("../src/cloud-run.ts", import.meta.url).pathname,
             ],
           ]),
-      [
-        "node",
-        ...(preload ? ["--import", `${dir}/preload.mjs`] : []),
-        new URL("../dist/cloud-run.js", import.meta.url).pathname,
-      ],
+      ["node", ...(preload ? ["--import", `${dir}/preload.mjs`] : []), bundle],
     ].map((command) => {
       const started = Date.now();
       const run = Bun.spawnSync(command, {
         cwd: dir,
-        env: Object.fromEntries(
-          Object.entries({
-            PATH: process.env.PATH!,
-            MILTON_SERVICE: "app",
-            PORT: "18440",
-            APP_ORIGIN: appOrigin,
-            AUTH_ISSUER: issuer,
-            MCP_RESOURCE: resource,
-            AUTH_APP_CLIENT_ID: "fictional-app-client",
-            AUTH_APP_CLIENT_SECRET: "fictional-app-secret-".repeat(2),
-            MILTON_TRIAL_FINGERPRINT_KEY: "fictional-fingerprint-key-".repeat(
-              2,
-            ),
-            AUTH_ADMISSION_SECRET: "fictional-admission-secret-".repeat(2),
-            DATABASE_URL: plantedDatabaseUrl,
-            ...env,
-          })
-            .filter(([, v]) => v !== "")
-            .map(([k, v]) => [k, v.replace("$DIR", dir)]),
-        ),
+        env: startupEnv(env, dir),
         stdout: "pipe",
         stderr: "pipe",
-        timeout: 4000,
+        timeout: 15000,
       });
       const output = run.stdout.toString() + run.stderr.toString();
       for (const planted of ["canary", "5821", "9147", "3307", "6543", dir])
         expect(output).not.toContain(planted);
       // A refusal exits promptly; nothing it opened keeps it alive.
-      if (run.exitCode === 1) expect(Date.now() - started).toBeLessThan(3000);
+      if (run.exitCode === 1) expect(Date.now() - started).toBeLessThan(8000);
       return { exit: run.exitCode, lines: output.trim().split("\n") };
     });
     if (runs.length === 2) expect(runs[0]).toEqual(runs[1]!);
@@ -473,24 +490,22 @@ test("a listen failure is a startup refusal, without the address or port, and ex
   }
 }, 30000);
 
-test("a server error once listening logs one listener line, without its address, and exits 1", async () => {
-  const { createServer } = await import("node:net");
-  const holder = createServer();
-  await new Promise<void>((resolve) => holder.listen(0, "127.0.0.1", resolve));
-  const { port } = holder.address() as import("node:net").AddressInfo;
-  await new Promise((resolve) => holder.close(resolve));
-  // The seam: once the server listens, it emits an accept failure as libuv
-  // would, with planted values in its message and fields.
+test("a server error once listening logs one listener line, without its address, and exits 1", () => {
+  // The seam: the server listens on a port the system picks (so no other
+  // process can hold it), then emits an accept failure as libuv would, with
+  // planted values in its message and fields.
   const preload = `import net from "node:net";
 const listen = net.Server.prototype.listen;
 net.Server.prototype.listen = function (...args) {
+  if (typeof args[0] === "number") args[0] = 0;
+  else if (args[0] && typeof args[0] === "object") args[0] = { ...args[0], port: 0 };
   this.once("listening", () => setTimeout(() => this.emit("error", Object.assign(
     new Error("accept EMFILE canary-host-3307.invalid:6543"),
     { code: "EMFILE", syscall: "accept", address: "canary-host-3307.invalid", port: 6543 },
   )), 50));
   return listen.apply(this, args);
 };`;
-  expect(startup({ PORT: String(port) }, { preload, nodeOnly: true })).toEqual({
+  expect(startup({}, { preload, nodeOnly: true })).toEqual({
     exit: 1,
     lines: [
       JSON.stringify({
@@ -502,6 +517,126 @@ net.Server.prototype.listen = function (...args) {
     ],
   });
 }, 30000);
+
+// A FIFO already full, as a child's stderr: `writer` is the child's end and
+// `drain` returns what has reached it so far, without the fill. The reader
+// has its own open, so the child cannot make it blocking.
+function fullPipe(path: string) {
+  Bun.spawnSync(["mkfifo", path]);
+  const reader = openSync(path, constants.O_RDONLY | constants.O_NONBLOCK);
+  const writer = openSync(path, constants.O_WRONLY | constants.O_NONBLOCK);
+  const fill = Buffer.alloc(1024);
+  for (const size of [1024, 1])
+    for (;;)
+      try {
+        writeSync(writer, fill, 0, size);
+      } catch {
+        break;
+      }
+  const chunk = Buffer.alloc(65536);
+  let text = "";
+  return {
+    writer,
+    drain() {
+      for (;;) {
+        let n = 0;
+        try {
+          n = readSync(reader, chunk);
+        } catch {
+          break;
+        }
+        if (n <= 0) break;
+        text += chunk.subarray(0, n).toString();
+      }
+      return text.replaceAll("\0", "");
+    },
+    close() {
+      closeSync(writer);
+      closeSync(reader);
+    },
+  };
+}
+// The bundle under Node with stderr a full pipe: never read (`after`
+// undefined), or read from `after` ms on. `signal` is sent once the refusal
+// has started its write, which a preload marks on stdout.
+async function refusedOnFullPipe(
+  env: Record<string, string>,
+  { after, signal }: { after?: number; signal?: "SIGTERM" } = {},
+) {
+  needBundle();
+  const dir = mkdtempSync(`${tmpdir()}/milton-startup-`);
+  const pipe = fullPipe(`${dir}/stderr`);
+  writeFileSync(
+    `${dir}/mark.mjs`,
+    `import { writeSync } from "node:fs";
+const write = process.stderr.write.bind(process.stderr);
+process.stderr.write = (...args) => (writeSync(1, "writing\\n"), write(...args));`,
+  );
+  try {
+    const started = Date.now();
+    const child = Bun.spawn(["node", "--import", `${dir}/mark.mjs`, bundle], {
+      cwd: dir,
+      env: startupEnv(env, dir),
+      stdout: "pipe",
+      stderr: pipe.writer,
+    });
+    const stop = setTimeout(() => child.kill("SIGKILL"), 15000);
+    let exited = false;
+    void child.exited.then(() => (exited = true));
+    if (signal) {
+      let marked = "";
+      for await (const part of child.stdout) {
+        marked += Buffer.from(part).toString();
+        if (marked.includes("writing")) break;
+      }
+      child.kill(signal);
+    }
+    if (after !== undefined) {
+      await Bun.sleep(after);
+      while (!exited) {
+        pipe.drain();
+        await Bun.sleep(10);
+      }
+    }
+    const exit = await child.exited;
+    clearTimeout(stop);
+    return { exit, ms: Date.now() - started, written: pipe.drain() };
+  } finally {
+    pipe.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
+}
+
+test("a refusal exits 1 when stderr is a full pipe nobody reads, and writes its whole line when the pipe drains late", async () => {
+  const { createServer } = await import("node:net");
+  const holder = createServer();
+  await new Promise<void>((resolve) => holder.listen(0, "0.0.0.0", resolve));
+  const { port } = holder.address() as import("node:net").AddressInfo;
+  try {
+    for (const [env, line] of [
+      [{ PORT: "abc" }, refusal("port")],
+      [{ PORT: String(port) }, refusal("listen", { code: "EADDRINUSE" })],
+    ] as const) {
+      // Never read: the write never completes, and the refusal exits 1
+      // after its 2 s bound (with room for a loaded machine).
+      const never = await refusedOnFullPipe(env);
+      expect(never.exit).toBe(1);
+      expect(never.ms).toBeLessThan(8000);
+      // Read from 500 ms: the exit waits for the write, so the whole line
+      // arrives; an exit right after the write would lose it.
+      expect(await refusedOnFullPipe(env, { after: 500 })).toMatchObject({
+        exit: 1,
+        written: line + "\n",
+      });
+    }
+    // SIGTERM while a refusal waits on its write keeps exit 1.
+    expect(
+      await refusedOnFullPipe({ PORT: String(port) }, { signal: "SIGTERM" }),
+    ).toMatchObject({ exit: 1 });
+  } finally {
+    await new Promise((resolve) => holder.close(resolve));
+  }
+}, 60000);
 
 test("page fonts and favicons are local while other browser restrictions stay closed", async () => {
   const response = page("Example", "<p>Example</p>");

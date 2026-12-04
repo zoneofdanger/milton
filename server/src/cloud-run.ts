@@ -7,13 +7,15 @@ import { unexpectedLine } from "./error-log";
 import { closeDatabasePools, validateDatabaseUrl } from "./store/database";
 
 // Every refusal writes its line, then exits 1 once the write completes (a
-// write to a pipe can finish after process.exit would have ended it).
+// write to a pipe can finish after process.exit would have ended it). A write
+// that never completes (stderr a full pipe nobody reads) exits 1 after 2 s.
 const refuse = (
   where: "startup" | "listener",
   error: unknown,
   reason?: string,
 ) => {
   process.exitCode = 1;
+  setTimeout(() => process.exit(1), 2000).unref();
   process.stderr.write(unexpectedLine(where, error, reason) + "\n", () =>
     process.exit(1),
   );
@@ -57,10 +59,11 @@ try {
   });
   const shutdown = () => {
     // In-flight requests finish first, then pooled connections close.
-    server.close(() => void closeDatabasePools().then(() => process.exit(0)));
+    // Each exit keeps process.exitCode: 0 normally, 1 for a refusal under way.
+    server.close(() => void closeDatabasePools().then(() => process.exit()));
     // Cloud Run grants ten seconds. An interrupted save commits whole or not
     // at all; replay then reports the outcome.
-    setTimeout(() => process.exit(0), 8000).unref();
+    setTimeout(() => process.exit(), 8000).unref();
   };
   process.once("SIGTERM", shutdown);
   process.once("SIGINT", shutdown);

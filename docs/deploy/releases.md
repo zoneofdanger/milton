@@ -180,6 +180,10 @@ gcloud run revisions list --service=milton-app --project=milton-510506 --region=
 - If a revision is no longer available, restore its saved service manifest with its pinned
   image and matching secret versions using the release procedure above.
 - Do not restore the old Vercel CNAME: the project and its deployments no longer exist.
+- The site rolls back to Vercel's previous production deployment (Instant Rollback). After
+  one, Vercel stops putting new pushes to main live until a deployment is promoted again,
+  so once the fix is on main, promote its deployment (`vercel promote <deployment>`, or
+  undo the rollback in the dashboard) to restore automatic publishing.
 
 See [Google's revision rollback guide](https://docs.cloud.google.com/run/docs/rollouts-rollbacks-traffic-migration).
 
@@ -216,7 +220,8 @@ unused grants and dropping the retired tables and columns); after it, fix forwar
 3. **The old app** (with admission), then drain the new app.
 4. **The job image**, under the forward conditions (no active or pending execution, no
    manual start, finished before the next scheduled run), then one manual execution.
-5. **The previous auth revision**, then **the previous site deployment**.
+5. **The previous auth revision**, then **the previous site deployment** (which stops
+   automatic publishing until undone, [above](#rollback)).
 
 After a rollback, AIs still holding the new contract may fail drafted saves even as fresh
 saves until their tools refresh, and old reports, the old writing tools and the old export

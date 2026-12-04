@@ -1,4 +1,5 @@
-/** Migration guards for the three migration tracks, run by CI on every pull request:
+/** Migration guards for the three migration tracks, run by CI on every push and pull
+ * request to main:
  *
  *   bun scripts/check-migrations.ts            check
  *   bun scripts/check-migrations.ts --update   lock this branch's new migrations
@@ -15,8 +16,8 @@
  *    it (AGENTS.md: release the code first).
  *
  * "Main" is the merge base with origin/main, or on a push the commit main pointed at
- * before it, which CI names in MIGRATIONS_BASE. Without origin/main (a local clone
- * that never fetched it) only the lock and journal are checked, and this says so;
+ * before it, which CI names in MIGRATIONS_BASE. Without either (a local clone that
+ * never fetched origin/main) only the lock and journal are checked, and this says so;
  * in CI that is a failure, as is a main that is HEAD itself. */
 import { spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";

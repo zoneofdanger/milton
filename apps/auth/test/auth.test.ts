@@ -706,6 +706,30 @@ describe("OAuth profile refusals before database access", () => {
     }
   });
 
+  test("a social start's callback is measured for the provider's address, whatever email the body names", async () => {
+    const { post, json, refused, queries } = await fixture();
+    const { verificationLinkFits } = await import("../src/mail.ts");
+    const origin = "https://auth.meetmilton.com";
+    // Fits a short address's link, not the longest one a provider can name.
+    const callbackURL = origin + "/security?" + "a".repeat(7000);
+    expect(await verificationLinkFits(callbackURL, "a@b.co")).toBe(true);
+    expect(await verificationLinkFits(callbackURL)).toBe(false);
+    for (const path of ["/sign-in/social", "/link-social"]) {
+      const request = json({
+        provider: "google",
+        email: "a@b.co",
+        callbackURL,
+      });
+      expect([
+        path,
+        ...(await refused(
+          post(path, { ...request, headers: { ...request.headers, origin } }),
+        )),
+      ]).toEqual([path, 400, "invalid_body"]);
+    }
+    expect(queries).toHaveLength(0);
+  });
+
   test("registration is public only: an authorized registration is refused", async () => {
     const { post, json, refused, queries } = await fixture();
     expect(

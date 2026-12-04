@@ -835,12 +835,19 @@ export function createProvider(
     // held here, before native, to mail capture's own checks (mail.ts).
     if (typeof body.email === "string" && !mailRecipientFits(body.email))
       return json({ error: "invalid_email" }, 400);
+    // The link goes to the body's `email` only where native mails that
+    // address; a social start or link ignores the field and mails the
+    // provider's, so its callback is measured for the longest one.
+    const mailedTo =
+      typeof body.email === "string" &&
+      ["/sign-up/email", "/sign-in/email", "/send-verification-email"].includes(
+        path,
+      )
+        ? body.email
+        : undefined;
     if (
       typeof body.callbackURL === "string" &&
-      !(await verificationLinkFits(
-        body.callbackURL,
-        typeof body.email === "string" ? body.email : undefined,
-      ))
+      !(await verificationLinkFits(body.callbackURL, mailedTo))
     )
       return malformed();
     if (path === "/oauth2/register" && request.headers.has("authorization"))

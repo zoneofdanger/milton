@@ -1077,7 +1077,15 @@ test("connection keys: sending the same create form again, as a reload does, mak
       scope: "read",
       expiry: "90",
     });
-    expect((await send("/assistants/keys", form)).status).toBe(200);
+    const created = await send("/assistants/keys", form);
+    expect(created.status).toBe(200);
+    // The created page's own forms, Sign out among them, carry the new token.
+    const tokens = [
+      ...(await created.text()).matchAll(/name="csrf" value="([^"]*)"/g),
+    ].map((match) => match[1]);
+    expect(jar.get("milton-csrf")).not.toBe(form.get("csrf"));
+    expect(tokens.length).toBeGreaterThan(0);
+    expect(new Set(tokens)).toEqual(new Set([jar.get("milton-csrf")]));
     const resent = await send("/assistants/keys", form);
     expect(resent.status).toBe(403);
     expect(await resent.text()).toContain("Reload the page");

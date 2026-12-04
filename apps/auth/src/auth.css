@@ -143,6 +143,8 @@ footer {
 }
 fieldset {
   margin: 0;
+  /* The default min-content width let a long word widen the form past a narrow screen. */
+  min-inline-size: 0;
   padding: var(--space-4);
   border: 1px solid var(--hairline);
 }
@@ -159,6 +161,7 @@ fieldset {
 .choice span {
   grid-column: 2;
   color: var(--muted);
+  overflow-wrap: anywhere;
 }
 .records {
   padding: 0;

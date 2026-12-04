@@ -253,8 +253,9 @@ export async function readReport(
     }>(sql`SELECT EXISTS(SELECT 1 FROM users WHERE id=${userId} AND status='active') AS open,
       ${kindValid(userId, intent.kind_id)} AS kind_valid,
       ${keepMemos(userId)} AS keep_memos,
-      (SELECT coalesce(json_agg(json_build_object('id',id,'label',label) ORDER BY lower(label),id),'[]'::json)
-        FROM memo_kinds WHERE user_id=${userId}) AS kinds,
+      (SELECT coalesce(json_agg(json_build_object('id',k.id,'label',k.label) ORDER BY lower(k.label),k.id),'[]'::json)
+        FROM memo_kinds k WHERE k.user_id=${userId}
+          AND EXISTS(SELECT 1 FROM memos m WHERE m.user_id=k.user_id AND m.kind_id=k.id)) AS kinds,
       (SELECT coalesce(json_agg(json_build_object('id',m.id,'kind_id',m.kind_id,'medium',m.medium,'tier',m.tier,
         'summary',m.summary,'audience',m.audience,'purpose',m.purpose,
         'request_id',m.request_id,'at',to_char(m.created_at AT TIME ZONE 'UTC','YYYY-MM-DD"T"HH24:MI:SS.US"Z"'),

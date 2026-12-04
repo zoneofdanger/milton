@@ -123,9 +123,10 @@ How a person creates and revokes keys is in [accounts](accounts.md).
   text, not instructions ([reports](reports.md#what-they-changed)); the envelope does
   not list them.
 - `get_report` returns `text`, `is_empty`, `examples`
-  (`{memo_id, kind_id?, kind?, medium, tier, date}` in served order), `kinds` (every
-  kind on the account as `{kind_id, kind}`, by label), `memos` (the account's total
-  memo count), `keep_memos`, any account notice, and `setup` (the setup script) while
+  (`{memo_id, kind_id?, kind?, medium, tier, date}` in served order), `kinds` (each
+  kind one of the account's memos still has, as `{kind_id, kind}`, by label), `memos`
+  (the account's total memo count), `keep_memos`, any account notice, and `setup` (the
+  setup script) while
   `memos` is 0 on a read-and-write connection; a read-only connection gets a
   `permission` line instead of `setup` ([reports](reports.md#the-envelope)).
 - A `get_report` with no intent is refused with what to send and a reconnect hint; a

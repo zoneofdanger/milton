@@ -37,9 +37,10 @@ covers:
 - Forgetting a memo (on the TPS page, or `forget_memos` from the AI) deletes it, its
   stored changes (its tweaks), its request, and its citations and any legacy note left
   with none, so its
-  example, the changes a report quoted under it and its scoreboard numbers go too. A
-  report read before then, or already running, is not recalled
-  ([reports](reports.md#reads)).
+  example, the changes a report quoted under it and its scoreboard numbers go too. Its
+  kind stays until Delete all memos or account deletion, but once no memo has it, no
+  report lists its label ([reports](reports.md#text)). A report read before then, or
+  already running, is not recalled ([reports](reports.md#reads)).
 - `forget_memos` takes 1 to 100 ids; when none is the account's, it is refused with
   `invalid_memo`. The result lists the ids forgotten.
 - A replaced final is deleted at once, as a forget deletes it, with its stored changes,

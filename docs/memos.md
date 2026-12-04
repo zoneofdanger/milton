@@ -271,6 +271,9 @@ changes: the AI-labelled changes and quote matching the spec proposed were left 
   `kind_id: null` is read as omitted, before the input is hashed.
 - `new_kind` (one line, at most 60 characters) reuses a kind with that label in any
   letter case, else creates one. Labels are unique per account in any letter case.
+- A kind outlives its last memo: forgetting, replacing or correcting that memo leaves the
+  kind, which a later save may still name by `kind_id` or label. A report lists only kinds
+  a memo still has ([reports](reports.md#text)).
 
 ## Legacy data
 

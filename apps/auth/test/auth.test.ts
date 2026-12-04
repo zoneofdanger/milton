@@ -620,6 +620,92 @@ describe("OAuth profile refusals before database access", () => {
     token_endpoint_auth_method: "none",
   };
 
+  test("a body read that fails on Milton's side is its 503 with one line; the client's faults keep their refusals", async () => {
+    const { post, refused, queries } = await fixture();
+    const headers = {
+      "content-type": "application/json",
+      origin: "https://auth.meetmilton.com",
+    };
+    const stream = (error: Error) => ({
+      headers,
+      body: new ReadableStream<Uint8Array>({
+        start(c) {
+          c.enqueue(new TextEncoder().encode('{"email":'));
+          c.error(error);
+        },
+      }),
+      duplex: "half",
+    });
+    const logged = spyOn(console, "error").mockImplementation(() => {});
+    try {
+      // The client's: a body broken off, bytes that are not UTF-8, JSON that
+      // does not parse, a body past the limit.
+      expect(
+        await refused(
+          post(
+            "/sign-in/email",
+            stream(Object.assign(new Error("aborted"), { code: "ECONNRESET" })),
+          ),
+        ),
+      ).toEqual([400, "invalid_body"]);
+      expect(
+        await refused(
+          post("/sign-in/email", {
+            headers,
+            body: new Uint8Array([0x7b, 0xff, 0x7d]),
+          }),
+        ),
+      ).toEqual([400, "invalid_body"]);
+      expect(
+        await refused(
+          post("/sign-in/email", {
+            headers,
+            body: '{"email":',
+          }),
+        ),
+      ).toEqual([400, "invalid_body"]);
+      expect(
+        await refused(
+          post("/sign-in/email", {
+            headers,
+            body: new ReadableStream<Uint8Array>({
+              start(c) {
+                for (let n = 0; n <= 16384; n += 4096)
+                  c.enqueue(new Uint8Array(4096));
+                c.close();
+              },
+            }),
+            duplex: "half",
+          } as RequestInit),
+        ),
+      ).toEqual([413, "request_too_large"]);
+      expect(logged.mock.calls).toEqual([]);
+      // Milton's own, or the runtime's, mid-read.
+      const internal = [
+        new RangeError("Array buffer allocation failed"),
+        Object.assign(new Error("fixture internal assertion"), {
+          code: "ERR_INTERNAL_ASSERTION",
+        }),
+        Object.assign(new Error("ENOMEM: not enough memory"), {
+          code: "ENOMEM",
+        }),
+      ];
+      for (const error of internal)
+        expect([
+          String(error),
+          ...(await refused(
+            post("/sign-in/email", stream(error) as RequestInit),
+          )),
+        ]).toEqual([String(error), 503, "retryable_dependency_failure"]);
+      expect(
+        logged.mock.calls.filter(([line]) => line === "auth_request"),
+      ).toHaveLength(internal.length);
+      expect(queries).toHaveLength(0);
+    } finally {
+      logged.mockRestore();
+    }
+  });
+
   test("registration is public only: an authorized registration is refused", async () => {
     const { post, json, refused, queries } = await fixture();
     expect(

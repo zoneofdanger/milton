@@ -797,8 +797,14 @@ export function createProvider(
       }
       if (!body || typeof body !== "object" || Array.isArray(body))
         return json({ error: "invalid_body" }, 400);
-    } catch {
-      return json({ error: "invalid_body" }, 400);
+    } catch (error) {
+      // JSON that does not parse is the client's; the read has already
+      // answered the client's other faults. Anything else is Milton's own,
+      // answered as the failures below are: one line, then 503.
+      if (error instanceof SyntaxError)
+        return json({ error: "invalid_body" }, 400);
+      console.error("auth_request", safeError(error));
+      return json({ error: "retryable_dependency_failure" }, 503);
     }
     // A request a client made wrong is refused before any database work, so a
     // 5xx stays for Milton's own failures. Its answer is the invalid-request

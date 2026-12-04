@@ -59,8 +59,10 @@ The app never handles passwords or native cookies.
   no type, or a combined comma-joined header) gets 415 before any database work.
 - A request a client made wrong gets a 4xx before any database work, so a 5xx stays for
   Milton's own failures. A body over 16 KiB, declared or chunked, is 413
-  `request_too_large`, and one that is not UTF-8 is 400 `invalid_body`, on the native
-  routes and the account forms alike; so is a form escape that does not decode as UTF-8,
+  `request_too_large`, and one that is not UTF-8, or that the client breaks off, is 400
+  `invalid_body`, on the native routes and the account forms alike (a read that fails
+  any other way is Milton's: 503, with one `auth_request` line on the native routes); so
+  is a form escape that does not decode as UTF-8,
   as the same text in JSON is. Text holding a NUL, which PostgreSQL text cannot hold, or
   an unpaired surrogate, which the driver would store replaced, is 400 wherever it is:
   any key or value of a body or query at any depth, or a Basic client credential; so is

@@ -2421,6 +2421,13 @@ test("authenticated admission requires verified provider IDs, converges and pres
       { ...payload, issuer: "https://other.example/api/auth" },
       { ...payload, verifiedIdentities: undefined },
       { ...payload, verifiedIdentities: [{ provider: "google", subject: "" }] },
+      // Sent escaped, as JSON.stringify sends them: a lone surrogate or a NUL.
+      { ...payload, subject: "first\ud800" },
+      { ...payload, subject: "first\0" },
+      {
+        ...payload,
+        verifiedIdentities: [{ provider: "google", subject: "stable\udc00" }],
+      },
     ])
       expect((await post(body)).status).toBe(400);
     expect((await post(payload, "incorrect")).status).toBe(401);

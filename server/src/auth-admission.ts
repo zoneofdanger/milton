@@ -20,6 +20,9 @@ import {
   unavailable,
 } from "./auth-authority";
 
+/** An identity string is well formed and holds no NUL, as a memo's words do,
+ * so no driver replaces part of it. */
+const wellFormed = (s: string) => s.isWellFormed() && !s.includes("\0");
 export const eligibilityProof = z.object({
   verifiedEmail: z.email().max(254),
   verifiedIdentities: z
@@ -30,14 +33,19 @@ export const eligibilityProof = z.object({
           .string()
           .min(1)
           .max(512)
-          .refine((s) => s.trim() === s && !/[\u0000-\u001f\u007f]/.test(s)),
+          .refine(
+            (s) =>
+              s.trim() === s &&
+              s.isWellFormed() &&
+              !/[\u0000-\u001f\u007f]/.test(s),
+          ),
       }),
     )
     .max(16),
 });
 const admission = z.strictObject({
   issuer: z.string().min(1).max(64),
-  subject: z.string().min(1).max(512),
+  subject: z.string().min(1).max(512).refine(wellFormed),
   continuation: z.string().regex(/^[a-f0-9]{64}$/),
   ...eligibilityProof.shape,
 });

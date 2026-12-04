@@ -72,7 +72,9 @@ export const accountDeletion = async (ctx: PageContext): Promise<Response> => {
           {csrfField()}
           <input type="hidden" name="operation" value={crypto.randomUUID()} />
           <label>
-            Type <code>{phrase}</code> to confirm.
+            <span>
+              Type <code>{phrase}</code> to confirm.
+            </span>
             <input
               name="confirm"
               autocomplete="off"

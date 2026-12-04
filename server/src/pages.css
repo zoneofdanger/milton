@@ -104,7 +104,7 @@ section {
   font: var(--text-small) / var(--leading-body) var(--font-mono);
 }
 .connect-steps {
-  margin-top: 0;
+  margin: 0 0 var(--space-6);
   padding: var(--space-5) var(--space-6);
   border: 1px solid var(--input);
   background: var(--surface);
@@ -259,6 +259,11 @@ summary {
   display: block;
   margin: 0;
 }
+/* Menu items span the scrolling panel, which would clip the theme's outset
+   ring to two lines that read as dividers; draw it inside the item. */
+.menu-panel :focus-visible {
+  outline-offset: -3px;
+}
 .menu-item,
 button.menu-item {
   display: flex;
@@ -347,18 +352,19 @@ main > nav + .tps-form {
   gap: var(--space-3) var(--space-8);
   margin: 0;
 }
+/* When a row is narrower than a field, as at 200% text on a phone, the field
+   shrinks, its label wraps and its fill drops below the label, so nothing
+   crosses the sheet's edge or scrolls sideways. */
 .field {
   display: flex;
+  flex-wrap: wrap;
   align-items: baseline;
   gap: var(--space-2);
   flex: 0 1 auto;
-  min-width: 9rem;
+  min-width: min(9rem, 100%);
 }
 .field.grow {
   flex: 1 1 14rem;
-}
-.field dt {
-  white-space: nowrap;
 }
 .fill {
   flex: 1;
@@ -496,6 +502,12 @@ main > nav + .tps-form {
 }
 .memo-actions form {
   margin: 0;
+}
+/* Open memo is as tall a target as Forget beside it. */
+.memo-actions a {
+  display: inline-flex;
+  align-items: center;
+  min-height: var(--touch-target);
 }
 button.compact {
   min-height: var(--touch-target);

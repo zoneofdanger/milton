@@ -75,6 +75,7 @@ test("user copy uses none of the retired product words", () => {
 const TRIAL_CLAIMS = [
   /(\d+)[\s‑-]+day(?:\s+\w+)?\s+trial/gi,
   /free\s+for\s+(\d+)\s+days/gi,
+  /(\d+)\s+days\s+free\b/gi,
   /first\s+(\d+)\s+days[’']?\s+are\s+free/gi,
   /\bthe\s+(\d+)\s+days\b(?![’']?\s+before)/gi,
 ];

@@ -141,6 +141,44 @@ async function tokenFixture(
   };
 }
 
+test("a token without kid is a 401 when the key set holds several keys; several keys under its kid and key-read failures stay 503", async () => {
+  const keys = await Promise.all(
+    ["current", "previous", "current"].map(async (kid) => ({
+      ...(await exportJWK((await generateKeyPair("EdDSA")).publicKey)),
+      kid,
+      alg: "EdDSA",
+    })),
+  );
+  const verify = createAccessTokenVerifier({ issuer, resource }, async () =>
+    Response.json({ keys }),
+  );
+  const token = (header: object) =>
+    `Bearer ${Buffer.from(JSON.stringify(header)).toString("base64url")}.e30.AAAA`;
+  // Matches every key before any signature check; no key is needed to send it.
+  const header = { alg: "EdDSA", typ: "at+jwt" };
+  await expect(verify(token(header))).rejects.toMatchObject({
+    code: "invalid_token",
+    status: 401,
+  });
+  // Two keys published under one kid is auth's fault: reconnecting can't help.
+  await expect(
+    verify(token({ ...header, kid: "current" })),
+  ).rejects.toMatchObject({ code: "auth_unavailable", status: 503 });
+  for (const keySet of [
+    async () => new Response("", { status: 500 }),
+    async () => Response.json({ keys: "fictional" }),
+    async () => {
+      throw new TypeError("fictional network failure");
+    },
+    async () => {
+      throw new DOMException("fictional", "TimeoutError");
+    },
+  ])
+    await expect(
+      createAccessTokenVerifier({ issuer, resource }, keySet)(token(header)),
+    ).rejects.toMatchObject({ code: "auth_unavailable", status: 503 });
+});
+
 test("both instruction variants stay under 4,000 characters, keep every topic and leave error handling to results", () => {
   // Claude Code truncates MCP server instructions at 4,096 characters; 4,000
   // keeps room for growth. Raised from 3,500 for the tested posted-writing

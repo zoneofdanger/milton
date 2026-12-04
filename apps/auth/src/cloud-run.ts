@@ -12,17 +12,27 @@ import { checkRuntimeRole, retryStartupCheck } from "./roles.ts";
 let check: "environment" | "configuration" | "runtime_role" | "server" =
   "environment";
 let auth: ReturnType<typeof createProvider> | undefined;
-const refuse = (reason: typeof check | "listen", error: unknown) => {
-  console.error(
-    JSON.stringify({
-      event: "unexpected_error",
-      where: "startup",
-      reason,
-      ...safeError(error),
-    }),
-  );
+const refuse = async (reason: typeof check | "listen", error: unknown) => {
   process.exitCode = 1;
-  void auth?.pool.end();
+  await new Promise((written) =>
+    process.stderr.write(
+      JSON.stringify({
+        event: "unexpected_error",
+        where: "startup",
+        reason,
+        ...safeError(error),
+      }) + "\n",
+      written,
+    ),
+  );
+  // Then close the pool the role check opened (at most 1 s) and exit. The
+  // exit is explicit: a connection pg abandons mid-handshake (SCRAM with no
+  // password) keeps its socket open outside the pool, and with it the process.
+  await Promise.race([
+    auth?.pool.end().catch(() => {}),
+    new Promise((closed) => setTimeout(closed, 1000)),
+  ]);
+  process.exit(1);
 };
 try {
   const env = loadEnvironment();
@@ -49,7 +59,7 @@ try {
   // a server error is logged and serving goes on, as before.
   server.on("error", (error) => {
     if (server.listening) console.error("auth_listener", safeError(error));
-    else refuse("listen", error);
+    else void refuse("listen", error);
   });
   for (const signal of ["SIGTERM", "SIGINT"])
     process.once(signal, () => {
@@ -58,5 +68,5 @@ try {
       });
     });
 } catch (error) {
-  refuse(check, error);
+  await refuse(check, error);
 }

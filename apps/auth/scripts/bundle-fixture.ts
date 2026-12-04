@@ -88,6 +88,7 @@ export async function bundleFixture(
       [new URL("../dist/cloud-run.js", import.meta.url).pathname],
       { env: { ...startEnv, ...env }, stdio: ["ignore", "pipe", "pipe"] },
     );
+    const started = Date.now();
     let printed = "";
     again.stdout.on("data", (part) => (printed += String(part)));
     again.stderr.on("data", (part) => (printed += String(part)));
@@ -102,6 +103,8 @@ export async function bundleFixture(
       });
     });
     assert.equal(exit, 1, reason);
+    // Exits promptly: nothing the refused start opened keeps it alive.
+    assert(Date.now() - started < 5000, `${reason}: exit took over 5 s`);
     let line: Record<string, unknown> = {};
     try {
       line = JSON.parse(printed.trim()) as Record<string, unknown>;
@@ -185,6 +188,14 @@ export async function bundleFixture(
         wrong.password,
       ]),
       "28P01",
+    );
+    // No password: SCRAM fails in the driver mid-handshake, which leaves that
+    // connection's socket open; the refusal still exits.
+    const nopassword = new URL(dsn.href);
+    nopassword.password = "";
+    assert.equal(
+      await refused({ AUTH_DATABASE_URL: nopassword.href }, "runtime_role"),
+      "UNCLASSIFIED",
     );
     // The port the first bundle holds: refused once listening fails.
     assert.equal(await refused({}, "listen"), "EADDRINUSE");

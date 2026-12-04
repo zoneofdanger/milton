@@ -701,7 +701,7 @@ test("TPS.md shows every memo's kind, summary, request, final and tweaks as lite
     const store = fixtureStore(local.db, "u");
     const tps = tpsStore(local.db, "u");
     // Hostile prefixes and payloads, crossed over every field; a kind or
-    // summary is one line, and a request's only line ending is \n.
+    // summary is one line, and a request holds no control character but \n.
     const payloads = [
       "<!-- ",
       "--> ",
@@ -718,6 +718,7 @@ test("TPS.md shows every memo's kind, summary, request, final and tweaks as lite
       "\r",
       "\r\n",
       "\n~~~~~~~~~~~~\n",
+      "\n   ~~~~~~~~~~~~~~ \t\n",
       "www.x.io a@x.io :+1: ",
     ];
     const lineEnding = /[\r\n]/;
@@ -731,7 +732,7 @@ test("TPS.md shows every memo's kind, summary, request, final and tweaks as lite
           first_draft: `${p}Hello Sam, draft ${i}${p}end`,
           final: `${p}Hi Sam,${p}# Heading ${i}${p}<!-- x${p}`,
           mode: "draft",
-          request: `Fictional ask ${i}${p.replace(/\r\n?/g, "\n")}more`,
+          request: `Fictional ask ${i}${p.replace(/\r\n?/g, "\n").replace("\t", "")}more`,
           new_kind: kind,
           context: { ...memoSave().memo!.context, summary },
         }),

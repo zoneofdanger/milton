@@ -100,9 +100,10 @@ A report ranks every memo by, in order:
   voice."
 - `kinds` lists each kind that one of the account's memos still has, ordered by label,
   read in the same statement as the memos. A kind no memo has any more (its last memo
-  forgotten, replaced or corrected into another kind) is not listed, so no report shows
-  its label again. The kind itself stays ([memos](memos.md#kinds)), and an intent may
-  still name its `kind_id`.
+  forgotten, replaced or corrected into another kind) is not listed while no memo has
+  it; a later save under that kind lists it again. A report already running when the
+  memo is forgotten may list it once more ([Reads](#reads)). The kind itself stays
+  ([memos](memos.md#kinds)), and an intent may still name its `kind_id`.
 
 ## What they changed
 

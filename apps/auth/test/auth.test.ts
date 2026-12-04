@@ -1272,6 +1272,77 @@ test("form fields refuse an escape that is not UTF-8 and keep a stray % literal"
   expect(unusableInput({ a: { b: { c: "\ud800" } } })).toBe(true);
   expect(unusableInput({ a: { constructor: 1 } })).toBe(true);
   expect(unusableInput({ a: [{ b: "c" }], d: "é 🔒" })).toBe(false);
+  // Lower-case hex is an escape too, and `+` (a space) opens no sequence.
+  expect(formFields("a=%ff")).toBeUndefined();
+  expect(formFields("a=%e2%82%ac")?.get("a")).toBe("€");
+  expect(formFields("a=x+%FF")).toBeUndefined();
+  expect(formFields("a=%E2%82&b=%AC")).toBeUndefined();
+  expect(formFields("a=%E2%82a%AC")).toBeUndefined();
+  // Every member a plain object inherits, at any depth. `prototype` is not
+  // one: a plain object has none, and nothing reads it when the object is
+  // turned into text; `constructor`, its only way in, is refused.
+  for (const name of Object.getOwnPropertyNames(Object.prototype)) {
+    const nested: Record<string, unknown> = {};
+    Object.defineProperty(nested, name, { value: 1, enumerable: true });
+    expect([name, unusableInput({ a: [nested] })]).toEqual([name, true]);
+  }
+  expect(unusableInput({ a: { prototype: 1 } })).toBe(false);
+});
+
+test("form escapes are checked in one pass, each character visited once", async () => {
+  const { escapesDecode } = await import("../src/http.ts");
+  // The shapes that cost most before: a `%` that is not an escape, escapes
+  // that keep a sequence open, and astral characters, at 16 KiB and 1 MiB.
+  for (const unit of [
+    "%",
+    "a%",
+    "%zz",
+    "😀%",
+    "%41",
+    "%F0%9F%98%80",
+    "k%41=v&",
+  ])
+    for (const size of [16384, 1048576]) {
+      const raw = unit.repeat(Math.ceil(size / unit.length));
+      const count = { steps: 0 };
+      escapesDecode(raw, count);
+      expect(count.steps).toBeLessThanOrEqual(raw.length);
+    }
+});
+
+test("the mail step itself refuses a recipient or link past its limits", async () => {
+  const { stashMail } = await import("../src/mail.ts");
+  const { createEmailVerificationToken } = await import("better-auth/api");
+  const attempt = async (email: string, linkLength: number) => {
+    const user = {
+      id: "fictional-user",
+      email,
+      miltonIdentityIncarnation: "f:1",
+      miltonSecurityGeneration: "f:1",
+    };
+    const s = {
+      users: new Map([[user.id, user]]),
+    } as unknown as import("../src/adapter.ts").RequestState;
+    const token = await createEmailVerificationToken(
+      "fictional-secret",
+      email,
+      undefined,
+      3600,
+      { userId: user.id },
+    );
+    const head = `https://auth.meetmilton.com/api/auth/verify-email?token=${token}&callbackURL=`;
+    stashMail(s, {
+      user,
+      url: head + "a".repeat(linkLength - head.length),
+      token,
+      kind: "verify",
+    });
+    return s.mail ? "mailed" : s.mailFault ? "refused" : "none";
+  };
+  const address = (n: number) => "e".repeat(n - 12) + "@example.com";
+  expect(await attempt(address(320), 8192)).toBe("mailed");
+  expect(await attempt(address(321), 8192)).toBe("refused");
+  expect(await attempt(address(320), 8193)).toBe("refused");
 });
 
 test("static assets cache by content version and keep the other security headers", async () => {

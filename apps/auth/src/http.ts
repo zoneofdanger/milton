@@ -165,28 +165,55 @@ export async function boundedBody(
  * with the same text is refused. Escapes that are not hex stay literal, as
  * URLSearchParams leaves them. */
 export function formFields(raw: string): URLSearchParams | undefined {
-  const strict = new TextDecoder("utf-8", { fatal: true });
-  for (const part of raw.split(/[&=]/)) {
-    if (!part.includes("%")) continue;
-    const bytes: number[] = [];
-    for (let i = 0; i < part.length; i++) {
-      const hex = part.slice(i + 1, i + 3);
-      if (part[i] === "%" && /^[0-9a-f]{2}$/i.test(hex)) {
-        bytes.push(parseInt(hex, 16));
-        i += 2;
-      } else {
-        const c = String.fromCodePoint(part.codePointAt(i)!);
-        bytes.push(...new TextEncoder().encode(c));
-        i += c.length - 1;
-      }
+  return escapesDecode(raw) ? new URLSearchParams(raw) : undefined;
+}
+const hexValue = (c: number) =>
+  c >= 48 && c <= 57
+    ? c - 48
+    : c >= 65 && c <= 70
+      ? c - 55
+      : c >= 97 && c <= 102
+        ? c - 87
+        : -1;
+/** Whether every field's percent-escapes decode as UTF-8, read in one pass:
+ * each character is visited once, and escaped bytes go through the UTF-8
+ * decoder's own states (Unicode table 3-7: no overlong form, no surrogate,
+ * nothing past U+10FFFF). A literal character, a field's end or the body's
+ * end in the middle of an escaped sequence fails it. `count`, for tests,
+ * counts the characters visited. */
+export function escapesDecode(raw: string, count?: { steps: number }) {
+  let need = 0,
+    lower = 0x80,
+    upper = 0xbf;
+  for (let i = 0; i < raw.length; i++) {
+    if (count) count.steps++;
+    const c = raw.charCodeAt(i);
+    const high = c === 37 ? hexValue(raw.charCodeAt(i + 1)) : -1;
+    const low = high < 0 ? -1 : hexValue(raw.charCodeAt(i + 2));
+    if (low < 0) {
+      // A literal character, `&` and `=` included: no sequence may be open.
+      if (need) return false;
+      continue;
     }
-    try {
-      strict.decode(new Uint8Array(bytes));
-    } catch {
-      return undefined;
-    }
+    i += 2;
+    const byte = high * 16 + low;
+    if (need) {
+      if (byte < lower || byte > upper) return false;
+      need--;
+      lower = 0x80;
+      upper = 0xbf;
+    } else if (byte >= 0xc2 && byte <= 0xdf) need = 1;
+    else if (byte >= 0xe0 && byte <= 0xef) {
+      need = 2;
+      if (byte === 0xe0) lower = 0xa0;
+      if (byte === 0xed) upper = 0x9f;
+    } else if (byte >= 0xf0 && byte <= 0xf4) {
+      need = 3;
+      if (byte === 0xf0) lower = 0x90;
+      if (byte === 0xf4) upper = 0x8f;
+    } else if (byte > 0x7f) return false;
   }
-  return new URLSearchParams(raw);
+  return need === 0;
 }
 /** Whether a client's value holds what neither PostgreSQL nor the code that
  * reads it can take as sent: text with a NUL, which no text value holds (the

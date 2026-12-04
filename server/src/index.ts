@@ -149,16 +149,6 @@ function createHttpApp(
     const request = context.req.raw;
     const resourceHost = new URL(config.resource).host;
     const url = new URL(request.url);
-    // The 2025-03-26 authorization rules look for the sign-in metadata at the
-    // MCP host's root: point them at the auth service's own document.
-    if (
-      url.host === resourceHost &&
-      url.pathname === "/.well-known/oauth-authorization-server"
-    )
-      return Response.redirect(
-        config.issuer + "/.well-known/oauth-authorization-server",
-        308,
-      );
     // A trailing slash is not the MCP endpoint, whose one URL is the resource;
     // an MCP POST is never sent on to the app host.
     if (url.host === resourceHost && url.pathname === "/mcp/")

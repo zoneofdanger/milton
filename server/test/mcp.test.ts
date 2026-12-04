@@ -55,16 +55,6 @@ test("standalone MCP needs no browser secret and refuses noncanonical hosts", as
     (await request("mcp.example", "/.well-known/oauth-protected-resource"))
       .status,
   ).toBe(200);
-  // A client on the 2025-03-26 rules asks the MCP host's own root for the
-  // sign-in metadata: it is sent to the auth service's document.
-  const discovery = await request(
-    "mcp.example",
-    "/.well-known/oauth-authorization-server",
-  );
-  expect(discovery.status).toBe(308);
-  expect(discovery.headers.get("Location")).toBe(
-    "https://auth.example/auth/.well-known/oauth-authorization-server",
-  );
   // A trailing slash is not the MCP endpoint: a 404 from the MCP host, never a
   // POST sent on to the app host.
   const slash = await app(

@@ -6,7 +6,8 @@ import {
   seedLegacy,
   seedUsers,
 } from "./store-fixtures";
-import { migrationUrl } from "../scripts/migrate";
+import { migrationUrl, resultLine } from "../scripts/migrate";
+import { Client } from "pg";
 import { PGlite } from "@electric-sql/pglite";
 import { drizzle } from "drizzle-orm/pglite";
 import { migrate } from "drizzle-orm/pglite/migrator";
@@ -145,6 +146,22 @@ test("db:migrate refuses an argument it does not define before any connection", 
     2,
     "",
     "Usage: bun run --cwd server db:migrate [--app-auth] (it applies; there is no dry run)\n",
+  ]);
+});
+
+test("db:migrate's result line names only the host and port dialed and the database", () => {
+  // A password holding @:/?#, and a decoy host and port that the host= and
+  // port= parameters override: the driver dials 127.0.0.1:5433.
+  const client = new Client({
+    connectionString:
+      "postgresql://owner:p%40ss%3A%2F%3F%23word@decoy.invalid:1111/milton?host=127.0.0.1&port=5433&sslmode=verify-full",
+  });
+  expect([
+    resultLine(client, "milton", "MILTON_OWNER_DATABASE_URL", 18),
+    resultLine(client, "milton", "MILTON_OWNER_DATABASE_URL", undefined),
+  ]).toEqual([
+    "PASS: milton schema and Drizzle migration journal are current. Database milton on 127.0.0.1:5433 (from MILTON_OWNER_DATABASE_URL); the journal holds 18 entries.",
+    "APPLIED: the migrations committed, but the journal could not be read afterwards, so nothing was checked. Database milton on 127.0.0.1:5433 (from MILTON_OWNER_DATABASE_URL). Read it yourself: SELECT count(*) FROM drizzle.__drizzle_migrations;",
   ]);
 });
 

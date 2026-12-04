@@ -96,11 +96,15 @@ pending migration in one transaction, so the scan would still run under the add'
   `bun run --cwd server db:migrate`. It applies; there is no dry run. Any argument but
   `--app-auth` is refused with a usage line and exit 2 before it connects. Its result line
   keeps `PASS: milton schema and Drizzle migration journal are current.` and adds the
-  database and host from the URL (never the user, password or query), where the URL came
-  from (`MILTON_OWNER_DATABASE_URL`, or `server/.dev.vars` when that variable is unset) and
-  how many journal entries are applied. Check that it names the production host and
-  `MILTON_OWNER_DATABASE_URL`, and check the journal count
-  (`SELECT count(*) FROM drizzle.__drizzle_migrations;` returns the same number).
+  database the server reports, the host and port the driver connected to (a `host=` or
+  `port=` in the URL's query overrides its host and port), where the URL came from
+  (`MILTON_OWNER_DATABASE_URL`, or `server/.dev.vars` when that variable is unset) and the
+  journal's total (`the journal holds 18 entries`); never the user, password or query.
+  Check that it names the production host and `MILTON_OWNER_DATABASE_URL`, and that the
+  total matches `SELECT count(*) FROM drizzle.__drizzle_migrations;`. If the migrations
+  committed but the journal could not be read afterwards, it prints an `APPLIED:` line
+  without `PASS` and still exits 0: the migration did not fail, but nothing was checked, so
+  run that count yourself.
 - **Native auth:** as the delegated NOINHERIT login `milton_auth_delegate`, assuming
   `milton_auth_owner` (`AUTH_OWNER_DATABASE_URL` with `options=-c%20role%3Dmilton_auth_owner`),
   `node --experimental-strip-types apps/auth/scripts/migrate.ts up --apply` applies the

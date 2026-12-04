@@ -15,6 +15,22 @@ export async function migrationUrl(env: NodeJS.ProcessEnv = process.env) {
   return url === undefined ? localDatabaseUrl() : validateDatabaseUrl(url);
 }
 
+/** The Drizzle runner's result line. It names the host and port the driver
+ * dialed (its own fields, which a host= or port= in the query overrides) and
+ * the database the server reported, never the user, password or query string.
+ * Without a journal count the migrations committed but nothing was checked. */
+export function resultLine(
+  connected: { host: string; port: number },
+  database: string,
+  source: string,
+  entries: number | undefined,
+) {
+  const target = `Database ${database} on ${connected.host}:${connected.port} (from ${source})`;
+  return entries === undefined
+    ? `APPLIED: the migrations committed, but the journal could not be read afterwards, so nothing was checked. ${target}. Read it yourself: SELECT count(*) FROM drizzle.__drizzle_migrations;`
+    : `PASS: milton schema and Drizzle migration journal are current. ${target}; the journal holds ${entries} entries.`;
+}
+
 async function migrateStore(url: string) {
   const client = new Client({
     connectionString: validateDatabaseUrl(url),
@@ -59,11 +75,19 @@ async function migrateStore(url: string) {
     await migrate(drizzle(client), {
       migrationsFolder: new URL("../drizzle", import.meta.url).pathname,
     });
-    return (
-      await client.query<{ applied: number }>(
-        "SELECT count(*)::int AS applied FROM drizzle.__drizzle_migrations",
-      )
-    ).rows[0]?.applied;
+    // The migrator has committed: a failure from here on is not a failed
+    // migration, so it leaves the count unknown instead of throwing.
+    let entries: number | undefined;
+    try {
+      entries = (
+        await client.query<{ entries: number }>(
+          "SELECT count(*)::int AS entries FROM drizzle.__drizzle_migrations",
+        )
+      ).rows[0]?.entries;
+    } catch {
+      entries = undefined;
+    }
+    return { connected: client, database: rows[0].database, entries };
   } finally {
     await client.end();
   }
@@ -89,17 +113,17 @@ if (import.meta.main) {
         "configuration",
         "db:migrate requires MILTON_OWNER_DATABASE_URL, or DATABASE_URL in server/.dev.vars.",
       );
-    const applied = await migrateStore(url);
-    // Names the target without the user, password or query string.
-    const target = new URL(url);
+    const result = await migrateStore(url);
     const source =
       process.env.MILTON_OWNER_DATABASE_URL === undefined
         ? "server/.dev.vars"
         : "MILTON_OWNER_DATABASE_URL";
+    // Exit 0 either way: the migrations committed. An APPLIED line (no PASS)
+    // says the journal could not be read, so nothing was checked.
     console.log(
-      process.argv.includes("--app-auth")
-        ? "PASS: app-only auth migration applied after native004."
-        : `PASS: milton schema and Drizzle migration journal are current. Database ${decodeURIComponent(target.pathname.slice(1))} on ${target.host} (from ${source}); ${applied} journal entries applied.`,
+      result
+        ? resultLine(result.connected, result.database, source, result.entries)
+        : "PASS: app-only auth migration applied after native004.",
     );
   } catch (error) {
     console.error(

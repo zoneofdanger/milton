@@ -55,7 +55,7 @@ export function Page({
       </head>
       <body>
         <header>
-          <a href="/login" aria-label="Milton home">
+          <a href="/login">
             Milton<span>YOUR WRITING, KEPT.</span>
           </a>
           <a href="https://app.meetmilton.com/">Back to Milton</a>

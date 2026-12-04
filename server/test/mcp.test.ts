@@ -2029,6 +2029,128 @@ test("refused tool calls record no usage; each admitted call records one row", a
   }
 }, 30000);
 
+test("on protocol revision 2026-07-28 a refusal sent at dispatch carries what the SDK's own results carry (resultType, serverInfo); earlier revisions and every refusal's text are unchanged", async () => {
+  const local = await localStore();
+  try {
+    await resolveIdentityAccount(local.env, {
+      provider: issuer,
+      subject: "revisions",
+    });
+    const fixture = await tokenFixture(local.pg);
+    const token = await fixture.token("revisions");
+    const handler = createMiltonHandler(
+      { ...local.env, issuer, resource, appOrigin: origin },
+      fixture.verify,
+      () => {},
+    );
+    const modern = "2026-07-28";
+    const call = async (revision: string, name: string, args: unknown) => {
+      const params: Record<string, unknown> = { name, arguments: args };
+      // 2026-07-28 carries its revision in a per-request envelope, named
+      // again in the headers.
+      if (revision === modern)
+        params._meta = {
+          "io.modelcontextprotocol/protocolVersion": modern,
+          "io.modelcontextprotocol/clientCapabilities": {},
+        };
+      const reply = await handler(
+        new Request(resource, {
+          method: "POST",
+          headers: {
+            Host: "localhost:3001",
+            Authorization: "Bearer " + token,
+            Accept: "application/json, text/event-stream",
+            "Content-Type": "application/json",
+            "MCP-Protocol-Version": revision,
+            ...(revision === modern
+              ? { "Mcp-Method": "tools/call", "Mcp-Name": name }
+              : {}),
+          },
+          body: JSON.stringify({
+            jsonrpc: "2.0",
+            id: 1,
+            method: "tools/call",
+            params,
+          }),
+        }),
+      );
+      expect(reply.status).toBe(200);
+      const body = await reply.text();
+      return JSON.parse(
+        body.startsWith("{") ? body : body.split("data: ").at(-1)!,
+      ).result as Record<string, unknown>;
+    };
+    const memo = {
+      final: "Friday works.",
+      first_draft: "Hi! Friday could work.",
+      mode: "draft",
+      context: { summary: "a fictional meeting day", medium: "email" },
+    };
+    // Each refusal Milton sends itself, before the SDK reads the call.
+    const direct: Record<string, [string, () => Record<string, unknown>]> = {
+      retired: ["get_cover_sheet", () => ({})],
+      removed: [
+        "create_memo",
+        () => ({
+          request_id: crypto.randomUUID(),
+          memo: { ...memo, rounds: 2 },
+        }),
+      ],
+      bidi: [
+        "create_memo",
+        () => ({
+          request_id: crypto.randomUUID(),
+          memo: { ...memo, context: { ...memo.context, summary: "a‮b" } },
+        }),
+      ],
+      flattened: [
+        "create_memo",
+        () => ({
+          request_id: crypto.randomUUID(),
+          memo: "Friday.",
+          final: "x",
+        }),
+      ],
+      "missing intent": ["get_report", () => ({})],
+      "malformed intent": [
+        "get_report",
+        () => ({ intent: { situation: "x" } }),
+      ],
+    };
+    const texts = new Map<string, unknown[]>();
+    for (const revision of [
+      "2024-11-05",
+      "2025-03-26",
+      "2025-06-18",
+      "2025-11-25",
+      modern,
+    ]) {
+      const report = await call(revision, "get_report", { intent: goodIntent });
+      expect(report.resultType).toBe(
+        revision === modern ? "complete" : undefined,
+      );
+      // A refusal the SDK itself wrote: its argument validation.
+      const { content: _, ...sdk } = await call(revision, "create_memo", {
+        request_id: crypto.randomUUID(),
+      });
+      if (revision === modern) {
+        expect(sdk.resultType).toBe("complete");
+        expect(sdk._meta).toBeDefined();
+      } else expect(sdk).toEqual({ isError: true });
+      for (const [label, [name, args]] of Object.entries(direct)) {
+        const { content, ...shape } = await call(revision, name, args());
+        expect({ label, shape }).toEqual({ label, shape: sdk });
+        texts.set(label, [...(texts.get(label) ?? []), content]);
+      }
+    }
+    // The served words are the same on every revision.
+    for (const sent of texts.values())
+      for (const content of sent) expect(content).toEqual(sent[0]);
+  } finally {
+    await local.dispose();
+  }
+}, 30000);
+
 test("connection keys get exactly their scope's tools; revoked, expired, malformed and closed-account keys get the invalid-token 401; OAuth is unchanged", async () => {
   const local = await localStore();
   const clients: Client[] = [];

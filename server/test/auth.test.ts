@@ -336,7 +336,7 @@ test("the admission role serves auth's two calls and nothing else", async () => 
 // The Cloud Run entry point, run as its own process with only the variables
 // given and planted values that must never reach its output. `$DIR` in a value
 // is a fresh directory holding `payload.env`. A start that does not refuse is
-// stopped after 10 s.
+// stopped after 4 s.
 const plantedDatabaseUrl =
   "postgresql://canary_role_5821:canary-pass-9147@canary-host-3307.invalid:6543/milton";
 function startup(env: Record<string, string>) {
@@ -373,7 +373,7 @@ function startup(env: Record<string, string>) {
         ),
         stdout: "pipe",
         stderr: "pipe",
-        timeout: 10000,
+        timeout: 4000,
       },
     );
     const output = run.stdout.toString() + run.stderr.toString();
@@ -417,6 +417,21 @@ test("each startup refusal names the check that refused, never its value, and ex
     ],
   ] as const)
     expect(startup(env)).toEqual({ exit: 1, lines: [line] });
+});
+
+test("a missing or malformed DATABASE_URL refuses startup, without its value", () => {
+  const malformed = plantedDatabaseUrl + "?sslmode=disable";
+  for (const service of ["app", "mcp"])
+    for (const DATABASE_URL of ["", malformed, "canary not a url"])
+      expect(startup({ MILTON_SERVICE: service, DATABASE_URL })).toEqual({
+        exit: 1,
+        lines: [
+          refusal("database_url", {
+            class: "StoreError",
+            code: "configuration",
+          }),
+        ],
+      });
 });
 
 test("a listen failure is a startup refusal, without the address or port, and exits 1", async () => {

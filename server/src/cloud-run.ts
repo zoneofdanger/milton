@@ -4,11 +4,22 @@ import { admitRuntimeConfig, mcpRuntimeConfig, runtimeConfig } from "./config";
 import { createAdmitApp, createMcpApp } from "./index";
 import { createCloudApp } from "./cloud-app";
 import { logUnexpected } from "./error-log";
-import { closeDatabasePools } from "./store/database";
+import { closeDatabasePools, validateDatabaseUrl } from "./store/database";
 
 // The startup check under way, logged as the refusal's reason: a fixed name,
 // never the value it refused.
-let check: "environment" | "port" | "service" | "configuration" = "environment";
+let check:
+  "environment" | "port" | "service" | "configuration" | "database_url" =
+  "environment";
+// Every role reads the database: a missing or malformed URL refuses startup
+// rather than answer 503 to each request that needs it. Syntax only; startup
+// still makes no connection.
+const withDatabase = <T extends { DATABASE_URL?: string }>(config: T) => {
+  check = "database_url";
+  validateDatabaseUrl(config.DATABASE_URL ?? "");
+  check = "configuration";
+  return config;
+};
 try {
   const env = loadEnvironment();
   check = "port";
@@ -20,10 +31,10 @@ try {
   check = "configuration";
   const fetch =
     env.MILTON_SERVICE === "app"
-      ? createCloudApp(runtimeConfig(env))
+      ? createCloudApp(withDatabase(runtimeConfig(env)))
       : env.MILTON_SERVICE === "admit"
-        ? createAdmitApp(admitRuntimeConfig(env))
-        : createMcpApp(mcpRuntimeConfig(env));
+        ? createAdmitApp(withDatabase(admitRuntimeConfig(env)))
+        : createMcpApp(withDatabase(mcpRuntimeConfig(env)));
   const server = serve({ fetch, port, hostname: "0.0.0.0" });
   // A port in use fails after serve returns, as an 'error' event: a startup
   // refusal like the checks above. A server error once listening still ends

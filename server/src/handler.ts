@@ -345,6 +345,10 @@ export function createMiltonHandler(
           maxRequestBodySize: MAX_REQUEST_BYTES,
         },
       );
+      // A client that left before its calls are handed on gets nothing
+      // started: the SDK stops a request's calls only on an abort it hears.
+      if (request.signal.aborted)
+        return withMcpCors(new Response(null, { status: 499 }));
       const result = await sdk.fetch(bounded);
       if (result.status >= 400)
         recordFailure(

@@ -37,8 +37,11 @@ call itself and the text AIs are served.
   batch (up to the SDK's 100 messages; the 2025-03-26 revision requires servers to
   accept batches) is answered call by call: each call's turn lasts until its response
   is sent, and since a call's own work holds at most one database connection at a
-  time, so does the request. Separate requests still run at once. Once the client goes
-  away, calls still waiting never start.
+  time, so does the request. Separate requests still run at once.
+- A client that goes away stops the calls not yet started. If it leaves before its calls
+  are handed on (during the token check), none starts and the request gets 499, which
+  no one reads and nothing counts as a failure. If it leaves later, the call in flight
+  finishes its work and the calls waiting behind it never start.
 - A `notifications/cancelled` is ignored. It can only arrive in the body of the request
   it names, since each request has its own server, so that call is answered like the
   rest and the response completes.

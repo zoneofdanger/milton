@@ -1889,9 +1889,15 @@ test("the calls of one request run one at a time, in order and past failures; se
     };
     // Resolves at the next logged save outcome.
     let saveLogged = () => {};
+    // While set, the token check waits on it.
+    let checking: Promise<void> | undefined;
+    const verify: typeof fixture.verify = async (...args) => {
+      await checking;
+      return fixture.verify(...args);
+    };
     const handler = createMiltonHandler(
       { storeDatabase: db, issuer, resource, appOrigin: origin },
-      fixture.verify,
+      verify,
       (logged) => {
         if (logged.tool === "create_memo") saveLogged();
       },
@@ -2099,6 +2105,24 @@ test("the calls of one request run one at a time, in order and past failures; se
     await settled();
     expect(entered).toBe(lookup.before);
     expect(started).toEqual(["stay", "stay-receipt"]);
+
+    // The client goes away while its token is checked, before any call has
+    // been handed on: no call starts.
+    started.length = 0;
+    let checked = () => {};
+    checking = new Promise<void>((resolve) => (checked = resolve));
+    const early = new AbortController();
+    const unchecked = post(
+      [report(1, "gone"), report(2, "gone")],
+      early.signal,
+    );
+    early.abort();
+    checked();
+    checking = undefined;
+    expect((await unchecked).status).toBe(499);
+    await settled();
+    expect(started).toEqual([]);
+
     await backgroundSettled();
     expect(unhandled).toEqual([]);
     expect(logged.filter((line) => line.includes('"where":"mcp"'))).toEqual([]);

@@ -70,10 +70,12 @@ The app never handles passwords or native cookies.
   and `invalid_body` elsewhere.
 - Mail capture refuses a recipient or a link it cannot send only after native has
   created the account, which then could never be verified. So the request is held to
-  mail capture's own checks first (`mail.ts`): an `email` it would refuse is 400
-  `invalid_email`, and a `callbackURL` is 400 as above when the verification link native
-  would build around it, with the token for that address (or the longest address, when
-  the provider names it later), is one mail capture would refuse.
+  mail capture's own checks first (`mail.ts`): an `email` it would refuse, as sent or
+  lowercased as native stores it, is 400 `invalid_email`, and a `callbackURL` is 400 as
+  above when the verification link native would build around it, with the token for
+  that address (or, when the provider names the address later, the longest token any
+  address mail capture takes can give), is one mail capture would refuse. A provider's
+  address that mail capture refuses still leaves an account with no message.
 - A method the Fetch standard forbids (TRACE; Node itself answers TRACK with 400 and
   takes CONNECT as a tunnel) gets 403 `method_not_available`, as any method auth does not
   serve does. Native's post-login page `/admission`, which no Milton flow reaches, is 400.

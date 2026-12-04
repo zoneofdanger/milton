@@ -882,8 +882,14 @@ describe("OAuth profile refusals before database access", () => {
         },
       });
     // A JSON body of exactly `size` bytes, sent in chunks with no length.
-    const exactly = (size: number) => {
-      const text = '{"name":"' + "a".repeat(size - 11) + '"}';
+    // Leading spaces, which re-serialising drops, so it is the read that
+    // must refuse it, not the check on the rebuilt body.
+    const exactly = (size: number, spaces = 0) => {
+      const text =
+        " ".repeat(spaces) +
+        '{"name":"' +
+        "a".repeat(size - spaces - 11) +
+        '"}';
       expect(new TextEncoder().encode(text).byteLength).toBe(size);
       return new ReadableStream<Uint8Array>({
         start(c) {
@@ -1096,7 +1102,7 @@ describe("OAuth profile refusals before database access", () => {
       [
         post("/sign-up/email", {
           headers: { "content-type": "application/json", origin },
-          body: exactly(16385),
+          body: exactly(16385, 1),
         }),
         413,
         "request_too_large",

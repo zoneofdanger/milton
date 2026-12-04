@@ -3,10 +3,10 @@ import type { AdmitConfig, RuntimeConfig } from "./config";
 import {
   allowedHosts,
   createMiltonHandler,
-  mcpUnavailable,
   withMcpCors,
   type McpConfig,
 } from "./handler";
+import { mcpUnavailable } from "./handler";
 import { browserPages } from "./auth";
 import { stripeWebhook } from "./billing";
 import { boundRequest, loggedFront, rebuildRequest } from "./http";

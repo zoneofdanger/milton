@@ -562,6 +562,109 @@ test("consent preselects Read and write when the AI asks for milton:write, else 
   expect(write).toContain("Read your memos as reports for each draft.");
 });
 
+test("a mailed verification link shows a page and changes nothing; only its same-origin POST asks native", async () => {
+  const { rmSync } = await import("node:fs");
+  const { createApp } = await import("../src/app.tsx");
+  const { SECURITY_HEADERS } = await import("../src/http.ts");
+  const assets = await versionedAssets();
+  const asked: Request[] = [];
+  const app = createApp(
+    {
+      handler: async (request: Request) => {
+        asked.push(request);
+        return new Response(null, {
+          status: 302,
+          headers: { location: "https://auth.meetmilton.com/security" },
+        });
+      },
+    } as unknown as import("../src/provider.ts").AuthService,
+    assets,
+  );
+  rmSync(assets, { recursive: true, force: true });
+  const origin = "https://auth.meetmilton.com";
+  const hostile = `"><script>alert(1)</script><a href='x'>&amp;`;
+  const link = (token: string) =>
+    origin +
+    "/api/auth/verify-email?token=" +
+    encodeURIComponent(token) +
+    "&callbackURL=" +
+    encodeURIComponent("/ACCOUNT-LOCKED-call-555-0100-now");
+  // A mail scanner, a previewer and the person, with and without cookies,
+  // any number of times: the same page, and native is never asked.
+  for (const token of ["fictional.jwt.token", hostile])
+    for (const headers of [
+      {},
+      { "user-agent": "Mozilla/5.0 (compatible; FictionalLinkScanner/1.0)" },
+      { cookie: "__Secure-better-auth.session_token=fictional" },
+    ] as Record<string, string>[])
+      for (let n = 0; n < 5; n++) {
+        const r = await app.request(link(token), { headers });
+        expect(r.status).toBe(200);
+        for (const [name, value] of Object.entries(SECURITY_HEADERS))
+          expect(r.headers.get(name)).toBe(value);
+        expect(r.headers.get("set-cookie")).toBeNull();
+        const html = await r.text();
+        expect(html).toContain("<title>Verify your email · Milton</title>");
+        expect(html).toContain(
+          '<form method="post" action="/form/verify-email">',
+        );
+        expect(html).not.toContain("ACCOUNT-LOCKED");
+        expect(html).not.toContain("<script>");
+        if (token === hostile)
+          expect(html).toContain(
+            'name="token" value="&quot;&gt;&lt;script&gt;alert(1)&lt;/script&gt;&lt;a href=&#39;x&#39;&gt;&amp;amp;"',
+          );
+        else expect(html).toContain('name="token" value="fictional.jwt.token"');
+      }
+  expect(asked).toHaveLength(0);
+  // No token, an empty one or two: the refusal page, and native is not asked.
+  for (const query of ["", "?token=", "?token=a&token=b"]) {
+    const r = await app.request(origin + "/api/auth/verify-email" + query);
+    expect(r.status).toBe(400);
+    const html = await r.text();
+    expect(html).toContain("<title>Please try again · Milton</title>");
+    expect(html).not.toContain('name="token"');
+  }
+  expect(asked).toHaveLength(0);
+  const post = (headers: Record<string, string>) =>
+    app.request(origin + "/form/verify-email", {
+      method: "POST",
+      headers: {
+        "content-type": "application/x-www-form-urlencoded",
+        cookie: "__Secure-better-auth.session_token=fictional",
+        ...headers,
+      },
+      body: new URLSearchParams({ token: "fictional.jwt.token" }).toString(),
+    });
+  // Another site, a null or a missing Origin is refused as every form is.
+  for (const headers of [
+    { origin: "https://evil.example" },
+    { origin: "null" },
+    {},
+  ] as Record<string, string>[]) {
+    const r = await post(headers);
+    expect(r.status).toBe(403);
+    expect(await r.json()).toEqual({ error: "same_origin_required" });
+  }
+  expect(asked).toHaveLength(0);
+  // The page's own POST asks native's verification once, with the token and
+  // the server's destination only, and continues where native sends it.
+  const r = await post({ origin });
+  expect(r.status).toBe(200);
+  expect(await r.text()).toContain(
+    '<a href="https://auth.meetmilton.com/security">Continue</a>',
+  );
+  expect(asked).toHaveLength(1);
+  const native = new URL(asked[0]!.url);
+  expect(asked[0]!.method).toBe("GET");
+  expect(native.pathname).toBe("/api/auth/verify-email");
+  expect([...native.searchParams]).toEqual([
+    ["token", "fictional.jwt.token"],
+    ["callbackURL", origin + "/security"],
+  ]);
+  expect([...asked[0]!.headers]).toEqual([]);
+});
+
 describe("OAuth profile refusals before database access", () => {
   // A pool that never connects: it records the rate-limit statement that
   // every admitted request makes first, and refuses it (or, with network,

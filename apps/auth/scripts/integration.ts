@@ -13,6 +13,7 @@ import {
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { decodeJwt, jwtVerify, createLocalJWKSet } from "jose";
+import { createEmailVerificationToken } from "better-auth/api";
 import { randomUUID, createHash, createHmac, randomBytes } from "node:crypto";
 import pg from "pg";
 import { bundleFixture } from "./bundle-fixture.ts";
@@ -738,12 +739,99 @@ try {
   assert.equal(mail.length, 1);
   assert.equal(cookie, "");
   assert.equal((await call("/sign-in/email", { email, password })).status, 403);
-  const verification = await service.handler(
-    new Request(mail[0]!.url),
-    TEST_PEER,
+  // The built pages over this service: following the mailed link shows a
+  // page and changes nothing, whoever fetches it and however often (a mail
+  // scanner or previewer fetches every link); only the page's own POST
+  // verifies, and lands where verification always has.
+  const { createApp }: typeof import("../src/app.tsx") = await import(
+    new URL("../dist/app.js", import.meta.url).href
   );
-  assert.equal(verification.status, 302);
-  assert.equal(verification.headers.getSetCookie().length, 0);
+  const pages = createApp(
+    service,
+    new URL("../dist/public/", import.meta.url).pathname,
+  );
+  const isVerified = async () =>
+    (
+      await authPool.query(
+        'select "emailVerified" as v from milton_auth."user" where email=$1',
+        [email],
+      )
+    ).rows[0].v as boolean;
+  const follow = async (url: string, headers: Record<string, string> = {}) => {
+    const page = await pages.request(url, { headers });
+    assert.equal(page.status, 200, "the link shows a page");
+    assert.equal(page.headers.getSetCookie().length, 0);
+    const token = /name="token" value="([^"]*)"/.exec(await page.text())?.[1];
+    assert(token, "the page carries the token");
+    return token;
+  };
+  const confirm = async (token: string, origin = AUTH_ORIGIN) => {
+    const r = await pages.request(AUTH_ORIGIN + "/form/verify-email", {
+      method: "POST",
+      headers: {
+        origin,
+        "content-type": "application/x-www-form-urlencoded",
+      },
+      body: new URLSearchParams({ token }).toString(),
+    });
+    assert.equal(
+      r.headers.getSetCookie().length,
+      0,
+      "verifying never signs in",
+    );
+    const html = await r.text();
+    return {
+      status: r.status,
+      landing: /<a href="([^"]*)">Continue<\/a>/
+        .exec(html)?.[1]
+        ?.replaceAll("&amp;", "&"),
+    };
+  };
+  for (const headers of [
+    {},
+    { "user-agent": "Mozilla/5.0 (compatible; FictionalLinkScanner/1.0)" },
+    { cookie: "__Secure-better-auth.session_token=fictional" },
+  ] as Record<string, string>[])
+    for (let n = 0; n < 5; n++) {
+      assert.equal(await follow(mail[0]!.url, headers), tokenOf(mail[0]!.url));
+      assert.equal(
+        await isVerified(),
+        false,
+        "following the link verifies nothing",
+      );
+    }
+  const linkToken = await follow(mail[0]!.url);
+  // Another site's POST is refused as every form's is.
+  assert.equal((await confirm(linkToken, "https://evil.example")).status, 403);
+  assert.equal(await isVerified(), false);
+  // A garbage or expired token lands where a dead link always has.
+  assert.deepEqual(await confirm("fictional-garbage"), {
+    status: 200,
+    landing: AUTH_ORIGIN + "/security?error=INVALID_TOKEN",
+  });
+  assert.deepEqual(
+    await confirm(
+      await createEmailVerificationToken(
+        config.AUTH_SECRET,
+        email,
+        undefined,
+        -60,
+      ),
+    ),
+    { status: 200, landing: AUTH_ORIGIN + "/security?error=TOKEN_EXPIRED" },
+  );
+  assert.equal(await isVerified(), false);
+  // The page's POST verifies, after every fetch above.
+  assert.deepEqual(await confirm(linkToken), {
+    status: 200,
+    landing: AUTH_ORIGIN + "/security",
+  });
+  assert.equal(await isVerified(), true);
+  // A used link lands where a second click always has.
+  assert.deepEqual(await confirm(linkToken), {
+    status: 200,
+    landing: AUTH_ORIGIN + "/security",
+  });
   assert.equal(
     (
       await call("/sign-in/email", {
@@ -782,7 +870,7 @@ try {
   assert.equal(renewed.rolling, true);
 
   group(
-    "native signup/verification GET without login and verified password signin",
+    "native signup; the mailed link's page changes nothing however often it is fetched, its same-origin POST verifies without login (dead, expired and used tokens land as before), and verified password signin",
   );
   assert.equal(
     (

@@ -20,6 +20,7 @@ import {
   SignIn,
   EmailForm,
   ResetForm,
+  VerifyEmail,
   Consent,
   Security,
   type MethodSummary,
@@ -92,6 +93,43 @@ export function createApp(
       { "set-cookie": response.headers.getSetCookie() },
     );
   };
+  // The page a refused form, or a link without its token, ends on.
+  const tryAgain = (
+    c: Context,
+    alert: string,
+    retry: string,
+    status: 400 | 429 | 503,
+  ) =>
+    c.html(
+      <Page title="Please try again">
+        <p role="alert">{alert}</p>
+        <a href={retry}>Try again</a>
+        <p>
+          <a href="/verify">Resend verification</a> ·{" "}
+          <a href="/forgot-password">Reset password</a>
+        </p>
+      </Page>,
+      status,
+    );
+  // The mailed verification link opens a page and changes nothing: mail
+  // scanners and link previews fetch every link in a message, so the token is
+  // neither checked nor logged here, and only the page's own POST (below)
+  // asks native to verify. Any token gets the same page.
+  app.get("/api/auth/verify-email", (c) => {
+    const tokens = c.req.queries("token") ?? [];
+    if (tokens.length !== 1 || !tokens[0])
+      return tryAgain(
+        c,
+        "This request could not be completed. Check your details or request a new link.",
+        "/verify",
+        400,
+      );
+    return c.html(
+      <Page title="Verify your email">
+        <VerifyEmail token={tokens[0]} />
+      </Page>,
+    );
+  });
   app.on(["GET", "POST"], "/api/auth/*", async (c) => {
     const response = await auth.handler(c.req.raw, peer(c));
     const accept = c.req.header("accept") ?? "";
@@ -271,6 +309,7 @@ export function createApp(
       social: "/sign-in/social",
       forgot: "/request-password-reset",
       verify: "/send-verification-email",
+      "verify-email": "/verify-email",
       reset: "/reset-password",
       change: "/change-password",
       link: "/link-social",
@@ -310,12 +349,24 @@ export function createApp(
     headers.delete("x-captcha-response");
     if (action === "signup" && captchaToken)
       headers.set("x-captcha-response", captchaToken);
+    // Native's verification is a GET; the verification page's POST asks it
+    // with the token alone and the server's destination, and no browser
+    // header, so it lands where a followed link always did.
     const response = await auth.handler(
-      new Request(AUTH_ORIGIN + "/api/auth" + path, {
-        method: "POST",
-        headers,
-        body: JSON.stringify(body),
-      }),
+      action === "verify-email"
+        ? new Request(
+            AUTH_ORIGIN +
+              "/api/auth/verify-email?" +
+              new URLSearchParams({
+                token: f.get("token") ?? "",
+                callbackURL: AUTH_ORIGIN + "/security",
+              }).toString(),
+          )
+        : new Request(AUTH_ORIGIN + "/api/auth" + path, {
+            method: "POST",
+            headers,
+            body: JSON.stringify(body),
+          }),
       peer(c),
     );
     const redirectHeaders = new Headers({ "cache-control": "no-store" });
@@ -394,21 +445,14 @@ export function createApp(
             : action === "reset"
               ? "/forgot-password"
               : "/security";
-      return c.html(
-        <Page title="Please try again">
-          <p role="alert">
-            {key === "captcha_unavailable"
-              ? messages[key]
-              : response.status === 503
-                ? "Milton could not confirm the outcome. Try signing in or request a new link before repeating a security change."
-                : alert}
-          </p>
-          <a href={retry}>Try again</a>
-          <p>
-            <a href="/verify">Resend verification</a> ·{" "}
-            <a href="/forgot-password">Reset password</a>
-          </p>
-        </Page>,
+      return tryAgain(
+        c,
+        key === "captcha_unavailable"
+          ? messages[key]!
+          : response.status === 503
+            ? "Milton could not confirm the outcome. Try signing in or request a new link before repeating a security change."
+            : alert,
+        retry,
         response.status === 503 ? 503 : response.status === 429 ? 429 : 400,
       );
     }

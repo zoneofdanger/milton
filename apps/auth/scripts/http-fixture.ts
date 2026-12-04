@@ -116,6 +116,7 @@ export async function httpFixture(
         "/verify",
         "/forgot-password",
         "/reset-password",
+        "/api/auth/verify-email?token=fictional.jwt.token",
         "/consent?client_id=%3Cscript%3E&scope=milton%3Aread",
       ]) {
         const r = await call(path);

@@ -134,7 +134,8 @@ other, with `replaces` in the hashed input.
 - **Its mode stays too** (Peter, 2026-11-18). A replace of a memo that keeps its first
   draft never changes that memo's mode: the first draft can't change on such a replace,
   so the mode that describes it doesn't either, and the save's own `mode` is set aside.
-  A drafted memo stays steered, or untouched when the new final equals its first draft;
+  A drafted memo stays steered, or untouched when code finds no change from its first
+  draft to the new final ([memos](memos.md#tiers));
   an edit-mode memo stays "your words". Why: an AI that edits a drafted memo and
   replaces it by id sends edit mode, which labelled the AI's draft "your words"; the
   two-session check saw it in 21 of 36 Codex edits
@@ -220,8 +221,8 @@ twice.
 
   | Case                                                        | Result                                                                                 |
   | ----------------------------------------------------------- | -------------------------------------------------------------------------------------- |
-  | One drafted memo with a kept first draft holds that final   | Updated; first draft, state and mode stay; steered, or untouched if final = draft      |
-  | One memo accepted untouched holds it                        | Updated; steered once the final differs from its first draft                           |
+  | One drafted memo with a kept first draft holds that final   | Updated; first draft, state and mode stay; steered, or untouched with no change found  |
+  | One memo accepted untouched holds it                        | Updated; steered once code finds a change from its first draft                         |
   | One memo whose first draft is missing holds it              | Updated; still missing, with its stored mode; no changes listed                        |
   | One memo of writing the person gave holds it                | Updated; still final-only and "your words"; a sent request is not kept                 |
   | The new final is the one the matched memo holds             | `unchanged`, that memo; its context and kind are not touched                           |

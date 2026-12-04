@@ -1275,8 +1275,10 @@ test("generated: a save carrying started_from changes an existing memo only when
           tier({
             state: target.state as "kept" | "missing" | "none",
             mode: (target.mode ?? undefined) as "draft" | "edit" | undefined,
-            firstDraft: target.first_draft ?? undefined,
-            final,
+            changes:
+              target.first_draft !== null
+                ? diffs.changeList(target.first_draft, final)
+                : undefined,
           }),
         );
         saw("updated");

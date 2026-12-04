@@ -61,9 +61,10 @@ What each change does to memos and their tweaks is in [memos](memos.md) and
   one side is empty. A Markdown-only spot says "formatting". A side cut at 300
   characters ends in "…" and the row says "shortened to 300 characters", so a cut is
   never hidden. A `too_large` memo says "Too many changes to list; the first draft and
-  final above show them all."; an untouched final says nothing changed. The diff compares
-  words and marks, so an edit of spacing or line breaks alone lists no row; the page then
-  says only spacing or line breaks changed, never that nothing did. A memo saved
+  final above show them all."; a final equal to its first draft says nothing changed. The
+  diff compares words and marks, so an edit of spacing or line breaks alone lists no row
+  and the memo is accepted untouched ([memos](memos.md#tiers)); the page then says only
+  spacing or line breaks changed, never that nothing did. A memo saved
   before changes were listed, or without a kept first draft, has no "Tweaks".
 - Under the list, a memo whose changes a report may serve (the report's own
   `servesChanges` and `servableRow`, [reports](reports.md#what-they-changed)) says "Your

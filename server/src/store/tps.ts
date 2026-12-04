@@ -159,7 +159,10 @@ export function tpsStore(db: StoreDatabase, userId: string) {
         throw databaseFailure(error);
       });
   return {
-    /** Everything the page shows, in one statement. */
+    /** Everything the page shows, in one statement. A scored memo was
+     * accepted as-is when code found no change (a change score of 0), the
+     * untouched tier's own test, read from the stored score so edit memos,
+     * whose tier is always own, count too. */
     async read(): Promise<TpsView> {
       const row = (
         await db.query<{
@@ -178,7 +181,7 @@ export function tpsStore(db: StoreDatabase, userId: string) {
             SELECT ${memoColumns},m.created_at AS created FROM memos m LEFT JOIN memo_kinds k ON k.user_id=m.user_id AND k.id=m.kind_id
             WHERE m.user_id=${userId} ORDER BY m.created_at DESC,m.id LIMIT ${LISTED_MEMOS}) r) AS memos,
           (SELECT coalesce(json_agg(json_build_object('mode',mode,'change',change,
-            'untouched',final=first_draft,'at',created_at) ORDER BY created_at),'[]'::json)
+            'untouched',change=0,'at',created_at) ORDER BY created_at),'[]'::json)
             FROM memos WHERE user_id=${userId} AND first_draft_state='kept' AND change IS NOT NULL) AS scored`)
       )[0]!;
       if (!row.open) throw accountUnavailable();

@@ -138,16 +138,25 @@ stored values are never rewritten. The input is hashed after the rule
 Milton sets each final's tier at save, from the memo's source alone:
 
 - **your words** (`own`): final-only memos and edit-mode memos;
-- **steered by you** (`steered`): drafted memos whose kept first draft differs from the
-  final, and draft-mode memos whose first draft is missing;
-- **accepted untouched** (`untouched`): drafted memos whose kept first draft equals the
-  final. Untouched finals are never served; they count only on the scoreboard.
+- **steered by you** (`steered`): drafted memos in which code finds a change from the
+  kept first draft to the final ([Changes](#changes)), and draft-mode memos whose first
+  draft is missing;
+- **accepted untouched** (`untouched`): drafted memos in which code finds no change: the
+  same words and marks in the same order, so the list of changes is empty and the change
+  score is 0. Spacing, line endings and blank lines are layout, not tweaks: a final that
+  differs from its first draft only in them is untouched, and is still stored byte for
+  byte. Any other difference, such as a curly apostrophe for a straight one, another
+  Unicode form of a letter or a zero-width space, is a change. The tier is worked out
+  from code's list of changes itself, so the two never disagree. Untouched finals are
+  never served; they count only on the scoreboard.
 
 A missing first draft in edit mode stays `own`. A replace, or a save matched by
 `started_from`, never changes the mode of a memo that keeps its first draft, so it can't
 move a drafted memo to `own` or an edit-mode one out of it
 ([saves](saves.md#replacing-a-final)). Stored tiers are never recomputed, so a memo
-saved before this rule with a missing first draft and no rounds stays `untouched`.
+saved before this rule with a missing first draft and no rounds stays `untouched`, and
+a drafted memo saved before spacing counted as untouched, whose final differs from its
+first draft only in layout, stays `steered`.
 
 ## Change score
 
@@ -244,8 +253,10 @@ changes: the AI-labelled changes and quote matching the spec proposed were left 
   and a change score.
 - Draft and edit memos are scored apart, since edit memos start from the person's text.
 - Below 10 memos of a mode, it shows only the count.
-- From 10, it shows the median change and the share accepted as-is (final equal to the
-  first draft) for the latest 5 against the first 5.
+- From 10, it shows the median change and the share accepted as-is for the latest 5
+  against the first 5. Accepted as-is is the untouched tier's test, read from the stored
+  change score: 0, code found no change. It applies to edit memos too, whose tier is
+  always `own`, and to memos saved before the rule, since it reads no stored tier.
 - From 60, it compares the last 30 days with the 30 before.
 - Rounds are no longer shown; eligibility is still a kept first draft and a change
   score, whatever a memo's rounds. TPS.md omits the scoreboard.

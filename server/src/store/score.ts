@@ -1,4 +1,5 @@
 // Model-free numbers a memo gets at save, and the scoreboard the TPS page shows.
+import type { ChangeList } from "./changes";
 
 /** Words and single punctuation marks, as the change score counts them. */
 export function tokens(text: string): string[] {
@@ -50,18 +51,24 @@ export type FirstDraftState = "kept" | "missing" | "none";
 
 /** Which examples a final can be, from the memo's source alone
  * (docs/memos.md): writing the person gave and edit-mode finals are their own
- * words; a drafted final is steered when it differs from its first draft and
- * untouched when it equals it. Without the first draft, a drafted final is
- * steered. Stored tiers are never recomputed. */
+ * words; a drafted final is untouched when code's list of what changed from
+ * its kept first draft (changeList) found nothing, so spacing, line endings
+ * and blank lines alone leave it untouched, and steered otherwise. Without
+ * the first draft, a drafted final is steered. Stored tiers are never
+ * recomputed. */
 export function tier(memo: {
   state: FirstDraftState;
   mode?: "draft" | "edit";
-  firstDraft?: string;
-  final: string;
+  /** changeList(first draft, final), with a kept first draft. */
+  changes?: ChangeList;
 }): Tier {
   if (memo.state === "none" || memo.mode === "edit") return "own";
-  if (memo.state === "kept")
-    return memo.firstDraft === memo.final ? "untouched" : "steered";
+  if (
+    memo.state === "kept" &&
+    memo.changes?.state === "itemized" &&
+    memo.changes.spots.length === 0
+  )
+    return "untouched";
   return "steered";
 }
 

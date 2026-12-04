@@ -1233,6 +1233,20 @@ test("account deletion: a Stripe failure keeps the account and its writing; retr
     expect(returning[0]!.user_id).not.toBe(fixture.userId);
     expect(returning[0]!.subscription_status).toBe("canceled");
     expect(stripe.calls).toEqual([]);
+    // Only a deletion past pending refuses: a finished disconnect, or a
+    // deletion still pending, leaves a first sign-in admitted.
+    for (const [subject, kind, progress] of [
+      ["disconnected", "disconnect", "complete"],
+      ["pending-delete", "delete", "pending"],
+    ]) {
+      await local.db.query(
+        sql`INSERT INTO milton_app.lifecycle(operation_id,issuer,subject,incarnation,user_id,kind,requester_hash,progress) VALUES(${crypto.randomUUID()}::uuid,${issuer},${subject},'f:1','m_fixture',${kind},${"a".repeat(64)},${progress})`,
+      );
+      expect([subject, (await signIn(subject!)).status]).toEqual([
+        subject,
+        204,
+      ]);
+    }
   } finally {
     quiet.mockRestore();
     await fixture.dispose();

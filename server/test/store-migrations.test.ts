@@ -103,6 +103,11 @@ const schemaCatalog = async (pg: PGlite) => {
   };
 };
 
+// The 0005, 0006, 0007, 0013, 0014 and 0016 tests get 30 s. Loading dumps
+// (below) cut their worst case from 4.9 s to 2.0 s with eight copies of their
+// files at once, but with sixteen copies on twelve cores (load 25 to 46) they
+// still took up to 9.3 s; 30 s is about three times that.
+//
 // A database of the test's own with the migrations through `number` (as
 // "0005") applied. Each install is migrated once per file, one step on from
 // the nearest earlier one, as production reached it, and kept as a dump: a
@@ -456,7 +461,7 @@ test("0005 drops the unread deleted_identities table", async () => {
     await pg.close();
     await rm(scratch, { recursive: true, force: true });
   }
-});
+}, 30000);
 
 test("0006 drops payload_bytes and source_hash's NOT NULL", async () => {
   const folder = new URL("../drizzle/", import.meta.url).pathname;
@@ -507,7 +512,7 @@ test("0006 drops payload_bytes and source_hash's NOT NULL", async () => {
     await pg.close();
     await rm(scratch, { recursive: true, force: true });
   }
-});
+}, 30000);
 
 test("0007 adds an empty usage_calls table the legacy group cannot reach and moves the writer guards to FOR NO KEY UPDATE", async () => {
   const folder = new URL("../drizzle/", import.meta.url).pathname;
@@ -584,7 +589,7 @@ test("0007 adds an empty usage_calls table the legacy group cannot reach and mov
     await pg.close();
     await rm(scratch, { recursive: true, force: true });
   }
-});
+}, 30000);
 
 test("0008 drops usage_daily and the stored daily_calls; the maintenance job deletes usage rows past 90 days in bounded batches", async () => {
   const folder = new URL("../drizzle/", import.meta.url).pathname;
@@ -1362,7 +1367,7 @@ test("0013 drops the old writing tables, their sequence and functions, and the o
     await pg.close();
     await rm(scratch, { recursive: true, force: true });
   }
-});
+}, 30000);
 
 test("0014 drops source_hash; save_request_hashes checks input_hash alone, every receipt stays and replays", async () => {
   const folder = new URL("../drizzle/", import.meta.url).pathname;
@@ -1448,7 +1453,7 @@ test("0014 drops source_hash; save_request_hashes checks input_hash alone, every
     await pg.close();
     await rm(scratch, { recursive: true, force: true });
   }
-});
+}, 30000);
 
 // The read-only check run on production before 0016; its header and
 // docs/deploy/migrations.md carry the same text.
@@ -1662,7 +1667,7 @@ test("0016 loosens the rounds and request id checks: today's rows stay as they a
     await pg.close();
     await rm(scratch, { recursive: true, force: true });
   }
-});
+}, 30000);
 
 test("0017 adds the request's line and paste rules: stored requests stay, a refused one fails it whole, and the database refuses no request the code accepts", async () => {
   const folder = new URL("../drizzle/", import.meta.url).pathname;

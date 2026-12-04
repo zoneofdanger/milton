@@ -24,6 +24,12 @@ Local commands and landing content are in [apps/site/README.md](../apps/site/REA
   forwarded-client packages, `server/package.json`, and the root `package.json`,
   `bun.lock` and `tsconfig.base.json`. CI builds that same set ([checks](checks.md)).
 - Fonts are served with a one-year immutable cache header.
+- Every response also carries `X-Content-Type-Options: nosniff`,
+  `Referrer-Policy: strict-origin-when-cross-origin` and
+  `Content-Security-Policy: frame-ancestors 'none'`, so no other site can frame a page;
+  the policy sets nothing else. All of `apps/site/vercel.json`'s header blocks apply
+  together; none repeats a header another sets. HSTS is left to Vercel's default for a
+  custom domain.
 
 ## Pages
 

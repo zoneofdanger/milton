@@ -62,7 +62,16 @@ waiting (no trial row) and with `--apply` gives it a trial row and a live Stripe
 30-day trial for `e2e@milton-test.invalid` (its dry run only counts it). Set
 `MILTON_ENCRYPTED_ENV_FILE` to the app's encrypted payload and `DOTENV_PRIVATE_KEY` to its
 key, at the numeric versions the app mounts (`<env>` and `<key>` below). The script prints no
-value. First the dry run:
+value. Values already in the environment win over the payload's (`server/src/environment.ts`),
+so a `DATABASE_URL` or Stripe key left in the operator's shell would override the app's, with
+`--apply` too. So run both blocks below in a shell started with a cleared environment, from
+the repository root, and `exit` it afterwards:
+
+```sh
+env -i PATH="$PATH" HOME="$HOME" zsh -f
+```
+
+First the dry run:
 
 ```sh
 umask 077

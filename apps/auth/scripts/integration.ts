@@ -1243,6 +1243,128 @@ try {
       ],
     );
   assert((await status()).rows[0].binding);
+  {
+    // An approval yields one code: a second code row naming the consumed
+    // binding is refused by code_gate, however it is written.
+    const origin = (
+      await p.owner.query(
+        "select origin_session from milton_guard.authorization_binding where reference=$1",
+        [claims.miltonBinding],
+      )
+    ).rows[0].origin_session;
+    await assert.rejects(
+      authPool.query(
+        `insert into milton_auth.verification(id,identifier,value,"expiresAt","createdAt","updatedAt") values($1,$1,$2,now()+interval '10 minutes',now(),now())`,
+        [
+          "fictional-second-code",
+          JSON.stringify({
+            type: "authorization_code",
+            userId: claims.sub,
+            sessionId: origin,
+            referenceId: claims.miltonBinding,
+            query: {
+              client_id: assistant.client_id,
+              scope: "openid milton:read",
+            },
+            resource: ["https://mcp.meetmilton.com/mcp"],
+          }),
+        ],
+      ),
+      { code: "23514" },
+      "a second code for a consumed approval",
+    );
+  }
+  {
+    // A code lasts 10 minutes: one issued 11 minutes ago is refused.
+    const verifier = secret();
+    const q = new URLSearchParams({
+      client_id: assistant.client_id,
+      redirect_uri: "https://assistant.example.invalid/callback",
+      response_type: "code",
+      scope: "openid milton:read",
+      resource: "https://mcp.meetmilton.com/mcp",
+      code_challenge: createHash("sha256").update(verifier).digest("base64url"),
+      code_challenge_method: "S256",
+      state: secret(),
+    });
+    const asked = await call("/oauth2/authorize?" + q.toString());
+    const consent = new URL(
+      asked.headers.get("location") ??
+        ((await asked.json()) as { url: string }).url,
+      AUTH_ORIGIN,
+    );
+    const chosen = await call("/oauth2/consent", {
+      accept: true,
+      scope: "openid milton:read",
+      oauth_query: consent.searchParams.toString(),
+    });
+    const code = new URL(
+      ((await chosen.json()) as { url: string }).url,
+    ).searchParams.get("code");
+    assert(code);
+    // Only this flow's code, found by its state.
+    const backdated = await p.owner.query(
+      `update milton_auth.verification set "expiresAt"="expiresAt"-interval '11 minutes' where (case when value like '{%' then value::jsonb else '{}'::jsonb end)->'query'->>'state'=$1`,
+      [q.get("state")],
+    );
+    assert.equal(backdated.rowCount, 1);
+    const late = await service.handler(
+      new Request(ISSUER + "/oauth2/token", {
+        method: "POST",
+        headers: { "content-type": "application/x-www-form-urlencoded" },
+        body: new URLSearchParams({
+          grant_type: "authorization_code",
+          code,
+          code_verifier: verifier,
+          redirect_uri: q.get("redirect_uri")!,
+          resource: "https://mcp.meetmilton.com/mcp",
+          client_id: assistant.client_id,
+          client_secret: assistant.client_secret,
+        }),
+      }),
+      TEST_PEER,
+    );
+    assert.equal(late.status, 400);
+  }
+  {
+    // Revoking a refresh token retires its approval at once, so its JWT
+    // access tokens stop working before they expire.
+    const revoking = await authorize(
+      assistant,
+      "openid offline_access milton:read",
+      "https://mcp.meetmilton.com/mcp",
+    );
+    const { miltonBinding } = decodeJwt(revoking.access_token);
+    const live = async () =>
+      (
+        await mcpPool.query(
+          "select milton_guard.binding_status($1,$2,$3,$4,$5) as binding",
+          [
+            miltonBinding,
+            claims.sub,
+            assistant.client_id,
+            ["milton:read"],
+            ["https://mcp.meetmilton.com/mcp"],
+          ],
+        )
+      ).rows[0].binding;
+    assert(await live());
+    const revoked = await service.handler(
+      new Request(ISSUER + "/oauth2/revoke", {
+        method: "POST",
+        headers: { "content-type": "application/x-www-form-urlencoded" },
+        body: new URLSearchParams({
+          token: revoking.refresh_token!,
+          token_type_hint: "refresh_token",
+          client_id: assistant.client_id,
+          client_secret: assistant.client_secret,
+        }),
+      }),
+      TEST_PEER,
+    );
+    assert.equal(revoked.status, 200);
+    assert.equal(await live(), null, "the approval after its refresh revoke");
+  }
   const appGrant = await authorize(
     {
       client_id: client.AUTH_APP_CLIENT_ID,
@@ -2364,6 +2486,10 @@ try {
         "https://mcp.meetmilton.com/mcp",
       )
     ).access_token;
+    // Another client's opaque token: a row in the same table as the app's.
+    const assistantOpaque = (await authorize(assistant, "openid milton:read"))
+      .access_token;
+    assert(!assistantOpaque.includes("."));
     const tokenRow = (t: string) =>
       createHash("sha256").update(t).digest("base64url");
     // Token rows change only under their subject's parent lock (token_gate).
@@ -2429,6 +2555,7 @@ try {
       ),
       await userInfo("Bearer " + secret()),
       await userInfo("Bearer " + assistantToken),
+      await userInfo("Bearer " + assistantOpaque),
       await userInfo("Bearer " + expiredGrant.access_token),
       await userInfo("Bearer " + revokedGrant.access_token),
     ];
@@ -2570,9 +2697,9 @@ try {
           ["400 invalid_grant", 25],
           ["200", 5],
         ],
-        // Named app, invented token, another client's real token, expired,
-        // revoked, and no-longer-current app tokens.
-        named: Array(6).fill("429 rate_limited"),
+        // Named app, invented token, another client's real JWT and opaque
+        // tokens, expired, revoked, and no-longer-current app tokens.
+        named: Array(7).fill("429 rate_limited"),
         spam: [["429 rate_limited", 40]],
         growth: { before, after: before },
         signIn: [

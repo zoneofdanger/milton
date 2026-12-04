@@ -2022,6 +2022,7 @@ describe("owner script refusals", () => {
       for (const [script, args] of [
         ["migrate.ts", ["up", "--apply", "--dry-run"]],
         ["maintain.ts", ["--apply", "--dry-run"]],
+        ["provision.ts", ["--apply", join(outDir, "app.json"), "--dry-run"]],
       ] as const) {
         const extra = run(script, [...args], "postgresql://o@127.0.0.1:9/x");
         expect([extra.exit, extra.stderr]).toEqual([

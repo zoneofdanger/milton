@@ -262,6 +262,7 @@ if (import.meta.main) {
   let pool: pg.Pool | undefined;
   try {
     if (
+      process.argv.length !== 4 ||
       process.argv[2] !== "--apply" ||
       !process.argv[3] ||
       !process.env.AUTH_OWNER_DATABASE_URL

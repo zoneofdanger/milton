@@ -1562,16 +1562,17 @@ try {
   group(
     "a client metadata document client authorizes, exchanges its code without a secret and reads UserInfo; its document is fetched once",
   );
-  // A client ID no document could ever be fetched for (an IP literal, a
-  // loopback host) gets the refusal it always got, without spending the
-  // process's per-minute document fetch budget, so a new honest document
-  // client still connects after 125 of them.
+  // A client ID no document could ever be fetched for gets the refusal it
+  // always got, without spending the process's per-minute document fetch
+  // budget (120) or its per-origin one (30), so a new honest document client
+  // still connects afterwards. 125 public IP literals fail only Milton's
+  // rule; 35 dot-segment paths on one DNS host fail only the plugin's.
   {
     await p.owner.query(
       'delete from milton_auth."rateLimit"; delete from milton_guard.rate_bucket',
     );
     const answers = new Set<string>();
-    for (let k = 0; k < 125; k++) {
+    for (let k = 0; k < 160; k++) {
       const r = await service.handler(
         new Request(ISSUER + "/oauth2/token", {
           method: "POST",
@@ -1582,12 +1583,12 @@ try {
             code_verifier: secret(),
             redirect_uri: "https://documents.example.invalid/callback",
             client_id:
-              k % 2
-                ? `https://127.0.0.${k}/never.json`
-                : `https://93.184.216.${k}/never.json`,
+              k < 125
+                ? `https://93.184.216.${k}/never.json`
+                : `https://documents.example.invalid/never/../${k}.json`,
           }),
         }),
-        `198.51.100.${20 + (k % 5)}`,
+        `198.51.100.${20 + (k % 8)}`,
       );
       answers.add(
         `${r.status} ${((await r.json()) as { error?: string }).error}`,

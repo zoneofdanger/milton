@@ -2135,12 +2135,19 @@ test("the calls of one request run one at a time, in order and past failures; se
     );
     expect(started).toEqual([]);
 
-    // A second answer to an id already answered is dropped, never logged:
-    // the client sent the id twice.
-    const twice = await replies(
-      await post([call(1, "get_report", {}), call(1, "get_report", {})]),
-    );
-    expect([...twice.keys()]).toEqual([1]);
+    // A repeated id gets one answer, and is never logged: the client sent the
+    // id twice. 1 and "1" are different ids.
+    const answers = (
+      await (
+        await post([plain(1), call(1, "get_report", {}), plain("1"), plain(2)])
+      ).text()
+    )
+      .split("\n")
+      .filter((line) => line.startsWith("data: {"))
+      .map((line) => JSON.parse(line.slice(6)))
+      .filter((m) => "id" in m && !("method" in m))
+      .map((m) => m.id);
+    expect(answers).toEqual([1, "1", 2]);
     await backgroundSettled();
     expect(unhandled).toEqual([]);
     expect(logged.filter((line) => line.includes('"where":"mcp"'))).toEqual([]);

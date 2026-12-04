@@ -4,6 +4,7 @@ import type { HttpBindings } from "@hono/node-server";
 import { getConnInfo } from "@hono/node-server/conninfo";
 import { serveStatic } from "@hono/node-server/serve-static";
 import { staticAssets } from "@milton/theme/assets";
+import { verifyOAuthQueryParams } from "@better-auth/oauth-provider";
 import type { AuthService } from "./provider.ts";
 import { AUTH_ORIGIN } from "./config.ts";
 import {
@@ -21,6 +22,7 @@ import {
   EmailForm,
   ResetForm,
   Consent,
+  ConsentRestart,
   Security,
   type MethodSummary,
   type SessionSummary,
@@ -194,13 +196,25 @@ export function createApp(
   app.get("/reset-password", (c) =>
     resetPassword(c, c.req.query("token") ?? ""),
   );
-  app.get("/consent", (c) =>
-    c.html(
+  // The page shows only a request native signed, checked as native checks it
+  // on Allow or Deny: the signature covers every parameter, so the page reads
+  // nothing it did not sign. A changed, extended or expired query gets no form.
+  app.get("/consent", async (c) => {
+    const query = new URL(c.req.url).searchParams;
+    const { secret } = await auth.provider.$context;
+    if (!(await verifyOAuthQueryParams(query.toString(), secret)))
+      return c.html(
+        <Page title="Connect an AI">
+          <ConsentRestart />
+        </Page>,
+        400,
+      );
+    return c.html(
       <Page title="Connect an AI">
-        <Consent query={new URL(c.req.url).searchParams} />
+        <Consent query={query} />
       </Page>,
-    ),
-  );
+    );
+  });
   app.get("/admission", (c) =>
     c.html(
       <Page title="Connection needs a retry">

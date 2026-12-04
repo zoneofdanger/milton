@@ -310,11 +310,15 @@ export function Consent({ query }: { query: URLSearchParams }) {
           </button>
         </div>
       </form>
-      <p class="hint">
-        Expired or interrupted request? Start the connection again from your AI.
-      </p>
+      <p class="hint">{RESTART}</p>
     </>
   );
+}
+const RESTART =
+  "Expired or interrupted request? Start the connection again from your AI.";
+/** In place of the consent form, for a request native did not sign. */
+export function ConsentRestart() {
+  return <p>{RESTART}</p>;
 }
 export type SessionSummary = {
   id: string;

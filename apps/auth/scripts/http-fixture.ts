@@ -119,7 +119,8 @@ export async function httpFixture(
         "/consent?client_id=%3Cscript%3E&scope=milton%3Aread",
       ]) {
         const r = await call(path);
-        assert.equal(r.status, 200);
+        // An unsigned consent query gets the page without its form.
+        assert.equal(r.status, path.startsWith("/consent") ? 400 : 200, path);
         assert(r.body.includes("/auth.css"));
         assert(!r.body.includes("<script>"));
         assert.equal(r.headers["referrer-policy"], "strict-origin", path);

@@ -4172,6 +4172,7 @@ try {
           },
           body: JSON.stringify({
             provider: "google",
+            callbackURL: hostile,
             errorCallbackURL: hostile,
             newUserCallbackURL: hostile,
           }),
@@ -4182,6 +4183,24 @@ try {
       const planted = new URL(
         ((await started.json()) as { url: string }).url,
       ).searchParams.get("state")!;
+      // The stored start holds only the server's destination.
+      const stored = (
+        await p.owner.query<{ value: string }>(
+          "select value from milton_auth.verification",
+        )
+      ).rows
+        .map((r) => {
+          try {
+            return JSON.parse(r.value) as Record<string, unknown>;
+          } catch {
+            return {};
+          }
+        })
+        .filter((v) => v.oauthState === planted);
+      assert.equal(stored.length, 1, path);
+      assert.equal(stored[0]!.callbackURL, security, path);
+      assert.equal(stored[0]!.newUserURL, undefined, path);
+      assert.equal(stored[0]!.errorURL, undefined, path);
       assert.equal(
         await landing(
           ISSUER + "/callback/google?state=" + encodeURIComponent(planted),

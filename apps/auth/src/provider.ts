@@ -620,6 +620,11 @@ export function createProvider(
         clientPrivileges: async () => options.owner === true,
         allowDynamicClientRegistration: true,
         allowUnauthenticatedClientRegistration: true,
+        // A registration without application_type is native when any of its
+        // redirects is loopback http or a private-use scheme, then held to
+        // native's redirect rules; otherwise web. MCP clients written before
+        // the 2026-07-28 revision leave the field out (docs/accounts.md).
+        clientRegistrationDefaultApplicationType: "infer",
         clientRegistrationDefaultScopes: [
           "openid",
           "offline_access",

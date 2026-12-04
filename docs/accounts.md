@@ -127,6 +127,20 @@ The app never handles passwords or native cookies.
   stored hash. A missing, revoked or superseded binding gets 401 `invalid_token` with no
   claims and native is not called; a database failure is 503. So a disconnect or a begun
   deletion ends an AI token's UserInfo at once rather than at its expiry.
+- Public dynamic registration (`/oauth2/register`) treats a client that leaves out
+  `application_type`, as MCP clients written before the 2026-07-28 revision do, as
+  native when any of its redirects is `http` on `localhost`, `127.0.0.1` or `[::1]` or
+  uses a private-use scheme (Better Auth's `infer`); otherwise as web, so an
+  `https`-only registration is unchanged. A client's own `application_type` is never
+  overridden. Every redirect of a native client must then be loopback `http` (any port
+  at authorize time, RFC 8252 §7.3), `https` off loopback, or a private-use scheme
+  that is not a web, script or browser-internal one (`javascript:`, `data:`, `file:`,
+  `vbscript:`, `blob:`, `about:`, `view-source:`, `ws:`, `wss:`, `ftp:`, `mailto:` are
+  refused), written either reverse-domain without a host or with a host and a path.
+  Period-free schemes with a host, such as Cursor's
+  `cursor://anysphere.cursor-mcp/oauth/callback`, register, although RFC 8252 §8.4
+  says to refuse them. Anyone could already register all of these by sending
+  `application_type: "native"`.
 - The consent screen offers Read only, and Read and write only when the AI's request
   includes `milton:write`. It preselects Read and write when that is offered, otherwise
   Read only; the person can still choose Read only. Read only reads memos as reports;

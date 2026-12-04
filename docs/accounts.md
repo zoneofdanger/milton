@@ -48,7 +48,8 @@ The app never handles passwords or native cookies.
 - Own form destinations and direct native URL-encoded browser form POST redirects
   (including logout confirmation) share an escaped fresh-document Continue navigation
   under strict same-origin form policy; direct GET, JSON/fetch and machine calls keep
-  native redirects. Finalized native, static and refusal responses use strict-origin
+  native redirects, except an authorization error bound for an app's own scheme (below).
+  Finalized native, static and refusal responses use strict-origin
   referrers (origin only, no paths, queries or proofs, suppressed on HTTPS downgrade), so
   same-origin form POSTs keep Origin while missing, null or foreign Origins stay refused.
   Responses keep their security headers and native cookies.
@@ -127,6 +128,16 @@ The app never handles passwords or native cookies.
   stored hash. A missing, revoked or superseded binding gets 401 `invalid_token` with no
   claims and native is not called; a database failure is 503. So a disconnect or a begun
   deletion ends an AI token's UserInfo at once rather than at its expiry.
+- Native sends an authorization error (a signed-out `prompt=none`, a bad scope, a missing
+  PKCE challenge, any other) to the client's redirect URI. Auth's wrapper lets it go only
+  to an https or loopback-http URI, byte for byte as native sends it; one bound for an
+  app's own scheme (`cursor:`, `ms-msdt:`, `tel:`, in any letter case, as a Location or
+  as the URL the form adapter would open) gets auth's "Please try again" page with status
+  400 instead, so a link to auth cannot launch a handler on the person's machine before
+  they have seen a Milton screen. A Deny on the consent screen still sends `access_denied`
+  to the app, and Allow still sends the code: the person chose on Milton's screen. A
+  `prompt=none` never yields a code: each new authorize needs its own consent, and
+  repeating an approved one is refused (400 `invalid_grant`).
 - The consent screen offers Read only, and Read and write only when the AI's request
   includes `milton:write`. It preselects Read and write when that is offered, otherwise
   Read only; the person can still choose Read only. Read only reads memos as reports;

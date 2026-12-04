@@ -39,6 +39,7 @@ import { mailDomain, type MailDomain } from "./mail-domain.ts";
 import { admissionClient } from "./admission.ts";
 import { validPassword } from "./password.ts";
 import {
+  APP_SCHEME_ERROR,
   boundedBody,
   guardRequest,
   json,
@@ -68,6 +69,25 @@ export function metadataDocumentUrlAllowed(clientIdUrl: string): boolean {
     isIP(host) === 0 &&
     host !== "localhost" &&
     !host.endsWith(".localhost")
+  );
+}
+/** The authorization error a destination would carry to an app's own scheme:
+ * its `error` (query or fragment) when the destination is not https and not
+ * http on a loopback name (the only http a client may register). Undefined for
+ * a web destination, one without an error, or one no browser could parse. */
+export function appSchemeError(destination: string): string | undefined {
+  if (!URL.canParse(destination, AUTH_ORIGIN)) return undefined;
+  const url = new URL(destination, AUTH_ORIGIN);
+  if (
+    url.protocol === "https:" ||
+    (url.protocol === "http:" &&
+      ["localhost", "127.0.0.1", "[::1]"].includes(url.hostname))
+  )
+    return undefined;
+  return (
+    url.searchParams.get("error") ??
+    new URLSearchParams(url.hash.slice(1)).get("error") ??
+    undefined
   );
 }
 const invalid = () => new APIError("BAD_REQUEST", { error: "invalid_grant" });
@@ -744,8 +764,48 @@ export function createProvider(
     console.error("auth_turnstile", { codes: [...new Set(codes)].slice(0, 7) });
     return json({ error: "captcha_unavailable" }, 503);
   }
-  // The peer keys the network rate limits, so every caller names the client.
+  // Native sends an authorize error to the client's redirect URI, whatever its
+  // scheme, often before the person has seen a Milton screen (a signed-out
+  // prompt=none, a bad scope). A link to auth could so launch any handler
+  // registered on the person's machine (ms-msdt:, search-ms:, tel:). So every
+  // response is checked here, on the destination native chose (its Location,
+  // or the url the form adapter navigates to), whichever path produced it:
+  // an error bound for an app's own scheme is thrown, and the app shows its
+  // error page instead. https and loopback destinations keep native's answer.
+  // A Deny on the consent screen still answers the waiting app: the person
+  // saw Milton's screen and chose, and only that screen can post it.
   async function handler(request: Request, peer: string): Promise<Response> {
+    const response = await respond(request, peer);
+    let destination = response.headers.get("location");
+    if (
+      !destination &&
+      response.headers.get("content-type")?.includes("application/json")
+    ) {
+      const data: unknown = await response
+        .clone()
+        .json()
+        .catch(() => null);
+      if (
+        data &&
+        typeof data === "object" &&
+        "url" in data &&
+        typeof data.url === "string"
+      )
+        destination = data.url;
+    }
+    const error = destination ? appSchemeError(destination) : undefined;
+    if (
+      error !== undefined &&
+      !(
+        new URL(request.url).pathname === "/api/auth/oauth2/consent" &&
+        error === "access_denied"
+      )
+    )
+      throw new Error(APP_SCHEME_ERROR);
+    return response;
+  }
+  // The peer keys the network rate limits, so every caller names the client.
+  async function respond(request: Request, peer: string): Promise<Response> {
     const denied = guardRequest(request);
     if (denied) return denied;
     const u = new URL(request.url),

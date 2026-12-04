@@ -42,7 +42,9 @@ call itself and the text AIs are served.
   are handed on (during the token check), none starts and the request gets 499, which
   no one reads and nothing counts as a failure. If it leaves later, the call in flight
   finishes its work and the calls waiting behind it never start.
-- A body may repeat an id. Only the first answer to that id is sent.
+- A body may repeat an id. Only the first answer to that id is sent, but every call
+  still runs: a repeated save is saved, logged and counted, and the client sees only the
+  first call's answer.
 - A `notifications/cancelled` is ignored. It can only arrive in the body of the request
   it names, since each request has its own server, so that call is answered like the
   rest and the response completes.

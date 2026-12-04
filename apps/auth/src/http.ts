@@ -123,10 +123,20 @@ export function guardRequest(request: Request): Response | undefined {
   if (path === "/reset-password" && request.method === "GET")
     return json({ error: "use_reset_form" }, 405);
 }
+/** Whether a failure reading a body is the client's: Node reports every
+ * reset, early close, bad chunk or stalled body as ECONNRESET, and bytes that
+ * are not UTF-8 as ERR_ENCODING_INVALID_ENCODED_DATA. Anything else (a
+ * RangeError, an internal assertion, ENOMEM, a locked stream) is Milton's own
+ * or the runtime's. */
+const clientReadFault = (error: unknown) =>
+  error instanceof Error &&
+  ["ECONNRESET", "ERR_ENCODING_INVALID_ENCODED_DATA"].includes(
+    String((error as { code?: unknown }).code),
+  );
 /** The body as text, read within the 16 KiB bound and decoded strictly as
  * UTF-8, or the refusal a client's malformed body gets: 413 past the bound
- * (as a declared length is), 400 for bytes that are not UTF-8 or a body that
- * ends in a stream error. */
+ * (as a declared length is), 400 for bytes that are not UTF-8 or a body the
+ * client breaks off. Any other failure is thrown, as Milton's own. */
 export async function boundedBody(
   request: Request,
 ): Promise<string | Response> {
@@ -142,8 +152,9 @@ export async function boundedBody(
       if (size > 16384) return json({ error: "request_too_large" }, 413);
       chunks.push(r.value);
     }
-  } catch {
-    return json({ error: "invalid_body" }, 400);
+  } catch (error) {
+    if (clientReadFault(error)) return json({ error: "invalid_body" }, 400);
+    throw error;
   } finally {
     await reader.cancel().catch(() => undefined);
     reader.releaseLock();
@@ -156,8 +167,9 @@ export async function boundedBody(
   }
   try {
     return new TextDecoder("utf-8", { fatal: true }).decode(bytes);
-  } catch {
-    return json({ error: "invalid_body" }, 400);
+  } catch (error) {
+    if (clientReadFault(error)) return json({ error: "invalid_body" }, 400);
+    throw error;
   }
 }
 /** A form body's fields, or undefined when a percent-escape does not decode

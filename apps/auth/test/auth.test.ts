@@ -1190,11 +1190,12 @@ test("an auth form whose body is not UTF-8, over 16 KiB or holds NUL is refused 
     ),
   ).toEqual([400, "invalid_body"]);
   expect(await post("signup", over)).toEqual([413, "request_too_large"]);
-  // A body that breaks off mid-stream, as a client's abort does.
+  // A body that breaks off mid-stream, as a client's abort does: Node reports
+  // every reset, early close and bad chunk as ECONNRESET.
   const broken = new ReadableStream<Uint8Array>({
     start(c) {
       c.enqueue(new TextEncoder().encode("email="));
-      c.error(new Error("fixture_client_aborted"));
+      c.error(Object.assign(new Error("aborted"), { code: "ECONNRESET" }));
     },
   });
   expect(await post("signup", broken)).toEqual([400, "invalid_body"]);
@@ -1212,6 +1213,79 @@ test("an auth form whose body is not UTF-8, over 16 KiB or holds NUL is refused 
   const admission = await app.request("https://auth.meetmilton.com/admission");
   expect(admission.status).toBe(400);
   expect(await admission.text()).toContain("Connection needs a retry");
+});
+
+test("a failure reading a form body that is not the client's is answered as Milton's, not refused as theirs", async () => {
+  const { createApp } = await import("../src/app.tsx");
+  const { boundedBody } = await import("../src/http.ts");
+  const assets = await versionedAssets();
+  const app = createApp(
+    {
+      pool: { query: async () => ({ rows: [] }) },
+      handler: async () => new Response(null, { status: 204 }),
+    } as unknown as import("../src/provider.ts").AuthService,
+    assets,
+  );
+  rmSync(assets, { recursive: true, force: true });
+  // What Milton's own code or the runtime can throw mid-read, none of it a
+  // client's doing.
+  const internal = [
+    new RangeError("Array buffer allocation failed"),
+    new TypeError("Cannot read properties of undefined (reading 'byteLength')"),
+    Object.assign(new TypeError("Invalid state: ReadableStream is locked"), {
+      code: "ERR_INVALID_STATE",
+    }),
+    Object.assign(new Error("fixture internal assertion"), {
+      code: "ERR_INTERNAL_ASSERTION",
+    }),
+    Object.assign(new Error("ENOMEM: not enough memory"), { code: "ENOMEM" }),
+  ];
+  const failing = (error: Error) =>
+    new ReadableStream<Uint8Array>({
+      start(c) {
+        c.enqueue(new TextEncoder().encode("email="));
+        c.error(error);
+      },
+    });
+  for (const error of internal) {
+    await expect(
+      boundedBody(
+        new Request("https://x/", {
+          method: "POST",
+          body: failing(error),
+          duplex: "half",
+        } as RequestInit),
+      ),
+    ).rejects.toBe(error);
+    const r = await app.request("https://auth.meetmilton.com/form/signup", {
+      method: "POST",
+      headers: {
+        origin: "https://auth.meetmilton.com",
+        "content-type": "application/x-www-form-urlencoded",
+      },
+      body: failing(error),
+      duplex: "half",
+    } as RequestInit);
+    // The catch-all's page, not the client's 400 refusal.
+    expect([String(error), r.status, await r.text()]).toEqual([
+      String(error),
+      503,
+      expect.stringContaining("Please try again"),
+    ]);
+  }
+  // The decode step too: only bytes that are not UTF-8 are the client's.
+  const decode = spyOn(TextDecoder.prototype, "decode").mockImplementation(
+    () => {
+      throw new RangeError("fixture decoder failure");
+    },
+  );
+  try {
+    await expect(
+      boundedBody(new Request("https://x/", { method: "POST", body: "a=b" })),
+    ).rejects.toThrow("fixture decoder failure");
+  } finally {
+    decode.mockRestore();
+  }
 });
 
 test("the mail step's limits are one check, shared by the request guard", async () => {

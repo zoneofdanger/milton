@@ -15,6 +15,7 @@
 !apps/auth/scripts/build.ts
 !apps/auth/scripts/deliver.ts
 !apps/auth/scripts/maintain.ts
+!apps/auth/scripts/cleanup-expired.ts
 !apps/auth/scripts/prune-usage.ts
 !packages/theme/package.json
 !packages/theme/*.ts

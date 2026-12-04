@@ -478,21 +478,23 @@ export function billingForAccount(bindings: StoreBindings, userId: string) {
     /** Reads Stripe with no transaction open, as the webhook does, and returns
      * what the read found, storing it if anything, only over an unchanged row (see
      * stripeConflict). An empty answer is checked too: it is what lets checkout
-     * sell a subscription. */
+     * sell a subscription. `read` gets the stored subscription. */
     syncSubscription: async (
       customer: string,
-      read: () => Promise<StripeSubscriptionState | undefined>,
+      read: (
+        stored: string | null,
+      ) => Promise<StripeSubscriptionState | "canceled" | undefined>,
     ) => {
       const result = await overUnchanged(
         db,
         customer,
-        read,
+        (row) => read(row.subscription),
         async (tx, state) => {
-          if (state) await saveStripeSubscription(tx, userId, state);
+          if (state) await saveCustomerState(tx, customer, state);
           return state;
         },
       );
-      return result ? result.written : read();
+      return result ? result.written : read(null);
     },
     /** Runs `work` holding the row, only while it has no subscription. What it
      * stored before failing still commits: a customer must stay findable when the

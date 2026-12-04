@@ -96,9 +96,8 @@ export async function lockWaitingSubscription(
   )[0];
 }
 
-/** Writes what Stripe answered. Enrolment holds the row across its Stripe calls;
- * checkout writes only while the row's revision is what it was before its read
- * (see stripeCustomerRow). */
+/** Writes what Stripe answered, for enrolment, which holds the row across its
+ * Stripe calls. */
 export async function saveStripeSubscription(
   db: StoreSession,
   userId: string,
@@ -146,9 +145,9 @@ const reconciledColumns = (state: StripeSubscriptionState | "canceled") =>
     ? sql`subscription_status='canceled',${advanced}`
     : subscriptionColumns(state);
 
-/** Writes what Stripe answered for this customer, with no event: the owner's
- * resync (scripts/backfill-subscriptions.ts --resync). Callers write only over an
- * unchanged revision. */
+/** Writes what Stripe answered for this customer, with no event: checkout's read
+ * and the owner's resync (scripts/backfill-subscriptions.ts --resync). Callers
+ * write only over an unchanged revision. */
 export async function saveCustomerState(
   db: StoreSession,
   customer: string,

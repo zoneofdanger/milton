@@ -4,6 +4,7 @@ import { sql } from "drizzle-orm";
 import { createMiltonApp } from "../src/index";
 import { navigation, page } from "../src/pages";
 import {
+  applyStripeEvent,
   resolveIdentityAccount,
   lookupIdentityAccount,
   personStoreForCurrentRequest,
@@ -29,6 +30,7 @@ import {
 import { authAdmission, trialFingerprints } from "../src/auth-admission";
 import { accessSummary } from "../src/auth-assistants";
 import { ensureSubscription } from "../src/billing";
+import { trialStatus } from "../src/store/trials";
 import { backfillSubscriptions } from "../scripts/backfill-subscriptions";
 
 const appFor = (env: Partial<Parameters<typeof createMiltonApp>[0]>) =>
@@ -676,27 +678,29 @@ test("billing checkout and portal: 503 without config; signed-in CSRF forms; the
       "POST /v1/billing_portal/sessions",
     ]);
     // Any subscription Stripe counts as existing, plus a trial, is managed in
-    // the portal; anything else subscribes, no trial, after Stripe confirms it.
+    // the portal; anything else subscribes, no trial. Stripe is asked first
+    // whatever the stored status, and agrees with it here.
     const listCall = stripeCall(
       "GET /v1/subscriptions?customer=cus_fixture&status=all&limit=100",
     );
-    stripe.subscriptions = [];
     for (const [status, location, calls] of [
-      ["trialing", portalUrl, [emailCall, portalCall]],
-      ["active", portalUrl, [emailCall, portalCall]],
-      ["past_due", portalUrl, [emailCall, portalCall]],
-      ["unpaid", portalUrl, [emailCall, portalCall]],
-      ["paused", portalUrl, [emailCall, portalCall]],
+      ["trialing", portalUrl, [listCall, emailCall, portalCall]],
+      ["active", portalUrl, [listCall, emailCall, portalCall]],
+      ["past_due", portalUrl, [listCall, emailCall, portalCall]],
+      ["unpaid", portalUrl, [listCall, emailCall, portalCall]],
+      ["paused", portalUrl, [listCall, emailCall, portalCall]],
       ["canceled", checkoutUrl, [listCall, emailCall, sessionCall]],
       ["incomplete_expired", checkoutUrl, [listCall, emailCall, sessionCall]],
     ] as const) {
       await local.db.query(
         sql`UPDATE trial_accounts SET subscription_status=${status}`,
       );
+      stripe.subscriptions = [stripeSubscription(status)];
       stripe.calls.length = 0;
       const now = Math.floor(Date.now() / 1000);
       await leavesFor(await send("/billing/checkout", {}), location);
       expect([status, stripe.calls]).toEqual([status, [...calls]]);
+      expect((await clock())?.status).toBe(status);
       // An abandoned tab stops being payable soon after Stripe's 30-minute
       // minimum, with headroom so Stripe's later creation time never undercuts it.
       for (const { call, expires_at } of stripe.calls)
@@ -2568,8 +2572,224 @@ test("checkout's live read never lands over a newer write, an empty one included
       "POST /v1/billing_portal/sessions",
     ]);
     expect(await status()).toBe("active");
+    // A click racing a webhook: Stripe ended the stored trial, and while the
+    // click's read is out a webhook stores the payment that just landed. The
+    // stale read never lands; the click reads again and goes to the portal.
+    await local.db.query(
+      sql`UPDATE trial_accounts SET subscription_status='trialing'`,
+    );
+    const paid = stripeSubscription("active");
+    conflicts = 1;
+    stripe.onList = async () => {
+      if (conflicts-- <= 0) return;
+      stripe.subscriptions = [paid];
+      await applyStripeEvent(
+        local.env,
+        { id: "evt_paid", type: "invoice.paid", payloadSha256: "0".repeat(64) },
+        "cus_fixture",
+        async () => ({
+          id: paid.id,
+          status: paid.status,
+          trialEnd: paid.trial_end,
+          periodStart: paid.items.data[0]!.current_period_start,
+          periodEnd: paid.items.data[0]!.current_period_end,
+        }),
+      );
+    };
+    stripe.subscriptions = [stripeSubscription("canceled")];
+    stripe.calls.length = 0;
+    const raced = await send("/billing/checkout", {});
+    expect(await raced.text()).toContain("billing.stripe.com");
+    expect(stripe.calls.map(({ call }) => call)).toEqual([
+      "GET /v1/subscriptions?customer=cus_fixture&status=all&limit=100",
+      "GET /v1/subscriptions?customer=cus_fixture&status=all&limit=100",
+      "POST /v1/customers/cus_fixture",
+      "POST /v1/billing_portal/sessions",
+    ]);
+    expect(await status()).toBe("active");
+    // Checked before the two clicks below, whose transactions would count
+    // against each other's calls.
     expect(stripe.inTransaction).toEqual([]);
+    // Two clicks at once on a trial Stripe has ended: the row ends canceled,
+    // and each click opens one Checkout session, as two clicks on a stored
+    // canceled status already do. Nothing else is created.
+    await local.db.query(
+      sql`UPDATE trial_accounts SET subscription_status='trialing'`,
+    );
+    stripe.onList = async () => {};
+    stripe.subscriptions = [stripeSubscription("canceled")];
+    stripe.calls.length = 0;
+    for (const response of await Promise.all([
+      send("/billing/checkout", {}),
+      send("/billing/checkout", {}),
+    ]))
+      expect(await response.text()).toContain("checkout.stripe.com");
+    expect(await status()).toBe("canceled");
+    expect(
+      stripe.calls
+        .map(({ call }) => String(call))
+        .filter((call) => call.startsWith("POST"))
+        .toSorted(),
+    ).toEqual([
+      "POST /v1/checkout/sessions",
+      "POST /v1/checkout/sessions",
+      "POST /v1/customers/cus_fixture",
+      "POST /v1/customers/cus_fixture",
+    ]);
   } finally {
+    await fixture.dispose();
+  }
+}, 30000);
+
+test("checkout reads Stripe before trusting a stored subscription, stores what it found and decides from it; a failed read changes nothing", async () => {
+  const { stripe, billing } = fakeStripe();
+  const fixture = await accountFixture({ billing });
+  const { send, local } = fixture;
+  const listCall =
+    "GET /v1/subscriptions?customer=cus_fixture&status=all&limit=100";
+  const emailCall = "POST /v1/customers/cus_fixture";
+  const portalUrl = "https://billing.stripe.com/p/session/test_fixture";
+  const checkoutUrl = "https://checkout.stripe.com/c/pay/cs_test_fixture";
+  const row = async () =>
+    (
+      await local.db.query<Record<string, string>>(
+        sql`SELECT subscription_status AS status,stripe_subscription_id AS subscription,
+          stripe_revision::text AS revision,trial_end::text AS trial_end,
+          current_period_start::text AS period_start,
+          current_period_end::text AS period_end FROM trial_accounts`,
+      )
+    )[0]!;
+  // One click: its status, where it leaves for, its page and every Stripe call.
+  const click = async () => {
+    stripe.calls.length = 0;
+    const response = await send("/billing/checkout", {});
+    const html = await response.text();
+    return {
+      status: response.status,
+      to: html.match(/content="0;url=([^"]+)"/)?.[1],
+      html,
+      calls: stripe.calls.map(({ call }) => call),
+    };
+  };
+  // A list read that fails as Stripe can: a 5xx, unreachable, or slower than
+  // the 5 s timeout. Every other call answers as usual.
+  const answer = billing.fetch;
+  let failure: string | undefined;
+  billing.fetch = async (url: string, init: RequestInit) => {
+    const answered = await answer(url, init);
+    if (!failure || !url.includes("/v1/subscriptions")) return answered;
+    if (failure === "5xx") return Response.json({}, { status: 502 });
+    if (failure === "unreachable") throw new TypeError("fetch failed");
+    return new Promise<Response>((_, reject) =>
+      init.signal!.addEventListener("abort", () => reject(init.signal!.reason)),
+    );
+  };
+  const quiet = spyOn(console, "error").mockImplementation(() => {});
+  try {
+    await send("/");
+    const { userId } = await lookupIdentityAccount(local.env, {
+      provider: issuer,
+      subject: "account",
+    });
+    const access = async () => (await trialStatus(local.db, userId)).status;
+    await local.db.query(sql`UPDATE store_config SET trials_enabled=true`);
+    // What the last webhook left before webhooks stopped arriving: a trial
+    // that ended 40 days ago and still reads as a trial.
+    await local.db
+      .query(sql`INSERT INTO trial_accounts(user_id,started_at,stripe_customer_id,stripe_subscription_id,subscription_status,trial_end,current_period_start,current_period_end)
+      VALUES (${userId},clock_timestamp()-interval '70 days','cus_fixture','sub_fixture','trialing',
+        clock_timestamp()-interval '40 days',clock_timestamp()-interval '70 days',clock_timestamp()-interval '40 days')`);
+    expect(await access()).toBe("trial");
+    // Stripe canceled it when the trial ended with no card: the person reaches
+    // Checkout, and the row learns it.
+    stripe.subscriptions = [stripeSubscription("canceled")];
+    expect(await click()).toMatchObject({
+      status: 200,
+      to: checkoutUrl,
+      calls: [listCall, emailCall, "POST /v1/checkout/sessions"],
+    });
+    expect((await row()).status).toBe("canceled");
+    expect(await access()).toBe("expired");
+    // A trial Stripe says was paid: the portal, and the row reads active.
+    await local.db.query(
+      sql`UPDATE trial_accounts SET subscription_status='trialing'`,
+    );
+    stripe.subscriptions = [stripeSubscription("active")];
+    expect(await click()).toMatchObject({
+      status: 200,
+      to: portalUrl,
+      calls: [listCall, emailCall, "POST /v1/billing_portal/sessions"],
+    });
+    expect((await row()).status).toBe("active");
+    expect(await access()).toBe("paid");
+    // A past_due past its grace that was in fact paid: access comes back, it
+    // goes to the portal to manage the subscription it has, and nothing is
+    // created.
+    await local.db.query(
+      sql`UPDATE trial_accounts SET subscription_status='past_due',current_period_start=clock_timestamp()-interval '10 days'`,
+    );
+    expect(await access()).toBe("expired");
+    expect(await click()).toMatchObject({
+      status: 200,
+      to: portalUrl,
+      calls: [listCall, emailCall, "POST /v1/billing_portal/sessions"],
+    });
+    expect((await row()).status).toBe("active");
+    expect(await access()).toBe("paid");
+    // Stored and Stripe agree: one extra read, and the same values written
+    // again, which advances the revision as every write does.
+    const before = await row();
+    expect(await click()).toMatchObject({
+      status: 200,
+      to: portalUrl,
+      calls: [listCall, emailCall, "POST /v1/billing_portal/sessions"],
+    });
+    expect(await row()).toEqual({
+      ...before,
+      revision: String(Number(before.revision) + 1),
+    });
+    // A failed read answers today's 503, sells nothing and changes neither the
+    // stored state nor access: a paying person is never locked out by it.
+    const failures = [
+      ...["trialing", "active", "past_due"].flatMap((status) => [
+        [status, "5xx"],
+        [status, "unreachable"],
+      ]),
+      ["past_due", "slow"],
+    ];
+    for (const [status, how] of failures) {
+      await local.db.query(
+        sql`UPDATE trial_accounts SET subscription_status=${status},current_period_start=clock_timestamp()-interval '1 day'`,
+      );
+      const stored = await row();
+      const had = await access();
+      failure = how;
+      const failed = await click();
+      failure = undefined;
+      expect([status, how, failed.status, failed.calls]).toEqual([
+        status,
+        how,
+        503,
+        [listCall],
+      ]);
+      expect(failed.html).toContain(
+        "Billing is unavailable right now. Nothing was charged. Try again.",
+      );
+      expect(await row()).toEqual(stored);
+      expect(await access()).toBe(had);
+    }
+    expect(quiet.mock.calls.map(([line]) => String(line))).toEqual(
+      Array(failures.length).fill(
+        '{"event":"unexpected_error","where":"billing","class":"AuthError","code":"billing_unavailable"}',
+      ),
+    );
+    // A test account is refused before any Stripe call, whatever it holds.
+    await local.db.query(
+      sql`UPDATE users SET test_account=true WHERE id=${userId}`,
+    );
+    expect(await click()).toMatchObject({ status: 409, calls: [] });
+  } finally {
+    quiet.mockRestore();
     await fixture.dispose();
   }
 }, 30000);

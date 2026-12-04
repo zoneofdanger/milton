@@ -438,23 +438,32 @@ async function billingRoute(ctx: PageContext): Promise<Response> {
     await ensureSubscription(config, store.userId, user.email);
     account = await store.account();
     if (account.status === null) throw stripeFailed();
+    // Stripe was just read (or the trial started), by this request or one
+    // alongside it, so there is nothing newer to ask it.
+    if (account.customer && MANAGED.has(account.status))
+      return portal(account.customer);
   }
-  if (account.customer && MANAGED.has(account.status))
-    return portal(account.customer);
-  // The stored status can lag a payment by hours, when a webhook is retrying, so
-  // ask Stripe before selling a second subscription. Two sessions opened before
-  // either is paid stay possible, but each expires after 31 minutes instead of
-  // Stripe's default 24 hours, so an abandoned tab cannot pay a day later.
+  // The stored status can lag Stripe by hours while a webhook retries, or for
+  // good when webhooks stop arriving, so Stripe decides: a managed subscription
+  // there goes to the portal, anything else to Checkout, and what was read is
+  // stored, as the webhook stores it. A failed read changes nothing. Two
+  // sessions opened before either is paid stay possible, but each expires after
+  // 31 minutes instead of Stripe's default 24 hours, so an abandoned tab cannot
+  // pay a day later.
   if (account.customer) {
     const { customer } = account;
-    const live = await store.syncSubscription(customer, async () =>
-      decidingSubscription(
-        (await listSubscriptions(billing, customer)).filter(({ status }) =>
-          MANAGED.has(status),
-        ),
-      ),
-    );
-    if (live) return portal(customer);
+    const live = await store.syncSubscription(customer, async (stored) => {
+      const subscriptions = await listSubscriptions(billing, customer);
+      return (
+        decidingSubscription(
+          subscriptions.filter(({ status }) => MANAGED.has(status)),
+        ) ??
+        decidingSubscription(subscriptions) ??
+        (stored ? "canceled" : undefined)
+      );
+    });
+    if (live && live !== "canceled" && MANAGED.has(live.status))
+      return portal(customer);
     await copyEmail(billing, customer, user.email);
   }
   const session = await stripePost(

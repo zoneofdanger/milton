@@ -168,15 +168,20 @@ covers:
   the deletion from the lifecycle row, which outlives the erase, and reads an account
   that is gone as being deleted ([deletion](deletion.md)).
 - `/billing/checkout` sends trialing, active, past_due, unpaid and paused to the Stripe
-  portal.
-- With a stored customer, it lists Stripe first, with no transaction open, and goes to
-  the portal if any such subscription exists, storing it as the webhook does (over an
-  unchanged revision, one re-read, then 503); an empty answer is checked against the
-  revision too, so a late webhook or a write during the read cannot sell a second
-  subscription.
-- An account still waiting on its trial takes it first, then the portal, or a 503 if it
-  did not start, so paying early cannot lose the 30 days. In the portal, a card takes
-  effect at `trial_end`.
+  portal, as Stripe holds them: the stored status can lag Stripe for as long as webhooks
+  fail to arrive, so it is not trusted.
+- With a stored customer, every click lists Stripe first, with no transaction open, and
+  goes to the portal if any such subscription exists. It stores what it read as the
+  webhook does (over an unchanged revision, one re-read, then 503): the deciding such
+  subscription, else the deciding one of the rest, else canceled when the list is empty
+  and a subscription was stored. Values Stripe left unchanged are written again,
+  advancing the revision. An empty answer is checked against the revision too, so a
+  late webhook or a write during the read cannot sell a second subscription.
+- A failed read (a non-2xx, no answer, or the 5-second timeout) answers 503 try again,
+  opens nothing and changes neither the stored status nor access.
+- An account still waiting on its trial takes it first, then the portal with no second
+  read, or a 503 if it did not start, so paying early cannot lose the 30 days. In the
+  portal, a card takes effect at `trial_end`.
 - Any other status gets Checkout in subscription mode, card required, no trial; each
   session expires after 31 minutes (Stripe's 30-minute minimum plus a minute), not 24
   hours.

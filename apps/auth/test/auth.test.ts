@@ -2065,7 +2065,9 @@ describe("owner script refusals", () => {
         ? "auth_provision"
         : script === "maintain.ts"
           ? "auth_maintenance"
-          : "auth_migration";
+          : script === "deliver.ts"
+            ? "auth_mail_pass"
+            : "auth_migration";
     try {
       for (const [script, args] of [
         ["provision.ts", ["--apply", join(outDir, "app.json")]],
@@ -2086,6 +2088,23 @@ describe("owner script refusals", () => {
         );
         expect(tls.stderr).not.toContain("fixture.invalid");
       }
+      // An argument after the explicit ones is refused too. A run past the
+      // check fails with another code (the URL names a closed loopback port),
+      // or for the mail job (deliver.ts) is a dry run that exits 0.
+      for (const [script, args] of [
+        ["migrate.ts", ["up", "--apply", "--dry-run"]],
+        ["maintain.ts", ["--apply", "--dry-run"]],
+        ["provision.ts", ["--apply", join(outDir, "app.json"), "--dry-run"]],
+        ["deliver.ts", ["--apply", "--dry-run"]],
+      ] as const) {
+        const extra = run(script, [...args], "postgresql://o@127.0.0.1:9/x");
+        expect([extra.exit, extra.stderr]).toEqual([
+          1,
+          expect.stringMatching(
+            new RegExp(label(script) + ".*APPLY_ARGS_REQUIRED"),
+          ),
+        ]);
+      }
       // Checks that need no database or file refuse before the output exists.
       const config = run(
         "provision.ts",
@@ -2103,10 +2122,39 @@ describe("owner script refusals", () => {
       expect(inside.exit).toBe(1);
       expect(inside.stderr).toMatch(/auth_provision.*OUTPUT_PATH_NOT_ALLOWED/);
       expect(existsSync(join(root, "milton-unused.json"))).toBe(false);
+      // test-account (server/scripts) refuses an argument outside its usage
+      // with exit 2. The output exists and both URLs name a closed loopback
+      // port, so a run past the usage stops at its own refusals with exit 1.
+      writeFileSync(join(outDir, "account.env"), "");
+      const account = Bun.spawnSync(
+        [
+          "bun",
+          "--no-env-file",
+          join(root, "server/scripts/test-account.ts"),
+          "--apply",
+          "--dry-run",
+          join(outDir, "account.env"),
+        ],
+        {
+          env: {
+            PATH: process.env.PATH,
+            AUTH_OWNER_DATABASE_URL: "postgresql://owner@127.0.0.1:9/milton",
+            MILTON_OWNER_DATABASE_URL: "postgresql://owner@127.0.0.1:9/milton",
+          },
+          stdout: "pipe",
+          stderr: "pipe",
+        },
+      );
+      expect([account.exitCode, account.stderr.toString()]).toEqual([
+        2,
+        expect.stringMatching(/^Usage:\n/),
+      ]);
     } finally {
       rmSync(outDir, { recursive: true, force: true });
     }
-  });
+    // About 20 script runs, each a fresh Node or Bun process: 4.1 s on one CI
+    // run and over the 5 s default on the next, with the same test.
+  }, 30000);
   test("the secret goes only to a new file directly in the private output directory", () => {
     const base = realpathSync.native(
       mkdtempSync(join(tmpdir(), "milton-owner-")),

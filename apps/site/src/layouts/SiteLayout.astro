@@ -289,18 +289,29 @@ const footerColumns: {
       grid-template-columns: repeat(3, minmax(0, 1fr));
     }
   }
-  /* Phones: six short rows, heading then entries, in the same order. */
+  /* Phones: six short rows, heading then entries, in the same order. Each
+     heading sits on the first line of its own links, and more space between
+     headings than between a heading's lines keeps each set of links with it. */
   @media (max-width: 600px) {
     .footer-grid {
       grid-template-columns: 1fr;
-      gap: 0;
+      gap: var(--space-3);
       padding-block: var(--space-4);
     }
+    /* Heading and links share a row while the links keep 9rem (one row
+       down to a 320px screen); with larger text the heading goes above, and
+       a heading wider than the screen may shrink to it. */
     .footer-column {
-      display: grid;
-      grid-template-columns: 7rem minmax(0, 1fr);
-      align-items: center;
-      gap: var(--space-4);
+      display: flex;
+      flex-wrap: wrap;
+      align-items: baseline;
+      gap: 0 var(--space-4);
+    }
+    .footer-column > .eyebrow {
+      flex: 0 1 7rem;
+    }
+    .footer-column > ul {
+      flex: 1 1 9rem;
     }
     .footer-grid ul {
       display: flex;

@@ -750,6 +750,73 @@ test("memo_context corrects context and kind but never words; Keep memos off ref
   }
 });
 
+test("a report names only kinds a memo still has: forgetting or replacing a kind's last memo stops serving its label; the row stays for a later save, and Delete all memos removes it", async () => {
+  const local = await localStore();
+  try {
+    await seedUsers(local.pg, "u");
+    const store = fixtureStore(local.db, "u");
+    const tps = tpsStore(local.db, "u");
+    const lease = "Maple Court lease renewal";
+    const quarry = "Quarry Street permit";
+    const one = await store.saveMemo(memoSave({ new_kind: lease }));
+    const two = await store.saveMemo(
+      memoSave({ final: "We'll pass, thanks.", new_kind: "vendor decline" }),
+    );
+    const three = await store.saveMemo(
+      memoSave({ final: "Not this time.", new_kind: "vendor decline" }),
+    );
+    const four = await store.saveMemo(
+      memoSave({ final: "Permit filed.", new_kind: quarry }),
+    );
+    // Forget the lease memo (the AI's path) and one of two vendor declines;
+    // replace the permit memo into another kind.
+    expect(
+      await store.saveMemo({
+        request_id: crypto.randomUUID(),
+        forget_memos: [one.memo!.memo_id, three.memo!.memo_id],
+      }),
+    ).toMatchObject({ status: "saved" });
+    expect(
+      await store.saveMemo(
+        memoSave({
+          final: "Permit filed today.",
+          replaces: four.memo!.memo_id,
+          kind_id: two.memo!.kind_id,
+        }),
+      ),
+    ).toMatchObject({ status: "saved", memo: { kind: "vendor decline" } });
+    const report = await store.readReport(vendorIntent);
+    expect(report.kinds).toEqual([
+      { kind_id: two.memo!.kind_id!, kind: "vendor decline" },
+    ]);
+    for (const gone of [lease, quarry])
+      expect(JSON.stringify(report)).not.toContain(gone);
+    // The rows stay: a later save naming the kind_id still files into it,
+    // and its label is served again.
+    expect(
+      (await local.pg.query("SELECT label FROM memo_kinds ORDER BY label"))
+        .rows,
+    ).toEqual([
+      { label: lease },
+      { label: quarry },
+      { label: "vendor decline" },
+    ]);
+    await store.saveMemo(
+      memoSave({ final: "Renewal signed.", kind_id: one.memo!.kind_id }),
+    );
+    expect((await store.readReport(vendorIntent)).kinds).toEqual([
+      { kind_id: one.memo!.kind_id!, kind: lease },
+      { kind_id: two.memo!.kind_id!, kind: "vendor decline" },
+    ]);
+    // Delete all memos removes every kind, as before.
+    await tps.deleteAllMemos();
+    expect((await local.pg.query("SELECT 1 FROM memo_kinds")).rows).toEqual([]);
+    expect((await store.readReport(vendorIntent)).kinds).toEqual([]);
+  } finally {
+    await local.dispose();
+  }
+});
+
 test("the scoreboard appears at ten scored memos, compares first five with latest five, and keeps edit memos apart", () => {
   const at = (day: number) => new Date(Date.UTC(2026, 10, day));
   const memos = Array.from({ length: 10 }, (_, i) => ({

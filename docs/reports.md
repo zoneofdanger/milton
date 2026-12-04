@@ -98,7 +98,11 @@ A report ranks every memo by, in order:
 - With no example, `is_empty` is true and the text is the fixed empty line: "Nothing
   similar is on file yet. Write from the request, and don't claim to know the person's
   voice."
-- `kinds` lists every kind on the account, ordered by label.
+- `kinds` lists each kind that one of the account's memos still has, ordered by label,
+  read in the same statement as the memos. A kind no memo has any more (its last memo
+  forgotten, replaced or corrected into another kind) is not listed, so no report shows
+  its label again. The kind itself stays ([memos](memos.md#kinds)), and an intent may
+  still name its `kind_id`.
 
 ## What they changed
 

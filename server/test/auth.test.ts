@@ -2175,7 +2175,9 @@ test("the TPS page lists memos newest first, escaped, opens each only for its ow
     expect(download.headers.get("Cache-Control")).toBe("no-store");
     const text = await download.text();
     expect(text).toBe(await fixture.store.exportTps());
-    expect(text).toContain("> No, thanks. <script>alert('final')</script>");
+    expect(text).toContain(
+      "~~~text\nNo, thanks. <script>alert('final')</script>",
+    );
     expect(text).not.toMatch(/alpha/i);
     expect(text).toContain("## Earlier notes from your edits (no longer used)");
   } finally {
@@ -2232,7 +2234,7 @@ test("a memo page lists code's changes unlabelled and what the person asked, and
     ])
       expect(page).not.toContain(text);
     expect(await fixture.store.exportTps()).toContain(
-      `decline a vendor's meeting request\nAsked:\n~~~text\n${"Say no to the call, politely. ".repeat(5)}\nKeep it short.\n~~~\n\n> Dana`,
+      `~~~text\ndecline a vendor's meeting request\n~~~\nAsked:\n~~~text\n${"Say no to the call, politely. ".repeat(5)}\nKeep it short.\n~~~\n\n~~~text\nDana`,
     );
     // An edit of spacing alone lists no change, and never claims the first
     // draft was accepted as it was.

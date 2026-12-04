@@ -1119,8 +1119,9 @@ export function createProvider(
           });
         return response;
       });
-      // Native's own refusal (a bad signature, an expired token) is answered
-      // as the binding check's is, so every refused token gets one answer.
+      // Native's own refusal (an expired token, an ended session, a DPoP
+      // scheme) is answered as the wrapper's is, so every refused token gets
+      // one answer.
       if (path === "/oauth2/userinfo" && response.status === 401) {
         await response.body?.cancel();
         return refusedToken();

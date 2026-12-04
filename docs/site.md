@@ -110,6 +110,9 @@ Local commands and landing content are in [apps/site/README.md](../apps/site/REA
   Peter, 2026-11-19). A copy says "Copied. Paste it into your AI.", sends a "Setup prompt
   copy" Vercel Analytics event, and without a clipboard selects the line instead. The
   homepage doesn't show it.
+- Both copy buttons on `/setup` report in a polite status region that is on the page,
+  empty and taking no space, from load, so a screen reader can announce it; each press clears
+  it and sets the message on the next frame, so a repeat press changes it again.
 - `/pricing` states the one plan ($5.01 USD a month after a 30-day free trial, no card
   needed to start, charged only if a card is added, and where billing questions go), what
   it includes, a link to sign in at the app, and a short FAQ: what happens after the

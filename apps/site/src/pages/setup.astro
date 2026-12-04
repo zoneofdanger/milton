@@ -288,7 +288,11 @@ approval_mode = "approve"`}</code></pre>
       track("Setup prompt copy");
       try {
         await navigator.clipboard.writeText(text.textContent ?? "");
-        status.textContent = "Copied. Paste it into your AI.";
+        // Clear, then set on the next frame, so a repeat press changes the status again.
+        status.textContent = "";
+        requestAnimationFrame(() => {
+          status.textContent = "Copied. Paste it into your AI.";
+        });
       } catch {
         // No clipboard: select the line so it can be copied by hand.
         const range = document.createRange();
@@ -344,9 +348,12 @@ approval_mode = "approve"`}</code></pre>
   .agents-prompt .copy-status {
     margin-top: var(--space-2);
   }
-  .copy-status:empty,
   [hidden] {
     display: none !important;
+  }
+  /* Empty, the status stays in the accessibility tree, so its message is announced, and takes no space. */
+  .agents-prompt .copy-status:empty {
+    margin: 0;
   }
   .standing {
     scroll-margin-top: var(--space-6);

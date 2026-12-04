@@ -8,7 +8,6 @@
 !server/package.json
 !apps/site/package.json
 !apps/auth/package.json
-!apps/auth/tsconfig.json
 !apps/auth/src/**/*.ts
 !apps/auth/src/**/*.tsx
 !apps/auth/src/**/*.css
@@ -20,15 +19,23 @@
 !packages/theme/package.json
 !packages/theme/*.ts
 !packages/theme/*.css
-!packages/theme/public/**
+!packages/theme/public/*.svg
+!packages/theme/public/fonts/*.woff2
+!packages/theme/public/fonts/*-OFL.txt
 !packages/forwarded-client/package.json
 !packages/forwarded-client/*.ts
 # Never, at any depth, even under a line above (the last matching line wins, so these
-# stay last): hidden files (.env*, .dev.vars, .DS_Store, editor swap files), keys, tests,
-# dependencies and build output.
+# stay last): hidden files (.env*, .dev.vars, .DS_Store, editor swap files), keys in any
+# case, tests, dependencies and build output. Each /** line keeps out files below such a
+# directory, which BuildKit would otherwise send as empty, name-only entries.
 **/.*
-**/*.key
-**/*.pem
+**/.*/**
+**/*.[kK][eE][yY]
+**/*.[kK][eE][yY]/**
+**/*.[pP][eE][mM]
+**/*.[pP][eE][mM]/**
 **/*.test.ts
 **/node_modules
+**/node_modules/**
 **/dist
+**/dist/**

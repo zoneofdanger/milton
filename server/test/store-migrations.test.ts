@@ -103,6 +103,51 @@ const schemaCatalog = async (pg: PGlite) => {
   };
 };
 
+// A database of the test's own with the migrations through `number` (as
+// "0005") applied. Each install is migrated once per file, one step on from
+// the nearest earlier one, as production reached it, and kept as a dump: a
+// test loads its copy in about 0.07 s where installing from zero took about
+// 0.4 s idle and, twice per test, up to 10.6 s with eight suites at once.
+const installs = new Map<number, Promise<Blob | File>>();
+const installed = async (number: string) => {
+  const folder = new URL("../drizzle/", import.meta.url).pathname;
+  const journal = await Bun.file(join(folder, "meta/_journal.json")).json();
+  const count =
+    (journal.entries as { tag: string }[]).findIndex((e) =>
+      e.tag.startsWith(`${number}_`),
+    ) + 1;
+  if (count === 0) throw new Error(`No migration ${number}`);
+  let dump = installs.get(count);
+  if (!dump) {
+    const from = installs.get(
+      Math.max(0, ...[...installs.keys()].filter((k) => k < count)),
+    );
+    dump = (async () => {
+      const pg = from
+        ? await PGlite.create({ loadDataDir: await from })
+        : new PGlite();
+      const scratch = await mkdtemp(join(tmpdir(), `milton-${number}-`));
+      try {
+        await cp(folder, scratch, { recursive: true });
+        await writeFile(
+          join(scratch, "meta/_journal.json"),
+          JSON.stringify({
+            ...journal,
+            entries: journal.entries.slice(0, count),
+          }),
+        );
+        await migrate(drizzle(pg), { migrationsFolder: scratch });
+        return await pg.dumpDataDir("none");
+      } finally {
+        await pg.close();
+        await rm(scratch, { recursive: true, force: true });
+      }
+    })();
+    installs.set(count, dump);
+  }
+  return PGlite.create({ loadDataDir: await dump });
+};
+
 test("a release passes the owner URL in its own variable, checked, and an empty one is refused", async () => {
   const url = "postgresql://owner:fixture@db.example.invalid/milton";
   expect(await migrationUrl({ MILTON_OWNER_DATABASE_URL: url })).toBe(url);
@@ -380,9 +425,9 @@ test("the runtime has only current grants, its guards hold, and later tables inh
 test("0005 drops the unread deleted_identities table", async () => {
   const folder = new URL("../drizzle/", import.meta.url).pathname;
   const scratch = await mkdtemp(join(tmpdir(), "milton-0005-"));
-  const pg = new PGlite();
+  const pg = await installed("0004");
   // A fresh install through 0005, so later migrations leave this test alone.
-  const current = new PGlite();
+  const current = await installed("0005");
   try {
     await cp(folder, scratch, { recursive: true });
     const journal = await Bun.file(join(scratch, "meta/_journal.json")).json();
@@ -394,15 +439,12 @@ test("0005 drops the unread deleted_identities table", async () => {
           entries: journal.entries.filter((e: { idx: number }) => e.idx <= idx),
         }),
       );
-    await through(4);
-    await migrate(drizzle(pg), { migrationsFolder: scratch });
     await seedUsers(pg, "kept");
     await pg.exec(
       `INSERT INTO deleted_identities(identity_hash) VALUES ('${"a".repeat(64)}')`,
     );
     await through(5);
     await migrate(drizzle(pg), { migrationsFolder: scratch });
-    await migrate(drizzle(current), { migrationsFolder: scratch });
     const after = await schemaCatalog(current);
     expect(await schemaCatalog(pg)).toEqual(after);
     expect(after.tables).not.toContain("deleted_identities");
@@ -419,9 +461,9 @@ test("0005 drops the unread deleted_identities table", async () => {
 test("0006 drops payload_bytes and source_hash's NOT NULL", async () => {
   const folder = new URL("../drizzle/", import.meta.url).pathname;
   const scratch = await mkdtemp(join(tmpdir(), "milton-0006-"));
-  const pg = new PGlite();
+  const pg = await installed("0005");
   // A fresh install through 0006, so later migrations leave this test alone.
-  const current = new PGlite();
+  const current = await installed("0006");
   try {
     await cp(folder, scratch, { recursive: true });
     const journal = await Bun.file(join(scratch, "meta/_journal.json")).json();
@@ -433,8 +475,6 @@ test("0006 drops payload_bytes and source_hash's NOT NULL", async () => {
           entries: journal.entries.filter((e: { idx: number }) => e.idx <= idx),
         }),
       );
-    await through(5);
-    await migrate(drizzle(pg), { migrationsFolder: scratch });
     // A receipt as every recorded revision writes it.
     await seedUsers(pg, "kept");
     await pg.query(
@@ -443,7 +483,6 @@ test("0006 drops payload_bytes and source_hash's NOT NULL", async () => {
     );
     await through(6);
     await migrate(drizzle(pg), { migrationsFolder: scratch });
-    await migrate(drizzle(current), { migrationsFolder: scratch });
     const after = await schemaCatalog(current);
     expect(await schemaCatalog(pg)).toEqual(after);
     expect(
@@ -473,9 +512,9 @@ test("0006 drops payload_bytes and source_hash's NOT NULL", async () => {
 test("0007 adds an empty usage_calls table the legacy group cannot reach and moves the writer guards to FOR NO KEY UPDATE", async () => {
   const folder = new URL("../drizzle/", import.meta.url).pathname;
   const scratch = await mkdtemp(join(tmpdir(), "milton-0007-"));
-  const pg = new PGlite();
+  const pg = await installed("0006");
   // A fresh install through 0007, so later migrations leave this test alone.
-  const current = new PGlite();
+  const current = await installed("0007");
   try {
     await cp(folder, scratch, { recursive: true });
     const journal = await Bun.file(join(scratch, "meta/_journal.json")).json();
@@ -487,8 +526,6 @@ test("0007 adds an empty usage_calls table the legacy group cannot reach and mov
           entries: journal.entries.filter((e: { idx: number }) => e.idx <= idx),
         }),
       );
-    await through(6);
-    await migrate(drizzle(pg), { migrationsFolder: scratch });
     const before = await schemaCatalog(pg);
     const fns = async () =>
       (
@@ -503,7 +540,6 @@ test("0007 adds an empty usage_calls table the legacy group cannot reach and mov
     );
     await through(7);
     await migrate(drizzle(pg), { migrationsFolder: scratch });
-    await migrate(drizzle(current), { migrationsFolder: scratch });
     const after = await schemaCatalog(current);
     expect(await schemaCatalog(pg)).toEqual(after);
     expect(
@@ -1153,9 +1189,9 @@ test("0015 adds memo_changes and the request, changes state and reword columns, 
 test("0013 drops the old writing tables, their sequence and functions, and the old store's receipts; memo receipts stay, so replays never undo a forget or a later correction", async () => {
   const folder = new URL("../drizzle/", import.meta.url).pathname;
   const scratch = await mkdtemp(join(tmpdir(), "milton-0013-"));
-  const pg = new PGlite();
+  const pg = await installed("0012");
   // A fresh install through 0013, so later migrations leave this test alone.
-  const current = new PGlite();
+  const current = await installed("0013");
   try {
     await cp(folder, scratch, { recursive: true });
     const journal = await Bun.file(join(scratch, "meta/_journal.json")).json();
@@ -1171,8 +1207,6 @@ test("0013 drops the old writing tables, their sequence and functions, and the o
           ),
         }),
       );
-    await through("0012_memos");
-    await migrate(drizzle(pg), { migrationsFolder: scratch });
     // Production's shape before 0013: rows in the old tables and the old
     // store's receipts, as save.ts before #76 wrote them.
     await seedUsers(pg, "kept");
@@ -1277,7 +1311,6 @@ test("0013 drops the old writing tables, their sequence and functions, and the o
     await dropMemoEvidence(pg);
     await through("0013_drop_old_writing");
     await migrate(drizzle(pg), { migrationsFolder: scratch });
-    await migrate(drizzle(current), { migrationsFolder: scratch });
     const after = await schemaCatalog(current);
     expect(await schemaCatalog(pg)).toEqual(after);
     for (const table of [
@@ -1334,9 +1367,9 @@ test("0013 drops the old writing tables, their sequence and functions, and the o
 test("0014 drops source_hash; save_request_hashes checks input_hash alone, every receipt stays and replays", async () => {
   const folder = new URL("../drizzle/", import.meta.url).pathname;
   const scratch = await mkdtemp(join(tmpdir(), "milton-0014-"));
-  const pg = new PGlite();
+  const pg = await installed("0013");
   // A fresh install through 0014, so later migrations leave this test alone.
-  const current = new PGlite();
+  const current = await installed("0014");
   try {
     await cp(folder, scratch, { recursive: true });
     const journal = await Bun.file(join(scratch, "meta/_journal.json")).json();
@@ -1352,8 +1385,6 @@ test("0014 drops source_hash; save_request_hashes checks input_hash alone, every
           ),
         }),
       );
-    await through("0013_drop_old_writing");
-    await migrate(drizzle(pg), { migrationsFolder: scratch });
     // A receipt as code before 0006 wrote it, with source_hash, and one the
     // memo code writes, without.
     await seedUsers(pg, "kept");
@@ -1370,7 +1401,6 @@ test("0014 drops source_hash; save_request_hashes checks input_hash alone, every
     await dropMemoEvidence(pg);
     await through("0014_drop_source_hash");
     await migrate(drizzle(pg), { migrationsFolder: scratch });
-    await migrate(drizzle(current), { migrationsFolder: scratch });
     const after = await schemaCatalog(current);
     expect(await schemaCatalog(pg)).toEqual(after);
     expect(
@@ -1428,7 +1458,7 @@ const REQUEST_ID_PREFLIGHT =
 test("0016 loosens the rounds and request id checks: today's rows stay as they are, today's writes pass, and a retained id outside the alphabet fails it whole", async () => {
   const folder = new URL("../drizzle/", import.meta.url).pathname;
   const scratch = await mkdtemp(join(tmpdir(), "milton-0016-"));
-  const pg = new PGlite();
+  const pg = await installed("0015");
   try {
     await cp(folder, scratch, { recursive: true });
     const journal = await Bun.file(join(scratch, "meta/_journal.json")).json();
@@ -1444,8 +1474,6 @@ test("0016 loosens the rounds and request id checks: today's rows stay as they a
         join(scratch, "meta/_journal.json"),
         JSON.stringify({ ...journal, entries: entries.slice(0, count) }),
       );
-    await through(at);
-    await migrate(drizzle(pg), { migrationsFolder: scratch });
     // Rows as SQL: the shapes the code before this release wrote, and ones
     // no code writes.
     let n = 0;

@@ -85,14 +85,22 @@ export function Page({
     </html>
   );
 }
-/** A refusal the page shows above its form; `field` names the one input it is
- * about, when the code knows. Sign-in's never names one, so it does not say
- * whether the email or the password was wrong. */
+/** A refusal about what was typed, shown above its form: `field` names the one
+ * input it is about; with none it is about every input, as sign-in's wrong
+ * email or password is, so it does not say which was wrong. A refusal about no
+ * input is not passed: its alert announces it once. */
 export type Refused = { field?: string };
-/** The ids an input is described by: the page's refusal, then its hint. */
-const describedBy = (refused: Refused | undefined, hint?: string) =>
-  [refused ? "refusal" : undefined, hint].filter(Boolean).join(" ") ||
-  undefined;
+/** The ids an input is described by: the refusal when it is about this input,
+ * then the input's hint. */
+const describedBy = (name: string, refused?: Refused, hint?: string) =>
+  [
+    refused && (!refused.field || refused.field === name)
+      ? "refusal"
+      : undefined,
+    hint,
+  ]
+    .filter(Boolean)
+    .join(" ") || undefined;
 export function Input({
   name,
   label,
@@ -127,7 +135,7 @@ export function Input({
         // submitting (it counts code units; the server counts characters).
         minlength={autocomplete === "new-password" ? 8 : undefined}
         maxlength={type === "password" ? 256 : 320}
-        aria-describedby={describedBy(refused, hint)}
+        aria-describedby={describedBy(name, refused, hint)}
         aria-invalid={refused?.field === name ? "true" : undefined}
       />
     </label>

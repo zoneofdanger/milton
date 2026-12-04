@@ -418,7 +418,9 @@ test("a refused password form stays on its page, keeping email and reset token, 
         if (path === "/api/auth/sign-in/email")
           return refusal(401, { code: "INVALID_EMAIL_OR_PASSWORD" });
         if (path === "/api/auth/change-password")
-          return refusal(429, { error: "rate_limited" });
+          return body.newPassword === "short"
+            ? refusal(400, { error: "password_policy" })
+            : refusal(429, { error: "rate_limited" });
         if (body.token === "fictional-spent")
           return refusal(400, { code: "INVALID_TOKEN" });
         if (body.token === "fictional-unknown")
@@ -499,11 +501,16 @@ test("a refused password form stays on its page, keeping email and reset token, 
     'name="name" type="text" autocomplete="name" value="Fictional"',
   );
   expect(signup).toContain('value="person@example.com"');
-  // Each field names the refusal and its hint; only the field a refusal is
-  // about is invalid, and sign-in's never says which field was wrong.
-  expect(signup).toContain(
-    'name="password" type="password" autocomplete="new-password" required="" minlength="8" maxlength="256" aria-describedby="refusal password-policy" aria-invalid="true"',
-  );
+  // A refusal about one input describes and invalidates that input only; the
+  // others carry neither. Sign-in's is about both and never says which.
+  const described = (html: string) => html.match(/aria-describedby="[^"]*"/g);
+  const newPassword =
+    'type="password" autocomplete="new-password" required="" minlength="8" maxlength="256" aria-describedby="refusal password-policy" aria-invalid="true"';
+  expect(signup).toContain(`name="password" ${newPassword}`);
+  expect(described(signup)).toEqual([
+    'aria-describedby="refusal password-policy"',
+  ]);
+  expect(signup.match(/aria-invalid/g)).toHaveLength(1);
   const [, signin] = await post("signin", {
     email: "person@example.com",
     password: secret,
@@ -514,17 +521,34 @@ test("a refused password form stays on its page, keeping email and reset token, 
   );
   expect(signin).toContain('id="refusal"');
   expect(signin).toContain('maxlength="256" aria-describedby="refusal"/>');
+  expect(described(signin)).toEqual([
+    'aria-describedby="refusal"',
+    'aria-describedby="refusal"',
+  ]);
   expect(signin).not.toContain("aria-invalid");
   const [, reset] = await post("reset", {
     token: "fictional-reset-token",
     newPassword: secret,
   });
   expect(reset).toContain('name="token" value="fictional-reset-token"');
-  // The security page's Milton link opens a page the app serves.
+  expect(reset).toContain(`name="newPassword" ${newPassword}`);
+  expect(described(reset)).toHaveLength(1);
+  expect(reset.match(/aria-invalid/g)).toHaveLength(1);
+  const [, weak] = await post("change", {
+    currentPassword: secret,
+    newPassword: "short",
+  });
+  expect(weak).toContain(`name="newPassword" ${newPassword}`);
+  expect(described(weak)).toHaveLength(1);
+  expect(weak.match(/aria-invalid/g)).toHaveLength(1);
+  // A rate limit is about no input: its alert alone announces it.
   const [, security] = await post("change", {
     currentPassword: secret,
     newPassword: secret,
   });
+  expect(described(security)).toEqual(['aria-describedby="password-policy"']);
+  expect(security).not.toContain("aria-invalid");
+  // The security page's Milton link opens a page the app serves.
   expect(security).toContain(
     '<a href="https://app.meetmilton.com/assistants">Milton</a>',
   );

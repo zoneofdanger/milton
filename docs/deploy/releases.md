@@ -120,8 +120,9 @@ in production without it.
    ([e2e](e2e.md)) is the one that may be written.
 3. After an app release, run `bun scripts/probe-forms.ts https://app.meetmilton.com` from
    `server/`. It posts a signed-out form the way Chrome does (`Origin: null`). `PASS`
-   (exit 0) means the form reached the sign-in check; `FAIL` means `csrf_refused`, so roll
-   back the app.
+   (exit 0) means the form reached the sign-in check; `FAIL` (exit 1) means `csrf_refused`,
+   so roll back the app; `UNEXPECTED: form post answered <status>` (exit 1) means the answer
+   was neither. Only `PASS` with exit 0 passes.
 4. The usual live checks, as each release record lists them: health 200 on app, MCP and
    auth (`/api/auth/ok`), app home 200, MCP 401 unauthenticated, the forms probe, one manual
    `milton-e2e-daily` run passing
@@ -140,8 +141,9 @@ in production without it.
      --format='table(state,openTime,policy.displayName,resource.labels)'
    ```
 
-   No output passes. Any row (gate or page, open or opened since the deploy) means
-   investigate before calling the release done; a gate row names its condition's service or
+   No output with exit 0 passes; a query that fails also prints no rows. Any row (gate or
+   page, open or opened since the deploy) means investigate before calling the release
+   done; a gate row names its condition's service or
    job. The filter runs on the server (`state`, `open_time`, `policy.display_name`). This
    replaces the manual 5-minute watch. An alert whose policy was deleted can stay `OPEN`
    (seen 2026-11-08 with the delivery test's policy); judge such a row by its policy name.

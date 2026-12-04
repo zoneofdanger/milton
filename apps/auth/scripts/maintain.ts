@@ -6,7 +6,11 @@ import { pruneUsage } from "./prune-usage.ts";
 // Every refusal prints its code through safeError (docs/accounts.md).
 let pool: pg.Pool | undefined;
 try {
-  if (process.argv[2] !== "--apply" || !process.env.AUTH_OWNER_DATABASE_URL)
+  if (
+    process.argv.length !== 3 ||
+    process.argv[2] !== "--apply" ||
+    !process.env.AUTH_OWNER_DATABASE_URL
+  )
     throw refusal("APPLY_ARGS_REQUIRED", "explicit_owner_maintenance_required");
   pool = new pg.Pool({
     ...databaseOptions(process.env.AUTH_OWNER_DATABASE_URL),

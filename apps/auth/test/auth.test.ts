@@ -2021,6 +2021,7 @@ describe("owner script refusals", () => {
       // closed loopback port, so a run past the check fails with ECONNREFUSED.
       for (const [script, args] of [
         ["migrate.ts", ["up", "--apply", "--dry-run"]],
+        ["maintain.ts", ["--apply", "--dry-run"]],
       ] as const) {
         const extra = run(script, [...args], "postgresql://o@127.0.0.1:9/x");
         expect([extra.exit, extra.stderr]).toEqual([

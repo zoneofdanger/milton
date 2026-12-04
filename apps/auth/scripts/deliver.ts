@@ -5,14 +5,19 @@ import { loadEnvironment } from "../src/environment.ts";
 import { checkRuntimeRole } from "../src/roles.ts";
 import { deliverMail } from "../src/mail.ts";
 import { passLine } from "../src/mail-log.ts";
+import { refusal } from "../src/refusal.ts";
 
-if (process.argv[2] !== "--apply" || process.argv.length !== 3) {
+// No argument is the dry run; exactly --apply delivers. Anything else is
+// refused, so a mistyped job argument fails instead of passing as a dry run.
+if (process.argv.length === 2) {
   console.log(
     "Dry run: no database or mail operation. Explicit --apply requires auth runtime environment.",
   );
 } else {
   let pool: pg.Pool | undefined;
   try {
+    if (process.argv.length !== 3 || process.argv[2] !== "--apply")
+      throw refusal("APPLY_ARGS_REQUIRED", "explicit_delivery_apply_required");
     const config = readConfig(loadEnvironment());
     pool = new pg.Pool({
       ...databaseOptions(config.AUTH_DATABASE_URL),

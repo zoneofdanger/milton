@@ -1996,7 +1996,9 @@ describe("owner script refusals", () => {
         ? "auth_provision"
         : script === "maintain.ts"
           ? "auth_maintenance"
-          : "auth_migration";
+          : script === "deliver.ts"
+            ? "auth_mail_pass"
+            : "auth_migration";
     try {
       for (const [script, args] of [
         ["provision.ts", ["--apply", join(outDir, "app.json")]],
@@ -2017,12 +2019,14 @@ describe("owner script refusals", () => {
         );
         expect(tls.stderr).not.toContain("fixture.invalid");
       }
-      // An argument after the explicit ones is refused too. The URL names a
-      // closed loopback port, so a run past the check fails with ECONNREFUSED.
+      // An argument after the explicit ones is refused too. A run past the
+      // check fails with another code (the URL names a closed loopback port),
+      // or for the mail job (deliver.ts) is a dry run that exits 0.
       for (const [script, args] of [
         ["migrate.ts", ["up", "--apply", "--dry-run"]],
         ["maintain.ts", ["--apply", "--dry-run"]],
         ["provision.ts", ["--apply", join(outDir, "app.json"), "--dry-run"]],
+        ["deliver.ts", ["--apply", "--dry-run"]],
       ] as const) {
         const extra = run(script, [...args], "postgresql://o@127.0.0.1:9/x");
         expect([extra.exit, extra.stderr]).toEqual([

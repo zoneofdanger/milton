@@ -1,7 +1,8 @@
 /** Every refusal of the auth owner scripts (provision, maintain, migrate), of
- * the configuration and TLS checks they run, and of test-user's
- * createVerifiedUser. safeError prints the code and never the message, so a
- * message stays a fixed string; docs/accounts.md says what each code means. */
+ * the configuration and TLS checks they run, of deliver's argument check, and
+ * of test-user's createVerifiedUser. safeError prints the code and never the
+ * message, so a message stays a fixed string; docs/accounts.md says what each
+ * code means. */
 export const REFUSAL_CODES = [
   "APPLY_ARGS_REQUIRED",
   "OUTPUT_DIR_UNSAFE",

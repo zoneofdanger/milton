@@ -30,30 +30,31 @@ import cast from "../data/milton-demo.cast?url";
       <a href="/setup">Set up Milton in your AI →</a>
     </p>
   </div>
+  {/* Deferred so it doesn't hold up the first paint; the module script below
+       still runs after it, in document order, once the page is parsed. */}
+  <script is:inline defer src={playerScript}></script>
+  <script>
+    type Player = {
+      create(src: string, element: HTMLElement, options: object): unknown;
+    };
+    const element = document.getElementById("demo-player");
+    const player = (window as unknown as { AsciinemaPlayer?: Player })
+      .AsciinemaPlayer;
+    if (element?.dataset.cast && player)
+      player.create(element.dataset.cast, element, {
+        cols: 100,
+        rows: 30,
+        // The published speed and idle limit, docs/demo.md.
+        speed: 1.5,
+        idleTimeLimit: 1,
+        fit: "width",
+        theme: "asciinema",
+        preload: true,
+        // The first card, "# Day 1", until the viewer presses play.
+        poster: "npt:0:1",
+      });
+  </script>
 </SiteLayout>
-
-<script is:inline src={playerScript}></script>
-<script>
-  type Player = {
-    create(src: string, element: HTMLElement, options: object): unknown;
-  };
-  const element = document.getElementById("demo-player");
-  const player = (window as unknown as { AsciinemaPlayer?: Player })
-    .AsciinemaPlayer;
-  if (element?.dataset.cast && player)
-    player.create(element.dataset.cast, element, {
-      cols: 100,
-      rows: 30,
-      // The published speed and idle limit, docs/demo.md.
-      speed: 1.5,
-      idleTimeLimit: 1,
-      fit: "width",
-      theme: "asciinema",
-      preload: true,
-      // The first card, "# Day 1", until the viewer presses play.
-      poster: "npt:0:1",
-    });
-</script>
 
 <style>
   .demo {
@@ -70,6 +71,41 @@ import cast from "../data/milton-demo.cast?url";
   .player {
     border: 1px solid var(--hairline);
     box-shadow: var(--shadow-sheet);
+  }
+  /* Hold the player's box until it mounts, so the text below doesn't jump. The
+     player fits its 100x30 terminal to the width and adds a 32px control bar.
+     At its 15px measuring size the terminal is 100 character widths plus 22px
+     of border wide (Menlo: 924.5px) and 30 rows of 20px plus 22px tall (622px).
+     Other fonts differ slightly. Without JavaScript nothing is held. The hold
+     ends when the player adds its first element; whitespace doesn't count. */
+  @media (scripting: enabled) {
+    .player:not(:has(*)) {
+      box-sizing: content-box;
+      aspect-ratio: 924.5 / 622;
+      padding-bottom: 32px;
+    }
+  }
+  /* Keyboard focus. The player's stylesheet removes the terminal's outline, so the
+     site's focus ring (packages/theme/base.css) goes around the whole player. */
+  .player:has(:global(.ap-term-text:focus-visible)) {
+    outline: 3px solid var(--ink);
+    outline-offset: 4px;
+  }
+  /* The control bar fades out unless hovered; keep it shown while one of its
+     buttons has keyboard focus (not after a mouse click, so mouse use is as
+     before). The site's button rule would make each button 48px tall in the
+     32px bar and push its icon out of sight. Its ring takes the terminal's text
+     colour, since the site's ink doesn't show on the dark bar, and sits inside
+     the button, since the player clips anything below the bar. */
+  .player :global(.ap-control-bar:has(:focus-visible)) {
+    opacity: 1;
+  }
+  .player :global(.ap-control-bar button) {
+    min-height: 0;
+  }
+  .player :global(.ap-control-bar button:focus-visible) {
+    outline: 3px solid var(--term-color-foreground);
+    outline-offset: -3px;
   }
   /* Shown only on phones, where the 100-column terminal text is tiny. */
   .narrow-note {

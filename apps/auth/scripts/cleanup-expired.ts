@@ -2,13 +2,15 @@ import { refusal } from "../src/refusal.ts";
 
 // Expired auth rows, removed only by the owner maintenance job (maintain.ts).
 // milton_guard.cleanup_expired(n) (native 004, extended by 006) makes one
-// bounded pass: each of its ten steps removes at most n rows (sessions, access
-// tokens, refresh tokens, consents, verification, both rate tables and
-// bindings more than a day past expiry; pending mail past expiry or fenced;
-// mail receipts after 24 hours), and it returns their sum, not a count per
-// table. It returns 0 for the native steps at once when another transaction
-// holds its advisory lock, so each pass takes that lock first and a run that
-// finds it held stops and reports overlapped.
+// bounded pass of ten steps, each taking at most n rows. Nine delete them
+// (sessions, access tokens, refresh tokens, consents, verification, both rate
+// tables and bindings more than a day past expiry; mail receipts 24 hours
+// after they were created). One closes pending mail past expiry or fenced: it
+// moves the job to a terminal state and clears its payload, and the row goes
+// later as a receipt. It returns the sum of rows deleted and jobs closed, not
+// a count per table. It returns 0 for the native steps at once when another
+// transaction holds its advisory lock, so each pass takes that lock first and
+// a run that finds it held stops and reports overlapped.
 
 /** Rows per step per pass: the function's maximum (it refuses above 64). */
 export const CLEANUP_BATCH = 64;
@@ -39,6 +41,7 @@ type Query = (
 ) => Promise<{ rows: Record<string, unknown>[] }>;
 
 export type CleanupRun = {
+  /** The function's sums: rows deleted plus pending mail jobs closed. */
   removed: number;
   passes: number;
   elapsed_ms: number;

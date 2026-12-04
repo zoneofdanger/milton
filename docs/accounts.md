@@ -48,7 +48,8 @@ The app never handles passwords or native cookies.
 - Own form destinations and direct native URL-encoded browser form POST redirects
   (including logout confirmation) share an escaped fresh-document Continue navigation
   under strict same-origin form policy; direct GET, JSON/fetch and machine calls keep
-  native redirects. Finalized native, static and refusal responses use strict-origin
+  native redirects, except an authorization error bound for an app's own scheme (below).
+  Finalized native, static and refusal responses use strict-origin
   referrers (origin only, no paths, queries or proofs, suppressed on HTTPS downgrade), so
   same-origin form POSTs keep Origin while missing, null or foreign Origins stay refused.
   Responses keep their security headers and native cookies.
@@ -192,6 +193,23 @@ The app never handles passwords or native cookies.
   `cursor://anysphere.cursor-mcp/oauth/callback`, register, although RFC 8252 §8.4
   says to refuse them. Anyone could already register all of these by sending
   `application_type: "native"`.
+- Native sends an authorization error (a signed-out `prompt=none`, a bad scope, a missing
+  PKCE challenge, any other) to the client's redirect URI. Auth's wrapper lets it go only
+  to an https or loopback-http URI, byte for byte as native sends it; one bound for an
+  app's own scheme (`cursor:`, `ms-msdt:`, `tel:`, in any letter case, as a Location or
+  as the URL the form adapter would open) gets auth's "Please try again" page with status
+  400 instead, so a link to auth cannot launch a handler on the person's machine before
+  they have seen a Milton screen. A Deny on the consent screen still sends `access_denied`
+  to the app, and Allow still sends the code: the person chose on Milton's screen. A
+  `prompt=none` never yields a code: each new authorize needs its own consent, and
+  repeating an approved one is refused (400 `invalid_grant`).
+- Registration refuses (400 `invalid_redirect_uri`) a redirect URI whose query already
+  has an `error` key, which would read as an error even beside a code, or that holds a
+  character outside printable ASCII, which no Location header carries as written (native
+  would answer 500 or 503). An authorize naming such a URI, from a client registered
+  earlier or a document client (which skips registration), gets the "Please try again"
+  page, 400, before native runs. A document client whose own redirect URI has an `error`
+  key is not refused: after Allow or Deny its person sees that page, not a launch.
 - The consent screen offers Read only, and Read and write only when the AI's request
   includes `milton:write`. It preselects Read and write when that is offered, otherwise
   Read only; the person can still choose Read only. Read only reads memos as reports;

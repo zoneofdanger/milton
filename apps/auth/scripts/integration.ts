@@ -40,6 +40,7 @@ import {
 import { createProvider } from "../src/provider.ts";
 import { transport } from "../src/adapter.ts";
 import { AUTH_ORIGIN, ISSUER, safeError } from "../src/config.ts";
+import { APP_SCHEME_ERROR } from "../src/http.ts";
 
 const p = await disposable();
 const secret = () => randomBytes(32).toString("hex");
@@ -1430,6 +1431,235 @@ try {
   }
   group(
     "one authorize and one consent accept each admit once and bind at each ask; refusals and changed inputs refuse",
+  );
+  {
+    // An authorize error reaches the client's redirect URI only when it is
+    // https or http on loopback, byte for byte as native sends it. One bound
+    // for an app's own scheme is thrown (the app shows its error page; see the
+    // HTTP fixture), whatever the error, the scheme's case, or whether native
+    // answers with a Location or JSON. Deny and a code after Allow still go.
+    const clear = () =>
+      p.owner.query(
+        'delete from milton_auth."rateLimit"; delete from milton_guard.rate_bucket',
+      );
+    const nav = { accept: "text/html", "sec-fetch-mode": "navigate" };
+    const clients = new Map<string, string>();
+    for (const uri of [
+      "ms-msdt://host/x",
+      "Ms-Msdt://host/x",
+      "search-ms://host/x",
+      "itms-services://host/x",
+      "tel://x/y",
+      "smb://host/share",
+      "intent://host/x",
+      "cursor://anysphere.cursor-mcp/oauth/callback",
+      "com.example.app:/callback",
+      "http://127.0.0.1:33418/callback",
+      "https://assistant.example.invalid/callback",
+      "HTTPS://upper.example.invalid/callback",
+    ]) {
+      await clear();
+      const r = await call("/oauth2/register", {
+        client_name: "Fictional native assistant",
+        token_endpoint_auth_method: "none",
+        grant_types: ["authorization_code"],
+        redirect_uris: [uri],
+        ...(/^https:/i.test(uri) ? {} : { application_type: "native" }),
+      });
+      assert.equal(r.status, 201, uri);
+      clients.set(uri, ((await r.json()) as { client_id: string }).client_id);
+    }
+    const ask = (uri: string, change: Record<string, string> = {}) => {
+      const q = new URLSearchParams({
+        client_id: clients.get(uri)!,
+        redirect_uri: uri,
+        response_type: "code",
+        scope: "openid offline_access milton:read",
+        code_challenge: createHash("sha256")
+          .update("fictional verifier")
+          .digest("base64url"),
+        code_challenge_method: "S256",
+        state: "fictional-state",
+        resource: "https://mcp.meetmilton.com/mcp",
+      });
+      for (const [k, v] of Object.entries(change))
+        if (v) q.set(k, v);
+        else q.delete(k);
+      return "/oauth2/authorize?" + q.toString();
+    };
+    const iss =
+      "&state=fictional-state&iss=https%3A%2F%2Fauth.meetmilton.com%2Fapi%2Fauth";
+    // Each request shape, and the error native sends a web client for it.
+    const shapes: [Record<string, string>, string][] = [
+      [
+        { prompt: "none" },
+        "?error=login_required&error_description=authentication+required",
+      ],
+      [
+        { scope: "milton:admin" },
+        "?error=invalid_scope&error_description=The+following+scopes+are+invalid%3A+milton%3Aadmin",
+      ],
+      [
+        { response_type: "token" },
+        "#error=unsupported_response_type&error_description=response_type+must+be+one+of%3A+code",
+      ],
+      [
+        { code_challenge: "", code_challenge_method: "" },
+        "?error=invalid_request&error_description=pkce+is+required+for+public+clients",
+      ],
+      [
+        { resource: "https://other.example.invalid/mcp" },
+        "?error=invalid_target&error_description=requested+resource+https%3A%2F%2Fother.example.invalid%2Fmcp+is+not+configured",
+      ],
+      [
+        { prompt: "bogus" },
+        "?error=invalid_request&error_description=prompt%3A+unsupported+prompt+value%3A+bogus",
+      ],
+      [
+        { max_age: "abc" },
+        "?error=invalid_request&error_description=max_age%3A+max_age+must+be+a+non-negative+integer",
+      ],
+    ];
+    const refused = async (
+      path: string,
+      headers: Record<string, string> = nav,
+    ) => {
+      await clear();
+      await assert.rejects(call(path, undefined, headers), {
+        message: APP_SCHEME_ERROR,
+      });
+    };
+    const sent = async (
+      path: string,
+      headers: Record<string, string> = nav,
+    ) => {
+      await clear();
+      const r = await call(path, undefined, headers);
+      return (
+        r.headers.get("location") ?? ((await r.json()) as { url: string }).url
+      );
+    };
+    const jar = new Map(cookies),
+      jarHeader = cookie;
+    cookies.clear();
+    cookie = "";
+    // Signed out: a plain link, no Milton screen first.
+    for (const uri of clients.keys())
+      if (!/^https?:/i.test(uri)) await refused(ask(uri, { prompt: "none" }));
+    for (const [change, error] of shapes) {
+      await refused(ask("ms-msdt://host/x", change));
+      for (const uri of [
+        "http://127.0.0.1:33418/callback",
+        "https://assistant.example.invalid/callback",
+      ])
+        assert.equal(await sent(ask(uri, change)), uri + error + iss);
+    }
+    // The fragment keeps the registered scheme's case.
+    await refused(ask("Ms-Msdt://host/x", { response_type: "token" }));
+    assert.equal(
+      await sent(
+        ask("HTTPS://upper.example.invalid/callback", {
+          response_type: "token",
+        }),
+      ),
+      "HTTPS://upper.example.invalid/callback" + shapes[2]![1] + iss,
+    );
+    // Native answers a JSON caller with the url instead of a Location.
+    const json = { accept: "application/json" };
+    await refused(ask("ms-msdt://host/x", { prompt: "none" }), json);
+    assert.equal(
+      await sent(
+        ask("https://assistant.example.invalid/callback", { prompt: "none" }),
+        json,
+      ),
+      "https://assistant.example.invalid/callback" + shapes[0]![1] + iss,
+    );
+    // Registration refuses a redirect URI whose query already has an `error`
+    // key (read as the error it would carry) or with a character outside
+    // printable ASCII (no Location header carries it as written).
+    for (const uri of [
+      "ms-msdt://host/x?error=0",
+      "https://assistant.example.invalid/callback?state=s&error",
+      "http://127.0.0.1:33418/callback?%65rror=x",
+      "https://assistant.example.invalid/call\u0001back",
+      "ms-msdt://host/\u007fx",
+      "http://127.0.0.1:33418/call\tback",
+      "https://assistant.example.invalid/日本",
+    ]) {
+      await clear();
+      const r = await call("/oauth2/register", {
+        client_name: "Fictional native assistant",
+        token_endpoint_auth_method: "none",
+        grant_types: ["authorization_code"],
+        application_type: "native",
+        redirect_uris: ["ms-msdt://host/x", uri],
+      });
+      assert.equal(r.status, 400, JSON.stringify(uri));
+      assert.equal(
+        ((await r.json()) as { error: string }).error,
+        "invalid_redirect_uri",
+      );
+    }
+    // A client registered before that rule keeps its URI, and its own
+    // `error=access_denied` exempts nothing: only a Deny on consent is.
+    const earlier = "ms-msdt://host/x?error=access_denied";
+    clients.set(earlier, clients.get("search-ms://host/x")!);
+    await p.owner.query(
+      `update milton_auth."oauthClient" set "redirectUris"=$1 where "clientId"=$2`,
+      [JSON.stringify([earlier]), clients.get(earlier)],
+    );
+    await refused(ask(earlier, { prompt: "none" }));
+    for (const [k, v] of jar) cookies.set(k, v);
+    cookie = jarHeader;
+    // Signed in, no approval yet: prompt=none is consent_required.
+    await refused(
+      ask("cursor://anysphere.cursor-mcp/oauth/callback", { prompt: "none" }),
+    );
+    assert.equal(
+      await sent(ask("http://127.0.0.1:33418/callback", { prompt: "none" })),
+      "http://127.0.0.1:33418/callback?error=consent_required&error_description=End-User+consent+is+required" +
+        iss,
+    );
+    // The consent screen's Deny and Allow still answer the waiting app.
+    for (const accept of [false, true]) {
+      await clear();
+      const screen = new URL(
+        (
+          await call(
+            ask("ms-msdt://host/x", { state: `chose-${accept}` }),
+            undefined,
+            nav,
+          )
+        ).headers.get("location")!,
+        AUTH_ORIGIN,
+      );
+      assert.equal(screen.pathname, "/consent");
+      const chosen = await call(
+        "/oauth2/consent",
+        {
+          accept,
+          scope: "openid offline_access milton:read",
+          oauth_query: screen.searchParams.toString(),
+        },
+        nav,
+      );
+      assert.equal(chosen.status, 200);
+      const url = ((await chosen.json()) as { url: string }).url;
+      if (accept)
+        assert.match(
+          url,
+          /^ms-msdt:\/\/host\/x\?code=[^&]+&state=chose-true&iss=/,
+        );
+      else
+        assert.equal(
+          url,
+          "ms-msdt://host/x?error=access_denied&error_description=User+denied+access&state=chose-false&iss=https%3A%2F%2Fauth.meetmilton.com%2Fapi%2Fauth",
+        );
+    }
+    await clear();
+  }
+  group(
+    "an authorize error is sent to an https or loopback client as native sends it, never to an app's own scheme; Deny and Allow still answer the app",
   );
   const grants = await authorize(
     assistant,

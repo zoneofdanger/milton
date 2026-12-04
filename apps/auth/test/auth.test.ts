@@ -439,6 +439,47 @@ pg.Pool.prototype.end = function (...args) {
     ])
       expect(allowed(url)).toBe(false);
   });
+  test("an authorization error is never sent to an app's own scheme, in any letter case", async () => {
+    const { appSchemeError } = await import("../src/provider.ts");
+    // Each scheme in every mix of letter case (up to six letters), with an
+    // error in the query or the fragment, a code, or nothing.
+    const cased = (s: string, mask: number) =>
+      [...s].map((c, i) => ((mask >> i) & 1 ? c.toUpperCase() : c)).join("");
+    for (let mask = 0; mask < 64; mask++)
+      for (const [target, app] of [
+        ["https://assistant.example.invalid/callback", false],
+        ["http://127.0.0.1:33418/callback", false],
+        ["http://localhost:33418/callback", false],
+        ["http://[::1]:33418/callback", false],
+        ["ms-msdt://host/x", true],
+        ["search-ms://host/x", true],
+        ["itms-services://host/x", true],
+        ["cursor://anysphere.cursor-mcp/oauth/callback", true],
+        ["tel://x/y", true],
+        ["com.example.app:/callback", true],
+        ["http://192.0.2.1/callback", true],
+        ["http://127.0.0.2/callback", true],
+        ["http://127.0.0.1.evil.example/callback", true],
+        ["http://localhost.evil.example/callback", true],
+      ] as const) {
+        const scheme = target.slice(0, target.indexOf(":"));
+        const url = cased(scheme, mask) + target.slice(scheme.length);
+        for (const [suffix, error] of [
+          ["?error=login_required&state=s", "login_required"],
+          [
+            "#error=unsupported_response_type&state=s",
+            "unsupported_response_type",
+          ],
+          ["?code=fictional&state=s", undefined],
+          ["", undefined],
+        ] as const)
+          expect(appSchemeError(url + suffix)).toBe(app ? error : undefined);
+      }
+    // Milton's own pages are relative: on the auth origin, so on the web.
+    expect(appSchemeError("/consent?error=x")).toBeUndefined();
+    // A destination no parser reads is refused, not let through.
+    expect(appSchemeError("ms-msdt://[bad/x?error=a")).toBeDefined();
+  });
 });
 
 test("canonical auth HTTP boundary rejects alternate host, missing Origin, and deferred mutations", async () => {

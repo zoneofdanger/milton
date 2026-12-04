@@ -8,6 +8,7 @@ import { staticAssets } from "@milton/theme/assets";
 import type { AuthService } from "./provider.ts";
 import { AUTH_ORIGIN, ISSUER, logLine, safeError } from "./config.ts";
 import {
+  APP_SCHEME_ERROR,
   boundedBody,
   guardRequest,
   json,
@@ -536,6 +537,7 @@ export function createApp(
       "client_request",
       "unsafe_native_destination",
       "native_session_unavailable",
+      APP_SCHEME_ERROR,
     ].includes(error.message);
     if (!notMilton)
       logLine("auth_request", {
@@ -550,7 +552,10 @@ export function createApp(
         </p>
         <a href="/login">Sign in</a>
       </Page>,
-      503,
+      // An authorization error kept from an app's own scheme is the request's
+      // fault, not an outage: anyone can send that link, so it must not count
+      // toward auth's 5xx page.
+      error.message === APP_SCHEME_ERROR ? 400 : 503,
     );
   });
   app.notFound((c) =>

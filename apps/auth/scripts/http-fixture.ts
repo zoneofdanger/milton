@@ -904,6 +904,112 @@ export async function httpFixture(
         assert.equal(response.status, 503);
         assert(!(await response.text()).includes('http-equiv="refresh"'));
       }
+      // A signed-out link whose authorize error native would send to an
+      // app's own scheme gets the error page, 400, and no Location; a
+      // loopback client still gets native's redirect.
+      for (const uri of [
+        "ms-msdt://host/x",
+        "http://127.0.0.1:33418/callback",
+      ]) {
+        const registered = await auth.handler(
+          new Request(AUTH_ORIGIN + "/api/auth/oauth2/register", {
+            method: "POST",
+            headers: { "content-type": "application/json" },
+            body: JSON.stringify({
+              client_name: "Fictional native assistant",
+              token_endpoint_auth_method: "none",
+              grant_types: ["authorization_code"],
+              application_type: "native",
+              redirect_uris: [uri],
+            }),
+          }),
+          "127.0.0.1",
+        );
+        assert.equal(registered.status, 201);
+        const { client_id } = (await registered.json()) as {
+          client_id: string;
+        };
+        const response = await call(
+          "/api/auth/oauth2/authorize?" +
+            new URLSearchParams({
+              client_id,
+              redirect_uri: uri,
+              response_type: "code",
+              scope: "openid milton:read",
+              code_challenge: "fictional-challenge-fictional-challenge-0123",
+              code_challenge_method: "S256",
+              state: "fictional-state",
+              prompt: "none",
+            }).toString(),
+          undefined,
+          { accept: "text/html", "sec-fetch-mode": "navigate" },
+        );
+        if (uri.startsWith("http:")) {
+          assert.equal(response.status, 302);
+          assert(
+            response.headers.location?.startsWith(
+              uri + "?error=login_required&",
+            ),
+          );
+          continue;
+        }
+        assert.equal(response.status, 400);
+        assert.equal(response.headers.location, undefined);
+        assert(response.body.includes("<title>Please try again · Milton"));
+        assert(
+          response.body.includes(
+            "Milton could not complete this request. Start a new sign-in or request a fresh email link.",
+          ),
+        );
+        assert(!response.body.includes("ms-msdt"));
+        assert.equal(
+          response.headers["content-security-policy"],
+          SECURITY_HEADERS["content-security-policy"],
+        );
+      }
+      // A client registered before registration refused such URIs, its https
+      // URI holding a control character (native's Location then fails as a
+      // 500) or non-ASCII (a 503): the error page, 400, answers instead.
+      for (const uri of [
+        "https://assistant.example.invalid/call\u0001back",
+        "https://assistant.example.invalid/日本",
+      ]) {
+        const registered = await auth.handler(
+          new Request(AUTH_ORIGIN + "/api/auth/oauth2/register", {
+            method: "POST",
+            headers: { "content-type": "application/json" },
+            body: JSON.stringify({
+              client_name: "Fictional assistant",
+              token_endpoint_auth_method: "none",
+              grant_types: ["authorization_code"],
+              redirect_uris: ["https://assistant.example.invalid/callback"],
+            }),
+          }),
+          "127.0.0.1",
+        );
+        assert.equal(registered.status, 201);
+        const { client_id } = (await registered.json()) as {
+          client_id: string;
+        };
+        await buckets.owner.query(
+          `update milton_auth."oauthClient" set "redirectUris"=$1 where "clientId"=$2`,
+          [JSON.stringify([uri]), client_id],
+        );
+        const response = await call(
+          "/api/auth/oauth2/authorize?" +
+            new URLSearchParams({
+              client_id,
+              redirect_uri: uri,
+              response_type: "token",
+              state: "fictional-state",
+            }).toString(),
+          undefined,
+          { accept: "text/html", "sec-fetch-mode": "navigate" },
+        );
+        assert.equal(response.status, 400, JSON.stringify(uri));
+        assert.equal(response.headers.location, undefined);
+        assert(response.body.includes("<title>Please try again · Milton"));
+      }
       // Real native signed confirmation and session retirement, through the
       // compiled app and TLS listener; no controlled native authority here.
       const login = await call("/form/signin", {

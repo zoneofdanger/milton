@@ -12,7 +12,7 @@ import { checkRuntimeRole, retryStartupCheck } from "./roles.ts";
 let check: "environment" | "configuration" | "runtime_role" | "server" =
   "environment";
 let auth: ReturnType<typeof createProvider> | undefined;
-const refuse = (reason: typeof check, error: unknown) => {
+const refuse = (reason: typeof check | "listen", error: unknown) => {
   console.error(
     JSON.stringify({
       event: "unexpected_error",
@@ -44,9 +44,13 @@ try {
   server.headersTimeout = 10000;
   server.keepAliveTimeout = 5000;
   server.maxHeadersCount = 64;
-  server.on("error", (error) =>
-    console.error("auth_listener", safeError(error)),
-  );
+  // A port in use fails after serve returns, as an 'error' event: before this
+  // it was logged and the process lived on without listening. Once listening,
+  // a server error is logged and serving goes on, as before.
+  server.on("error", (error) => {
+    if (server.listening) console.error("auth_listener", safeError(error));
+    else refuse("listen", error);
+  });
   for (const signal of ["SIGTERM", "SIGINT"])
     process.once(signal, () => {
       server.close(() => {

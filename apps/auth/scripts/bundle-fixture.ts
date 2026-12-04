@@ -186,6 +186,8 @@ export async function bundleFixture(
       ]),
       "28P01",
     );
+    // The port the first bundle holds: refused once listening fails.
+    assert.equal(await refused({}, "listen"), "EADDRINUSE");
   } finally {
     child.kill("SIGTERM");
     if (child.exitCode === null)

@@ -2029,7 +2029,7 @@ test("refused tool calls record no usage; each admitted call records one row", a
     // byte order mark is dropped as before, and a valid character saves byte
     // for byte, even split across chunks.
     const text = new TextEncoder();
-    const post = (body: Uint8Array | ReadableStream<Uint8Array>) =>
+    const post = (body: BodyInit) =>
       handler(
         new Request(resource, {
           method: "POST",
@@ -2093,7 +2093,9 @@ test("refused tool calls record no usage; each admitted call records one row", a
       }),
       new Uint8Array([0xef, 0xbb, 0xbf, ...saveBytes([0x42])]),
     ])
-      expect(await (await post(body)).text()).toContain('\\"status\\":\\"saved');
+      expect(await (await post(body)).text()).toContain(
+        '\\"status\\":\\"saved',
+      );
     expect(
       (
         await local.db.query<{ final: string }>(

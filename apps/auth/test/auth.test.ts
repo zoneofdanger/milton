@@ -589,13 +589,17 @@ test("a mailed verification link shows a page and changes nothing; only its same
     encodeURIComponent(token) +
     "&callbackURL=" +
     encodeURIComponent("/ACCOUNT-LOCKED-call-555-0100-now");
-  // A mail scanner, a previewer and the person, with and without cookies,
-  // any number of times: the same page, and native is never asked.
+  // A mail scanner, a previewer and the person's browser, with and without
+  // cookies, any number of times: the same page, and native is never asked.
   for (const token of ["fictional.jwt.token", hostile])
     for (const headers of [
       {},
       { "user-agent": "Mozilla/5.0 (compatible; FictionalLinkScanner/1.0)" },
       { cookie: "__Secure-better-auth.session_token=fictional" },
+      {
+        accept: "text/html,application/xhtml+xml",
+        "sec-fetch-mode": "navigate",
+      },
     ] as Record<string, string>[])
       for (let n = 0; n < 5; n++) {
         const r = await app.request(link(token), { headers });
@@ -609,7 +613,8 @@ test("a mailed verification link shows a page and changes nothing; only its same
           '<form method="post" action="/form/verify-email">',
         );
         expect(html).not.toContain("ACCOUNT-LOCKED");
-        expect(html).not.toContain("<script>");
+        // Nothing on the page can press the button for a scanner.
+        expect(html).not.toMatch(/<script|\son\w+=|http-equiv="refresh"/i);
         if (token === hostile)
           expect(html).toContain(
             'name="token" value="&quot;&gt;&lt;script&gt;alert(1)&lt;/script&gt;&lt;a href=&#39;x&#39;&gt;&amp;amp;"',
@@ -626,7 +631,10 @@ test("a mailed verification link shows a page and changes nothing; only its same
     expect(html).not.toContain('name="token"');
   }
   expect(asked).toHaveLength(0);
-  const post = (headers: Record<string, string>) =>
+  const post = (
+    headers: Record<string, string>,
+    fields: Record<string, string> = {},
+  ) =>
     app.request(origin + "/form/verify-email", {
       method: "POST",
       headers: {
@@ -634,7 +642,10 @@ test("a mailed verification link shows a page and changes nothing; only its same
         cookie: "__Secure-better-auth.session_token=fictional",
         ...headers,
       },
-      body: new URLSearchParams({ token: "fictional.jwt.token" }).toString(),
+      body: new URLSearchParams({
+        token: "fictional.jwt.token",
+        ...fields,
+      }).toString(),
     });
   // Another site, a null or a missing Origin is refused as every form is.
   for (const headers of [
@@ -648,8 +659,9 @@ test("a mailed verification link shows a page and changes nothing; only its same
   }
   expect(asked).toHaveLength(0);
   // The page's own POST asks native's verification once, with the token and
-  // the server's destination only, and continues where native sends it.
-  const r = await post({ origin });
+  // the server's destination only (never one the form names), and continues
+  // where native sends it.
+  const r = await post({ origin }, { callbackURL: "https://evil.example/" });
   expect(r.status).toBe(200);
   expect(await r.text()).toContain(
     '<a href="https://auth.meetmilton.com/security">Continue</a>',

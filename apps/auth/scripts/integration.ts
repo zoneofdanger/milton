@@ -791,6 +791,7 @@ try {
     {},
     { "user-agent": "Mozilla/5.0 (compatible; FictionalLinkScanner/1.0)" },
     { cookie: "__Secure-better-auth.session_token=fictional" },
+    { accept: "text/html,application/xhtml+xml", "sec-fetch-mode": "navigate" },
   ] as Record<string, string>[])
     for (let n = 0; n < 5; n++) {
       assert.equal(await follow(mail[0]!.url, headers), tokenOf(mail[0]!.url));

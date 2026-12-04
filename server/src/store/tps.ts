@@ -140,12 +140,18 @@ const memo = (row: MemoRow): TpsMemo => {
 
 /** Text Markdown shows literally: a fenced block whose fence is longer than
  * any run of tildes inside it, so no heading, list, quote or inline HTML can
- * come from it. */
+ * come from it. Its line endings are written as \n, so a final lone \r
+ * cannot join the fence's own line ending. */
 const fenced = (text: string) => {
   const runs = text.match(/~+/g) ?? [];
   const fence = "~".repeat(Math.max(3, ...runs.map((r) => r.length + 1)));
-  return `${fence}text\n${text}\n${fence}`;
+  return `${fence}text\n${text.replace(/\r\n?/g, "\n")}\n${fence}`;
 };
+/** One line Markdown shows literally inside a heading: CommonMark reads a
+ * backslash-escaped ASCII punctuation character as itself, and only those
+ * characters start inline structure. The text is one line by its column's
+ * check. */
+const escaped = (line: string) => line.replace(/[!-/:-@[-`{-~]/g, "\\$&");
 
 export function tpsStore(db: StoreDatabase, userId: string) {
   /** One change in one transaction under the account lock. */
@@ -244,11 +250,6 @@ export function tpsStore(db: StoreDatabase, userId: string) {
           FROM memos m LEFT JOIN memo_kinds k ON k.user_id=m.user_id AND k.id=m.kind_id
           WHERE m.user_id=${userId}) AS memos`);
       if (!row!.open) throw accountUnavailable();
-      const quote = (text: string) =>
-        text
-          .split("\n")
-          .map((l) => (l === "" ? ">" : `> ${l}`))
-          .join("\n");
       // A memo's tweaks: every stored row as changeLine prints it, without
       // the report's filters or budget, or why there are none to list.
       const tweaks = (m: NonNullable<typeof row>["memos"][number]) => {
@@ -271,7 +272,7 @@ export function tpsStore(db: StoreDatabase, userId: string) {
         for (const m of mine) {
           const listed = tweaks(m);
           parts.push(
-            `### ${[m.kind, m.at].filter(Boolean).join(" · ")}\n${m.summary}${m.request !== null ? `\nAsked:\n${fenced(m.request)}` : ""}\n\n${quote(m.final)}${listed ? `\n\n${listed}` : ""}`,
+            `### ${[m.kind && escaped(m.kind), m.at].filter(Boolean).join(" · ")}\n${fenced(m.summary)}${m.request !== null ? `\nAsked:\n${fenced(m.request)}` : ""}\n\n${fenced(m.final)}${listed ? `\n\n${listed}` : ""}`,
           );
         }
       }

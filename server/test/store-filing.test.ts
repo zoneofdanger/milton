@@ -660,7 +660,7 @@ test("the TPS read lists each memo with its tweaks and no retired data; TPS.md l
       "Thanks for reaching out.",
       "My own words.",
     ];
-    const positions = finals.map((f) => md.indexOf(`> ${f}`));
+    const positions = finals.map((f) => md.indexOf(`~~~text\n${f}`));
     expect(positions.every((i, n) => i > (positions[n - 1] ?? 0))).toBe(true);
     expect(md).toContain("Changes were not recorded for this memo.");
     expect(md).toContain("No changes were listed.");
@@ -689,6 +689,110 @@ test("the TPS read lists each memo with its tweaks and no retired data; TPS.md l
     expect(notes).toContain("\n- No warm-up opener\n");
     expect(notes).toContain("\n- # not a heading either\n");
     expect(md).not.toMatch(/served \d|needed again|\d memos?\)/);
+  } finally {
+    await local.dispose();
+  }
+});
+
+test("TPS.md shows every memo's kind, summary, request, final and tweaks as literal text, whatever Markdown they hold", async () => {
+  const local = await localStore();
+  try {
+    await seedUsers(local.pg, "u");
+    const store = fixtureStore(local.db, "u");
+    const tps = tpsStore(local.db, "u");
+    // Hostile prefixes and payloads, crossed over every field; a kind or
+    // summary is one line, and a request's only line ending is \n.
+    const payloads = [
+      "<!-- ",
+      "--> ",
+      "<img src=x> ",
+      "# ",
+      "1. ",
+      "- ",
+      "> ",
+      "~~~",
+      "```",
+      "[a](b) ",
+      "*x* ",
+      "&amp; \\",
+      "\r",
+      "\r\n",
+      "\n~~~~~~~~~~~~\n",
+    ];
+    const lineEnding = /[\r\n]/;
+    const kinds: string[] = [];
+    for (const [i, p] of payloads.entries()) {
+      const one = lineEnding.test(p) ? "~~~ " : p;
+      const kind = `${one}kind ${i} ${one}`.trim();
+      const summary = `${one}summary ${one}${i}`.trim();
+      const outcome = await store.saveMemo(
+        memoSave({
+          first_draft: `${p}Hello Sam, draft ${i}${p}end`,
+          final: `${p}Hi Sam,${p}# Heading ${i}${p}<!-- x${p}`,
+          mode: "draft",
+          request: `Fictional ask ${i}${p.replace(/\r\n?/g, "\n")}more`,
+          new_kind: kind,
+          context: { ...memoSave().memo!.context, summary },
+        }),
+      );
+      expect(outcome.status).toBe("saved");
+      kinds.push(kind);
+    }
+    const md = await tps.exportTps();
+    // CommonMark's lines and fences: a line ends at \n, \r\n or a lone \r;
+    // a ~~~ fence closes only on a line of at least as many tildes.
+    const lines = md.split(/\r\n|\r|\n/);
+    const blocks: string[] = [];
+    const outside: string[] = [];
+    for (let n = 0; n < lines.length; n++) {
+      const open = /^(~{3,})text$/.exec(lines[n]!);
+      if (!open) {
+        outside.push(lines[n]!);
+        continue;
+      }
+      const body: string[] = [];
+      while (
+        ++n < lines.length &&
+        !new RegExp(`^ {0,3}~{${open[1]!.length},}[ \\t]*$`).test(lines[n]!)
+      )
+        body.push(lines[n]!);
+      expect(n).toBeLessThan(lines.length);
+      blocks.push(body.join("\n"));
+    }
+    // Outside fences there is only the export's own text and each heading.
+    const punctuation = /[!-/:-@[-`{-~]/;
+    const unescape = (s: string) => s.replace(/\\([!-/:-@[-`{-~])/g, "$1");
+    const headings: string[] = [];
+    for (const line of outside) {
+      const heading = /^### (.*) · \d{4}-\d\d-\d\d$/.exec(line);
+      if (heading) {
+        // Every ASCII punctuation character in a kind is backslash-escaped,
+        // so CommonMark reads none of it as structure.
+        const kind = heading[1]!;
+        expect(
+          kind.replace(/\\[!-/:-@[-`{-~]/g, "").match(punctuation),
+        ).toBeNull();
+        headings.push(unescape(kind));
+        continue;
+      }
+      expect(["", "# TPS report", "## Email", "Asked:", "Tweaks:"]).toContain(
+        line,
+      );
+    }
+    expect(headings.sort()).toEqual(kinds.sort());
+    // Each stored text is one fence's whole content, its line endings as
+    // line breaks.
+    const shown = (text: string) => text.replace(/\r\n?/g, "\n");
+    for (const m of (await tps.read()).memos) {
+      const full = (await tps.readMemo(m.id))!;
+      const tweaks = full.changes
+        .map((c) => changeLine(c) + (c.truncated ? " … [shortened]" : ""))
+        .join("\n");
+      expect(full.changes.length).toBeGreaterThan(0);
+      for (const text of [full.summary, full.request!, full.final, tweaks])
+        expect(blocks).toContain(shown(text));
+    }
+    expect(blocks).toHaveLength(payloads.length * 4);
   } finally {
     await local.dispose();
   }
@@ -2502,7 +2606,7 @@ test("TPS.md holds every memo, past the page's 200, in order, word for word", as
         .concat(
           Array.from({ length: count }, (_, k) => count - 1 - k).map(
             (i) =>
-              `### ${day(i)}\nfictional note ${i}\n\n> Fictional final ${i}.`,
+              `### ${day(i)}\n~~~text\nfictional note ${i}\n~~~\n\n~~~text\nFictional final ${i}.\n~~~`,
           ),
         )
         .join("\n\n") + "\n";

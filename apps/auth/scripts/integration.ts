@@ -1419,6 +1419,37 @@ try {
     const operations: string[] = [];
     const disconnected = await connect("userinfo-disconnect@example.com");
     await answered(disconnected.tokens, disconnected.subject);
+    // A JWT whose signature fails gets the same refusal, byte for byte,
+    // whether or not its unverified claims name a live binding.
+    {
+      const [head, , signature] = disconnected.tokens[1]!.split(".");
+      const live = decodeJwt(disconnected.tokens[1]!);
+      const forged = (claims: Record<string, unknown>) =>
+        [
+          head,
+          Buffer.from(JSON.stringify(claims)).toString("base64url"),
+          "A".repeat(signature!.length),
+        ].join(".");
+      const raw = async (t: string) => {
+        const r = await call("/oauth2/userinfo", undefined, {
+          authorization: "Bearer " + t,
+        });
+        return [r.status, r.headers.get("www-authenticate"), await r.text()];
+      };
+      const unknown = await raw(
+        forged({ ...live, miltonBinding: "fictional-unknown-binding" }),
+      );
+      assert.deepEqual(unknown, [
+        401,
+        'Bearer error="invalid_token"',
+        '{"error":"invalid_token"}',
+      ]);
+      assert.deepEqual(
+        await raw(forged(live)),
+        unknown,
+        "a forged token naming a live binding gets the same refusal",
+      );
+    }
     for (const c of clients) {
       operations.push(randomUUID());
       await appPool.query(

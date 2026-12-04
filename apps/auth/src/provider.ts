@@ -899,6 +899,17 @@ export function createProvider(
             request.headers.get("authorization") ?? undefined,
           )?.token || undefined
         : undefined;
+    // RFC 6750 §3: a refused bearer gets its challenge; a request with no
+    // credentials gets a bare one. Every UserInfo 401 is this one answer,
+    // whether the binding check or native refused the token.
+    const refusedToken = () => {
+      const refused = json({ error: "invalid_token" }, 401);
+      refused.headers.set(
+        "www-authenticate",
+        bearer ? 'Bearer error="invalid_token"' : "Bearer",
+      );
+      return refused;
+    };
     // [key, window seconds, max], taken only once the gate admits.
     const account: [string, number, number][] =
       typeof body.email === "string"
@@ -965,16 +976,8 @@ export function createProvider(
       if (
         path === "/oauth2/userinfo" &&
         !(await liveBinding(bearer, bearer ? stored(bearer) : ""))
-      ) {
-        // RFC 6750 §3: a refused bearer gets its challenge; a request with
-        // no credentials gets a bare one.
-        const refused = json({ error: "invalid_token" }, 401);
-        refused.headers.set(
-          "www-authenticate",
-          bearer ? 'Bearer error="invalid_token"' : "Bearer",
-        );
-        return refused;
-      }
+      )
+        return refusedToken();
       const headers = new Headers(request.headers);
       for (const k of [
         "forwarded",
@@ -1078,6 +1081,12 @@ export function createProvider(
           });
         return response;
       });
+      // Native's own refusal (a bad signature, an expired token) is answered
+      // as the binding check's is, so every refused token gets one answer.
+      if (path === "/oauth2/userinfo" && response.status === 401) {
+        await response.body?.cancel();
+        return refusedToken();
+      }
       if (path.startsWith("/.well-known/") && response.ok) {
         const metadata = (await response.json()) as Record<string, unknown>;
         metadata.token_endpoint_auth_methods_supported = [

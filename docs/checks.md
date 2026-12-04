@@ -68,14 +68,21 @@ CI that fails.
 
 ## Copy drift
 
+- Copy served to AIs, which both checks below read, is `/agents.md` and `/llms.txt`
+  (the site's `src/pages/*.ts` routes), the connect commands
+  (`apps/site/src/data/connect.ts`) and the setup prompt
+  (`packages/theme/setup-prompt.ts`).
 - The retired-words check fails, listing file:line, when the site, the consent screen,
-  the app's pages, README, TODO or AGENTS say a word memos replaced (`list_reports`,
-  exact edits, instruction cards, writing rules, samples) or "assistant"; identifiers
-  and keys pass, and lines between `retired-words: off` and `retired-words: on` markers
-  are historical and skipped. `docs/` is not scanned.
-- The shared-facts check fails when README lacks the standing line or a site page or app
-  page, or the demo clip's committed cast, states another trial length or price than
-  `packages/theme/facts.ts` ([setup](setup.md), [demo](demo.md)).
+  the app's pages, copy served to AIs, README, TODO or AGENTS say a word memos replaced
+  (`list_reports`, exact edits, instruction cards, writing rules, samples) or
+  "assistant"; identifiers and keys pass, and lines between `retired-words: off` and
+  `retired-words: on` markers are historical and skipped. `docs/` is not scanned.
+- The shared-facts check fails when README lacks the standing line or a site page, app
+  page, copy served to AIs or the demo clip's committed cast states another trial length
+  or price than `packages/theme/facts.ts` ([setup](setup.md), [demo](demo.md)). It
+  reads trial lengths written as "30-day … trial", "free for 30 days", "first 30 days
+  are free", "the 30 days" and "30 days free", and prices written as "$5.01"; a number
+  filled in from `facts.ts` is not a claim.
 - The privacy check fails when the privacy page claims legacy data is never served or
   drops its disclosure that an exact resend of a pre-release save returns that stored
   receipt, marked as a past receipt ([saves](saves.md#receipts)).

@@ -504,6 +504,11 @@ test("a refused password form stays on its page, keeping email and reset token, 
   // A refusal about one input describes and invalidates that input only; the
   // others carry neither. Sign-in's is about both and never says which.
   const described = (html: string) => html.match(/aria-describedby="[^"]*"/g);
+  // Every id a description names is on the page exactly once.
+  const resolved = (html: string) =>
+    (described(html) ?? [])
+      .flatMap((a) => a.slice(18, -1).split(" "))
+      .every((id) => html.split(`id="${id}"`).length - 1 === 1);
   const newPassword =
     'type="password" autocomplete="new-password" required="" minlength="8" maxlength="256" aria-describedby="refusal password-policy" aria-invalid="true"';
   expect(signup).toContain(`name="password" ${newPassword}`);
@@ -548,6 +553,8 @@ test("a refused password form stays on its page, keeping email and reset token, 
   });
   expect(described(security)).toEqual(['aria-describedby="password-policy"']);
   expect(security).not.toContain("aria-invalid");
+  for (const html of [signup, signin, reset, weak, security])
+    expect(resolved(html)).toBe(true);
   // The security page's Milton link opens a page the app serves.
   expect(security).toContain(
     '<a href="https://app.meetmilton.com/assistants">Milton</a>',

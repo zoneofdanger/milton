@@ -1221,6 +1221,8 @@ test("the mail step's limits are one check, shared by the request guard", async 
   expect(mailRecipientFits("")).toBe(false);
   expect(mailRecipientFits(address(320))).toBe(true);
   expect(mailRecipientFits(address(321))).toBe(false);
+  // Native stores the address lowercased, and İ lowercases to two units.
+  expect(mailRecipientFits("İ".repeat(200) + "@example.com")).toBe(false);
   // Measured as the message carries the link: parsed, so `'` is `%27`.
   const link = (n: number, fill = "a") =>
     "https://auth.meetmilton.com/api/auth/verify-email?token=" + fill.repeat(n);
@@ -1243,6 +1245,18 @@ test("the mail step's limits are one check, shared by the request guard", async 
   let n = 2600;
   while (await verificationLinkFits(callback(n + 1), "a@example.com")) n++;
   expect(await verificationLinkFits(callback(n))).toBe(false);
+  // With no address yet, the longest token any address the mail step takes
+  // can give: a callback that fits then fits every such address.
+  let m = 1000;
+  while (await verificationLinkFits(callback(m + 1))) m++;
+  for (const unit of ["e", "é", "字", "😀", "i̇", "\u0001", "\ud800"]) {
+    const units = 320 - 12;
+    const local = unit.repeat(Math.floor(units / unit.length));
+    expect([
+      unit,
+      await verificationLinkFits(callback(m), local + "@example.com"),
+    ]).toEqual([unit, true]);
+  }
 });
 
 test("form fields refuse an escape that is not UTF-8 and keep a stray % literal", async () => {

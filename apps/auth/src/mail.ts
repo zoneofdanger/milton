@@ -34,10 +34,24 @@ export type NativeMail = {
 // link short enough for every mail client to keep whole.
 const RECIPIENT_MAX = 320;
 const LINK_MAX = 8192;
-/** Whether the mail step takes this recipient. */
+/** Whether the mail step takes this recipient. Native stores an address
+ * lowercased, which can lengthen it (İ becomes i and a combining dot), and
+ * the mail step measures what native stored, so both forms must fit. */
 export function mailRecipientFits(to: string): boolean {
-  return to.length > 0 && to.length <= RECIPIENT_MAX;
+  return (
+    to.length > 0 &&
+    to.length <= RECIPIENT_MAX &&
+    to.toLowerCase().length <= RECIPIENT_MAX
+  );
 }
+// The address whose token is longest among those the mail step takes. A
+// token carries the address as JSON, in UTF-8: at most 3 bytes for one UTF-16
+// unit of any character (4 for an astral pair of 2), but 6 for a control
+// character or an unpaired surrogate, which JSON writes as \u0001. The mail
+// step takes at most RECIPIENT_MAX units of the stored, lowercased address,
+// and lowercasing again changes nothing, so no address it takes gives a
+// longer token than this one.
+const LONGEST_TOKEN_ADDRESS = "\u0001".repeat(RECIPIENT_MAX);
 /** Whether the mail step takes this link, measured as the message carries
  * it: parsed as a URL, which percent-encodes what native left bare. */
 export function mailLinkFits(link: string): boolean {
@@ -49,11 +63,11 @@ export function mailLinkFits(link: string): boolean {
  * be verified. The link is built as native builds it (its own token
  * function, an id as long as native's 32, the callback encoded the same way)
  * and measured by the mail step's own check. `email` is the address it would
- * go to, or the longest one the mail step takes when the address is not yet
- * known (a social sign-in, whose provider names it later). */
+ * go to, or, when the address is not yet known (a social sign-in, whose
+ * provider names it later), the one with the longest token. */
 export async function verificationLinkFits(
   callbackURL: string,
-  email = "x".repeat(RECIPIENT_MAX - "@example.com".length) + "@example.com",
+  email = LONGEST_TOKEN_ADDRESS,
 ): Promise<boolean> {
   const token = await createEmailVerificationToken(
     "x".repeat(32),

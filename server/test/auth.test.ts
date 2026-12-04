@@ -2529,6 +2529,7 @@ test("authenticated admission requires verified provider IDs, converges and pres
       { ...payload, issuer: "https://other.example/api/auth" },
       { ...payload, verifiedIdentities: undefined },
       { ...payload, verifiedIdentities: [{ provider: "google", subject: "" }] },
+      { ...payload, unexpected: true },
     ])
       expect((await post(body)).status).toBe(400);
     expect((await post(payload, "incorrect")).status).toBe(401);

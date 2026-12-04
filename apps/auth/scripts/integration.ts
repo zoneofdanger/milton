@@ -44,6 +44,7 @@ const admissions: Record<string, unknown>[] = [];
 // The app's answer to each admission; a test sets 503 to refuse one, and
 // onAdmit runs inside the admitting request.
 let admitStatus = 204;
+let preserveStatus = 204;
 let onAdmit: ((subject: string) => void) | undefined;
 const mail: { to: string; url: string; kind: "reset" | "verify" }[] = [];
 // No real DNS: no-mail.example stands for a domain that takes no mail.
@@ -58,7 +59,7 @@ const boundaries = {
       String(input) ===
       config.AUTH_ADMISSION_URL + "/internal/auth/preserve-eligibility"
     )
-      return new Response(null, { status: 204 });
+      return new Response(null, { status: preserveStatus });
     if (String(input) === config.AUTH_ADMISSION_URL + "/internal/auth/admit") {
       const admission = JSON.parse(String(init?.body)) as Record<
         string,
@@ -780,6 +781,93 @@ try {
   assert.equal(renewed.i, originalFence.i);
   assert.equal(renewed.g, originalFence.g);
   assert.equal(renewed.rolling, true);
+  {
+    // An account holds at most 64 sessions: the 65th sign-in is refused.
+    const c = await p.owner.connect();
+    try {
+      await c.query("begin");
+      await c.query("select set_config('credential.locked',$1,true)", [
+        session.user.id,
+      ]);
+      await c.query(
+        `insert into milton_auth.session(id,"userId",token,"expiresAt","createdAt","updatedAt","miltonIdentityIncarnation","miltonSecurityGeneration")
+         select 'fictional-filler-'||n,u.id,md5(random()::text||n),now()+interval '1 hour',now(),now(),u."miltonIdentityIncarnation",u."miltonSecurityGeneration"
+         from generate_series(1,63) n cross join milton_auth."user" u where u.id=$1`,
+        [session.user.id],
+      );
+      await c.query("commit");
+    } finally {
+      c.release();
+    }
+    // From its own address, so the sign-in bucket the suite uses is untouched.
+    const refused = await service.handler(
+      new Request(ISSUER + "/sign-in/email", {
+        method: "POST",
+        headers: {
+          origin: AUTH_ORIGIN,
+          "content-type": "application/json",
+        },
+        body: JSON.stringify({ email, password }),
+      }),
+      "198.51.100.64",
+    );
+    assert.notEqual(refused.status, 200, "a 65th session");
+    const count = async () =>
+      (
+        await p.owner.query(
+          'select count(*)::int as n from milton_auth.session where "userId"=$1',
+          [session.user.id],
+        )
+      ).rows[0].n;
+    assert.equal(await count(), 64);
+    await p.owner.query(
+      "delete from milton_auth.session where id like 'fictional-filler-%'",
+    );
+    assert.equal(await count(), 1);
+  }
+  {
+    // One address takes at most 10 attempts a minute, however many networks
+    // ask: the 11th, from an eleventh network, is refused.
+    const guessed: number[] = [];
+    for (let n = 1; n <= 11; n++)
+      guessed.push(
+        (
+          await service.handler(
+            new Request(ISSUER + "/sign-in/email", {
+              method: "POST",
+              headers: {
+                origin: AUTH_ORIGIN,
+                "content-type": "application/json",
+              },
+              body: JSON.stringify({
+                email: "fictional-guessed@example.com",
+                password: "A fictional wrong password " + n,
+              }),
+            }),
+            "203.0.113." + n,
+          )
+        ).status,
+      );
+    assert(guessed.slice(0, 10).every((s) => s !== 429));
+    assert.equal(guessed[10], 429);
+  }
+  {
+    // A signed-in, verified person asking to resend to their own address gets
+    // the generic answer, not native's "already verified".
+    const resent = await service.handler(
+      new Request(ISSUER + "/send-verification-email", {
+        method: "POST",
+        headers: {
+          origin: AUTH_ORIGIN,
+          "content-type": "application/json",
+          cookie,
+        },
+        body: JSON.stringify({ email }),
+      }),
+      "198.51.100.65",
+    );
+    assert.equal(resent.status, 200);
+  }
 
   group(
     "native signup/verification GET without login and verified password signin",
@@ -956,6 +1044,21 @@ try {
     )
   ).rows[0];
   assert(relinked);
+  // The app keeps the identity's trial history before native removes it; if
+  // it cannot, the unlink waits and the link stays.
+  preserveStatus = 503;
+  const unpreserved = await call("/unlink-account", { accountId: relinked.id });
+  preserveStatus = 204;
+  assert.equal(unpreserved.status, 503);
+  assert.equal(
+    (
+      await authPool.query(
+        `select count(*)::int as n from milton_auth.account where id=$1`,
+        [relinked.id],
+      )
+    ).rows[0].n,
+    1,
+  );
   assert.equal(
     (await call("/unlink-account", { accountId: relinked.id })).status,
     200,
@@ -1217,6 +1320,128 @@ try {
       ],
     );
   assert((await status()).rows[0].binding);
+  {
+    // An approval yields one code: a second code row naming the consumed
+    // binding is refused by code_gate, however it is written.
+    const origin = (
+      await p.owner.query(
+        "select origin_session from milton_guard.authorization_binding where reference=$1",
+        [claims.miltonBinding],
+      )
+    ).rows[0].origin_session;
+    await assert.rejects(
+      authPool.query(
+        `insert into milton_auth.verification(id,identifier,value,"expiresAt","createdAt","updatedAt") values($1,$1,$2,now()+interval '10 minutes',now(),now())`,
+        [
+          "fictional-second-code",
+          JSON.stringify({
+            type: "authorization_code",
+            userId: claims.sub,
+            sessionId: origin,
+            referenceId: claims.miltonBinding,
+            query: {
+              client_id: assistant.client_id,
+              scope: "openid milton:read",
+            },
+            resource: ["https://mcp.meetmilton.com/mcp"],
+          }),
+        ],
+      ),
+      { code: "23514" },
+      "a second code for a consumed approval",
+    );
+  }
+  {
+    // A code lasts 10 minutes: one issued 11 minutes ago is refused.
+    const verifier = secret();
+    const q = new URLSearchParams({
+      client_id: assistant.client_id,
+      redirect_uri: "https://assistant.example.invalid/callback",
+      response_type: "code",
+      scope: "openid milton:read",
+      resource: "https://mcp.meetmilton.com/mcp",
+      code_challenge: createHash("sha256").update(verifier).digest("base64url"),
+      code_challenge_method: "S256",
+      state: secret(),
+    });
+    const asked = await call("/oauth2/authorize?" + q.toString());
+    const consent = new URL(
+      asked.headers.get("location") ??
+        ((await asked.json()) as { url: string }).url,
+      AUTH_ORIGIN,
+    );
+    const chosen = await call("/oauth2/consent", {
+      accept: true,
+      scope: "openid milton:read",
+      oauth_query: consent.searchParams.toString(),
+    });
+    const code = new URL(
+      ((await chosen.json()) as { url: string }).url,
+    ).searchParams.get("code");
+    assert(code);
+    // Only this flow's code, found by its state.
+    const backdated = await p.owner.query(
+      `update milton_auth.verification set "expiresAt"="expiresAt"-interval '11 minutes' where (case when value like '{%' then value::jsonb else '{}'::jsonb end)->'query'->>'state'=$1`,
+      [q.get("state")],
+    );
+    assert.equal(backdated.rowCount, 1);
+    const late = await service.handler(
+      new Request(ISSUER + "/oauth2/token", {
+        method: "POST",
+        headers: { "content-type": "application/x-www-form-urlencoded" },
+        body: new URLSearchParams({
+          grant_type: "authorization_code",
+          code,
+          code_verifier: verifier,
+          redirect_uri: q.get("redirect_uri")!,
+          resource: "https://mcp.meetmilton.com/mcp",
+          client_id: assistant.client_id,
+          client_secret: assistant.client_secret,
+        }),
+      }),
+      TEST_PEER,
+    );
+    assert.equal(late.status, 400);
+  }
+  {
+    // Revoking a refresh token retires its approval at once, so its JWT
+    // access tokens stop working before they expire.
+    const revoking = await authorize(
+      assistant,
+      "openid offline_access milton:read",
+      "https://mcp.meetmilton.com/mcp",
+    );
+    const { miltonBinding } = decodeJwt(revoking.access_token);
+    const live = async () =>
+      (
+        await mcpPool.query(
+          "select milton_guard.binding_status($1,$2,$3,$4,$5) as binding",
+          [
+            miltonBinding,
+            claims.sub,
+            assistant.client_id,
+            ["milton:read"],
+            ["https://mcp.meetmilton.com/mcp"],
+          ],
+        )
+      ).rows[0].binding;
+    assert(await live());
+    const revoked = await service.handler(
+      new Request(ISSUER + "/oauth2/revoke", {
+        method: "POST",
+        headers: { "content-type": "application/x-www-form-urlencoded" },
+        body: new URLSearchParams({
+          token: revoking.refresh_token!,
+          token_type_hint: "refresh_token",
+          client_id: assistant.client_id,
+          client_secret: assistant.client_secret,
+        }),
+      }),
+      TEST_PEER,
+    );
+    assert.equal(revoked.status, 200);
+    assert.equal(await live(), null, "the approval after its refresh revoke");
+  }
   const appGrant = await authorize(
     {
       client_id: client.AUTH_APP_CLIENT_ID,
@@ -1254,6 +1479,33 @@ try {
     ).rows[0].active,
     true,
   );
+  {
+    // The app session lives only while its native session does.
+    const expire = (at: string) =>
+      p.owner.query(
+        `update milton_auth.session set "expiresAt"=${at} where id=$1`,
+        [identity.payload.sid],
+      );
+    await expire("now()-interval '1 second'");
+    assert.equal(
+      (
+        await appPool.query(
+          "select milton_guard.app_status($1,$2,$3,$4,$5,$6) as active",
+          [
+            identity.payload.miltonBinding,
+            identity.payload.sub,
+            client.AUTH_APP_CLIENT_ID,
+            identity.payload.sid,
+            identity.payload.miltonIdentityIncarnation,
+            identity.payload.miltonSecurityGeneration,
+          ],
+        )
+      ).rows[0].active,
+      false,
+      "the app session after its native session expired",
+    );
+    await expire("now()+interval '1 day'");
+  }
   await call("/sign-out", {});
   await token({
     grant_type: "refresh_token",
@@ -1458,12 +1710,42 @@ try {
       { disconnect: refused, deletion: refused },
       "UserInfo refuses with no claims once the binding is revoked",
     );
+    // The begun deletion advanced the generation, so the browser session it
+    // left behind is stale and native no longer answers with it.
+    assert.notEqual(
+      (await call("/get-session")).status,
+      200,
+      "the session a deletion left behind",
+    );
+    // Nor can the person sign in again while the deletion is under way.
+    const sessions = async () =>
+      (
+        await p.owner.query(
+          'select count(*)::int as n from milton_auth.session where "userId"=$1',
+          [deleting.subject],
+        )
+      ).rows[0].n;
+    const before = await sessions();
+    assert.notEqual(
+      (
+        await call("/sign-in/email", {
+          email: "userinfo-deletion@example.com",
+          password: "Fictional UserInfo binding password",
+        })
+      ).status,
+      200,
+      "a sign-in during a deletion",
+    );
+    assert.equal(await sessions(), before);
+    // One row a call: the account goes only after every token, consent and
+    // code of its approvals is gone, however many calls that takes.
     for (const operation of operations)
       for (let n = 0; n < 64; n++) {
-        const r = await appPool.query(
-          "select milton_guard.cleanup_operation($1,16) as progress",
-          [operation],
-        );
+        const r = await appPool
+          .query("select milton_guard.cleanup_operation($1,1) as progress", [
+            operation,
+          ])
+          .catch((e) => assert.fail("cleanup refused mid-way: " + e.code));
         if (r.rows[0].progress === "complete") break;
         if (n === 63) throw new Error("bounded_cleanup_did_not_finish");
       }
@@ -2281,6 +2563,10 @@ try {
         "https://mcp.meetmilton.com/mcp",
       )
     ).access_token;
+    // Another client's opaque token: a row in the same table as the app's.
+    const assistantOpaque = (await authorize(assistant, "openid milton:read"))
+      .access_token;
+    assert(!assistantOpaque.includes("."));
     const tokenRow = (t: string) =>
       createHash("sha256").update(t).digest("base64url");
     // Token rows change only under their subject's parent lock (token_gate).
@@ -2346,6 +2632,7 @@ try {
       ),
       await userInfo("Bearer " + secret()),
       await userInfo("Bearer " + assistantToken),
+      await userInfo("Bearer " + assistantOpaque),
       await userInfo("Bearer " + expiredGrant.access_token),
       await userInfo("Bearer " + revokedGrant.access_token),
     ];
@@ -2487,9 +2774,9 @@ try {
           ["400 invalid_grant", 25],
           ["200", 5],
         ],
-        // Named app, invented token, another client's real token, expired,
-        // revoked, and no-longer-current app tokens.
-        named: Array(6).fill("429 rate_limited"),
+        // Named app, invented token, another client's real JWT and opaque
+        // tokens, expired, revoked, and no-longer-current app tokens.
+        named: Array(7).fill("429 rate_limited"),
         spam: [["429 rate_limited", 40]],
         growth: { before, after: before },
         signIn: [
@@ -3741,12 +4028,18 @@ try {
       TEST_PEER,
     );
     assert.equal(redemption.status, 200);
+    // deliverMail swallows a failed send as a retry, so count the attempts:
+    // a fenced message is never handed to the provider at all.
+    let fencedSends = 0;
     await worker(async () => {
+      fencedSends++;
       throw new Error("fenced_generation_must_not_send");
     });
     await worker(async () => {
+      fencedSends++;
       throw new Error("fenced_generation_must_not_send");
     });
+    assert.equal(fencedSends, 0);
     assert.equal(
       (
         await p.owner.query(

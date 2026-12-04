@@ -216,6 +216,29 @@ test("canonical auth HTTP boundary rejects alternate host, missing Origin, and d
       }),
     )?.status,
   ).toBe(403);
+  // Credentials never ride in a query string, where logs keep them.
+  for (const name of [
+    "password",
+    "newPassword",
+    "currentPassword",
+    "client_secret",
+    "access_token",
+    "refresh_token",
+    "id_token",
+    "id_token_hint",
+    "client_assertion",
+  ])
+    expect(
+      guardRequest(
+        new Request(
+          "https://auth.meetmilton.com/api/auth/sign-in/email?" + name + "=x",
+          {
+            method: "POST",
+            headers: { origin: "https://auth.meetmilton.com" },
+          },
+        ),
+      )?.status,
+    ).toBe(400);
   // Native's server-only and deferred endpoints are refused here, before
   // native sees them (handler calls guardRequest first); native has no second
   // list of disabled paths.
@@ -243,6 +266,25 @@ test("canonical auth HTTP boundary rejects alternate host, missing Origin, and d
           "method_not_available",
         );
       }
+  // A body with no length header is refused once it passes 16 KiB, not
+  // read to its end first.
+  const { boundedBody } = await import("../src/http.ts");
+  const streamed = new ReadableStream<Uint8Array>({
+    start(c) {
+      c.enqueue(new Uint8Array(16384).fill(97));
+      c.enqueue(new Uint8Array(1).fill(97));
+      c.close();
+    },
+  });
+  await expect(
+    boundedBody(
+      new Request("https://auth.meetmilton.com/api/auth/sign-in/email", {
+        method: "POST",
+        body: streamed,
+        duplex: "half",
+      } as RequestInit),
+    ),
+  ).rejects.toThrow("body_limit");
 });
 
 test("startup role check retries connection failures only, within its budget", async () => {
@@ -1165,7 +1207,7 @@ describe("auth mail queueing", () => {
     ).toEqual(["milton_guard.take_rate", "milton_guard.accept_mail"]);
   });
 
-  test("a slow domain lookup holds none of the four native slots", async () => {
+  test("at most four requests hold a native slot, and a slow domain lookup holds none", async () => {
     const { createProvider } = await import("../src/provider.ts");
     const pool = {
       on: () => pool,
@@ -1210,6 +1252,33 @@ describe("auth mail queueing", () => {
     expect((await call("/ok", "GET")).status).toBe(200);
     release();
     for (const r of await Promise.all(waiting)) expect(r.status).toBe(200);
+    // Four requests inside native hold every slot: a fifth is refused at
+    // once, or, without the cap, reaches native.
+    let entered = 0;
+    let free = () => {};
+    const busy = new Promise<void>((r) => (free = r));
+    let fourIn = () => {};
+    const four = new Promise<void>((r) => (fourIn = r));
+    let fifthIn = (_: string) => {};
+    const fifthInNative = new Promise<string>((r) => (fifthIn = r));
+    service.provider.handler = async () => {
+      entered++;
+      if (entered === 4) fourIn();
+      if (entered === 5) fifthIn("reached native");
+      await busy;
+      return Response.json({ status: true });
+    };
+    const inside = [1, 2, 3, 4].map(() => call("/ok", "GET"));
+    await four;
+    const fifth = await Promise.race([
+      call("/ok", "GET").then(
+        async (r) => r.status + " " + (await r.json()).error,
+      ),
+      fifthInNative,
+    ]);
+    free();
+    expect(fifth).toBe("429 busy_retry");
+    for (const r of await Promise.all(inside)) expect(r.status).toBe(200);
   });
 
   test("delivery logs one line per failed or throttled send, none for a sent one", async () => {

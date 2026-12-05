@@ -112,7 +112,7 @@ production order and snapshots are in [migrations](deploy/migrations.md).
   operation's later calls refuse. Transactions keep one connection. App and MCP close
   the pools on SIGTERM after in-flight requests.
 - A signed-in page runs its independent reads at once, each borrowing its own
-  connection (at most 4 per request, on `/assistants`); no operation borrows while
+  connection (at most 5 per request, on `/assistants`); no operation borrows while
   holding one, so a full pool makes reads wait, never deadlock.
 - PostgreSQL connection, query, transaction-control and close failures become store
   errors: known triggers and constraints get clean coded responses, unknown failures log

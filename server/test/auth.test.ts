@@ -1268,6 +1268,16 @@ test("connection keys: create shows the key once, the list never shows secrets, 
     await local.db.query(
       sql`UPDATE milton_guard.fixture_authority SET fresh=false`,
     );
+    const staleListing = await send("/assistants");
+    expect(staleListing.status).toBe(200);
+    const staleHtml = await staleListing.text();
+    expect(staleHtml).not.toContain('action="/assistants/keys"');
+    expect(staleHtml).toContain(
+      "Creating a connection key needs a sign-in from the last 5 minutes.",
+    );
+    expect(staleHtml).toContain(
+      '<a class="button" href="/login?fresh=1&amp;next=/assistants">Sign in again</a>',
+    );
     const stale = await send("/assistants/keys", {
       name: "Stale",
       scope: "read",
@@ -1356,6 +1366,24 @@ test("connection keys: create shows the key once, the list never shows secrets, 
     expect(listed).toContain("Never used");
     expect(listed).toContain("<strong>Never expires</strong>");
     expect(listed).toMatch(/Expires <time datetime="/);
+    // When stale, existing keys and Revoke links stay visible while creation asks to sign in again.
+    await local.db.query(
+      sql`UPDATE milton_guard.fixture_authority SET fresh=false`,
+    );
+    const staleWithKeys = await (await send("/assistants")).text();
+    expect(staleWithKeys).toContain(
+      "<p><strong><bdi>Nightly &lt;job&gt;</bdi></strong></p>",
+    );
+    expect(staleWithKeys).toContain(
+      `href="/assistants/keys/revoke?key=${key.slice(3, 25)}"`,
+    );
+    expect(staleWithKeys).not.toContain('action="/assistants/keys"');
+    expect(staleWithKeys).toContain(
+      '<a class="button" href="/login?fresh=1&amp;next=/assistants">Sign in again</a>',
+    );
+    await local.db.query(
+      sql`UPDATE milton_guard.fixture_authority SET fresh=true`,
+    );
     // Expired keys move to their own bounded history, and a key bound to an
     // earlier native generation is marked as stopped.
     const id = key.slice(3, 25);
@@ -1482,6 +1510,12 @@ test("connection keys: sending the same create form again, as a reload does, mak
       ).status,
     ).toBe(409);
     expect(await count()).toBe(20);
+    await local.db.query(
+      sql`UPDATE milton_guard.fixture_authority SET fresh=false`,
+    );
+    const capped = await (await send("/assistants")).text();
+    expect(capped).toContain("You have 20 active keys");
+    expect(capped).not.toContain("Sign in again");
   } finally {
     quiet.mockRestore();
     await fixture.dispose();
@@ -1552,21 +1586,44 @@ test("account deletion needs the exact phrase and a fresh sign-in; either refusa
       confirm: "delete my account",
     });
     expect(stale.status).toBe(403);
-    expect(await stale.text()).toContain("Sign in again");
+    const stalePost = await stale.text();
+    expect(stalePost).toContain("Sign in again");
+    expect(stalePost).toContain(
+      'href="/login?fresh=1&amp;next=/account/delete"',
+    );
     expect(await fixture.remains()).toEqual(before);
     expect(stripe.calls).toEqual([]);
-    // No deletion began: the session still reads, and the page offers a new
-    // deletion rather than a retry.
+    // No deletion began: the session still reads, and while stale the page
+    // shows its disclosures and asks for a fresh sign-in instead of the form.
     expect((await send("/tps-report")).status).toBe(200);
+    const stalePage = await send("/account/delete");
+    expect(stalePage.status).toBe(200);
+    const staleHtml = await stalePage.text();
+    expect(staleHtml).toContain(
+      "Deleting your Milton account cannot be undone.",
+    );
+    expect(staleHtml).toContain("Your memos, their tweaks,");
+    expect(staleHtml).toContain(
+      "Milton keeps minimal one-way identity fingerprints",
+    );
+    expect(staleHtml).toContain(
+      "Deleting your account needs a sign-in from the last 5 minutes.",
+    );
+    expect(staleHtml).toContain(
+      '<a class="button" href="/login?fresh=1&amp;next=/account/delete">Sign in again</a>',
+    );
+    expect(staleHtml).not.toContain('action="/account/delete"');
+    expect(staleHtml).not.toContain("Type <code>delete my account</code>");
+    // Once fresh again, the page offers a new deletion rather than a retry.
+    await local.db.query(
+      sql`UPDATE milton_guard.fixture_authority SET fresh=true`,
+    );
     const again = await send("/account/delete");
     expect(again.status).toBe(200);
     const offered = await again.text();
     expect(offered).toContain("Type <code>delete my account</code>");
     // With a customer on record and billing unconfigured, the deletion stops
     // before erasing anything.
-    await local.db.query(
-      sql`UPDATE milton_guard.fixture_authority SET fresh=true`,
-    );
     const unbilled = browser(
       appFor({ ...local.config, billing: undefined }),
       fixture.jar,
@@ -1580,6 +1637,44 @@ test("account deletion needs the exact phrase and a fresh sign-in; either refusa
     expect(stopped.status).toBe(503);
     expect(await fixture.remains()).toEqual(before);
   } finally {
+    await fixture.dispose();
+  }
+}, 30000);
+
+test("session_required keeps safe login destinations only, and security_status outages fail closed with 503", async () => {
+  const fixture = await accountFixture();
+  const { local, send } = fixture;
+  const signedOut = browser(appFor(local.config));
+  const quiet = spyOn(console, "error").mockImplementation(() => {});
+  try {
+    for (const [path, href] of [
+      ["/assistants", "/login?next=/assistants"],
+      ["/assistants/keys/revoke?key=fictional", "/login?next=/assistants"],
+      ["/account/delete", "/login?next=/account/delete"],
+      ["/tps-report", "/login"],
+      ["/account/memos", "/login"],
+    ] as const) {
+      const response = await signedOut(path);
+      expect([path, response.status]).toEqual([path, 403]);
+      expect(await response.text()).toContain(
+        `<a class="button" href="${href}">Sign in to Milton</a>`,
+      );
+    }
+    await local.pg.exec(`
+      CREATE OR REPLACE FUNCTION milton_guard.security_status(text,text,text,text)
+      RETURNS jsonb LANGUAGE plpgsql AS $$
+      BEGIN RAISE EXCEPTION 'fixture security_status outage'; END $$;
+    `);
+    for (const path of ["/assistants", "/account/delete"]) {
+      const response = await send(path);
+      expect([path, response.status]).toEqual([path, 503]);
+      const html = await response.text();
+      expect(html).toContain("Sign-in is unavailable. Try again.");
+      expect(html).not.toContain('action="/assistants/keys"');
+      expect(html).not.toContain('action="/account/delete"');
+    }
+  } finally {
+    quiet.mockRestore();
     await fixture.dispose();
   }
 }, 30000);

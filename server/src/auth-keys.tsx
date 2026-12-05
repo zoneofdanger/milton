@@ -148,10 +148,11 @@ const keyForm = (
 );
 
 /** The Connected AIs page's section: every active key, the most
- * recently expired ones, and the create form. */
+ * recently expired ones, and the create form (or a fresh sign-in link). */
 export function keysSection(
   keys: { active: ConnectionKey[]; expired: ConnectionKey[] },
   csrfField: () => Child,
+  fresh: boolean,
 ) {
   const live = keys.active.filter((key) => !key.stopped).length;
   return (
@@ -187,8 +188,20 @@ export function keysSection(
           You have {MAX_ACTIVE_KEYS} active keys, the most an account can have.
           Revoke one to create another.
         </p>
-      ) : (
+      ) : fresh ? (
         keyForm(csrfField)
+      ) : (
+        <>
+          <h3>Create a key</h3>
+          <p>
+            Creating a connection key needs a sign-in from the last 5 minutes.
+          </p>
+          <p>
+            <a class="button" href="/login?fresh=1&next=/assistants">
+              Sign in again
+            </a>
+          </p>
+        </>
       )}
     </section>
   );

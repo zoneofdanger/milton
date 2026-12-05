@@ -404,7 +404,14 @@ secret is in the file you named.
   only that exact single value sends the signed-out return on to a fresh sign-in
   (`prompt=login`).
 - `/account/security` takes the person to native method, password and session
-  management.
+  management. On `auth.meetmilton.com`, the header brand mark and "Back to Milton"
+  return to the app (`/`), and from `/security` return through `/login` (and its
+  Connected AIs link through `/login?next=/assistants`) so the app session cookie
+  refreshes to match the current native session.
+- A signed-out browser hitting `/assistants` (or its subroutes) or `/account/delete`
+  gets a sign-in link carrying that allowlisted destination (`/login?next=…`); other
+  signed-out routes link to `/login`. A `fresh_sign_in_required` refusal links to
+  `/login?fresh=1&next=…` with the same allowlist (defaulting to `/account/delete`).
 
 ## Admission
 
@@ -459,6 +466,10 @@ How MCP checks a key is in [mcp](mcp.md).
 - Creating a key takes a name (1 to 60 characters, one line), Read only (default) or Read
   and write, and 30, 90 (default) or 365 days or Never. It needs the form's CSRF and
   Origin checks and a sign-in within 5 minutes, since a key outlives the browser session.
+  `GET /assistants` checks native freshness up front (failing closed with 503 on outage)
+  and replaces the create form with a "Sign in again" link
+  (`/login?fresh=1&next=/assistants`) when stale while keeping listed keys and Revoke
+  links visible; `POST /assistants/keys` still enforces freshness authoritatively.
   A name it refuses (only spaces, or any control or format character, such as the
   zero-width joiner inside many emoji) comes back on the form, as typed, with the access
   and expiry chosen.

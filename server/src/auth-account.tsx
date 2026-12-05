@@ -4,6 +4,7 @@ import { cookieValue, type PageContext } from "./auth-session";
 import { cookieName, removeSession } from "./auth-oidc";
 import { lifecycle, type Operation } from "./auth-lifecycle";
 import { supportEmail } from "./config";
+import { inOrder } from "./http";
 import { personStoreForCurrentRequest, StoreError } from "./store";
 
 const phrase = "delete my account";
@@ -48,6 +49,10 @@ export const accountDeletion = async (ctx: PageContext): Promise<Response> => {
     const [pending] = await deletion.pending("delete");
     if (pending) return retryPage(pending);
     const user = await signedIn();
+    const [fresh, billing] = await inOrder(
+      ctx.isFresh(user),
+      ctx.accountBilling(user),
+    );
     return page(
       "Delete your account",
       <>
@@ -68,23 +73,36 @@ export const accountDeletion = async (ctx: PageContext): Promise<Response> => {
           free trial, original disconnect/deletion records to make retries safe,
           Stripe's past payment records and copies until backups expire.
         </p>
-        <form method="post" action="/account/delete">
-          {csrfField()}
-          <input type="hidden" name="operation" value={crypto.randomUUID()} />
-          <label>
-            <span>
-              Type <code>{phrase}</code> to confirm.
-            </span>
-            <input
-              name="confirm"
-              autocomplete="off"
-              autocapitalize="none"
-              spellcheck={false}
-              required
-            />
-          </label>
-          <button class="secondary">Delete my account</button>
-        </form>
+        {fresh ? (
+          <form method="post" action="/account/delete">
+            {csrfField()}
+            <input type="hidden" name="operation" value={crypto.randomUUID()} />
+            <label>
+              <span>
+                Type <code>{phrase}</code> to confirm.
+              </span>
+              <input
+                name="confirm"
+                autocomplete="off"
+                autocapitalize="none"
+                spellcheck={false}
+                required
+              />
+            </label>
+            <button class="secondary">Delete my account</button>
+          </form>
+        ) : (
+          <>
+            <p>
+              Deleting your account needs a sign-in from the last 5 minutes.
+            </p>
+            <p>
+              <a class="button" href="/login?fresh=1&next=/account/delete">
+                Sign in again
+              </a>
+            </p>
+          </>
+        )}
       </>,
       200,
       null,
@@ -92,7 +110,7 @@ export const accountDeletion = async (ctx: PageContext): Promise<Response> => {
         account: {
           csrf: csrfField,
           email: user.email,
-          billing: await ctx.accountBilling(user),
+          billing,
         },
       },
     );

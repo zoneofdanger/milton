@@ -3812,10 +3812,16 @@ try {
     config.appOrigin + "/account/delete",
     appCookies,
   );
-  const staleOperation = /name="operation" value="([^"]+)"/.exec(
-    await firstDeletePage.text(),
-  )?.[1];
-  assert(staleOperation);
+  assert.equal(firstDeletePage.status, 200);
+  const firstDeleteHtml = await firstDeletePage.text();
+  assert(
+    firstDeleteHtml.includes('href="/login?fresh=1&amp;next=/account/delete"'),
+    "stale delete page asks for a fresh sign-in up front",
+  );
+  assert(
+    !firstDeleteHtml.includes('name="operation"'),
+    "stale delete page hides the confirmation form",
+  );
   const deleteForm = (operation: string) => ({
     csrf: appCookies.get("__Host-milton-csrf")!,
     operation,
@@ -3827,7 +3833,7 @@ try {
         app,
         config.appOrigin + "/account/delete",
         appCookies,
-        deleteForm(staleOperation),
+        deleteForm(randomUUID()),
         true,
       )
     ).status,

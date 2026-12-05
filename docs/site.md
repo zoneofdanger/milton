@@ -44,9 +44,8 @@ Local commands and landing content are in [apps/site/README.md](../apps/site/REA
   Cursor's install link, VS Code, Antigravity, Gemini CLI, Claude's prefilled custom
   connector link, or ChatGPT through the person), the person's sign-in and the trial,
   then `get_report`, whose setup script takes over (copy approved by Peter, 2026-11-19;
-  the Antigravity and Gemini CLI lines were added 2026-12-04 and await his approval of
-  the wording). Its trial and price come from the shared facts
-  ([setup](setup.md#shared-facts)).
+  the Antigravity and Gemini CLI lines' wording approved by Peter, 2026-12-04). Its trial
+  and price come from the shared facts ([setup](setup.md#shared-facts)).
 - `apps/site/src/data/connect.ts` holds the server URL and the setup commands and links.
   `/setup`, `/agents.md`, `/llms.txt`, `/for-agents`, `/tools` and `/demo` take them from
   it; `/for-agents` writes its headless Claude Code, Antigravity and Gemini CLI commands

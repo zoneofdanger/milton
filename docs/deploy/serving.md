@@ -10,17 +10,23 @@ covers:
 
 Rewritten in place by the release coordinator at every release, never appended to; the
 release's record goes in [history](../history.md). How to release and roll back:
-[releases](releases.md). As of 2026-11-20 00:35Z (after #183).
+[releases](releases.md). As of 2026-12-05 00:53Z (after the release of main at `34fb942`,
+#186 to #226).
 
 ## Services
 
-- **App, MCP, admission, daily check:** `milton-app-prefs-9cf04a7`,
-  `milton-mcp-prefs-9cf04a7`, `milton-admit-00026-rqk` and job `milton-e2e-daily`, all on
-  image `sha256:374ed8d8929f6b7b5fa32b8e2af9ed1be2c34dc2d1d83a408e0889567d392a68` (#183,
-  `9cf04a7`: the `cover_sheet` refusal no longer sends preferences to the AI's own memory;
-  Cloud Run shows the amd64 manifest digest `sha256:679b8bbf…`, not this index digest).
-  Rollback, code only, all four together: `milton-app-started-868df1c`,
-  `milton-mcp-started-868df1c`, `milton-admit-00025-kzr` and the job to image
+- **App, MCP, admission, daily check:** `milton-app-land-34fb942`,
+  `milton-mcp-land-34fb942`, `milton-admit-00027-dwg` and job `milton-e2e-daily`, all on
+  image `sha256:490495261c9e4267c012999457319e78e94be2aadd23347e7d940812f1164354` (main at
+  `34fb942`: #186 to #226 and 14 security fixes merged without PRs; no schema step and no
+  tool, argument or receipt change; amd64 manifest `sha256:c36fbcec…`; Node v26.14.0).
+  Rollback, code only, all four together: `milton-app-prefs-9cf04a7`,
+  `milton-mcp-prefs-9cf04a7`, `milton-admit-00026-rqk` and the job to image
+  `sha256:374ed8d8929f6b7b5fa32b8e2af9ed1be2c34dc2d1d83a408e0889567d392a68` (#183,
+  `9cf04a7`), with no schema step. It restores weaknesses whose fixes are public on main,
+  so prefer fixing forward; it does not restore a Stripe customer #194 deleted. Below that,
+  `milton-app-started-868df1c`, `milton-mcp-started-868df1c`, `milton-admit-00025-kzr` and
+  the job to image
   `sha256:685698e286c812435faf127eb6b23bacfadbf768eb33017fcfa04ccafc412d02` (#158 and #162,
   `868df1c`), with no schema step: one refusal's text only. Below that, in the
   tools-change order, `milton-app-dirprep-a6118cb`, `milton-mcp-dirprep-a6118cb`, `milton-admit-00024-rnr` and
@@ -56,27 +62,34 @@ release's record goes in [history](../history.md). How to release and roll back:
   `sha256:b59a4123b1f7f8b2baf9099b8fbf0b180342ce1cb71b10a0751788a7a8ddfbe6`, drain, rerun
   the affected-accounts query, then `milton-app-oneline-6b7a679` and `milton-admit-00014-v25`;
   good until the later cleanup, fix forward after.
-- **Auth and its jobs:** `milton-auth-codes-8522391`, `milton-auth-mail` and
+- **Auth and its jobs:** `milton-auth-land-34fb942`, `milton-auth-mail` and
   `milton-auth-maint` on image
+  `sha256:0380b9d88978bb34e1c28d45d499b7667e6a7c2ba461c32a63b7d988fe89baa9` (main at
+  `34fb942`, copied to `runtime:auth-land-34fb942`; amd64 `sha256:f7234e9b…`; Node
+  v26.13.0). Rollback, code only, service and both jobs together:
+  `milton-auth-codes-8522391` and image
   `sha256:f1dca8ee9695b0ae97def340f58ed7b0f393dd8ea9cd9eda4217203e2524ca41` (#161,
-  `8522391`: owner-script refusal codes and the private output directory; built from `apps/auth/Dockerfile` with both base
-  images pinned by digest; amd64 `sha256:5739f092…`). Rollback, code only, service and both
-  jobs together: `milton-auth-00034-dos` and image
+  `8522391`), with no schema step; the maintenance job's 600 s timeout can stay. It restores
+  weaknesses whose fixes are public on main, so prefer fixing forward, and mail the new
+  image queued in the previous 15 minutes fails on the old one. Below that,
+  `milton-auth-00034-dos` and image
   `sha256:35ffb003f6a5918ced32bffd039fad9ff9315e108aa98b84c243d601efe2afbd` (#121), with no
   schema step. Below that, `milton-auth-00021-2gc` and image
   `sha256:d394050c2687a6872655b6075d1e3de9f4c2defe4a05353721dd0ea31ec0a832` (#102).
-- **Site:** Vercel production deployment of main at `723de1d` (#184: `/write-like-me`, its
-  footer link and its `/llms.txt` line; #183: the preference lines on `/setup` and
-  `/for-agents`).
+- **Site:** Vercel production deployment of main at `34fb942` (#226: Antigravity setup with
+  a Gemini CLI note on `/setup`, the homepage, `/agents.md` and `/for-agents`; the site
+  fixes of #186 to #225 were published from `df3fd14`).
   Rollback: Vercel's previous production deployment, which stops automatic publishing
   until undone ([releases](releases.md#rollback)).
 - **Secrets:** app `milton-app-env` 4 / `milton-app-key` 2, MCP `milton-mcp-env` 4 /
-  `milton-mcp-key` 2 and auth `milton-auth-env` 2 / `milton-auth-key` 1, as at the 2026-11-07
-  cutover (no release since recorded a change; confirm before the next one); admission
-  `milton-admit-env` 2 / `milton-admit-key` 2 (admit.service.json); `milton-e2e-daily`
-  `milton-e2e-account` 1; `milton-auth-maint` `milton-auth-owner-url` 1.
-- **Schedules and settings:** `milton-e2e-daily` at `7 2,14 * * *` UTC; Turnstile off (no
-  keys); every service keeps one warm instance.
+  `milton-mcp-key` 2 and auth `milton-auth-env` 2 / `milton-auth-key` 1, as read from the
+  live services on 2026-12-05; the app and MCP services still mount a volume for env
+  version 3 beside 4. Admission `milton-admit-env` 2 / `milton-admit-key` 2
+  (admit.service.json); `milton-e2e-daily` `milton-e2e-account` 1; `milton-auth-maint`
+  `milton-auth-owner-url` 1.
+- **Schedules and settings:** `milton-e2e-daily` at `7 2,14 * * *` UTC; `milton-auth-maint`
+  task timeout 600 s since 2026-12-05 ([cloud](cloud.md)); Turnstile off (no keys); every
+  service keeps one warm instance.
 
 ## The floor
 
@@ -130,3 +143,16 @@ release's record goes in [history](../history.md). How to release and roll back:
 - Whether a Checkout session opened before a deletion can still complete (#71; Peter's
   sandbox test, with the billing test).
 - The mail pause metric's `seconds>900` comparison, until the first throttle.
+- A real sign-in, consent Allow and save from each client on the `34fb942` services (the
+  daily check covers its own sign-in, key, save, read and forget).
+- Whether clients' authorize requests still ask for `milton:read milton:write` (#217).
+- A client on protocol revision 2026-07-28 showing a refusal's text (#219).
+- A token with no key ID while auth's key set holds more than one key (it holds one).
+- A mailed verification link's page and button, and a resend with another callback URL,
+  in a real inbox.
+- The login gate's 429 (30 starts a minute per network).
+- The maintenance job clearing a backlog (its first run on the new image removed 0 rows).
+- Read-only production queries the PRs ask for, each needing Peter: #199's orphan
+  accounts, accounts with an address over 320 characters, #207's count, and #194's orphan
+  Stripe customers in the Dashboard.
+- Whether Google's front end forwards TRACE (app and MCP answered 405, auth 403).

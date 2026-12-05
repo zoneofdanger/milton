@@ -23,6 +23,99 @@ Earlier records are in git history: the last runbook holding them is at commit 4
 (`git show 492b96a:server/deploy/README.md`), and the runbook's later versions are in
 `git log -p server/deploy/README.md` until 2026-11-10, when this file began.
 
+## 2026-12-05: main at 34fb942, PRs #186 to #226 and 14 security fixes
+
+- **PRs #186 to #226 and 14 security branches merged without PRs (Peter, 2026-12-04, the
+  evening Pacific, typed in session `milton-ec`, which ran the release because no
+  `milton-duo` session was running: "approve and merge everything, also can you add
+  gemini/antigravity to the list of agents supported" and "and instructions" for the merge
+  of #186 to #225 and the security branches; then, answering "Reply 'go' to merge #226 as
+  written, or send edits. Do you also want the production release run?", "go all" for #226
+  and this release; the PRs built by temporary builders), `34fb942`:** main moved from
+  `29544a1` to `df3fd14` (#186 to #225, the security branches and one image-allowlist fix),
+  then to `34fb942` (#226, site only). No schema step; no new setting or secret; the MCP
+  tool list, arguments and receipts unchanged.
+  - **MCP:** challenges name the scope and the metadata, and `/mcp/` is a 404 (#217); a
+    refusal sent directly carries `resultType` on the revision that requires it (#219); a
+    report no longer names the kind of a forgotten memo (#220); a draft accepted with only
+    spacing changed counts as untouched (#207); a body that is not valid UTF-8 is refused
+    (#211); a read key's refused save is logged with the key's id (#206); a read-only
+    connection's `insufficient_scope` is logged as a refusal (#197). Security branches: a
+    token without kid that matches several keys is a 401, not a 503 (`mcp-kidless-token`);
+    a failed send while serving a body is logged, never left to exit the process
+    (`mcp-send-crash`); the calls of one request run one at a time, in arrival order
+    (`batch-one-at-a-time`); ids refuse NUL and invalid Unicode (`id-input-check`).
+  - **App:** TPS.md shows every memo's words literally (#196); exact memo count, a way back
+    from a mistyped deletion phrase and right-to-left text (#198); no sideways scroll at
+    200% text and other layout fixes (#201); key form fixes, with the trial notice's price
+    from facts (#223); a startup or 503 failure says where it happened, without the
+    driver's dump (#222). Security branches: an odd method or a dropped connection is never
+    a 5xx (`app-bad-requests`); a per-network gate before `/login` writes (`login-gate`).
+  - **Auth:** native clients that don't say so are registered, and metadata is served where
+    older clients look (#218); a dead reset link says so at once (#213); auth screens in
+    standards mode with no overflow at 200% text (#200); the Security page's Milton link
+    and field-tied errors (#195). Security branches: consent renders only a request the
+    server signed (`consent-signature`); UserInfo answers every invalid token the same way
+    (`userinfo-same-answer`); an authorization error is shown on Milton's page, never sent
+    to an app scheme (`authorize-error-page`); the mailed verification link shows a page
+    and only its button verifies (`verify-confirm`); the server chooses where a mailed link
+    leads (`verify-callback`); a malformed request is a 4xx before database work
+    (`auth-bad-input`); a client metadata document client connects end to end
+    (`client-document-limits`); maintenance removes expired rows until it has caught up
+    (`auth-maintenance-pace`).
+  - **Billing and deletion:** Subscribe reads Stripe before choosing portal or Checkout
+    (#208); Checkout deletes a customer made in another minute that the account doesn't
+    link (#194); a sign-in caught by a deletion makes no account for the deleted identity
+    (#199).
+  - **Site:** Antigravity setup with a Gemini CLI note (#226); canonical and og:url (#186);
+    the server URL and Claude Code command from `connect.ts` (#189); copy buttons' status
+    (#190); security headers (#191); setup focus (#202); footer reflow (#203); demo player
+    (#204); mechanical copy consistency (#210).
+  - **CI and images:** the migration guard's base and actions pinned by commit (#193); key
+    and dev-vars files out of build contexts and the server's base images pinned (#192);
+    the build context as an allowlist, with CI building both images (#216), and the auth
+    context naming `cleanup-expired.ts` (`df3fd14`); dependency patch and minor updates
+    (#205); scripts refuse unknown arguments (#215).
+  - **Docs and tests:** docs corrected to the code (#188, #214, #224); copy-drift checks
+    (#187, #221); guard tests (#209, #212); tests that hold under load (#225).
+  - **Order:** the ordinary order (no tools change). Server image
+    `sha256:490495261c9e4267c012999457319e78e94be2aadd23347e7d940812f1164354` (amd64
+    `sha256:c36fbcec…`; Node v26.14.0, user `node`) and auth image
+    `sha256:0380b9d88978bb34e1c28d45d499b7667e6a7c2ba461c32a63b7d988fe89baa9` (amd64
+    `sha256:f7234e9b…`; Node v26.13.0, user `node`), both built from a clean checkout of
+    `34fb942`: admit `milton-admit-00027-dwg` at 00:38:38Z; app `milton-app-land-34fb942`
+    traffic at 00:39:33Z; MCP `milton-mcp-land-34fb942` at 00:39:54Z; `milton-e2e-daily` at
+    00:40:12Z (no execution active), `milton-e2e-daily-ppzp4` passed; auth
+    `milton-auth-land-34fb942` traffic at 00:41:14Z, `milton-auth-mail` at 00:41:17Z and
+    `milton-auth-maint` at 00:41:20Z, its task timeout raised from 60 s to 600 s for the
+    new cleanup's 240 s budget. Site from main at `df3fd14` and `34fb942`.
+  - **Live:** app `/health` and `/` 200, `/login` 303 to auth, forms probe PASS; MCP
+    `/health` 200, 401 unauthenticated with the scope and metadata in its challenge,
+    `POST /mcp/` 404, a token with no key ID 401, CORS preflight 200; auth `/api/auth/ok`,
+    `/login`, `/signup`, `/forgot-password` and `/reset-password` with a token 200 (400
+    without one, as #213 intends); UserInfo 401 for a junk token and an unsigned JWT alike;
+    discovery metadata changed only as #218 intends; unsigned `/consent` 400; TRACE 405,
+    405 and 403, none 5xx; HTTP 308, direct `run.app` 404; admit 403 without a token.
+  - **Gate** at 00:52:41Z: clean, with no alert open or opened since 00:38Z. No log line at
+    ERROR or above and no 5xx from any service or job since 00:38Z; no request reached an
+    older revision after 00:42:00Z. `milton-auth-maint-f8dpw`, the first maintenance run
+    on the new image, passed (removed 0, not budget-exhausted); every `milton-auth-mail`
+    run from 00:42:02Z passed.
+  - **Checks** on `34fb942`: main CI (checks, integration, images) and Vercel green.
+  - **Not observed:** a real sign-in, consent and save from each client; whether clients
+    still ask for `milton:read milton:write` (#217); a client on protocol revision
+    2026-07-28 showing a refusal (#219); a token with no key ID while the key set holds
+    more than one key; a mailed verification link and a resend in a real inbox; the login
+    gate's 429; maintenance clearing a backlog; the read-only production queries #194,
+    #199 and #207 ask for, which need Peter; whether Google's front end forwards TRACE.
+  - **Rollback:** code only, app and MCP to `milton-*-prefs-9cf04a7`, admit to
+    `milton-admit-00026-rqk` and the daily job to image `sha256:374ed8d8…`; auth and both
+    jobs to `milton-auth-codes-8522391` and image `sha256:f1dca8ee…` (the 600 s timeout can
+    stay); the site, Vercel's previous production deployment. A rollback restores
+    weaknesses whose fixes are public, so prefer fixing forward; it does not restore a
+    Stripe customer #194 deleted, and mail the new auth image queued in the previous 15
+    minutes fails on the old one.
+
 ## 2026-11-20: "Why doesn't my AI write like me?" (PR #184)
 
 - **#184 (#48; the spec and copy approved by Peter on 2026-11-19 with "Both, people

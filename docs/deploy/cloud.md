@@ -67,11 +67,12 @@ IAM to work around that delay.
 
 Auth runs as Cloud Run `milton-auth` with service account `milton-auth@` and ingress
 `internal-and-cloud-load-balancing`. Two Cloud Run jobs run on the auth image:
-`milton-auth-mail` (every minute) and `milton-auth-maint` (every 15 minutes, service account
-`milton-auth-maint@`, secret `milton-auth-owner-url` 1, which also prunes usage rows older
-than 90 days). Maintenance removes expired auth rows for at most 240 s a run, then prunes; a
-run can last about 7½ minutes at worst, which assumes the job keeps Cloud Run's default
-600 s task timeout (not recorded here; check it before lowering it)
+`milton-auth-mail` (every minute; `deliver.js --apply`, task timeout 180 s, retries 0) and
+`milton-auth-maint` (every 15 minutes, service account `milton-auth-maint@`, secret
+`milton-auth-owner-url` 1, which also prunes usage rows older than 90 days;
+`maintain.js --apply`, retries 0). Maintenance removes expired auth rows for at most 240 s a
+run, then prunes; a run can last about 7½ minutes at worst, so its task timeout is 600 s
+since 2026-12-05 (it was 60 s); check this before lowering it
 ([apps/auth/README.md](../../apps/auth/README.md#live-authority-admission-and-lifecycle)).
 Cloud Scheduler triggers both as `milton-auth-cron@`. An auth release moves both jobs to the
 new image too. Check a trigger's URL ends in `:run`: a shell expansion once

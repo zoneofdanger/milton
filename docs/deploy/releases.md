@@ -133,8 +133,9 @@ in production without it.
    (`gcloud run jobs execute milton-e2e-daily --project=milton-510506 --region=us-east4 --wait`),
    admit 403 without a token
    (`curl -s -o /dev/null -w '%{http_code}\n' -X POST https://milton-admit-419545871671.us-east4.run.app/internal/auth/admit`),
-   and, after an auth release, UserInfo 401 on a junk token and `/login`, `/signup`,
-   `/forgot-password` and `/reset-password` 200.
+   and, after an auth release, UserInfo 401 on a junk token, `/login`, `/signup` and
+   `/forgot-password` 200, and `/reset-password` 200 only with a `token` query (since #213 a
+   request with no token gets the try-again page with 400).
 5. **Release gate.** Note the UTC time traffic moved, wait 10 minutes (the gate's 5-minute
    windows plus metric and log ingestion delay), then run one query:
 

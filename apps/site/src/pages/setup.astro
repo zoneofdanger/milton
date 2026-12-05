@@ -415,13 +415,19 @@ approval_mode = "approve"`}</code></pre>
     margin-top: var(--space-2);
   }
   pre {
-    white-space: pre-wrap;
-    overflow-wrap: anywhere;
+    max-width: 100%;
+    box-sizing: border-box;
+    overflow-x: auto;
+    white-space: pre;
     background: var(--surface);
     padding: var(--space-5);
     border: 1px solid var(--hairline);
     border-radius: var(--radius-control);
     font-size: var(--text-small);
+  }
+  pre code {
+    white-space: pre;
+    overflow-wrap: normal;
   }
   blockquote {
     margin: var(--space-5) 0;

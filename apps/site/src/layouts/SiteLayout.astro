@@ -24,6 +24,7 @@ const {
 const currentPath = Astro.url.pathname.replace(/(.)\/$/, "$1");
 /* The canonical names the unslashed URL every internal link uses. */
 const canonical = hasCanonical ? new URL(currentPath, Astro.site) : undefined;
+const ogImage = new URL("/og-image.png", Astro.site);
 
 /* The forty-link footer, for a company of one. Entries without an href are
    plain text and must not look like links. Every static page shares this footer. */
@@ -72,6 +73,7 @@ const footerColumns: {
   <head>
     <meta charset="UTF-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <meta name="theme-color" content="#eeeae1" />
     <title>{title}</title>
     <meta name="description" content={description} />
     {noindex && <meta name="robots" content="noindex" />}
@@ -91,11 +93,20 @@ const footerColumns: {
       crossorigin
     />
     <Fragment set:html={faviconLinks} />
+    <link rel="apple-touch-icon" href="/apple-touch-icon.png" />
     <meta property="og:type" content="website" />
     <meta property="og:title" content={title} />
     <meta property="og:description" content={description} />
     {canonical && <meta property="og:url" content={canonical} />}
-    <meta name="twitter:card" content="summary" />
+    <meta property="og:image" content={ogImage} />
+    <meta property="og:image:width" content="1200" />
+    <meta property="og:image:height" content="630" />
+    <meta
+      property="og:image:alt"
+      content="Milton — Stop sounding like AI. Milton makes your AI write like you."
+    />
+    <meta name="twitter:card" content="summary_large_image" />
+    <meta name="twitter:image" content={ogImage} />
   </head>
   <body>
     <a class="skip-link" href="#main">

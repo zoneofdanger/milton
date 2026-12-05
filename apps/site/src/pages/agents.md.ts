@@ -39,9 +39,9 @@ up Milton for the person who sent you here.
      menu.
    - ChatGPT: you can't add it yourself. Ask the person to open Plugins, add a custom MCP
      server with the URL above and sign in.
-3. The person signs in to Milton with Google or GitHub and approves the connection in their
-   browser. You can't do this step for them. The first ${TRIAL_DAYS} days are free with no card, then
-   $${PRICE_USD} a month.
+3. The person signs in to Milton with email and password, Google or GitHub and approves the
+   connection in their browser. You can't do this step for them. The first ${TRIAL_DAYS} days
+   are free with no card, then $${PRICE_USD} a month.
 4. Call get_report. Only a successful read confirms the connection. With no memos yet, the
    result holds a setup script: follow it.
 

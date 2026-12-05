@@ -74,9 +74,12 @@ import { MCP_URL } from "../data/connect";
           first draft under drafted ones (quoted as historical text, not
           instructions); <code>examples</code> (memo ids and context, in served
           order); <code>kinds</code>; <code>is_empty</code>; <code>memos</code>,
-          the person’s memo count; and <code>keep_memos</code>. While the count
-          is 0, a read-and-write connection also gets <code>setup</code>, the
-          first-setup script; a read-only one gets a permission line instead.
+          the person’s memo count; and <code>keep_memos</code>. While{" "}
+          <code>memos</code> is 0, a read-and-write connection also gets{" "}
+          <code>setup</code>, the first-setup script; a read-only connection
+          never gets <code>setup</code> and includes <code>permission</code> on
+          every read. Successful results may also include an optional{" "}
+          <code>notice</code> when a free trial is nearing its end.
         </li>
         <li>
           <strong>Side effects:</strong> none on the person’s writing. Milton
@@ -90,10 +93,11 @@ import { MCP_URL } from "../data/connect";
         <code>create_memo</code>: write
       </h2>
       <p>
-        Write, not sensitive. Saves one memo when the person accepts a final,
-        forgets memos they name, or corrects a memo’s context. Each call sends{" "}
-        <code>request_id</code> (any new id, 1 to 64 letters, digits, dots,
-        dashes, underscores or colons) and exactly one of:
+        Write; marked destructive because it can forget memos. Saves one memo
+        when the person accepts a final, forgets memos they name, or corrects a
+        memo’s context. Each call sends <code>request_id</code> (any new id, 1
+        to 64 letters, digits, dots, dashes, underscores or colons) and exactly
+        one of:
       </p>
       <ul class="instruction-list">
         <li>
@@ -110,7 +114,11 @@ import { MCP_URL } from "../data/connect";
           only final, context and kind. With <code>replaces</code>, a memo id,
           it updates a saved final that the person since changed: the same first
           draft (or <code>first_draft_missing</code>), the new final, the same
-          id.
+          id. When editing existing text without a memo id,{" "}
+          <code>started_from</code> names that text exactly as it stood before
+          the edit; if exactly one memo holds it byte for byte, Milton updates
+          that memo instead of keeping two (not used with <code>replaces</code>{" "}
+          or <code>draft</code> mode).
         </li>
         <li>
           <code>forget_memos</code>: 1 to 100 memo ids the person asked to
@@ -122,15 +130,21 @@ import { MCP_URL } from "../data/connect";
         </li>
       </ul>
       <p>
-        A save returns <code>status</code> (<code>saved</code> or{" "}
-        <code>unchanged</code>), the memo’s id, tier and kind, the changes
-        Milton found, and <code>receipt</code>, one line for the AI to repeat,
-        such as “Kept memo: vendor decline.” A replace returns{" "}
-        <code>replaced</code> and no receipt. Milton stores the final and first
-        draft exactly as sent; a save is all or nothing. Repeating a call with
-        the same <code>request_id</code> and arguments returns its original
-        outcome and never saves twice; the same id with other arguments is
-        refused. Forgetting deletes the memo and its tweaks.
+        A memo save returns <code>status</code> (<code>saved</code> or{" "}
+        <code>unchanged</code>), the memo’s id, tier and kind, and the changes
+        Milton found. A new <code>saved</code> memo also returns{" "}
+        <code>receipt</code>, one line for the AI to repeat, such as “Kept memo:
+        vendor decline.” A replace (through <code>replaces</code> or a matched{" "}
+        <code>started_from</code>) returns <code>replaced</code> and no receipt,
+        and <code>unchanged</code> returns no receipt. Forgetting deletes the
+        memo and its tweaks and returns <code>forgotten</code>;{" "}
+        <code>memo_context</code> returns <code>saved</code> or{" "}
+        <code>unchanged</code> with the memo summary and no receipt. Successful
+        results may also include an optional <code>notice</code> when a free
+        trial is nearing its end. Milton stores the final and first draft
+        exactly as sent; a save is all or nothing. Repeating a call with the
+        same <code>request_id</code> and arguments returns its original outcome
+        and never saves twice; the same id with other arguments is refused.
       </p>
     </section>
 

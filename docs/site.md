@@ -16,8 +16,9 @@ Local commands and landing content are in [apps/site/README.md](../apps/site/REA
 ## Build and publish
 
 - Astro builds static pages (`output: "static"`, site `https://www.meetmilton.com`) and
-  copies the shared fonts and favicons from the theme; the site serves the theme's Latin
-  JetBrains Mono subset at the regular font URL.
+  copies the shared fonts and favicons from the theme into `apps/site/public/` alongside
+  the site's own static assets (`og-image.png`, `apple-touch-icon.png`); the site serves
+  the theme's Latin JetBrains Mono subset at the regular font URL.
 - Vercel builds and publishes the site from main on every push; a branch build is only
   ever a preview. Vercel hosts nothing else.
 - Vercel uploads only what `.vercelignore` keeps: the site, the theme and
@@ -33,8 +34,10 @@ Local commands and landing content are in [apps/site/README.md](../apps/site/REA
 
 ## Pages
 
-- Every static page, including 404, shows the same shared footer navigation, and every
-  page loads Vercel Analytics.
+- Every static page, including 404, shows the same shared footer navigation, loads
+  Vercel Analytics, and sets `theme-color` (`#eeeae1`), `apple-touch-icon`
+  (`/apple-touch-icon.png`), Open Graph image metadata (`1200×630` `/og-image.png`) and
+  a `summary_large_image` Twitter card.
 - `/for-agents` serves a static product briefing, alternatives, the two tools, when
   memos are saved, export, price, evidence limits and an optional first writing task in
   the initial HTML.
@@ -42,7 +45,8 @@ Local commands and landing content are in [apps/site/README.md](../apps/site/REA
   `apps/site/vercel.json`) that an AI follows to set up Milton for the person who sent
   it: check for the tools, add the server the way its client does (Claude Code, Codex,
   Cursor's install link, VS Code, Antigravity, Gemini CLI, Claude's prefilled custom
-  connector link, or ChatGPT through the person), the person's sign-in and the trial,
+  connector link, or ChatGPT through the person), the person's sign-in (email and
+  password, Google or GitHub) and the trial,
   then `get_report`, whose setup script takes over (copy approved by Peter, 2026-11-19;
   the Antigravity and Gemini CLI lines' wording approved by Peter, 2026-12-04). Its trial
   and price come from the shared facts ([setup](setup.md#shared-facts)).
@@ -70,9 +74,12 @@ Local commands and landing content are in [apps/site/README.md](../apps/site/REA
   the Claude directory). Its `Expires` is 2027-11-19T00:00:00Z: renew it before then,
   since an expired file is treated as stale.
 - `/tools` is the public connector reference the AI directories ask for: setup and
-  permissions (Read only, Read and write), `get_report` and `create_memo` with their
-  inputs, outputs and side effects, the error `next` actions, the retired calls refused,
-  and limits. `/support` gives the support address, the security-report line ("To
+  permissions (Read only, Read and write), `get_report` (`setup` while `memos` is 0 on
+  read-and-write, `permission` on every read on read-only, optional trial `notice`) and
+  `create_memo` (marked destructive because it can forget memos; `memo` including
+  `replaces` and `started_from`, `forget_memos`, `memo_context`, `receipt` on new saved
+  memos only, `replaced` and `unchanged` with no receipt, and optional `notice`), the
+  error `next` actions, the retired calls refused, and limits. `/support` gives the support address, the security-report line ("To
   report a security issue, email support@meetmilton.com."), what to include, and how to
   delete an account. Both are linked from the footer.
 - Every page's header holds the brand, "How it works", "Pricing" and a "Sign in" text link
@@ -128,10 +135,13 @@ Local commands and landing content are in [apps/site/README.md](../apps/site/REA
 - Both copy buttons on `/setup` report in a polite status region that is on the page,
   empty and taking no space, from load, so a screen reader can announce it; each press clears
   it and sets the message on the next frame, so a repeat press changes it again.
+- `/setup` lists email and password, Google or GitHub for sign-in, and scrolls long
+  `<pre>` command blocks horizontally instead of breaking CLI tokens across lines.
 - `/pricing` states the one plan ($5.01 USD a month after a 30-day free trial, no card
   needed to start, charged only if a card is added, and where billing questions go), what
   it includes, a link to sign in at the app, and a short FAQ: what happens after the
-  trial, how to cancel (Stripe's portal from the app's account menu, effective at the end
+  trial, how to cancel (Manage billing, or Add a card during a trial, in the app's Account
+  menu to open Stripe's portal, effective at the end
   of the billing period, with a link to the payment and refund terms), who to ask about a
   charge (the billing mailbox, [billing](billing.md)), and that the AI decides how it
   follows the memo.
@@ -149,5 +159,6 @@ Local commands and landing content are in [apps/site/README.md](../apps/site/REA
   train without asking (Peter, 2026-11-18): in no navigation or footer, linked from no
   other page, and marked `noindex` like `/demo`. It uses the About report's framing and
   ends with About's closing and "Try Milton free" button.
-- `/research` presents the approved testing notes, linked from About and the site
-  footer. `/notes` is retired with no redirect or alias, so old URLs reach the normal 404.
+- `/research` ("Research | Milton") presents the approved testing notes, linked from
+  About and the site footer. `/notes` is retired with no redirect or alias, so old URLs
+  reach the normal 404.

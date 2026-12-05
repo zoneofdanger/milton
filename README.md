@@ -19,7 +19,7 @@ hands over the right one.
 - **Accept a final; your AI keeps a memo.** When you approve a draft, say it's done or
   copy it to use, your AI saves a memo with `create_memo` without asking and tells you
   in one line ("Kept memo: vendor decline."). A memo is the AI's first draft exactly as shown, your
-  final, the request you typed and a one-line summary of the situation. Writing you
+  final, what you asked for and a one-line summary of the situation. Writing you
   paste, or ask it to remember, is a memo with only a final. Milton stores what the AI
   sends, with no model.
 - **Your tweaks come from your edits.** Milton's code compares the first draft with
@@ -38,7 +38,7 @@ hands over the right one.
   download every memo as `TPS.md`. Memos are kept until you forget them, delete all
   memos or delete your account.
 
-The hosted service is at [meetmilton.com](https://meetmilton.com), in early access.
+The hosted service is at [meetmilton.com](https://www.meetmilton.com), with a 30-day free trial and no card required.
 
 ## Get started
 

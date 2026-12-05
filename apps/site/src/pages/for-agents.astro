@@ -100,6 +100,22 @@ import { MCP_URL } from "../data/connect";
           <code>headers</code> entry of{" "}
           <code>"Authorization": "Bearer $&#123;env:MILTON_KEY&#125;"</code>.
         </li>
+        <li>
+          Antigravity:{" "}
+          <code>
+            agy mcp add --header "Authorization: Bearer &lt;key&gt;" milton{" "}
+            {MCP_URL}
+          </code>
+          .
+        </li>
+        <li>
+          Gemini CLI:{" "}
+          <code>
+            gemini mcp add --transport http --scope user --header
+            "Authorization: Bearer &lt;key&gt;" milton {MCP_URL}
+          </code>
+          .
+        </li>
       </ul>
       <p>
         Treat a key like a password. Keys are Read only unless the person

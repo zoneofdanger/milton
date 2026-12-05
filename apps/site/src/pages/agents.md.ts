@@ -1,11 +1,14 @@
 import type { APIRoute } from "astro";
 import { PRICE_USD, TRIAL_DAYS } from "@milton/theme/facts";
 import {
+  ANTIGRAVITY_COMMAND,
   CLAUDE_CODE_COMMAND,
   CLAUDE_CONNECTOR_LINK,
   CODEX_ADD_COMMAND,
   CODEX_LOGIN_COMMAND,
   CURSOR_INSTALL_LINK,
+  GEMINI_CLI_COMMAND,
+  GEMINI_CLI_LOGIN_COMMAND,
   MCP_URL,
   VSCODE_COMMAND,
 } from "../data/connect";
@@ -27,6 +30,10 @@ up Milton for the person who sent you here.
      \`${CODEX_LOGIN_COMMAND}\`. Start a new session if the tools don't appear.
    - Cursor: give the person this link: <${CURSOR_INSTALL_LINK}>
    - VS Code: \`${VSCODE_COMMAND}\`
+   - Antigravity: \`${ANTIGRAVITY_COMMAND}\`.
+     Then ask the person to run /mcp, pick Milton and sign in.
+   - Gemini CLI: \`${GEMINI_CLI_COMMAND}\`.
+     Then ask the person to run ${GEMINI_CLI_LOGIN_COMMAND} and sign in.
    - Claude on the web or desktop: give the person this link to add Milton as a custom
      connector: <${CLAUDE_CONNECTOR_LINK}>. They turn Milton on in the conversation's connectors
      menu.

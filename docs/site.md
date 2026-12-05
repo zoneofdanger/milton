@@ -41,13 +41,16 @@ Local commands and landing content are in [apps/site/README.md](../apps/site/REA
 - `/agents.md` is plain Markdown (`text/markdown; charset=utf-8`, set in
   `apps/site/vercel.json`) that an AI follows to set up Milton for the person who sent
   it: check for the tools, add the server the way its client does (Claude Code, Codex,
-  Cursor's install link, VS Code, Claude's prefilled custom connector link, or ChatGPT
-  through the person), the person's sign-in and the trial, then `get_report`, whose setup
-  script takes over (copy approved by Peter, 2026-11-19). Its trial and price come from
-  the shared facts ([setup](setup.md#shared-facts)).
+  Cursor's install link, VS Code, Antigravity, Gemini CLI, Claude's prefilled custom
+  connector link, or ChatGPT through the person), the person's sign-in and the trial,
+  then `get_report`, whose setup script takes over (copy approved by Peter, 2026-11-19;
+  the Antigravity and Gemini CLI lines were added 2026-12-04 and await his approval of
+  the wording). Its trial and price come from the shared facts
+  ([setup](setup.md#shared-facts)).
 - `apps/site/src/data/connect.ts` holds the server URL and the setup commands and links.
   `/setup`, `/agents.md`, `/llms.txt`, `/for-agents`, `/tools` and `/demo` take them from
-  it; `/for-agents` writes its headless Claude Code command around the URL it imports.
+  it; `/for-agents` writes its headless Claude Code, Antigravity and Gemini CLI commands
+  around the URL it imports.
   No other file in the site or the theme may contain the server's host
   ([checks](checks.md#copy-drift)).
 - `/llms.txt` (`text/plain; charset=utf-8`) is a short index for AIs that look for one:

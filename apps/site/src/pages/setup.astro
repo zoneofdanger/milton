@@ -4,9 +4,12 @@ import AssistantSetup from "../components/AssistantSetup.astro";
 import { STANDING_LINE } from "@milton/theme/facts";
 import {
   AGENTS_PROMPT,
+  ANTIGRAVITY_COMMAND,
   CLAUDE_CODE_COMMAND,
   CODEX_ADD_COMMAND,
   CODEX_LOGIN_COMMAND,
+  GEMINI_CLI_COMMAND,
+  GEMINI_CLI_LOGIN_COMMAND,
   MCP_URL,
 } from "../data/connect";
 ---
@@ -86,6 +89,7 @@ import {
     <a href="#claude-code">Claude Code</a>
     <a href="#codex">Codex</a>
     <a href="#cursor">Cursor</a>
+    <a href="#antigravity">Antigravity</a>
   </nav>
   <section id="claude" aria-labelledby="claude-heading">
     <h2 id="claude-heading">Claude</h2>
@@ -199,6 +203,39 @@ approval_mode = "approve"`}</code></pre>
     <p>
       As part of setup, paste <a href="#standing-line">the standing line</a>{" "}
       into User Rules in Cursor’s settings, so it covers every project.
+    </p>
+  </section>
+  <section id="antigravity" aria-labelledby="antigravity-heading">
+    <h2 id="antigravity-heading">Antigravity</h2>
+    <p>With the Antigravity CLI installed, run:</p>
+    <pre><code>{ANTIGRAVITY_COMMAND}</code></pre>
+    <p>
+      Then run <code>/mcp</code> in Antigravity, select Milton and sign in. The
+      Antigravity app and IDE use the same connection.{" "}
+      <a href="https://antigravity.google/docs/mcp">
+        Antigravity’s MCP guide ↗
+      </a>
+    </p>
+    <p>
+      Antigravity asks before it uses a Milton tool. To let it read your memos
+      and save without asking, add <code>mcp(milton/get_report)</code> and{" "}
+      <code>mcp(milton/create_memo)</code> to the allow list in Antigravity’s
+      permissions.{" "}
+      <a href="https://antigravity.google/docs/permissions">
+        Antigravity’s permissions guide ↗
+      </a>
+    </p>
+    <p>
+      Setup offers to add <a href="#standing-line">the standing line</a> to
+      GEMINI.md in your Gemini folder (<code>~/.gemini/GEMINI.md</code>), so it
+      covers every project. Antigravity adds it only once you approve; if it
+      doesn’t, paste it there yourself.
+    </p>
+    <p>Gemini CLI uses the same GEMINI.md. To add Milton there, run:</p>
+    <pre><code>{GEMINI_CLI_COMMAND}</code></pre>
+    <p>
+      Then run <code>{GEMINI_CLI_LOGIN_COMMAND}</code> in Gemini CLI and sign
+      in. Gemini CLI turns off MCP servers in folders you haven’t trusted.
     </p>
   </section>
   <section id="first-preference" aria-labelledby="first-heading">

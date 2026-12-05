@@ -464,3 +464,32 @@ test("site pages take Milton's MCP server URL from connect.ts", () => {
     .filter((file) => /mcp\.meetmilton\.com/i.test(read(file)));
   expect(hits).toEqual([]);
 });
+
+test("every AI the site lists has a setup section, and /agents.md gives each setup command", () => {
+  // A listed AI with no section is a dead link; a command /setup shows that
+  // /agents.md lacks leaves an AI that follows it without that client.
+  const setup = read("apps/site/src/pages/setup.astro");
+  const home = read("apps/site/src/pages/index.astro");
+  const lists = [
+    /<nav class="clients"[^>]*>([\s\S]*?)<\/nav>/.exec(setup)?.[1] ?? "",
+    /const guides = \[([\s\S]*?)\];/.exec(home)?.[1] ?? "",
+  ];
+  expect(lists.map((list) => list.includes("#codex"))).toEqual([true, true]);
+  const listed = lists.flatMap((list) =>
+    [...list.matchAll(/#([\w-]+)/g)].map((m) => m[1]),
+  );
+  const sections = new Set(
+    [...setup.matchAll(/<section id="([\w-]+)"/g)].map((m) => m[1]),
+  );
+  expect(listed.filter((anchor) => !sections.has(anchor))).toEqual([]);
+
+  const imported = /import \{([^}]*)\} from "\.\.\/data\/connect";/.exec(
+    setup,
+  )?.[1];
+  const commands = (imported ?? "").match(/\b\w+_COMMAND\b/g) ?? [];
+  expect(commands.length).toBeGreaterThan(2);
+  const agents = read("apps/site/src/pages/agents.md.ts");
+  expect(commands.filter((name) => !agents.includes(`\${${name}}`))).toEqual(
+    [],
+  );
+});

@@ -23,6 +23,77 @@ Earlier records are in git history: the last runbook holding them is at commit 4
 (`git show 492b96a:server/deploy/README.md`), and the runbook's later versions are in
 `git log -p server/deploy/README.md` until 2026-11-10, when this file began.
 
+## 2026-12-05: sign-in keeps its destination and checks freshness up front (PR #229)
+
+- **#229 (Peter's "go", typed on 2026-12-05 at 12:12 PST in the Antigravity session in
+  pane `wH:p3N`, answering that session's line "Next step: once CI is green, have
+  milton-duo merge and deploy both milton-app and milton-auth."; that session relayed it
+  by agent mail and recorded it on the PR, and session `milton-ec` read the exchange in
+  the pane itself before acting and ran the release because no `milton-duo` session was
+  running; built by a builder subagent of the Antigravity session, reviewed by its
+  reviewer subagent and again by `milton-ec`), `bdee38c`, merged as `5129e34`:** three
+  sign-in traps fixed in the app and auth. No schema step; no new setting or secret; no
+  MCP tool change.
+  - **Destination:** a signed-out visit to `/assistants` or `/account/delete` links to
+    `/login?next=/assistants` or `/login?next=/account/delete`, which the login route
+    already allows, instead of plain `/login`.
+  - **Freshness up front:** `GET /assistants` and `GET /account/delete` check the 5-minute
+    sign-in freshness; when it is stale, a "Sign in again" link (`/login?fresh=1&next=…`)
+    replaces the create-key or deletion form. The POST routes enforce it as before, and an
+    outage of the freshness read is a 503.
+  - **Auth's links:** the header brand mark links to the app, not bare `/login`, which
+    dropped an OAuth flow's query and looped a signed-in `/security` visitor; from
+    `/security`, the header and the Connected AIs link go through the app's `/login`
+    (`/login?next=/assistants`), so the app's session cookie is refreshed.
+  - **New wording:** "Creating a connection key needs a sign-in from the last 5 minutes."
+    and "Deleting your account needs a sign-in from the last 5 minutes."
+  - **Also on main,** with no served code: #227 (release records) and #228 (site and docs,
+    merged by Peter and published by Vercel at 01:55Z; in the images it changes only
+    `apps/auth/README.md`).
+  - **Order:** the ordinary order, from 20:18Z to 20:21Z, about midday Pacific (the record
+    below ran earlier on the same UTC date). Server image
+    `sha256:5118d906fad23309b65478248d5c37e6c85d3d3ab87b825fb8576d966c73003d` (amd64
+    `sha256:fce9f04c…`; Node v26.14.0, user `node`) and auth image
+    `sha256:a84bef2883501c3553649ff456d2622b47532365f531f91fb2a805f9847169f0` (amd64
+    `sha256:3412d5d9…`; Node v26.13.0, user `node`), both built from a clean checkout of
+    `5129e34`: admit `milton-admit-00028-tkl` at 20:18:36Z; app `milton-app-fresh-5129e34`
+    traffic at 20:19:23Z; MCP `milton-mcp-fresh-5129e34` at 20:19:38Z; `milton-e2e-daily`
+    at 20:19:58Z (no execution active), `milton-e2e-daily-fzjcx` passed against the new app
+    and MCP and the previous auth; auth `milton-auth-fresh-5129e34` traffic at 20:20:47Z,
+    `milton-auth-mail` at 20:20:50Z and `milton-auth-maint` at 20:20:53Z, settings
+    unchanged; `milton-e2e-daily-8xk7t` passed against the new auth too, reading
+    `/assistants` just after its sign-in. Site from main at `5129e34` (no site file
+    changed).
+  - **Live:** app `/health` and `/` 200, `/login` 303 to auth, forms probe PASS; signed
+    out, `/assistants` and `/account/delete` 403 linking to `/login?next=/assistants` and
+    `/login?next=/account/delete` (before, `/assistants` linked to plain `/login`), and
+    `/download` 403 linking to plain `/login`; auth's `/login` header brand mark and "Back
+    to Milton" link to `https://app.meetmilton.com/` (before, the brand mark linked to
+    `/login`), and signed-out `/security` 303 to `/login`; MCP `/health` 200, 401
+    unauthenticated with the scope and metadata in its challenge; auth `/api/auth/ok`,
+    `/login`, `/signup`, `/forgot-password` and `/reset-password` with a token 200 (400
+    without one); UserInfo 401 for a junk token; unsigned `/consent` 400; discovery
+    metadata identical at both URLs; admit 403 without a token.
+  - **Gate** at 20:31:18Z: clean, with no alert open or opened since 20:18Z. No log line at
+    ERROR or above and no 5xx from any service or job since 20:18Z; no request reached an
+    older revision after 20:22:00Z. The warnings were the release's own probes, the daily
+    check's expected 405s on MCP and one 400 from auth's token endpoint at 20:30:17Z (a
+    client's refused token request; cause not looked into). `milton-auth-maint-h8khg`, the
+    first maintenance run on the new image, passed in 16 s; every `milton-auth-mail` run
+    from 20:21:02Z passed.
+  - **Checks:** PR #229's five checks green on `bdee38c`, whose tree is identical to
+    `5129e34`'s; main CI (checks, integration, images) and Vercel green on `5129e34`.
+  - **Not observed:** a sign-in older than 5 minutes seeing "Sign in again" and the way
+    back (tests and the integration suites cover it); the signed-in `/security` page's
+    links; a Google or GitHub sign-in on the new revisions; the unexplained hop in Peter's
+    sign-in loop that day (two extra 302s and a 303 from auth before a bare `/login`),
+    which #229 does not fix. Everything the `34fb942` release left unobserved still stands.
+  - **Rollback:** code only, app and MCP to `milton-*-land-34fb942`, admit to
+    `milton-admit-00027-dwg` and the daily job to image `sha256:49049526…`; auth and both
+    jobs to `milton-auth-land-34fb942` and image `sha256:0380b9d8…`; the site, Vercel's
+    previous production deployment. A rollback only brings the three traps back, since
+    nothing written differs, and app and auth can roll back separately.
+
 ## 2026-12-05: main at 34fb942, PRs #186 to #226 and 14 security fixes
 
 - **PRs #186 to #226 and 14 security branches merged without PRs (Peter, 2026-12-04, the

@@ -17,6 +17,15 @@ import { loginStartGate, signInRoutes } from "./auth-login";
 import { logUnexpected } from "./error-log";
 import { billingRoutes } from "./billing";
 
+const loginNext = (
+  pathname: string,
+): "/assistants" | "/account/delete" | undefined =>
+  pathname === "/assistants" || pathname.startsWith("/assistants/")
+    ? "/assistants"
+    : pathname === "/account/delete"
+      ? "/account/delete"
+      : undefined;
+
 export function browserPages(config: RuntimeConfig) {
   const secure = !isLoopback(new URL(config.appOrigin).hostname);
   const csrfName = secure ? "__Host-milton-csrf" : "milton-csrf";
@@ -84,13 +93,14 @@ export function browserPages(config: RuntimeConfig) {
             "Sign-in is unavailable. Try again.",
             503,
           );
+      const next = loginNext(url.pathname);
       response = page(
         "Unable to continue",
         <>
           <p>{failure.message}</p>
           {failure.code === "session_required" ? (
             <p>
-              <a class="button" href="/login">
+              <a class="button" href={next ? `/login?next=${next}` : "/login"}>
                 Sign in to Milton
               </a>
             </p>
@@ -98,7 +108,7 @@ export function browserPages(config: RuntimeConfig) {
             <p>
               <a
                 class="button"
-                href={`/login?fresh=1&next=${url.pathname.startsWith("/assistants") ? "/assistants" : "/account/delete"}`}
+                href={`/login?fresh=1&next=${next ?? "/account/delete"}`}
               >
                 Sign in again
               </a>

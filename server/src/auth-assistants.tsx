@@ -84,12 +84,14 @@ export const assistants = async (ctx: PageContext): Promise<Response> => {
   }
   const user = await signedIn();
   // Each read borrows its own pooled connection; none borrows while holding one.
-  const [{ items: listed, full }, pending, keys, billing] = await inOrder(
-    connections(config, user),
-    disconnects.pending("disconnect"),
-    accountKeys(ctx, user).then((account) => account.list()),
-    ctx.accountBilling(user),
-  );
+  const [{ items: listed, full }, pending, keys, fresh, billing] =
+    await inOrder(
+      connections(config, user),
+      disconnects.pending("disconnect"),
+      accountKeys(ctx, user).then((account) => account.list()),
+      ctx.isFresh(user),
+      ctx.accountBilling(user),
+    );
   return page(
     "Connected AIs",
     <>
@@ -138,7 +140,7 @@ export const assistants = async (ctx: PageContext): Promise<Response> => {
           ))}
         </ul>
       )}
-      {keysSection(keys, csrfField)}
+      {keysSection(keys, csrfField, fresh)}
     </>,
     200,
     null,

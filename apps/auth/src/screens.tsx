@@ -20,6 +20,7 @@ export function Page({
   refresh,
   assets,
   script,
+  homeHref = APP_ORIGIN + "/",
 }: {
   title: string;
   children: Child;
@@ -30,6 +31,8 @@ export function Page({
   assets: StaticAssets;
   /** One external script, such as Turnstile's on the sign-up page. */
   script?: string;
+  /** Where header links return in Milton. */
+  homeHref?: string;
 }) {
   return (
     <html lang="en">
@@ -56,10 +59,10 @@ export function Page({
       </head>
       <body>
         <header>
-          <a href="/login">
+          <a href={homeHref}>
             Milton<span>YOUR WRITING, KEPT.</span>
           </a>
-          <a href={APP_ORIGIN + "/"}>Back to Milton</a>
+          <a href={homeHref}>Back to Milton</a>
         </header>
         <main>
           <div class="sheet">
@@ -501,7 +504,7 @@ export function Security({
       <p>
         Ending browser sessions leaves AIs with offline access connected. Manage
         AI connections and account deletion in{" "}
-        <a href={APP_ORIGIN + "/assistants"}>Milton</a>.
+        <a href={APP_ORIGIN + "/login?next=/assistants"}>Milton</a>.
       </p>
       <form method="post" action="/form/signout">
         <button class="secondary">Sign out</button>

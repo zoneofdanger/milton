@@ -42,7 +42,8 @@ What each change does to memos and their tweaks is in [memos](memos.md) and
   them in a key name ([accounts](accounts.md)), but a request, first draft and final are
   stored as sent, so a change's side can carry them.
 - A page route that fails shows "Unable to continue" at the error's status, with a link
-  back where one applies. An unknown error there reads as a 503 and is logged.
+  back where one applies (or a sign-in link per [accounts](accounts.md#app-sessions) on
+  missing or stale sessions). An unknown error there reads as a 503 and is logged.
 - Each view makes one structured read; a failed read fails the page, with no plain-text
   fallback. The billing status read beside it is page chrome: if it fails, the page
   still renders without it ([billing](billing.md#in-the-app)). The web view reads no store limits and makes no account check of its own:
@@ -153,4 +154,5 @@ What each change does to memos and their tweaks is in [memos](memos.md) and
   on 1 device". Each row has one Disconnect, which ends all of that client's approvals.
   It also lists original incomplete disconnects; a full native page (64 approvals) says
   the listing is incomplete. Disconnecting is in [deletion](deletion.md).
-- It also lists connection keys and the key form ([accounts](accounts.md)).
+- It also lists connection keys and, when the sign-in is fresh, the key form
+  ([accounts](accounts.md#connection-keys)).

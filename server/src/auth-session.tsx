@@ -84,16 +84,18 @@ export function pageContext(
     found = { subject: read.user.id, account: async () => read.account() };
     return read.user;
   };
-  const fresh = async (user: SessionUser) => {
+  const isFresh = async (user: SessionUser): Promise<boolean> => {
     const status = await securityStatus(config, user);
-    const parsed = z
+    return z
       .object({
         fresh: z.literal(true),
         verified: z.literal(true),
         sessionId: z.literal(user.sid),
       })
-      .safeParse(status);
-    if (!parsed.success)
+      .safeParse(status).success;
+  };
+  const fresh = async (user: SessionUser) => {
+    if (!(await isFresh(user)))
       throw new AuthError(
         "fresh_sign_in_required",
         "Sign in again before continuing with this account change.",
@@ -197,6 +199,7 @@ export function pageContext(
     writeCookie,
     csrfField,
     rotateCsrf,
+    isFresh,
     fresh,
     session,
     signedIn,

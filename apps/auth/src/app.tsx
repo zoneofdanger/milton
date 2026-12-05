@@ -7,7 +7,13 @@ import { serveStatic } from "@hono/node-server/serve-static";
 import { staticAssets } from "@milton/theme/assets";
 import { verifyOAuthQueryParams } from "@better-auth/oauth-provider";
 import type { AuthService } from "./provider.ts";
-import { AUTH_ORIGIN, ISSUER, logLine, safeError } from "./config.ts";
+import {
+  APP_ORIGIN,
+  AUTH_ORIGIN,
+  ISSUER,
+  logLine,
+  safeError,
+} from "./config.ts";
 import {
   APP_SCHEME_ERROR,
   boundedBody,
@@ -334,6 +340,7 @@ export function createApp(
         title="Account security"
         notice={alert ? undefined : notice(c.req.query("notice"))}
         alert={alert}
+        homeHref={APP_ORIGIN + "/login"}
       >
         <Security
           email={s.user.email}

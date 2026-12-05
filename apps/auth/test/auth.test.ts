@@ -1060,9 +1060,9 @@ test("a refused password form stays on its page, keeping email and reset token, 
   expect(security).not.toContain("aria-invalid");
   for (const html of [signup, signin, reset, weak, security])
     expect(resolved(html)).toBe(true);
-  // The security page's Milton link opens a page the app serves.
+  // The security page's Milton link returns via /login so the app refreshes its session.
   expect(security).toContain(
-    '<a href="https://app.meetmilton.com/assistants">Milton</a>',
+    '<a href="https://app.meetmilton.com/login?next=/assistants">Milton</a>',
   );
   // A dead link still points to a new request; 503 keeps its own wording.
   const [spentStatus, spent] = await post("reset", {
@@ -1201,6 +1201,89 @@ test("consent preselects Read and write when the AI asks for milton:write, else 
   // No cover sheet: the product keeps memos and their tweaks only.
   for (const page of [write, read]) expect(page).not.toMatch(/cover sheet/i);
   expect(write).toContain("Read your memos as reports for each draft.");
+});
+
+test("header links return to Milton on /login and /consent, and refresh the app session from /security", async () => {
+  const { rmSync } = await import("node:fs");
+  const { createApp } = await import("../src/app.tsx");
+  const { sign, page } = await consentFixture();
+  const headerOf = (html: string) =>
+    /<header>([\s\S]*?)<\/header>/.exec(html)?.[1] ?? "";
+  const assets = await versionedAssets();
+  let createdAt = new Date().toISOString();
+  const app = createApp(
+    {
+      pool: {
+        query: async (text: string) =>
+          text.includes("milton_auth.account")
+            ? { rows: [{ id: "a", providerId: "credential" }] }
+            : {
+                rows: [
+                  {
+                    id: "s",
+                    createdAt,
+                    expiresAt: new Date(Date.now() + 3600_000).toISOString(),
+                    current: true,
+                  },
+                ],
+              },
+      },
+      handler: async () =>
+        Response.json({
+          user: {
+            id: "u",
+            email: "person@example.com",
+            emailVerified: true,
+          },
+          session: { id: "s", createdAt },
+        }),
+    } as unknown as import("../src/provider.ts").AuthService,
+    assets,
+  );
+  rmSync(assets, { recursive: true, force: true });
+  const loginRes = await app.request("https://auth.meetmilton.com/login");
+  expect(loginRes.status).toBe(200);
+  const consentRes = await page(
+    await sign([
+      ["client_id", "fictional-ai"],
+      ["scope", "openid milton:read"],
+    ]),
+  );
+  expect(consentRes.status).toBe(200);
+  for (const html of [await loginRes.text(), await consentRes.text()]) {
+    const header = headerOf(html);
+    expect(header).toContain(
+      '<a href="https://app.meetmilton.com/">Milton<span>YOUR WRITING, KEPT.</span></a>',
+    );
+    expect(header).toContain(
+      '<a href="https://app.meetmilton.com/">Back to Milton</a>',
+    );
+    expect(header).not.toContain('href="/login"');
+  }
+  for (const fresh of [true, false]) {
+    createdAt = fresh
+      ? new Date().toISOString()
+      : new Date(Date.now() - 10 * 60_000).toISOString();
+    const securityRes = await app.request(
+      "https://auth.meetmilton.com/security",
+    );
+    expect(securityRes.status).toBe(200);
+    const securityHtml = await securityRes.text();
+    const header = headerOf(securityHtml);
+    expect(header).toContain(
+      '<a href="https://app.meetmilton.com/login">Milton<span>YOUR WRITING, KEPT.</span></a>',
+    );
+    expect(header).toContain(
+      '<a href="https://app.meetmilton.com/login">Back to Milton</a>',
+    );
+    expect(securityHtml).toContain(
+      '<a href="https://app.meetmilton.com/login?next=/assistants">Milton</a>',
+    );
+    if (!fresh)
+      expect(securityHtml).toContain(
+        'Sign in again before changing sign-in methods or sessions. <a href="/login">Sign in</a>',
+      );
+  }
 });
 
 test("a mailed verification link shows a page and changes nothing; only its same-origin POST asks native", async () => {

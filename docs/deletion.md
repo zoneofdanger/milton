@@ -70,6 +70,11 @@ covers:
 
 - Destructive deletion requires authoritative native freshness, exact typed
   confirmation and retention of the current guarded verified-identity fingerprints.
+  `GET /account/delete` checks native freshness up front (after checking for an
+  incomplete retry, failing closed with 503 on outage): when the sign-in is stale it
+  keeps the deletion disclosures and replaces the confirmation form with a "Sign in
+  again" link (`/login?fresh=1&next=/account/delete`), while `POST /account/delete`
+  still enforces freshness authoritatively.
 - Deletion saves the current verified-identity fingerprints as it starts, then commits
   refusal, then Stripe cancellation, then writing erasure (which records no identity of
   its own), and finally bounded native cleanup. An unknown inventory or cascade shape

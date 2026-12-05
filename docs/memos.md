@@ -147,9 +147,10 @@ Milton sets each final's tier at save, from the memo's source alone:
   draft is missing;
 - **accepted untouched** (`untouched`): drafted memos in which code finds no change: the
   same words and marks in the same order, so the list of changes is empty and the change
-  score is 0. Spacing, line endings and blank lines are layout, not tweaks: a final that
-  differs from its first draft only in them is untouched, and is still stored byte for
-  byte. Any other difference, such as a curly apostrophe for a straight one, another
+  score is 0. Spacing (including spacing beside punctuation), line endings and blank
+  lines are layout, not tweaks: a final that differs from its first draft only in them
+  (without splitting or joining words) is untouched, and is still stored byte for byte.
+  Any other difference, such as a curly apostrophe for a straight one, another
   Unicode form of a letter or a zero-width space, is a change. The tier is worked out
   from code's list of changes itself, so the two never disagree. Untouched finals are
   never served; they count only on the scoreboard.

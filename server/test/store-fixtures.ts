@@ -6,11 +6,12 @@ import type { MemoInput, SaveMemoInput } from "../src/mcp-tools";
 import { requireActiveAccount } from "../src/store/accounts";
 import {
   database,
-  fixtureAssistantAuth,
+  lookupIdentityAccount,
   tenantStore,
+  type AssistantAuth,
+  type IdentityGuard,
   type StoreBindings,
   type TenantStore,
-  type VerifiedStoreAuth,
 } from "../src/store";
 
 // Runs `inside` at the start of every transaction, while it is open. A request
@@ -86,16 +87,30 @@ export const vendorIntent = {
   purpose: "decline",
 };
 
+const fixtureGuard: IdentityGuard = {
+  value: sql`1`,
+  admit() {},
+  outage: () => new Error("fixture_guard_outage"),
+};
+
+// Looks up an active account through the guarded assistant overload for test
+// fixtures, keeping AssistantAuth unforgeable in production code.
+export const lookupFixtureAssistant = (
+  bindings: StoreBindings,
+  identity: { provider: string; subject: string },
+): Promise<AssistantAuth> =>
+  lookupIdentityAccount(bindings, identity, fixtureGuard);
+
 // An account's store, refused once the account is not active: the account check
 // a request makes before building it with tenantStore.
 export async function storeForCurrentRequest(
   bindings: StoreBindings & { appOrigin: string },
-  auth: VerifiedStoreAuth,
+  auth: AssistantAuth,
   assistant?: { issuer: string; clientId: string },
 ): Promise<TenantStore> {
   const db = database(bindings);
   await requireActiveAccount(db, auth.userId, { lock: false });
-  return tenantStore(bindings, fixtureAssistantAuth(auth), assistant);
+  return tenantStore(bindings, auth, assistant);
 }
 
 // Writing this release no longer makes, as earlier versions left it: cover

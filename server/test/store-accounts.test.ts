@@ -6,6 +6,7 @@ import { appSchema, appStorage } from "./auth-fixtures";
 import {
   eraseAccount,
   insideTransactions,
+  lookupFixtureAssistant,
   memoSave,
   read,
   seedLegacy,
@@ -34,10 +35,10 @@ test("trial transition preserves saves and TPS while notices and access follow t
     await local.pg.exec("UPDATE store_config SET trials_enabled=true");
     await resolveIdentityAccount(local.env, identity("early"));
     await resolveIdentityAccount(local.env, identity("trial"));
-    const auth = await lookupIdentityAccount(local.env, identity("trial"));
-    const early = await lookupIdentityAccount(local.env, identity("early"));
+    const auth = await lookupFixtureAssistant(local.env, identity("trial"));
+    const early = await lookupFixtureAssistant(local.env, identity("early"));
     await resolveIdentityAccount(local.env, identity("never-saved"));
-    const neverSaved = await lookupIdentityAccount(
+    const neverSaved = await lookupFixtureAssistant(
       local.env,
       identity("never-saved"),
     );
@@ -309,7 +310,7 @@ async function tenantPair(local: Awaited<ReturnType<typeof localStore>>) {
   const tenant = async (subject: string) => {
     const identity = { provider: "neon", subject };
     await resolveIdentityAccount(local.env, identity);
-    const auth = await lookupIdentityAccount(local.env, identity);
+    const auth = await lookupFixtureAssistant(local.env, identity);
     const tools = createStoreMemoTools(
       await storeForCurrentRequest(local.env, auth, {
         issuer: "fixture",
@@ -566,7 +567,7 @@ test("identity lookup never admits or seeds an MCP caller", async () => {
         sql`SELECT count(*)::integer AS n FROM users u WHERE NOT EXISTS (SELECT 1 FROM identities i WHERE i.user_id=u.id)`,
       ),
     ).toEqual([{ n: 0 }]);
-    const auth = await lookupIdentityAccount(local.env, identity);
+    const auth = await lookupFixtureAssistant(local.env, identity);
     const store = await storeForCurrentRequest(local.env, auth);
     await local.db.query(
       sql`UPDATE users SET status='deleting' WHERE id=${admitted.miltonUserId}`,
@@ -749,7 +750,7 @@ test("account deletion removes every tenant row, waits for an in-flight save and
     });
     const open = async (subject: string) => {
       await resolveIdentityAccount(local.env, neon(subject), print(subject));
-      const auth = await lookupIdentityAccount(local.env, neon(subject));
+      const auth = await lookupFixtureAssistant(local.env, neon(subject));
       const store = await storeForCurrentRequest(
         { ...local.env, storeDatabase },
         auth,
@@ -864,7 +865,10 @@ test("account deletion removes every tenant row, waits for an in-flight save and
       neon("leaving-again"),
       print("leaving"),
     );
-    const again = await lookupIdentityAccount(local.env, neon("leaving-again"));
+    const again = await lookupFixtureAssistant(
+      local.env,
+      neon("leaving-again"),
+    );
     expect(again.userId).not.toBe(gone.auth.userId);
     const fresh = await personStoreForCurrentRequest(local.env, again);
     expect(await fresh.read()).toMatchObject({ memos: [] });
@@ -1178,7 +1182,7 @@ test("readMemo and connection key reads and revokes enforce active-account invar
     const neon = (subject: string) => ({ provider: "neon", subject });
     await resolveIdentityAccount(local.env, neon("has-data"));
     await resolveIdentityAccount(local.env, neon("empty"));
-    const auth = await lookupIdentityAccount(local.env, neon("has-data"));
+    const auth = await lookupFixtureAssistant(local.env, neon("has-data"));
     const emptyAuth = await lookupIdentityAccount(local.env, neon("empty"));
     const tps = personStoreForCurrentRequest(local.env, auth);
     const writer = await storeForCurrentRequest(local.env, auth, {

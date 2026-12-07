@@ -53,7 +53,10 @@ import {
   lookupIdentityAccount,
   StoreError,
 } from "../src/store";
-import { storeForCurrentRequest } from "../test/store-fixtures";
+import {
+  lookupFixtureAssistant,
+  storeForCurrentRequest,
+} from "../test/store-fixtures";
 import { compareRequestRules } from "../test/request-rules";
 import { REPLAYED } from "../src/store/save";
 import { change } from "../src/store/score";
@@ -2352,7 +2355,7 @@ try {
     };
     const saver = await storeForCurrentRequest(
       { ...mcpConfig, storeDatabase: saverDb },
-      await lookupIdentityAccount(mcpConfig, {
+      await lookupFixtureAssistant(mcpConfig, {
         provider: "fictional-usage",
         subject: "saver",
       }),
@@ -2468,7 +2471,7 @@ try {
         return rows;
       },
     });
-    const auth = await lookupIdentityAccount(mcpConfig, {
+    const auth = await lookupFixtureAssistant(mcpConfig, {
       provider: "fictional-race",
       subject: "racer",
     });
@@ -2554,7 +2557,7 @@ try {
         return rows;
       },
     });
-    const auth = await lookupIdentityAccount(mcpConfig, {
+    const auth = await lookupFixtureAssistant(mcpConfig, {
       provider: "fictional-replace",
       subject: "replacer",
     });
@@ -2657,7 +2660,7 @@ try {
     );
     const store = await storeForCurrentRequest(
       mcpConfig,
-      await lookupIdentityAccount(mcpConfig, {
+      await lookupFixtureAssistant(mcpConfig, {
         provider: "fictional-relabel",
         subject: "relabel",
       }),
@@ -2922,7 +2925,7 @@ try {
     });
     // The other connection loses its next commit's acknowledgment once.
     let loseAck = false;
-    const auth = await lookupIdentityAccount(mcpConfig, {
+    const auth = await lookupFixtureAssistant(mcpConfig, {
       provider: "fictional-started",
       subject: "editor",
     });

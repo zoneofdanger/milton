@@ -32,6 +32,7 @@ import {
 } from "../src/store";
 import {
   fixtureStore,
+  lookupFixtureAssistant,
   read,
   seedUsers,
   storeForCurrentRequest,
@@ -1948,7 +1949,7 @@ test("in one JSON-RPC batch, only the admitted call records usage", async () => 
       provider: issuer,
       subject: "batched",
     });
-    const auth = await lookupIdentityAccount(local.env, {
+    const auth = await lookupFixtureAssistant(local.env, {
       provider: issuer,
       subject: "batched",
     });
@@ -2402,7 +2403,7 @@ test("under Node's default flags, a body whose second answer to one id cannot be
   }
 }, 60000);
 
-test("a missing store_config row refuses uncached get_report and non-replayed create_memo with configuration and records no usage", async () => {
+test("a missing store_config row fails closed on get_report, non-replayed create_memo, and new-account admission with configuration and no writes", async () => {
   const local = await localStore();
   try {
     await appSchema(local.pg);
@@ -2489,6 +2490,25 @@ test("a missing store_config row refuses uncached get_report and non-replayed cr
         )
       )[0]!.n,
     ).toBe(0);
+    // New-account admission also fails closed and rolls back without creating a user.
+    const usersBefore = (
+      await local.db.query<{ n: number }>(
+        sql`SELECT count(*)::int AS n FROM users`,
+      )
+    )[0]!.n;
+    await expect(
+      resolveIdentityAccount(local.env, {
+        provider: issuer,
+        subject: "missing-config-fresh",
+      }),
+    ).rejects.toMatchObject({ code: "configuration" });
+    expect(
+      (
+        await local.db.query<{ n: number }>(
+          sql`SELECT count(*)::int AS n FROM users`,
+        )
+      )[0]!.n,
+    ).toBe(usersBefore);
     // Restoring the singleton row resumes both tools.
     await local.db.query(sql`INSERT INTO store_config(singleton) VALUES(1)`);
     const restoredReport = await call("get_report", { intent: goodIntent });
@@ -3454,7 +3474,7 @@ test("tool dispatch logs bounded final outcomes, invalid arguments, and unknown 
 });
 
 test("final outcomes include early refusal/read failure and a logging failure cannot reverse a save", async () => {
-  const { StoreError, lookupIdentityAccount } = await import("../src/store");
+  const { StoreError } = await import("../src/store");
   const local = await localStore(),
     events: import("../src/mcp").ToolCall[] = [];
   let server: ReturnType<typeof createMiltonServer> | undefined,
@@ -3465,7 +3485,7 @@ test("final outcomes include early refusal/read failure and a logging failure ca
       provider: issuer,
       subject: "outcome-fixture",
     });
-    const auth = await lookupIdentityAccount(local.env, {
+    const auth = await lookupFixtureAssistant(local.env, {
       provider: issuer,
       subject: "outcome-fixture",
     });

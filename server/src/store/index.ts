@@ -183,12 +183,20 @@ export async function resolveIdentityAccount(
             )[0];
             returning ||= row?.first_user_id !== id;
           }
-          await tx.query(sql`INSERT INTO trial_accounts(user_id,started_at,subscription_status)
-            SELECT u.id,u.created_at,
-              CASE WHEN ${returning} THEN 'canceled' END
-            FROM users u CROSS JOIN store_config c
-            WHERE u.id=${id} AND c.singleton=1 AND NOT u.test_account
-            AND (c.trials_enabled OR ${returning})`);
+          const [config] = await tx.query<{ trials_enabled: boolean }>(
+            sql`SELECT trials_enabled FROM store_config WHERE singleton=1`,
+          );
+          if (!config)
+            throw new StoreError(
+              "configuration",
+              "Account access is unavailable.",
+            );
+          if (config.trials_enabled || returning)
+            await tx.query(sql`INSERT INTO trial_accounts(user_id,started_at,subscription_status)
+              SELECT u.id,u.created_at,
+                CASE WHEN ${returning} THEN 'canceled' END
+              FROM users u
+              WHERE u.id=${id} AND NOT u.test_account`);
           account = { id, status: "active" };
         }
       }
@@ -234,15 +242,6 @@ const assistantStoreIdentity = Symbol("assistantStoreIdentity");
 export interface AssistantAuth extends VerifiedStoreAuth {
   readonly [assistantStoreIdentity]: true;
 }
-
-/** Private fixture bridge for `storeForCurrentRequest` in tests; never called
- * from production code. */
-export const fixtureAssistantAuth = (
-  auth: VerifiedStoreAuth,
-): AssistantAuth => ({
-  ...auth,
-  [assistantStoreIdentity]: true,
-});
 
 /** The id of the active account a sign-in identity owns; `subject` may be a
  * column of the enclosing statement. */

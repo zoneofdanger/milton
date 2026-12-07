@@ -15,6 +15,7 @@ covers:
   - server/scripts/check-runtime-role.ts
   - apps/auth/scripts/migrate.ts
   - scripts/check-migrations.ts
+  - server/test/fresh-schema.ts
   - server/src/auth-assistants.tsx
 ---
 
@@ -198,7 +199,30 @@ production order and snapshots are in [migrations](deploy/migrations.md).
 - Fresh installs apply every migration in `drizzle/` in order, with the owner files
   through 015 between `0012` and `0013` (005 grants on tables 0013 drops; 015 runs
   first, as in the release), and 016 after `0015`. After `0013`, `005-app-roles.sql` is
-  never rerun.
+  never rerun. `server/test/fresh-schema.ts` defines this 5-phase bootstrap manifest in
+  one place (verifying `server/drizzle/meta/_journal.json` matches every
+  `server/drizzle/*.sql` file and filtering `server/migrations/` to `.sql` files) for both
+  the single-session PGlite test (`server/test/deletion-inventory.test.ts`) and the
+  multi-role PostgreSQL 18 integration suite (`server/scripts/integration/context.ts`).
+- **PGlite role-guard contract:** `server/drizzle/` migrations must not contain unguarded
+  grants to Cloud Run login roles (`milton_app_runtime`, `milton_mcp_runtime`,
+  `milton_auth_runtime`). `server/test/local-store.ts` and standalone Drizzle tests
+  (`server/test/store-migrations.test.ts`) apply `server/drizzle/` directly onto fresh
+  PGlite without running `server/migrations/` or
+  `apps/auth/migrations/000-owner-prerequisites.sql`, so those roles do not exist in those
+  tests. Keep production runtime grants in `server/migrations/` owner files; if a Drizzle
+  migration ever needs a conditional role grant, guard it with valid PL/pgSQL
+  (`BEGIN ... END;`) and carry `-- no-drop-or-rename: <reason>` for the migration guard
+  ([checks](checks.md#migration-guards)):
+
+  ```sql
+  DO $$ BEGIN
+    IF EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'milton_app_runtime') THEN
+      GRANT ...;
+    END IF;
+  END $$;
+  ```
+
 - `0012_memos` adds the memo, kind, tweak, citation, served-report, cover sheet and Keep
   memos tables. `0013_drop_old_writing` dropped the writing tables memos replaced
   (cards, card versions, accepted changes, sample kinds, samples, sample versions and the
@@ -223,7 +247,9 @@ production order and snapshots are in [migrations](deploy/migrations.md).
 - Snapshot before every migration; the snapshot is the rollback, with no down scripts or
   reverse SQL. When a migration drops something the running code reads, release the
   code first: a drop names the merged PR that stopped the code (`code-stopped-by`). Until
-  Milton officially launches, there are no compatibility shims or rollback scripts.
+  Milton officially launches, there are no compatibility shims or rollback scripts. The
+  rollback-safe checklist for dropping the retired writing tables and columns is in
+  [migrations](deploy/migrations.md#deferred-schema-cleanup).
 - Run one migrator at a time. DDL and journal writes commit together; for an uncertain
   command outcome inspect the actual schema and journal before retrying.
 - Migrations that lock a busy table set their own short lock limits inside the

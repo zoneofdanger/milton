@@ -18,15 +18,24 @@ export interface RefuseStartupOptions {
   setExitCode?: (code: number) => void;
 }
 
-// Every refusal writes its line, runs optional cleanup, then exits 1 once the
-// write completes (a write to a pipe can finish after process.exit would have
-// ended it). A write or cleanup that never completes exits 1 at timeoutMs.
+const defaultExit = (code?: number) => {
+  if (code === undefined) process.exit();
+  else process.exit(code);
+};
+
+/**
+ * Every refusal writes its line, runs optional cleanup, then exits 1 once the
+ * write completes (a write to a pipe can finish after process.exit would have
+ * ended it). A write or cleanup that never completes exits 1 at timeoutMs.
+ * Callers with multiple refusal paths should serialize calls (or use
+ * `serveCloudRun`, which guards re-entrancy via its internal `refusing` flag).
+ */
 export async function refuseStartup({
   line,
   timeoutMs,
   onCleanup,
   stderr = process.stderr,
-  exit = (code?: number) => process.exit(code),
+  exit = defaultExit,
   setExitCode = (code: number) => {
     process.exitCode = code;
   },
@@ -65,7 +74,7 @@ export interface ServeCloudRunOptions {
     port: number;
     hostname: string;
   }) => ServerType;
-  signals?: Pick<NodeJS.Process, "once">;
+  signals?: Pick<NodeJS.Process, "on">;
   stderr?: Pick<NodeJS.WriteStream, "write">;
   exit?: (code?: number) => void;
   setExitCode?: (code: number) => void;
@@ -85,7 +94,7 @@ export function serveCloudRun({
   serveImpl = serve,
   signals = process,
   stderr = process.stderr,
-  exit = (code?: number) => process.exit(code),
+  exit = defaultExit,
   setExitCode = (code: number) => {
     process.exitCode = code;
   },
@@ -155,8 +164,8 @@ export function serveCloudRun({
     });
   };
 
-  signals.once("SIGTERM", shutdown);
-  signals.once("SIGINT", shutdown);
+  signals.on("SIGTERM", shutdown);
+  signals.on("SIGINT", shutdown);
 
   return server;
 }

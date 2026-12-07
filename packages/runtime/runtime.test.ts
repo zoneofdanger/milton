@@ -227,7 +227,7 @@ describe("serveCloudRun and refuseStartup", () => {
       const server = createServer();
       const signals = new EventEmitter() as unknown as Pick<
         NodeJS.Process,
-        "once"
+        "on"
       >;
       const returned = serveCloudRun({
         fetch: noopFetch,
@@ -262,7 +262,7 @@ describe("serveCloudRun and refuseStartup", () => {
               closed = true;
             },
           }) as unknown as ServerType,
-        signals: new EventEmitter() as unknown as Pick<NodeJS.Process, "once">,
+        signals: new EventEmitter() as unknown as Pick<NodeJS.Process, "on">,
       });
     } catch (error) {
       caught = error;
@@ -303,7 +303,7 @@ describe("serveCloudRun and refuseStartup", () => {
         closeCalls++;
       },
       serveImpl: () => server,
-      signals: signals as unknown as Pick<NodeJS.Process, "once">,
+      signals: signals as unknown as Pick<NodeJS.Process, "on">,
       stderr: {
         write: ((chunk: string, cb?: () => void) => {
           written.push(chunk);
@@ -319,7 +319,10 @@ describe("serveCloudRun and refuseStartup", () => {
 
     // Trigger SIGTERM: server.close() flips server.listening to false at once.
     signals.emit("SIGTERM");
-    // Second signal (SIGINT) is ignored by shuttingDown guard.
+    // Duplicate SIGTERM and SIGINT during drain must remain attached and ignored.
+    expect(signals.listenerCount("SIGTERM")).toBe(1);
+    expect(signals.listenerCount("SIGINT")).toBe(1);
+    signals.emit("SIGTERM");
     signals.emit("SIGINT");
     expect(server.listening).toBe(false);
 
@@ -363,7 +366,7 @@ describe("serveCloudRun and refuseStartup", () => {
         onCloseCalls++;
       },
       serveImpl: () => server,
-      signals: signals as unknown as Pick<NodeJS.Process, "once">,
+      signals: signals as unknown as Pick<NodeJS.Process, "on">,
       stderr: {
         write: ((chunk: string, cb?: () => void) => {
           written.push(chunk);
@@ -384,11 +387,13 @@ describe("serveCloudRun and refuseStartup", () => {
       "error",
       Object.assign(new Error("in use"), { code: "EADDRINUSE" }),
     );
-    // Duplicate error and concurrent SIGTERM must both be ignored while refusing.
+    // Duplicate error and repeated concurrent SIGTERMs must all be ignored while refusing.
     server.emit(
       "error",
       Object.assign(new Error("second"), { code: "EADDRINUSE" }),
     );
+    signals.emit("SIGTERM");
+    expect(signals.listenerCount("SIGTERM")).toBe(1);
     signals.emit("SIGTERM");
     expect(written).toEqual(['{"where":"startup","reason":"listen"}\n']);
     expect(exitCodes).toEqual([1]);
@@ -438,7 +443,7 @@ describe("serveCloudRun and refuseStartup", () => {
       formatListenError: () => "listen",
       onListeningError: () => {},
       serveImpl: () => stalled,
-      signals: stalledSignals as unknown as Pick<NodeJS.Process, "once">,
+      signals: stalledSignals as unknown as Pick<NodeJS.Process, "on">,
       exit: (code) => {
         stalledExits.push(code);
       },
@@ -475,7 +480,7 @@ describe("serveCloudRun and refuseStartup", () => {
         void refuse('{"where":"listener"}');
       },
       serveImpl: () => draining,
-      signals: drainSignals as unknown as Pick<NodeJS.Process, "once">,
+      signals: drainSignals as unknown as Pick<NodeJS.Process, "on">,
       stderr: {
         write: ((_chunk: string, cb?: () => void) => {
           finishWrite = () => cb?.();
@@ -502,6 +507,123 @@ describe("serveCloudRun and refuseStartup", () => {
     await Bun.sleep(10);
     expect(drainExits).toEqual([1]);
   });
+
+  test("preserves non-zero process.exitCode across SIGTERM drain and ignores duplicate SIGTERM on real Node 26", async () => {
+    const authCwd = fileURLToPath(new URL("../../apps/auth", import.meta.url));
+    const spawnNode = (script: string) =>
+      Bun.spawn(
+        [
+          "node",
+          "--experimental-strip-types",
+          "--input-type=module",
+          "-e",
+          script,
+        ],
+        {
+          cwd: authCwd,
+          stdout: "pipe",
+          stderr: "pipe",
+        },
+      );
+
+    // Case 1: graceful SIGTERM drain preserves non-zero process.exitCode and ignores a second SIGTERM.
+    {
+      const child = spawnNode(`
+        import { serveCloudRun } from "@milton/runtime/cloud-run";
+        const server = serveCloudRun({
+          fetch: () => new Response("ok"),
+          port: 0,
+          hostname: "127.0.0.1",
+          requestTimeoutMs: 15_000,
+          refusalTimeoutMs: 2_000,
+          formatListenError: () => "listen",
+          onListeningError: () => {},
+          onClose: async () => {
+            await new Promise((r) => setTimeout(r, 80));
+            process.stdout.write("closed\\n");
+          },
+        });
+        server.once("listening", () => {
+          process.exitCode = 7;
+          process.stdout.write("ready\\n");
+        });
+      `);
+      let stdout = "";
+      let stderr = "";
+      const readOut = (async () => {
+        for await (const chunk of child.stdout)
+          stdout += Buffer.from(chunk).toString();
+      })();
+      const readErr = (async () => {
+        for await (const chunk of child.stderr)
+          stderr += Buffer.from(chunk).toString();
+      })();
+      const stop = setTimeout(() => child.kill("SIGKILL"), 10_000);
+      while (!stdout.includes("ready\n")) await Bun.sleep(10);
+      child.kill("SIGTERM");
+      await Bun.sleep(20);
+      child.kill("SIGTERM");
+      const exitCode = await child.exited;
+      clearTimeout(stop);
+      await Promise.all([readOut, readErr]);
+      expect(stderr).toBe("");
+      expect(stdout).toBe("ready\nclosed\n");
+      expect(child.signalCode).toBeNull();
+      expect(exitCode).toBe(7);
+    }
+
+    // Case 2: duplicate SIGTERM while a startup refusal is running does not terminate before cleanup/exit 1.
+    {
+      const holder = createServer();
+      await new Promise<void>((resolve) =>
+        holder.listen(0, "127.0.0.1", resolve),
+      );
+      const { port } = holder.address() as import("node:net").AddressInfo;
+      try {
+        const child = spawnNode(`
+          import { serveCloudRun } from "@milton/runtime/cloud-run";
+          serveCloudRun({
+            fetch: () => new Response("ok"),
+            port: ${port},
+            hostname: "127.0.0.1",
+            requestTimeoutMs: 15_000,
+            refusalTimeoutMs: 2_000,
+            formatListenError: () => "refusal_line",
+            onListeningError: () => {},
+            onRefusalCleanup: async () => {
+              process.stdout.write("refusing\\n");
+              await new Promise((r) => setTimeout(r, 80));
+              process.stdout.write("cleaned\\n");
+            },
+          });
+        `);
+        let stdout = "";
+        let stderr = "";
+        const readOut = (async () => {
+          for await (const chunk of child.stdout)
+            stdout += Buffer.from(chunk).toString();
+        })();
+        const readErr = (async () => {
+          for await (const chunk of child.stderr)
+            stderr += Buffer.from(chunk).toString();
+        })();
+        const stop = setTimeout(() => child.kill("SIGKILL"), 10_000);
+        while (!stdout.includes("refusing\n")) await Bun.sleep(10);
+        child.kill("SIGTERM");
+        await Bun.sleep(15);
+        child.kill("SIGTERM");
+        const exitCode = await child.exited;
+        clearTimeout(stop);
+        await Promise.all([readOut, readErr]);
+        expect(stderr).toBe("refusal_line\n");
+        expect(stdout).toBe("refusing\ncleaned\n");
+        expect(child.signalCode).toBeNull();
+        expect(exitCode).toBe(1);
+      } finally {
+        await new Promise((resolve) => holder.close(resolve));
+      }
+    }
+  }, 15_000);
 });
 
 describe("@milton/runtime hygiene", () => {

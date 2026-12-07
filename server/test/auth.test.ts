@@ -40,6 +40,8 @@ import {
   protocolFixture,
 } from "./auth-fixtures";
 import { authAdmission, trialFingerprints } from "../src/auth-admission";
+import { lifecycle } from "../src/auth-lifecycle";
+import { beginLogin } from "../src/auth-oidc";
 import { accessSummary } from "../src/auth-assistants";
 import { ensureSubscription } from "../src/billing";
 import { trialStatus } from "../src/store/trials";
@@ -1077,10 +1079,11 @@ test("billing checkout and portal: 503 without config; signed-in CSRF forms; the
     expect(stripe.calls).toEqual([listCall]);
     stripe.down = "POST /v1/billing_portal/sessions";
     expect((await send("/billing/portal", {})).status).toBe(503);
-    // Logged as a sign-in failure is: where, class and code, nothing of Stripe's.
+    // Logged as a sign-in failure is: where, fixed non-PII reason, class and
+    // code, never Stripe's message or request values.
     expect(logged.mock.calls.map(([line]) => String(line))).toEqual(
       Array(2).fill(
-        '{"event":"unexpected_error","where":"billing","class":"AuthError","code":"billing_unavailable"}',
+        '{"event":"unexpected_error","where":"billing","reason":"stripe_http_500","class":"AuthError","code":"billing_unavailable"}',
       ),
     );
     logged.mockRestore();
@@ -1120,7 +1123,7 @@ test("billing checkout and portal: 503 without config; signed-in CSRF forms; the
     await leavesFor(await send("/billing/checkout", {}), checkoutUrl);
     expect(failing.mock.calls.map(([line]) => String(line))).toEqual(
       Array(2).fill(
-        '{"event":"unexpected_error","where":"billing","class":"AuthError","code":"billing_unavailable"}',
+        '{"event":"unexpected_error","where":"billing","reason":"stripe_http_500","class":"AuthError","code":"billing_unavailable"}',
       ),
     );
     failing.mockRestore();
@@ -3403,14 +3406,27 @@ test("only a body read the client broke off is the client's 400: any other faile
       },
     });
   };
-  // Over the bound, with a cancel that fails: an error inside the size bound.
+  // Over the bound, with a cancel that rejects: still answers 413 cleanly.
   const overWithFailingCancel = () =>
     new ReadableStream<Uint8Array>({
       pull(controller) {
         controller.enqueue(new Uint8Array(200_000));
       },
       cancel() {
-        throw new Error("Fixture");
+        return Promise.reject(new Error("Fixture"));
+      },
+    });
+  // A failure inside the size-bound loop itself (outside reader.read()).
+  const failingSizeBound = () =>
+    new ReadableStream<Uint8Array>({
+      pull(controller) {
+        const bad = new Uint8Array(1);
+        Object.defineProperty(bad, "byteLength", {
+          get() {
+            throw new Error("Fixture");
+          },
+        });
+        controller.enqueue(bad);
       },
     });
   const post = (body: ReadableStream<Uint8Array>) =>
@@ -3436,6 +3452,12 @@ test("only a body read the client broke off is the client's 400: any other faile
       ).status,
     ).toBe(400);
     expect(errors.mock.calls).toEqual([]);
+    // Over the bound with a rejecting cancel still answers 413 with security headers and logs nothing.
+    const overReply = await post(overWithFailingCancel());
+    expect(overReply.status).toBe(413);
+    expect(overReply.headers.get("Cache-Control")).toBe("no-store");
+    expect(overReply.headers.get("Referrer-Policy")).toBe("no-referrer");
+    expect(errors.mock.calls).toEqual([]);
     // Milton's: memory pressure in the read, a bug in the stream code, an
     // error with another code, and a failure inside the bound.
     const own: [ReadableStream<Uint8Array>, object][] = [
@@ -3452,7 +3474,7 @@ test("only a body read the client broke off is the client's 400: any other faile
         ),
         { class: "Error", code: "ERR_INTERNAL_ASSERTION" },
       ],
-      [overWithFailingCancel(), { class: "Error" }],
+      [failingSizeBound(), { class: "Error" }],
     ];
     for (const [body, logged] of own) {
       errors.mockClear();
@@ -3460,6 +3482,67 @@ test("only a body read the client broke off is the client's 400: any other faile
       expect(
         errors.mock.calls.map(([line]) => JSON.parse(String(line))),
       ).toEqual([{ event: "unexpected_error", where: "http", ...logged }]);
+    }
+    // Direct unit checks on boundRequest: both 413 paths set no-store +
+    // no-referrer, release the stream lock, and ignore rejected cancel().
+    const { boundRequest } = await import("../src/http");
+    const byHeader = await boundRequest(
+      new Request(appOrigin + "/logout", {
+        method: "POST",
+        headers: { "Content-Length": "100" },
+        body: "a",
+      }),
+      10,
+    );
+    expect(byHeader).toBeInstanceOf(Response);
+    const headerRes = byHeader as Response;
+    expect(headerRes.status).toBe(413);
+    expect(headerRes.headers.get("Cache-Control")).toBe("no-store");
+    expect(headerRes.headers.get("Referrer-Policy")).toBe("no-referrer");
+    expect(await headerRes.json()).toEqual({ error: "request_too_large" });
+
+    for (const rejectCancel of [false, true]) {
+      const stream = new ReadableStream<Uint8Array>({
+        pull(controller) {
+          controller.enqueue(new Uint8Array(8));
+        },
+        cancel() {
+          if (rejectCancel) return Promise.reject(new Error("cancel failed"));
+        },
+      });
+      const req = new Request(appOrigin + "/logout", {
+        method: "POST",
+        body: stream,
+        duplex: "half",
+      } as RequestInit);
+      const bounded = await boundRequest(req, 10);
+      expect(bounded).toBeInstanceOf(Response);
+      const res = bounded as Response;
+      expect(res.status).toBe(413);
+      expect(res.headers.get("Cache-Control")).toBe("no-store");
+      expect(res.headers.get("Referrer-Policy")).toBe("no-referrer");
+      expect(await res.json()).toEqual({ error: "request_too_large" });
+      expect(req.body!.locked).toBe(false);
+    }
+
+    // Lock is also released on ECONNRESET and on unexpected read throws.
+    for (const err of [
+      Object.assign(new Error("reset"), { code: "ECONNRESET" }),
+      new TypeError("boom"),
+    ]) {
+      const req = new Request(appOrigin + "/logout", {
+        method: "POST",
+        body: failing(err),
+        duplex: "half",
+      } as RequestInit);
+      if ((err as { code?: string }).code === "ECONNRESET") {
+        const res = await boundRequest(req);
+        expect(res).toBeInstanceOf(Response);
+        expect((res as Response).status).toBe(400);
+      } else {
+        await expect(boundRequest(req)).rejects.toBe(err);
+      }
+      expect(req.body!.locked).toBe(false);
     }
   } finally {
     errors.mockRestore();
@@ -4351,9 +4434,21 @@ test("checkout reads Stripe before trusting a stored subscription, stores what i
       expect(await access()).toBe(had);
     }
     // Logged either way, so a read that keeps failing stays visible.
+    const reasonFor = (how: string | undefined) =>
+      how === "5xx"
+        ? "stripe_http_502"
+        : how === "unreachable"
+          ? "stripe_network"
+          : "stripe_timeout";
     expect(quiet.mock.calls.map(([line]) => String(line))).toEqual(
-      Array(failures.length).fill(
-        '{"event":"unexpected_error","where":"billing","class":"AuthError","code":"billing_unavailable"}',
+      failures.map(([, how]) =>
+        JSON.stringify({
+          event: "unexpected_error",
+          where: "billing",
+          reason: reasonFor(how),
+          class: "AuthError",
+          code: "billing_unavailable",
+        }),
       ),
     );
     // A test account is refused before any Stripe call, whatever it holds.
@@ -4366,3 +4461,467 @@ test("checkout reads Stripe before trusting a stored subscription, stores what i
     await fixture.dispose();
   }
 }, 30000);
+
+test("unexpected failures in lifecycle, admission and OIDC log once without leaking or double-logging", async () => {
+  const local = await pageFixture("log-person");
+  const protocol = await protocolFixture(local.config);
+  const logged = spyOn(console, "error").mockImplementation(() => {});
+  const lines = () =>
+    logged.mock.calls.map(([line]) => JSON.parse(String(line)));
+  const pgTerminating = () =>
+    Object.assign(new Error("terminating"), { code: "57P01" });
+  const pgDownDb = {
+    ...local.db,
+    query: async () => {
+      throw pgTerminating();
+    },
+    transaction: async () => {
+      throw pgTerminating();
+    },
+    withConnection: async () => {
+      throw pgTerminating();
+    },
+  };
+  const store57P01 = {
+    event: "unexpected_error",
+    where: "store",
+    class: "Error",
+    code: "57P01",
+  };
+  const sessionUser = {
+    id: "log-person",
+    subject: "log-person",
+    sid: "sid",
+    binding: "binding",
+    incarnation: "f:1",
+    generation: "f:2",
+    email: "fixture@example.invalid",
+  };
+  try {
+    // 1. lifecycle: raw PG outage logs ONCE under "store" (never double/triple logged).
+    const downCycle = lifecycle({
+      config: { ...local.config, storeDatabase: pgDownDb },
+      token: local.token,
+      signedIn: async () => sessionUser,
+      fresh: async () => {},
+    });
+    logged.mockClear();
+    await expect(downCycle.pending("disconnect")).rejects.toMatchObject({
+      code: "auth_unavailable",
+    });
+    expect(lines()).toEqual([store57P01]);
+    logged.mockClear();
+    await expect(downCycle.pending("delete")).rejects.toMatchObject({
+      code: "auth_unavailable",
+    });
+    expect(lines()).toEqual([store57P01]);
+
+    // Invalid lifecycle rows log once under "lifecycle" (ZodError / lifecycle_row_invalid).
+    const badRowDb = {
+      ...local.db,
+      async query<Row extends Record<string, unknown>>(): Promise<Row[]> {
+        return [
+          { operation_id: "not-a-uuid", progress: "bogus" },
+        ] as unknown as Row[];
+      },
+    };
+    const badCycle = lifecycle({
+      config: { ...local.config, storeDatabase: badRowDb },
+      token: local.token,
+      signedIn: async () => sessionUser,
+      fresh: async () => {},
+    });
+    logged.mockClear();
+    await expect(badCycle.pending("disconnect")).rejects.toMatchObject({
+      code: "auth_unavailable",
+    });
+    expect(lines()).toEqual([
+      { event: "unexpected_error", where: "lifecycle", class: "ZodError" },
+    ]);
+    logged.mockClear();
+    await expect(badCycle.pending("delete")).rejects.toMatchObject({
+      code: "auth_unavailable",
+    });
+    expect(lines()).toEqual([
+      {
+        event: "unexpected_error",
+        where: "lifecycle",
+        reason: "lifecycle_row_invalid",
+        class: "ZodError",
+      },
+    ]);
+
+    // startOperation: PG outage logs once under "store"; saveEligibility key
+    // mismatch logs once under "lifecycle" with reason eligibility_key_mismatch;
+    // 403 fresh_sign_in_required stays unlogged.
+    await resolveIdentityAccount(local.env, {
+      provider: issuer,
+      subject: "log-person",
+    });
+    const { userId } = await lookupIdentityAccount(local.env, {
+      provider: issuer,
+      subject: "log-person",
+    });
+    const opId = crypto.randomUUID();
+    const startFailDb = {
+      ...local.db,
+      transaction: async <T>(
+        _work: Parameters<typeof local.db.transaction<T>>[0],
+      ): Promise<T> => {
+        throw pgTerminating();
+      },
+    };
+    const startFailCycle = lifecycle({
+      config: { ...local.config, storeDatabase: startFailDb },
+      token: local.token,
+      signedIn: async () => sessionUser,
+      fresh: async () => {},
+    });
+    logged.mockClear();
+    await expect(startFailCycle.run("delete", opId)).rejects.toMatchObject({
+      code: "auth_unavailable",
+    });
+    expect(lines()).toEqual([store57P01]);
+
+    // saveEligibility key mismatch inside startOperation logs lifecycle + eligibility_key_mismatch.
+    const badKeyCycle = lifecycle({
+      config: { ...local.config, trialFingerprintKey: "wrong-key" },
+      token: local.token,
+      signedIn: async () => sessionUser,
+      fresh: async () => {},
+    });
+    logged.mockClear();
+    await expect(badKeyCycle.run("delete", opId)).rejects.toMatchObject({
+      code: "auth_unavailable",
+    });
+    expect(lines()).toEqual([
+      {
+        event: "unexpected_error",
+        where: "lifecycle",
+        reason: "eligibility_key_mismatch",
+        class: "AuthError",
+        code: "auth_unavailable",
+      },
+    ]);
+
+    // 403 AuthError (stale session) inside startOperation is not logged.
+    await local.db.query(
+      sql`UPDATE milton_guard.fixture_authority SET fresh=false WHERE subject='log-person'`,
+    );
+    logged.mockClear();
+    await expect(badKeyCycle.run("delete", opId)).rejects.toMatchObject({
+      code: "fresh_sign_in_required",
+    });
+    expect(lines()).toEqual([]);
+    await local.db.query(
+      sql`UPDATE milton_guard.fixture_authority SET fresh=true WHERE subject='log-person'`,
+    );
+
+    // Insert a pending operation, then verify advanceOperation failures:
+    // (a) raw PG outage logs ONCE under "store" and skips the fallback findOperation query.
+    const { hash } = await import("../src/auth-oidc");
+    await local.db.query(
+      sql`INSERT INTO milton_app.lifecycle(operation_id,issuer,subject,incarnation,user_id,client_id,kind,requester_hash)
+        VALUES(${opId}::uuid,${issuer},${sessionUser.id},${sessionUser.incarnation},${userId},'','delete',${hash(local.token)})`,
+    );
+    let queries = 0;
+    const flapDb = {
+      ...local.db,
+      query: async <R extends Record<string, unknown>>(
+        s: Parameters<typeof local.db.query<R>>[0],
+      ) => {
+        if (++queries === 1) return local.db.query<R>(s);
+        throw pgTerminating();
+      },
+    };
+    const flapCycle = lifecycle({
+      config: { ...local.config, storeDatabase: flapDb },
+      token: local.token,
+      signedIn: async () => sessionUser,
+      fresh: async () => {},
+    });
+    logged.mockClear();
+    const res = await flapCycle.run("delete", opId);
+    expect(res.failed).toBe(true);
+    expect(res.operation.operation_id).toBe(opId);
+    expect(queries).toBe(2);
+    expect(lines()).toEqual([store57P01]);
+
+    // (b) non-store_unavailable failure (e.g., Stripe failure during delete)
+    // logs once under "lifecycle" with attached Stripe reason and falls back cleanly.
+    await local.db.query(
+      sql`INSERT INTO trial_accounts(user_id,started_at,stripe_customer_id,subscription_status)
+        VALUES(${userId},clock_timestamp(),'cus_fixture','active')`,
+    );
+    const { billing: badStripe } = fakeStripe();
+    badStripe.fetch = async () =>
+      Response.json(
+        { error: { code: "resource_missing", message: "No such customer" } },
+        { status: 404 },
+      );
+    const stripeCycle = lifecycle({
+      config: { ...local.config, billing: badStripe },
+      token: local.token,
+      signedIn: async () => sessionUser,
+      fresh: async () => {},
+    });
+    logged.mockClear();
+    const stripeRes = await stripeCycle.run("delete", opId);
+    expect(stripeRes.failed).toBe(true);
+    expect(stripeRes.operation.progress).toBe("refused");
+    expect(lines()).toEqual([
+      {
+        event: "unexpected_error",
+        where: "lifecycle",
+        reason: "stripe_http_404_resource_missing",
+        class: "AuthError",
+        code: "billing_unavailable",
+      },
+    ]);
+
+    // 2. admission: eligibility_key_mismatch logs reason; raw PG 57P01 logs
+    // once under "store"; 4xx & ensureSubscription auth_unavailable do not double-log.
+    const postAdmit = (cfg: typeof local.config, path: string, body: unknown) =>
+      authAdmission(cfg)(
+        new Request(appOrigin + path, {
+          method: "POST",
+          headers: {
+            Authorization: "Bearer " + cfg.admissionSecret,
+            "Content-Type": "application/json",
+          },
+          body: JSON.stringify(body),
+        }),
+      );
+    const admitPayload = {
+      issuer,
+      subject: "admit-log",
+      continuation: "b".repeat(64),
+      verifiedEmail: "admit@example.invalid",
+      verifiedIdentities: [],
+    };
+    logged.mockClear();
+    expect(
+      (
+        await postAdmit(
+          { ...local.config, trialFingerprintKey: "wrong-key" },
+          "/internal/auth/admit",
+          admitPayload,
+        )
+      ).status,
+    ).toBe(503);
+    expect(lines()).toEqual([
+      {
+        event: "unexpected_error",
+        where: "admission",
+        reason: "eligibility_key_mismatch",
+        class: "Error",
+      },
+    ]);
+
+    // preserve-eligibility: 4xx logs nothing; key mismatch logs admission with
+    // reason; raw PG error inside tx logs once under "store".
+    const preserveUnknown = {
+      issuer,
+      subject: "no-such-subject",
+      sid: "sid",
+      incarnation: "f:1",
+      generation: "f:2",
+    };
+    logged.mockClear();
+    expect(
+      (
+        await postAdmit(
+          local.config,
+          "/internal/auth/preserve-eligibility",
+          preserveUnknown,
+        )
+      ).status,
+    ).toBe(401);
+    expect(lines()).toEqual([]);
+
+    await resolveIdentityAccount(local.env, {
+      provider: issuer,
+      subject: "preserve-person",
+    });
+    await local.db.query(
+      sql`INSERT INTO milton_guard.fixture_authority(subject) VALUES('preserve-person')`,
+    );
+    const preserveKnown = {
+      issuer,
+      subject: "preserve-person",
+      sid: "sid",
+      incarnation: "f:1",
+      generation: "f:2",
+    };
+    logged.mockClear();
+    expect(
+      (
+        await postAdmit(
+          { ...local.config, trialFingerprintKey: "wrong-key" },
+          "/internal/auth/preserve-eligibility",
+          preserveKnown,
+        )
+      ).status,
+    ).toBe(503);
+    expect(lines()).toEqual([
+      {
+        event: "unexpected_error",
+        where: "admission",
+        reason: "eligibility_key_mismatch",
+        class: "AuthError",
+        code: "auth_unavailable",
+      },
+    ]);
+
+    logged.mockClear();
+    expect(
+      (
+        await postAdmit(
+          { ...local.config, storeDatabase: startFailDb },
+          "/internal/auth/preserve-eligibility",
+          preserveKnown,
+        )
+      ).status,
+    ).toBe(503);
+    expect(lines()).toEqual([store57P01]);
+
+    // /internal/auth/admit: raw PG outage logs once under "store"; Stripe failure
+    // inside ensureSubscription logs billing only (not admission).
+    logged.mockClear();
+    expect(
+      (
+        await postAdmit(
+          { ...local.config, storeDatabase: pgDownDb },
+          "/internal/auth/admit",
+          admitPayload,
+        )
+      ).status,
+    ).toBe(503);
+    expect(lines()).toEqual([store57P01]);
+
+    await local.db.query(sql`UPDATE store_config SET trials_enabled=true`);
+    const { stripe, billing } = fakeStripe();
+    stripe.down = true;
+    logged.mockClear();
+    expect(
+      (
+        await postAdmit(
+          { ...local.config, billing },
+          "/internal/auth/admit",
+          admitPayload,
+        )
+      ).status,
+    ).toBe(503);
+    expect(lines()).toEqual([
+      {
+        event: "unexpected_error",
+        where: "billing",
+        reason: "stripe_http_500",
+        class: "AuthError",
+        code: "billing_unavailable",
+      },
+    ]);
+
+    // 3. OIDC beginLogin: raw PG outage logs once under "store"; non-store_unavailable
+    // failure logs once under "oidc".
+    logged.mockClear();
+    await expect(
+      beginLogin({
+        ...local.config,
+        authFetch: protocol.transport,
+        storeDatabase: pgDownDb,
+      }),
+    ).rejects.toMatchObject({ code: "auth_unavailable" });
+    expect(lines()).toEqual([store57P01]);
+
+    const configFailDb = {
+      ...local.db,
+      transaction: async <T>(): Promise<T> => {
+        throw new StoreError("configuration", "fictional config fault", 503);
+      },
+    };
+    logged.mockClear();
+    await expect(
+      beginLogin({
+        ...local.config,
+        authFetch: protocol.transport,
+        storeDatabase: configFailDb,
+      }),
+    ).rejects.toMatchObject({ code: "auth_unavailable" });
+    expect(lines()).toEqual([
+      {
+        event: "unexpected_error",
+        where: "oidc",
+        class: "StoreError",
+        code: "configuration",
+      },
+    ]);
+  } finally {
+    logged.mockRestore();
+    await local.dispose();
+  }
+});
+
+test("billing error pages link back to the TPS report except when the account is deleting or unavailable", async () => {
+  const { stripe, billing } = fakeStripe();
+  const fixture = await accountFixture({ billing });
+  const { local, send } = fixture;
+  const quiet = spyOn(console, "error").mockImplementation(() => {});
+  const backLink = '<p><a href="/">Back to your TPS report</a></p>';
+  try {
+    await send("/");
+    // 409 trial_not_started and 409 subscription_not_found render the back link.
+    const noTrial = await send("/billing/checkout", {});
+    expect(noTrial.status).toBe(409);
+    expect(await noTrial.text()).toContain(backLink);
+
+    const noSub = await send("/billing/portal", {});
+    expect(noSub.status).toBe(409);
+    expect(await noSub.text()).toContain(backLink);
+
+    // 503 billing_unavailable on checkout and portal renders the back link.
+    await local.db.query(sql`UPDATE store_config SET trials_enabled=true`);
+    await local.db.query(
+      sql`INSERT INTO trial_accounts(user_id,started_at,stripe_customer_id,subscription_status)
+        SELECT id,clock_timestamp(),'cus_fixture','canceled' FROM users`,
+    );
+    stripe.down = true;
+    const checkoutDown = await send("/billing/checkout", {});
+    expect(checkoutDown.status).toBe(503);
+    expect(await checkoutDown.text()).toContain(backLink);
+
+    const portalDown = await send("/billing/portal", {});
+    expect(portalDown.status).toBe(503);
+    expect(await portalDown.text()).toContain(backLink);
+    stripe.down = false;
+
+    // 409 account_deleting omits the back link on both routes.
+    const { userId } = await lookupIdentityAccount(local.env, {
+      provider: issuer,
+      subject: "account",
+    });
+    const { hash } = await import("../src/auth-oidc");
+    await local.db.query(
+      sql`INSERT INTO milton_app.lifecycle(operation_id,issuer,subject,incarnation,user_id,client_id,kind,progress,requester_hash)
+        VALUES(${crypto.randomUUID()}::uuid,${issuer},'account','f:1',${userId},'','delete','refused',${hash(local.token)})`,
+    );
+    for (const path of ["/billing/checkout", "/billing/portal"]) {
+      const deleting = await send(path, {});
+      expect([path, deleting.status]).toEqual([path, 409]);
+      const html = await deleting.text();
+      expect(html).toContain("being deleted");
+      expect(html).not.toContain(backLink);
+    }
+
+    // 403 account_unavailable also omits the back link.
+    await local.db.query(
+      sql`UPDATE users SET status='deleting' WHERE id=${userId}`,
+    );
+    const unavail = await send("/billing/checkout", {});
+    expect(unavail.status).toBe(403);
+    expect(await unavail.text()).not.toContain(backLink);
+  } finally {
+    quiet.mockRestore();
+    await fixture.dispose();
+  }
+});

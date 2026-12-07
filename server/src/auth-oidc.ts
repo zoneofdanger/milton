@@ -6,7 +6,7 @@ import type { RuntimeConfig } from "./config";
 import { isLoopback } from "./config";
 import { logUnexpected } from "./error-log";
 import { inOrder } from "./http";
-import { database } from "./store";
+import { database, StoreError } from "./store";
 import { AuthError } from "./token";
 import {
   appActive,
@@ -133,7 +133,9 @@ export async function beginLogin(
         sql`INSERT INTO milton_app.flow(state_hash,browser_hash,nonce,verifier,destination) VALUES(${hash(state)},${hash(browser)},${nonce},${verifier},${destination})`,
       );
     });
-  } catch {
+  } catch (error) {
+    if (!(error instanceof StoreError && error.code === "store_unavailable"))
+      logUnexpected("oidc", error);
     throw unavailable();
   }
   return {

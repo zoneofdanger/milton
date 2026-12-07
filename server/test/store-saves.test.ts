@@ -1052,6 +1052,141 @@ test("a diff that throws answers as it did before the gate moved: Milton is unav
   }
 });
 
+test("started_from and replaces with first_draft_missing diff once under DiffFailure before admission, and oversized saves skip diffing while still recording receipted refusal", async () => {
+  const local = await localStore();
+  let diff = spyOn(diffs, "changeList");
+  try {
+    await appSchema(local.pg);
+    const identity = { provider: "neon", subject: "single-diff" };
+    await resolveIdentityAccount(local.env, identity);
+    const auth = await lookupIdentityAccount(local.env, identity);
+    const store = await storeForCurrentRequest(local.env, auth, {
+      issuer: "fixture",
+      clientId: "fixture",
+    });
+    const tools = createStoreMemoTools(store);
+    const count = async (table: string) =>
+      (
+        await local.pg.query<{ n: number }>(
+          `SELECT count(*)::int AS n FROM ${table} WHERE user_id=$1`,
+          [auth.userId],
+        )
+      ).rows[0]!.n;
+
+    // Seed one memo with a kept first draft.
+    const initialFinal = "Dana, thanks for the invite. Thursday doesn't work.";
+    const seeded = await store.saveMemo(
+      memoSave({ first_draft: draft, mode: "draft", final: initialFinal }),
+    );
+    const memoId = seeded.memo!.memo_id;
+
+    // 1. started_from carrying its own first_draft invokes changeList ONCE
+    // (using the matched memo's stored first_draft, not twice).
+    diff.mockClear();
+    const editedFinal = "Dana, thanks. Thursday doesn't work; try Friday?";
+    const startedOk = await store.saveMemo(
+      memoSave({
+        first_draft: initialFinal,
+        mode: "edit",
+        started_from: initialFinal,
+        final: editedFinal,
+      }),
+    );
+    expect(startedOk).toMatchObject({
+      status: "saved",
+      memo: { memo_id: memoId },
+      replaced: true,
+    });
+    expect(diff).toHaveBeenCalledTimes(1);
+    expect(diff).toHaveBeenCalledWith(draft, editedFinal);
+
+    // 2. Injected changeList throw on started_from and on replaces with
+    // first_draft_missing rethrows error.cause verbatim at store boundary
+    // (and yields store_unavailable at MCP), with 0 new usage rows / receipts,
+    // and succeeds on retry.
+    const startedRetry = memoSave({
+      first_draft: editedFinal,
+      mode: "edit",
+      started_from: editedFinal,
+      final: "Dana, Friday works.",
+    });
+    const replacesRetry = replaceOf(memoId, "Dana, Monday works.", {
+      first_draft: undefined,
+      first_draft_missing: true,
+    });
+    for (const [label, retryInput] of [
+      ["started_from", startedRetry],
+      ["replaces first_draft_missing", replacesRetry],
+    ] as const) {
+      const beforeUsage = await count("usage_calls");
+      const beforeReceipts = await count("save_requests");
+      const cause = new Error(`injected diff boom: ${label}`);
+      diff.mockImplementation(() => {
+        throw cause;
+      });
+      // Store boundary rethrows cause verbatim.
+      let caught: unknown;
+      try {
+        await store.saveMemo(retryInput);
+      } catch (error) {
+        caught = error;
+      }
+      expect(caught).toBe(cause);
+      expect([
+        label,
+        await count("usage_calls"),
+        await count("save_requests"),
+      ]).toEqual([label, beforeUsage, beforeReceipts]);
+      // MCP boundary maps to store_unavailable with 0 usage & 0 receipts.
+      expect(read(await tools.create_memo(retryInput))).toEqual({
+        code: "store_unavailable",
+        error: "store_unavailable",
+        message: "Milton is unavailable. No save outcome is confirmed.",
+        next: nextSteps.store_unavailable,
+      });
+      expect([
+        label,
+        await count("usage_calls"),
+        await count("save_requests"),
+      ]).toEqual([label, beforeUsage, beforeReceipts]);
+      // Once diff works, the exact same request succeeds and records 1 usage & 1 receipt.
+      diff.mockRestore();
+      diff = spyOn(diffs, "changeList");
+      expect(read(await tools.create_memo(retryInput))).toMatchObject({
+        status: "saved",
+        memo: { memo_id: memoId },
+        replaced: true,
+      });
+      expect([
+        label,
+        await count("usage_calls"),
+        await count("save_requests"),
+      ]).toEqual([label, beforeUsage + 1, beforeReceipts + 1]);
+    }
+
+    // 3. Oversized request (> 256 KiB) skips changeList, still admits usage
+    // and writes the request_too_large receipt.
+    diff.mockClear();
+    const beforeUsage = await count("usage_calls");
+    const beforeReceipts = await count("save_requests");
+    const huge = memoSave({
+      first_draft: "a".repeat(200_000),
+      mode: "draft",
+      final: "b".repeat(200_000),
+    });
+    expect(read(await tools.create_memo(huge))).toMatchObject({
+      status: "failed",
+      error: "request_too_large",
+    });
+    expect(diff).not.toHaveBeenCalled();
+    expect(await count("usage_calls")).toBe(beforeUsage + 1);
+    expect(await count("save_requests")).toBe(beforeReceipts + 1);
+  } finally {
+    diff.mockRestore();
+    await local.dispose();
+  }
+});
+
 // docs/saves.md, "Starting text": the invariant on generated inputs. Each case
 // seeds the same memos into two accounts, then sends one save to the first
 // with started_from and to the second without it.

@@ -140,6 +140,13 @@ export function browserPages(config: RuntimeConfig) {
             <p>
               <a href="/account/memos">Back to Memo settings</a>
             </p>
+          ) : (url.pathname === "/billing/checkout" ||
+              url.pathname === "/billing/portal") &&
+            failure.code !== "account_unavailable" &&
+            failure.code !== "account_deleting" ? (
+            <p>
+              <a href="/">Back to your TPS report</a>
+            </p>
           ) : (
             isMemoRoute(url.pathname) && (
               <p>

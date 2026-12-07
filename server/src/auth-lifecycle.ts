@@ -1,15 +1,24 @@
 import { sql } from "drizzle-orm";
 import { z } from "zod";
 import type { RuntimeConfig } from "./config";
-import { database, lockActiveAccount, lookupIdentityAccount } from "./store";
+import {
+  database,
+  lockActiveAccount,
+  lookupIdentityAccount,
+  StoreError,
+} from "./store";
 import type { StoreDatabase, StoreSession } from "./store/database";
 import type { PageContext, SessionUser } from "./auth-session";
 import { endStripeCustomer } from "./billing";
 import { hash } from "./auth-oidc";
 import { invalid, unavailable } from "./auth-authority";
 import { AuthError } from "./token";
+import { logUnexpected } from "./error-log";
 import { securityStatus } from "./auth-authority";
 import { eligibilityProof, saveEligibility } from "./auth-admission";
+
+const isStoreUnavailable = (error: unknown) =>
+  error instanceof StoreError && error.code === "store_unavailable";
 
 const operationSchema = z.object({
   operation_id: z.uuid(),
@@ -116,11 +125,23 @@ export function lifecycle({
         if (!token) throw invalid();
         op = await startOperation(config, user, token, id, kind, client);
       }
+      let latest = op;
       try {
-        return { operation: await advanceOperation(config, op), failed: false };
-      } catch {
         return {
-          operation: (await findOperation(config, token, id, kind)) ?? op,
+          operation: await advanceOperation(config, op, (next) => {
+            latest = next;
+          }),
+          failed: false,
+        };
+      } catch (error) {
+        if (isStoreUnavailable(error))
+          return { operation: latest, failed: true };
+        logUnexpected("lifecycle", error);
+        return {
+          operation:
+            (await findOperation(config, token, id, kind, {
+              quiet: true,
+            }).catch(() => undefined)) ?? latest,
           failed: true,
         };
       }
@@ -141,7 +162,8 @@ async function pendingOperations(
           sql`SELECT * FROM milton_app.lifecycle WHERE issuer=${config.issuer} AND requester_hash=${hash(token)} AND kind='disconnect' AND progress<>'complete' ORDER BY created_at LIMIT 64`,
         ),
       );
-  } catch {
+  } catch (error) {
+    if (!isStoreUnavailable(error)) logUnexpected("lifecycle", error);
     throw unavailable();
   }
 }
@@ -150,6 +172,7 @@ async function findOperation(
   token: string | undefined,
   id?: string,
   kind: Kind = "delete",
+  { quiet = false }: { quiet?: boolean } = {},
 ) {
   if (
     !token ||
@@ -162,12 +185,17 @@ async function findOperation(
     rows = await database(config).query(
       sql`SELECT * FROM milton_app.lifecycle WHERE issuer=${config.issuer} AND requester_hash=${hash(token)} AND kind=${kind} ${id ? sql`AND operation_id=${id}::uuid` : sql``} ORDER BY created_at DESC LIMIT 1`,
     );
-  } catch {
+  } catch (error) {
+    if (!quiet && !isStoreUnavailable(error)) logUnexpected("lifecycle", error);
     throw unavailable();
   }
   if (!rows[0]) return undefined;
   const parsed = operationSchema.safeParse(rows[0]);
-  if (!parsed.success) throw unavailable();
+  if (!parsed.success) {
+    if (!quiet)
+      logUnexpected("lifecycle", parsed.error, "lifecycle_row_invalid");
+    throw unavailable();
+  }
   return parsed.data;
 }
 async function startOperation(
@@ -223,13 +251,21 @@ async function startOperation(
       throw invalid();
     return operation;
   } catch (error) {
-    if (error instanceof AuthError) throw error;
+    if (error instanceof AuthError) {
+      if (error.status >= 500) logUnexpected("lifecycle", error);
+      throw error;
+    }
+    if (!isStoreUnavailable(error)) logUnexpected("lifecycle", error);
     throw unavailable();
   }
 }
 /** Every phase commits independently. A lost response cannot erase the original
  * association or rewind Stripe/writing progress; native retries keep one UUID. */
-async function advanceOperation(config: RuntimeConfig, original: Operation) {
+async function advanceOperation(
+  config: RuntimeConfig,
+  original: Operation,
+  onProgress?: (op: Operation) => void,
+) {
   const read = async () =>
     operationSchema.parse(
       (
@@ -238,7 +274,11 @@ async function advanceOperation(config: RuntimeConfig, original: Operation) {
         )
       )[0],
     );
-  let op = await read();
+  const note = (next: Operation): Operation => {
+    onProgress?.(next);
+    return next;
+  };
+  let op = note(await read());
   if (op.progress === "complete") return op;
   if (op.progress === "pending") {
     // One transaction: billing reads a deletion as begun from this progress, so
@@ -252,7 +292,8 @@ async function advanceOperation(config: RuntimeConfig, original: Operation) {
         sql`UPDATE milton_app.lifecycle SET progress='refused' WHERE operation_id=${op.operation_id}::uuid AND progress='pending'`,
       );
     });
-    op = await read();
+    op = note({ ...op, progress: "refused" });
+    op = note(await read());
   }
   if (op.kind === "delete") {
     // The billing store's calls, inside this phase's transaction.
@@ -265,6 +306,7 @@ async function advanceOperation(config: RuntimeConfig, original: Operation) {
           work(tx),
       },
     });
+    let stripeEnded = false;
     await database(config).withConnection((connection) =>
       connection.transaction(async (tx) => {
         const current = operationSchema.parse(
@@ -279,8 +321,11 @@ async function advanceOperation(config: RuntimeConfig, original: Operation) {
         await tx.query(
           sql`UPDATE milton_app.lifecycle SET progress='stripe-ended' WHERE operation_id=${op.operation_id}::uuid`,
         );
+        stripeEnded = true;
       }),
     );
+    if (stripeEnded) op = note({ ...op, progress: "stripe-ended" });
+    let writingErased = false;
     await database(config).withConnection((connection) =>
       connection.transaction(async (tx) => {
         const current = operationSchema.parse(
@@ -308,9 +353,11 @@ async function advanceOperation(config: RuntimeConfig, original: Operation) {
         await tx.query(
           sql`UPDATE milton_app.lifecycle SET progress='writing-erased' WHERE operation_id=${op.operation_id}::uuid`,
         );
+        writingErased = true;
       }),
     );
-    op = await read();
+    if (writingErased) op = note({ ...op, progress: "writing-erased" });
+    op = note(await read());
     if (op.progress !== "writing-erased" && op.progress !== "complete")
       throw unavailable();
   }
@@ -325,6 +372,7 @@ async function advanceOperation(config: RuntimeConfig, original: Operation) {
         await database(config).query(
           sql`UPDATE milton_app.lifecycle SET progress='complete' WHERE operation_id=${op.operation_id}::uuid`,
         );
+        op = note({ ...op, progress: "complete" });
         break;
       }
       if (!["refused", "tokens-cleaned"].includes(result ?? ""))

@@ -2,7 +2,7 @@ import { randomBytes } from "node:crypto";
 import { mkdirSync, mkdtempSync, rmSync } from "node:fs";
 import { join } from "node:path";
 import { sql, type SQL } from "drizzle-orm";
-import { expect, setSystemTime, test } from "bun:test";
+import { expect, setSystemTime, spyOn, test } from "bun:test";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { InMemoryTransport } from "@modelcontextprotocol/sdk/inMemory.js";
 import { ToolListChangedNotificationSchema } from "@modelcontextprotocol/sdk/types.js";
@@ -16,7 +16,9 @@ import {
   serverDescription,
   type ToolCall,
 } from "../src/mcp";
+import * as mcpTools from "../src/mcp-tools";
 import { saveMemoInput } from "../src/mcp-tools";
+import { StoreError } from "../src/store/errors";
 import { createMiltonHandler, keyAttemptSource } from "../src/handler";
 import { createAccessTokenVerifier } from "../src/token";
 import {
@@ -3590,5 +3592,79 @@ test("final outcomes include early refusal/read failure and a logging failure ca
     await client?.close();
     await server?.close();
     await local.dispose();
+  }
+});
+
+test("rollout-boundary refusal maps non-StoreError lookup throws to store_unavailable and logs without leaking", async () => {
+  const events: ToolCall[] = [];
+  const server = createMiltonServer(stubStore(), (event) => events.push(event));
+  const [clientTransport, serverTransport] =
+    InMemoryTransport.createLinkedPair();
+  const client = new Client({ name: "boundary-test", version: "1.0.0" });
+  const logged = spyOn(console, "error").mockImplementation(() => {});
+  const lookup = spyOn(mcpTools, "receiptMayExist");
+  try {
+    await server.connect(serverTransport);
+    await client.connect(clientTransport);
+    const args = {
+      request_id: crypto.randomUUID(),
+      memo: {
+        final: "Fictional final.",
+        context: { summary: "a note", medium: "email" },
+        rounds: 1,
+      },
+    };
+    // Non-StoreError from receiptMayExist: logged to mcp, returns safe store_unavailable.
+    lookup.mockRejectedValueOnce(
+      Object.assign(new TypeError("postgres://secret@db.internal"), {
+        code: "57P01",
+      }),
+    );
+    const failed = await client.callTool({
+      name: "create_memo",
+      arguments: args,
+    });
+    expect(failed.isError).toBe(true);
+    const bodyText = (failed.content as { text: string }[])[0]!.text;
+    expect(JSON.parse(bodyText)).toMatchObject({
+      error: "store_unavailable",
+      message: "Milton is unavailable. Try again.",
+    });
+    expect(bodyText).not.toContain("db.internal");
+    expect(bodyText).not.toContain("secret");
+    expect(logged).toHaveBeenCalledTimes(1);
+    expect(JSON.parse(String(logged.mock.calls[0]![0]))).toEqual({
+      event: "unexpected_error",
+      where: "mcp",
+      class: "TypeError",
+      code: "57P01",
+    });
+
+    // StoreError still returns its own code/message without logging as unexpected.
+    logged.mockClear();
+    lookup.mockRejectedValueOnce(
+      new StoreError(
+        "account_unavailable",
+        "This Milton account is unavailable.",
+        403,
+      ),
+    );
+    const refused = await client.callTool({
+      name: "create_memo",
+      arguments: args,
+    });
+    expect(refused.isError).toBe(true);
+    expect(
+      JSON.parse((refused.content as { text: string }[])[0]!.text),
+    ).toMatchObject({
+      error: "account_unavailable",
+      message: "This Milton account is unavailable.",
+    });
+    expect(logged).not.toHaveBeenCalled();
+  } finally {
+    lookup.mockRestore();
+    logged.mockRestore();
+    await client.close();
+    await server.close();
   }
 });

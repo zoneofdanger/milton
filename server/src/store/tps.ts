@@ -192,26 +192,36 @@ export function tpsStore(db: StoreDatabase, userId: string) {
       };
     },
     async readMemo(id: string): Promise<FullMemo | undefined> {
+      const validId = id.length > 0 && !id.includes("\0");
       const [row] = await db.query<
-        MemoRow & {
-          first_draft: string | null;
-          final: string;
-          request: string | null;
-        }
-      >(sql`SELECT ${memoColumns},m.first_draft,m.final,m.request
-        FROM memos m
-        LEFT JOIN memo_kinds k ON k.user_id=m.user_id AND k.id=m.kind_id
-        WHERE m.user_id=${userId} AND m.id=${id}`);
-      if (!row) return undefined;
-      const { first_draft, final, request, ...rest } = row;
+        { open: boolean } & (
+          | { id: null }
+          | (MemoRow & {
+              first_draft: string | null;
+              final: string;
+              request: string | null;
+            })
+        )
+      >(sql`SELECT a.open,r.*
+        FROM (SELECT EXISTS(SELECT 1 FROM users WHERE id=${userId} AND status='active') AS open) a
+        LEFT JOIN (
+          SELECT ${memoColumns},m.first_draft,m.final,m.request
+          FROM memos m
+          LEFT JOIN memo_kinds k ON k.user_id=m.user_id AND k.id=m.kind_id
+          WHERE m.user_id=${userId} AND m.id=${validId ? id : ""}
+        ) r ON a.open AND ${validId}`);
+      const found = row!;
+      if (!found.open) throw accountUnavailable();
+      if (found.id === null) return undefined;
+      const { open: _open, first_draft, final, request, ...rest } = found;
       return {
         ...memo(rest),
         ...(first_draft !== null ? { first_draft } : {}),
         final,
         ...(request !== null ? { request } : {}),
         changes_served:
-          servesChanges({ ...row, bytes: utf8Bytes(final) }) &&
-          row.changes.some(servableRow),
+          servesChanges({ ...rest, bytes: utf8Bytes(final) }) &&
+          rest.changes.some(servableRow),
       };
     },
     /** TPS.md (docs/tps-page.md, "TPS.md"): every memo's final grouped by

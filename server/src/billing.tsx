@@ -15,7 +15,7 @@ import {
 } from "./store";
 import { boundRequest, inOrder } from "./http";
 import { AuthError } from "./token";
-import { logUnexpected } from "./error-log";
+import { attachErrorReason, logUnexpected } from "./error-log";
 import { navigation, page } from "./pages";
 import type { PageContext } from "./auth-session";
 
@@ -28,11 +28,32 @@ const unavailable = () =>
     },
     { status: 503, headers: noStore },
   );
-const stripeFailed = () =>
-  new AuthError(
-    "billing_unavailable",
-    "Billing is unavailable right now. Nothing was charged. Try again.",
-    503,
+type StripeReason =
+  | "stripe_timeout"
+  | "stripe_network"
+  | "stripe_bad_json"
+  | "stripe_bad_shape"
+  | "stripe_has_more"
+  | "stripe_unconfigured"
+  | "stripe_status_missing"
+  | `stripe_http_${number}`
+  | `stripe_http_${number}_${string}`;
+
+const STRIPE_TAG = /^[a-z0-9_]{1,48}$/;
+const validTag = (value: unknown) =>
+  typeof value === "string" && STRIPE_TAG.test(value) ? value : undefined;
+const isTimeoutOrAbort = (error: unknown) =>
+  (error instanceof DOMException || error instanceof Error) &&
+  (error.name === "TimeoutError" || error.name === "AbortError");
+
+const stripeFailed = (reason: StripeReason) =>
+  attachErrorReason(
+    new AuthError(
+      "billing_unavailable",
+      "Billing is unavailable right now. Nothing was charged. Try again.",
+      503,
+    ),
+    reason,
   );
 
 // Stripe's API version, pinned so the shapes read here never move with the
@@ -40,8 +61,10 @@ const stripeFailed = () =>
 const STRIPE_VERSION = "2026-10-28.endive";
 const STRIPE_TIMEOUT_MS = 5000;
 
-// One call to the Stripe API with the restricted key. A failure is reported
-// without Stripe's status, body or any request value.
+// One call to the Stripe API with the restricted key. Client responses never
+// include Stripe's status, body or request values; logs attach only a fixed,
+// non-PII `reason` tag (status + validated Stripe error code/type or transport
+// category, never messages, params, ids, emails or URLs).
 async function stripeCall(
   billing: StripeApiConfig,
   method: "GET" | "POST" | "DELETE",
@@ -64,21 +87,45 @@ async function stripeCall(
       redirect: "error",
       signal: AbortSignal.timeout(STRIPE_TIMEOUT_MS),
     });
-  } catch {
-    throw stripeFailed();
+  } catch (error) {
+    throw stripeFailed(
+      isTimeoutOrAbort(error) ? "stripe_timeout" : "stripe_network",
+    );
   }
 }
 
 async function stripeAnswer<T>(response: Response, shape: z.ZodType<T>) {
-  if (!response.ok) throw stripeFailed();
+  if (!response.ok) {
+    const body: unknown = await response.json().catch(() => null);
+    const err =
+      typeof body === "object" &&
+      body !== null &&
+      "error" in body &&
+      typeof body.error === "object" &&
+      body.error !== null
+        ? (body.error as { code?: unknown; type?: unknown })
+        : undefined;
+    const tag = validTag(err?.code) ?? validTag(err?.type);
+    throw stripeFailed(
+      tag
+        ? `stripe_http_${response.status}_${tag}`
+        : `stripe_http_${response.status}`,
+    );
+  }
   let body: unknown;
   try {
     body = await response.json();
-  } catch {
-    throw stripeFailed();
+  } catch (error) {
+    throw stripeFailed(
+      isTimeoutOrAbort(error)
+        ? "stripe_timeout"
+        : error instanceof SyntaxError
+          ? "stripe_bad_json"
+          : "stripe_network",
+    );
   }
   const parsed = shape.safeParse(body);
-  if (!parsed.success) throw stripeFailed();
+  if (!parsed.success) throw stripeFailed("stripe_bad_shape");
   return parsed.data;
 }
 
@@ -151,16 +198,22 @@ async function listSubscriptions(billing: StripeApiConfig, customer: string) {
       has_more: z.boolean().optional(),
     }),
   );
-  if (page.has_more) throw stripeFailed();
+  if (page.has_more) throw stripeFailed("stripe_has_more");
   return page.data;
 }
 
-const STATUS_ORDER = ["active", "trialing", "past_due"];
+const STATUS_ORDER = [
+  "active",
+  "trialing",
+  "past_due",
+  "unpaid",
+  "paused",
+] as const;
 const statusRank = ({ status }: StripeSubscription) => {
-  const rank = STATUS_ORDER.indexOf(status);
+  const rank = (STATUS_ORDER as readonly string[]).indexOf(status);
   return rank < 0 ? STATUS_ORDER.length : rank;
 };
-/** active, then trialing, then past_due, otherwise the newest. */
+/** active, then trialing, then past_due, then unpaid, then paused, otherwise the newest. */
 const decidingSubscription = (subscriptions: StripeSubscription[]) =>
   subscriptions.toSorted(
     (a, b) => statusRank(a) - statusRank(b) || b.created - a.created,
@@ -327,7 +380,7 @@ export async function endStripeCustomer(config: RuntimeConfig, userId: string) {
   const customer = await store.lockCustomer();
   if (!customer) return;
   const billing = config.billing;
-  if (!billing) throw stripeFailed();
+  if (!billing) throw stripeFailed("stripe_unconfigured");
   await deleteCustomer(billing, customer);
   await store.clearCustomer();
 }
@@ -357,7 +410,7 @@ async function copyEmail(
 // A subscription its person manages in the portal: a second Checkout would
 // double-bill them. Stripe counts active, past_due, unpaid and paused as an
 // existing subscription (Limit customers to one subscription); a trial is one too.
-const MANAGED = new Set(["trialing", "active", "past_due", "unpaid", "paused"]);
+const MANAGED: ReadonlySet<string> = new Set(STATUS_ORDER);
 
 /** POST /billing/checkout and POST /billing/portal: signed-in forms with the
  * page CSRF check. Checkout sends an existing subscription to the portal, stored
@@ -443,7 +496,7 @@ async function billingRoute(ctx: PageContext): Promise<Response> {
   if (account.status === null) {
     await ensureSubscription(config, store.userId, user.email);
     account = await store.account();
-    if (account.status === null) throw stripeFailed();
+    if (account.status === null) throw stripeFailed("stripe_status_missing");
     // Stripe was just read (or the trial started), by this request or one
     // alongside it, so there is nothing newer to ask it.
     if (account.customer && MANAGED.has(account.status))
@@ -463,9 +516,6 @@ async function billingRoute(ctx: PageContext): Promise<Response> {
       .syncSubscription(customer, async (stored) => {
         const subscriptions = await listSubscriptions(billing, customer);
         return (
-          decidingSubscription(
-            subscriptions.filter(({ status }) => MANAGED.has(status)),
-          ) ??
           decidingSubscription(subscriptions) ??
           (stored ? "canceled" : undefined)
         );

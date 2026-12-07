@@ -142,7 +142,8 @@ are in [server/README.md](../server/README.md).
 - On the app and MCP, errors that escape the routes show browsers a "PC LOAD LETTER"
   page, and everything else gets a JSON 503. The admission service answers them with an
   empty 503.
-- Error logs hold only the location, class name and code, never messages or tokens.
+- Error logs hold only the location, class name, code and, when attached or on a startup
+  refusal, a fixed non-PII `reason`, never messages or tokens.
   Auth's `auth_request` and `auth_listener` lines print as one line of plain text, the
   name then the fields as JSON: `auth_request {"class":…,"code":…,"where":…}`.
   `auth_request` also names `where`: for an API call the step that failed

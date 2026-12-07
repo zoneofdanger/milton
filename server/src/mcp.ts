@@ -25,7 +25,7 @@ import {
   saveMemoInput,
 } from "./mcp-tools";
 import { z } from "zod";
-import type { StoreError } from "./store/errors";
+import { StoreError } from "./store/errors";
 import { logUnexpected } from "./error-log";
 
 import {
@@ -361,8 +361,13 @@ export function createMiltonServer(
               await receiptMayExist(store, params?.arguments),
             );
           } catch (error) {
-            const refusal = error as StoreError;
-            return { error: refusal.code, message: refusal.message };
+            if (error instanceof StoreError)
+              return { error: error.code, message: error.message };
+            logUnexpected("mcp", error);
+            return {
+              error: "store_unavailable",
+              message: "Milton is unavailable. Try again.",
+            };
           }
         };
         let unreadMemo: string | undefined;

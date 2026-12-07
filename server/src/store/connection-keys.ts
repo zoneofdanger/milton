@@ -2,7 +2,7 @@ import { createHash, randomBytes, timingSafeEqual } from "node:crypto";
 import { sql, type SQL } from "drizzle-orm";
 import type { StoreDatabase } from "./database";
 import { StoreError } from "./errors";
-import { requireActiveAccount } from "./accounts";
+import { accountUnavailable, requireActiveAccount } from "./accounts";
 
 /**
  * Connection keys: bearer secrets a person creates for agents with no browser.
@@ -179,15 +179,23 @@ export async function listConnectionKeys(
 ): Promise<{ active: ConnectionKey[]; expired: ConnectionKey[] }> {
   // One statement and one now(), so no key falls between the two parts.
   const at = sql`now()`;
-  const rows = await db.query<KeyRow>(sql`SELECT * FROM (
-    (SELECT ${columns(binding, at)} FROM connection_keys
-      WHERE user_id=${userId} AND revoked_at IS NULL AND (expires_at IS NULL OR expires_at>${at}))
-    UNION ALL
-    (SELECT ${columns(binding, at)} FROM connection_keys
-      WHERE user_id=${userId} AND revoked_at IS NULL AND expires_at<=${at}
-      ORDER BY expires_at DESC, id LIMIT ${EXPIRED_KEY_HISTORY})) k
-    ORDER BY expired, CASE WHEN expired THEN expires_at END DESC, created_at DESC, id`);
-  const keys = rows.map(record);
+  const rows = await db.query<
+    { open: boolean } & (KeyRow | { id: null })
+  >(sql`SELECT a.open,r.*
+    FROM (SELECT EXISTS(SELECT 1 FROM users WHERE id=${userId} AND status='active') AS open) a
+    LEFT JOIN (
+      (SELECT ${columns(binding, at)} FROM connection_keys
+        WHERE user_id=${userId} AND revoked_at IS NULL AND (expires_at IS NULL OR expires_at>${at}))
+      UNION ALL
+      (SELECT ${columns(binding, at)} FROM connection_keys
+        WHERE user_id=${userId} AND revoked_at IS NULL AND expires_at<=${at}
+        ORDER BY expires_at DESC, id LIMIT ${EXPIRED_KEY_HISTORY})
+    ) r ON a.open
+    ORDER BY r.expired, CASE WHEN r.expired THEN r.expires_at END DESC, r.created_at DESC, r.id`);
+  if (!rows[0]!.open) throw accountUnavailable();
+  const keys = rows
+    .filter((row): row is { open: boolean } & KeyRow => row.id !== null)
+    .map(record);
   return {
     active: keys.filter((key) => !key.expired),
     expired: keys.filter((key) => key.expired),
@@ -202,10 +210,19 @@ export async function findConnectionKey(
   binding: KeyBinding,
   id: string,
 ): Promise<ConnectionKey | undefined> {
-  if (!/^[A-Za-z0-9_-]{22}$/.test(id)) return undefined;
-  const [row] = await db.query<KeyRow>(sql`SELECT ${columns(binding)}
-    FROM connection_keys WHERE id=${id} AND user_id=${userId} AND revoked_at IS NULL`);
-  return row && record(row);
+  const validId = /^[A-Za-z0-9_-]{22}$/.test(id);
+  const [row] = await db.query<
+    { open: boolean } & (KeyRow | { id: null })
+  >(sql`SELECT a.open,r.*
+    FROM (SELECT EXISTS(SELECT 1 FROM users WHERE id=${userId} AND status='active') AS open) a
+    LEFT JOIN (
+      SELECT ${columns(binding)}
+      FROM connection_keys
+      WHERE id=${validId ? id : ""} AND user_id=${userId} AND revoked_at IS NULL
+    ) r ON a.open AND ${validId}`);
+  const found = row!;
+  if (!found.open) throw accountUnavailable();
+  return found.id === null ? undefined : record(found);
 }
 
 /** Revokes one of the account's keys; false if it has none by that id that is
@@ -215,11 +232,14 @@ export async function revokeConnectionKey(
   userId: string,
   id: string,
 ): Promise<boolean> {
-  if (!/^[A-Za-z0-9_-]{22}$/.test(id)) return false;
-  const rows = await db.query(sql`UPDATE connection_keys
-    SET revoked_at=clock_timestamp()
-    WHERE id=${id} AND user_id=${userId} AND revoked_at IS NULL RETURNING id`);
-  return rows.length > 0;
+  return db.transaction(async (tx) => {
+    await requireActiveAccount(tx, userId, { lock: true });
+    if (!/^[A-Za-z0-9_-]{22}$/.test(id)) return false;
+    const rows = await tx.query(sql`UPDATE connection_keys
+      SET revoked_at=clock_timestamp()
+      WHERE id=${id} AND user_id=${userId} AND revoked_at IS NULL RETURNING id`);
+    return rows.length > 0;
+  });
 }
 
 export type KeyCheck =

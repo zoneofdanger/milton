@@ -219,8 +219,10 @@ export function reportIntegrationFailure(
 ): void {
   const name = error instanceof Error ? error.name : "unknown";
   const message =
-    error instanceof assert.AssertionError && error.generatedMessage
-      ? `assertion failed (operator=${error.operator})`
+    error instanceof assert.AssertionError
+      ? error.generatedMessage
+        ? `assertion failed (operator=${error.operator})`
+        : truncate(redactString(error.message.split("\n")[0] ?? ""))
       : error instanceof Error
         ? truncate(redactString(error.message))
         : formatRedactedDiagnostic(error);

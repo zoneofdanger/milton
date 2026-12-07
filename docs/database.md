@@ -9,6 +9,7 @@ covers:
   - apps/auth/migrations/**
   - server/src/store/schema.ts
   - server/src/store/database.ts
+  - packages/runtime/src/database-url.ts
   - server/src/store/errors.ts
   - server/scripts/migrate.ts
   - server/scripts/check-runtime-role.ts
@@ -25,8 +26,14 @@ production order and snapshots are in [migrations](deploy/migrations.md).
 ## One shared database
 
 - One shared Postgres database on Neon, named `milton`, holds every account, with the
-  user id on every row behind a mandatory tenant access layer. The store opens only a
-  database named `milton`, over TLS.
+  user id on every row behind a mandatory tenant access layer. Every service validates
+  its PostgreSQL URL through `@milton/runtime/database-url`: it requires `postgres:` or
+  `postgresql:` with a hostname, rejects control characters, duplicate query parameters,
+  `sslmode=verify-ca` and weaker modes, and `ssl*`/`uselibpqcompat*` overrides other than
+  `sslmode` (`require` or `verify-full`) and `sslrootcert`; upgrades `require` to full
+  certificate and hostname verification (`rejectUnauthorized: true`); and preserves the
+  URL verbatim when `sslmode` is omitted. The writing store additionally requires the
+  database pathname `/milton`.
 - The services use distinct auth, app and MCP login roles that own nothing, so the
   triggers that guard the data hold against them; only migrations run as the owner.
 - Neon's point-in-time history for the whole branch is the backup (the retention is a
@@ -109,8 +116,9 @@ production order and snapshots are in [migrations](deploy/migrations.md).
   per URL (at most 40, waiting at most 5 s for one). A connection idle over 30 s by the
   wall clock, whose last command, BEGIN, COMMIT or ROLLBACK failed, or with a query or
   transaction unfinished when its operation ends, is closed instead of reused, and that
-  operation's later calls refuse. Transactions keep one connection. App and MCP close
-  the pools on SIGTERM after in-flight requests.
+  operation's later calls refuse. Transactions keep one connection. App, MCP, admit and
+  auth close their pools on `SIGTERM`/`SIGINT` after in-flight requests, with an 8 s
+  force-exit deadline.
 - A signed-in page runs its independent reads at once, each borrowing its own
   connection (at most 5 per request, on `/assistants`); no operation borrows while
   holding one, so a full pool makes reads wait, never deadlock.

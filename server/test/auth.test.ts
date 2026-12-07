@@ -469,8 +469,9 @@ test("each startup refusal names the check that refused, never its value, and ex
 
 test("a missing or malformed DATABASE_URL refuses startup, without its value", () => {
   const malformed = plantedDatabaseUrl + "?sslmode=disable";
+  const verifyCa = plantedDatabaseUrl + "?sslmode=verify-ca";
   for (const service of ["app", "mcp", "admit"])
-    for (const DATABASE_URL of ["", malformed, "canary not a url"])
+    for (const DATABASE_URL of ["", malformed, verifyCa, "canary not a url"])
       expect(startup({ MILTON_SERVICE: service, DATABASE_URL })).toEqual({
         exit: 1,
         lines: [

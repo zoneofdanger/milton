@@ -12,6 +12,9 @@
 /packages/theme/node_modules
 !/packages/forwarded-client
 /packages/forwarded-client/node_modules
+!/packages/runtime
+/packages/runtime/*
+!/packages/runtime/package.json
 !/server
 /server/*
 !/server/package.json

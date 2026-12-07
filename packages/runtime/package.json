@@ -1,0 +1,23 @@
+{
+  "name": "@milton/runtime",
+  "version": "0.0.0",
+  "private": true,
+  "type": "module",
+  "exports": {
+    "./environment": "./src/environment.ts",
+    "./database-url": "./src/database-url.ts",
+    "./cloud-run": "./src/cloud-run.ts"
+  },
+  "scripts": {
+    "check-types": "tsc --noEmit"
+  },
+  "dependencies": {
+    "@dotenvx/dotenvx": "2.38.2",
+    "@hono/node-server": "2.1.11"
+  },
+  "devDependencies": {
+    "@types/bun": "catalog:",
+    "@types/node": "catalog:",
+    "typescript": "catalog:"
+  }
+}

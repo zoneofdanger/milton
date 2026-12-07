@@ -5,10 +5,11 @@ COPY package.json bun.lock tsconfig.base.json ./
 COPY apps/site/package.json apps/site/package.json
 COPY packages/theme packages/theme
 COPY packages/forwarded-client packages/forwarded-client
+COPY packages/runtime packages/runtime
 COPY server/package.json server/package.json
 COPY apps/auth apps/auth
 RUN bun --no-env-file install --frozen-lockfile && bun --no-env-file run --cwd apps/auth build
-FROM node:26.13.0-bookworm-slim@sha256:add5c17c14752c54d2f3d519ec46a3815684d41c33f198bcb09fb998f7dcbf68 AS runtime
+FROM node:26-bookworm-slim@sha256:c54438ba7af5c051f986abcbd084d07111a0c442343f3c27941806a4dddcb57c AS runtime
 ENV NODE_ENV=production
 WORKDIR /app
 COPY --from=build --chown=node:node /src/apps/auth/dist ./

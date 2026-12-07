@@ -25,6 +25,8 @@
 !packages/theme/public/fonts/*-OFL.txt
 !packages/forwarded-client/package.json
 !packages/forwarded-client/*.ts
+!packages/runtime/package.json
+!packages/runtime/src/**/*.ts
 # Never, at any depth, even under a line above (the last matching line wins, so these
 # stay last): hidden files (.env*, .dev.vars, .DS_Store, editor swap files), keys in any
 # case, tests, dependencies and build output. Each /** line keeps out files below such a

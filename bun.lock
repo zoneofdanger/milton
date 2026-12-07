@@ -23,6 +23,7 @@
         "@dotenvx/dotenvx": "2.38.2",
         "@hono/node-server": "2.1.11",
         "@milton/forwarded-client": "workspace:*",
+        "@milton/runtime": "workspace:*",
         "@milton/theme": "workspace:*",
         "better-auth": "1.7.18",
         "hono": "4.13.23",
@@ -61,6 +62,19 @@
         "typescript": "catalog:",
       },
     },
+    "packages/runtime": {
+      "name": "@milton/runtime",
+      "version": "0.0.0",
+      "dependencies": {
+        "@dotenvx/dotenvx": "2.38.2",
+        "@hono/node-server": "2.1.11",
+      },
+      "devDependencies": {
+        "@types/bun": "catalog:",
+        "@types/node": "catalog:",
+        "typescript": "catalog:",
+      },
+    },
     "packages/theme": {
       "name": "@milton/theme",
       "version": "0.0.0",
@@ -77,6 +91,7 @@
         "@dotenvx/dotenvx": "2.38.2",
         "@hono/node-server": "2.1.11",
         "@milton/forwarded-client": "workspace:*",
+        "@milton/runtime": "workspace:*",
         "@milton/theme": "workspace:*",
         "@modelcontextprotocol/server": "2.4.0",
         "drizzle-orm": "0.45.4",
@@ -361,6 +376,8 @@
     "@milton/auth": ["@milton/auth@workspace:apps/auth"],
 
     "@milton/forwarded-client": ["@milton/forwarded-client@workspace:packages/forwarded-client"],
+
+    "@milton/runtime": ["@milton/runtime@workspace:packages/runtime"],
 
     "@milton/server": ["@milton/server@workspace:server"],
 

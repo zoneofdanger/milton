@@ -157,12 +157,19 @@ const installed = async (number: string) => {
 test("a release passes the owner URL in its own variable, checked, and an empty one is refused", async () => {
   const url = "postgresql://owner:fixture@db.example.invalid/milton";
   expect(await migrationUrl({ MILTON_OWNER_DATABASE_URL: url })).toBe(url);
+  const withOptions =
+    "postgresql://owner:fixture@db.example.invalid/milton?options=-c%20role=neondb_owner";
+  expect(await migrationUrl({ MILTON_OWNER_DATABASE_URL: withOptions })).toBe(
+    withOptions,
+  );
   for (const bad of [
     "",
     "postgresql://owner:fixture@db.example.invalid/other",
     "postgresql://owner:fixture@db.example.invalid/milton?ssl=false",
+    "postgresql://owner:fixture@db.example.invalid/milton?sslmode=verify-ca",
     "postgresql://owner:fixture@db.example.invalid/milton?sslmode=require&sslmode=disable",
     "postgresql://owner:fixture@db.example.invalid/milton?sslmode=require&uselibpqcompat=true",
+    "postgresql://owner:fixture@db.example.invalid/milton?options=a&options=b",
   ]) {
     const refused = migrationUrl({ MILTON_OWNER_DATABASE_URL: bad });
     await expect(refused).rejects.toMatchObject({ code: "configuration" });

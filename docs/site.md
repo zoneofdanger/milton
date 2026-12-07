@@ -22,8 +22,9 @@ Local commands and landing content are in [apps/site/README.md](../apps/site/REA
 - Vercel builds and publishes the site from main on every push; a branch build is only
   ever a preview. Vercel hosts nothing else.
 - Vercel uploads only what `.vercelignore` keeps: the site, the theme and
-  forwarded-client packages, `server/package.json`, and the root `package.json`,
-  `bun.lock` and `tsconfig.base.json`. CI builds that same set ([checks](checks.md)).
+  forwarded-client packages, `packages/runtime/package.json`, `server/package.json`, and
+  the root `package.json`, `bun.lock` and `tsconfig.base.json`. CI builds that same set
+  ([checks](checks.md)).
 - Fonts are served with a one-year immutable cache header.
 - Every response also carries `X-Content-Type-Options: nosniff`,
   `Referrer-Policy: strict-origin-when-cross-origin` and

@@ -13,10 +13,10 @@ import {
   createVerifiedUser,
   newNativeId,
 } from "../../apps/auth/scripts/test-user.ts";
+import { verifiedDatabaseOptions } from "@milton/runtime/database-url";
 import { fictionalEmail } from "../../apps/auth/src/recipient.ts";
-import { refusalCode } from "../../apps/auth/src/refusal.ts";
-import { databaseOptions } from "../../apps/auth/src/database.ts";
-import { validateDatabaseUrl } from "../src/store/database";
+import { refusal, refusalCode } from "../../apps/auth/src/refusal.ts";
+import { databaseOptions as writingDatabaseOptions } from "../src/store/database";
 import {
   browser,
   CheckError,
@@ -60,14 +60,20 @@ export type Owners = { native: pg.Pool; writing: pg.Pool };
 export function ownerPools(nativeUrl: string, writingUrl: string): Owners {
   return {
     native: new pg.Pool({
-      ...databaseOptions(nativeUrl),
+      ...verifiedDatabaseOptions(nativeUrl, {
+        onInvalid: () => {
+          throw refusal(
+            "DATABASE_TLS_REQUIRED",
+            "verified_auth_database_tls_required",
+          );
+        },
+      }),
       max: 1,
       connectionTimeoutMillis: 5000,
       statement_timeout: 10000,
     }),
     writing: new pg.Pool({
-      connectionString: validateDatabaseUrl(writingUrl),
-      ssl: true,
+      ...writingDatabaseOptions(writingUrl),
       max: 1,
       connectionTimeoutMillis: 5000,
       statement_timeout: 10000,

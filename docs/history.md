@@ -23,6 +23,73 @@ Earlier records are in git history: the last runbook holding them is at commit 4
 (`git show 492b96a:server/deploy/README.md`), and the runbook's later versions are in
 `git log -p server/deploy/README.md` until 2026-11-10, when this file began.
 
+## 2026-12-07: Wave 2 prune, `@milton/runtime` unification and per-call trial state (PRs #235, #236, #237)
+
+- **#235, #236 and #237 (Peter's "go" on the Wave 2 CTO decision brief on 2026-12-07 PST in
+  the Antigravity session, following his earlier "do everything yourself here or in
+  subagents" authorization; each PR built by a dedicated builder subagent and reviewed
+  independently with PASS verdicts plus dual-pass `gemini-4-carbon-high` spec review),
+  `c6b5c54` -> `7f57b775` (#235), `b0065659` -> `0821ad57` (#236), `33c50def` -> `e83974a9`
+  (#237):** Wave 2 dead-code pruning, shared `@milton/runtime` unification with Node
+  26.14.0 alignment across both runtime images, and per-call `call.gated` trial notice
+  isolation. No schema step; no new setting or secret; no MCP tool, argument or receipt
+  change; no site file changed.
+  - **#235 (PR 2A — prune & clean builds):** Removed dead `store_config.limits_json` reads
+    and parsing (keeping `utf8Bytes`, keeping `store_config.trials_enabled` fail-closed on
+    new-account admission and trial gates, and preserving `AssistantAuth`'s compile-time
+    boundary via a strictly private `unique symbol` brand); deleted broken
+    `server/scripts/check-compatibility.ts` and retired pre-#121
+    `server/scripts/e2e-released.ts`; enabled `emptyOutDir: true` in `server/vite.config.ts`
+    and pruned stale build artifacts safely in `server/scripts/build.ts` and
+    `apps/auth/scripts/build.ts`.
+  - **#236 (PR 2B — `@milton/runtime` & Node 26.14.0):** Created `packages/runtime/`
+    unifying `environment.ts`, Postgres URL/TLS validation (adopting auth's stronger
+    duplicate-param and TLS checks across both services while keeping verbatim
+    `connectionString` when `sslmode` is absent), and Cloud Run lifecycle (`serveCloudRun`
+    with HTTP/1 timeouts on both services — `30 s` request timeout on `server`, `15 s` on
+    `auth` — 8 s SIGTERM drain deadline on both, `listened` drain-error routing,
+    `defaultExit` preserving non-zero `process.exitCode` on Node 26.14.0, and `signals.on`
+    ignoring duplicate signals); aligned `apps/auth/Dockerfile` to `server/Dockerfile`'s
+    pinned Node 26.14.0 digest (`sha256:c54438ba…`).
+  - **#237 (PR 2C — per-call `call.gated`):** Eliminated `tenantStore`'s mutable store-wide
+    `let gated` closure by recording `call.gated?: TrialStatus` per tool call and passing
+    `call` into `withNotice(value, call)` -> `store.trialNotice?.(call.gated)`.
+  - **Order:** ordinary order, from 22:02:54Z to 22:04:04Z. Server image
+    `sha256:35446ffd4a98f913d5f20797e724a94449e016002736a0fa9e907a01160993ca` (amd64
+    `sha256:983aeeb8…`; Node v26.14.0, user `node`) and auth image
+    `sha256:1180aeb939d0978d06b8d338f75e78f310c0cf3c746a7b046aa4c2dcb428eaad` (amd64
+    `sha256:9993d3c6…`; Node v26.14.0, user `node`), both built from a clean checkout of
+    `e83974a9`: admit `milton-admit-00030-7gd` at 22:03:11Z; app
+    `milton-app-wave2-e83974a` traffic at 22:03:28Z; MCP `milton-mcp-wave2-e83974a` at
+    22:03:41Z; `milton-e2e-daily` at 22:03:44Z (no execution active); auth
+    `milton-auth-wave2-e83974a` traffic at 22:03:59Z, `milton-auth-mail` at 22:04:01Z and
+    `milton-auth-maint` at 22:04:04Z, settings and `minScale=1` unchanged. Manual E2E run
+    `milton-e2e-daily-rbv4m` (22:04:10Z–22:04:24Z) passed against the new app, MCP, admit
+    and auth revisions.
+  - **Live:** app `/health` and `/` 200, forms probe PASS (403); MCP `/health` 200,
+    unauthenticated `POST /mcp` 401; admit unauthenticated `POST /internal/auth/admit` 403;
+    auth `/api/auth/ok`, `/login`, `/signup`, `/forgot-password` and
+    `/reset-password?token=x` 200 (`/reset-password` without token 400); UserInfo 401 on a
+    junk token; `/fonts/geist-latin-variable.woff2` 200 and `/fonts/geist-OFL.txt` 404.
+  - **Gate** at 22:16:50Z: clean, exit 0 with no alert open or opened since 22:02:50Z. No
+    log line at ERROR or above and no 5xx from any service or job since 22:02:50Z; no
+    request reached an older revision after 22:04:15Z. Warnings were the release's own
+    probes, the daily check's expected 405s on MCP, and external MCP client 405s. Every
+    `milton-auth-mail` run through 22:16:05Z and `milton-auth-maint-fxr85`
+    (22:15:09Z–22:15:20Z) passed on the new Node 26.14.0 auth image (`sha256:9993d3c6…`).
+  - **Checks:** PRs #235, #236 and #237 all passed CI (15/15 checks total) before merge;
+    merged `main` (`e83974a9`) passed local `check-types`, `bun test` (`299 pass, 0 fail`),
+    `format:check`, and `agent-docs check`; `main` CI (`checks`, `integration`, `images`)
+    and Vercel green on `e83974a9`.
+  - **Not observed:** real browser/client OAuth sign-in, consent and save on `e83974a`.
+    Everything earlier releases left unobserved (except `milton-auth-maint` on `d69a991`,
+    which passed at 21:00Z–22:00Z, and `milton-auth-maint-fxr85`, which passed on `e83974a`
+    at 22:15Z) still stands.
+  - **Rollback:** code only, app and MCP to `milton-*-tier1-d69a991`, admit to
+    `milton-admit-00029-d5j` and `milton-e2e-daily` to image `sha256:133193df…`; auth and
+    both auth jobs to `milton-auth-tier1-d69a991` and image `sha256:fef81e0f…`; no schema
+    step, and app and auth can roll back separately.
+
 ## 2026-12-07: Tier 1 hardening and native auth migration 010 (PRs #231, #232, #233)
 
 - **#231, #232 and #233 (Peter's "go" on the Tier 1 hardening CTO brief, then "do

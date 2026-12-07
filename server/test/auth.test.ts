@@ -4468,24 +4468,26 @@ test("unexpected failures in lifecycle, admission and OIDC log once without leak
   const logged = spyOn(console, "error").mockImplementation(() => {});
   const lines = () =>
     logged.mock.calls.map(([line]) => JSON.parse(String(line)));
-  const failingDb = {
+  const pgTerminating = () =>
+    Object.assign(new Error("terminating"), { code: "57P01" });
+  const pgDownDb = {
     ...local.db,
     query: async () => {
-      throw new StoreError("store_unavailable", "fictional db down", 503);
+      throw pgTerminating();
     },
     transaction: async () => {
-      throw new StoreError("store_unavailable", "fictional tx down", 503);
+      throw pgTerminating();
     },
     withConnection: async () => {
-      throw new StoreError("store_unavailable", "fictional conn down", 503);
+      throw pgTerminating();
     },
   };
-  const storeErr = (where: string) => ({
+  const store57P01 = {
     event: "unexpected_error",
-    where,
-    class: "StoreError",
-    code: "store_unavailable",
-  });
+    where: "store",
+    class: "Error",
+    code: "57P01",
+  };
   const sessionUser = {
     id: "log-person",
     subject: "log-person",
@@ -4496,9 +4498,9 @@ test("unexpected failures in lifecycle, admission and OIDC log once without leak
     email: "fixture@example.invalid",
   };
   try {
-    // 1. lifecycle: pendingOperations & findOperation DB failures log once.
+    // 1. lifecycle: raw PG outage logs ONCE under "store" (never double/triple logged).
     const downCycle = lifecycle({
-      config: { ...local.config, storeDatabase: failingDb },
+      config: { ...local.config, storeDatabase: pgDownDb },
       token: local.token,
       signedIn: async () => sessionUser,
       fresh: async () => {},
@@ -4507,14 +4509,14 @@ test("unexpected failures in lifecycle, admission and OIDC log once without leak
     await expect(downCycle.pending("disconnect")).rejects.toMatchObject({
       code: "auth_unavailable",
     });
-    expect(lines()).toEqual([storeErr("lifecycle")]);
+    expect(lines()).toEqual([store57P01]);
     logged.mockClear();
     await expect(downCycle.pending("delete")).rejects.toMatchObject({
       code: "auth_unavailable",
     });
-    expect(lines()).toEqual([storeErr("lifecycle")]);
+    expect(lines()).toEqual([store57P01]);
 
-    // findOperation with an invalid lifecycle row logs reason lifecycle_row_invalid.
+    // Invalid lifecycle rows log once under "lifecycle" (ZodError / lifecycle_row_invalid).
     const badRowDb = {
       ...local.db,
       async query<Row extends Record<string, unknown>>(): Promise<Row[]> {
@@ -4530,6 +4532,13 @@ test("unexpected failures in lifecycle, admission and OIDC log once without leak
       fresh: async () => {},
     });
     logged.mockClear();
+    await expect(badCycle.pending("disconnect")).rejects.toMatchObject({
+      code: "auth_unavailable",
+    });
+    expect(lines()).toEqual([
+      { event: "unexpected_error", where: "lifecycle", class: "ZodError" },
+    ]);
+    logged.mockClear();
     await expect(badCycle.pending("delete")).rejects.toMatchObject({
       code: "auth_unavailable",
     });
@@ -4542,8 +4551,9 @@ test("unexpected failures in lifecycle, admission and OIDC log once without leak
       },
     ]);
 
-    // startOperation unexpected non-AuthError logs once; advanceOperation
-    // failure logs once and guards fallback findOperation when DB is down.
+    // startOperation: PG outage logs once under "store"; saveEligibility key
+    // mismatch logs once under "lifecycle" with reason eligibility_key_mismatch;
+    // 403 fresh_sign_in_required stays unlogged.
     await resolveIdentityAccount(local.env, {
       provider: issuer,
       subject: "log-person",
@@ -4553,26 +4563,16 @@ test("unexpected failures in lifecycle, admission and OIDC log once without leak
       subject: "log-person",
     });
     const opId = crypto.randomUUID();
-    let failOnTx = true;
     const startFailDb = {
       ...local.db,
       transaction: async <T>(
-        work: Parameters<typeof local.db.transaction<T>>[0],
-      ) => {
-        if (failOnTx)
-          throw new StoreError(
-            "store_unavailable",
-            "fictional insert down",
-            503,
-          );
-        return local.db.transaction(work);
+        _work: Parameters<typeof local.db.transaction<T>>[0],
+      ): Promise<T> => {
+        throw pgTerminating();
       },
     };
     const startFailCycle = lifecycle({
-      config: {
-        ...local.config,
-        storeDatabase: startFailDb,
-      },
+      config: { ...local.config, storeDatabase: startFailDb },
       token: local.token,
       signedIn: async () => sessionUser,
       fresh: async () => {},
@@ -4581,10 +4581,44 @@ test("unexpected failures in lifecycle, admission and OIDC log once without leak
     await expect(startFailCycle.run("delete", opId)).rejects.toMatchObject({
       code: "auth_unavailable",
     });
-    expect(lines()).toEqual([storeErr("lifecycle")]);
+    expect(lines()).toEqual([store57P01]);
 
-    // Insert a pending operation, then fail every query after initial findOperation.
-    failOnTx = false;
+    // saveEligibility key mismatch inside startOperation logs lifecycle + eligibility_key_mismatch.
+    const badKeyCycle = lifecycle({
+      config: { ...local.config, trialFingerprintKey: "wrong-key" },
+      token: local.token,
+      signedIn: async () => sessionUser,
+      fresh: async () => {},
+    });
+    logged.mockClear();
+    await expect(badKeyCycle.run("delete", opId)).rejects.toMatchObject({
+      code: "auth_unavailable",
+    });
+    expect(lines()).toEqual([
+      {
+        event: "unexpected_error",
+        where: "lifecycle",
+        reason: "eligibility_key_mismatch",
+        class: "AuthError",
+        code: "auth_unavailable",
+      },
+    ]);
+
+    // 403 AuthError (stale session) inside startOperation is not logged.
+    await local.db.query(
+      sql`UPDATE milton_guard.fixture_authority SET fresh=false WHERE subject='log-person'`,
+    );
+    logged.mockClear();
+    await expect(badKeyCycle.run("delete", opId)).rejects.toMatchObject({
+      code: "fresh_sign_in_required",
+    });
+    expect(lines()).toEqual([]);
+    await local.db.query(
+      sql`UPDATE milton_guard.fixture_authority SET fresh=true WHERE subject='log-person'`,
+    );
+
+    // Insert a pending operation, then verify advanceOperation failures:
+    // (a) raw PG outage logs ONCE under "store" and skips the fallback findOperation query.
     const { hash } = await import("../src/auth-oidc");
     await local.db.query(
       sql`INSERT INTO milton_app.lifecycle(operation_id,issuer,subject,incarnation,user_id,client_id,kind,requester_hash)
@@ -4597,11 +4631,7 @@ test("unexpected failures in lifecycle, admission and OIDC log once without leak
         s: Parameters<typeof local.db.query<R>>[0],
       ) => {
         if (++queries === 1) return local.db.query<R>(s);
-        throw new StoreError(
-          "store_unavailable",
-          "fictional advance + fallback outage",
-          503,
-        );
+        throw pgTerminating();
       },
     };
     const flapCycle = lifecycle({
@@ -4614,9 +4644,43 @@ test("unexpected failures in lifecycle, admission and OIDC log once without leak
     const res = await flapCycle.run("delete", opId);
     expect(res.failed).toBe(true);
     expect(res.operation.operation_id).toBe(opId);
-    expect(lines()).toEqual([storeErr("lifecycle")]);
+    expect(queries).toBe(2);
+    expect(lines()).toEqual([store57P01]);
 
-    // 2. admission: eligibility_key_mismatch logs reason; 5xx logs; 4xx & auth_unavailable do not double-log.
+    // (b) non-store_unavailable failure (e.g., Stripe failure during delete)
+    // logs once under "lifecycle" with attached Stripe reason and falls back cleanly.
+    await local.db.query(
+      sql`INSERT INTO trial_accounts(user_id,started_at,stripe_customer_id,subscription_status)
+        VALUES(${userId},clock_timestamp(),'cus_fixture','active')`,
+    );
+    const { billing: badStripe } = fakeStripe();
+    badStripe.fetch = async () =>
+      Response.json(
+        { error: { code: "resource_missing", message: "No such customer" } },
+        { status: 404 },
+      );
+    const stripeCycle = lifecycle({
+      config: { ...local.config, billing: badStripe },
+      token: local.token,
+      signedIn: async () => sessionUser,
+      fresh: async () => {},
+    });
+    logged.mockClear();
+    const stripeRes = await stripeCycle.run("delete", opId);
+    expect(stripeRes.failed).toBe(true);
+    expect(stripeRes.operation.progress).toBe("refused");
+    expect(lines()).toEqual([
+      {
+        event: "unexpected_error",
+        where: "lifecycle",
+        reason: "stripe_http_404_resource_missing",
+        class: "AuthError",
+        code: "billing_unavailable",
+      },
+    ]);
+
+    // 2. admission: eligibility_key_mismatch logs reason; raw PG 57P01 logs
+    // once under "store"; 4xx & ensureSubscription auth_unavailable do not double-log.
     const postAdmit = (cfg: typeof local.config, path: string, body: unknown) =>
       authAdmission(cfg)(
         new Request(appOrigin + path, {
@@ -4654,8 +4718,9 @@ test("unexpected failures in lifecycle, admission and OIDC log once without leak
       },
     ]);
 
-    // preserve-eligibility: 4xx logs nothing; 503 logs admission.
-    const preservePayload = {
+    // preserve-eligibility: 4xx logs nothing; key mismatch logs admission with
+    // reason; raw PG error inside tx logs once under "store".
+    const preserveUnknown = {
       issuer,
       subject: "no-such-subject",
       sid: "sid",
@@ -4668,19 +4733,33 @@ test("unexpected failures in lifecycle, admission and OIDC log once without leak
         await postAdmit(
           local.config,
           "/internal/auth/preserve-eligibility",
-          preservePayload,
+          preserveUnknown,
         )
       ).status,
     ).toBe(401);
     expect(lines()).toEqual([]);
 
+    await resolveIdentityAccount(local.env, {
+      provider: issuer,
+      subject: "preserve-person",
+    });
+    await local.db.query(
+      sql`INSERT INTO milton_guard.fixture_authority(subject) VALUES('preserve-person')`,
+    );
+    const preserveKnown = {
+      issuer,
+      subject: "preserve-person",
+      sid: "sid",
+      incarnation: "f:1",
+      generation: "f:2",
+    };
     logged.mockClear();
     expect(
       (
         await postAdmit(
-          { ...local.config, storeDatabase: failingDb },
+          { ...local.config, trialFingerprintKey: "wrong-key" },
           "/internal/auth/preserve-eligibility",
-          preservePayload,
+          preserveKnown,
         )
       ).status,
     ).toBe(503);
@@ -4688,24 +4767,37 @@ test("unexpected failures in lifecycle, admission and OIDC log once without leak
       {
         event: "unexpected_error",
         where: "admission",
+        reason: "eligibility_key_mismatch",
         class: "AuthError",
         code: "auth_unavailable",
       },
     ]);
 
-    // /internal/auth/admit: DB failure logs admission; Stripe failure inside
-    // ensureSubscription logs billing only (not admission).
     logged.mockClear();
     expect(
       (
         await postAdmit(
-          { ...local.config, storeDatabase: failingDb },
+          { ...local.config, storeDatabase: startFailDb },
+          "/internal/auth/preserve-eligibility",
+          preserveKnown,
+        )
+      ).status,
+    ).toBe(503);
+    expect(lines()).toEqual([store57P01]);
+
+    // /internal/auth/admit: raw PG outage logs once under "store"; Stripe failure
+    // inside ensureSubscription logs billing only (not admission).
+    logged.mockClear();
+    expect(
+      (
+        await postAdmit(
+          { ...local.config, storeDatabase: pgDownDb },
           "/internal/auth/admit",
           admitPayload,
         )
       ).status,
     ).toBe(503);
-    expect(lines()).toEqual([storeErr("admission")]);
+    expect(lines()).toEqual([store57P01]);
 
     await local.db.query(sql`UPDATE store_config SET trials_enabled=true`);
     const { stripe, billing } = fakeStripe();
@@ -4730,16 +4822,40 @@ test("unexpected failures in lifecycle, admission and OIDC log once without leak
       },
     ]);
 
-    // 3. OIDC beginLogin DB failure logs where: "oidc".
+    // 3. OIDC beginLogin: raw PG outage logs once under "store"; non-store_unavailable
+    // failure logs once under "oidc".
     logged.mockClear();
     await expect(
       beginLogin({
         ...local.config,
         authFetch: protocol.transport,
-        storeDatabase: failingDb,
+        storeDatabase: pgDownDb,
       }),
     ).rejects.toMatchObject({ code: "auth_unavailable" });
-    expect(lines()).toEqual([storeErr("oidc")]);
+    expect(lines()).toEqual([store57P01]);
+
+    const configFailDb = {
+      ...local.db,
+      transaction: async <T>(): Promise<T> => {
+        throw new StoreError("configuration", "fictional config fault", 503);
+      },
+    };
+    logged.mockClear();
+    await expect(
+      beginLogin({
+        ...local.config,
+        authFetch: protocol.transport,
+        storeDatabase: configFailDb,
+      }),
+    ).rejects.toMatchObject({ code: "auth_unavailable" });
+    expect(lines()).toEqual([
+      {
+        event: "unexpected_error",
+        where: "oidc",
+        class: "StoreError",
+        code: "configuration",
+      },
+    ]);
   } finally {
     logged.mockRestore();
     await local.dispose();

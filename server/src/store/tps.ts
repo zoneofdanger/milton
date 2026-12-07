@@ -192,6 +192,7 @@ export function tpsStore(db: StoreDatabase, userId: string) {
       };
     },
     async readMemo(id: string): Promise<FullMemo | undefined> {
+      const validId = id.length > 0 && !id.includes("\0");
       const [row] = await db.query<
         { open: boolean } & (
           | { id: null }
@@ -207,8 +208,8 @@ export function tpsStore(db: StoreDatabase, userId: string) {
           SELECT ${memoColumns},m.first_draft,m.final,m.request
           FROM memos m
           LEFT JOIN memo_kinds k ON k.user_id=m.user_id AND k.id=m.kind_id
-          WHERE m.user_id=${userId} AND m.id=${id}
-        ) r ON a.open`);
+          WHERE m.user_id=${userId} AND m.id=${validId ? id : ""}
+        ) r ON a.open AND ${validId}`);
       const found = row!;
       if (!found.open) throw accountUnavailable();
       if (found.id === null) return undefined;

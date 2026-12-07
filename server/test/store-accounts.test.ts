@@ -1201,6 +1201,7 @@ test("readMemo and connection key reads and revokes enforce active-account invar
 
     // Active accounts: 0 keys, nonexistent memo ID, malformed key ID all work cleanly.
     expect(await tps.readMemo("nonexistent-memo")).toBeUndefined();
+    expect(await tps.readMemo("bad\0id")).toBeUndefined();
     const full = await tps.readMemo(memoId);
     expect(full).toMatchObject({ id: memoId, final: "Kept memo." });
     expect(full).not.toHaveProperty("open");
@@ -1232,6 +1233,7 @@ test("readMemo and connection key reads and revokes enforce active-account invar
     const closed = { code: "account_unavailable", status: 403 };
     await expect(tps.readMemo(memoId)).rejects.toMatchObject(closed);
     await expect(tps.readMemo("missing-memo")).rejects.toMatchObject(closed);
+    await expect(tps.readMemo("bad\0id")).rejects.toMatchObject(closed);
     await expect(keys.list()).rejects.toMatchObject(closed);
     await expect(emptyKeys.list()).rejects.toMatchObject(closed);
     await expect(keys.find(made.record.id)).rejects.toMatchObject(closed);

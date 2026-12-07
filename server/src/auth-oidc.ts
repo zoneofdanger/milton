@@ -6,7 +6,7 @@ import type { RuntimeConfig } from "./config";
 import { isLoopback } from "./config";
 import { logUnexpected } from "./error-log";
 import { inOrder } from "./http";
-import { database } from "./store";
+import { database, StoreError } from "./store";
 import { AuthError } from "./token";
 import {
   appActive,
@@ -134,7 +134,8 @@ export async function beginLogin(
       );
     });
   } catch (error) {
-    logUnexpected("oidc", error);
+    if (!(error instanceof StoreError && error.code === "store_unavailable"))
+      logUnexpected("oidc", error);
     throw unavailable();
   }
   return {

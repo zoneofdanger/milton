@@ -12,7 +12,7 @@ import {
 import type { StoreSession } from "./store/database";
 import { ensureSubscription } from "./billing";
 import { AuthError } from "./token";
-import { logUnexpected } from "./error-log";
+import { attachErrorReason, logUnexpected } from "./error-log";
 import { bodyJson, boundRequest } from "./http";
 import {
   authoritySchema,
@@ -20,6 +20,9 @@ import {
   invalid,
   unavailable,
 } from "./auth-authority";
+
+const isStoreUnavailable = (error: unknown) =>
+  error instanceof StoreError && error.code === "store_unavailable";
 
 /** An identity string is well formed and holds no NUL, as a memo's words do,
  * so no driver replaces part of it. */
@@ -85,7 +88,7 @@ export async function saveEligibility(
     )
   )[0];
   if (policy?.key_check !== fingerprintKeyCheck(config.trialFingerprintKey))
-    throw unavailable();
+    throw attachErrorReason(unavailable(), "eligibility_key_mismatch");
   await saveFingerprints(
     tx,
     userId,
@@ -143,7 +146,8 @@ export function authAdmission(config: AdmitConfig) {
         return new Response(null, { status: 204, headers });
       } catch (error) {
         const status = error instanceof AuthError ? error.status : 503;
-        if (status >= 500) logUnexpected("admission", error);
+        if (status >= 500 && !isStoreUnavailable(error))
+          logUnexpected("admission", error);
         return new Response(null, {
           status,
           headers,
@@ -198,7 +202,8 @@ export function authAdmission(config: AdmitConfig) {
             : 503;
       if (
         status >= 500 &&
-        !(error instanceof AuthError && error.code === "auth_unavailable")
+        !(error instanceof AuthError && error.code === "auth_unavailable") &&
+        !isStoreUnavailable(error)
       )
         logUnexpected("admission", error);
       return new Response(null, {

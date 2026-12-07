@@ -1,7 +1,12 @@
 import { sql } from "drizzle-orm";
 import { z } from "zod";
 import type { RuntimeConfig } from "./config";
-import { database, lockActiveAccount, lookupIdentityAccount } from "./store";
+import {
+  database,
+  lockActiveAccount,
+  lookupIdentityAccount,
+  StoreError,
+} from "./store";
 import type { StoreDatabase, StoreSession } from "./store/database";
 import type { PageContext, SessionUser } from "./auth-session";
 import { endStripeCustomer } from "./billing";
@@ -11,6 +16,9 @@ import { AuthError } from "./token";
 import { logUnexpected } from "./error-log";
 import { securityStatus } from "./auth-authority";
 import { eligibilityProof, saveEligibility } from "./auth-admission";
+
+const isStoreUnavailable = (error: unknown) =>
+  error instanceof StoreError && error.code === "store_unavailable";
 
 const operationSchema = z.object({
   operation_id: z.uuid(),
@@ -120,6 +128,7 @@ export function lifecycle({
       try {
         return { operation: await advanceOperation(config, op), failed: false };
       } catch (error) {
+        if (isStoreUnavailable(error)) return { operation: op, failed: true };
         logUnexpected("lifecycle", error);
         return {
           operation:
@@ -147,7 +156,7 @@ async function pendingOperations(
         ),
       );
   } catch (error) {
-    logUnexpected("lifecycle", error);
+    if (!isStoreUnavailable(error)) logUnexpected("lifecycle", error);
     throw unavailable();
   }
 }
@@ -170,7 +179,7 @@ async function findOperation(
       sql`SELECT * FROM milton_app.lifecycle WHERE issuer=${config.issuer} AND requester_hash=${hash(token)} AND kind=${kind} ${id ? sql`AND operation_id=${id}::uuid` : sql``} ORDER BY created_at DESC LIMIT 1`,
     );
   } catch (error) {
-    if (!quiet) logUnexpected("lifecycle", error);
+    if (!quiet && !isStoreUnavailable(error)) logUnexpected("lifecycle", error);
     throw unavailable();
   }
   if (!rows[0]) return undefined;
@@ -235,8 +244,11 @@ async function startOperation(
       throw invalid();
     return operation;
   } catch (error) {
-    if (error instanceof AuthError) throw error;
-    logUnexpected("lifecycle", error);
+    if (error instanceof AuthError) {
+      if (error.status >= 500) logUnexpected("lifecycle", error);
+      throw error;
+    }
+    if (!isStoreUnavailable(error)) logUnexpected("lifecycle", error);
     throw unavailable();
   }
 }

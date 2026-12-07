@@ -4661,3 +4661,67 @@ test("unexpected failures in lifecycle, admission and OIDC log once without leak
     await local.dispose();
   }
 });
+
+test("billing error pages link back to the TPS report except when the account is deleting or unavailable", async () => {
+  const { stripe, billing } = fakeStripe();
+  const fixture = await accountFixture({ billing });
+  const { local, send } = fixture;
+  const quiet = spyOn(console, "error").mockImplementation(() => {});
+  const backLink = '<p><a href="/">Back to your TPS report</a></p>';
+  try {
+    await send("/");
+    // 409 trial_not_started and 409 subscription_not_found render the back link.
+    const noTrial = await send("/billing/checkout", {});
+    expect(noTrial.status).toBe(409);
+    expect(await noTrial.text()).toContain(backLink);
+
+    const noSub = await send("/billing/portal", {});
+    expect(noSub.status).toBe(409);
+    expect(await noSub.text()).toContain(backLink);
+
+    // 503 billing_unavailable on checkout and portal renders the back link.
+    await local.db.query(sql`UPDATE store_config SET trials_enabled=true`);
+    await local.db.query(
+      sql`INSERT INTO trial_accounts(user_id,started_at,stripe_customer_id,subscription_status)
+        SELECT id,clock_timestamp(),'cus_fixture','canceled' FROM users`,
+    );
+    stripe.down = true;
+    const checkoutDown = await send("/billing/checkout", {});
+    expect(checkoutDown.status).toBe(503);
+    expect(await checkoutDown.text()).toContain(backLink);
+
+    const portalDown = await send("/billing/portal", {});
+    expect(portalDown.status).toBe(503);
+    expect(await portalDown.text()).toContain(backLink);
+    stripe.down = false;
+
+    // 409 account_deleting omits the back link on both routes.
+    const { userId } = await lookupIdentityAccount(local.env, {
+      provider: issuer,
+      subject: "account",
+    });
+    const { hash } = await import("../src/auth-oidc");
+    await local.db.query(
+      sql`INSERT INTO milton_app.lifecycle(operation_id,issuer,subject,incarnation,user_id,client_id,kind,progress,requester_hash)
+        VALUES(${crypto.randomUUID()}::uuid,${issuer},'account','f:1',${userId},'','delete','refused',${hash(local.token)})`,
+    );
+    for (const path of ["/billing/checkout", "/billing/portal"]) {
+      const deleting = await send(path, {});
+      expect([path, deleting.status]).toEqual([path, 409]);
+      const html = await deleting.text();
+      expect(html).toContain("being deleted");
+      expect(html).not.toContain(backLink);
+    }
+
+    // 403 account_unavailable also omits the back link.
+    await local.db.query(
+      sql`UPDATE users SET status='deleting' WHERE id=${userId}`,
+    );
+    const unavail = await send("/billing/checkout", {});
+    expect(unavail.status).toBe(403);
+    expect(await unavail.text()).not.toContain(backLink);
+  } finally {
+    quiet.mockRestore();
+    await fixture.dispose();
+  }
+});

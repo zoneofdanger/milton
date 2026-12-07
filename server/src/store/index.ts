@@ -65,6 +65,7 @@ export {
   type KeyScope,
 } from "./connection-keys";
 export type { StripeSubscriptionState } from "./billing";
+export type { TrialStatus } from "./trials";
 
 export interface StoreBindings {
   DATABASE_URL?: string;
@@ -388,9 +389,10 @@ export function connectionKeysForAccount(
 export interface TenantStore {
   /** The app's origin, for the one link served to AIs. */
   appOrigin: string;
-  trialNotice?(): Promise<TrialNotice | undefined>;
+  trialNotice?(gated?: TrialStatus): Promise<TrialNotice | undefined>;
   /** The report for one draft; it writes nothing. `call`, when given, is the
-   * tool call this read or save serves: once admitted, its usage row is
+   * tool call this read or save serves: once it passes its trial gate, its
+   * status is recorded on `call.gated`, and once admitted, its usage row is
    * appended alongside the work (see recordToolUsage). */
   readReport(intent: ReportIntent, call?: CallUsage): Promise<ReportRead>;
   saveMemo(input: SaveMemoInput, call?: CallUsage): Promise<SaveOutcome>;
@@ -417,39 +419,26 @@ export function tenantStore(
 ): TenantStore {
   const userId = auth.userId;
   const db = database(bindings);
-  // The trial status the latest read's or save's gate admitted, for that
-  // call's notice.
-  let gated: TrialStatus | undefined;
-  const compiled = compiledMemos(
-    db,
-    userId,
-    assistant,
-    (status) => {
-      gated = status;
-    },
-    (call) => {
-      if (!call || call.recorded) return;
-      try {
-        call.recorded = recordToolUsage(
-          bindings.storeDatabase ?? bindings.DATABASE_URL,
-          () => database(bindings),
-          userId,
-          call.tool,
-        );
-      } catch {
-        /* Usage never fails a call. */
-      }
-    },
-  );
+  const compiled = compiledMemos(db, userId, assistant, (call) => {
+    if (!call || call.recorded) return;
+    try {
+      call.recorded = recordToolUsage(
+        bindings.storeDatabase ?? bindings.DATABASE_URL,
+        () => database(bindings),
+        userId,
+        call.tool,
+      );
+    } catch {
+      /* Usage never fails a call. */
+    }
+  });
   return {
     appOrigin: bindings.appOrigin,
-    trialNotice: async () => {
-      const status = gated;
-      gated = undefined;
+    trialNotice: async (gated?: TrialStatus) => {
       // The claim's conditions are those of a due reminder, so when the
       // status this call's read or save just gated on has none, it would find
       // nothing.
-      if (status?.reminder_stage === 0) return undefined;
+      if (gated?.reminder_stage === 0) return undefined;
       return db.transaction(async (tx) => {
         await tx.query(
           sql`SELECT set_config('lock_timeout','250ms',true), set_config('statement_timeout','500ms',true)`,

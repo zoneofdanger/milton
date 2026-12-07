@@ -365,13 +365,16 @@ export function createStoreMemoTools(
         "Read only. To save memos, the person reconnects with Read and write.",
     };
   }
-  async function withNotice<T extends object>(value: T) {
+  async function withNotice<T extends Record<string, unknown>>(
+    value: T,
+    call: CallUsage,
+  ) {
     // A failed claim must never turn an accepted save into an apparent failure.
     // Claiming means offered in one response, not displayed/acknowledged by a user,
     // so a committed claim is always awaited and returned; the claim transaction's
     // own lock and statement timeouts bound how long it can take.
     try {
-      const notice = await store.trialNotice?.();
+      const notice = await store.trialNotice?.(call.gated);
       return notice ? { ...value, notice } : value;
     } catch {
       return value;
@@ -414,6 +417,7 @@ export function createStoreMemoTools(
             permission(
               reportEnvelope(await store.readReport(input.intent, call)),
             ),
+            call,
           ),
         ),
       ),
@@ -439,7 +443,7 @@ export function createStoreMemoTools(
         }
         return storeResult(
           outcome.status === "saved" || outcome.status === "unchanged"
-            ? await withNotice(outcome)
+            ? await withNotice(outcome, call)
             : outcome,
           outcome.status === "failed" || outcome.status === "conflict",
         );

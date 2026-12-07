@@ -3,7 +3,7 @@ import { accountUnavailable, requireActiveAccount } from "./accounts";
 import type { StoreDatabase } from "./database";
 import { databaseFailure } from "./database";
 import { StoreError } from "./errors";
-import { assertTrialAccess, type TrialStatus } from "./trials";
+import { assertTrialAccess } from "./trials";
 import { invalidKind, kindValid, readReport, type ReportIntent } from "./memos";
 import { checkMemo, runSave, type SaveOutcome } from "./save";
 import type { CallUsage } from "./usage";
@@ -27,8 +27,6 @@ export function compiledMemos(
   db: StoreDatabase,
   userId: string,
   actor?: { issuer: string; clientId: string },
-  /** Sees the trial status each AI read's or save's gate admitted. */
-  gated?: (status: TrialStatus) => void,
   /** Admits the AI call `call` names, after every gate and before the work;
    * it never waits on the database. */
   admit?: (call?: CallUsage) => void,
@@ -52,7 +50,7 @@ export function compiledMemos(
             }
           : undefined,
       );
-      gated?.(status);
+      if (call) call.gated = status;
     }
     admit?.(call);
   }
@@ -140,7 +138,11 @@ export function compiledMemos(
         actor,
         parsed.data,
         () => admit?.(call),
-        gated,
+        call
+          ? (status) => {
+              call.gated = status;
+            }
+          : undefined,
       );
     },
   };

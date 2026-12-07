@@ -1,4 +1,4 @@
-// Run by mcp.test.ts under Node with default flags, as production runs: the
+// Run by mcp-protocol.test.ts under Node with default flags, as production runs: the
 // real MCP handler behind @hono/node-server on a local PGlite. Each body is
 // one that once made a send fail with nothing to catch it, which exits Node;
 // after each, the process must still answer an ordinary call. Prints one JSON

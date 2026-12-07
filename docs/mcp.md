@@ -14,7 +14,9 @@ covers:
   - server/src/http.ts
   - packages/forwarded-client/**
   - server/scripts/check-mcp.ts
-  - server/test/mcp.test.ts
+  - server/test/mcp-*.test.ts
+  - server/test/mcp-fixtures.ts
+  - server/test/mcp-node.ts
   - server/test/served-budget.test.ts
   - server/deploy/mcp.service.json
   - apps/auth/migrations/007-connection-key-status.up.sql
@@ -337,7 +339,7 @@ a reconnect.
   holding tool schemas from before a release refresh them. The server has no open stream
   to push on, so a client hears of a release at its next call. The announced set is per
   process, in memory, and cleared at 10,000.
-- The SDK client check (`server/scripts/check-mcp.ts`, run by `mcp.test.ts`) confirms the
+- The SDK client check (`server/scripts/check-mcp.ts`, run by `mcp-protocol.test.ts`) confirms the
   instructions reach a client, exactly two tools and a report read, without saving. It does
   not prove a host puts them in model context or that its AI follows them; validate a
   real setup, save and read per supported client.

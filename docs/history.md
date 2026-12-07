@@ -23,6 +23,86 @@ Earlier records are in git history: the last runbook holding them is at commit 4
 (`git show 492b96a:server/deploy/README.md`), and the runbook's later versions are in
 `git log -p server/deploy/README.md` until 2026-11-10, when this file began.
 
+## 2026-12-07: Tier 1 hardening and native auth migration 010 (PRs #231, #232, #233)
+
+- **#231, #232 and #233 (Peter's "go" on the Tier 1 hardening CTO brief, then "do
+  everything yourself here or in subagents" on 2026-12-07 PST in the Antigravity session,
+  authorizing this session directly to merge, migrate, deploy and record the release; each
+  PR built by a dedicated builder subagent and reviewed independently with PASS verdicts
+  plus `gemini-4-carbon-high` spec review), `461c2947` -> `4ea598de` (#231), `ce9338c6` ->
+  `7e1133dc` (#232), `7526e4ba` -> `d69a9911` (#233):** Tier 1 server and auth hardening
+  plus additive native auth migration `010-safe-cleanup-json`. No new setting or secret;
+  no MCP tool, argument or receipt change; no site file changed.
+  - **#231 (server hardening):** Stripe failure logs attach non-PII `reason` diagnostics via
+    `attachErrorReason`; lifecycle, admission and OIDC outage errors log once (`onProgress`
+    tracking in `advanceOperation`, `isStoreUnavailable`, `eligibility_key_mismatch` in
+    `saveEligibility`); `STATUS_ORDER` harmonized (`active > trialing > past_due > unpaid >
+paused`); billing error page back-link omits `account_unavailable`/`account_deleting`;
+    `save.ts` computes diffs once, surfaces `DiffFailure` and orders `tooLarge` checks;
+    `readMemo` and connection-key lookups preserve the always-1-row active-account
+    invariant and refuse NUL bytes; `mcp.ts` safe `boundary()` fallback; `http.ts`
+    `boundRequest` releases reader locks, catches `cancel()`, and preserves 413 headers.
+  - **#232 (auth hardening):** unconditional `authError(name)` helper across 57 static
+    throws in `apps/auth/src/**` with a `Bun.Transpiler` static scanner test covering
+    `src/**` and job scripts; removed leftover `serveStatic("/fonts/*")` and extracted
+    `buildPublicAssets(outDir)` so `/fonts/geist-OFL.txt` returns 404 and the font test
+    runs in an isolated temp directory; refreshed `apps/auth/src/common-passwords.json` from
+    the pinned SecLists source (3,377 distinct sorted SHA-256 hashes, strict superset of
+    the prior 70 hashes) and updated `apps/auth/THIRD_PARTY.md`.
+  - **#233 (migration `010-safe-cleanup-json`):** additive `CREATE OR REPLACE FUNCTION
+milton_guard.cleanup_operation` guarding both `value::jsonb` casts with
+    `pg_catalog.pg_input_is_valid(value, 'pg_catalog.jsonb')` so corrupt verification JSON
+    rows cannot poison cleanup. Registered in `apps/auth/scripts/migrations.ts`, locked in
+    `scripts/released-migrations.sha256`, tested on PGlite and PG 18.
+  - **Database step:** manual Neon snapshot `snap-purple-bird-b87bp9ou`
+    (`before-010-safe-cleanup-json-pr233`, 2026-12-07 20:43:13Z) taken before applying
+    `010-safe-cleanup-json` on production (`gentle-flower-39594008`, branch
+    `br-muddy-mode-b88xfprl`, PG 18) via `node --experimental-strip-types
+apps/auth/scripts/migrate.ts up --apply` under `milton-auth-owner-url:1`
+    (`session_user=milton_auth_delegate`, `current_user=milton_auth_owner`), plus a private
+    `pg_dump --schema-only` checkpoint of `milton_guard` and `milton_credential`. Verified
+    post-apply: `migration_ledger` has 10 entries with head `010-safe-cleanup-json`;
+    `pg_proc` confirms `owner=milton_auth_owner`, `prosecdef=true`,
+    `search_path=pg_catalog, pg_temp`, `has_guard=true`, `pub_exec=false`,
+    `app_exec=true`, `auth_exec=false`, `mcp_exec=false`.
+  - **Order:** ordinary order, from 20:44Z to 20:45:39Z. Server image
+    `sha256:133193dfdc973a2ab268dbfeb1b41d6deaaeb9de73ecf9c7f05b71d68e54e2ed` (amd64
+    `sha256:842dd1b7…`; Node v26.14.0, user `node`) and auth image
+    `sha256:fef81e0f55bae77b0c2c731120ada09b940ffb2ca6bc005a17b0eed7ecc2dbca` (amd64
+    `sha256:4ea13437…`; Node v26.13.0, user `node`), both built from a clean checkout of
+    `d69a9911`: admit `milton-admit-00029-d5j` at 20:44:45Z; app
+    `milton-app-tier1-d69a991` traffic at 20:45:05Z; MCP `milton-mcp-tier1-d69a991` at
+    20:45:16Z; `milton-e2e-daily` at 20:45:19Z; auth `milton-auth-tier1-d69a991` traffic at
+    20:45:34Z, `milton-auth-mail` at 20:45:37Z and `milton-auth-maint` at 20:45:39Z,
+    settings and `minScale=1` unchanged. Manual E2E run `milton-e2e-daily-kvq2k`
+    (20:46:14Z–20:46:30Z) passed against the new app, MCP, admit and auth revisions.
+  - **Live:** app `/health` and `/` 200, forms probe PASS (403); MCP `/health` 200,
+    unauthenticated `POST /mcp` 401; admit unauthenticated `POST /internal/auth/admit` 403;
+    auth `/api/auth/ok`, `/login`, `/signup`, `/forgot-password` and
+    `/reset-password?token=x` 200 (`/reset-password` without token 400); UserInfo 401 on a
+    junk token; `/fonts/geist-latin-variable.woff2` 200 and `/fonts/geist-OFL.txt` 404
+    (#232 fix verified live).
+  - **Gate** at 20:56:45Z: clean, exit 0 with no alert open or opened since 20:44:00Z. No
+    log line at ERROR or above and no 5xx from any service or job since 20:44:00Z; no
+    request reached an older revision after 20:46:00Z. Warnings were the release's own
+    probes, the daily check's expected 405s on MCP, and external MCP client 405s. Every
+    `milton-auth-mail` run from 20:52:05Z through 20:56:04Z passed on the new auth image
+    (`sha256:4ea13437…`).
+  - **Checks:** PRs #231, #232 and #233 all passed CI (15/15 checks total) before merge;
+    merged `main` (`d69a9911`) passed local `check-types`, `bun test`, `format:check`,
+    `agent-docs check`, and `check-migrations.ts` (all exit 0); `main` CI (`checks`,
+    `integration`, `images`) and Vercel green on `d69a9911`.
+  - **Not observed:** first scheduled `milton-auth-maint` run on the new auth image (its
+    20:45:08Z run started 31 s before the 20:45:39Z job update; next run at 21:00Z); live
+    Stripe failure `reason` or `eligibility_key_mismatch` diagnostics; real browser/client
+    OAuth sign-in, consent and save on `d69a991`. Everything earlier releases left
+    unobserved still stands.
+  - **Rollback:** code only, app and MCP to `milton-*-fresh-5129e34`, admit to
+    `milton-admit-00028-tkl` and `milton-e2e-daily` to image `sha256:5118d906…`; auth and
+    both auth jobs to `milton-auth-fresh-5129e34` and image `sha256:a84bef28…`; no schema
+    step (`010` is additive and backward-compatible with `5129e34`), and app and auth can
+    roll back separately.
+
 ## 2026-12-05: sign-in keeps its destination and checks freshness up front (PR #229)
 
 - **#229 (Peter's "go", typed on 2026-12-05 at 12:12 PST in the Antigravity session in

@@ -8,6 +8,7 @@ import { endStripeCustomer } from "./billing";
 import { hash } from "./auth-oidc";
 import { invalid, unavailable } from "./auth-authority";
 import { AuthError } from "./token";
+import { logUnexpected } from "./error-log";
 import { securityStatus } from "./auth-authority";
 import { eligibilityProof, saveEligibility } from "./auth-admission";
 
@@ -118,9 +119,13 @@ export function lifecycle({
       }
       try {
         return { operation: await advanceOperation(config, op), failed: false };
-      } catch {
+      } catch (error) {
+        logUnexpected("lifecycle", error);
         return {
-          operation: (await findOperation(config, token, id, kind)) ?? op,
+          operation:
+            (await findOperation(config, token, id, kind, {
+              quiet: true,
+            }).catch(() => undefined)) ?? op,
           failed: true,
         };
       }
@@ -141,7 +146,8 @@ async function pendingOperations(
           sql`SELECT * FROM milton_app.lifecycle WHERE issuer=${config.issuer} AND requester_hash=${hash(token)} AND kind='disconnect' AND progress<>'complete' ORDER BY created_at LIMIT 64`,
         ),
       );
-  } catch {
+  } catch (error) {
+    logUnexpected("lifecycle", error);
     throw unavailable();
   }
 }
@@ -150,6 +156,7 @@ async function findOperation(
   token: string | undefined,
   id?: string,
   kind: Kind = "delete",
+  { quiet = false }: { quiet?: boolean } = {},
 ) {
   if (
     !token ||
@@ -162,12 +169,17 @@ async function findOperation(
     rows = await database(config).query(
       sql`SELECT * FROM milton_app.lifecycle WHERE issuer=${config.issuer} AND requester_hash=${hash(token)} AND kind=${kind} ${id ? sql`AND operation_id=${id}::uuid` : sql``} ORDER BY created_at DESC LIMIT 1`,
     );
-  } catch {
+  } catch (error) {
+    if (!quiet) logUnexpected("lifecycle", error);
     throw unavailable();
   }
   if (!rows[0]) return undefined;
   const parsed = operationSchema.safeParse(rows[0]);
-  if (!parsed.success) throw unavailable();
+  if (!parsed.success) {
+    if (!quiet)
+      logUnexpected("lifecycle", parsed.error, "lifecycle_row_invalid");
+    throw unavailable();
+  }
   return parsed.data;
 }
 async function startOperation(
@@ -224,6 +236,7 @@ async function startOperation(
     return operation;
   } catch (error) {
     if (error instanceof AuthError) throw error;
+    logUnexpected("lifecycle", error);
     throw unavailable();
   }
 }

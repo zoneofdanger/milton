@@ -133,7 +133,8 @@ export async function beginLogin(
         sql`INSERT INTO milton_app.flow(state_hash,browser_hash,nonce,verifier,destination) VALUES(${hash(state)},${hash(browser)},${nonce},${verifier},${destination})`,
       );
     });
-  } catch {
+  } catch (error) {
+    logUnexpected("oidc", error);
     throw unavailable();
   }
   return {

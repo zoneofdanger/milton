@@ -40,6 +40,8 @@ import {
   protocolFixture,
 } from "./auth-fixtures";
 import { authAdmission, trialFingerprints } from "../src/auth-admission";
+import { lifecycle } from "../src/auth-lifecycle";
+import { beginLogin } from "../src/auth-oidc";
 import { accessSummary } from "../src/auth-assistants";
 import { ensureSubscription } from "../src/billing";
 import { trialStatus } from "../src/store/trials";
@@ -4379,3 +4381,283 @@ test("checkout reads Stripe before trusting a stored subscription, stores what i
     await fixture.dispose();
   }
 }, 30000);
+
+test("unexpected failures in lifecycle, admission and OIDC log once without leaking or double-logging", async () => {
+  const local = await pageFixture("log-person");
+  const protocol = await protocolFixture(local.config);
+  const logged = spyOn(console, "error").mockImplementation(() => {});
+  const lines = () =>
+    logged.mock.calls.map(([line]) => JSON.parse(String(line)));
+  const failingDb = {
+    ...local.db,
+    query: async () => {
+      throw new StoreError("store_unavailable", "fictional db down", 503);
+    },
+    transaction: async () => {
+      throw new StoreError("store_unavailable", "fictional tx down", 503);
+    },
+    withConnection: async () => {
+      throw new StoreError("store_unavailable", "fictional conn down", 503);
+    },
+  };
+  const storeErr = (where: string) => ({
+    event: "unexpected_error",
+    where,
+    class: "StoreError",
+    code: "store_unavailable",
+  });
+  const sessionUser = {
+    id: "log-person",
+    subject: "log-person",
+    sid: "sid",
+    binding: "binding",
+    incarnation: "f:1",
+    generation: "f:2",
+    email: "fixture@example.invalid",
+  };
+  try {
+    // 1. lifecycle: pendingOperations & findOperation DB failures log once.
+    const downCycle = lifecycle({
+      config: { ...local.config, storeDatabase: failingDb },
+      token: local.token,
+      signedIn: async () => sessionUser,
+      fresh: async () => {},
+    });
+    logged.mockClear();
+    await expect(downCycle.pending("disconnect")).rejects.toMatchObject({
+      code: "auth_unavailable",
+    });
+    expect(lines()).toEqual([storeErr("lifecycle")]);
+    logged.mockClear();
+    await expect(downCycle.pending("delete")).rejects.toMatchObject({
+      code: "auth_unavailable",
+    });
+    expect(lines()).toEqual([storeErr("lifecycle")]);
+
+    // findOperation with an invalid lifecycle row logs reason lifecycle_row_invalid.
+    const badRowDb = {
+      ...local.db,
+      query: async () => [{ operation_id: "not-a-uuid", progress: "bogus" }],
+    };
+    const badCycle = lifecycle({
+      config: { ...local.config, storeDatabase: badRowDb },
+      token: local.token,
+      signedIn: async () => sessionUser,
+      fresh: async () => {},
+    });
+    logged.mockClear();
+    await expect(badCycle.pending("delete")).rejects.toMatchObject({
+      code: "auth_unavailable",
+    });
+    expect(lines()).toEqual([
+      {
+        event: "unexpected_error",
+        where: "lifecycle",
+        reason: "lifecycle_row_invalid",
+        class: "ZodError",
+      },
+    ]);
+
+    // startOperation unexpected non-AuthError logs once; advanceOperation
+    // failure logs once and guards fallback findOperation when DB is down.
+    await resolveIdentityAccount(local.env, {
+      provider: issuer,
+      subject: "log-person",
+    });
+    const { userId } = await lookupIdentityAccount(local.env, {
+      provider: issuer,
+      subject: "log-person",
+    });
+    const opId = crypto.randomUUID();
+    let failOnTx = true;
+    const startFailDb = {
+      ...local.db,
+      transaction: async <T>(
+        work: Parameters<typeof local.db.transaction<T>>[0],
+      ) => {
+        if (failOnTx)
+          throw new StoreError(
+            "store_unavailable",
+            "fictional insert down",
+            503,
+          );
+        return local.db.transaction(work);
+      },
+    };
+    const startFailCycle = lifecycle({
+      config: {
+        ...local.config,
+        storeDatabase: startFailDb,
+      },
+      token: local.token,
+      signedIn: async () => sessionUser,
+      fresh: async () => {},
+    });
+    logged.mockClear();
+    await expect(startFailCycle.run("delete", opId)).rejects.toMatchObject({
+      code: "auth_unavailable",
+    });
+    expect(lines()).toEqual([storeErr("lifecycle")]);
+
+    // Insert a pending operation, then fail every query after initial findOperation.
+    failOnTx = false;
+    const { hash } = await import("../src/auth-oidc");
+    await local.db.query(
+      sql`INSERT INTO milton_app.lifecycle(operation_id,issuer,subject,incarnation,user_id,client_id,kind,requester_hash)
+        VALUES(${opId}::uuid,${issuer},${sessionUser.id},${sessionUser.incarnation},${userId},'','delete',${hash(local.token)})`,
+    );
+    let queries = 0;
+    const flapDb = {
+      ...local.db,
+      query: async <R extends Record<string, unknown>>(
+        s: Parameters<typeof local.db.query<R>>[0],
+      ) => {
+        if (++queries === 1) return local.db.query<R>(s);
+        throw new StoreError(
+          "store_unavailable",
+          "fictional advance + fallback outage",
+          503,
+        );
+      },
+    };
+    const flapCycle = lifecycle({
+      config: { ...local.config, storeDatabase: flapDb },
+      token: local.token,
+      signedIn: async () => sessionUser,
+      fresh: async () => {},
+    });
+    logged.mockClear();
+    const res = await flapCycle.run("delete", opId);
+    expect(res.failed).toBe(true);
+    expect(res.operation.operation_id).toBe(opId);
+    expect(lines()).toEqual([storeErr("lifecycle")]);
+
+    // 2. admission: eligibility_key_mismatch logs reason; 5xx logs; 4xx & auth_unavailable do not double-log.
+    const postAdmit = (cfg: typeof local.config, path: string, body: unknown) =>
+      authAdmission(cfg)(
+        new Request(appOrigin + path, {
+          method: "POST",
+          headers: {
+            Authorization: "Bearer " + cfg.admissionSecret,
+            "Content-Type": "application/json",
+          },
+          body: JSON.stringify(body),
+        }),
+      );
+    const admitPayload = {
+      issuer,
+      subject: "admit-log",
+      continuation: "b".repeat(64),
+      verifiedEmail: "admit@example.invalid",
+      verifiedIdentities: [],
+    };
+    logged.mockClear();
+    expect(
+      (
+        await postAdmit(
+          { ...local.config, trialFingerprintKey: "wrong-key" },
+          "/internal/auth/admit",
+          admitPayload,
+        )
+      ).status,
+    ).toBe(503);
+    expect(lines()).toEqual([
+      {
+        event: "unexpected_error",
+        where: "admission",
+        reason: "eligibility_key_mismatch",
+        class: "Error",
+      },
+    ]);
+
+    // preserve-eligibility: 4xx logs nothing; 503 logs admission.
+    const preservePayload = {
+      issuer,
+      subject: "no-such-subject",
+      sid: "sid",
+      incarnation: "f:1",
+      generation: "f:2",
+    };
+    logged.mockClear();
+    expect(
+      (
+        await postAdmit(
+          local.config,
+          "/internal/auth/preserve-eligibility",
+          preservePayload,
+        )
+      ).status,
+    ).toBe(401);
+    expect(lines()).toEqual([]);
+
+    logged.mockClear();
+    expect(
+      (
+        await postAdmit(
+          { ...local.config, storeDatabase: failingDb },
+          "/internal/auth/preserve-eligibility",
+          preservePayload,
+        )
+      ).status,
+    ).toBe(503);
+    expect(lines()).toEqual([
+      {
+        event: "unexpected_error",
+        where: "admission",
+        class: "AuthError",
+        code: "auth_unavailable",
+      },
+    ]);
+
+    // /internal/auth/admit: DB failure logs admission; Stripe failure inside
+    // ensureSubscription logs billing only (not admission).
+    logged.mockClear();
+    expect(
+      (
+        await postAdmit(
+          { ...local.config, storeDatabase: failingDb },
+          "/internal/auth/admit",
+          admitPayload,
+        )
+      ).status,
+    ).toBe(503);
+    expect(lines()).toEqual([storeErr("admission")]);
+
+    await local.db.query(sql`UPDATE store_config SET trials_enabled=true`);
+    const { stripe, billing } = fakeStripe();
+    stripe.down = true;
+    logged.mockClear();
+    expect(
+      (
+        await postAdmit(
+          { ...local.config, billing },
+          "/internal/auth/admit",
+          admitPayload,
+        )
+      ).status,
+    ).toBe(503);
+    expect(lines()).toEqual([
+      {
+        event: "unexpected_error",
+        where: "billing",
+        reason: "stripe_http_500",
+        class: "AuthError",
+        code: "billing_unavailable",
+      },
+    ]);
+
+    // 3. OIDC beginLogin DB failure logs where: "oidc".
+    logged.mockClear();
+    await expect(
+      beginLogin({
+        ...local.config,
+        authFetch: protocol.transport,
+        storeDatabase: failingDb,
+      }),
+    ).rejects.toMatchObject({ code: "auth_unavailable" });
+    expect(lines()).toEqual([storeErr("oidc")]);
+  } finally {
+    logged.mockRestore();
+    await local.dispose();
+  }
+});

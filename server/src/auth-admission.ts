@@ -12,6 +12,7 @@ import {
 import type { StoreSession } from "./store/database";
 import { ensureSubscription } from "./billing";
 import { AuthError } from "./token";
+import { logUnexpected } from "./error-log";
 import { bodyJson, boundRequest } from "./http";
 import {
   authoritySchema,
@@ -141,8 +142,10 @@ export function authAdmission(config: AdmitConfig) {
         });
         return new Response(null, { status: 204, headers });
       } catch (error) {
+        const status = error instanceof AuthError ? error.status : 503;
+        if (status >= 500) logUnexpected("admission", error);
         return new Response(null, {
-          status: error instanceof AuthError ? error.status : 503,
+          status,
           headers,
         });
       }
@@ -157,8 +160,16 @@ export function authAdmission(config: AdmitConfig) {
           sql`SELECT key_check FROM milton_app.eligibility_policy WHERE singleton`,
         )
       )[0];
-      if (policy?.key_check !== fingerprintKeyCheck(config.trialFingerprintKey))
+      if (
+        policy?.key_check !== fingerprintKeyCheck(config.trialFingerprintKey)
+      ) {
+        logUnexpected(
+          "admission",
+          new Error("eligibility_key_mismatch"),
+          "eligibility_key_mismatch",
+        );
         return new Response(null, { status: 503, headers });
+      }
       // Every authenticated continuation is keyed independently, while issuer /
       // subject's unique identity row and billing row arbitrate concurrent calls.
       const { miltonUserId } = await resolveIdentityAccount(
@@ -177,15 +188,21 @@ export function authAdmission(config: AdmitConfig) {
       );
       return new Response(null, { status: 204, headers });
     } catch (error) {
+      // 410 only for a deletion that has begun, so native refuses the
+      // sign-in as final rather than asking for a retry.
+      const status =
+        error instanceof AuthError && error.code === "account_deleting"
+          ? 410
+          : error instanceof AuthError || error instanceof StoreError
+            ? error.status
+            : 503;
+      if (
+        status >= 500 &&
+        !(error instanceof AuthError && error.code === "auth_unavailable")
+      )
+        logUnexpected("admission", error);
       return new Response(null, {
-        // 410 only for a deletion that has begun, so native refuses the
-        // sign-in as final rather than asking for a retry.
-        status:
-          error instanceof AuthError && error.code === "account_deleting"
-            ? 410
-            : error instanceof AuthError || error instanceof StoreError
-              ? error.status
-              : 503,
+        status,
         headers,
       });
     }

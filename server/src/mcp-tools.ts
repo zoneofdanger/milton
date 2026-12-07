@@ -209,19 +209,51 @@ export const saveMemoInput = z
     { message: oneChange },
   );
 export type SaveMemoInput = z.infer<typeof saveMemoInput>;
+/** Fast pre-check before schema parsing: whether any string anywhere in `value`
+ * holds a bidirectional span control (BIDI_CONTROL). */
+function hasBidiControl(value: unknown): boolean {
+  if (typeof value === "string") return BIDI_CONTROL.test(value);
+  if (typeof value !== "object" || value === null) return false;
+  const seen = new Set<object>();
+  const stack: unknown[] = [value];
+  while (stack.length > 0) {
+    const current = stack.pop();
+    if (typeof current === "string") {
+      if (BIDI_CONTROL.test(current)) return true;
+      continue;
+    }
+    if (typeof current !== "object" || current === null) continue;
+    if (seen.has(current)) continue;
+    seen.add(current);
+    if (Array.isArray(current)) {
+      for (let i = 0; i < current.length; i++) stack.push(current[i]);
+    } else {
+      for (const v of Object.values(current)) stack.push(v);
+    }
+  }
+  return false;
+}
+/** Format the bidi-control refusal detail from Zod validation issues, or
+ * undefined when none of the issues is a bidi-control refusal. */
+export function bidiFieldsFromIssues(
+  issues: readonly { message: string; path: readonly PropertyKey[] }[],
+): string | undefined {
+  const bidi = issues.filter((i) => i.message === BIDI_MESSAGE);
+  if (!bidi.length) return;
+  const fields = [...new Set(bidi.map((i) => i.path.join(".")))];
+  const message =
+    fields.length === 1 ? BIDI_MESSAGE : BIDI_MESSAGE.replace("holds", "hold");
+  return `${fields.join(", ")} ${message} (U+202A to U+202E or U+2066 to U+2069); send it without them.`;
+}
 /** What is wrong with create_memo arguments whose one-line fields hold a
  * bidirectional span control (rule B), or undefined. Like a removed field,
  * it is a rollout boundary (docs/saves.md): never replayed, so its words
  * follow boundaryRefusal. */
 export function bidiFields(args: unknown): string | undefined {
-  const issues = (saveMemoInput.safeParse(args).error?.issues ?? []).filter(
-    (i) => i.message === BIDI_MESSAGE,
+  if (!hasBidiControl(args)) return;
+  return bidiFieldsFromIssues(
+    saveMemoInput.safeParse(args).error?.issues ?? [],
   );
-  if (!issues.length) return;
-  const fields = [...new Set(issues.map((i) => i.path.join(".")))];
-  const message =
-    fields.length === 1 ? BIDI_MESSAGE : BIDI_MESSAGE.replace("holds", "hold");
-  return `${fields.join(", ")} ${message} (U+202A to U+202E or U+2066 to U+2069); send it without them.`;
 }
 export type MemoInput = z.infer<typeof memoInput>;
 export type MemoContextInput = z.infer<typeof memoContextInput>;

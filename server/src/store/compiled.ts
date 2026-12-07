@@ -9,7 +9,7 @@ import { checkMemo, runSave, type SaveOutcome } from "./save";
 import type { CallUsage } from "./usage";
 // The save schema is served to AIs, so it lives with the MCP tools.
 import {
-  bidiFields,
+  bidiFieldsFromIssues,
   boundaryRefusal,
   oneChange,
   receiptMayExist,
@@ -90,11 +90,10 @@ export function compiledMemos(
       // boundary"); whether a receipt may exist under the id picks the
       // refusal's words.
       const removed = removedFields(raw);
-      const bidi = removed ? undefined : bidiFields(raw);
-      if (removed || bidi) {
+      if (removed) {
         const refusal = boundaryRefusal(
-          removed ? "removed" : "bidi",
-          (removed ?? bidi)!,
+          "removed",
+          removed,
           await receiptMayExist({ requestReceipt }, raw),
         );
         throw new StoreError(refusal.error, refusal.message, 400, {
@@ -103,6 +102,17 @@ export function compiledMemos(
       }
       const parsed = saveMemoInput.safeParse(raw);
       if (!parsed.success) {
+        const bidi = bidiFieldsFromIssues(parsed.error.issues);
+        if (bidi) {
+          const refusal = boundaryRefusal(
+            "bidi",
+            bidi,
+            await receiptMayExist({ requestReceipt }, raw),
+          );
+          throw new StoreError(refusal.error, refusal.message, 400, {
+            field: refusal.field,
+          });
+        }
         const malformed = [
           ...new Set(
             parsed.error.issues.map((i) => i.path.join(".") || i.message),

@@ -6,6 +6,7 @@ covers:
   - server/src/handler.ts
   - server/src/token.ts
   - server/src/mcp.ts
+  - server/src/mcp-transport.ts
   - server/src/mcp-tools.ts
   - server/src/mcp-outcomes.ts
   - server/src/auth-authority.ts

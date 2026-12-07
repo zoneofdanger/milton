@@ -1410,3 +1410,155 @@ test("rollout-boundary refusal maps non-StoreError lookup throws to store_unavai
     await server.close();
   }
 });
+
+test("mixed-shape memos hit memoShape, bidi checks stay schema-scoped, and valid create_memo parses saveMemoInput at most twice", async () => {
+  const local = await localStore();
+  const base = fixtureStore(local.db, "u");
+  let receiptLookups = 0;
+  const store = {
+    ...base,
+    appOrigin: stubStore().appOrigin,
+    requestReceipt: async (requestId: string) => {
+      receiptLookups++;
+      return base.requestReceipt(requestId);
+    },
+  };
+  const server = createMiltonServer(store, () => {});
+  const client = new Client({ name: "parse-count-test", version: "1.0.0" });
+  const [clientTransport, serverTransport] =
+    InMemoryTransport.createLinkedPair();
+  const parseSpy = spyOn(mcpTools.saveMemoInput._zod, "run");
+  try {
+    await seedUsers(local.pg, "u");
+    await server.connect(serverTransport);
+    await client.connect(clientTransport);
+    const context = {
+      summary: "confirming a fictional delivery date",
+      medium: "email" as const,
+    };
+    const validArgs = {
+      request_id: crypto.randomUUID(),
+      memo: { final: "Tuesday works, thanks.", context },
+    };
+
+    // bidiFields on valid input skips saveMemoInput.safeParse completely.
+    parseSpy.mockClear();
+    expect(mcpTools.bidiFields(validArgs)).toBeUndefined();
+    expect(parseSpy).toHaveBeenCalledTimes(0);
+
+    // Cyclic input never loops or crashes hasBidiControl.
+    const cyclic: Record<string, unknown> = { request_id: "r1" };
+    cyclic.self = cyclic;
+    expect(mcpTools.bidiFields(cyclic)).toBeUndefined();
+
+    // A full valid create_memo validates saveMemoInput at most twice (SDK + compiled.ts).
+    parseSpy.mockClear();
+    const saved = await client.callTool({
+      name: "create_memo",
+      arguments: validArgs,
+    });
+    expect(saved.isError).toBeUndefined();
+    expect(read(saved as never)).toMatchObject({ status: "saved" });
+    expect(parseSpy).toHaveBeenCalledTimes(2);
+
+    // Mixed-shape { memo: {...}, started_from: "..." } hits memoShape() unconditionally.
+    const mixed = await client.callTool({
+      name: "create_memo",
+      arguments: {
+        request_id: crypto.randomUUID(),
+        memo: { final: "Wednesday works.", context },
+        started_from: "Tuesday works.",
+      },
+    });
+    expect(mixed.isError).toBe(true);
+    const mixedBody = read(mixed as never);
+    expect(mixedBody).toMatchObject({
+      error: "invalid_input",
+      message: expect.stringContaining(
+        "send memo as one object holding its fields",
+      ),
+    });
+    expect(mixedBody.field).toBeUndefined();
+
+    // An unknown extra key carrying a bidi control stays schema-scoped:
+    // never triggers boundary("bidi") or a receipt lookup, on MCP or store.saveMemo.
+    const RLO = String.fromCharCode(0x202e);
+    const extraBidi = {
+      request_id: crypto.randomUUID(),
+      memo: { final: "Thursday works.", context },
+      extra: `bad${RLO}key`,
+    };
+    receiptLookups = 0;
+    expect(mcpTools.bidiFields(extraBidi)).toBeUndefined();
+    const unknownKey = await client.callTool({
+      name: "create_memo",
+      arguments: extraBidi,
+    });
+    expect(unknownKey.isError).toBe(true);
+    const unknownKeyBody = read(unknownKey as never);
+    expect(unknownKeyBody.error).toBe("invalid_arguments");
+    expect(unknownKeyBody.field).toBeUndefined();
+    expect(receiptLookups).toBe(0);
+
+    let directExtraError: unknown;
+    try {
+      await base.saveMemo(extraBidi as never);
+    } catch (error) {
+      directExtraError = error;
+    }
+    expect(directExtraError).toBeInstanceOf(StoreError);
+    expect((directExtraError as StoreError).code).toBe("invalid_input");
+    expect((directExtraError as StoreError).details?.field).toBeUndefined();
+
+    // A bidi control inside a real schema field still triggers boundary("bidi", field)
+    // with exact receiptMayExist wording, both via MCP and direct store.saveMemo.
+    const bidiMemo = {
+      final: "Friday works.",
+      context: { ...context, summary: `confirming${RLO} Friday` },
+    };
+    for (const [id, held] of [
+      [crypto.randomUUID(), false],
+      [validArgs.request_id, true],
+    ] as const) {
+      const mcpBidi = await client.callTool({
+        name: "create_memo",
+        arguments: { request_id: id, memo: bidiMemo },
+      });
+      expect(mcpBidi.isError).toBe(true);
+      expect(read(mcpBidi as never)).toMatchObject({
+        error: "invalid_input",
+        field: held ? "bidi" : "bidi_unsaved",
+        message: expect.stringContaining(
+          held
+            ? "Milton can't recover an earlier outcome for this request."
+            : "No save under this request_id has finished. Send it again without those characters, with the same request_id.",
+        ),
+        next: { action: held ? "ask_user" : "fix_input" },
+      });
+
+      let storeBidiError: unknown;
+      try {
+        await base.saveMemo({ request_id: id, memo: bidiMemo } as never);
+      } catch (error) {
+        storeBidiError = error;
+      }
+      expect(storeBidiError).toBeInstanceOf(StoreError);
+      const err = storeBidiError as StoreError;
+      expect(err.code).toBe("invalid_input");
+      expect(err.details?.field).toBe(held ? "bidi" : "bidi_unsaved");
+      expect(err.message).toContain(
+        "memo.context.summary holds a bidirectional",
+      );
+      expect(err.message).toContain(
+        held
+          ? "Milton can't recover an earlier outcome for this request."
+          : "No save under this request_id has finished. Send it again without those characters, with the same request_id.",
+      );
+    }
+  } finally {
+    parseSpy.mockRestore();
+    await client.close();
+    await server.close();
+    await local.dispose();
+  }
+});

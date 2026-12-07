@@ -5,6 +5,8 @@ type: behaviour
 covers:
   - server/src/pages.tsx
   - server/src/memo-pages.tsx
+  - server/src/memo-views.tsx
+  - server/src/route.ts
   - server/src/store/tps.ts
   - server/src/store/literal.ts
   - server/src/auth-assistants.tsx
@@ -42,8 +44,10 @@ What each change does to memos and their tweaks is in [memos](memos.md) and
   them in a key name ([accounts](accounts.md)), but a request, first draft and final are
   stored as sent, so a change's side can carry them.
 - A page route that fails shows "Unable to continue" at the error's status, with a link
-  back where one applies (or a sign-in link per [accounts](accounts.md#app-sessions) on
-  missing or stale sessions). An unknown error there reads as a 503 and is logged.
+  back where one applies (declared per route in `RouteMeta` via `server/src/route.ts`, or
+  a sign-in link per [accounts](accounts.md#app-sessions) on missing or stale sessions).
+  An unknown error there reads as a 503 and is logged. `memo-pages.tsx` wires the TPS
+  routes and `memo-views.tsx` holds their pure JSX views.
 - Each view makes one structured read; a failed read fails the page, with no plain-text
   fallback. The billing status read beside it is page chrome: if it fails, the page
   still renders without it ([billing](billing.md#in-the-app)). The web view makes no

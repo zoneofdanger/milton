@@ -9,7 +9,9 @@ covers:
   - server/src/mcp-tools.ts
   - server/src/mcp.ts
   - server/src/memo-pages.tsx
-  - server/src/billing.tsx
+  - server/src/memo-views.tsx
+  - server/src/auth-assistants.tsx
+  - server/src/stripe.ts
   - apps/site/src/components/AssistantSetup.astro
   - apps/site/src/pages/setup.astro
   - server/test/copy-drift.test.ts

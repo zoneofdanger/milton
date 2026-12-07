@@ -24,7 +24,7 @@ import { authAdmission, trialFingerprints } from "../src/auth-admission";
 import { lifecycle } from "../src/auth-lifecycle";
 import { beginLogin } from "../src/auth-oidc";
 import { accessSummary } from "../src/auth-assistants";
-import { ensureSubscription } from "../src/billing";
+import { ensureSubscription } from "../src/stripe";
 import { trialStatus } from "../src/store/trials";
 import { backfillSubscriptions } from "../scripts/backfill-subscriptions";
 

@@ -9,7 +9,8 @@ covers:
   - server/src/store/tps.ts
   - server/src/mcp-tools.ts
   - server/src/auth-account.tsx
-  - server/src/billing.tsx
+  - server/src/billing.ts
+  - server/src/stripe.ts
   - server/src/store/billing.ts
   - server/src/store/schema.ts
   - apps/auth/src/**

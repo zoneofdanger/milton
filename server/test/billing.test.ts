@@ -14,7 +14,7 @@ import { linkStripeCustomer } from "../src/store/billing";
 import { localStore, openTransactions } from "./local-store";
 import { fixtureStore, memoSave, vendorIntent } from "./store-fixtures";
 import { billingAccount } from "../src/store/billing";
-import { endStripeCustomer } from "../src/billing";
+import { endStripeCustomer } from "../src/stripe";
 import { attachErrorReason, unexpectedLine } from "../src/error-log";
 import type { RuntimeConfig } from "../src/config";
 

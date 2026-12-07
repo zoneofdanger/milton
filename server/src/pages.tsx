@@ -190,6 +190,29 @@ export function page(
     },
   });
 }
+/** The host of an HTTPS OAuth client id, or empty when it is not one. */
+export const clientHost = (clientId: string) => {
+  try {
+    const id = new URL(clientId);
+    if (id.protocol === "https:") return id.host;
+  } catch {}
+  return "";
+};
+
+export function methodNotAllowedPage(allow: string) {
+  const response = page(
+    "Method not allowed",
+    <p>Use the page's controls to continue.</p>,
+    405,
+  );
+  response.headers.set("Allow", allow);
+  return response;
+}
+
+export function notFoundPage() {
+  return page("Not found", <p>This page does not exist.</p>, 404);
+}
+
 /** The unexpected-error page for browser page requests: nothing changed, no
  * link or button. Every other request keeps onError's JSON. */
 export function unavailablePage() {

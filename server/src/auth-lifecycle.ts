@@ -9,7 +9,7 @@ import {
 } from "./store";
 import type { StoreDatabase, StoreSession } from "./store/database";
 import type { PageContext, SessionUser } from "./auth-session";
-import { endStripeCustomer } from "./billing";
+import { endStripeCustomer } from "./stripe";
 import { hash } from "./auth-oidc";
 import { invalid, unavailable } from "./auth-authority";
 import { AuthError } from "./token";

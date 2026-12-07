@@ -8,7 +8,7 @@ import {
   type McpConfig,
 } from "./handler";
 import { mcpUnavailable } from "./handler";
-import { browserPages } from "./auth";
+import { browserApp } from "./auth";
 import { stripeWebhook } from "./billing";
 import {
   boundRequest,
@@ -24,7 +24,7 @@ import { ADMISSION_PATHS, authAdmission } from "./auth-admission";
 export function createMiltonApp(config: RuntimeConfig, browserOnly = false) {
   return createHttpApp(
     config,
-    browserPages(config),
+    browserApp(config),
     browserOnly,
     stripeWebhook(config),
   );
@@ -101,7 +101,7 @@ function isPageRequest(request: Request) {
 
 function createHttpApp(
   config: McpConfig,
-  pages?: ReturnType<typeof browserPages>,
+  pages?: ReturnType<typeof browserApp>,
   browserOnly = false,
   webhook?: ReturnType<typeof stripeWebhook>,
 ) {

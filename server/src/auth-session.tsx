@@ -14,10 +14,8 @@ import {
   accountTrialStatus,
   lookupIdentityAccount,
   lookupSessionAccount,
-  personStoreForCurrentRequest,
   type VerifiedStoreAuth,
 } from "./store";
-import { memoPages } from "./memo-pages";
 import { billingItem } from "./pages";
 import { AuthError } from "./token";
 
@@ -165,18 +163,6 @@ export function pageContext(
     }
     return found.account();
   };
-  const renderMemos = async (signedInUser?: SessionUser) => {
-    const user = signedInUser ?? (await signedIn());
-    const verified = await account(user);
-    const store = await personStoreForCurrentRequest(config, verified);
-    return memoPages(request, store, {
-      csrf: csrfField,
-      readForm,
-      appOrigin: config.appOrigin,
-      email: user.email,
-      billing: !!config.billing,
-    });
-  };
   // The account menu's billing item on pages that do not read the status anyway.
   // It is chrome: any failure here shows no item, never a failed page.
   const accountBilling = async (user: SessionUser) => {
@@ -205,7 +191,6 @@ export function pageContext(
     signedIn,
     readForm,
     account,
-    renderMemos,
     accountBilling,
   };
 }

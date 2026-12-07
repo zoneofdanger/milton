@@ -125,16 +125,23 @@ export function lifecycle({
         if (!token) throw invalid();
         op = await startOperation(config, user, token, id, kind, client);
       }
+      let latest = op;
       try {
-        return { operation: await advanceOperation(config, op), failed: false };
+        return {
+          operation: await advanceOperation(config, op, (next) => {
+            latest = next;
+          }),
+          failed: false,
+        };
       } catch (error) {
-        if (isStoreUnavailable(error)) return { operation: op, failed: true };
+        if (isStoreUnavailable(error))
+          return { operation: latest, failed: true };
         logUnexpected("lifecycle", error);
         return {
           operation:
             (await findOperation(config, token, id, kind, {
               quiet: true,
-            }).catch(() => undefined)) ?? op,
+            }).catch(() => undefined)) ?? latest,
           failed: true,
         };
       }
@@ -254,7 +261,11 @@ async function startOperation(
 }
 /** Every phase commits independently. A lost response cannot erase the original
  * association or rewind Stripe/writing progress; native retries keep one UUID. */
-async function advanceOperation(config: RuntimeConfig, original: Operation) {
+async function advanceOperation(
+  config: RuntimeConfig,
+  original: Operation,
+  onProgress?: (op: Operation) => void,
+) {
   const read = async () =>
     operationSchema.parse(
       (
@@ -264,6 +275,11 @@ async function advanceOperation(config: RuntimeConfig, original: Operation) {
       )[0],
     );
   let op = await read();
+  const note = (next: Operation) => {
+    op = next;
+    onProgress?.(next);
+  };
+  note(op);
   if (op.progress === "complete") return op;
   if (op.progress === "pending") {
     // One transaction: billing reads a deletion as begun from this progress, so
@@ -277,7 +293,8 @@ async function advanceOperation(config: RuntimeConfig, original: Operation) {
         sql`UPDATE milton_app.lifecycle SET progress='refused' WHERE operation_id=${op.operation_id}::uuid AND progress='pending'`,
       );
     });
-    op = await read();
+    note({ ...op, progress: "refused" });
+    note(await read());
   }
   if (op.kind === "delete") {
     // The billing store's calls, inside this phase's transaction.
@@ -290,6 +307,7 @@ async function advanceOperation(config: RuntimeConfig, original: Operation) {
           work(tx),
       },
     });
+    let stripeEnded = false;
     await database(config).withConnection((connection) =>
       connection.transaction(async (tx) => {
         const current = operationSchema.parse(
@@ -304,8 +322,11 @@ async function advanceOperation(config: RuntimeConfig, original: Operation) {
         await tx.query(
           sql`UPDATE milton_app.lifecycle SET progress='stripe-ended' WHERE operation_id=${op.operation_id}::uuid`,
         );
+        stripeEnded = true;
       }),
     );
+    if (stripeEnded) note({ ...op, progress: "stripe-ended" });
+    let writingErased = false;
     await database(config).withConnection((connection) =>
       connection.transaction(async (tx) => {
         const current = operationSchema.parse(
@@ -333,9 +354,11 @@ async function advanceOperation(config: RuntimeConfig, original: Operation) {
         await tx.query(
           sql`UPDATE milton_app.lifecycle SET progress='writing-erased' WHERE operation_id=${op.operation_id}::uuid`,
         );
+        writingErased = true;
       }),
     );
-    op = await read();
+    if (writingErased) note({ ...op, progress: "writing-erased" });
+    note(await read());
     if (op.progress !== "writing-erased" && op.progress !== "complete")
       throw unavailable();
   }
@@ -350,6 +373,7 @@ async function advanceOperation(config: RuntimeConfig, original: Operation) {
         await database(config).query(
           sql`UPDATE milton_app.lifecycle SET progress='complete' WHERE operation_id=${op.operation_id}::uuid`,
         );
+        note({ ...op, progress: "complete" });
         break;
       }
       if (!["refused", "tokens-cleaned"].includes(result ?? ""))

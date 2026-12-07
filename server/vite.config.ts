@@ -10,7 +10,7 @@ export default defineConfig({
   ),
   build: {
     outDir: "public",
-    emptyOutDir: false,
+    emptyOutDir: true,
     rolldownOptions: {
       input: fileURLToPath(new URL("./src/client.css", import.meta.url)),
       output: { assetFileNames: "milton.[ext]" },

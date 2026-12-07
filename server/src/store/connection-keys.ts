@@ -1,5 +1,5 @@
 import { createHash, randomBytes, timingSafeEqual } from "node:crypto";
-import { sql, type SQL } from "drizzle-orm";
+import { sql } from "drizzle-orm";
 import type { StoreDatabase } from "./database";
 import { StoreError } from "./errors";
 import { accountUnavailable, requireActiveAccount } from "./accounts";
@@ -248,8 +248,6 @@ export type KeyCheck =
       userId: string;
       keyId: string;
       scope: KeyScope;
-      /** The value of `alongside`, when the caller passed it. */
-      alongside?: unknown;
     }
   | { ok: false };
 
@@ -259,14 +257,12 @@ export type KeyCheck =
  * `issuer`, or native authority that no longer matches the key's binding
  * (recovery, security change, deletion begun, unverified). Callers tell users
  * nothing about which. Records last use at most once a minute per key;
- * failing to record it never fails the call. `alongside`, an SQL expression,
- * is read in the same statement and returned with an accepted key.
+ * failing to record it never fails the call.
  */
 export async function authenticateConnectionKey(
   db: StoreDatabase,
   issuer: string,
   { id, secret }: { id: string; secret: string },
-  alongside?: SQL,
 ): Promise<KeyCheck> {
   const row = (
     await db.query<{
@@ -275,8 +271,7 @@ export async function authenticateConnectionKey(
       secret_hash: string;
       usable: boolean;
       stale: boolean;
-      alongside: unknown;
-    }>(sql`SELECT k.user_id,k.scope,k.secret_hash,${alongside ?? sql`NULL`} AS alongside,
+    }>(sql`SELECT k.user_id,k.scope,k.secret_hash,
       (k.revoked_at IS NULL AND (k.expires_at IS NULL OR k.expires_at>clock_timestamp())
         AND u.status='active' AND k.issuer=${issuer}
         AND EXISTS(SELECT 1 FROM identities i
@@ -301,6 +296,5 @@ export async function authenticateConnectionKey(
     userId: row.user_id,
     keyId: id,
     scope: row.scope,
-    ...(alongside ? { alongside: row.alongside } : {}),
   };
 }

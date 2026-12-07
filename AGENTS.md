@@ -42,7 +42,7 @@ the backlog. The concept files indexed below hold everything else.
 - [agents/pull-requests](docs/agents/pull-requests.md) — What a Milton task PR records, and how checks and evidence carry across a handoff
 - [agents/roles](docs/agents/roles.md) — Who owns what on the Milton team (builders, milton-duo, milton-overlord, Designer), when review is needed, and which models run
 - [agents/working](docs/agents/working.md) — How to build and check a change in Milton: Bun, the checks to run, tests, served text, theme, shims and secrets
-- [billing](docs/billing.md) — Trials, the one plan and Stripe (checkout, portal, webhook), access by subscription status, trial notices, store limits and usage rows
+- [billing](docs/billing.md) — Trials, the one plan and Stripe (checkout, portal, webhook), access by subscription status, trial notices and usage rows
 - [checks](docs/checks.md) — What CI runs on every push and PR, the migration guards, the copy-drift and contrast tests, agent-docs check, and the theme package
 - [database](docs/database.md) — The one shared Postgres: tenancy, runtime roles and their grants and timeouts, what the schema enforces, migrations and backups
 - [deletion](docs/deletion.md) — What the person controls and how long Milton keeps it: forgetting, Delete all memos, disconnecting an AI, account deletion and the deletion inventory

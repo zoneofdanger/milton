@@ -1,3 +1,5 @@
+import { readdir, rm } from "node:fs/promises";
+import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { build } from "vite";
 import { versionAssets } from "@milton/theme/assets";
@@ -9,6 +11,20 @@ versionAssets(
   fileURLToPath(new URL("../public/", import.meta.url)),
   PUBLIC_ASSETS,
 );
+
+const distDir = fileURLToPath(new URL("../dist/", import.meta.url));
+try {
+  for (const entry of await readdir(distDir, { withFileTypes: true })) {
+    if (
+      entry.isFile() &&
+      (entry.name.endsWith(".js") || entry.name.endsWith(".js.map"))
+    ) {
+      await rm(join(distDir, entry.name), { force: true });
+    }
+  }
+} catch (error) {
+  if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
+}
 
 const cloud = await Bun.build({
   entrypoints: [

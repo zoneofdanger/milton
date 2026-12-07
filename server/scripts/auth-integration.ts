@@ -53,7 +53,10 @@ import {
   lookupIdentityAccount,
   StoreError,
 } from "../src/store";
-import { storeForCurrentRequest } from "../test/store-fixtures";
+import {
+  lookupFixtureAssistant,
+  storeForCurrentRequest,
+} from "../test/store-fixtures";
 import { compareRequestRules } from "../test/request-rules";
 import { REPLAYED } from "../src/store/save";
 import { change } from "../src/store/score";
@@ -101,7 +104,6 @@ import {
   type Fetch,
 } from "./e2e-http";
 import { readSecrets, runE2E, type Line } from "./e2e";
-import { runE2E as runReleasedE2E } from "./e2e-released";
 
 // The milton-admit service's deterministic run.app URL; never fetched here.
 const ADMIT_ORIGIN = "https://milton-admit-419545871671.us-east4.run.app";
@@ -2353,7 +2355,7 @@ try {
     };
     const saver = await storeForCurrentRequest(
       { ...mcpConfig, storeDatabase: saverDb },
-      await lookupIdentityAccount(mcpConfig, {
+      await lookupFixtureAssistant(mcpConfig, {
         provider: "fictional-usage",
         subject: "saver",
       }),
@@ -2469,7 +2471,7 @@ try {
         return rows;
       },
     });
-    const auth = await lookupIdentityAccount(mcpConfig, {
+    const auth = await lookupFixtureAssistant(mcpConfig, {
       provider: "fictional-race",
       subject: "racer",
     });
@@ -2555,7 +2557,7 @@ try {
         return rows;
       },
     });
-    const auth = await lookupIdentityAccount(mcpConfig, {
+    const auth = await lookupFixtureAssistant(mcpConfig, {
       provider: "fictional-replace",
       subject: "replacer",
     });
@@ -2658,7 +2660,7 @@ try {
     );
     const store = await storeForCurrentRequest(
       mcpConfig,
-      await lookupIdentityAccount(mcpConfig, {
+      await lookupFixtureAssistant(mcpConfig, {
         provider: "fictional-relabel",
         subject: "relabel",
       }),
@@ -2923,7 +2925,7 @@ try {
     });
     // The other connection loses its next commit's acknowledgment once.
     let loseAck = false;
-    const auth = await lookupIdentityAccount(mcpConfig, {
+    const auth = await lookupFixtureAssistant(mcpConfig, {
       provider: "fictional-started",
       subject: "editor",
     });
@@ -5404,31 +5406,6 @@ try {
     altered((method, name, v) =>
       method === "tools/call" && name === "get_report" ? memos(v) : v,
     );
-  // The released job image (main's e2e.ts) against the new MCP fails closed
-  // before writing: its exact three-tool listing check refuses the two tools.
-  {
-    const held = await footprint();
-    checkLines.length = 0;
-    await assert.rejects(
-      runReleasedE2E({
-        secrets,
-        fetch: dispatch,
-        report: (l) => checkLines.push(l),
-      }),
-      (e) => e instanceof CheckError && e.code === "tools_unexpected",
-      "the released check refuses the new listing",
-    );
-    await backgroundSettled();
-    assert.deepEqual(
-      { ...grew(held, await footprint()), usage: 0 },
-      none,
-      "the released check writes nothing against the new MCP",
-    );
-    assert.deepEqual(
-      [checkLines.at(-1)!.step, checkLines.at(-1)!.ok],
-      ["mcp_connect", false],
-    );
-  }
   // A new check against an old MCP fails closed before writing: the old
   // listing (with get_cover_sheet), or a report without the memo count.
   await refused(

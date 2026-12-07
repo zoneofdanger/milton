@@ -3,6 +3,7 @@ import { localStore } from "./local-store";
 import { appSchema } from "./auth-fixtures";
 import {
   fixtureStore,
+  lookupFixtureAssistant,
   memoSave,
   read,
   seedLegacy,
@@ -10,7 +11,7 @@ import {
   storeForCurrentRequest,
 } from "./store-fixtures";
 import { createStoreMemoTools } from "../src/mcp-tools";
-import { lookupIdentityAccount, resolveIdentityAccount } from "../src/store";
+import { resolveIdentityAccount } from "../src/store";
 import * as diffs from "../src/store/changes";
 import { hash, REPLAYED } from "../src/store/save";
 import { change, tier } from "../src/store/score";
@@ -1010,7 +1011,7 @@ test("a diff that throws answers as it did before the gate moved: Milton is unav
     await appSchema(local.pg);
     const identity = { provider: "neon", subject: "diff-throws" };
     await resolveIdentityAccount(local.env, identity);
-    const auth = await lookupIdentityAccount(local.env, identity);
+    const auth = await lookupFixtureAssistant(local.env, identity);
     const tools = createStoreMemoTools(
       await storeForCurrentRequest(local.env, auth, {
         issuer: "fixture",
@@ -1059,7 +1060,7 @@ test("started_from and replaces with first_draft_missing diff once under DiffFai
     await appSchema(local.pg);
     const identity = { provider: "neon", subject: "single-diff" };
     await resolveIdentityAccount(local.env, identity);
-    const auth = await lookupIdentityAccount(local.env, identity);
+    const auth = await lookupFixtureAssistant(local.env, identity);
     const store = await storeForCurrentRequest(local.env, auth, {
       issuer: "fixture",
       clientId: "fixture",

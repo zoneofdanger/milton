@@ -26,9 +26,13 @@ import {
   lookupIdentityAccount,
   personStoreForCurrentRequest,
   resolveIdentityAccount,
+  tenantStore,
+  type AssistantAuth,
+  type VerifiedStoreAuth,
 } from "../src/store";
 import {
   fixtureStore,
+  lookupFixtureAssistant,
   read,
   seedUsers,
   storeForCurrentRequest,
@@ -1945,7 +1949,7 @@ test("in one JSON-RPC batch, only the admitted call records usage", async () => 
       provider: issuer,
       subject: "batched",
     });
-    const auth = await lookupIdentityAccount(local.env, {
+    const auth = await lookupFixtureAssistant(local.env, {
       provider: issuer,
       subject: "batched",
     });
@@ -2399,41 +2403,57 @@ test("under Node's default flags, a body whose second answer to one id cannot be
   }
 }, 60000);
 
-test("invalid store limits refuse a tool call and record no usage; a stored retired key is ignored", async () => {
+test("a missing store_config row fails closed on get_report, non-replayed create_memo, and new-account admission with configuration and no writes", async () => {
   const local = await localStore();
   try {
     await appSchema(local.pg);
     const { miltonUserId } = await resolveIdentityAccount(local.env, {
       provider: issuer,
-      subject: "limited",
+      subject: "missing-config",
     });
+    // Compile-time check: unguarded VerifiedStoreAuth cannot satisfy AssistantAuth.
+    const rejectUnguarded = (auth: VerifiedStoreAuth) => {
+      // @ts-expect-error AssistantAuth requires the guarded assistant brand.
+      const branded: AssistantAuth = auth;
+      // @ts-expect-error tenantStore requires AssistantAuth, not VerifiedStoreAuth.
+      tenantStore({ ...local.env, appOrigin: origin }, auth);
+      return branded;
+    };
+    void rejectUnguarded;
     const fixture = await tokenFixture(local.pg);
-    const token = await fixture.token("limited");
+    const token = await fixture.token("missing-config");
     const handler = createMiltonHandler(
       { ...local.env, issuer, resource, appOrigin: origin },
       fixture.verify,
       () => {},
     );
-    const cover = async () =>
-      (
-        await handler(
-          new Request(resource, {
-            method: "POST",
-            headers: {
-              Host: "localhost:3001",
-              Authorization: "Bearer " + token,
-              Accept: "application/json, text/event-stream",
-              "Content-Type": "application/json",
-            },
-            body: JSON.stringify({
-              jsonrpc: "2.0",
-              id: 1,
-              method: "tools/call",
-              params: { name: "get_report", arguments: { intent: goodIntent } },
-            }),
+    const call = async (name: string, args: unknown) => {
+      const reply = await handler(
+        new Request(resource, {
+          method: "POST",
+          headers: {
+            Host: "localhost:3001",
+            Authorization: "Bearer " + token,
+            Accept: "application/json, text/event-stream",
+            "Content-Type": "application/json",
+          },
+          body: JSON.stringify({
+            jsonrpc: "2.0",
+            id: 1,
+            method: "tools/call",
+            params: { name, arguments: args },
           }),
-        )
-      ).text();
+        }),
+      );
+      const body = await reply.text();
+      const result = JSON.parse(
+        body.startsWith("{") ? body : body.split("data: ").at(-1)!,
+      ).result;
+      return {
+        isError: Boolean(result.isError),
+        payload: JSON.parse(result.content[0].text),
+      };
+    };
     const used = async () => {
       await backgroundSettled();
       return (
@@ -2442,47 +2462,61 @@ test("invalid store limits refuse a tool call and record no usage; a stored reti
         )
       )[0]!.n;
     };
-    // 0008 removed the retired daily_calls key; a stored one is ignored
-    // whatever its value, and left as stored.
-    const current = {
-      body_bytes: 131072,
-      description_bytes: 500,
-      reason_bytes: 500,
-      report_body_bytes: 262144,
+    await local.db.query(sql`DELETE FROM store_config WHERE singleton=1`);
+    const report = await call("get_report", { intent: goodIntent });
+    expect(report.isError).toBe(true);
+    expect(report.payload).toMatchObject({
+      error: "configuration",
+      code: "configuration",
+    });
+    const saveArgs = {
+      request_id: crypto.randomUUID(),
+      memo: {
+        final: "Fictional reply refusing while config is missing.",
+        context: { summary: "fictional note", medium: "email" },
+      },
     };
-    const valid = (
-      await local.db.query<{ limits: unknown }>(
-        sql`SELECT limits_json AS limits FROM store_config`,
+    const save = await call("create_memo", saveArgs);
+    expect(save.isError).toBe(true);
+    expect(save.payload).toMatchObject({
+      error: "configuration",
+      code: "configuration",
+    });
+    expect(await used()).toBe(0);
+    expect(
+      (
+        await local.db.query<{ n: number }>(
+          sql`SELECT count(*)::int AS n FROM memos WHERE user_id=${miltonUserId}`,
+        )
+      )[0]!.n,
+    ).toBe(0);
+    // New-account admission also fails closed and rolls back without creating a user.
+    const usersBefore = (
+      await local.db.query<{ n: number }>(
+        sql`SELECT count(*)::int AS n FROM users`,
       )
-    )[0]!.limits;
-    expect(valid).toEqual(current);
-    expect(await cover()).not.toContain('"isError":true');
-    expect(await used()).toBe(1);
-    for (const retired of ["1", "0", '"none"']) {
-      await local.db.query(
-        sql`UPDATE store_config SET limits_json=limits_json || ${`{"daily_calls":${retired}}`}::jsonb`,
-      );
-      expect(await cover()).not.toContain('"isError":true');
-    }
-    expect(await used()).toBe(4);
-    await local.db.query(
-      sql`UPDATE store_config SET limits_json=${JSON.stringify(valid)}::jsonb`,
-    );
-    for (const invalid of [
-      '{"body_bytes":"large"}',
-      '{"report_body_bytes":0}',
-    ]) {
-      await local.db.query(
-        sql`UPDATE store_config SET limits_json=limits_json || ${invalid}::jsonb`,
-      );
-      expect(await cover()).toContain("configuration");
-      expect(await used()).toBe(4);
-      await local.db.query(
-        sql`UPDATE store_config SET limits_json=${JSON.stringify(valid)}::jsonb`,
-      );
-    }
-    expect(await cover()).not.toContain('"isError":true');
-    expect(await used()).toBe(5);
+    )[0]!.n;
+    await expect(
+      resolveIdentityAccount(local.env, {
+        provider: issuer,
+        subject: "missing-config-fresh",
+      }),
+    ).rejects.toMatchObject({ code: "configuration" });
+    expect(
+      (
+        await local.db.query<{ n: number }>(
+          sql`SELECT count(*)::int AS n FROM users`,
+        )
+      )[0]!.n,
+    ).toBe(usersBefore);
+    // Restoring the singleton row resumes both tools.
+    await local.db.query(sql`INSERT INTO store_config(singleton) VALUES(1)`);
+    const restoredReport = await call("get_report", { intent: goodIntent });
+    expect(restoredReport.isError).toBe(false);
+    const restoredSave = await call("create_memo", saveArgs);
+    expect(restoredSave.isError).toBe(false);
+    expect(restoredSave.payload.status).toBe("saved");
+    expect(await used()).toBe(2);
   } finally {
     await local.dispose();
   }
@@ -3440,7 +3474,7 @@ test("tool dispatch logs bounded final outcomes, invalid arguments, and unknown 
 });
 
 test("final outcomes include early refusal/read failure and a logging failure cannot reverse a save", async () => {
-  const { StoreError, lookupIdentityAccount } = await import("../src/store");
+  const { StoreError } = await import("../src/store");
   const local = await localStore(),
     events: import("../src/mcp").ToolCall[] = [];
   let server: ReturnType<typeof createMiltonServer> | undefined,
@@ -3451,7 +3485,7 @@ test("final outcomes include early refusal/read failure and a logging failure ca
       provider: issuer,
       subject: "outcome-fixture",
     });
-    const auth = await lookupIdentityAccount(local.env, {
+    const auth = await lookupFixtureAssistant(local.env, {
       provider: issuer,
       subject: "outcome-fixture",
     });

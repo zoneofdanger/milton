@@ -5,6 +5,7 @@ type: behaviour
 covers:
   - server/src/store/score.ts
   - server/src/store/save.ts
+  - server/src/store/limits.ts
   - server/src/mcp-tools.ts
   - server/src/mcp.ts
   - server/src/store/memos.ts

@@ -67,12 +67,8 @@ release's record goes in [history](../history.md). How to release and roll back:
   Below that,
   `milton-*-titles-a4e50a7`, `milton-admit-00016-mf8` and image
   `sha256:370e09df97c17ed790da17ededef9a6563e6c1e6ca8d988e478f72ee04b19037` (#124). Below that, `milton-*-tweaks-bab745d`, `milton-admit-00015-cwp` and image
-  `sha256:cbc0e41cd1aad421937dbb9d45a72ad7dbeefb725db6e866e8243973ead11d04` (#121). Below that, the
-  degraded rollback to #116 in [releases](releases.md#rolling-back-memos-and-tweaks-only):
-  MCP and the job to `milton-mcp-oneline-6b7a679` and image
-  `sha256:b59a4123b1f7f8b2baf9099b8fbf0b180342ce1cb71b10a0751788a7a8ddfbe6`, drain, rerun
-  the affected-accounts query, then `milton-app-oneline-6b7a679` and `milton-admit-00014-v25`;
-  good until the later cleanup, fix forward after.
+  `sha256:cbc0e41cd1aad421937dbb9d45a72ad7dbeefb725db6e866e8243973ead11d04` (#121). The
+  degraded pre-#121 (`6b7a679`) rollback target is retired; fix forward below #121.
 - **Auth and its jobs:** `milton-auth-tier1-d69a991`, `milton-auth-mail` and
   `milton-auth-maint` on image
   `sha256:fef81e0f55bae77b0c2c731120ada09b940ffb2ca6bc005a17b0eed7ecc2dbca` (main at

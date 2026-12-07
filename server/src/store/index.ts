@@ -42,7 +42,6 @@ import {
 } from "./compiled";
 import type { ReportIntent, ReportRead } from "./memos";
 import { tpsStore } from "./tps";
-import { parseLimits, readLimits } from "./limits";
 import { recordToolUsage, type CallUsage } from "./usage";
 import {
   authenticateConnectionKey,
@@ -130,7 +129,6 @@ export async function resolveIdentityAccount(
   const { provider, subject } = parseIdentity(identity);
   const resolved = await database(bindings)
     .transaction(async (tx) => {
-      await readLimits(tx);
       const lookup = () =>
         tx.query<{
           id: string;
@@ -185,12 +183,20 @@ export async function resolveIdentityAccount(
             )[0];
             returning ||= row?.first_user_id !== id;
           }
-          await tx.query(sql`INSERT INTO trial_accounts(user_id,started_at,subscription_status)
-            SELECT u.id,u.created_at,
-              CASE WHEN ${returning} THEN 'canceled' END
-            FROM users u CROSS JOIN store_config c
-            WHERE u.id=${id} AND c.singleton=1 AND NOT u.test_account
-            AND (c.trials_enabled OR ${returning})`);
+          const [config] = await tx.query<{ trials_enabled: boolean }>(
+            sql`SELECT trials_enabled FROM store_config WHERE singleton=1`,
+          );
+          if (!config)
+            throw new StoreError(
+              "configuration",
+              "Account access is unavailable.",
+            );
+          if (config.trials_enabled || returning)
+            await tx.query(sql`INSERT INTO trial_accounts(user_id,started_at,subscription_status)
+              SELECT u.id,u.created_at,
+                CASE WHEN ${returning} THEN 'canceled' END
+              FROM users u
+              WHERE u.id=${id} AND NOT u.test_account`);
           account = { id, status: "active" };
         }
       }
@@ -230,12 +236,12 @@ export interface IdentityGuard {
   outage(): Error;
 }
 
-/** An assistant's account, with the store limits read in its access
- * statement, for tenantStore to validate. */
+const assistantStoreIdentity = Symbol("assistantStoreIdentity");
+/** An assistant's account, authenticated through a guarded identity or
+ * connection-key check, for tenantStore. */
 export interface AssistantAuth extends VerifiedStoreAuth {
-  readonly limits: unknown;
+  readonly [assistantStoreIdentity]: true;
 }
-const storeLimits = sql`(SELECT limits_json FROM store_config WHERE singleton=1)`;
 
 /** The id of the active account a sign-in identity owns; `subject` may be a
  * column of the enclosing statement. */
@@ -249,8 +255,8 @@ const noAccount = () =>
     403,
   );
 
-/** Looks up the active account for a sign-in identity; with a guard, also
- * reads the store limits in the same statement. */
+/** Looks up the active account for a sign-in identity; with a guard, checks
+ * the guard in the same statement and returns an AssistantAuth. */
 export async function lookupIdentityAccount(
   bindings: StoreBindings,
   identity: Pick<VerifiedIdentity, "provider" | "subject">,
@@ -267,21 +273,17 @@ export async function lookupIdentityAccount(
 ): Promise<VerifiedStoreAuth | AssistantAuth> {
   const { provider, subject } = parseIdentity(identity);
   const account = activeAccount(provider, subject);
-  let row: { id: string | null; limits?: unknown } | undefined;
+  let row: { id: string | null } | undefined;
   if (!guard)
     row = (await database(bindings).query<{ id: string }>(account))[0];
   else {
-    let guarded:
-      { guard: unknown; id: string | null; limits: unknown } | undefined;
+    let guarded: { guard: unknown; id: string | null } | undefined;
     try {
       guarded = (
         await database(bindings).query<{
           guard: unknown;
           id: string | null;
-          limits: unknown;
-        }>(
-          sql`SELECT ${guard.value} AS guard, (${account}) AS id, ${storeLimits} AS limits`,
-        )
+        }>(sql`SELECT ${guard.value} AS guard, (${account}) AS id`)
       )[0];
     } catch {
       throw guard.outage();
@@ -290,11 +292,16 @@ export async function lookupIdentityAccount(
     row = guarded;
   }
   if (!row?.id) throw noAccount();
-  return {
-    userId: row.id,
-    [verifiedStoreIdentity]: true,
-    ...(guard ? { limits: row.limits } : {}),
-  };
+  return guard
+    ? {
+        userId: row.id,
+        [verifiedStoreIdentity]: true,
+        [assistantStoreIdentity]: true,
+      }
+    : {
+        userId: row.id,
+        [verifiedStoreIdentity]: true,
+      };
 }
 
 /** A browser session read in one statement with its identity's active
@@ -347,7 +354,6 @@ export async function connectionKeyAccount(
     database(bindings),
     bindings.issuer,
     key,
-    storeLimits,
   );
   if (!checked.ok) return checked;
   return {
@@ -355,7 +361,7 @@ export async function connectionKeyAccount(
     auth: {
       userId: checked.userId,
       [verifiedStoreIdentity]: true,
-      limits: checked.alongside,
+      [assistantStoreIdentity]: true,
     },
     keyId: checked.keyId,
     scope: checked.scope,
@@ -397,9 +403,9 @@ export interface TenantStore {
  * active account; built without a query. Every read and save checks the
  * account again.
  *
- * A call is admitted once access, scope and limits were checked (before the
- * store was built), the SDK validated the input, and the read or save checked
- * its remaining input (a read's kind_id) and the trial gate, right before the
+ * A call is admitted once access and scope were checked (before the store was
+ * built), the SDK validated the input, and the read or save checked its
+ * remaining input (a read's kind_id) and the trial gate, right before the
  * tool's own work (the read, or the save's decision under its account lock; a
  * replayed save is not admitted). Admission starts that call's usage append,
  * which runs alongside the work on its own connection; the request never
@@ -409,8 +415,6 @@ export function tenantStore(
   auth: AssistantAuth,
   assistant?: { issuer: string; clientId: string },
 ): TenantStore {
-  // Invalid limits refuse every call before its work.
-  parseLimits(auth.limits);
   const userId = auth.userId;
   const db = database(bindings);
   // The trial status the latest read's or save's gate admitted, for that
@@ -460,9 +464,9 @@ export function tenantStore(
 }
 
 // The web app reads and changes memos with the person's own session: no AI,
-// so no create_memo and no recorded usage. It reads no limits and makes no
-// separate account check: the lookup behind `auth` required an active
-// account, and every read and change refuses one that is not.
+// so no create_memo and no recorded usage. It makes no separate account check:
+// the lookup behind `auth` required an active account, and every read and
+// change refuses one that is not.
 export function personStoreForCurrentRequest(
   bindings: StoreBindings,
   auth: VerifiedStoreAuth,

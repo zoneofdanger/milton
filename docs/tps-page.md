@@ -46,8 +46,8 @@ What each change does to memos and their tweaks is in [memos](memos.md) and
   missing or stale sessions). An unknown error there reads as a 503 and is logged.
 - Each view makes one structured read; a failed read fails the page, with no plain-text
   fallback. The billing status read beside it is page chrome: if it fails, the page
-  still renders without it ([billing](billing.md#in-the-app)). The web view reads no store limits and makes no account check of its own:
-  its account lookup and each read require an active account.
+  still renders without it ([billing](billing.md#in-the-app)). The web view makes no
+  account check of its own: its account lookup and each read require an active account.
 - The home page shows a marketing page signed out and the TPS page signed in;
   `/tps-report` shows the same TPS page.
 - Account opens a native popover; Escape closes it and returns focus to Account, and
@@ -110,8 +110,7 @@ What each change does to memos and their tweaks is in [memos](memos.md) and
   in the middle (NULL sorted as 0, ties in input order), its TPS page answers HTTP 503
   through the browser error handler; an even window misstates rounds (two NULLs give 0).
   No account meets it at release; one save after the release query can bring one into
-  it. `server/scripts/check-compatibility.ts` reproduces it, and the query and rollback
-  order are in [releases](deploy/releases.md).
+  it. The query and rollback order are in [releases](deploy/releases.md).
 
 ## Memo settings
 

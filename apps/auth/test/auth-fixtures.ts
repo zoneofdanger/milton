@@ -1,7 +1,5 @@
 import { expect } from "bun:test";
 import type pg from "pg";
-import { join } from "node:path";
-import { fileURLToPath } from "node:url";
 import { fixtureConfig } from "./fixture-config.ts";
 
 export { fixtureConfig };

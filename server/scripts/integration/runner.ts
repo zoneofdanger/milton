@@ -23,8 +23,8 @@ export function truncate(text: string, max = MAX_DIAGNOSTIC_CHARS): string {
 
 export function redactString(input: string): string {
   let out = input;
-  // Redact postgres:// / postgresql:// credentials
-  out = out.replace(/\b(postgres(?:ql)?:\/\/)([^/\s@]+)@/gi, "$1[REDACTED]@");
+  // Redact credentials in URLs of any scheme (e.g. https://user:pass@host, postgresql://...)
+  out = out.replace(/\b([a-z][a-z0-9+.-]*:\/\/)([^/\s@]+)@/gi, "$1[REDACTED]@");
   // Redact Bearer / Basic authorization values
   out = out.replace(
     /\b(Bearer|Basic)\s+[A-Za-z0-9._~+/=-]+/gi,
@@ -45,9 +45,9 @@ export function redactString(input: string): string {
     /("[^"]*(?:password|token|secret|authorization|cookie|key|hash|code|bearer)[^"]*"\s*:\s*)("[^"\\]*(?:\\.[^"\\]*)*"|[^\s,}\]]+)/gi,
     '$1"[REDACTED]"',
   );
-  // Redact query/header/kv assignments matching sensitive names
+  // Redact query/header/kv/util.inspect assignments matching sensitive names
   out = out.replace(
-    /\b([A-Za-z0-9_.-]*(?:password|token|secret|authorization|cookie|key|hash|code|bearer)[A-Za-z0-9_.-]*)\s*([=:])\s*([^\s&;,}"'\n]+)/gi,
+    /\b([A-Za-z0-9_.-]*(?:password|token|secret|authorization|cookie|key|hash|code|bearer)[A-Za-z0-9_.-]*)\s*([=:])\s*(?:"[^"\\]*(?:\\.[^"\\]*)*"|'[^'\\]*(?:\\.[^'\\]*)*'|[^\s&;,}"'\n]+)/gi,
     "$1$2[REDACTED]",
   );
   // Redact __Host- / __Secure- cookie values
@@ -80,34 +80,40 @@ function sanitizeValue(value: unknown, seen: WeakSet<object>): unknown {
   if (typeof value === "object") {
     if (seen.has(value)) return "[Circular]";
     seen.add(value);
-    if (value instanceof Headers) {
+    try {
+      if (value instanceof Headers) {
+        const obj: Record<string, unknown> = {};
+        for (const [k, v] of value.entries()) {
+          obj[k] = SENSITIVE_KEY.test(k)
+            ? "[REDACTED]"
+            : sanitizeValue(v, seen);
+        }
+        return obj;
+      }
+      if (value instanceof Map) {
+        const obj: Record<string, unknown> = {};
+        for (const [k, v] of value.entries()) {
+          const key = String(k);
+          obj[key] = SENSITIVE_KEY.test(key)
+            ? "[REDACTED]"
+            : sanitizeValue(v, seen);
+        }
+        return obj;
+      }
+      if (value instanceof Set) {
+        return [...value].map((v) => sanitizeValue(v, seen));
+      }
+      if (Array.isArray(value)) {
+        return value.map((v) => sanitizeValue(v, seen));
+      }
       const obj: Record<string, unknown> = {};
-      for (const [k, v] of value.entries()) {
+      for (const [k, v] of Object.entries(value)) {
         obj[k] = SENSITIVE_KEY.test(k) ? "[REDACTED]" : sanitizeValue(v, seen);
       }
       return obj;
+    } finally {
+      seen.delete(value);
     }
-    if (value instanceof Map) {
-      const obj: Record<string, unknown> = {};
-      for (const [k, v] of value.entries()) {
-        const key = String(k);
-        obj[key] = SENSITIVE_KEY.test(key)
-          ? "[REDACTED]"
-          : sanitizeValue(v, seen);
-      }
-      return obj;
-    }
-    if (value instanceof Set) {
-      return [...value].map((v) => sanitizeValue(v, seen));
-    }
-    if (Array.isArray(value)) {
-      return value.map((v) => sanitizeValue(v, seen));
-    }
-    const obj: Record<string, unknown> = {};
-    for (const [k, v] of Object.entries(value)) {
-      obj[k] = SENSITIVE_KEY.test(k) ? "[REDACTED]" : sanitizeValue(v, seen);
-    }
-    return obj;
   }
   return "[Unknown]";
 }
@@ -125,11 +131,10 @@ export function formatRedactedDiagnostic(value: unknown): string {
 }
 
 export function formatRedactedStack(error: unknown): string {
-  if (!(error instanceof Error)) return truncate(redactString(String(error)));
-  const raw = error.stack ?? `${error.name}: ${error.message}`;
-  const lines = raw.split("\n");
-  return lines
-    .map((line) => (/^\s+at\s+/.test(line) ? line : redactString(line)))
+  if (!(error instanceof Error) || !error.stack) return "";
+  return error.stack
+    .split("\n")
+    .filter((line) => /^\s+at\s+/.test(line))
     .join("\n");
 }
 
@@ -174,6 +179,7 @@ export async function runSelectedStages<Ctx>(options: {
 }): Promise<number> {
   const { stages, selected, ctx, onStageStart } = options;
   const byName = new Map(stages.map((s) => [s.name, s]));
+  assert.equal(byName.size, stages.length, "duplicate integration stage names");
   const selectedNames = new Set(selected.map((s) => s.name));
   const completed = new Set<string>();
   const visiting = new Set<string>();
@@ -213,13 +219,18 @@ export function reportIntegrationFailure(
 ): void {
   const name = error instanceof Error ? error.name : "unknown";
   const message =
-    error instanceof Error
-      ? truncate(redactString(error.message))
-      : formatRedactedDiagnostic(error);
+    error instanceof assert.AssertionError && error.generatedMessage
+      ? `assertion failed (operator=${error.operator})`
+      : error instanceof Error
+        ? truncate(redactString(error.message))
+        : formatRedactedDiagnostic(error);
   console.error(`FAIL ${label} [stage=${stage}] ${name}: ${message}`);
   if (error instanceof assert.AssertionError) {
     console.error(`  expected: ${formatRedactedDiagnostic(error.expected)}`);
     console.error(`  actual:   ${formatRedactedDiagnostic(error.actual)}`);
   }
-  console.error(formatRedactedStack(error));
+  if (error instanceof Error) {
+    const stack = formatRedactedStack(error);
+    if (stack) console.error(stack);
+  }
 }

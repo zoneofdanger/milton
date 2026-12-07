@@ -1,6 +1,6 @@
 import { Server } from "node:http";
 import { serve } from "@hono/node-server";
-import { logLine, readConfig, safeError } from "./config.ts";
+import { authError, logLine, readConfig, safeError } from "./config.ts";
 import { createProvider } from "./provider.ts";
 import { createCloudApp } from "./cloud-app.ts";
 import { loadEnvironment } from "./environment.ts";
@@ -52,7 +52,7 @@ try {
     new URL("./public/", import.meta.url).pathname,
   );
   const server = serve({ fetch, port: config.PORT, hostname: "0.0.0.0" });
-  if (!(server instanceof Server)) throw new Error("http1_runtime_required");
+  if (!(server instanceof Server)) throw authError("http1_runtime_required");
   server.requestTimeout = 15000;
   server.headersTimeout = 10000;
   server.keepAliveTimeout = 5000;

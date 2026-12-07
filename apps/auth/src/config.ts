@@ -92,6 +92,9 @@ export function readConfig(env: NodeJS.ProcessEnv): Config {
 export const logLine = (name: string, fields: object) =>
   console.error(name, JSON.stringify(fields));
 
+export const authError = (name: string): Error & { code: string } =>
+  Object.assign(new Error(name), { code: name.toUpperCase() });
+
 export function safeError(error: unknown) {
   const e = error instanceof Error ? error : null;
   const code =

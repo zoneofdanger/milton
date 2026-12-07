@@ -4,6 +4,7 @@ import { kyselyAdapter } from "@better-auth/kysely-adapter";
 import type { BetterAuthOptions } from "@better-auth/core";
 import type { DBAdapter, Where } from "@better-auth/core/db/adapter";
 import type pg from "pg";
+import { authError } from "./config.ts";
 
 const I = "miltonIdentityIncarnation",
   G = "miltonSecurityGeneration",
@@ -59,7 +60,7 @@ const row = (value: unknown): NativeRow | null =>
     : null;
 const text = (value: unknown): string => {
   if (typeof value !== "string" || !value)
-    throw new Error("missing_native_provenance");
+    throw authError("missing_native_provenance");
   return value;
 };
 const snapshot = (r: NativeRow): Snapshot => ({
@@ -81,7 +82,7 @@ const methods = new Set([
 ]);
 function state() {
   const s = transport.getStore();
-  if (!s) throw new Error("missing_native_request_context");
+  if (!s) throw authError("missing_native_request_context");
   return s;
 }
 async function invoke(
@@ -91,7 +92,7 @@ async function invoke(
 ): Promise<unknown> {
   const fn: unknown = Reflect.get(adapter, method);
   if (typeof fn !== "function")
-    throw new Error("unsupported_native_adapter_method");
+    throw authError("unsupported_native_adapter_method");
   return Reflect.apply(fn, adapter, [args]) as Promise<unknown>;
 }
 
@@ -113,7 +114,7 @@ export function credentialAdapter(pool: pg.Pool) {
       if (model === "oauthClient" && s.cleanupPath && r.clientId) {
         const clientId = text(r.clientId);
         if (s.clientId && s.clientId !== clientId)
-          throw new Error("changed_native_caller");
+          throw authError("changed_native_caller");
         s.clientId ??= clientId;
       }
       if (model === "user") {
@@ -136,7 +137,7 @@ export function credentialAdapter(pool: pg.Pool) {
         const u = row(r.user);
         if (u) {
           if (!r[I] || !r[G] || r[I] !== u[I] || r[G] !== u[G])
-            throw new Error("stale_native_session");
+            throw authError("stale_native_session");
           capture("user", u, s);
           s.subject ??= text(r.userId);
           s.securitySession ??= {
@@ -168,7 +169,7 @@ export function credentialAdapter(pool: pg.Pool) {
       }>`select * from milton_credential.lock_user(${subject})`.execute(
         executor,
       );
-      if (!r.rows[0]) throw new Error("missing_native_parent");
+      if (!r.rows[0]) throw authError("missing_native_parent");
     }
     function decorate(
       raw: DBAdapter,
@@ -245,7 +246,7 @@ export function credentialAdapter(pool: pg.Pool) {
                   ),
                 );
               if (!create && !remove && !update)
-                throw new Error("uncovered_session_mutation");
+                throw authError("uncovered_session_mutation");
             }
             if (write && args.model === "user" && key !== "create") {
               if (
@@ -257,19 +258,19 @@ export function credentialAdapter(pool: pg.Pool) {
                     ),
                 )
               )
-                throw new Error("uncovered_user_mutation");
+                throw authError("uncovered_user_mutation");
             }
             if (write && args.model === "account" && !passwordWrite) {
               const unlink = key === "delete" && s.path === "/unlink-account";
               if (!unlink && !["create", "update", "updateMany"].includes(key))
-                throw new Error("uncovered_account_mutation");
+                throw authError("uncovered_account_mutation");
               if (
                 key !== "create" &&
                 Object.keys(args.update ?? {}).some((k) =>
                   [I, G, R, "userId", "accountId"].includes(k),
                 )
               )
-                throw new Error("protected_account_mutation");
+                throw authError("protected_account_mutation");
             }
             if (
               write &&
@@ -283,7 +284,7 @@ export function credentialAdapter(pool: pg.Pool) {
                 )
               )
             )
-              throw new Error("missing_original_reset_identity");
+              throw authError("missing_original_reset_identity");
             let subject = s.subject;
             let verificationProof: Snapshot | undefined;
             if (write && args.model === "user" && s.path === "/verify-email") {
@@ -294,10 +295,10 @@ export function credentialAdapter(pool: pg.Pool) {
                 (u) => u.email === email,
               );
               if (candidates.length !== 1)
-                throw new Error("missing_original_verification_identity");
+                throw authError("missing_original_verification_identity");
               verificationProof = candidates[0]!;
               if (subject && subject !== verificationProof.id)
-                throw new Error("changed_verification_subject");
+                throw authError("changed_verification_subject");
               subject = verificationProof.id;
             }
             const resetIssue =
@@ -311,7 +312,7 @@ export function credentialAdapter(pool: pg.Pool) {
               subject = text(args.data?.value);
               issuance = s.users.get(subject);
               if (!issuance || s.path !== "/request-password-reset")
-                throw new Error("missing_original_reset_issuance");
+                throw authError("missing_original_reset_issuance");
             }
             if (
               write &&
@@ -322,7 +323,7 @@ export function credentialAdapter(pool: pg.Pool) {
               ].includes(args.model)
             ) {
               subject ??= args.data?.userId as string | undefined;
-              if (!subject) throw new Error("missing_original_token_subject");
+              if (!subject) throw authError("missing_original_token_subject");
             }
             if (
               write &&
@@ -366,11 +367,11 @@ export function credentialAdapter(pool: pg.Pool) {
               });
               subject = found[0]?.userId as string | undefined;
               if (found.some((r) => r.userId !== subject))
-                throw new Error("multi_parent_operation_refused");
+                throw authError("multi_parent_operation_refused");
             }
             if (write && subject && tx) {
               if (tx.state.subject && tx.state.subject !== subject)
-                throw new Error("multi_parent_transaction_refused");
+                throw authError("multi_parent_transaction_refused");
               if (tx.state.subject !== subject) {
                 await lock(tx.db, subject);
                 tx.state.subject = subject;
@@ -386,7 +387,7 @@ export function credentialAdapter(pool: pg.Pool) {
                 current[I] !== issuance[I] ||
                 current[G] !== issuance[G]
               )
-                throw new Error("stale_reset_issuance");
+                throw authError("stale_reset_issuance");
             }
             let input = args;
             if (verificationProof)
@@ -411,7 +412,7 @@ export function credentialAdapter(pool: pg.Pool) {
                   where: args.where ?? [],
                 });
                 if (!existing || args.update.providerId !== existing.providerId)
-                  throw new Error("immutable_provider");
+                  throw authError("immutable_provider");
                 const { providerId: _provider, ...update } = args.update;
                 input = { ...args, update };
               }
@@ -437,7 +438,7 @@ export function credentialAdapter(pool: pg.Pool) {
                   new Date(String(session.expiresAt)).getTime() <= Date.now() ||
                   Date.now() - s.securitySession.createdAt.getTime() > 300000
                 )
-                  throw new Error("stale_method_proof");
+                  throw authError("stale_method_proof");
               }
             }
             if (passwordWrite) {
@@ -450,7 +451,7 @@ export function credentialAdapter(pool: pg.Pool) {
                 !subject ||
                 !tx
               )
-                throw new Error("uncovered_password_mutation");
+                throw authError("uncovered_password_mutation");
               const proof = s.credentials.get(subject);
               const current = await raw.findOne<NativeRow>({
                 model: "account",
@@ -465,7 +466,7 @@ export function credentialAdapter(pool: pg.Pool) {
                   (s.path !== "/sign-up/email" &&
                     s.noCredentialObserved !== subject)
                 )
-                  throw new Error("missing_exact_credential_absence");
+                  throw authError("missing_exact_credential_absence");
               } else {
                 if (
                   !proof ||
@@ -473,7 +474,7 @@ export function credentialAdapter(pool: pg.Pool) {
                   proof.id !== current.id ||
                   proof[R] !== current[R]
                 )
-                  throw new Error("stale_native_credential_proof");
+                  throw authError("stale_native_credential_proof");
                 input = {
                   ...args,
                   where: [...(args.where ?? []), { field: R, value: proof[R] }],
@@ -485,13 +486,13 @@ export function credentialAdapter(pool: pg.Pool) {
               }
             }
             if (sessionInsert) {
-              if (!subject) throw new Error("missing_session_subject");
+              if (!subject) throw authError("missing_session_subject");
               let snap = s.users.get(subject);
               if (s.path === "/change-password") snap = tx?.state.mutation;
               if (s.path === "/sign-in/email") {
                 const proof = s.credentials.get(subject);
                 if (!snap || !proof)
-                  throw new Error("missing_original_signin_proof");
+                  throw authError("missing_original_signin_proof");
                 const current = await raw.findOne<NativeRow>({
                   model: "account",
                   where: [
@@ -500,9 +501,9 @@ export function credentialAdapter(pool: pg.Pool) {
                   ],
                 });
                 if (!current || current[R] !== proof[R])
-                  throw new Error("stale_native_signin_proof");
+                  throw authError("stale_native_signin_proof");
               }
-              if (!snap) throw new Error("missing_original_session_snapshot");
+              if (!snap) throw authError("missing_original_session_snapshot");
               input = {
                 ...args,
                 data: { ...args.data, [I]: snap[I], [G]: snap[G] },
@@ -529,7 +530,7 @@ export function credentialAdapter(pool: pg.Pool) {
             )
               s.mailExpected = true;
             if (verificationProof && !result)
-              throw new Error("verification_cas_zero_rows");
+              throw authError("verification_cas_zero_rows");
             if (
               write &&
               args.model === "account" &&
@@ -552,12 +553,12 @@ export function credentialAdapter(pool: pg.Pool) {
                 (key === "updateMany" && result !== 1) ||
                 (key !== "updateMany" && !result)
               )
-                throw new Error("credential_cas_zero_rows");
+                throw authError("credential_cas_zero_rows");
               const u = await raw.findOne<NativeRow>({
                 model: "user",
                 where: [{ field: "id", value: text(subject) }],
               });
-              if (!u || !tx) throw new Error("missing_mutated_parent");
+              if (!u || !tx) throw authError("missing_mutated_parent");
               tx.state.mutation = snapshot(u);
             }
             if (!write) {
@@ -613,7 +614,7 @@ export function credentialAdapter(pool: pg.Pool) {
                 original.clientId !== s.clientId ||
                 args.where?.some((w) => w.connector === "OR")
               )
-                throw new Error("invalid_original_token_reference");
+                throw authError("invalid_original_token_reference");
               if (
                 (key === "findMany" && args.model === "oauthRefreshToken") ||
                 (s.revokePath &&
@@ -638,7 +639,7 @@ export function credentialAdapter(pool: pg.Pool) {
               (!s.originalRefresh ||
                 args.data?.referenceId !== s.originalRefresh.referenceId)
             )
-              throw new Error("invalid_rotated_reference");
+              throw authError("invalid_rotated_reference");
             const result = await invoke(target, key, args);
             const r = row(result);
             if (
@@ -662,10 +663,10 @@ export function credentialAdapter(pool: pg.Pool) {
                 s[field] &&
                 JSON.stringify(s[field]) !== JSON.stringify(original)
               )
-                throw new Error("changed_original_token");
+                throw authError("changed_original_token");
               s[field] ??= Object.freeze(original);
               if (s.subject && s.subject !== original.userId)
-                throw new Error("changed_original_subject");
+                throw authError("changed_original_subject");
               s.subject ??= original.userId;
             }
             return result;

@@ -7,7 +7,7 @@ import {
 import { createEmailVerificationToken } from "better-auth/api";
 import { decodeJwt } from "jose";
 import type pg from "pg";
-import { AUTH_ORIGIN, type Config } from "./config.ts";
+import { AUTH_ORIGIN, authError, type Config } from "./config.ts";
 import type { RequestState } from "./adapter.ts";
 import { reservedRecipient } from "./recipient.ts";
 import { addressDomain, domainDigest, type MailDomain } from "./mail-domain.ts";
@@ -90,7 +90,7 @@ export function stashMail(
   },
 ) {
   try {
-    if (s.mail || s.mailFault) throw new Error("duplicate_mail_callback");
+    if (s.mail || s.mailFault) throw authError("duplicate_mail_callback");
     const original = s.users.get(input.user.id);
     const url = new URL(input.url);
     const expiry =
@@ -113,7 +113,7 @@ export function stashMail(
           url.searchParams.get("token") !== input.token
         : url.pathname !== `/api/auth/reset-password/${input.token}`)
     )
-      throw new Error("invalid_native_mail");
+      throw authError("invalid_native_mail");
     s.mail = {
       kind: input.kind,
       to: input.user.email,
@@ -162,7 +162,7 @@ export async function acceptMail(
   checks: MailChecks,
 ) {
   if (s.mailFault || (s.mailExpected && !s.mail))
-    throw new Error("native_mail_capture_failed");
+    throw authError("native_mail_capture_failed");
   // A reserved recipient's message, or one to a domain DNS says takes no mail
   // (null MX, NXDOMAIN, or no MX, A or AAAA), commits the same no-op receipt
   // an unknown address does, so the public answer is the same and nothing is
@@ -261,7 +261,7 @@ export async function openMail(secret: string, job: MailJob) {
   const raw: unknown = JSON.parse(
     await symmetricDecrypt({ key: await key(secret), data: job.payload }),
   );
-  if (!raw || typeof raw !== "object") throw new Error("invalid_mail_payload");
+  if (!raw || typeof raw !== "object") throw authError("invalid_mail_payload");
   const m = raw as NativeMail & {
     version: number;
     id: string;
@@ -294,7 +294,7 @@ export async function openMail(secret: string, job: MailJob) {
         ),
       )
   )
-    throw new Error("invalid_mail_binding");
+    throw authError("invalid_mail_binding");
   return m.body;
 }
 export async function deliverMail(
@@ -322,7 +322,7 @@ export async function deliverMail(
     try {
       const message = await openMail(config.AUTH_SECRET, job);
       if (Date.now() + 5000 >= new Date(job.expires_at).getTime())
-        throw new Error("mail_deadline");
+        throw authError("mail_deadline");
       try {
         const r = await networkFetch("https://api.resend.com/emails", {
           method: "POST",
@@ -369,7 +369,7 @@ export async function deliverMail(
       "select milton_guard.finish_mail($1,$2,$3,$4) as done",
       [job.id, job.lease, outcome, defer],
     );
-    if (!finished.rows[0]?.done) throw new Error("mail_lease_lost");
+    if (!finished.rows[0]?.done) throw authError("mail_lease_lost");
     counts[outcome]++;
     if (outcome === "failed" || outcome === "throttled")
       console.log(problemLine(outcome));

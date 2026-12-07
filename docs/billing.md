@@ -143,8 +143,8 @@ covers:
   Milton's code advances, even with unchanged values) is what it was before the read,
   so an older read never lands over a newer one; on a change it reads once more, and a
   second change answers 503 unrecorded.
-- The deciding subscription is active, then trialing, then past_due, otherwise the
-  newest.
+- The deciding subscription is active, then trialing, then past_due, then unpaid, then
+  paused, otherwise the newest.
 - Only a successful empty list with a stored subscription writes canceled.
 - Any non-2xx from Stripe's list, 404 included, is a failed read: the webhook answers 503
   unrecorded so Stripe retries, and sign-in stops with try again.
@@ -177,10 +177,9 @@ covers:
 - With a stored customer, every click lists Stripe first, with no transaction open, and
   goes to the portal if any such subscription exists. It stores what it read through
   the webhook's compare-and-set (over an unchanged revision, one re-read, then 503):
-  the deciding such subscription, else the deciding one of the rest, else canceled
-  when the list is empty and a subscription was stored. Putting such a subscription
-  first is checkout's own: for an older unpaid and a newer incomplete_expired,
-  checkout stores unpaid and the webhook incomplete_expired, both expired. A read the
+  the same deciding subscription the webhook uses (active, trialing, past_due, unpaid,
+  paused, otherwise newest), or canceled when the list is empty and a subscription was
+  stored. A read the
   row already holds writes nothing and stands whatever the revision, so a click that
   agrees with the row never makes another click or the webhook read again. The cost:
   it does not advance the revision either, so an older read still in flight (a

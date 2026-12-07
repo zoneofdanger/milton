@@ -202,12 +202,18 @@ async function listSubscriptions(billing: StripeApiConfig, customer: string) {
   return page.data;
 }
 
-const STATUS_ORDER = ["active", "trialing", "past_due"];
+const STATUS_ORDER = [
+  "active",
+  "trialing",
+  "past_due",
+  "unpaid",
+  "paused",
+] as const;
 const statusRank = ({ status }: StripeSubscription) => {
-  const rank = STATUS_ORDER.indexOf(status);
+  const rank = (STATUS_ORDER as readonly string[]).indexOf(status);
   return rank < 0 ? STATUS_ORDER.length : rank;
 };
-/** active, then trialing, then past_due, otherwise the newest. */
+/** active, then trialing, then past_due, then unpaid, then paused, otherwise the newest. */
 const decidingSubscription = (subscriptions: StripeSubscription[]) =>
   subscriptions.toSorted(
     (a, b) => statusRank(a) - statusRank(b) || b.created - a.created,
@@ -404,7 +410,7 @@ async function copyEmail(
 // A subscription its person manages in the portal: a second Checkout would
 // double-bill them. Stripe counts active, past_due, unpaid and paused as an
 // existing subscription (Limit customers to one subscription); a trial is one too.
-const MANAGED = new Set(["trialing", "active", "past_due", "unpaid", "paused"]);
+const MANAGED: ReadonlySet<string> = new Set(STATUS_ORDER);
 
 /** POST /billing/checkout and POST /billing/portal: signed-in forms with the
  * page CSRF check. Checkout sends an existing subscription to the portal, stored
@@ -510,9 +516,6 @@ async function billingRoute(ctx: PageContext): Promise<Response> {
       .syncSubscription(customer, async (stored) => {
         const subscriptions = await listSubscriptions(billing, customer);
         return (
-          decidingSubscription(
-            subscriptions.filter(({ status }) => MANAGED.has(status)),
-          ) ??
           decidingSubscription(subscriptions) ??
           (stored ? "canceled" : undefined)
         );

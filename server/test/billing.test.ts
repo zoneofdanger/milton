@@ -345,13 +345,25 @@ test("a verified event only triggers a re-read: the list decides, a replay and a
     ).toEqual([200, '{"received":true}']);
     expect((await row())!.status).toBe("canceled");
     expect(await status()).toBe("expired");
-    // active > trialing > past_due > otherwise the newest.
+    // active > trialing > past_due > unpaid > paused > otherwise the newest.
     const choice = [
       [["canceled", now], ["active"], ["trialing"]],
       [["canceled", now], ["trialing"], ["past_due"]],
-      [["canceled", now], ["past_due"]],
+      [["canceled", now], ["past_due"], ["unpaid"]],
       [
         ["unpaid", now - day],
+        ["incomplete_expired", now],
+      ],
+      [
+        ["unpaid", now - day],
+        ["paused", now],
+      ],
+      [
+        ["paused", now - day],
+        ["incomplete_expired", now],
+      ],
+      [
+        ["canceled", now - day],
         ["incomplete_expired", now],
       ],
     ] as const;
@@ -363,7 +375,15 @@ test("a verified event only triggers a re-read: the list decides, a replay and a
         }),
       );
       expect((await row())!.status).toBe(
-        ["active", "trialing", "past_due", "incomplete_expired"][i]!,
+        [
+          "active",
+          "trialing",
+          "past_due",
+          "unpaid",
+          "unpaid",
+          "paused",
+          "incomplete_expired",
+        ][i]!,
       );
     }
     // A successful empty list with a stored subscription reads as canceled.

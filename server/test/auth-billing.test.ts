@@ -20,7 +20,7 @@ import {
   stripeSubscription,
   tryAgain,
 } from "./auth-fixtures";
-import { ensureSubscription } from "../src/billing";
+import { ensureSubscription } from "../src/stripe";
 import { trialStatus } from "../src/store/trials";
 import { backfillSubscriptions } from "../scripts/backfill-subscriptions";
 
@@ -38,6 +38,16 @@ test("billing checkout and portal: 503 without config; signed-in CSRF forms; the
       '{"error":"billing_unavailable","message":"Billing is not available yet."}',
     );
     expect((await off.send("/billing/portal", {})).status).toBe(503);
+    // GET on POST-only billing forms answers 405 even when billing is off,
+    // matching /billing/webhook.
+    for (const path of ["/billing/checkout", "/billing/portal"]) {
+      const wrong = await off.send(path);
+      expect([path, wrong.status, wrong.headers.get("Allow")]).toEqual([
+        path,
+        405,
+        "POST",
+      ]);
+    }
   } finally {
     await off.dispose();
   }
@@ -1003,6 +1013,7 @@ test("billing error pages link back to the TPS report except when the account is
         SELECT id,clock_timestamp(),'cus_fixture','canceled' FROM users`,
     );
     stripe.down = true;
+    quiet.mockClear();
     const checkoutDown = await send("/billing/checkout", {});
     expect(checkoutDown.status).toBe(503);
     expect(await checkoutDown.text()).toContain(backLink);
@@ -1010,6 +1021,17 @@ test("billing error pages link back to the TPS report except when the account is
     const portalDown = await send("/billing/portal", {});
     expect(portalDown.status).toBe(503);
     expect(await portalDown.text()).toContain(backLink);
+    // Checkout logs its failed list read; portal logs both copyEmail and its
+    // failed billing_portal/sessions call (never "page").
+    expect(quiet.mock.calls.map(([line]) => JSON.parse(String(line)))).toEqual(
+      Array(3).fill({
+        event: "unexpected_error",
+        where: "billing",
+        reason: "stripe_http_500",
+        class: "AuthError",
+        code: "billing_unavailable",
+      }),
+    );
     stripe.down = false;
 
     // 409 account_deleting omits the back link on both routes.

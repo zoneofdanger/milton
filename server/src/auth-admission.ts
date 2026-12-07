@@ -10,7 +10,7 @@ import {
   StoreError,
 } from "./store";
 import type { StoreSession } from "./store/database";
-import { ensureSubscription } from "./billing";
+import { ensureSubscription } from "./stripe";
 import { AuthError } from "./token";
 import { attachErrorReason, logUnexpected } from "./error-log";
 import { bodyJson, boundRequest } from "./http";

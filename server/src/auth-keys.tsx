@@ -2,6 +2,7 @@
 import type { Child } from "hono/jsx";
 import { page } from "./pages";
 import type { PageContext, SessionUser } from "./auth-session";
+import { route, type BrowserRouter, type RouteMeta } from "./route";
 import {
   connectionKeysForAccount,
   EXPIRED_KEY_HISTORY,
@@ -13,8 +14,10 @@ import {
   type KeyScope,
 } from "./store";
 
-export const isKeyRoute = (path: string) =>
-  path === "/assistants/keys" || path === "/assistants/keys/revoke";
+const KEY_ROUTE_META: RouteMeta = {
+  loginNext: "/assistants",
+  back: { href: "/assistants", label: "Connected AIs", hideOn: [] },
+};
 
 const day = new Intl.DateTimeFormat("en-US", {
   dateStyle: "medium",
@@ -212,170 +215,187 @@ const backLink = (
     <a href="/assistants#connection-keys">Back to Connected AIs</a>
   </p>
 );
-const methodNotAllowed = () =>
-  page("Method not allowed", <p>Use the page's controls to continue.</p>, 405);
 
-/** POST /assistants/keys creates a key and shows it once. GET and POST
- * /assistants/keys/revoke confirm, then revoke, one key. */
-export const connectionKeyRoutes = async (
-  ctx: PageContext,
-): Promise<Response> => {
-  const { config, request, url, csrfField, readForm, signedIn } = ctx;
-  const chrome = async (user: SessionUser) => ({
-    account: {
-      csrf: csrfField,
-      email: user.email,
-      billing: await ctx.accountBilling(user),
+const keyChrome = async (ctx: PageContext, user: SessionUser) => ({
+  account: {
+    csrf: ctx.csrfField,
+    email: user.email,
+    billing: await ctx.accountBilling(user),
+  },
+});
+
+/** Registers /assistants/keys (GET redirect, POST create) and
+ * /assistants/keys/revoke (GET confirm, POST revoke). */
+export function registerKeyRoutes(app: BrowserRouter) {
+  route(
+    app,
+    "/assistants/keys",
+    {
+      GET: (ctx) =>
+        Response.redirect(
+          ctx.config.appOrigin + "/assistants#connection-keys",
+          303,
+        ),
+      POST: async (ctx) => {
+        const { config, csrfField, readForm, signedIn } = ctx;
+        const form = await readForm();
+        const user = await signedIn();
+        // A key outlives the browser session, so creating one needs a recent sign-in.
+        await ctx.fresh(user);
+        const scope = form.get("scope");
+        const days = form.get("expiry");
+        const chosen = keyExpiries.find((value) => expiryValue(value) === days);
+        if (
+          (scope !== "read" && scope !== "read_write") ||
+          chosen === undefined
+        )
+          throw new StoreError(
+            "invalid_input",
+            "Name the key in 1 to 60 characters on one line, and choose its access and expiry.",
+            400,
+          );
+        const keys = await accountKeys(ctx, user);
+        const sent: { name: string; scope: KeyScope; expiry: KeyExpiry } = {
+          name: form.get("name") ?? "",
+          scope,
+          expiry: chosen,
+        };
+        let created: Awaited<ReturnType<typeof keys.create>>;
+        try {
+          created = await keys.create(sent);
+        } catch (error) {
+          // A refused name comes back on the form with what was sent, so it can
+          // be corrected; the form's own controls only ever send a valid access
+          // and expiry.
+          if (!(error instanceof StoreError) || error.code !== "invalid_input")
+            throw error;
+          return page(
+            "Unable to continue",
+            <>
+              <p>{error.message}</p>
+              {keyForm(csrfField, sent)}
+              {backLink}
+            </>,
+            400,
+            null,
+            await keyChrome(ctx, user),
+          );
+        }
+        const { key, record } = created;
+        // A new CSRF token spends this form: a reload sends the same form again
+        // and is refused, so it cannot make a second key. Forms rendered from here
+        // on, the account menu's included, carry the new token.
+        ctx.rotateCsrf();
+        const command = `claude mcp add --transport http milton ${config.resource} --header "Authorization: Bearer ${key}"`;
+        return page(
+          "Connection key created",
+          <>
+            <p role="status">
+              Copy this key now. You won’t see it again: Milton keeps only a
+              fingerprint of it.
+            </p>
+            <pre class="setup-copy">
+              <code>{key}</code>
+            </pre>
+            <p>
+              <strong>
+                <bdi>{record.name}</bdi>
+              </strong>{" "}
+              · {access(record.scope)} · {expiry(record)}
+            </p>
+            <section aria-labelledby="use-key">
+              <h2 id="use-key">Use it</h2>
+              <p>In Claude Code, run:</p>
+              <pre class="setup-copy">
+                <code>{command}</code>
+              </pre>
+              <p>
+                Other agents send it as the header{" "}
+                <code>Authorization: Bearer &lt;key&gt;</code> to{" "}
+                <code>{config.resource}</code>.{" "}
+                <a href="https://www.meetmilton.com/for-agents#headless">
+                  Setup for Codex, Cursor and others
+                </a>
+                .
+              </p>
+            </section>
+            {backLink}
+          </>,
+          200,
+          null,
+          await keyChrome(ctx, user),
+        );
+      },
     },
-  });
-  if (url.pathname === "/assistants/keys") {
-    if (request.method === "GET")
-      return Response.redirect(
-        config.appOrigin + "/assistants#connection-keys",
-        303,
-      );
-    if (request.method !== "POST") return methodNotAllowed();
-    const form = await readForm();
-    const user = await signedIn();
-    // A key outlives the browser session, so creating one needs a recent sign-in.
-    await ctx.fresh(user);
-    const scope = form.get("scope");
-    const days = form.get("expiry");
-    const chosen = keyExpiries.find((value) => expiryValue(value) === days);
-    if ((scope !== "read" && scope !== "read_write") || chosen === undefined)
-      throw new StoreError(
-        "invalid_input",
-        "Name the key in 1 to 60 characters on one line, and choose its access and expiry.",
-        400,
-      );
-    const keys = await accountKeys(ctx, user);
-    const sent: { name: string; scope: KeyScope; expiry: KeyExpiry } = {
-      name: form.get("name") ?? "",
-      scope,
-      expiry: chosen,
-    };
-    let created: Awaited<ReturnType<typeof keys.create>>;
-    try {
-      created = await keys.create(sent);
-    } catch (error) {
-      // A refused name comes back on the form with what was sent, so it can
-      // be corrected; the form's own controls only ever send a valid access
-      // and expiry.
-      if (!(error instanceof StoreError) || error.code !== "invalid_input")
-        throw error;
-      return page(
-        "Unable to continue",
-        <>
-          <p>{error.message}</p>
-          {keyForm(csrfField, sent)}
-          {backLink}
-        </>,
-        400,
-        null,
-        await chrome(user),
-      );
-    }
-    const { key, record } = created;
-    // A new CSRF token spends this form: a reload sends the same form again
-    // and is refused, so it cannot make a second key. Forms rendered from here
-    // on, the account menu's included, carry the new token.
-    ctx.rotateCsrf();
-    const command = `claude mcp add --transport http milton ${config.resource} --header "Authorization: Bearer ${key}"`;
-    return page(
-      "Connection key created",
-      <>
-        <p role="status">
-          Copy this key now. You won’t see it again: Milton keeps only a
-          fingerprint of it.
-        </p>
-        <pre class="setup-copy">
-          <code>{key}</code>
-        </pre>
-        <p>
-          <strong>
-            <bdi>{record.name}</bdi>
-          </strong>{" "}
-          · {access(record.scope)} · {expiry(record)}
-        </p>
-        <section aria-labelledby="use-key">
-          <h2 id="use-key">Use it</h2>
-          <p>In Claude Code, run:</p>
-          <pre class="setup-copy">
-            <code>{command}</code>
-          </pre>
-          <p>
-            Other agents send it as the header{" "}
-            <code>Authorization: Bearer &lt;key&gt;</code> to{" "}
-            <code>{config.resource}</code>.{" "}
-            <a href="https://www.meetmilton.com/for-agents#headless">
-              Setup for Codex, Cursor and others
-            </a>
-            .
-          </p>
-        </section>
-        {backLink}
-      </>,
-      200,
-      null,
-      await chrome(user),
-    );
-  }
-  if (request.method === "GET") {
-    const user = await signedIn();
-    // By id and owning account, never through the bounded list; the account
-    // menu reads at the same time, on its own pooled connection.
-    const [target, menu] = await Promise.all([
-      accountKeys(ctx, user).then((keys) =>
-        keys.find(url.searchParams.get("key") ?? ""),
-      ),
-      chrome(user),
-    ]);
-    if (!target)
-      return page(
-        "Key not found",
-        <>
-          <p>This key is already revoked or does not exist.</p>
-          {backLink}
-        </>,
-        404,
-        null,
-        menu,
-      );
-    return page(
-      "Revoke this key?",
-      <>
-        <p>
-          <strong>
-            <bdi>{target.name}</bdi>
-          </strong>{" "}
-          · {access(target.scope)} · Created {when(target.createdAt)}
-        </p>
-        <p>
-          Agents using this key are refused from their next request. This cannot
-          be undone; create a new key to connect again.
-        </p>
-        <form method="post" action="/assistants/keys/revoke">
-          {csrfField()}
-          <input type="hidden" name="key" value={target.id} />
-          <div class="action-row">
-            <button>Revoke key</button>
-            <a class="button secondary" href="/assistants#connection-keys">
-              Cancel
-            </a>
-          </div>
-        </form>
-      </>,
-      200,
-      null,
-      menu,
-    );
-  }
-  if (request.method !== "POST") return methodNotAllowed();
-  const form = await readForm();
-  const user = await signedIn();
-  await (await accountKeys(ctx, user)).revoke(form.get("key") ?? "");
-  return Response.redirect(
-    config.appOrigin + "/assistants#connection-keys",
-    303,
+    KEY_ROUTE_META,
   );
-};
+
+  route(
+    app,
+    "/assistants/keys/revoke",
+    {
+      GET: async (ctx) => {
+        const { url, csrfField, signedIn } = ctx;
+        const user = await signedIn();
+        // By id and owning account, never through the bounded list; the account
+        // menu reads at the same time, on its own pooled connection.
+        const [target, menu] = await Promise.all([
+          accountKeys(ctx, user).then((keys) =>
+            keys.find(url.searchParams.get("key") ?? ""),
+          ),
+          keyChrome(ctx, user),
+        ]);
+        if (!target)
+          return page(
+            "Key not found",
+            <>
+              <p>This key is already revoked or does not exist.</p>
+              {backLink}
+            </>,
+            404,
+            null,
+            menu,
+          );
+        return page(
+          "Revoke this key?",
+          <>
+            <p>
+              <strong>
+                <bdi>{target.name}</bdi>
+              </strong>{" "}
+              · {access(target.scope)} · Created {when(target.createdAt)}
+            </p>
+            <p>
+              Agents using this key are refused from their next request. This
+              cannot be undone; create a new key to connect again.
+            </p>
+            <form method="post" action="/assistants/keys/revoke">
+              {csrfField()}
+              <input type="hidden" name="key" value={target.id} />
+              <div class="action-row">
+                <button>Revoke key</button>
+                <a class="button secondary" href="/assistants#connection-keys">
+                  Cancel
+                </a>
+              </div>
+            </form>
+          </>,
+          200,
+          null,
+          menu,
+        );
+      },
+      POST: async (ctx) => {
+        const { config, readForm, signedIn } = ctx;
+        const form = await readForm();
+        const user = await signedIn();
+        await (await accountKeys(ctx, user)).revoke(form.get("key") ?? "");
+        return Response.redirect(
+          config.appOrigin + "/assistants#connection-keys",
+          303,
+        );
+      },
+    },
+    KEY_ROUTE_META,
+  );
+}

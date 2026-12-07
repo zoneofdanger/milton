@@ -4,7 +4,7 @@ import * as oidc from "openid-client";
 import { AUTH_ORIGIN, ISSUER } from "../../../apps/auth/src/config";
 import { appActive } from "../../src/auth-authority";
 import { connections } from "../../src/auth-lifecycle";
-import { ensureSubscription } from "../../src/billing";
+import { ensureSubscription } from "../../src/stripe";
 import { lookupIdentityAccount, StoreError } from "../../src/store";
 import { createConnectionKey } from "../../src/store/connection-keys";
 import { postgresDatabase } from "../../src/store/database";

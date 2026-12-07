@@ -4,6 +4,7 @@ description: Sign-in through the self-hosted auth service, app sessions and OIDC
 type: behaviour
 covers:
   - server/src/auth.tsx
+  - server/src/route.ts
   - server/src/auth-session.tsx
   - server/src/auth-login.tsx
   - server/src/auth-oidc.ts

@@ -26,7 +26,9 @@ covers:
   - packages/forwarded-client/**
   - packages/runtime/**
   - packages/theme/assets.ts
-  - server/src/billing.tsx
+  - server/src/billing.ts
+  - server/src/stripe.ts
+  - server/src/route.ts
   - server/package.json
 ---
 
@@ -154,6 +156,13 @@ are in [server/README.md](../server/README.md).
 - On the app and MCP, errors that escape the routes show browsers a "PC LOAD LETTER"
   page, and everything else gets a JSON 503. The admission service answers them with an
   empty 503.
+- Browser pages run in a standalone Hono sub-app (`browserApp` in `server/src/auth.tsx`)
+  mounted behind `boundRequest` in `createHttpApp`, with each path registered once
+  through `server/src/route.ts`. `route()` checks `c.req.raw.method` directly (so `HEAD`
+  and any unserved or prototype method name answer 405 with an exact `Allow` header), and
+  `finalizeBrowserResponse` clones response headers (safe on Node 26 immutable redirect
+  headers), drains `Set-Cookie` once across `onError` and middleware, and sets
+  `Cache-Control: no-store` and `Referrer-Policy: no-referrer`.
 - Error logs hold only the location, class name, code and, when attached or on a startup
   refusal, a fixed non-PII `reason`, never messages or tokens.
   Auth's `auth_request` and `auth_listener` lines print as one line of plain text, the

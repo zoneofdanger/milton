@@ -13,6 +13,7 @@ covers:
   - server/src/http.ts
   - server/src/store/schema.ts
   - server/src/memo-pages.tsx
+  - server/src/memo-views.tsx
   - server/test/copy-drift.test.ts
   - server/drizzle/0012_memos.sql
   - server/drizzle/0015_memo_evidence.sql

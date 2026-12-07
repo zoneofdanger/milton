@@ -1,4 +1,4 @@
-import { ensureSubscription, resyncCustomer } from "../src/billing";
+import { ensureSubscription, resyncCustomer } from "../src/stripe";
 import { runtimeConfig, type RuntimeConfig } from "../src/config";
 import { loadEnvironment } from "../src/environment";
 import {

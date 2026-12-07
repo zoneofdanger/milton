@@ -1,14 +1,20 @@
 import { expect, spyOn, test } from "bun:test";
 import { brotliDecompressSync, gunzipSync } from "node:zlib";
+import { sql } from "drizzle-orm";
+import { Hono } from "hono";
 import { createMiltonApp } from "../src/index";
 import { navigation, page } from "../src/pages";
+import { finalizeBrowserResponse, route, type BrowserEnv } from "../src/route";
 import { StoreError } from "../src/store";
 import { localAsset } from "../src/assets";
 import {
   appFor,
   appOrigin,
+  browser,
   clientSettings,
   issuer,
+  pageFixture,
+  protocolFixture,
   resource,
   serviceFronts,
 } from "./auth-fixtures";
@@ -1061,5 +1067,148 @@ test("an unrecognized database failure logs its class and code once, never its m
     expect(line).not.toContain("private.example");
   } finally {
     logged.mockRestore();
+  }
+});
+
+test("browser routes answer HEAD and prototype methods with 405 and exact Allow, burning no login flow or rate-limit token, and refuse duplicate paths", async () => {
+  const local = await pageFixture("head-person");
+  const protocol = await protocolFixture(local.config);
+  const app = appFor({ ...local.config, authFetch: protocol.transport });
+  const flows = async () =>
+    (
+      await local.db.query<{ n: number }>(
+        sql`SELECT count(*)::int AS n FROM milton_app.flow`,
+      )
+    )[0]!.n;
+  try {
+    // 31 HEAD /login requests exceed the 30/min start gate: every one must
+    // answer 405 before loginStarts or beginLogin runs.
+    for (let i = 0; i < 31; i++) {
+      const response = await app(
+        new Request(appOrigin + "/login", {
+          method: "HEAD",
+          headers: {
+            Host: "localhost:3001",
+            "X-Forwarded-For": "198.51.100.9, 203.0.113.1",
+          },
+        }),
+      );
+      expect(response.status).toBe(405);
+      expect(response.headers.get("Allow")).toBe("GET");
+      expect(await response.text()).toBe("");
+    }
+    expect(await flows()).toBe(0);
+    // The real GET /login from the same network still succeeds on its first attempt.
+    const started = await app(
+      new Request(appOrigin + "/login", {
+        method: "GET",
+        headers: {
+          Host: "localhost:3001",
+          "X-Forwarded-For": "198.51.100.9, 203.0.113.1",
+        },
+      }),
+    );
+    expect(started.status).toBe(303);
+    expect(await flows()).toBe(1);
+
+    for (const path of ["/auth/callback", "/tps-report"]) {
+      const response = await app(
+        new Request(appOrigin + path, {
+          method: "HEAD",
+          headers: { Host: "localhost:3001" },
+        }),
+      );
+      expect([path, response.status, response.headers.get("Allow")]).toEqual([
+        path,
+        405,
+        "GET",
+      ]);
+    }
+
+    // Prototype keys as HTTP methods (Node 26 preserves custom method tokens)
+    // never resolve through Object.prototype on the handlers map.
+    for (const method of ["toString", "constructor"]) {
+      for (const [path, allow] of [
+        ["/login", "GET"],
+        ["/logout", "POST"],
+        ["/assistants/keys", "GET, POST"],
+      ] as const) {
+        const req = new Request(appOrigin + path, {
+          method: "PUT",
+          headers: { Host: "localhost:3001" },
+        });
+        Object.defineProperty(req, "method", { value: method });
+        expect(req.method).toBe(method);
+        const response = await app(req);
+        expect([
+          method,
+          path,
+          response.status,
+          response.headers.get("Allow"),
+        ]).toEqual([method, path, 405, allow]);
+      }
+    }
+
+    // Duplicate route registrations on the same Hono app throw at wiring time.
+    const sub = new Hono<BrowserEnv>();
+    route(sub, "/dup", { GET: () => new Response("ok") });
+    expect(() =>
+      route(sub, "/dup", { POST: () => new Response("ok") }),
+    ).toThrow("Duplicate browser route registration: /dup");
+  } finally {
+    await local.dispose();
+  }
+});
+
+test("finalizeBrowserResponse clones immutable redirect headers and emits Set-Cookie once when onError runs", async () => {
+  // Simulate Node 26's immutable Headers on Response.redirect(..., 303).
+  const redirect = Response.redirect(appOrigin + "/assistants", 303);
+  const immutable = () => {
+    throw new TypeError("Headers are immutable");
+  };
+  Object.defineProperties(redirect.headers, {
+    set: { value: immutable },
+    append: { value: immutable },
+  });
+  const cookies = ["milton-csrf=fixture; Path=/; HttpOnly; SameSite=Lax"];
+  const finalized = finalizeBrowserResponse(redirect, cookies);
+  expect(finalized.status).toBe(303);
+  expect(finalized.headers.get("Location")).toBe(appOrigin + "/assistants");
+  expect(finalized.headers.get("Cache-Control")).toBe("no-store");
+  expect(finalized.headers.get("Referrer-Policy")).toBe("no-referrer");
+  expect(finalized.headers.getSetCookie()).toEqual([
+    "milton-csrf=fixture; Path=/; HttpOnly; SameSite=Lax",
+  ]);
+  expect(cookies).toEqual([]);
+  // A second pass (middleware after onError) adds no duplicate Set-Cookie.
+  const second = finalizeBrowserResponse(finalized, cookies);
+  expect(second.headers.getSetCookie()).toEqual([
+    "milton-csrf=fixture; Path=/; HttpOnly; SameSite=Lax",
+  ]);
+
+  // Real browserApp onError path: POST /logout writes 3 clearing cookies, then
+  // endSessionUrl fails when OIDC discovery is unreachable. Both onError and
+  // post-next() middleware finalize, emitting each clearing cookie once.
+  const local = await pageFixture("logout-cookie-person");
+  const quiet = spyOn(console, "error").mockImplementation(() => {});
+  try {
+    const app = appFor({
+      ...local.config,
+      authFetch: () => Promise.reject(new TypeError("fetch failed")),
+    });
+    const jar = new Map<string, string>();
+    const send = browser(app, jar);
+    jar.set("milton-session", local.token);
+    jar.set("milton-csrf", "a".repeat(43));
+    const failed = await send("/logout", {});
+    expect(failed.status).toBe(503);
+    const setCookies = failed.headers.getSetCookie();
+    expect(setCookies).toHaveLength(3);
+    expect(new Set(setCookies).size).toBe(3);
+    expect(failed.headers.get("Cache-Control")).toBe("no-store");
+    expect(failed.headers.get("Referrer-Policy")).toBe("no-referrer");
+  } finally {
+    quiet.mockRestore();
+    await local.dispose();
   }
 });

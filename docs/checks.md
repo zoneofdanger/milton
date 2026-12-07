@@ -11,6 +11,7 @@ covers:
   - packages/theme/{package.json,tsconfig.json,README.md}
   - packages/runtime/{package.json,tsconfig.json,runtime.test.ts}
   - server/test/copy-drift.test.ts
+  - server/test/no-cycles.test.ts
   - server/scripts/check-auth-integration.ts
   - server/scripts/integration/**
   - apps/auth/scripts/integration/**
@@ -139,6 +140,8 @@ checked-out commit itself, which would count no migration as new.
 - The shared-facts check also reads the server's TypeScript (`server/src/**/*.ts`), where
   text an AI relays, such as the `subscription_required` message, can state the price or
   trial; that message builds its price from `facts.ts`.
+- `server/test/no-cycles.test.ts` scans all `server/src/**/*.{ts,tsx}` runtime imports
+  with `Bun.Transpiler` and asserts zero circular import cycles.
 
 ## Theme
 

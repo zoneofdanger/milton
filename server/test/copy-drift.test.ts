@@ -323,7 +323,7 @@ describe("the periods and limits pages state are the ones the code enforces", ()
         ),
     },
     "the scoreboard's last 30 days and the 30 before": {
-      page: "server/src/memo-pages.tsx",
+      page: "server/src/memo-views.tsx",
       says: /, last (\d+) days: \$\{[^`]*?\(the (\d+) days before: /,
       code: scoreWindows,
     },

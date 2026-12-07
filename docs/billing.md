@@ -3,7 +3,8 @@ name: billing
 description: Trials, the one plan and Stripe (checkout, portal, webhook), access by subscription status, trial notices and usage rows
 type: behaviour
 covers:
-  - server/src/billing.tsx
+  - server/src/billing.ts
+  - server/src/stripe.ts
   - server/src/store/billing.ts
   - server/src/store/trials.ts
   - server/src/store/usage.ts
@@ -17,6 +18,7 @@ covers:
   - server/src/index.ts
   - server/src/pages.tsx
   - server/src/memo-pages.tsx
+  - server/src/memo-views.tsx
   - packages/theme/facts.ts
   - server/scripts/backfill-subscriptions.ts
   - server/migrations/005-app-roles.sql
@@ -120,8 +122,11 @@ covers:
 ## Stripe
 
 - The three Stripe settings are all or nothing: any one set means all three must be
-  valid, or the app fails at startup. With billing unset, both billing routes and a POST
-  to the webhook answer 503.
+  valid, or the app fails at startup. With billing unset, POST to both billing routes and
+  to the webhook answers 503; any other method answers 405 with `Allow: POST`.
+  `server/src/stripe.ts` holds the Stripe API client, subscription reconciliation and
+  account-lifecycle helpers, and `server/src/billing.ts` holds the browser routes and
+  webhook.
 - Every Stripe call uses a pinned API version and a 5-second timeout, through Milton's
   own fetch client rather than the Stripe SDK, which keys and retries POSTs on its own.
 - A failed Stripe call answers 503 without exposing Stripe's status, body or request

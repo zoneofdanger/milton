@@ -297,8 +297,8 @@ twice.
   inputs that pass and match, outcomes holding `memo` without `memo.tweaks` (final-only
   saves, context corrections) fail decoding as `save_outcome_unknown`, while forgets
   and memo-less refusals replay. Clients still holding the new contract may fail fresh
-  saves until they refresh. `server/scripts/check-compatibility.ts` reproduces each
-  case; the scoreboard's limit is in [TPS page](tps-page.md#scoreboard), and rollback
-  order in [releases](deploy/releases.md).
+  saves until they refresh. The scoreboard's limit is in
+  [TPS page](tps-page.md#scoreboard), and rollback order in
+  [releases](deploy/releases.md).
 - A receipt is written once and cannot change.
 - A save of a known request is not counted as usage again ([billing](billing.md)).

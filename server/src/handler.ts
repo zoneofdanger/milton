@@ -341,8 +341,7 @@ export function createMiltonHandler(
       if (request.signal.aborted)
         return withMcpCors(new Response(null, { status: 499 }));
       // `auth` comes from this request's identity or key statement, which
-      // requires an active account and reads the store limits, so building the
-      // store makes no query (invalid limits refuse here, before any work);
+      // requires an active account, so building the store makes no query;
       // initialize, tools/list and notifications make no store query at all.
       const store = tenantStore(config, auth, assistant);
       const announce = call.success && !announced.has(announcedAs);

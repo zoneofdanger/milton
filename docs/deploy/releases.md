@@ -196,6 +196,8 @@ See [Google's revision rollback guide](https://docs.cloud.google.com/run/docs/ro
 
 ### Rolling back memos and tweaks only
 
+**Retired:** the degraded pre-#121 (`6b7a679`) rollback target is retired ([serving](serving.md)); fix forward below #121. The procedure below is kept for historical links.
+
 The release that retires `get_cover_sheet`, the cover sheet, notes written by AIs, rounds and
 the tweak score runs after `0016` (applied 2026-11-12, [serving](serving.md#schema-heads)),
 which only loosens checks, so the rollback is the previous revisions with no schema step.

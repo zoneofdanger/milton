@@ -4,9 +4,9 @@ import { compiledMemos } from "../src/store/compiled";
 import type { StoreDatabase } from "../src/store/database";
 import type { MemoInput, SaveMemoInput } from "../src/mcp-tools";
 import { requireActiveAccount } from "../src/store/accounts";
-import { readLimits } from "../src/store/limits";
 import {
   database,
+  fixtureAssistantAuth,
   tenantStore,
   type StoreBindings,
   type TenantStore,
@@ -86,17 +86,16 @@ export const vendorIntent = {
   purpose: "decline",
 };
 
-// An account's store, refused once the account is not active: the limits and
-// account checks a request makes before building it with tenantStore.
+// An account's store, refused once the account is not active: the account check
+// a request makes before building it with tenantStore.
 export async function storeForCurrentRequest(
   bindings: StoreBindings & { appOrigin: string },
   auth: VerifiedStoreAuth,
   assistant?: { issuer: string; clientId: string },
 ): Promise<TenantStore> {
   const db = database(bindings);
-  const limits = await readLimits(db);
   await requireActiveAccount(db, auth.userId, { lock: false });
-  return tenantStore(bindings, { ...auth, limits }, assistant);
+  return tenantStore(bindings, fixtureAssistantAuth(auth), assistant);
 }
 
 // Writing this release no longer makes, as earlier versions left it: cover

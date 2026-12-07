@@ -1,4 +1,4 @@
-import { mkdir, cp, readFile, writeFile } from "node:fs/promises";
+import { mkdir, cp, readFile, rm, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { versionAssets } from "@milton/theme/assets";
 
@@ -44,6 +44,7 @@ export async function buildPublicAssets(outDir: string) {
 }
 
 if (import.meta.main) {
+  await rm(new URL("dist", base), { recursive: true, force: true });
   await buildPublicAssets(new URL("dist/public/", base).pathname);
   const r = await Bun.build({
     entrypoints: [

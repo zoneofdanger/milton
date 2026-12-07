@@ -1,6 +1,6 @@
 ---
 name: billing
-description: Trials, the one plan and Stripe (checkout, portal, webhook), access by subscription status, trial notices, store limits and usage rows
+description: Trials, the one plan and Stripe (checkout, portal, webhook), access by subscription status, trial notices and usage rows
 type: behaviour
 covers:
   - server/src/billing.tsx
@@ -8,7 +8,6 @@ covers:
   - server/src/store/trials.ts
   - server/src/store/usage.ts
   - server/src/store/index.ts
-  - server/src/store/limits.ts
   - server/src/store/compiled.ts
   - server/src/store/save.ts
   - server/src/store/schema.ts
@@ -224,19 +223,22 @@ covers:
   same button; it shows nothing when paid or earlier in a trial.
 - Without billing configured there are no buttons.
 
-## Store limits
+## Store configuration
 
-- Limits live in a single `store_config` row and are validated on read; invalid limits
-  refuse every MCP call and sign-in, but no memo bound reads them ([memos](memos.md)).
+- The `store_config` singleton row holds `trials_enabled` (the retired `limits_json`
+  column is no longer read by application code, and no memo bound reads `store_config`,
+  [memos](memos.md)). If the singleton row is missing, the trial gate fails closed with
+  `configuration`, refusing `get_report` and non-replayed `create_memo` calls with no
+  usage row recorded.
 - The runtime roles can only read the `store_config` row: they hold `SELECT` on it and
   nothing else, so they can neither lock nor change it.
 
 ## Usage
 
-- There is no daily call or save allowance. A `tools/call` is admitted after access,
-  scope and the store limits (the request's access statement), the input schema, the
-  `get_report` intent and `kind_id`, and the trial and billing gate, right before the
-  tool's own work (the read, or a save's decision under its account lock). Every refusal
+- There is no daily call or save allowance. A `tools/call` is admitted after access and
+  scope (the request's access statement), the input schema, the `get_report` intent and
+  `kind_id`, and the trial and billing gate, right before the tool's own work (the read,
+  or a save's decision under its account lock). Every refusal
   before that, `subscription_required` included, records nothing, and replaying a save
   receipt is not admitted. Admission is tracked per tool call, so calls sharing a request
   or a server are recorded independently.

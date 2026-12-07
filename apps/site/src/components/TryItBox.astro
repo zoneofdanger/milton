@@ -5,10 +5,7 @@ import data from "../data/try-it.json";
    reads as plain sections; the script shows the tabs, the request picker and
    one pair. */
 type Side = {
-  greeting: string;
-  opening: string;
   words: number;
-  signoff: string;
 };
 type Pair = {
   plain: string;
@@ -75,51 +72,46 @@ const { requests, defaults } = data;
     <p class="file-caption file-caption-wide">{caption}</p>
   </div>
   <div class="folder">
+    <div
+      class="requests"
+      role="group"
+      aria-labelledby="try-it-request-label"
+      data-picker
+      hidden
+    >
+      <span class="requests-label" id="try-it-request-label">
+        Request
+      </span>
+      <div class="requests-options">
+        {requests.map((request) => (
+          <button
+            type="button"
+            class="request"
+            data-pick="request"
+            value={request.id}
+            aria-pressed={request.id === defaults.request ? "true" : "false"}
+          >
+            {request.label}
+          </button>
+        ))}
+      </div>
+      <select
+        class="request-select"
+        data-request-select
+        aria-labelledby="try-it-request-label"
+      >
+        {requests.map((request) => (
+          <option value={request.id} selected={request.id === defaults.request}>
+            {request.label}
+          </option>
+        ))}
+      </select>
+    </div>
     {people.map((person) => (
       <div class="person" data-person-group={person.id}>
         <h3 class="static-heading">
           {person.name} · {person.role}
         </h3>
-        <div
-          class="requests"
-          role="group"
-          aria-labelledby={`try-it-request-label-${person.id}`}
-          data-picker
-          hidden
-        >
-          <span class="requests-label" id={`try-it-request-label-${person.id}`}>
-            Request
-          </span>
-          <div class="requests-options">
-            {requests.map((request) => (
-              <button
-                type="button"
-                class="request"
-                data-pick="request"
-                value={request.id}
-                aria-pressed={
-                  request.id === defaults.request ? "true" : "false"
-                }
-              >
-                {request.label}
-              </button>
-            ))}
-          </div>
-          <select
-            class="request-select"
-            data-request-select
-            aria-labelledby={`try-it-request-label-${person.id}`}
-          >
-            {requests.map((request) => (
-              <option
-                value={request.id}
-                selected={request.id === defaults.request}
-              >
-                {request.label}
-              </option>
-            ))}
-          </select>
-        </div>
         {requests.map((request) => {
           const pair = person.pairs[request.id]!;
           const clipId = `try-it-plain-${person.id}-${request.id}`;
@@ -195,6 +187,7 @@ const { requests, defaults } = data;
 <script is:inline>
   (() => {
     const box = document.currentScript.previousElementSibling;
+    const select = box.querySelector("[data-request-select]");
     const show = () => {
       for (const group of box.querySelectorAll("[data-person-group]"))
         group.hidden = group.dataset.personGroup !== box.dataset.person;
@@ -205,8 +198,7 @@ const { requests, defaults } = data;
           "aria-pressed",
           String(button.value === box.dataset[button.dataset.pick]),
         );
-      for (const select of box.querySelectorAll("[data-request-select]"))
-        select.value = box.dataset.request;
+      if (select) select.value = box.dataset.request;
     };
     const pick = (kind, value) => {
       if (box.dataset[kind] === value) return;
@@ -230,32 +222,12 @@ const { requests, defaults } = data;
       if (button) pick(button.dataset.pick, button.value);
     });
     // On a phone the three requests are one native select.
-    box.addEventListener("change", (event) => {
-      const select = event.target.closest("select[data-request-select]");
-      if (select) pick("request", select.value);
-    });
+    select?.addEventListener("change", () => pick("request", select.value));
     for (const picker of box.querySelectorAll("[data-picker]"))
       picker.hidden = false;
     box.dataset.ready = "";
     show();
   })();
-</script>
-
-<script>
-  import { track } from "@vercel/analytics";
-
-  const box = document.querySelector<HTMLElement>("[data-try-it]");
-  if (box) {
-    const picks = () => ({
-      person: box.dataset.person ?? "",
-      request: box.dataset.request ?? "",
-    });
-    box.addEventListener("try-it-pick", () => track("Try-it pick", picks()));
-    // The hero's sign-up button only, not the page's closing one.
-    document
-      .querySelector("[data-try-it-cta]")
-      ?.addEventListener("click", () => track("Try-it CTA", picks()));
-  }
 </script>
 
 <style>

@@ -10,4 +10,5 @@ export const AUTH_MIGRATIONS = [
   "007-connection-key-status",
   "008-deletion-links",
   "009-approvals-per-client",
+  "010-safe-cleanup-json",
 ];

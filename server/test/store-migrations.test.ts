@@ -1910,3 +1910,104 @@ test("native 008 links each authorized registration from what survives, by ident
     await pg.close();
   }
 });
+
+test("native 010 skips malformed verification values in cleanup_operation while keeping its security metadata and privileges", async () => {
+  const native = (name: string) =>
+    Bun.file(
+      new URL(`../../apps/auth/migrations/${name}`, import.meta.url),
+    ).text();
+  const pg = new PGlite();
+  try {
+    await pg.query("SELECT set_config('milton.retained_logins','[]',false)");
+    await pg.exec(await native("000-owner-prerequisites.sql"));
+    await pg.exec("SET ROLE milton_auth_owner");
+    const procMeta = async () =>
+      (
+        await pg.query<{
+          owner: string;
+          definer: boolean;
+          search_path_ok: boolean;
+          acl: string | null;
+          public_acl: boolean;
+          public_exec: boolean;
+          app_exec: boolean;
+          auth_exec: boolean;
+          mcp_exec: boolean;
+        }>(
+          `SELECT p.proowner::regrole::text AS owner,
+            p.prosecdef AS definer,
+            p.proconfig @> ARRAY['search_path=pg_catalog, pg_temp'] AS search_path_ok,
+            p.proacl::text AS acl,
+            p.proacl IS NULL OR EXISTS(SELECT 1 FROM aclexplode(p.proacl) a WHERE a.grantee = 0) AS public_acl,
+            has_function_privilege('public', p.oid, 'EXECUTE') AS public_exec,
+            has_function_privilege('milton_app_runtime', p.oid, 'EXECUTE') AS app_exec,
+            has_function_privilege('milton_auth_runtime', p.oid, 'EXECUTE') AS auth_exec,
+            has_function_privilege('milton_mcp_runtime', p.oid, 'EXECUTE') AS mcp_exec
+           FROM pg_proc p
+           WHERE p.oid = 'milton_guard.cleanup_operation(text,integer)'::regprocedure`,
+        )
+      ).rows[0];
+    let before010: Awaited<ReturnType<typeof procMeta>> | undefined;
+    for (const name of AUTH_MIGRATIONS) {
+      if (name === "010-safe-cleanup-json") before010 = await procMeta();
+      await pg.exec(await native(`${name}.up.sql`));
+    }
+    const expectedMeta = {
+      owner: "milton_auth_owner",
+      definer: true,
+      search_path_ok: true,
+      acl: before010?.acl ?? null,
+      public_acl: false,
+      public_exec: false,
+      app_exec: true,
+      auth_exec: false,
+      mcp_exec: false,
+    };
+    expect(before010).toEqual(expectedMeta);
+    expect(await procMeta()).toEqual(before010);
+
+    const opId = "00000000-0000-4000-8000-000000000010";
+    await pg.exec(`
+      INSERT INTO milton_auth."user"(id,name,email,"emailVerified","createdAt","updatedAt","miltonIdentityIncarnation")
+      VALUES ('u1','A','a@example.invalid',true,now(),now(),'i1');
+      INSERT INTO milton_guard.authorization_binding(reference,flow_key,origin_user,origin_session,"miltonIdentityIncarnation","miltonSecurityGeneration",client_id,resources,requested_scopes,final_scopes,state)
+      VALUES ('ref-1','f1','u1','s1','i1','g1','c1','{}','{}','{milton:read}','active');
+      INSERT INTO milton_auth.verification(id,identifier,value,"expiresAt","createdAt","updatedAt") VALUES
+        ('bad-brace','id-1','{',now()+interval '1 hour',now(),now()),
+        ('bad-nul','id-2','placeholder',now()+interval '1 hour',now(),now()),
+        ('bad-overflow','id-3','placeholder',now()+interval '1 hour',now(),now()),
+        ('valid-match','id-4','{"referenceId":"ref-1"}',now()+interval '1 hour',now(),now());
+      UPDATE milton_auth.verification SET value = '{"referenceId":"\\u0000"}' WHERE id = 'bad-nul';
+      UPDATE milton_auth.verification SET value = '{"n":1e200000}' WHERE id = 'bad-overflow';
+    `);
+    await pg.exec("SET ROLE milton_app_runtime");
+    await pg.query("SELECT milton_guard.begin_operation($1,$2,$3,$4,$5)", [
+      opId,
+      "u1",
+      "i1",
+      "c1",
+      "disconnect",
+    ]);
+    const res = await pg.query<{ progress: string }>(
+      "SELECT milton_guard.cleanup_operation($1,16) AS progress",
+      [opId],
+    );
+    expect(res.rows[0]?.progress).toBe("complete");
+
+    await pg.exec("RESET ROLE");
+    await pg.exec("SET ROLE milton_auth_owner");
+    expect(
+      (
+        await pg.query<{ id: string; value: string }>(
+          "SELECT id, value FROM milton_auth.verification ORDER BY id",
+        )
+      ).rows,
+    ).toEqual([
+      { id: "bad-brace", value: "{" },
+      { id: "bad-nul", value: String.raw`{"referenceId":"\u0000"}` },
+      { id: "bad-overflow", value: '{"n":1e200000}' },
+    ]);
+  } finally {
+    await pg.close();
+  }
+});

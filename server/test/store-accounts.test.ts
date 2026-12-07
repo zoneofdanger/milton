@@ -1169,3 +1169,87 @@ test("an active key older than many expired keys stays listed, confirmable and r
     await local.dispose();
   }
 }, 30000);
+
+test("readMemo and connection key reads and revokes enforce active-account invariant for empty, existing, missing and malformed targets", async () => {
+  const local = await localStore();
+  try {
+    await appSchema(local.pg);
+    const native = await nativeKeyStatus(local);
+    const neon = (subject: string) => ({ provider: "neon", subject });
+    await resolveIdentityAccount(local.env, neon("has-data"));
+    await resolveIdentityAccount(local.env, neon("empty"));
+    const auth = await lookupIdentityAccount(local.env, neon("has-data"));
+    const emptyAuth = await lookupIdentityAccount(local.env, neon("empty"));
+    const tps = personStoreForCurrentRequest(local.env, auth);
+    const writer = await storeForCurrentRequest(local.env, auth, {
+      issuer: "fixture",
+      clientId: "fixture",
+    });
+    const keys = connectionKeysForAccount(
+      local.env,
+      auth,
+      await native("has-data"),
+    );
+    const emptyKeys = connectionKeysForAccount(
+      local.env,
+      emptyAuth,
+      await native("empty"),
+    );
+
+    const saved = await writer.saveMemo(memoSave({ final: "Kept memo." }));
+    const memoId = saved.memo!.memo_id;
+
+    // Active accounts: 0 keys, nonexistent memo ID, malformed key ID all work cleanly.
+    expect(await tps.readMemo("nonexistent-memo")).toBeUndefined();
+    const full = await tps.readMemo(memoId);
+    expect(full).toMatchObject({ id: memoId, final: "Kept memo." });
+    expect(full).not.toHaveProperty("open");
+    expect(await emptyKeys.list()).toEqual({ active: [], expired: [] });
+    expect(await emptyKeys.find("a".repeat(22))).toBeUndefined();
+    expect(await emptyKeys.find("malformed")).toBeUndefined();
+    expect(await emptyKeys.revoke("a".repeat(22))).toBe(false);
+    expect(await emptyKeys.revoke("malformed")).toBe(false);
+
+    const made = await keys.create({
+      name: "Active key",
+      scope: "read",
+      expiry: 30,
+    });
+    expect(await keys.find(made.record.id)).toMatchObject({
+      id: made.record.id,
+      name: "Active key",
+    });
+    expect((await keys.list()).active.map((k) => k.id)).toEqual([
+      made.record.id,
+    ]);
+
+    // Deleting accounts: every read and revoke refuses with account_unavailable,
+    // regardless of whether rows exist or the id is missing or malformed.
+    await local.pg.query(
+      "UPDATE users SET status='deleting' WHERE id IN ($1, $2)",
+      [auth.userId, emptyAuth.userId],
+    );
+    const closed = { code: "account_unavailable", status: 403 };
+    await expect(tps.readMemo(memoId)).rejects.toMatchObject(closed);
+    await expect(tps.readMemo("missing-memo")).rejects.toMatchObject(closed);
+    await expect(keys.list()).rejects.toMatchObject(closed);
+    await expect(emptyKeys.list()).rejects.toMatchObject(closed);
+    await expect(keys.find(made.record.id)).rejects.toMatchObject(closed);
+    await expect(keys.find("a".repeat(22))).rejects.toMatchObject(closed);
+    await expect(keys.find("malformed")).rejects.toMatchObject(closed);
+    await expect(keys.find("bad\0id")).rejects.toMatchObject(closed);
+    await expect(keys.revoke(made.record.id)).rejects.toMatchObject(closed);
+    await expect(keys.revoke("malformed")).rejects.toMatchObject(closed);
+
+    // Key was not revoked by the refused call.
+    const row = (
+      await local.pg.query<{ revoked_at: Date | null }>(
+        "SELECT revoked_at FROM connection_keys WHERE id=$1",
+        [made.record.id],
+      )
+    ).rows[0]!;
+    expect(row.revoked_at).toBeNull();
+  } finally {
+    await local.dispose();
+  }
+});

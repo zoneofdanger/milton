@@ -3,7 +3,6 @@ import { Hono, type Context } from "hono";
 import { raw } from "hono/html";
 import type { HttpBindings } from "@hono/node-server";
 import { getConnInfo } from "@hono/node-server/conninfo";
-import { serveStatic } from "@hono/node-server/serve-static";
 import { staticAssets } from "@milton/theme/assets";
 import { verifyOAuthQueryParams } from "@better-auth/oauth-provider";
 import type { AuthService } from "./provider.ts";
@@ -86,7 +85,6 @@ export function createApp(
     c.set("staticAsset", true);
     return asset;
   });
-  app.use("/fonts/*", serveStatic({ root: assets }));
   const navigate = (c: Context, response: Response, target: string) => {
     const url = new URL(target, AUTH_ORIGIN);
     if (

@@ -2696,6 +2696,56 @@ test("static assets cache by content version and keep the other security headers
       expect(r.headers.get(name)).toBe(value);
 });
 
+test("built dist/public serves only manifest fonts and never unmanifested files under /fonts/", async () => {
+  const { createApp } = await import("../src/app.tsx");
+  const assets = fileURLToPath(new URL("../dist/public", import.meta.url));
+  if (!existsSync(join(assets, "assets.json"))) {
+    const built = Bun.spawnSync(
+      [
+        process.execPath,
+        "--no-env-file",
+        fileURLToPath(new URL("../scripts/build.ts", import.meta.url)),
+      ],
+      {
+        cwd: fileURLToPath(new URL("..", import.meta.url)),
+        stdout: "pipe",
+        stderr: "pipe",
+      },
+    );
+    expect(built.exitCode).toBe(0);
+  }
+  expect(existsSync(join(assets, "fonts/geist-OFL.txt"))).toBe(true);
+  const app = createApp(
+    {
+      handler: async () => Response.json({ ok: true }),
+    } as unknown as import("../src/provider.ts").AuthService,
+    assets,
+  );
+  const license = await app.request(
+    "https://auth.meetmilton.com/fonts/geist-OFL.txt",
+  );
+  expect(license.status).toBe(404);
+  const css = readFileSync(join(assets, "auth.css"), "utf8");
+  const fontPaths = [...new Set(css.match(/\/fonts\/[^)"'?#]+/g) ?? [])];
+  expect(fontPaths.length).toBeGreaterThanOrEqual(3);
+  const versionedFonts = [...new Set(css.match(/\/fonts\/[^)"'#]+/g) ?? [])];
+  expect(versionedFonts.length).toBe(fontPaths.length);
+  for (const url of versionedFonts) {
+    const r = await app.request("https://auth.meetmilton.com" + url);
+    expect([url, r.status]).toEqual([url, 200]);
+    expect(r.headers.get("cache-control")).toBe(
+      "public, max-age=31536000, immutable",
+    );
+    expect(r.headers.get("cache-control")).not.toBe("no-store");
+  }
+  for (const path of fontPaths) {
+    const r = await app.request("https://auth.meetmilton.com" + path);
+    expect([path, r.status]).toEqual([path, 200]);
+    expect(r.headers.get("cache-control")).toBe("no-cache");
+    expect(r.headers.get("cache-control")).not.toBe("no-store");
+  }
+});
+
 describe("auth mail queueing", () => {
   type State = import("../src/adapter.ts").RequestState;
   // A pool that records each statement; take_rate admits three per key.

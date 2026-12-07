@@ -5,7 +5,6 @@ import {
   cpSync,
   existsSync,
   mkdirSync,
-  readdirSync,
   readFileSync,
   writeFileSync,
 } from "node:fs";
@@ -32,7 +31,6 @@ import {
   endPool,
   startCluster,
 } from "../../../apps/auth/scripts/cluster";
-import { AUTH_MIGRATIONS } from "../../../apps/auth/scripts/migrations";
 import { fixtureConfig } from "../../../apps/auth/test/fixture-config";
 import { fingerprintKeyCheck } from "../../src/auth-admission";
 import { lifecycle } from "../../src/auth-lifecycle";
@@ -52,6 +50,7 @@ import {
 } from "../../src/store/database";
 import { createConnectionKey } from "../../src/store/connection-keys";
 import { createAccessTokenVerifier } from "../../src/token";
+import { loadBootstrapManifest } from "../../test/fresh-schema";
 import type { Fetch } from "../e2e-http";
 import { ownerPools, type provisionTestAccount } from "../test-account";
 
@@ -314,25 +313,13 @@ export async function createServerIntegrationContext(): Promise<ServerIntegratio
     await owner.query(
       "REVOKE ALL ON DATABASE milton FROM PUBLIC; GRANT CONNECT ON DATABASE milton TO milton_auth_runtime,milton_app_runtime,milton_mcp_runtime,milton_guide_runtime; REVOKE CREATE ON SCHEMA public FROM PUBLIC; CREATE SCHEMA drizzle; CREATE TABLE drizzle.__drizzle_migrations(id serial,hash text,created_at bigint)",
     );
-    const journal = JSON.parse(
-      readFileSync(new URL("./drizzle/meta/_journal.json", sourceRoot), "utf8"),
-    ) as { entries: { tag: string }[] };
-    assert.deepEqual(
-      journal.entries.map((e) => e.tag + ".sql"),
-      readdirSync(new URL("./drizzle/", sourceRoot))
-        .filter((f) => f.endsWith(".sql"))
-        .sort(),
-      "the journal lists every writing migration file",
-    );
-    const dropAt = journal.entries.findIndex(
-      (e) => e.tag === "0013_drop_old_writing",
-    );
-    assert.ok(dropAt > 0, "the journal lists the old writing tables' drop");
+    const manifest = loadBootstrapManifest(new URL("../", sourceRoot));
+    const { journal } = manifest;
     const writing = (tag: string) =>
       owner.query(
-        readFileSync(new URL(`./drizzle/${tag}.sql`, sourceRoot), "utf8"),
+        readFileSync(join(manifest.drizzleDir, `${tag}.sql`), "utf8"),
       );
-    for (const { tag } of journal.entries.slice(0, dropAt)) await writing(tag);
+    for (const tag of manifest.preDropDrizzleTags) await writing(tag);
     const authOwner = new pg.Pool({
       host: root,
       port,
@@ -347,12 +334,9 @@ export async function createServerIntegrationContext(): Promise<ServerIntegratio
     await authOwner.query(
       "CREATE SCHEMA milton_auth AUTHORIZATION milton_auth_owner; GRANT USAGE ON SCHEMA milton_auth TO milton_auth_runtime",
     );
-    for (const n of AUTH_MIGRATIONS)
+    for (const file of manifest.authMigrationFiles)
       await authOwner.query(
-        readFileSync(
-          new URL(`../apps/auth/migrations/${n}.up.sql`, sourceRoot),
-          "utf8",
-        ),
+        readFileSync(join(manifest.authMigrationsDir, file), "utf8"),
       );
     const appOwner = new pg.Pool({
       host: root,
@@ -386,29 +370,6 @@ export async function createServerIntegrationContext(): Promise<ServerIntegratio
       },
     );
     assert.equal(applied.status, 0, "actual owner-only app migration CLI");
-    await owner.query(
-      readFileSync(
-        new URL("./migrations/005-app-roles.sql", sourceRoot),
-        "utf8",
-      ),
-    );
-    for (let n = 0; n < 2; n++)
-      await owner.query(
-        readFileSync(
-          new URL("./migrations/006-connection-keys-roles.sql", sourceRoot),
-          "utf8",
-        ),
-      );
-    for (const file of [
-      "009-usage-calls-roles.sql",
-      "010-usage-retention-roles.sql",
-      "011-test-account-roles.sql",
-      "014-memos-roles.sql",
-    ])
-      for (let n = 0; n < 2; n++)
-        await owner.query(
-          readFileSync(new URL(`./migrations/${file}`, sourceRoot), "utf8"),
-        );
     const roleTimeouts = async () =>
       (
         await owner.query(
@@ -421,25 +382,35 @@ export async function createServerIntegrationContext(): Promise<ServerIntegratio
       { role: "milton_auth_runtime", config: ["statement_timeout=5s"] },
       { role: "milton_mcp_runtime", config: bounded },
     ];
-    for (let n = 0; n < 2; n++) {
-      await owner.query(
-        readFileSync(
-          new URL("./migrations/007-role-timeouts.up.sql", sourceRoot),
-          "utf8",
-        ),
-      );
-      assert.deepEqual(await roleTimeouts(), timeouts);
+    // 000-app-owner.sql is superseded by the multi-role setup above,
+    // 005-app.up.sql ran via scripts/migrate.ts --app-auth, and 008/012/013 are
+    // rehearsed as milton_app_owner in later stages.
+    const handledSeparately = new Set([
+      "000-app-owner.sql",
+      "005-app.up.sql",
+      "008-drop-legacy-mapping.up.sql",
+      "012-session-token-nullable.up.sql",
+      "013-drop-session-access-token.up.sql",
+    ]);
+    for (const file of manifest.preDropOwnerFiles) {
+      if (handledSeparately.has(file)) continue;
+      const sqlText = readFileSync(join(manifest.migrationsDir, file), "utf8");
+      if (file === "005-app-roles.sql") {
+        await owner.query(sqlText);
+      } else if (file === "007-role-timeouts.up.sql") {
+        for (let n = 0; n < 2; n++) {
+          await owner.query(sqlText);
+          assert.deepEqual(await roleTimeouts(), timeouts);
+        }
+      } else if (file === "015-drop-guide-roles.sql") {
+        await owner.query(
+          "GRANT milton_guide_worker TO milton_guide_runtime WITH INHERIT TRUE",
+        );
+        for (let n = 0; n < 2; n++) await owner.query(sqlText);
+      } else {
+        for (let n = 0; n < 2; n++) await owner.query(sqlText);
+      }
     }
-    await owner.query(
-      "GRANT milton_guide_worker TO milton_guide_runtime WITH INHERIT TRUE",
-    );
-    for (let n = 0; n < 2; n++)
-      await owner.query(
-        readFileSync(
-          new URL("./migrations/015-drop-guide-roles.sql", sourceRoot),
-          "utf8",
-        ),
-      );
     for (const statement of [
       "INSERT INTO instruction_cards(user_id,id) VALUES($1,'legacy-card')",
       "INSERT INTO sample_kinds(user_id,id,report,label) VALUES($1,'legacy-kind','email','fictional legacy note')",
@@ -449,15 +420,15 @@ export async function createServerIntegrationContext(): Promise<ServerIntegratio
       `INSERT INTO save_requests(user_id,request_id,input_hash,result_json) VALUES($1,gen_random_uuid()::text,repeat('a',64),'{"status":"saved","request_id":"r","forgotten":["m"]}')`,
     ])
       await owner.query(statement, ["m_00000000-0000-4000-8000-000000000001"]);
-    for (const { tag } of journal.entries.slice(dropAt)) await writing(tag);
-    for (const file of [
-      "014-memos-roles.sql",
-      "016-memo-evidence-roles.sql",
-      "016-memo-evidence-roles.sql",
-    ])
-      await owner.query(
-        readFileSync(new URL(`./migrations/${file}`, sourceRoot), "utf8"),
-      );
+    for (const tag of manifest.postDropDrizzleTags) await writing(tag);
+    // Rerunning 014 before 016 proves 016 cleanly restates every memo grant.
+    await owner.query(
+      readFileSync(join(manifest.migrationsDir, "014-memos-roles.sql"), "utf8"),
+    );
+    for (const file of manifest.postDropOwnerFiles) {
+      const sqlText = readFileSync(join(manifest.migrationsDir, file), "utf8");
+      for (let n = 0; n < 2; n++) await owner.query(sqlText);
+    }
     assert.deepEqual(
       (
         await owner.query(

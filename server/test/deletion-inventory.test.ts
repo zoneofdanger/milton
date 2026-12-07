@@ -2,33 +2,39 @@ import { afterAll, expect, test } from "bun:test";
 import { PGlite } from "@electric-sql/pglite";
 import { drizzle } from "drizzle-orm/pglite";
 import { migrate } from "drizzle-orm/pglite/migrator";
-import { readdirSync, readFileSync } from "node:fs";
-import { cp, mkdtemp, rm, writeFile } from "node:fs/promises";
+import { readFileSync } from "node:fs";
+import { cp, mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { AUTH_MIGRATIONS } from "../../apps/auth/scripts/migrations";
+import { pathToFileURL } from "node:url";
+import {
+  assertJournalMatchesSqlFiles,
+  DROP_OLD_WRITING_TAG,
+  LAST_PRE_DROP_OWNER_FILE,
+  loadBootstrapManifest,
+} from "./fresh-schema";
 
 const INVENTORY = "docs/deletion-inventory.txt";
 const CLASSES = ["deleted", "hidden", "retained", "not-personal"];
 const root = new URL("../../", import.meta.url);
 const read = (path: string) => readFileSync(new URL(path, root), "utf8");
 
-/** A fresh schema from all three tracks, applied as a fresh install applies them:
- * Drizzle through 0012, native auth, the owner files through 015, the rest of
- * Drizzle, then the owner files after 015. 005-app-roles.sql grants on tables 0013
- * drops, so it runs before 0013, as it did in production, and 015 runs before 0013
- * as the release does; 016 grants on 0015's table, so it runs after it
- * (server/README.md). */
+/** A fresh schema from all three tracks, applied in the shared 5-phase order
+ * from fresh-schema.ts: Drizzle through 0012, native auth, owner files through
+ * 015, the rest of Drizzle, then owner files after 015 (docs/database.md). */
 async function freshSchema() {
+  const manifest = loadBootstrapManifest(root);
   const pg = new PGlite();
-  const drizzleFolder = new URL("server/drizzle/", root).pathname;
   const scratch = await mkdtemp(join(tmpdir(), "milton-inventory-"));
   try {
-    await cp(drizzleFolder, scratch, { recursive: true });
-    const journal = JSON.parse(read("server/drizzle/meta/_journal.json"));
-    journal.entries = journal.entries.filter(
-      (e: { tag: string }) => e.tag < "0013",
-    );
+    await cp(manifest.drizzleDir, scratch, { recursive: true });
+    const journal = {
+      ...manifest.journal,
+      entries: manifest.journal.entries.slice(
+        0,
+        manifest.preDropDrizzleTags.length,
+      ),
+    };
     await writeFile(
       join(scratch, "meta/_journal.json"),
       JSON.stringify(journal),
@@ -39,18 +45,21 @@ async function freshSchema() {
   }
   // The native preparation's audited inventory: this cluster has no other logins.
   await pg.query("SELECT set_config('milton.retained_logins','[]',false)");
-  await pg.exec(read("apps/auth/migrations/000-owner-prerequisites.sql"));
-  for (const name of AUTH_MIGRATIONS)
-    await pg.exec(read(`apps/auth/migrations/${name}.up.sql`));
+  await pg.exec(
+    readFileSync(
+      join(manifest.authMigrationsDir, manifest.authPrerequisitesFile),
+      "utf8",
+    ),
+  );
+  for (const file of manifest.authMigrationFiles)
+    await pg.exec(readFileSync(join(manifest.authMigrationsDir, file), "utf8"));
   // 007-role-timeouts sets role options in the database named milton.
   await pg.exec("CREATE DATABASE milton");
-  const owner = readdirSync(new URL("server/migrations/", root)).sort();
-  const early = (file: string) => file < "016";
-  for (const file of owner.filter(early))
-    await pg.exec(read(`server/migrations/${file}`));
-  await migrate(drizzle(pg), { migrationsFolder: drizzleFolder });
-  for (const file of owner.filter((file) => !early(file)))
-    await pg.exec(read(`server/migrations/${file}`));
+  for (const file of manifest.preDropOwnerFiles)
+    await pg.exec(readFileSync(join(manifest.migrationsDir, file), "utf8"));
+  await migrate(drizzle(pg), { migrationsFolder: manifest.drizzleDir });
+  for (const file of manifest.postDropOwnerFiles)
+    await pg.exec(readFileSync(join(manifest.migrationsDir, file), "utf8"));
   return pg;
 }
 const schema = freshSchema();
@@ -205,5 +214,55 @@ test("a domain, enum or composite over text, and a materialized view, count as t
     ]);
   } finally {
     await pg.exec("ROLLBACK");
+  }
+});
+
+test("fresh-schema manifest stays CLI-safe, handles percent-encoded paths, ignores non-.sql files and checks the journal", async () => {
+  const imports = new Bun.Transpiler({ loader: "ts" }).scanImports(
+    read("server/test/fresh-schema.ts"),
+  );
+  expect(imports.map((imp) => imp.path)).not.toContain("bun:test");
+
+  const real = loadBootstrapManifest(root);
+  const scratch = await mkdtemp(join(tmpdir(), "milton fresh schema "));
+  try {
+    await mkdir(join(scratch, "server"), { recursive: true });
+    await cp(real.drizzleDir, join(scratch, "server", "drizzle"), {
+      recursive: true,
+    });
+    await cp(real.migrationsDir, join(scratch, "server", "migrations"), {
+      recursive: true,
+    });
+    await writeFile(join(scratch, "server", "drizzle", "README.md"), "note\n");
+    await writeFile(join(scratch, "server", "migrations", ".DS_Store"), "x\n");
+    await writeFile(
+      join(scratch, "server", "migrations", "README.md"),
+      "note\n",
+    );
+
+    const encodedUrl = pathToFileURL(scratch + "/");
+    expect(encodedUrl.href).toContain("%20");
+    const loaded = loadBootstrapManifest(encodedUrl);
+    expect(loaded.preDropDrizzleTags).toEqual(real.preDropDrizzleTags);
+    expect(loaded.postDropDrizzleTags).toEqual(real.postDropDrizzleTags);
+    expect(loaded.postDropDrizzleTags[0]).toBe(DROP_OLD_WRITING_TAG);
+    expect(loaded.preDropOwnerFiles).toEqual(real.preDropOwnerFiles);
+    expect(loaded.preDropOwnerFiles.at(-1)).toBe(LAST_PRE_DROP_OWNER_FILE);
+    expect(loaded.postDropOwnerFiles).toEqual(real.postDropOwnerFiles);
+    expect(loaded.preDropOwnerFiles).not.toContain(".DS_Store");
+    expect(loaded.postDropOwnerFiles).not.toContain("README.md");
+
+    await writeFile(
+      join(scratch, "server", "drizzle", "9999_extra.sql"),
+      "SELECT 1;\n",
+    );
+    expect(() =>
+      assertJournalMatchesSqlFiles(loaded.journal, loaded.drizzleDir),
+    ).toThrow(/journal lists every writing migration file/);
+    expect(() => loadBootstrapManifest(encodedUrl)).toThrow(
+      /journal lists every writing migration file/,
+    );
+  } finally {
+    await rm(scratch, { recursive: true, force: true });
   }
 });

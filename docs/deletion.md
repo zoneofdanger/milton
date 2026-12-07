@@ -146,6 +146,7 @@ covers:
   tracks create as deleted by account deletion, hidden (kept, never served), retained
   (tied to no account, so deletion cannot remove it, such as anonymous client
   registrations) or not personal, with a reason. `server/test/deletion-inventory.test.ts`
-  applies all three tracks to an empty PGlite and fails on any text, character, JSON,
-  bytea, tsvector, XML or enum column (or array, domain or composite holding one), in a
-  table or materialized view, missing from it.
+  applies all three tracks (ordered by the shared 5-phase bootstrap manifest in
+  `server/test/fresh-schema.ts`, [database](database.md#migrations)) to an empty PGlite
+  and fails on any text, character, JSON, bytea, tsvector, XML or enum column (or array,
+  domain or composite holding one), in a table or materialized view, missing from it.

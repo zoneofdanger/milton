@@ -40,7 +40,8 @@ are in [serving](serving.md); applied one-time migrations are recorded in
   files still name rollback files deleted on 2026-11-08; the snapshot is the rollback.
 - After 0013, `server/migrations/005-app-roles.sql` names dropped tables and fails, so it is
   never rerun; its other grants stay in place. A fresh install applies the owner files
-  through 015 before 0013 ([database](../database.md#migrations)).
+  through 015 before 0013, and `server/drizzle/` migrations never assume Cloud Run roles
+  without a PL/pgSQL role guard ([database](../database.md#migrations)).
 
 ## Additive and incompatible changes
 
@@ -90,6 +91,29 @@ on PostgreSQL 18 with 50,000 memos (49 MB), it applied in about 0.2 s; with a re
 holding `memos`, it failed in 5 s with `55P03`, leaving no check and the journal at 17.
 A `NOT VALID` add and a later `VALIDATE` would gain nothing here: `db:migrate` runs every
 pending migration in one transaction, so the scan would still run under the add's lock.
+
+## Deferred schema cleanup
+
+Dropping the retired writing tables and columns (`cover_sheets`, `tweaks`, `tweak_citations`,
+`memo_changes.{by,tweak_id}`, `served_reports`, `assistant_disconnects`, and
+`store_config.limits_json`) follows a three-step rollback-safe sequence:
+
+1. **Read-only production row counts and approval.** Run read-only production row-count
+   queries across all 6 retired objects — `cover_sheets`, `tweaks`, `tweak_citations`,
+   `memo_changes` (`by` and `tweak_id` non-null counts), `served_reports`, and
+   `assistant_disconnects` — and get Peter's approval ([memos](../memos.md#legacy-data)).
+2. **Code-stop PR (`#N`) merged and deployed.** Merge and deploy a code-stop PR (`#N`)
+   stopping legacy `TPS.md` reads (`cover_sheets`, `tweaks`) and memo-delete cleanups
+   (`tweaks`, `tweak_citations`), citing a PR-numbered stop reference for
+   `assistant_disconnects` (whose writers were removed before PR-numbered commits), and
+   updating `apps/site/src/pages/privacy.astro`. (`store_config.limits_json` stopped being
+   read in `#235`.)
+3. **Drop only after the rollback floor reaches `>= #N`.** Only after a subsequent release
+   raises the Cloud Run rollback floor in [serving](serving.md#the-floor) to at least
+   `#N` (and at least `#235` for `store_config.limits_json`), snapshot Neon production,
+   drop the retired tables, columns and `store_config.limits_json` with
+   `-- code-stopped-by: #235` / `#N` (and revoke their unused runtime grants), and update
+   `docs/deletion-inventory.txt` in the same PR.
 
 ## The runners
 

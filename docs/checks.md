@@ -31,7 +31,10 @@ What to run before handing work back is in [agents/working](agents/working.md).
   not deploy. Both integration entrypoints support `--list` (instant stage listing with no
   Postgres cluster), `--filter <substring>` (case-insensitive substring match with
   prerequisite setup; exits 1 on 0 matches), and print stage-named, source-mapped,
-  secret-redacted failure diagnostics (`<= 200` chars per `AssertionError` field).
+  secret-redacted failure diagnostics (`<= 200` chars per `AssertionError` field). The
+  server integration suite (`server/scripts/integration/context.ts`) and the deletion
+  inventory test share the 5-phase fresh-schema bootstrap manifest in
+  `server/test/fresh-schema.ts` ([database](database.md#migrations)).
 - Each action it uses is pinned to a full commit SHA, with its release tag in a
   trailing comment, so a moved tag cannot change what CI runs.
 - `bun run build:site-upload` (`scripts/check-site-upload.sh`) builds the site from
@@ -87,7 +90,8 @@ checked-out commit itself, which would count no migration as new.
   cannot be read, so it needs that line or `-- no-drop-or-rename: <reason>`, as does a
   function, procedure, `DO` or `EXECUTE` body that itself drops, truncates or renames
   one of those; a plain function body, a trigger's `EXECUTE FUNCTION` and
-  `GRANT EXECUTE` pass.
+  `GRANT EXECUTE` pass. This applies to any `DO $$ BEGIN ... END $$;` role guard in
+  `server/drizzle/` ([database](database.md#migrations)).
 
 ## Concept docs
 

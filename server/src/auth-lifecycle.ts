@@ -274,12 +274,11 @@ async function advanceOperation(
         )
       )[0],
     );
-  let op = await read();
-  const note = (next: Operation) => {
-    op = next;
+  const note = (next: Operation): Operation => {
     onProgress?.(next);
+    return next;
   };
-  note(op);
+  let op = note(await read());
   if (op.progress === "complete") return op;
   if (op.progress === "pending") {
     // One transaction: billing reads a deletion as begun from this progress, so
@@ -293,8 +292,8 @@ async function advanceOperation(
         sql`UPDATE milton_app.lifecycle SET progress='refused' WHERE operation_id=${op.operation_id}::uuid AND progress='pending'`,
       );
     });
-    note({ ...op, progress: "refused" });
-    note(await read());
+    op = note({ ...op, progress: "refused" });
+    op = note(await read());
   }
   if (op.kind === "delete") {
     // The billing store's calls, inside this phase's transaction.
@@ -325,7 +324,7 @@ async function advanceOperation(
         stripeEnded = true;
       }),
     );
-    if (stripeEnded) note({ ...op, progress: "stripe-ended" });
+    if (stripeEnded) op = note({ ...op, progress: "stripe-ended" });
     let writingErased = false;
     await database(config).withConnection((connection) =>
       connection.transaction(async (tx) => {
@@ -357,8 +356,8 @@ async function advanceOperation(
         writingErased = true;
       }),
     );
-    if (writingErased) note({ ...op, progress: "writing-erased" });
-    note(await read());
+    if (writingErased) op = note({ ...op, progress: "writing-erased" });
+    op = note(await read());
     if (op.progress !== "writing-erased" && op.progress !== "complete")
       throw unavailable();
   }
@@ -373,7 +372,7 @@ async function advanceOperation(
         await database(config).query(
           sql`UPDATE milton_app.lifecycle SET progress='complete' WHERE operation_id=${op.operation_id}::uuid`,
         );
-        note({ ...op, progress: "complete" });
+        op = note({ ...op, progress: "complete" });
         break;
       }
       if (!["refused", "tokens-cleaned"].includes(result ?? ""))

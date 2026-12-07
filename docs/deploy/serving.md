@@ -10,19 +10,24 @@ covers:
 
 Rewritten in place by the release coordinator at every release, never appended to; the
 release's record goes in [history](../history.md). How to release and roll back:
-[releases](releases.md). As of 2026-12-07 22:17Z (after the release of main at `e83974a`,
-#235, #236 and #237).
+[releases](releases.md). As of 2026-12-07 23:54Z (after the release of main at `87e06b8`,
+#239, #240, #241, #242 and #243).
 
 ## Services
 
-- **App, MCP, admission, daily check:** `milton-app-wave2-e83974a`,
-  `milton-mcp-wave2-e83974a`, `milton-admit-00030-7gd` and job `milton-e2e-daily`, all on
-  image `sha256:35446ffd4a98f913d5f20797e724a94449e016002736a0fa9e907a01160993ca` (main at
-  `e83974a`: #235 pruning dead `limits_json` reads & obsolete scripts, #236 unifying
-  server/auth runtime plumbing into `@milton/runtime` with HTTP/1 timeouts on server and
-  stricter TLS URL validation, and #237 per-call `call.gated` trial notice state; no schema
-  step and no MCP tool, argument or receipt change; amd64 manifest, which Cloud Run shows,
-  `sha256:983aeeb8…`; Node v26.14.0). Rollback, code only, all four together:
+- **App, MCP, admission, daily check:** `milton-app-wave3-87e06b8`,
+  `milton-mcp-wave3-87e06b8`, `milton-admit-00031-qp2` and job `milton-e2e-daily`, all on
+  image `sha256:591affb9253b30b64b619fcae72e7c78665189bf91454ca5c54646a3ff16f599` (main at
+  `87e06b8`: #243 standalone Hono `browserApp` + strict `route()` + zero runtime import
+  cycles + `memo-pages`/`billing` splits, #241 `mcp.ts` transport decomposition + 2×
+  `safeParse`, #242 shared fresh-schema bootstrap manifest, #240 Wave 2D test/integration
+  splits, and #239 `TryItBox.astro` site simplification; no schema step and no MCP tool,
+  argument, receipt or served-text change; amd64 manifest, which Cloud Run shows,
+  `sha256:f953ae5a…`; Node v26.14.0). Rollback, code only, all four together:
+  `milton-app-wave2-e83974a`, `milton-mcp-wave2-e83974a`, `milton-admit-00030-7gd` and the
+  job to image
+  `sha256:35446ffd4a98f913d5f20797e724a94449e016002736a0fa9e907a01160993ca` (main at
+  `e83974a`), with no schema step, and it can run apart from auth's. Below that,
   `milton-app-tier1-d69a991`, `milton-mcp-tier1-d69a991`, `milton-admit-00029-d5j` and the
   job to image
   `sha256:133193dfdc973a2ab268dbfeb1b41d6deaaeb9de73ecf9c7f05b71d68e54e2ed` (main at
@@ -99,13 +104,14 @@ release's record goes in [history](../history.md). How to release and roll back:
   `sha256:35ffb003f6a5918ced32bffd039fad9ff9315e108aa98b84c243d601efe2afbd` (#121), with no
   schema step. Below that, `milton-auth-00021-2gc` and image
   `sha256:d394050c2687a6872655b6075d1e3de9f4c2defe4a05353721dd0ea31ec0a832` (#102).
-- **Site:** Vercel production deployment of main at `e83974a` (#235, #236 and #237 changed
-  no site file; #228's site and docs changes were published 2026-12-05 01:55Z, when Peter
-  merged it). Rollback: Vercel's previous production deployment, which stops automatic
-  publishing until undone ([releases](releases.md#rollback)).
+- **Site:** Vercel production deployment of main at `87e06b8` (#239 simplified
+  `TryItBox.astro` to one shared `.requests` picker and unified homepage analytics in
+  `index.astro`, published 2026-12-07 23:04Z; #240–#243 changed no site file). Rollback:
+  Vercel's previous production deployment, which stops automatic publishing until undone
+  ([releases](releases.md#rollback)).
 - **Secrets:** app `milton-app-env` 4 / `milton-app-key` 2, MCP `milton-mcp-env` 4 /
   `milton-mcp-key` 2 and auth `milton-auth-env` 2 / `milton-auth-key` 1, unchanged across
-  the release of `e83974a`; the app and MCP services still mount a volume for env version 3
+  the release of `87e06b8`; the app and MCP services still mount a volume for env version 3
   beside 4. Admission `milton-admit-env` 2 / `milton-admit-key` 2 (admit.service.json);
   `milton-e2e-daily` `milton-e2e-account` 1; `milton-auth-maint` `milton-auth-owner-url` 1.
 - **Schedules and settings:** `milton-e2e-daily` at `7 2,14 * * *` UTC; `milton-auth-maint`
@@ -169,7 +175,7 @@ release's record goes in [history](../history.md). How to release and roll back:
 - Whether a Checkout session opened before a deletion can still complete (#71; Peter's
   sandbox test, with the billing test).
 - The mail pause metric's `seconds>900` comparison, until the first throttle.
-- A real sign-in, consent Allow and save from each client on the `e83974a` services (the
+- A real sign-in, consent Allow and save from each client on the `87e06b8` services (the
   daily check covers its own sign-in, key, save, read and forget).
 - Whether clients' authorize requests still ask for `milton:read milton:write` (#217).
 - A client on protocol revision 2026-07-28 showing a refusal's text (#219).
@@ -186,7 +192,7 @@ release's record goes in [history](../history.md). How to release and roll back:
   `/assistants` and `/account/delete`, and the way back after signing in (tests and the
   integration suites cover them).
 - The signed-in `/security` page's header and Connected AIs links (#229).
-- A Google or GitHub sign-in round trip on the `e83974a` revisions (the daily check signs in
+- A Google or GitHub sign-in round trip on the `87e06b8` revisions (the daily check signs in
   with email and password).
 - The unexplained hop in Peter's sign-in loop of 2026-12-05 (auth served two extra 302s and
   one 303 before a bare `/login`); #229 fixed the three traps confirmed, not that hop.

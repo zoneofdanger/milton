@@ -23,6 +23,76 @@ Earlier records are in git history: the last runbook holding them is at commit 4
 (`git show 492b96a:server/deploy/README.md`), and the runbook's later versions are in
 `git log -p server/deploy/README.md` until 2026-11-10, when this file began.
 
+## 2026-12-07: Wave 3 server Hono router, zero-cycle splits, MCP transport & site cleanup (PRs #239–#243)
+
+- **#239, #240, #241, #242 and #243 (Peter's "go" on the Wave 3 CTO decision brief on
+  2026-12-07 PST in the Antigravity session, plus Wave 2D #240 landing just ahead of Wave
+  3A–3C; each PR built by a dedicated builder subagent and reviewed independently with PASS
+  verdicts plus dual-pass `gemini-4-carbon-high` spec review), `2c07770c` -> `6b0eb0ed`
+  (#239), `61504953` -> `5b48e452` (#240), `8fa89500` -> `c67f42e6` (#241), `dfec5cd3` ->
+  `ac6d53e0` (#242), `9d9b67fa` -> `87e06b8e` (#243):** Wave 3 server routing & module
+  boundary cleanup, MCP transport decomposition, shared fresh-schema manifest, Wave 2D test
+  modularization, and `TryItBox.astro` simplification. No schema step; no auth runtime
+  change (`milton-auth` and its jobs stay on `e83974a`); no new setting or secret; no MCP
+  tool, argument, receipt or served-text change.
+  - **#239 (PR 3D — site):** Hoisted `.requests` once into `.folder` in `TryItBox.astro`
+    (verified 0.00 px desktop/360 px layout delta + no-JS 3×3 fallback), trimmed dead
+    `Side` TypeScript fields, and consolidated `"Try-it pick"` + `"Try-it CTA"` analytics
+    into one `<script>` in `apps/site/src/pages/index.astro`. Published automatically by
+    Vercel on merge (`23:04Z`).
+  - **#240 (PR 2D — tests & integration only):** Split the 4 unit-test monoliths (exact
+    299 tests / 27,803 `expect()` parity) and both PG 18 integration monoliths (`6,971 ->
+105` LOC server, `5,685 -> 99` LOC auth) with source-mapped stacks, instant `--list`,
+    safe `--filter` (exit 1 on 0 matches), and mandatory secret-redacted `AssertionError`
+    diagnostics.
+  - **#241 (PR 3B — `mcp.ts`):** Extracted `serializeTransport`, `interceptToolCall`, and
+    `attachMiltonTransport` into `server/src/mcp-transport.ts` (`mcp.ts` `542 -> 110` LOC),
+    added O(N) cycle-safe `hasBidiControl` pre-check in `bidiFields` + single `safeParse`
+    in `compiled.ts` (cutting valid `create_memo` parses from 4–5× to 2×).
+  - **#242 (PR 3C — tests & docs only):** Shared the pure 5-phase fresh-schema bootstrap
+    manifest (`server/test/fresh-schema.ts`) across `deletion-inventory.test.ts` and
+    `server/scripts/integration/context.ts`, documented the PL/pgSQL PGlite role-guard
+    pattern and rollback-safe Deferred Schema Cleanup checklist; all 61 locked migrations
+    untouched.
+  - **#243 (PR 3A — server Hono & splits):** Replaced 5-layer manual browser dispatch and 7
+    duplicate 405 handlers with standalone Hono `browserApp` + strict `route()`
+    (`server/src/route.ts`, immune to Hono's `HEAD->GET` rewrite and prototype keys,
+    `finalizeBrowserResponse` cloning headers with `cookies.splice(0)`, preserving 5-tier
+    `onError` precedence and `billing_unavailable` logging, standardizing `GET
+/billing/{checkout,portal}` when billing is off to `405`); broke both runtime import
+    cycles (locked by `server/test/no-cycles.test.ts`); split `memo-pages.tsx` ->
+    `memo-pages.tsx` + `memo-views.tsx` and `billing.tsx` -> `stripe.ts` + `billing.ts`
+    (reusing `ctx.account(user)` and deduplicating `currentSubscription`).
+  - **Order:** ordinary server-only order, from 23:42:38Z to 23:43:30Z (`milton-auth` and
+    its jobs untouched on `e83974a`). Server image
+    `sha256:591affb9253b30b64b619fcae72e7c78665189bf91454ca5c54646a3ff16f599` (amd64
+    `sha256:f953ae5a…`; Node v26.14.0, user `node`), built from a clean checkout of
+    `87e06b8e`: admit `milton-admit-00031-qp2` at 23:42:56Z; app
+    `milton-app-wave3-87e06b8` traffic at 23:43:12Z; MCP `milton-mcp-wave3-87e06b8` at
+    23:43:26Z; `milton-e2e-daily` at 23:43:30Z (no execution active), settings and
+    `minScale=1` unchanged. Manual E2E run `milton-e2e-daily-l2nk6` passed against live
+    Wave 3 services (`23:43:35Z`–`23:43:47Z`).
+  - **Live:** app `/health` and `/` 200, `HEAD /login` 405, `HEAD /tps-report` 405, `GET
+/billing/checkout` 405, `GET /tps/memo/not-a-uuid` 403, `GET /assistants` 403, forms
+    probe PASS (403); MCP `/health` 200, unauthenticated `POST /mcp` 401, `GET /mcp/` 404;
+    admit unauthenticated `POST /internal/auth/admit` 403; `https://www.meetmilton.com/`
+    200 with 1 `.requests` picker in live HTML (#239 verified live).
+  - **Gate** at 23:54:30Z: clean, exit 0 with no alert open or opened since 23:42:35Z. No
+    log line at ERROR or above and no 5xx from any service or job since 23:42:35Z; no
+    request reached an older `milton-app`, `milton-mcp` or `milton-admit` revision after
+    23:43:45Z. Warnings were only the release's own probes and the daily check's expected
+    405s on MCP.
+  - **Checks:** PRs #239–#243 all passed CI (25/25 checks total) before merge; merged
+    `main` (`87e06b8e`) passed local `check-types`, `bun test` (`304 pass, 0 fail`),
+    `format:check`, `agent-docs check`, and `check-migrations.ts`; `main` CI (`checks`,
+    `integration`, `images`) and Vercel green on `87e06b8e`.
+  - **Not observed:** real browser/client OAuth sign-in, consent and save on `87e06b8`.
+    Everything earlier releases left unobserved still stands.
+  - **Rollback:** code only, app and MCP to `milton-*-wave2-e83974a`, admit to
+    `milton-admit-00030-7gd` and `milton-e2e-daily` to image `sha256:35446ffd…`; site to
+    Vercel's previous production deployment; no schema step, and `milton-auth` needs no
+    change.
+
 ## 2026-12-07: Wave 2 prune, `@milton/runtime` unification and per-call trial state (PRs #235, #236, #237)
 
 - **#235, #236 and #237 (Peter's "go" on the Wave 2 CTO decision brief on 2026-12-07 PST in

@@ -28,14 +28,17 @@ import {
   resolveIdentityAccount,
   tenantStore,
   type AssistantAuth,
+  type TrialStatus,
   type VerifiedStoreAuth,
 } from "../src/store";
 import {
   fixtureStore,
   lookupFixtureAssistant,
+  memoSave,
   read,
   seedUsers,
   storeForCurrentRequest,
+  vendorIntent,
 } from "./store-fixtures";
 import { localStore } from "./local-store";
 import { appSchema } from "./auth-fixtures";
@@ -3700,5 +3703,274 @@ test("rollout-boundary refusal maps non-StoreError lookup throws to store_unavai
     logged.mockRestore();
     await client.close();
     await server.close();
+  }
+});
+
+test("overlapping calls on one TenantStore keep each call's trial gate status isolated", async () => {
+  const local = await localStore();
+  const dialect = new PgDialect();
+  const releases: Array<() => void> = [];
+  try {
+    await appSchema(local.pg);
+    await local.db.query(sql`UPDATE store_config SET trials_enabled=true`);
+    const identity = { provider: issuer, subject: "overlap-notice-fixture" };
+    await resolveIdentityAccount(local.env, identity);
+    const auth = await lookupFixtureAssistant(local.env, identity);
+    await local.db.query(
+      sql`UPDATE trial_accounts SET subscription_status='trialing', trial_end=clock_timestamp()+interval '30 days' WHERE user_id=${auth.userId}`,
+    );
+
+    let claimQueries = 0;
+    const pauses: Array<{ reached: () => void; release: Promise<void> }> = [];
+    const armReportPause = () => {
+      let reached!: () => void;
+      let release!: () => void;
+      const reachedPromise = new Promise<void>((r) => (reached = r));
+      const releasePromise = new Promise<void>((r) => (release = r));
+      releases.push(release);
+      pauses.push({ reached, release: releasePromise });
+      return { reached: reachedPromise, release };
+    };
+    const watch = (session: StoreSession): StoreSession => ({
+      async query<Row extends Record<string, unknown>>(statement: SQL) {
+        const text = dialect.sqlToQuery(statement).sql;
+        if (/UPDATE trial_accounts\b/.test(text)) claimQueries++;
+        if (/FROM memo_kinds\b/.test(text) && pauses.length) {
+          const next = pauses.shift()!;
+          next.reached();
+          await next.release;
+        }
+        return session.query<Row>(statement);
+      },
+    });
+    const db: StoreDatabase = {
+      ...watch(local.db),
+      transaction: (work) => local.db.transaction((tx) => work(watch(tx))),
+      withConnection: (work) => work(db),
+    };
+
+    const store = tenantStore({ storeDatabase: db, appOrigin: origin }, auth, {
+      issuer,
+      clientId: "overlap-client",
+    });
+    const seenGated: Array<TrialStatus | undefined> = [];
+    const tools = mcpTools.createStoreMemoTools({
+      ...store,
+      trialNotice: (gated) => {
+        seenGated.push(gated);
+        return store.trialNotice!(gated);
+      },
+    });
+
+    // Seed one saved memo so resending it replays without reaching the trial gate.
+    const savedInput = memoSave();
+    const initial = read(await tools.create_memo(savedInput));
+    expect(initial.status).toBe("saved");
+    expect(initial.notice).toBeUndefined();
+    expect(seenGated).toHaveLength(1);
+    expect(seenGated[0]?.reminder_stage).toBe(0);
+
+    // 1. Start a get_report call gated at reminder_stage 0 and pause it after
+    // its gate, before it calls trialNotice.
+    seenGated.length = 0;
+    const gatedZero = armReportPause();
+    const reportPending = tools.get_report({ intent: vendorIntent });
+    await gatedZero.reached;
+
+    // A trial reminder becomes due while the gated call is still in flight.
+    await local.db.query(
+      sql`UPDATE trial_accounts SET trial_end=clock_timestamp()+interval '6 days', notice_stage=0 WHERE user_id=${auth.userId}`,
+    );
+    claimQueries = 0;
+
+    // Overlapping replayed save skips the gate (call.gated is undefined) and
+    // must still claim and return the due notice — never suppressed by the
+    // in-flight reminder_stage 0 call.
+    const replayed = read(await tools.create_memo(savedInput));
+    expect(replayed.status).toBe("saved");
+    expect(replayed.replayed).toEqual(expect.any(String));
+    expect(replayed.notice?.code).toBe("trial_ending_7_days");
+    expect(claimQueries).toBe(1);
+    expect(seenGated).toEqual([undefined]);
+
+    // Reset notice_stage so a claim would succeed if attempted, then release
+    // the gated reminder_stage 0 call: the completed replay must not have
+    // cleared its reminder_stage 0 or caused it to claim a notice.
+    await local.db.query(
+      sql`UPDATE trial_accounts SET notice_stage=0 WHERE user_id=${auth.userId}`,
+    );
+    claimQueries = 0;
+    seenGated.length = 0;
+    gatedZero.release();
+    const report = read(await reportPending);
+    expect(report.notice).toBeUndefined();
+    expect(claimQueries).toBe(0);
+    expect(seenGated).toHaveLength(1);
+    expect(seenGated[0]?.reminder_stage).toBe(0);
+
+    // 2. Reverse overlap: a call gated at reminder_stage 1 overlaps a call
+    // gated at reminder_stage 0 on the same TenantStore; neither clobbers the
+    // other's notice behavior.
+    const gatedOne = armReportPause();
+    const duePending = tools.get_report({ intent: vendorIntent });
+    await gatedOne.reached;
+
+    await local.db.query(
+      sql`UPDATE trial_accounts SET trial_end=clock_timestamp()+interval '30 days' WHERE user_id=${auth.userId}`,
+    );
+    const laterZero = armReportPause();
+    const quietPending = tools.get_report({ intent: vendorIntent });
+    await laterZero.reached;
+
+    await local.db.query(
+      sql`UPDATE trial_accounts SET trial_end=clock_timestamp()+interval '6 days', notice_stage=0 WHERE user_id=${auth.userId}`,
+    );
+    claimQueries = 0;
+    seenGated.length = 0;
+    gatedOne.release();
+    const dueReport = read(await duePending);
+    expect(dueReport.notice?.code).toBe("trial_ending_7_days");
+    expect(claimQueries).toBe(1);
+    expect(seenGated).toHaveLength(1);
+    expect(seenGated[0]?.reminder_stage).toBe(1);
+
+    await local.db.query(
+      sql`UPDATE trial_accounts SET notice_stage=0 WHERE user_id=${auth.userId}`,
+    );
+    claimQueries = 0;
+    seenGated.length = 0;
+    laterZero.release();
+    const quietReport = read(await quietPending);
+    expect(quietReport.notice).toBeUndefined();
+    expect(claimQueries).toBe(0);
+    expect(seenGated).toHaveLength(1);
+    expect(seenGated[0]?.reminder_stage).toBe(0);
+  } finally {
+    for (const release of releases) release();
+    await local.dispose();
+  }
+});
+
+test("sequential post-gate failure or conflict does not suppress trialNotice on a subsequent replayed save", async () => {
+  const local = await localStore();
+  const dialect = new PgDialect();
+  const logged = spyOn(console, "error").mockImplementation(() => {});
+  try {
+    await appSchema(local.pg);
+    await local.db.query(sql`UPDATE store_config SET trials_enabled=true`);
+    const identity = { provider: issuer, subject: "seq-fail-notice-fixture" };
+    await resolveIdentityAccount(local.env, identity);
+    const auth = await lookupFixtureAssistant(local.env, identity);
+    await local.db.query(
+      sql`UPDATE trial_accounts SET subscription_status='trialing', trial_end=clock_timestamp()+interval '30 days' WHERE user_id=${auth.userId}`,
+    );
+
+    let failNextReportRead = false;
+    const watch = (session: StoreSession): StoreSession => ({
+      async query<Row extends Record<string, unknown>>(statement: SQL) {
+        const text = dialect.sqlToQuery(statement).sql;
+        if (failNextReportRead && /FROM memo_kinds\b/.test(text)) {
+          failNextReportRead = false;
+          throw new Error("simulated post-gate read error");
+        }
+        return session.query<Row>(statement);
+      },
+    });
+    const db: StoreDatabase = {
+      ...watch(local.db),
+      transaction: (work) => local.db.transaction((tx) => work(watch(tx))),
+      withConnection: (work) => work(db),
+    };
+
+    const store = tenantStore({ storeDatabase: db, appOrigin: origin }, auth, {
+      issuer,
+      clientId: "seq-fail-client",
+    });
+    const seenGated: Array<TrialStatus | undefined> = [];
+    let forceNextSaveConflict = false;
+    const tools = mcpTools.createStoreMemoTools({
+      ...store,
+      trialNotice: (gated) => {
+        seenGated.push(gated);
+        return store.trialNotice!(gated);
+      },
+      saveMemo: async (input, call) => {
+        const outcome = await store.saveMemo(input, call);
+        if (forceNextSaveConflict) {
+          forceNextSaveConflict = false;
+          return { ...outcome, status: "conflict" };
+        }
+        return outcome;
+      },
+    });
+
+    // Seed one saved memo so resending it replays without reaching the gate.
+    const savedInput = memoSave();
+    expect(read(await tools.create_memo(savedInput)).status).toBe("saved");
+
+    // 1. Real post-gate failed save (passes gate at reminder_stage 0, then
+    // fails inside SAVEPOINT apply with invalid_kind so trialNotice is skipped).
+    seenGated.length = 0;
+    const failed = await tools.create_memo(
+      memoSave({ kind_id: "missing-kind" }),
+    );
+    expect(failed.isError).toBe(true);
+    expect(read(failed).status).toBe("failed");
+    expect(seenGated).toEqual([]);
+
+    await local.db.query(
+      sql`UPDATE trial_accounts SET trial_end=clock_timestamp()+interval '6 days', notice_stage=0 WHERE user_id=${auth.userId}`,
+    );
+    const replayAfterFailed = read(await tools.create_memo(savedInput));
+    expect(replayAfterFailed.status).toBe("saved");
+    expect(replayAfterFailed.replayed).toEqual(expect.any(String));
+    expect(replayAfterFailed.notice?.code).toBe("trial_ending_7_days");
+    expect(seenGated).toEqual([undefined]);
+
+    // 2. Post-gate conflict outcome (passes gate at reminder_stage 0, returns
+    // status "conflict" so trialNotice is skipped).
+    await local.db.query(
+      sql`UPDATE trial_accounts SET trial_end=clock_timestamp()+interval '30 days', notice_stage=0 WHERE user_id=${auth.userId}`,
+    );
+    seenGated.length = 0;
+    forceNextSaveConflict = true;
+    const conflict = await tools.create_memo(
+      memoSave({ kind_id: "missing-kind" }),
+    );
+    expect(conflict.isError).toBe(true);
+    expect(read(conflict).status).toBe("conflict");
+    expect(seenGated).toEqual([]);
+
+    await local.db.query(
+      sql`UPDATE trial_accounts SET trial_end=clock_timestamp()+interval '6 days', notice_stage=0 WHERE user_id=${auth.userId}`,
+    );
+    const replayAfterConflict = read(await tools.create_memo(savedInput));
+    expect(replayAfterConflict.status).toBe("saved");
+    expect(replayAfterConflict.replayed).toEqual(expect.any(String));
+    expect(replayAfterConflict.notice?.code).toBe("trial_ending_7_days");
+    expect(seenGated).toEqual([undefined]);
+
+    // 3. Post-gate thrown error on get_report (passes gate at reminder_stage 0,
+    // then throws before withNotice).
+    await local.db.query(
+      sql`UPDATE trial_accounts SET trial_end=clock_timestamp()+interval '30 days', notice_stage=0 WHERE user_id=${auth.userId}`,
+    );
+    seenGated.length = 0;
+    failNextReportRead = true;
+    const errored = await tools.get_report({ intent: vendorIntent });
+    expect(errored.isError).toBe(true);
+    expect(seenGated).toEqual([]);
+
+    await local.db.query(
+      sql`UPDATE trial_accounts SET trial_end=clock_timestamp()+interval '6 days', notice_stage=0 WHERE user_id=${auth.userId}`,
+    );
+    const replayAfterError = read(await tools.create_memo(savedInput));
+    expect(replayAfterError.status).toBe("saved");
+    expect(replayAfterError.replayed).toEqual(expect.any(String));
+    expect(replayAfterError.notice?.code).toBe("trial_ending_7_days");
+    expect(seenGated).toEqual([undefined]);
+  } finally {
+    logged.mockRestore();
+    await local.dispose();
   }
 });

@@ -234,20 +234,32 @@ export async function runSave(
       // Account gates answer without a receipt, so the same request can
       // succeed once the gate opens.
       const status = await assertTrialAccess(tx, userId);
+      const tooLarge = utf8Bytes(JSON.stringify(input)) > MAX_REQUEST_BYTES;
+      const prepared =
+        !tooLarge && input.memo
+          ? await prepareMemo(tx, userId, input.memo)
+          : undefined;
       // Code's list of what changed from a kept first draft, bounded by
       // changeList's own limits: only once the gate admits the save, never for
-      // a replay or a paused account, and still under the account lock. It
-      // runs before the call is admitted, and its throw is rethrown as thrown
+      // a replay, a paused account, an oversized request or a refused replace,
+      // and still under the account lock. It runs at most once on the resolved
+      // memo before the call is admitted, and its throw is rethrown as thrown
       // after the rollback, so a failing diff admits nothing, records no usage
       // and answers as it did when it ran before any database work.
       let evidence: Evidence | undefined;
-      try {
-        evidence =
-          input.memo?.first_draft !== undefined
-            ? evidenceFor(input.memo.first_draft, input.memo.final)
-            : undefined;
-      } catch (error) {
-        throw new DiffFailure(error);
+      if (
+        prepared &&
+        !("refusal" in prepared) &&
+        prepared.memo.first_draft !== undefined
+      ) {
+        try {
+          evidence = evidenceFor(
+            prepared.memo.first_draft,
+            prepared.memo.final,
+          );
+        } catch (error) {
+          throw new DiffFailure(error);
+        }
       }
       gated?.(status);
       // Admitted here, after replay and every gate: a save that records an
@@ -257,7 +269,7 @@ export async function runSave(
       // foreign-key check.
       admit?.();
       const decide = async (): Promise<SaveOutcome> => {
-        if (utf8Bytes(JSON.stringify(input)) > MAX_REQUEST_BYTES)
+        if (tooLarge)
           return result("failed", {
             error: "request_too_large",
             message: "The save request is too large. Nothing was changed.",
@@ -269,8 +281,11 @@ export async function runSave(
         // so the same request can succeed on retry.
         await tx.query(sql`SAVEPOINT apply`);
         try {
-          const save = { tx, userId, actor, input, evidence, result };
-          if (input.memo) return await saveMemo(save, input.memo);
+          const save = { tx, userId, actor, input, result };
+          if (prepared) {
+            if ("refusal" in prepared) throw prepared.refusal;
+            return await saveMemo(save, { ...prepared, evidence });
+          }
           if (input.forget_memos) return await forgetMemos(save);
           return await correctContext(save, input.memo_context!);
         } catch (error) {
@@ -314,7 +329,6 @@ type Save = {
   userId: string;
   actor: Actor;
   input: SaveMemoInput;
-  evidence: Evidence | undefined;
   result: (
     status: SaveOutcome["status"],
     rest?: Partial<SaveOutcome>,
@@ -358,6 +372,17 @@ async function resolveKind(
  * label is the memo's kind, or its medium when it has none. */
 export const receiptLine = (label: string) => `Kept memo: ${label}.`;
 
+type TargetMemo = {
+  id: string;
+  final: string;
+  first_draft: string | null;
+  first_draft_state: "kept" | "missing" | "none";
+  mode: "draft" | "edit" | null;
+  at: string;
+};
+type PreparedMemo =
+  { refusal: StoreError } | { target: TargetMemo | undefined; memo: MemoInput };
+
 /** The memo a replace names, when this save may replace it: any of the
  * account's memos, whichever of its AI connections saved it (Peter,
  * 2026-11-17). A kept first draft is never contradicted or dropped: the save
@@ -372,35 +397,34 @@ async function replaceTarget(
   userId: string,
   memo: MemoInput,
   replaces: string,
-) {
-  const [old] = await tx.query<{
-    id: string;
-    final: string;
-    first_draft: string | null;
-    first_draft_state: "kept" | "missing" | "none";
-    mode: "draft" | "edit" | null;
-    at: string;
-  }>(sql`SELECT id,final,first_draft,first_draft_state,mode,
+): Promise<{ target: TargetMemo } | { refusal: StoreError }> {
+  const [old] = await tx.query<TargetMemo>(
+    sql`SELECT id,final,first_draft,first_draft_state,mode,
       to_char(created_at AT TIME ZONE 'UTC','YYYY-MM-DD"T"HH24:MI:SS.US"Z"') AS at
-    FROM memos WHERE user_id=${userId} AND id=${replaces}`);
+    FROM memos WHERE user_id=${userId} AND id=${replaces}`,
+  );
   if (!old)
-    throw new StoreError(
-      "replace_unknown",
-      "replaces names no memo on file; it may have been forgotten. Nothing was saved.",
-      404,
-    );
+    return {
+      refusal: new StoreError(
+        "replace_unknown",
+        "replaces names no memo on file; it may have been forgotten. Nothing was saved.",
+        404,
+      ),
+    };
   if (
     old.first_draft_state === "kept" &&
     (memo.first_draft === undefined
       ? !memo.first_draft_missing
       : memo.first_draft !== old.first_draft)
   )
-    throw new StoreError(
-      "replace_first_draft",
-      "That memo keeps its first draft: send the same first_draft, or first_draft_missing. Nothing was saved.",
-      409,
-    );
-  return old;
+    return {
+      refusal: new StoreError(
+        "replace_first_draft",
+        "That memo keeps its first draft: send the same first_draft, or first_draft_missing. Nothing was saved.",
+        409,
+      ),
+    };
+  return { target: old };
 }
 
 /** The memo an edit's starting text names (docs/saves.md, "Starting text"):
@@ -414,74 +438,82 @@ async function startingTarget(
   userId: string,
   startedFrom: string,
 ) {
-  const found = await tx.query<{
-    id: string;
-    final: string;
-    first_draft: string | null;
-    first_draft_state: "kept" | "missing" | "none";
-    mode: "draft" | "edit" | null;
-    at: string;
-  }>(sql`SELECT id,final,first_draft,first_draft_state,mode,
+  const found = await tx.query<TargetMemo>(
+    sql`SELECT id,final,first_draft,first_draft_state,mode,
       to_char(created_at AT TIME ZONE 'UTC','YYYY-MM-DD"T"HH24:MI:SS.US"Z"') AS at
-    FROM memos WHERE user_id=${userId} AND final=${startedFrom} LIMIT 2`);
+    FROM memos WHERE user_id=${userId} AND final=${startedFrom} LIMIT 2`,
+  );
   return found.length === 1 ? found[0] : undefined;
 }
 
-async function saveMemo(save: Save, sent: MemoInput): Promise<SaveOutcome> {
-  const { tx, userId, actor, input, result } = save;
+/** Resolves any replaces or started_from target under the already-held account
+ * lock so evidenceFor runs at most once on the resolved memo before admission.
+ * A replace refusal is returned (not thrown) so it is deferred until inside
+ * SAVEPOINT apply and recorded in the receipt as today. */
+async function prepareMemo(
+  tx: StoreSession,
+  userId: string,
+  sent: MemoInput,
+): Promise<PreparedMemo> {
+  if (sent.replaces !== undefined) {
+    // A replace corrects a memo and adds none, so Keep memos, turned off since,
+    // doesn't stop it unless it would keep a new draft.
+    const found = await replaceTarget(tx, userId, sent, sent.replaces);
+    if ("refusal" in found) return found;
+    const target = found.target;
+    // A replace of a memo with a kept first draft keeps that draft, which the
+    // save resent byte for byte or stood in for with first_draft_missing, and
+    // the mode that describes it (Peter, 2026-11-18): the save's own mode is
+    // set aside, so an edit can't relabel a drafted memo "your words". The
+    // memo, its changes and tier are worked out as if that draft and mode were
+    // sent. Any other replace is saved exactly as sent. The input is hashed
+    // and replayed as sent.
+    const memo: MemoInput =
+      target.first_draft_state === "kept"
+        ? {
+            ...sent,
+            first_draft: target.first_draft!,
+            first_draft_missing: undefined,
+            mode: target.mode ?? undefined,
+          }
+        : sent;
+    return { target, memo };
+  }
   // An edit that names its starting text updates the one memo holding it;
   // checkMemo already refused it beside replaces or on a draft.
   const started =
     sent.started_from !== undefined
       ? await startingTarget(tx, userId, sent.started_from)
       : undefined;
-  // A replace corrects a memo this AI saved and adds none, so Keep memos,
-  // turned off since, doesn't stop it unless it would keep a new draft.
-  const target =
-    sent.replaces !== undefined
-      ? await replaceTarget(tx, userId, sent, sent.replaces)
-      : started;
-  // A replace of a memo with a kept first draft keeps that draft, which the
-  // save resent byte for byte or stood in for with first_draft_missing, and
-  // the mode that describes it (Peter, 2026-11-18): the save's own mode is
-  // set aside, so an edit can't relabel a drafted memo "your words". The
-  // memo, its changes and tier are worked out as if that draft and mode were
-  // sent. Any other replace is saved exactly as sent. The input is hashed
-  // and replayed as sent.
-  const kept =
-    !started && target?.first_draft_state === "kept" ? target : undefined;
-  const stored =
-    kept && sent.first_draft === undefined ? kept.first_draft! : undefined;
+  if (!started) return { target: undefined, memo: sent };
   // A matched edit changes only the memo's words, context, kind and request:
   // its first draft, first-draft state and mode stay, and the save's own
   // first draft, mode and the changes from them are set aside, so a drafted
   // memo never becomes "your words" by being edited. A request is kept only
   // on a drafted memo.
-  const memo: MemoInput = started
-    ? {
-        ...sent,
-        first_draft: started.first_draft ?? undefined,
-        first_draft_missing:
-          started.first_draft_state === "missing" ? true : undefined,
-        mode: started.mode ?? undefined,
-        request:
-          started.first_draft_state === "none" ? undefined : sent.request,
-      }
-    : kept
-      ? {
-          ...sent,
-          first_draft: kept.first_draft!,
-          first_draft_missing: undefined,
-          mode: kept.mode ?? undefined,
-        }
-      : sent;
-  const evidence = started
-    ? started.first_draft !== null
-      ? evidenceFor(started.first_draft, memo.final)
-      : undefined
-    : stored !== undefined
-      ? evidenceFor(stored, memo.final)
-      : save.evidence;
+  return {
+    target: started,
+    memo: {
+      ...sent,
+      first_draft: started.first_draft ?? undefined,
+      first_draft_missing:
+        started.first_draft_state === "missing" ? true : undefined,
+      mode: started.mode ?? undefined,
+      request: started.first_draft_state === "none" ? undefined : sent.request,
+    },
+  };
+}
+
+async function saveMemo(
+  save: Save,
+  resolved: {
+    target: TargetMemo | undefined;
+    memo: MemoInput;
+    evidence: Evidence | undefined;
+  },
+): Promise<SaveOutcome> {
+  const { tx, userId, actor, input, result } = save;
+  const { target, memo, evidence } = resolved;
   const state =
     memo.first_draft !== undefined
       ? "kept"

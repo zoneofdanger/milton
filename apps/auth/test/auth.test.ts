@@ -40,8 +40,32 @@ describe("auth product boundaries", () => {
     expect(validPassword("Kx9 mQ2")).toBe(false);
     expect(validPassword("🔒🌲🔒🌲🔒🌲🔒")).toBe(false);
     expect(validPassword("aaaaaaaa")).toBe(false);
-    for (const common of ["password", "Password1", "12345678", "iloveyou"])
+    for (const common of [
+      "password",
+      "Password1",
+      "12345678",
+      "iloveyou",
+      "sunshine",
+      "football",
+      "welcome1",
+      "password123",
+      "Aaaaaaaa",
+    ])
       expect(validPassword(common)).toBe(false);
+    const list = JSON.parse(
+      readFileSync(
+        fileURLToPath(new URL("../src/common-passwords.json", import.meta.url)),
+        "utf8",
+      ),
+    ) as string[];
+    expect(list).toHaveLength(3377);
+    expect(new Set(list).size).toBe(list.length);
+    expect(list).toEqual([...list].sort());
+    expect(list.every((h) => /^[0-9a-f]{64}$/.test(h))).toBe(true);
+    // Retains 15–128 code-point entries from lines 10,001..100,000 of the pinned list.
+    expect(list).toContain(
+      "5ffed2e1bd56b37e3a974a269a1c26a9af87f6854ca60448473a729256ee040f",
+    );
     expect(validPassword("ｐａｓｓｗｏｒｄ")).toBe(false);
     expect(validPassword("a".repeat(129))).toBe(false);
     expect(validPassword("𝔄".repeat(128))).toBe(false);

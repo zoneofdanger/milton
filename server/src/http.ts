@@ -4,38 +4,53 @@ import { logUnexpected } from "./error-log";
  * database access. */
 export const MAX_REQUEST_BYTES = 262144;
 
+const tooLargeHeaders = {
+  "Cache-Control": "no-store",
+  "Referrer-Policy": "no-referrer",
+};
+
 export async function boundRequest(
   request: Request,
   maximum = MAX_REQUEST_BYTES,
 ): Promise<Request | Response> {
   if (Number(request.headers.get("Content-Length")) > maximum)
-    return Response.json({ error: "request_too_large" }, { status: 413 });
+    return Response.json(
+      { error: "request_too_large" },
+      { status: 413, headers: tooLargeHeaders },
+    );
   if (!request.body) return request;
   const reader = request.body.getReader();
   const chunks: Uint8Array[] = [];
   let length = 0;
-  while (true) {
-    let read: Awaited<ReturnType<typeof reader.read>>;
-    try {
-      read = await reader.read();
-    } catch (error) {
-      // Node ends a request's body stream with ECONNRESET when the client
-      // hangs up, sends framing it cannot parse or runs out of time; under
-      // Node 26 no client fault was seen to end it any other way. That is the
-      // client's mistake: a 400, before any work, never logged. Any other
-      // failure is Milton's own and goes on to be logged.
-      if ((error as { code?: unknown } | null)?.code !== "ECONNRESET")
-        throw error;
-      return new Response(null, { status: 400 });
+  try {
+    while (true) {
+      let read: Awaited<ReturnType<typeof reader.read>>;
+      try {
+        read = await reader.read();
+      } catch (error) {
+        // Node ends a request's body stream with ECONNRESET when the client
+        // hangs up, sends framing it cannot parse or runs out of time; under
+        // Node 26 no client fault was seen to end it any other way. That is the
+        // client's mistake: a 400, before any work, never logged. Any other
+        // failure is Milton's own and goes on to be logged.
+        if ((error as { code?: unknown } | null)?.code !== "ECONNRESET")
+          throw error;
+        return new Response(null, { status: 400 });
+      }
+      const { value, done } = read;
+      if (done) break;
+      length += value.byteLength;
+      if (length > maximum) {
+        await reader.cancel().catch(() => {});
+        return Response.json(
+          { error: "request_too_large" },
+          { status: 413, headers: tooLargeHeaders },
+        );
+      }
+      chunks.push(value);
     }
-    const { value, done } = read;
-    if (done) break;
-    length += value.byteLength;
-    if (length > maximum) {
-      await reader.cancel();
-      return Response.json({ error: "request_too_large" }, { status: 413 });
-    }
-    chunks.push(value);
+  } finally {
+    reader.releaseLock();
   }
   const bytes = new Uint8Array(length);
   let offset = 0;

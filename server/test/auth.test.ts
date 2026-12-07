@@ -3406,14 +3406,27 @@ test("only a body read the client broke off is the client's 400: any other faile
       },
     });
   };
-  // Over the bound, with a cancel that fails: an error inside the size bound.
+  // Over the bound, with a cancel that rejects: still answers 413 cleanly.
   const overWithFailingCancel = () =>
     new ReadableStream<Uint8Array>({
       pull(controller) {
         controller.enqueue(new Uint8Array(200_000));
       },
       cancel() {
-        throw new Error("Fixture");
+        return Promise.reject(new Error("Fixture"));
+      },
+    });
+  // A failure inside the size-bound loop itself (outside reader.read()).
+  const failingSizeBound = () =>
+    new ReadableStream<Uint8Array>({
+      pull(controller) {
+        const bad = new Uint8Array(1);
+        Object.defineProperty(bad, "byteLength", {
+          get() {
+            throw new Error("Fixture");
+          },
+        });
+        controller.enqueue(bad);
       },
     });
   const post = (body: ReadableStream<Uint8Array>) =>
@@ -3439,6 +3452,12 @@ test("only a body read the client broke off is the client's 400: any other faile
       ).status,
     ).toBe(400);
     expect(errors.mock.calls).toEqual([]);
+    // Over the bound with a rejecting cancel still answers 413 with security headers and logs nothing.
+    const overReply = await post(overWithFailingCancel());
+    expect(overReply.status).toBe(413);
+    expect(overReply.headers.get("Cache-Control")).toBe("no-store");
+    expect(overReply.headers.get("Referrer-Policy")).toBe("no-referrer");
+    expect(errors.mock.calls).toEqual([]);
     // Milton's: memory pressure in the read, a bug in the stream code, an
     // error with another code, and a failure inside the bound.
     const own: [ReadableStream<Uint8Array>, object][] = [
@@ -3455,7 +3474,7 @@ test("only a body read the client broke off is the client's 400: any other faile
         ),
         { class: "Error", code: "ERR_INTERNAL_ASSERTION" },
       ],
-      [overWithFailingCancel(), { class: "Error" }],
+      [failingSizeBound(), { class: "Error" }],
     ];
     for (const [body, logged] of own) {
       errors.mockClear();
@@ -3463,6 +3482,67 @@ test("only a body read the client broke off is the client's 400: any other faile
       expect(
         errors.mock.calls.map(([line]) => JSON.parse(String(line))),
       ).toEqual([{ event: "unexpected_error", where: "http", ...logged }]);
+    }
+    // Direct unit checks on boundRequest: both 413 paths set no-store +
+    // no-referrer, release the stream lock, and ignore rejected cancel().
+    const { boundRequest } = await import("../src/http");
+    const byHeader = await boundRequest(
+      new Request(appOrigin + "/logout", {
+        method: "POST",
+        headers: { "Content-Length": "100" },
+        body: "a",
+      }),
+      10,
+    );
+    expect(byHeader).toBeInstanceOf(Response);
+    const headerRes = byHeader as Response;
+    expect(headerRes.status).toBe(413);
+    expect(headerRes.headers.get("Cache-Control")).toBe("no-store");
+    expect(headerRes.headers.get("Referrer-Policy")).toBe("no-referrer");
+    expect(await headerRes.json()).toEqual({ error: "request_too_large" });
+
+    for (const rejectCancel of [false, true]) {
+      const stream = new ReadableStream<Uint8Array>({
+        pull(controller) {
+          controller.enqueue(new Uint8Array(8));
+        },
+        cancel() {
+          if (rejectCancel) return Promise.reject(new Error("cancel failed"));
+        },
+      });
+      const req = new Request(appOrigin + "/logout", {
+        method: "POST",
+        body: stream,
+        duplex: "half",
+      } as RequestInit);
+      const bounded = await boundRequest(req, 10);
+      expect(bounded).toBeInstanceOf(Response);
+      const res = bounded as Response;
+      expect(res.status).toBe(413);
+      expect(res.headers.get("Cache-Control")).toBe("no-store");
+      expect(res.headers.get("Referrer-Policy")).toBe("no-referrer");
+      expect(await res.json()).toEqual({ error: "request_too_large" });
+      expect(req.body!.locked).toBe(false);
+    }
+
+    // Lock is also released on ECONNRESET and on unexpected read throws.
+    for (const err of [
+      Object.assign(new Error("reset"), { code: "ECONNRESET" }),
+      new TypeError("boom"),
+    ]) {
+      const req = new Request(appOrigin + "/logout", {
+        method: "POST",
+        body: failing(err),
+        duplex: "half",
+      } as RequestInit);
+      if ((err as { code?: string }).code === "ECONNRESET") {
+        const res = await boundRequest(req);
+        expect(res).toBeInstanceOf(Response);
+        expect((res as Response).status).toBe(400);
+      } else {
+        await expect(boundRequest(req)).rejects.toBe(err);
+      }
+      expect(req.body!.locked).toBe(false);
     }
   } finally {
     errors.mockRestore();

@@ -1,4 +1,8 @@
 import type { SQL } from "drizzle-orm";
+import {
+  verifiedDatabaseOptions,
+  type VerifiedDatabaseOptions,
+} from "@milton/runtime/database-url";
 import { StoreError } from "./errors";
 import { logUnexpected } from "../error-log";
 import { Pool, type PoolClient } from "pg";
@@ -24,12 +28,11 @@ export const POOL_IDLE_MS = 30_000;
 const pools = new Map<string, Pool>();
 const releasedAt = new WeakMap<PoolClient, number>();
 
-function poolFor(url: string): Pool {
-  let pool = pools.get(url);
+function poolFor(options: VerifiedDatabaseOptions): Pool {
+  let pool = pools.get(options.connectionString);
   if (!pool) {
     pool = new Pool({
-      connectionString: url,
-      ssl: true,
+      ...options,
       // Bounds both a new connection and a wait for a busy pool's next client.
       connectionTimeoutMillis: 5000,
       query_timeout: 20000,
@@ -48,7 +51,7 @@ function poolFor(url: string): Pool {
     // A dropped connection surfaces at its next use, idle or held.
     pool.on("error", () => {});
     pool.on("connect", (client) => client.on("error", () => {}));
-    pools.set(url, pool);
+    pools.set(options.connectionString, pool);
   }
   return pool;
 }
@@ -95,12 +98,12 @@ export function postgresDatabase(
   url: string,
   { now = Date.now }: { now?: () => number } = {},
 ): StoreDatabase {
-  validateDatabaseUrl(url);
+  const options = databaseOptions(url);
   const dialect = new PgDialect();
   const connect = async <T>(work: (db: StoreDatabase) => Promise<T>) => {
     let client: PoolClient;
     try {
-      client = await checkout(poolFor(url), now);
+      client = await checkout(poolFor(options), now);
     } catch (error) {
       throw databaseFailure(error);
     }
@@ -311,27 +314,18 @@ async function keepingCallbackFailures<S, T>(
   }
 }
 
+export function databaseOptions(value: string): VerifiedDatabaseOptions {
+  return verifiedDatabaseOptions(value, {
+    requiredDatabase: "/milton",
+    onInvalid: () => {
+      throw new StoreError(
+        "configuration",
+        "DATABASE_URL must select the milton Postgres database with TLS.",
+      );
+    },
+  });
+}
+
 export function validateDatabaseUrl(value: string): string {
-  try {
-    const url = new URL(value);
-    if (
-      /[\r\n\0]/.test(value) ||
-      !["postgres:", "postgresql:"].includes(url.protocol) ||
-      !url.hostname ||
-      url.searchParams.has("ssl") ||
-      url.searchParams.has("uselibpqcompat") ||
-      url.searchParams.getAll("sslmode").length > 1 ||
-      decodeURIComponent(url.pathname) !== "/milton" ||
-      !["require", "verify-full", "verify-ca"].includes(
-        url.searchParams.get("sslmode") ?? "require",
-      )
-    )
-      throw new Error();
-    return value;
-  } catch {
-    throw new StoreError(
-      "configuration",
-      "DATABASE_URL must select the milton Postgres database with TLS.",
-    );
-  }
+  return databaseOptions(value).connectionString;
 }

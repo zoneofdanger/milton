@@ -2,7 +2,7 @@ import { drizzle } from "drizzle-orm/node-postgres";
 import { migrate } from "drizzle-orm/node-postgres/migrator";
 import { Client } from "pg";
 import { readFile } from "node:fs/promises";
-import { validateDatabaseUrl } from "../src/store/database";
+import { databaseOptions, validateDatabaseUrl } from "../src/store/database";
 import { StoreError } from "../src/store/errors";
 import { localDatabaseUrl } from "./database-config";
 
@@ -33,8 +33,7 @@ export function resultLine(
 
 async function migrateStore(url: string) {
   const client = new Client({
-    connectionString: validateDatabaseUrl(url),
-    ssl: true,
+    ...databaseOptions(url),
     connectionTimeoutMillis: 5000,
     statement_timeout: 20000,
   });

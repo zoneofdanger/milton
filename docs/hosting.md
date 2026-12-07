@@ -24,6 +24,7 @@ covers:
   - server/deploy/*.yaml
   - server/deploy/monitoring/**
   - packages/forwarded-client/**
+  - packages/runtime/**
   - packages/theme/assets.ts
   - server/src/billing.tsx
   - server/package.json
@@ -47,7 +48,9 @@ are in [server/README.md](../server/README.md).
 | `auth.meetmilton.com`                  | Self-hosted Better Auth (`apps/auth`), Cloud Run `milton-auth`   |
 | none (`run.app`, invoker-only)         | Auth's admission calls, Cloud Run `milton-admit`, no balancer    |
 
-- Bun installs, builds and tests; Node 26 LTS runs deployed server code.
+- Bun installs, builds and tests; Node 26 LTS runs deployed server code, with both
+  `server/Dockerfile` and `apps/auth/Dockerfile` pinned to the same Node 26.14.0 runtime
+  image digest.
 - Neon PostgreSQL is the source of truth ([database](database.md)).
 - Sign-in has been the self-hosted auth service since 2026-11-07. It has its own host,
   issuer and runtime role; exact verified issuer and subject map to retained internal
@@ -77,18 +80,22 @@ are in [server/README.md](../server/README.md).
   `X-Serverless-Authorization`, and the admission bearer stays the second check. It
   reads only `AUTH_ISSUER`, `DATABASE_URL`, `AUTH_ADMISSION_SECRET`,
   `MILTON_TRIAL_FINGERPRINT_KEY` and the Stripe settings.
-- Startup decrypts a dotenvx payload file (`MILTON_ENCRYPTED_ENV_FILE`) with a separate
-  platform-held `DOTENV_PRIVATE_KEY`; missing or invalid decryption fails closed, and
-  existing platform values take precedence. Without a payload file the runtime uses its
-  environment directly.
+- Startup decrypts a dotenvx payload file (`MILTON_ENCRYPTED_ENV_FILE`, or
+  `AUTH_ENCRYPTED_ENV_FILE` on auth) through the shared `@milton/runtime` package with a
+  separate platform-held `DOTENV_PRIVATE_KEY`; missing or invalid decryption fails
+  closed, and existing platform values take precedence. Without a payload file the
+  runtime uses its environment directly.
 - Startup fails on bad URLs, a missing or short app client or eligibility secret (admit:
   a missing or short admission or eligibility secret or a bad issuer), a bad support
   email, a bad port, an unknown service name, a missing or malformed `DATABASE_URL`, or
   a port already in use. The `DATABASE_URL` check is syntax only, the one each
-  connection makes: a `postgres:` or `postgresql:` URL with a host, the `milton`
-  database and a TLS `sslmode`. Startup does not connect, so a wrong password, a closed
-  port or a host that does not resolve still starts, and answers 503 to each request
-  that needs the database.
+  connection makes (`@milton/runtime/database-url`): a `postgres:` or `postgresql:` URL
+  with a host, the `milton` database and verified TLS (omitted `sslmode`, `require`
+  upgraded to full certificate and hostname verification, or `verify-full`; refusing
+  `verify-ca`, weaker modes, duplicate query parameters and `ssl*`/`uselibpqcompat*`
+  overrides other than `sslmode` and `sslrootcert`). Startup does not connect, so a wrong
+  password, a closed port or a host that does not resolve still starts, and answers 503
+  to each request that needs the database.
 - Auth startup checks its runtime role before listening; connection failures retry with
   backoff for about 15 seconds, while a role refusal fails at once. App and MCP startup
   do no database work.
@@ -103,12 +110,17 @@ are in [server/README.md](../server/README.md).
   one: `env_file_unreadable` or `env_decrypt_failed` for the payload (auth: in
   capitals), `configuration`, auth's refusal codes, or a PostgreSQL or system code such
   as `28P01`, `ENOENT` or `EADDRINUSE`. Never a value, message, path, role, host or
-  port. Once listening, a server error on app, MCP or admit prints the same line with
-  `where: "listener"` and no reason, and exits 1; on auth it logs `auth_listener` and
-  serving goes on.
+  port. Once listening (including during drain after `server.close()`), a server error
+  on app, MCP or admit prints the same line with `where: "listener"` and no reason, and
+  exits 1; on auth it logs `auth_listener` and serving goes on.
 - Plain HTTP is allowed only on loopback outside production.
-- The server listens on `0.0.0.0:$PORT`. On SIGTERM it stops accepting requests, closes
-  the database pools after in-flight requests, and force-exits after 8 seconds.
+- Every Cloud Run service listens on `0.0.0.0:$PORT` through `@milton/runtime/cloud-run`
+  with HTTP/1 hardening: an HTTP/1 `Server` is required (`http1_runtime_required`), with
+  `headersTimeout` 10 s, `keepAliveTimeout` 5 s, `maxHeadersCount` 64, and
+  `requestTimeout` 30 s on app, MCP and admit (above the 20 s database statement timeout)
+  or 15 s on auth. On `SIGTERM` or `SIGINT`, both services stop accepting requests, close
+  their database pools after in-flight requests, and force-exit after 8 seconds, ignoring
+  duplicate signals and any signal that arrives while a refusal is flushing stderr.
 
 ## Every HTTP request
 

@@ -1,0 +1,554 @@
+import assert from "node:assert/strict";
+import { createEmailVerificationToken } from "better-auth/api";
+import { AUTH_ORIGIN, ISSUER } from "../../src/config.ts";
+import { TEST_PEER, type AuthIntegrationContext } from "./context.ts";
+import type { IntegrationStage } from "./runner.ts";
+
+export const accountAndSocialStages: readonly IntegrationStage<AuthIntegrationContext>[] =
+  [
+    {
+      name: "signup-verify-signin",
+      description:
+        "native signup; the mailed link's page changes nothing however often it is fetched, its same-origin POST verifies without login (dead, expired and used tokens land as before), and verified password signin",
+      run: async (ctx) => {
+        const service = await ctx.ensureService();
+        const { p, authPool, mail, call, drain, tokenOf, email, config } = ctx;
+        const password = ctx.password;
+        assert.equal(
+          (
+            await call("/sign-up/email", {
+              email,
+              password,
+              name: "Fictional Person",
+            })
+          ).status,
+          200,
+        );
+        assert.equal(mail.length, 1);
+        assert.equal(ctx.cookie, "");
+        assert.equal(
+          (await call("/sign-in/email", { email, password })).status,
+          403,
+        );
+        // The built pages over this service: following the mailed link shows a
+        // page and changes nothing, whoever fetches it and however often (a mail
+        // scanner or previewer fetches every link); only the page's own POST
+        // verifies, and lands where verification always has.
+        const pages = await ctx.ensurePages();
+        const isVerified = async () =>
+          (
+            await authPool.query(
+              'select "emailVerified" as v from milton_auth."user" where email=$1',
+              [email],
+            )
+          ).rows[0].v as boolean;
+        const follow = async (
+          url: string,
+          headers: Record<string, string> = {},
+        ) => {
+          const page = await pages.request(url, { headers });
+          assert.equal(page.status, 200, "the link shows a page");
+          assert.equal(page.headers.getSetCookie().length, 0);
+          const token = /name="token" value="([^"]*)"/.exec(
+            await page.text(),
+          )?.[1];
+          assert(token, "the page carries the token");
+          return token;
+        };
+        const confirm = async (token: string, origin = AUTH_ORIGIN) => {
+          const r = await pages.request(AUTH_ORIGIN + "/form/verify-email", {
+            method: "POST",
+            headers: {
+              origin,
+              "content-type": "application/x-www-form-urlencoded",
+            },
+            body: new URLSearchParams({ token }).toString(),
+          });
+          assert.equal(
+            r.headers.getSetCookie().length,
+            0,
+            "verifying never signs in",
+          );
+          const html = await r.text();
+          return {
+            status: r.status,
+            landing: /<a href="([^"]*)">Continue<\/a>/
+              .exec(html)?.[1]
+              ?.replaceAll("&amp;", "&"),
+          };
+        };
+        for (const headers of [
+          {},
+          {
+            "user-agent": "Mozilla/5.0 (compatible; FictionalLinkScanner/1.0)",
+          },
+          { cookie: "__Secure-better-auth.session_token=fictional" },
+          {
+            accept: "text/html,application/xhtml+xml",
+            "sec-fetch-mode": "navigate",
+          },
+        ] as Record<string, string>[])
+          for (let n = 0; n < 5; n++) {
+            assert.equal(
+              await follow(mail[0]!.url, headers),
+              tokenOf(mail[0]!.url),
+            );
+            assert.equal(
+              await isVerified(),
+              false,
+              "following the link verifies nothing",
+            );
+          }
+        const linkToken = await follow(mail[0]!.url);
+        // Another site's POST is refused as every form's is.
+        assert.equal(
+          (await confirm(linkToken, "https://evil.example")).status,
+          403,
+        );
+        assert.equal(await isVerified(), false);
+        // A garbage or expired token lands where a dead link always has.
+        assert.deepEqual(await confirm("fictional-garbage"), {
+          status: 200,
+          landing: AUTH_ORIGIN + "/security?error=INVALID_TOKEN",
+        });
+        assert.deepEqual(
+          await confirm(
+            await createEmailVerificationToken(
+              config.AUTH_SECRET,
+              email,
+              undefined,
+              -60,
+            ),
+          ),
+          {
+            status: 200,
+            landing: AUTH_ORIGIN + "/security?error=TOKEN_EXPIRED",
+          },
+        );
+        assert.equal(await isVerified(), false);
+        // The page's POST verifies, after every fetch above.
+        assert.deepEqual(await confirm(linkToken), {
+          status: 200,
+          landing: AUTH_ORIGIN + "/security",
+        });
+        assert.equal(await isVerified(), true);
+        // A used link lands where a second click always has.
+        assert.deepEqual(await confirm(linkToken), {
+          status: 200,
+          landing: AUTH_ORIGIN + "/security",
+        });
+        assert.equal(
+          (
+            await call("/sign-in/email", {
+              email,
+              password: password.normalize("NFKC"),
+            })
+          ).status,
+          200,
+        );
+        assert(ctx.cookie.includes("__Secure-"));
+        const session = (await (await call("/get-session")).json()) as {
+          user: { id: string };
+          session: { id: string };
+        };
+        ctx.session = session;
+        assert(session.user.id);
+        assert(session.session.id);
+        const originalFence = (
+          await authPool.query(
+            'select "miltonIdentityIncarnation" as i,"miltonSecurityGeneration" as g from milton_auth.session where id=$1',
+            [session.session.id],
+          )
+        ).rows[0];
+        await p.owner.query(
+          `update milton_auth.session set "updatedAt"=now()-interval '2 days',"expiresAt"=now()+interval '1 hour' where id=$1`,
+          [session.session.id],
+        );
+        assert.equal((await call("/get-session")).status, 200);
+        const renewed = (
+          await authPool.query(
+            `select "miltonIdentityIncarnation" as i,"miltonSecurityGeneration" as g,"expiresAt">now()+interval '6 days' as rolling from milton_auth.session where id=$1`,
+            [session.session.id],
+          )
+        ).rows[0];
+        assert.equal(renewed.i, originalFence.i);
+        assert.equal(renewed.g, originalFence.g);
+        assert.equal(renewed.rolling, true);
+        {
+          // An account holds at most 64 sessions: the 65th sign-in is refused.
+          const c = await p.owner.connect();
+          try {
+            await c.query("begin");
+            await c.query("select set_config('credential.locked',$1,true)", [
+              session.user.id,
+            ]);
+            await c.query(
+              `insert into milton_auth.session(id,"userId",token,"expiresAt","createdAt","updatedAt","miltonIdentityIncarnation","miltonSecurityGeneration")
+         select 'fictional-filler-'||n,u.id,md5(random()::text||n),now()+interval '1 hour',now(),now(),u."miltonIdentityIncarnation",u."miltonSecurityGeneration"
+         from generate_series(1,63) n cross join milton_auth."user" u where u.id=$1`,
+              [session.user.id],
+            );
+            await c.query("commit");
+          } finally {
+            c.release();
+          }
+          // From its own address, so the sign-in bucket the suite uses is untouched.
+          const refused = await service.handler(
+            new Request(ISSUER + "/sign-in/email", {
+              method: "POST",
+              headers: {
+                origin: AUTH_ORIGIN,
+                "content-type": "application/json",
+              },
+              body: JSON.stringify({ email, password }),
+            }),
+            "198.51.100.64",
+          );
+          assert.notEqual(refused.status, 200, "a 65th session");
+          const count = async () =>
+            (
+              await p.owner.query(
+                'select count(*)::int as n from milton_auth.session where "userId"=$1',
+                [session.user.id],
+              )
+            ).rows[0].n;
+          assert.equal(await count(), 64);
+          await p.owner.query(
+            "delete from milton_auth.session where id like 'fictional-filler-%'",
+          );
+          assert.equal(await count(), 1);
+        }
+        {
+          // One address takes at most 10 attempts a minute, however many networks
+          // ask: the 11th, from an eleventh network, is refused.
+          const guessed: number[] = [];
+          for (let n = 1; n <= 11; n++)
+            guessed.push(
+              (
+                await service.handler(
+                  new Request(ISSUER + "/sign-in/email", {
+                    method: "POST",
+                    headers: {
+                      origin: AUTH_ORIGIN,
+                      "content-type": "application/json",
+                    },
+                    body: JSON.stringify({
+                      email: "fictional-guessed@example.com",
+                      password: "A fictional wrong password " + n,
+                    }),
+                  }),
+                  "203.0.113." + n,
+                )
+              ).status,
+            );
+          assert(guessed.slice(0, 10).every((s) => s !== 429));
+          assert.equal(guessed[10], 429);
+        }
+        {
+          // A signed-in, verified person asking to resend to their own address gets
+          // the generic answer, not native's "already verified".
+          const resent = await service.handler(
+            new Request(ISSUER + "/send-verification-email", {
+              method: "POST",
+              headers: {
+                origin: AUTH_ORIGIN,
+                "content-type": "application/json",
+                cookie: ctx.cookie,
+              },
+              body: JSON.stringify({ email }),
+            }),
+            "198.51.100.65",
+          );
+          assert.equal(resent.status, 200);
+        }
+      },
+    },
+    {
+      name: "password-cas-rotates-session",
+      description:
+        "native password CAS rotates current session even false flag",
+      run: async (ctx) => {
+        await ctx.ensureSignedInPerson();
+        const { call } = ctx;
+        assert.equal(
+          (
+            await call("/change-password", {
+              currentPassword: ctx.password,
+              newPassword: "A different fictional password 123",
+              revokeOtherSessions: false,
+            })
+          ).status,
+          200,
+        );
+        assert.equal((await call("/get-session")).status, 200);
+        ctx.password = "A different fictional password 123";
+      },
+    },
+    {
+      name: "recovery-one-use-fences-session",
+      description:
+        "native recovery one-use consumes proof and fences previous session",
+      run: async (ctx) => {
+        await ctx.ensureSignedInPerson();
+        const service = await ctx.ensureService();
+        const { p, mail, call, tokenOf, email } = ctx;
+        // The server chooses the reset link's destination, whatever the request named.
+        await call("/request-password-reset", {
+          email,
+          redirectTo: "/ACCOUNT-LOCKED-call-555-0100-now",
+        });
+        const reset = mail.findLast((m) => m.kind === "reset");
+        assert(reset);
+        assert.equal(
+          reset.url,
+          `${ISSUER}/reset-password/${tokenOf(reset.url)}?callbackURL=${encodeURIComponent(AUTH_ORIGIN + "/reset-password")}`,
+        );
+        const resetRowsBeforeGet = (
+          await p.owner.query(
+            "select count(*)::int n from milton_auth.verification where identifier like 'reset-password:%'",
+          )
+        ).rows[0].n;
+        const resetRedirect = await service.handler(
+          new Request(reset.url),
+          TEST_PEER,
+        );
+        assert.equal(
+          resetRedirect.status,
+          302,
+          "original native reset URL must redirect",
+        );
+        const resetLocation = new URL(resetRedirect.headers.get("location")!);
+        assert.equal(resetLocation.origin, AUTH_ORIGIN);
+        assert.equal(resetLocation.pathname, "/reset-password");
+        assert.equal(
+          resetLocation.searchParams.get("token"),
+          tokenOf(reset.url),
+        );
+        assert.equal(
+          (
+            await p.owner.query(
+              "select count(*)::int n from milton_auth.verification where identifier like 'reset-password:%'",
+            )
+          ).rows[0].n,
+          resetRowsBeforeGet,
+          "native reset GET must not consume proof",
+        );
+        const unsafeReset = new URL(reset.url);
+        unsafeReset.searchParams.set(
+          "callbackURL",
+          "https://attacker.invalid/steal",
+        );
+        const unsafeRedirect = await service.handler(
+          new Request(unsafeReset),
+          TEST_PEER,
+        );
+        assert.equal(unsafeRedirect.status, 302);
+        assert.equal(
+          unsafeRedirect.headers.get("location"),
+          resetLocation.href,
+          "a reset link leads to the reset form whatever callback it names",
+        );
+        const resetToken = tokenOf(reset.url);
+        assert(resetToken);
+        // A refused password leaves the token unspent, so the same link can retry.
+        const refusedReset = await call("/reset-password", {
+          token: resetToken,
+          newPassword: "Short 7",
+        });
+        assert.equal(refusedReset.status, 400);
+        assert.equal(
+          ((await refusedReset.json()) as { error?: string }).error,
+          "password_policy",
+        );
+        assert.equal(
+          (
+            await p.owner.query(
+              "select count(*)::int n from milton_auth.verification where identifier like 'reset-password:%'",
+            )
+          ).rows[0].n,
+          resetRowsBeforeGet,
+          "a refused reset password must not consume proof",
+        );
+        assert.equal(
+          (
+            await call("/reset-password", {
+              token: resetToken,
+              newPassword: "Recovery fictional password 234",
+            })
+          ).status,
+          200,
+        );
+        assert.equal(
+          (
+            await call("/reset-password", {
+              token: resetToken,
+              newPassword: "Recovery fictional password 234",
+            })
+          ).status,
+          400,
+        );
+        assert.equal(await (await call("/get-session")).json(), null);
+        ctx.password = "Recovery fictional password 234";
+      },
+    },
+    {
+      name: "social-takeover-link-unlink",
+      description:
+        "native web social callback rejects implicit takeover; explicit link/unlink fences authority and protects last method",
+      run: async (ctx) => {
+        const session = await ctx.ensureSignedInPerson();
+        const service = await ctx.ensureService();
+        const { p, authPool, call, email, admissions } = ctx;
+        assert.equal(
+          (await call("/sign-in/email", { email, password: ctx.password }))
+            .status,
+          200,
+        );
+        // Independent flow group: reset fixture rate windows, never production configuration.
+        await p.owner.query(
+          'delete from milton_auth."rateLimit"; delete from milton_guard.rate_bucket',
+        );
+        const context = await service.provider.$context;
+        const google = context.socialProviders.find((v) => v.id === "google");
+        assert(google);
+        google.validateAuthorizationCode = async () => ({
+          accessToken: "fictional-boundary-only",
+          scopes: ["openid", "email", "profile"],
+        });
+        google.getUserInfo = async () => ({
+          user: { email, emailVerified: true, name: "Fictional Person" },
+          data: {
+            sub: "fictional-google-subject",
+            email,
+            email_verified: true,
+          },
+        });
+        async function social(link: boolean) {
+          const start = await call(link ? "/link-social" : "/sign-in/social", {
+            provider: "google",
+            callbackURL: AUTH_ORIGIN + "/security",
+          });
+          assert.equal(start.status, 200);
+          const data = (await start.json()) as { url: string };
+          const state = new URL(data.url).searchParams.get("state");
+          assert(state);
+          return call(
+            "/callback/google?code=fictional-code&state=" +
+              encodeURIComponent(state),
+          );
+        }
+        await call("/sign-out", {});
+        const takeover = await social(false);
+        assert.equal(takeover.status, 302);
+        assert(
+          (takeover.headers.get("location") ?? "").includes(
+            "account_not_linked",
+          ),
+        );
+        assert.equal(
+          (
+            await authPool.query(
+              `select count(*)::int as n from milton_auth.account where "providerId"='google' and "userId"=$1`,
+              [session.user.id],
+            )
+          ).rows[0].n,
+          0,
+        );
+        assert.equal(
+          (await call("/sign-in/email", { email, password: ctx.password }))
+            .status,
+          200,
+        );
+        assert.equal((await social(true)).status, 302);
+        const linked = (
+          await authPool.query(
+            `select id from milton_auth.account where "providerId"='google' and "userId"=$1`,
+            [session.user.id],
+          )
+        ).rows[0];
+        assert(linked);
+        assert.equal(
+          (await call("/unlink-account", { accountId: linked.id })).status,
+          200,
+        );
+        assert.equal(await (await call("/get-session")).json(), null);
+        assert.equal(
+          (await call("/sign-in/email", { email, password: ctx.password }))
+            .status,
+          200,
+        );
+        // A link whose admission finds the account's deletion begun (the app answers
+        // 410) is refused as final, not retryable; native has linked it already.
+        ctx.admitStatus = 410;
+        const refusedLink = await social(true);
+        ctx.admitStatus = 204;
+        assert.deepEqual(
+          [
+            refusedLink.status,
+            ((await refusedLink.json()) as { error?: string }).error,
+          ],
+          [403, "account_deleting"],
+          "a link during a deletion is refused as final",
+        );
+        const relinked = (
+          await authPool.query(
+            `select id from milton_auth.account where "providerId"='google' and "userId"=$1`,
+            [session.user.id],
+          )
+        ).rows[0];
+        assert(relinked);
+        // The app keeps the identity's trial history before native removes it; if
+        // it cannot, the unlink waits and the link stays.
+        ctx.preserveStatus = 503;
+        const unpreserved = await call("/unlink-account", {
+          accountId: relinked.id,
+        });
+        ctx.preserveStatus = 204;
+        assert.equal(unpreserved.status, 503);
+        assert.equal(
+          (
+            await authPool.query(
+              `select count(*)::int as n from milton_auth.account where id=$1`,
+              [relinked.id],
+            )
+          ).rows[0].n,
+          1,
+        );
+        assert.equal(
+          (await call("/unlink-account", { accountId: relinked.id })).status,
+          200,
+        );
+        // The extra link and sign-in spend fixture rate windows the later groups use.
+        await p.owner.query(
+          'delete from milton_auth."rateLimit"; delete from milton_guard.rate_bucket',
+        );
+        assert.equal(
+          (await call("/sign-in/email", { email, password: ctx.password }))
+            .status,
+          200,
+        );
+        const credential = (
+          await authPool.query(
+            `select id from milton_auth.account where "providerId"='credential' and "userId"=$1`,
+            [session.user.id],
+          )
+        ).rows[0];
+        assert(credential);
+        assert.equal(
+          (await call("/unlink-account", { accountId: credential.id })).status,
+          400,
+        );
+        assert(
+          admissions.some(
+            (v) =>
+              Array.isArray(v.verifiedIdentities) &&
+              v.verifiedIdentities.some(
+                (i: { provider: string; subject: string }) =>
+                  i.provider === "google" &&
+                  i.subject === "fictional-google-subject",
+              ),
+          ),
+        );
+      },
+    },
+  ];

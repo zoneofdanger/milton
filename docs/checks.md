@@ -12,6 +12,8 @@ covers:
   - packages/runtime/{package.json,tsconfig.json,runtime.test.ts}
   - server/test/copy-drift.test.ts
   - server/scripts/check-auth-integration.ts
+  - server/scripts/integration/**
+  - apps/auth/scripts/integration/**
   - .vercelignore
   - package.json
 ---
@@ -24,8 +26,12 @@ What to run before handing work back is in [agents/working](agents/working.md).
 
 - CI (`.github/workflows/checks.yml`) runs on every push and pull request to main: the
   migration guards, the concept docs check, types, tests, formatting, the site upload
-  build, and both integration suites (the server's auth rehearsal and the `apps/auth`
-  suite) on PostgreSQL 18 under Node 26. It holds no secrets and does not deploy.
+  build, and both integration suites (the server's 49-stage auth rehearsal and the
+  31-stage `apps/auth` suite) on PostgreSQL 18 under Node 26. It holds no secrets and does
+  not deploy. Both integration entrypoints support `--list` (instant stage listing with no
+  Postgres cluster), `--filter <substring>` (case-insensitive substring match with
+  prerequisite setup; exits 1 on 0 matches), and print stage-named, source-mapped,
+  secret-redacted failure diagnostics (`<= 200` chars per `AssertionError` field).
 - Each action it uses is pinned to a full commit SHA, with its release tag in a
   trailing comment, so a moved tag cannot change what CI runs.
 - `bun run build:site-upload` (`scripts/check-site-upload.sh`) builds the site from

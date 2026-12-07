@@ -186,9 +186,14 @@ All under `server/scripts/`.
   `MILTON_OWNER_DATABASE_URL` for a release (set but empty is refused), and never from
   an inherited `DATABASE_URL`. Only the writing migrations fall back to
   `server/.dev.vars` when it is unset; `--app-auth` reads only the environment variable.
-- `check-mcp.ts` holds the SDK client check `mcp.test.ts` runs ([mcp](mcp.md)).
-- `check-auth-integration.ts` builds actual product modules with production
-  minification under Node 26 and PostgreSQL 18 and mocks only external boundaries.
+- `check-mcp.ts` holds the SDK client check `mcp-protocol.test.ts` runs ([mcp](mcp.md)).
+- `check-auth-integration.ts` bundles `auth-integration.ts` (and its modular stage files
+  under `server/scripts/integration/`) with production minification and linked source maps,
+  and executes it under Node 26 (`--enable-source-maps`) and PostgreSQL 18, mocking only
+  external boundaries. It forwards `--list` (prints the 49 stage names before Postgres
+  bootstrap) and `--filter <substring>` (runs matching stages with their prerequisites,
+  exiting 1 on 0 matches), and reports failures with stage name, source-mapped stack trace,
+  and redacted/truncated `AssertionError` diagnostics.
 - `check-runtime-role.ts` audits selected NOINHERIT app/MCP roles, ownership, DDL/TEMP,
   native and app credential and function boundaries, and the role's own 20 s statement
   and 10 s lock timeouts ([database](database.md)).

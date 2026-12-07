@@ -1,4 +1,9 @@
-import { admissionTarget, safeError, type Config } from "./config.ts";
+import {
+  admissionTarget,
+  authError,
+  safeError,
+  type Config,
+} from "./config.ts";
 
 type Fetch = (
   input: string | URL | Request,
@@ -57,7 +62,7 @@ export function admissionClient(
     if (!response.ok) await response.body?.cancel();
     const exp = expiry(token);
     if (exp === null || exp * 1000 <= now())
-      throw new Error("admission_identity_unavailable");
+      throw authError("admission_identity_unavailable");
     cached = { token, refreshAt: exp * 1000 - REFRESH_MS };
     return token;
   }

@@ -1,6 +1,7 @@
 import { describe, expect, spyOn, test } from "bun:test";
 import { validPassword } from "../src/password.ts";
-import { readConfig, safeError } from "../src/config.ts";
+import { authError, readConfig, safeError } from "../src/config.ts";
+import { APP_SCHEME_ERROR } from "../src/http.ts";
 import { REFUSAL_CODES, refusal, refusalCode } from "../src/refusal.ts";
 import {
   allowOutput,
@@ -39,14 +40,140 @@ describe("auth product boundaries", () => {
     expect(validPassword("Kx9 mQ2")).toBe(false);
     expect(validPassword("🔒🌲🔒🌲🔒🌲🔒")).toBe(false);
     expect(validPassword("aaaaaaaa")).toBe(false);
-    for (const common of ["password", "Password1", "12345678", "iloveyou"])
+    for (const common of [
+      "password",
+      "Password1",
+      "12345678",
+      "iloveyou",
+      "sunshine",
+      "football",
+      "welcome1",
+      "password123",
+      "Aaaaaaaa",
+    ])
       expect(validPassword(common)).toBe(false);
+    const list = JSON.parse(
+      readFileSync(
+        fileURLToPath(new URL("../src/common-passwords.json", import.meta.url)),
+        "utf8",
+      ),
+    ) as string[];
+    expect(list).toHaveLength(3377);
+    expect(new Set(list).size).toBe(list.length);
+    expect(list).toEqual([...list].sort());
+    expect(list.every((h) => /^[0-9a-f]{64}$/.test(h))).toBe(true);
+    // Retains 15–128 code-point entries from lines 10,001..100,000 of the pinned list.
+    expect(list).toContain(
+      "5ffed2e1bd56b37e3a974a269a1c26a9af87f6854ca60448473a729256ee040f",
+    );
     expect(validPassword("ｐａｓｓｗｏｒｄ")).toBe(false);
     expect(validPassword("a".repeat(129))).toBe(false);
     expect(validPassword("𝔄".repeat(128))).toBe(false);
     expect(validPassword("🔒🌲".repeat(64))).toBe(true);
     expect(validPassword("ｐａｓｓｗｏｒｄ123456789")).toBe(false);
     expect(validPassword("㍿".repeat(40))).toBe(false);
+  });
+  test("internal authError calls use static safeError-compatible codes", () => {
+    expect(safeError(authError("stale_native_session"))).toEqual({
+      class: "Error",
+      code: "STALE_NATIVE_SESSION",
+    });
+    expect(safeError(new Error("unclassified_raw_detail"))).toEqual({
+      class: "Error",
+      code: "UNCLASSIFIED",
+    });
+    const authRoot = fileURLToPath(new URL("..", import.meta.url));
+    const walk = (dir: string): string[] =>
+      readdirSync(dir, { withFileTypes: true }).flatMap((entry) => {
+        const full = join(dir, entry.name);
+        if (entry.isDirectory()) return walk(full);
+        return /\.[cm]?tsx?$/.test(entry.name) ? [full] : [];
+      });
+    const files = [
+      ...walk(join(authRoot, "src")),
+      join(authRoot, "scripts/deliver.ts"),
+      join(authRoot, "scripts/maintain.ts"),
+      join(authRoot, "scripts/cleanup-expired.ts"),
+      join(authRoot, "scripts/prune-usage.ts"),
+    ];
+    expect(files.some((f) => f.endsWith("/build.ts"))).toBe(false);
+    const knownConstants: Record<string, string> = {
+      APP_SCHEME_ERROR,
+    };
+    const extractAuthErrorArgs = (js: string): string[] => {
+      const args: string[] = [];
+      for (const match of js.matchAll(/\bauthError\s*\(/g)) {
+        const start = match.index! + match[0].length;
+        let depth = 1;
+        let i = start;
+        let quote: string | null = null;
+        while (i < js.length && depth > 0) {
+          const c = js[i]!;
+          if (quote) {
+            if (c === "\\") i++;
+            else if (c === quote) quote = null;
+          } else if (c === '"' || c === "'" || c === "`") {
+            quote = c;
+          } else if (c === "(") {
+            depth++;
+          } else if (c === ")") {
+            depth--;
+          }
+          i++;
+        }
+        expect(depth).toBe(0);
+        args.push(js.slice(start, i - 1).trim());
+      }
+      return args;
+    };
+    const resolveStaticArg = (raw: string): string | null => {
+      const trimmed = raw.replace(/,\s*$/, "").trim();
+      const lit = trimmed.match(/^(?:"([^"\\]+)"|'([^'\\]+)')$/);
+      if (lit) return lit[1] ?? lit[2]!;
+      if (Object.hasOwn(knownConstants, trimmed))
+        return knownConstants[trimmed]!;
+      return null;
+    };
+    for (const bad of [
+      "name",
+      "`prefix_${x}`",
+      '"a" + x',
+      'fn("a")',
+      '"a", "b"',
+    ])
+      expect(resolveStaticArg(bad)).toBeNull();
+    let totalCalls = 0;
+    for (const file of files) {
+      const source = readFileSync(file, "utf8");
+      const js = new Bun.Transpiler({
+        loader: file.endsWith(".tsx") ? "tsx" : "ts",
+      }).transformSync(source);
+      expect([
+        file,
+        [...js.matchAll(/\bthrow\s+new\s+Error\s*\(\s*[^)\s]/g)].length,
+      ]).toEqual([file, 0]);
+      for (const rawArg of extractAuthErrorArgs(js)) {
+        totalCalls++;
+        const resolved = resolveStaticArg(rawArg);
+        expect([file, rawArg, resolved !== null]).toEqual([file, rawArg, true]);
+        const built = authError(resolved!);
+        expect([file, rawArg, built.message]).toEqual([
+          file,
+          rawArg,
+          resolved!,
+        ]);
+        expect([file, rawArg, /^[A-Z0-9_]{1,40}$/.test(built.code)]).toEqual([
+          file,
+          rawArg,
+          true,
+        ]);
+        expect(safeError(built)).toEqual({
+          class: "Error",
+          code: built.code,
+        });
+      }
+    }
+    expect(totalCalls).toBeGreaterThanOrEqual(55);
   });
   test("missing production capabilities fail startup without secret output", () => {
     expect(() => readConfig({})).toThrow("invalid_auth_configuration");
@@ -382,6 +509,20 @@ pg.Pool.prototype.end = function (...args) {
         expect(await google("/internal/auth/admit", {})).toBe(false);
         expect(calls.slice(before).map((c) => c.url)).toHaveLength(1);
       }
+      expect(logged.mock.calls).toEqual([
+        [
+          "auth_admission_identity",
+          { class: "Error", code: "ADMISSION_IDENTITY_UNAVAILABLE" },
+        ],
+        [
+          "auth_admission_identity",
+          { class: "Error", code: "ADMISSION_IDENTITY_UNAVAILABLE" },
+        ],
+        [
+          "auth_admission_identity",
+          { class: "TypeError", code: "UNCLASSIFIED" },
+        ],
+      ]);
       expect(JSON.stringify(logged.mock.calls)).not.toContain(secret);
     } finally {
       logged.mockRestore();
@@ -612,7 +753,7 @@ test("startup role check retries connection failures only, within its budget", a
   ]);
 
   for (const refusal of [
-    new Error("unsafe_runtime_role"),
+    authError("unsafe_runtime_role"),
     Object.assign(new Error("permission denied"), { code: "42501" }),
   ]) {
     calls = 0;
@@ -2579,6 +2720,47 @@ test("static assets cache by content version and keep the other security headers
   ])
     for (const [name, value] of Object.entries(SECURITY_HEADERS))
       expect(r.headers.get(name)).toBe(value);
+});
+
+test("built public assets serve only manifest fonts and never unmanifested files under /fonts/", async () => {
+  const { createApp } = await import("../src/app.tsx");
+  const { buildPublicAssets } = await import("../scripts/build.ts");
+  const assets = mkdtempSync(join(tmpdir(), "milton-auth-public-"));
+  try {
+    await buildPublicAssets(assets);
+    expect(existsSync(join(assets, "fonts/geist-OFL.txt"))).toBe(true);
+    const app = createApp(
+      {
+        handler: async () => Response.json({ ok: true }),
+      } as unknown as import("../src/provider.ts").AuthService,
+      assets,
+    );
+    const license = await app.request(
+      "https://auth.meetmilton.com/fonts/geist-OFL.txt",
+    );
+    expect(license.status).toBe(404);
+    const css = readFileSync(join(assets, "auth.css"), "utf8");
+    const fontPaths = [...new Set(css.match(/\/fonts\/[^)"'?#]+/g) ?? [])];
+    expect(fontPaths.length).toBeGreaterThanOrEqual(3);
+    const versionedFonts = [...new Set(css.match(/\/fonts\/[^)"'#]+/g) ?? [])];
+    expect(versionedFonts.length).toBe(fontPaths.length);
+    for (const url of versionedFonts) {
+      const r = await app.request("https://auth.meetmilton.com" + url);
+      expect([url, r.status]).toEqual([url, 200]);
+      expect(r.headers.get("cache-control")).toBe(
+        "public, max-age=31536000, immutable",
+      );
+      expect(r.headers.get("cache-control")).not.toBe("no-store");
+    }
+    for (const path of fontPaths) {
+      const r = await app.request("https://auth.meetmilton.com" + path);
+      expect([path, r.status]).toEqual([path, 200]);
+      expect(r.headers.get("cache-control")).toBe("no-cache");
+      expect(r.headers.get("cache-control")).not.toBe("no-store");
+    }
+  } finally {
+    rmSync(assets, { recursive: true, force: true });
+  }
 });
 
 describe("auth mail queueing", () => {

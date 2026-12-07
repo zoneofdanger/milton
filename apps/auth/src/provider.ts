@@ -42,6 +42,7 @@ import {
   ISSUER,
   MCP_RESOURCE,
   SCOPES,
+  authError,
   logLine,
   safeError,
   type Config,
@@ -206,7 +207,7 @@ export function createProvider(
   };
   function mail(input: Parameters<typeof stashMail>[1]) {
     const state = transport.getStore();
-    if (!state) throw new Error("missing_mail_request_context");
+    if (!state) throw authError("missing_mail_request_context");
     try {
       options.boundaries?.beforeMailStash?.(state);
       stashMail(state, input);
@@ -937,7 +938,7 @@ export function createProvider(
         error === "access_denied"
       )
     )
-      throw new Error(APP_SCHEME_ERROR);
+      throw authError(APP_SCHEME_ERROR);
     return response;
   }
   // The peer keys the network rate limits, so every caller names the client.
@@ -1142,7 +1143,7 @@ export function createProvider(
       path === "/oauth2/authorize" &&
       u.searchParams.getAll("redirect_uri").some((uri) => unsendable.test(uri))
     )
-      throw new Error(APP_SCHEME_ERROR);
+      throw authError(APP_SCHEME_ERROR);
     if (
       path === "/oauth2/introspect" &&
       (request.method !== "POST" ||
@@ -1407,7 +1408,7 @@ export function createProvider(
           requestState.mailFault ||
           (requestState.mailExpected && !requestState.mail)
         )
-          throw new Error("native_mail_or_handler_failure");
+          throw authError("native_mail_or_handler_failure");
         const generic =
           [
             "/sign-up/email",

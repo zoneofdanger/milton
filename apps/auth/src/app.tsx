@@ -3,7 +3,6 @@ import { Hono, type Context } from "hono";
 import { raw } from "hono/html";
 import type { HttpBindings } from "@hono/node-server";
 import { getConnInfo } from "@hono/node-server/conninfo";
-import { serveStatic } from "@hono/node-server/serve-static";
 import { staticAssets } from "@milton/theme/assets";
 import { verifyOAuthQueryParams } from "@better-auth/oauth-provider";
 import type { AuthService } from "./provider.ts";
@@ -11,6 +10,7 @@ import {
   APP_ORIGIN,
   AUTH_ORIGIN,
   ISSUER,
+  authError,
   logLine,
   safeError,
 } from "./config.ts";
@@ -85,7 +85,6 @@ export function createApp(
     c.set("staticAsset", true);
     return asset;
   });
-  app.use("/fonts/*", serveStatic({ root: assets }));
   const navigate = (c: Context, response: Response, target: string) => {
     const url = new URL(target, AUTH_ORIGIN);
     if (
@@ -98,7 +97,7 @@ export function createApp(
       (url.protocol === "http:" &&
         !["localhost", "127.0.0.1", "[::1]"].includes(url.hostname))
     )
-      throw new Error("unsafe_native_destination");
+      throw authError("unsafe_native_destination");
     // End the form submission with a new document, even for same-origin
     // authorize URLs whose later hop leaves form-action 'self'.
     return c.html(
@@ -315,7 +314,7 @@ export function createApp(
       }),
       peer(c),
     );
-    if (!r.ok) throw new Error("native_session_unavailable");
+    if (!r.ok) throw authError("native_session_unavailable");
     return (await r.json()) as {
       user: { id: string; email: string; emailVerified: boolean };
       session: { id: string; createdAt: string };

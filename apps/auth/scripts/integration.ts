@@ -156,12 +156,27 @@ try {
           from pg_proc p where p.oid='milton_guard.consent_gate()'::regprocedure`,
       )
     ).rows[0];
-  let before009: unknown;
+  // 010 replaces cleanup_operation's body only: its owner, SECURITY DEFINER,
+  // search path and privileges stay as 008 left them.
+  const cleanupOperation = async () =>
+    (
+      await p.owner.query(
+        `select p.proowner::regrole::text owner,p.prosecdef definer,p.proconfig config,p.proacl::text acl,
+          p.proacl is not null and not exists(select 1 from aclexplode(p.proacl) a where a.grantee=0)
+           and not has_function_privilege('public',p.oid,'EXECUTE')
+           and has_function_privilege('milton_app_runtime',p.oid,'EXECUTE')
+           and not has_function_privilege('milton_auth_runtime',p.oid,'EXECUTE')
+           and not has_function_privilege('milton_mcp_runtime',p.oid,'EXECUTE') app_only
+          from pg_proc p where p.oid='milton_guard.cleanup_operation(text,integer)'::regprocedure`,
+      )
+    ).rows[0];
+  let before009: unknown, before010: unknown;
   // The rest over rows 001 left; this suite never needs 007.
   for (const n of AUTH_MIGRATIONS.filter(
     (n) => n !== "001-native" && n !== "007-connection-key-status",
   )) {
     if (n === "009-approvals-per-client") before009 = await consentGate();
+    if (n === "010-safe-cleanup-json") before010 = await cleanupOperation();
     await p.owner.query(
       readFileSync(
         new URL(`../migrations/${n}.up.sql`, import.meta.url),
@@ -177,6 +192,14 @@ try {
     acl: (before009 as { acl: string }).acl,
     owner_only: true,
     triggers: ['milton_auth."oauthConsent":consent_binding'],
+  });
+  assert.deepEqual(await cleanupOperation(), before010);
+  assert.deepEqual(before010, {
+    owner: "milton_auth_owner",
+    definer: true,
+    config: ["search_path=pg_catalog, pg_temp"],
+    acl: (before010 as { acl: string }).acl,
+    app_only: true,
   });
   // Recovery005 retires only the pre-upgrade reset proof.
   for (const [id, n] of [
@@ -1902,13 +1925,72 @@ try {
     "disconnect",
   ]);
   assert.equal((await status()).rows[0].binding, null);
-  for (let n = 0; n < 64; n++) {
-    const r = await appPool.query(
-      "select milton_guard.cleanup_operation($1,2) as progress",
+  // 010: malformed verification values starting with '{' (invalid syntax,
+  // \u0000 escape, overflowing exponent) must not abort cleanup_operation; the
+  // valid matching row still goes while the malformed rows stay untouched.
+  const targetRef: string = (
+    await p.owner.query(
+      "select targets[1] as ref from milton_guard.security_operation where operation_id=$1",
       [operation],
+    )
+  ).rows[0]?.ref;
+  assert(targetRef, "disconnect operation captured a target reference");
+  const badIds = [
+    "fictional-cleanup-bad-brace",
+    "fictional-cleanup-bad-nul",
+    "fictional-cleanup-bad-overflow",
+  ];
+  const validMatchId = "fictional-cleanup-valid-match";
+  try {
+    await p.owner.query(
+      `insert into milton_auth.verification(id,identifier,value,"expiresAt","createdAt","updatedAt") values
+        ($1,$1,'{',now()+interval '1 hour',now(),now()),
+        ($2,$2,'placeholder',now()+interval '1 hour',now(),now()),
+        ($3,$3,'placeholder',now()+interval '1 hour',now(),now()),
+        ($4,$4,$5,now()+interval '1 hour',now(),now())`,
+      [
+        badIds[0],
+        badIds[1],
+        badIds[2],
+        validMatchId,
+        JSON.stringify({ referenceId: targetRef }),
+      ],
     );
-    if (r.rows[0].progress === "complete") break;
-    if (n === 63) throw new Error("bounded_cleanup_did_not_finish");
+    await p.owner.query(
+      "update milton_auth.verification set value=$1 where id=$2",
+      [String.raw`{"referenceId":"\u0000"}`, badIds[1]],
+    );
+    await p.owner.query(
+      "update milton_auth.verification set value=$1 where id=$2",
+      ['{"n":1e200000}', badIds[2]],
+    );
+    for (let n = 0; n < 64; n++) {
+      const r = await appPool.query(
+        "select milton_guard.cleanup_operation($1,2) as progress",
+        [operation],
+      );
+      if (r.rows[0].progress === "complete") break;
+      if (n === 63) throw new Error("bounded_cleanup_did_not_finish");
+    }
+    assert.deepEqual(
+      (
+        await p.owner.query(
+          "select id,value from milton_auth.verification where id=any($1::text[]) order by id",
+          [[...badIds, validMatchId]],
+        )
+      ).rows,
+      [
+        { id: badIds[0], value: "{" },
+        { id: badIds[1], value: String.raw`{"referenceId":"\u0000"}` },
+        { id: badIds[2], value: '{"n":1e200000}' },
+      ],
+      "cleanup_operation deletes the valid matching verification row and leaves malformed rows untouched",
+    );
+  } finally {
+    await p.owner.query(
+      "delete from milton_auth.verification where id=any($1::text[])",
+      [[...badIds, validMatchId]],
+    );
   }
   assert.equal((await call("/sign-in/email", { email, password })).status, 200);
   const reconnect = await authorize(

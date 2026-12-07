@@ -10,19 +10,25 @@ covers:
 
 Rewritten in place by the release coordinator at every release, never appended to; the
 release's record goes in [history](../history.md). How to release and roll back:
-[releases](releases.md). As of 2026-12-07 20:57Z (after the release of main at `d69a991`,
-#231, #232 and #233).
+[releases](releases.md). As of 2026-12-07 22:17Z (after the release of main at `e83974a`,
+#235, #236 and #237).
 
 ## Services
 
-- **App, MCP, admission, daily check:** `milton-app-tier1-d69a991`,
-  `milton-mcp-tier1-d69a991`, `milton-admit-00029-d5j` and job `milton-e2e-daily`, all on
-  image `sha256:133193dfdc973a2ab268dbfeb1b41d6deaaeb9de73ecf9c7f05b71d68e54e2ed` (main at
-  `d69a991`: #231 server hardening, #232 auth hardening and #233 native auth migration
-  `010-safe-cleanup-json`; no MCP tool, argument or receipt change; amd64 manifest, which
-  Cloud Run shows, `sha256:842dd1b7…`; Node v26.14.0). Rollback, code only, all four
-  together: `milton-app-fresh-5129e34`, `milton-mcp-fresh-5129e34`, `milton-admit-00028-tkl`
-  and the job to image
+- **App, MCP, admission, daily check:** `milton-app-wave2-e83974a`,
+  `milton-mcp-wave2-e83974a`, `milton-admit-00030-7gd` and job `milton-e2e-daily`, all on
+  image `sha256:35446ffd4a98f913d5f20797e724a94449e016002736a0fa9e907a01160993ca` (main at
+  `e83974a`: #235 pruning dead `limits_json` reads & obsolete scripts, #236 unifying
+  server/auth runtime plumbing into `@milton/runtime` with HTTP/1 timeouts on server and
+  stricter TLS URL validation, and #237 per-call `call.gated` trial notice state; no schema
+  step and no MCP tool, argument or receipt change; amd64 manifest, which Cloud Run shows,
+  `sha256:983aeeb8…`; Node v26.14.0). Rollback, code only, all four together:
+  `milton-app-tier1-d69a991`, `milton-mcp-tier1-d69a991`, `milton-admit-00029-d5j` and the
+  job to image
+  `sha256:133193dfdc973a2ab268dbfeb1b41d6deaaeb9de73ecf9c7f05b71d68e54e2ed` (main at
+  `d69a991`), with no schema step, and it can run apart from auth's. Below that,
+  `milton-app-fresh-5129e34`, `milton-mcp-fresh-5129e34`, `milton-admit-00028-tkl` and the
+  job to image
   `sha256:5118d906fad23309b65478248d5c37e6c85d3d3ab87b825fb8576d966c73003d` (main at
   `5129e34`), with no schema step (`010` is additive and backward-compatible with
   `5129e34`), and it can run apart from auth's. Below that, `milton-app-land-34fb942`, `milton-mcp-land-34fb942`, `milton-admit-00027-dwg` and the job
@@ -69,11 +75,14 @@ release's record goes in [history](../history.md). How to release and roll back:
   `sha256:370e09df97c17ed790da17ededef9a6563e6c1e6ca8d988e478f72ee04b19037` (#124). Below that, `milton-*-tweaks-bab745d`, `milton-admit-00015-cwp` and image
   `sha256:cbc0e41cd1aad421937dbb9d45a72ad7dbeefb725db6e866e8243973ead11d04` (#121). The
   degraded pre-#121 (`6b7a679`) rollback target is retired; fix forward below #121.
-- **Auth and its jobs:** `milton-auth-tier1-d69a991`, `milton-auth-mail` and
+- **Auth and its jobs:** `milton-auth-wave2-e83974a`, `milton-auth-mail` and
   `milton-auth-maint` on image
+  `sha256:1180aeb939d0978d06b8d338f75e78f310c0cf3c746a7b046aa4c2dcb428eaad` (main at
+  `e83974a`, tagged `runtime:auth-wave2-e83974a`; amd64 `sha256:9993d3c6…`; Node
+  v26.14.0, aligned with server). Rollback, code only, service and both jobs together:
+  `milton-auth-tier1-d69a991` and image
   `sha256:fef81e0f55bae77b0c2c731120ada09b940ffb2ca6bc005a17b0eed7ecc2dbca` (main at
-  `d69a991`, tagged `runtime:auth-tier1-d69a991`; amd64 `sha256:4ea13437…`; Node
-  v26.13.0). Rollback, code only, service and both jobs together:
+  `d69a991`), with no schema step; it can run apart from the app's. Below that,
   `milton-auth-fresh-5129e34` and image
   `sha256:a84bef2883501c3553649ff456d2622b47532365f531f91fb2a805f9847169f0` (main at
   `5129e34`), with no schema step; it can run apart from the app's. Below that,
@@ -90,13 +99,13 @@ release's record goes in [history](../history.md). How to release and roll back:
   `sha256:35ffb003f6a5918ced32bffd039fad9ff9315e108aa98b84c243d601efe2afbd` (#121), with no
   schema step. Below that, `milton-auth-00021-2gc` and image
   `sha256:d394050c2687a6872655b6075d1e3de9f4c2defe4a05353721dd0ea31ec0a832` (#102).
-- **Site:** Vercel production deployment of main at `d69a991` (#231, #232 and #233 changed
+- **Site:** Vercel production deployment of main at `e83974a` (#235, #236 and #237 changed
   no site file; #228's site and docs changes were published 2026-12-05 01:55Z, when Peter
   merged it). Rollback: Vercel's previous production deployment, which stops automatic
   publishing until undone ([releases](releases.md#rollback)).
 - **Secrets:** app `milton-app-env` 4 / `milton-app-key` 2, MCP `milton-mcp-env` 4 /
   `milton-mcp-key` 2 and auth `milton-auth-env` 2 / `milton-auth-key` 1, unchanged across
-  the release of `d69a991`; the app and MCP services still mount a volume for env version 3
+  the release of `e83974a`; the app and MCP services still mount a volume for env version 3
   beside 4. Admission `milton-admit-env` 2 / `milton-admit-key` 2 (admit.service.json);
   `milton-e2e-daily` `milton-e2e-account` 1; `milton-auth-maint` `milton-auth-owner-url` 1.
 - **Schedules and settings:** `milton-e2e-daily` at `7 2,14 * * *` UTC; `milton-auth-maint`
@@ -160,7 +169,7 @@ release's record goes in [history](../history.md). How to release and roll back:
 - Whether a Checkout session opened before a deletion can still complete (#71; Peter's
   sandbox test, with the billing test).
 - The mail pause metric's `seconds>900` comparison, until the first throttle.
-- A real sign-in, consent Allow and save from each client on the `d69a991` services (the
+- A real sign-in, consent Allow and save from each client on the `e83974a` services (the
   daily check covers its own sign-in, key, save, read and forget).
 - Whether clients' authorize requests still ask for `milton:read milton:write` (#217).
 - A client on protocol revision 2026-07-28 showing a refusal's text (#219).
@@ -177,11 +186,9 @@ release's record goes in [history](../history.md). How to release and roll back:
   `/assistants` and `/account/delete`, and the way back after signing in (tests and the
   integration suites cover them).
 - The signed-in `/security` page's header and Connected AIs links (#229).
-- A Google or GitHub sign-in round trip on the `d69a991` revisions (the daily check signs in
+- A Google or GitHub sign-in round trip on the `e83974a` revisions (the daily check signs in
   with email and password).
 - The unexplained hop in Peter's sign-in loop of 2026-12-05 (auth served two extra 302s and
   one 303 before a bare `/login`); #229 fixed the three traps confirmed, not that hop.
-- First scheduled `milton-auth-maint` execution on the `d69a991` auth image (runs every 15
-  minutes; the 20:45:08Z execution started 31 seconds before the job update at 20:45:39Z).
 - Non-PII Stripe failure `reason` logging and `eligibility_key_mismatch` diagnostics in
   live traffic (#231).

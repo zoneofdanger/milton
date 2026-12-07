@@ -4434,7 +4434,7 @@ test("checkout reads Stripe before trusting a stored subscription, stores what i
       expect(await access()).toBe(had);
     }
     // Logged either way, so a read that keeps failing stays visible.
-    const reasonFor = (how: string) =>
+    const reasonFor = (how: string | undefined) =>
       how === "5xx"
         ? "stripe_http_502"
         : how === "unreachable"
@@ -4517,7 +4517,11 @@ test("unexpected failures in lifecycle, admission and OIDC log once without leak
     // findOperation with an invalid lifecycle row logs reason lifecycle_row_invalid.
     const badRowDb = {
       ...local.db,
-      query: async () => [{ operation_id: "not-a-uuid", progress: "bogus" }],
+      async query<Row extends Record<string, unknown>>(): Promise<Row[]> {
+        return [
+          { operation_id: "not-a-uuid", progress: "bogus" },
+        ] as unknown as Row[];
+      },
     };
     const badCycle = lifecycle({
       config: { ...local.config, storeDatabase: badRowDb },

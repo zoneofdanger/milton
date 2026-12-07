@@ -3597,7 +3597,7 @@ test("final outcomes include early refusal/read failure and a logging failure ca
 
 test("rollout-boundary refusal maps non-StoreError lookup throws to store_unavailable and logs without leaking", async () => {
   const events: ToolCall[] = [];
-  const server = createMiltonServer(stubStore, (event) => events.push(event));
+  const server = createMiltonServer(stubStore(), (event) => events.push(event));
   const [clientTransport, serverTransport] =
     InMemoryTransport.createLinkedPair();
   const client = new Client({ name: "boundary-test", version: "1.0.0" });

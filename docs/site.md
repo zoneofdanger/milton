@@ -115,13 +115,14 @@ Local commands and landing content are in [apps/site/README.md](../apps/site/REA
 - The folder's foot holds a closed disclosure ("See what Milton has on file for Peter")
   with the emails on file for that person.
 - Everything is rendered at build time with no motion. Without JavaScript every person
-  and pair shows as plain sections with every email open; with it, the tabs and request
-  pickers (real buttons with `aria-pressed`) swap the pair in place without
+  and pair shows as plain sections with every email open; with it, the tabs and shared
+  request picker (real buttons with `aria-pressed`) swap the pair in place without
   announcements. On screens up to 767px wide the price caption sits above the tabs, the
   requests are one native select, and the plain email shows its first lines with a
   "Read all N words" button, so both papers start in the first screen. Picks, and clicks
-  on the hero's "Try Milton free" button (not the closing one), are sent as Vercel
-  Analytics custom events with the current pick.
+  on the hero's "Try Milton free" button (not the closing one), are wired in
+  `apps/site/src/pages/index.astro` and sent as Vercel Analytics custom events with the
+  current pick.
 - The setup widget on `/setup` copies the shared setup prompt ([setup](setup.md)), falls back to
   manual selection, and closes on Escape, an outside click, or any element outside it
   taking focus (from the panel or from elsewhere), so focus never lands on a control the

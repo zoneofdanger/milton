@@ -256,6 +256,23 @@ const guides = [
   </section>
 </SiteLayout>
 
+<script>
+  import { track } from "@vercel/analytics";
+
+  const box = document.querySelector<HTMLElement>("[data-try-it]");
+  if (box) {
+    const picks = () => ({
+      person: box.dataset.person ?? "",
+      request: box.dataset.request ?? "",
+    });
+    box.addEventListener("try-it-pick", () => track("Try-it pick", picks()));
+    // The hero's sign-up button only, not the page's closing one.
+    document
+      .querySelector("[data-try-it-cta]")
+      ?.addEventListener("click", () => track("Try-it CTA", picks()));
+  }
+</script>
+
 <style>
   :where(h1, h2, p, figure, dl, dd, ul, ol) {
     margin: 0;

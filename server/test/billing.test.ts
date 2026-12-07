@@ -14,6 +14,9 @@ import { linkStripeCustomer } from "../src/store/billing";
 import { localStore, openTransactions } from "./local-store";
 import { fixtureStore, memoSave, vendorIntent } from "./store-fixtures";
 import { billingAccount } from "../src/store/billing";
+import { endStripeCustomer } from "../src/billing";
+import { attachErrorReason, unexpectedLine } from "../src/error-log";
+import type { RuntimeConfig } from "../src/config";
 
 const appOrigin = "http://localhost:3001";
 // Obviously fake values in the shapes Stripe uses.
@@ -777,3 +780,191 @@ test("the backfill refuses without trials or a live key, dry-runs, creates, leav
     await local.dispose();
   }
 }, 30000);
+
+test("Stripe failures log curated non-PII reasons without leaking messages, params, ids or emails, including 2xx stream timeouts and endStripeCustomer propagation", async () => {
+  const { local, stripe, billing, post } = await webhookFixture();
+  const logged = spyOn(console, "error").mockImplementation(() => {});
+  const raw = billing.fetch;
+  let custom: (() => Promise<Response>) | undefined;
+  billing.fetch = async (url: string, init: RequestInit) =>
+    custom ? custom() : raw(url, init);
+  try {
+    const cases: [string, () => Promise<Response>, string][] = [
+      [
+        "400 resource_missing",
+        async () =>
+          Response.json(
+            {
+              error: {
+                code: "resource_missing",
+                type: "invalid_request_error",
+                message:
+                  "No such customer: 'cus_fixture' for alice@private.example",
+                param: "customer",
+              },
+            },
+            { status: 400 },
+          ),
+        "stripe_http_400_resource_missing",
+      ],
+      [
+        "invalid code falls back to valid type",
+        async () =>
+          Response.json(
+            {
+              error: {
+                code: "BAD CODE!",
+                type: "invalid_request_error",
+                message: "secret message cus_fixture",
+              },
+            },
+            { status: 400 },
+          ),
+        "stripe_http_400_invalid_request_error",
+      ],
+      [
+        "overlong/invalid code and type fall back to status only",
+        async () =>
+          Response.json(
+            {
+              error: {
+                code: "x".repeat(49),
+                type: "UPPER",
+                message: "secret message",
+              },
+            },
+            { status: 429 },
+          ),
+        "stripe_http_429",
+      ],
+      [
+        "2xx response.json() stream timeout",
+        async () =>
+          ({
+            ok: true,
+            status: 200,
+            json: async () => {
+              throw new DOMException("stream timed out", "TimeoutError");
+            },
+          }) as unknown as Response,
+        "stripe_timeout",
+      ],
+      [
+        "2xx malformed JSON",
+        async () => new Response("{bad", { status: 200 }),
+        "stripe_bad_json",
+      ],
+      [
+        "2xx non-syntax stream error",
+        async () =>
+          ({
+            ok: true,
+            status: 200,
+            json: async () => {
+              throw new TypeError("socket closed");
+            },
+          }) as unknown as Response,
+        "stripe_network",
+      ],
+      [
+        "2xx unexpected shape",
+        async () => Response.json({ data: [{ id: "bad" }] }),
+        "stripe_bad_shape",
+      ],
+      [
+        "2xx partial list has_more",
+        async () => Response.json({ data: [], has_more: true }),
+        "stripe_has_more",
+      ],
+    ];
+    for (const [label, responder, expectedReason] of cases) {
+      logged.mockClear();
+      custom = responder;
+      const [status, body] = await post(
+        event(
+          `evt_diag${cases.findIndex(([l]) => l === label)}`,
+          "invoice.paid",
+          {
+            customer: "cus_fixture",
+          },
+        ),
+      );
+      expect([label, status, body]).toEqual([
+        label,
+        503,
+        '{"error":"server_unavailable"}',
+      ]);
+      expect(logged).toHaveBeenCalledTimes(1);
+      const line = String(logged.mock.calls[0]![0]);
+      expect(JSON.parse(line)).toEqual({
+        event: "unexpected_error",
+        where: "billing",
+        reason: expectedReason,
+        class: "AuthError",
+        code: "billing_unavailable",
+      });
+      for (const secret of [
+        "cus_fixture",
+        "alice@private.example",
+        "No such customer",
+        "secret message",
+        "param",
+        "socket closed",
+      ])
+        expect(line).not.toContain(secret);
+    }
+    // endStripeCustomer propagates attached reasons to callers such as lifecycle.
+    const baseConfig = {
+      issuer: "https://auth.example/milton/auth",
+      resource: appOrigin + "/mcp",
+      ...clientSettings,
+      ...local.env,
+    } as RuntimeConfig;
+    const unconfigured = await endStripeCustomer(baseConfig, userId).catch(
+      (e: unknown) => e,
+    );
+    expect(JSON.parse(unexpectedLine("lifecycle", unconfigured))).toEqual({
+      event: "unexpected_error",
+      where: "lifecycle",
+      reason: "stripe_unconfigured",
+      class: "AuthError",
+      code: "billing_unavailable",
+    });
+    custom = async () =>
+      Response.json(
+        {
+          error: {
+            code: "resource_missing",
+            message: "No such customer: cus_fixture",
+          },
+        },
+        { status: 404 },
+      );
+    const missing = await endStripeCustomer(
+      { ...baseConfig, billing },
+      userId,
+    ).catch((e: unknown) => e);
+    const missingLine = unexpectedLine("lifecycle", missing);
+    expect(JSON.parse(missingLine)).toEqual({
+      event: "unexpected_error",
+      where: "lifecycle",
+      reason: "stripe_http_404_resource_missing",
+      class: "AuthError",
+      code: "billing_unavailable",
+    });
+    expect(missingLine).not.toContain("cus_fixture");
+    expect(missingLine).not.toContain("No such customer");
+    // An explicit reason argument takes precedence over an attached reason.
+    const tagged = attachErrorReason(new Error("secret"), "attached_tag");
+    expect(JSON.parse(unexpectedLine("test", tagged, "explicit_tag"))).toEqual({
+      event: "unexpected_error",
+      where: "test",
+      reason: "explicit_tag",
+      class: "Error",
+    });
+    void stripe;
+  } finally {
+    logged.mockRestore();
+    await local.dispose();
+  }
+});

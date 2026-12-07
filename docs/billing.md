@@ -125,6 +125,10 @@ covers:
   to the webhook answer 503.
 - Every Stripe call uses a pinned API version and a 5-second timeout, through Milton's
   own fetch client rather than the Stripe SDK, which keys and retries POSTs on its own.
+- A failed Stripe call answers 503 without exposing Stripe's status, body or request
+  values; its unexpected-error log carries only a fixed, non-PII `reason` (HTTP status
+  with a validated Stripe error code or type, or a transport or shape tag — never error
+  messages, params, ids, emails or URLs).
 - Only the app service routes `/billing/webhook`, ahead of the browser pages, so no
   session, cookie or CSRF check reaches it.
 - The webhook takes only POST with a JSON body, and a signature more than 5 minutes old

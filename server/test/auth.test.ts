@@ -1077,10 +1077,11 @@ test("billing checkout and portal: 503 without config; signed-in CSRF forms; the
     expect(stripe.calls).toEqual([listCall]);
     stripe.down = "POST /v1/billing_portal/sessions";
     expect((await send("/billing/portal", {})).status).toBe(503);
-    // Logged as a sign-in failure is: where, class and code, nothing of Stripe's.
+    // Logged as a sign-in failure is: where, fixed non-PII reason, class and
+    // code, never Stripe's message or request values.
     expect(logged.mock.calls.map(([line]) => String(line))).toEqual(
       Array(2).fill(
-        '{"event":"unexpected_error","where":"billing","class":"AuthError","code":"billing_unavailable"}',
+        '{"event":"unexpected_error","where":"billing","reason":"stripe_http_500","class":"AuthError","code":"billing_unavailable"}',
       ),
     );
     logged.mockRestore();
@@ -1120,7 +1121,7 @@ test("billing checkout and portal: 503 without config; signed-in CSRF forms; the
     await leavesFor(await send("/billing/checkout", {}), checkoutUrl);
     expect(failing.mock.calls.map(([line]) => String(line))).toEqual(
       Array(2).fill(
-        '{"event":"unexpected_error","where":"billing","class":"AuthError","code":"billing_unavailable"}',
+        '{"event":"unexpected_error","where":"billing","reason":"stripe_http_500","class":"AuthError","code":"billing_unavailable"}',
       ),
     );
     failing.mockRestore();
@@ -4351,9 +4352,21 @@ test("checkout reads Stripe before trusting a stored subscription, stores what i
       expect(await access()).toBe(had);
     }
     // Logged either way, so a read that keeps failing stays visible.
+    const reasonFor = (how: string) =>
+      how === "5xx"
+        ? "stripe_http_502"
+        : how === "unreachable"
+          ? "stripe_network"
+          : "stripe_timeout";
     expect(quiet.mock.calls.map(([line]) => String(line))).toEqual(
-      Array(failures.length).fill(
-        '{"event":"unexpected_error","where":"billing","class":"AuthError","code":"billing_unavailable"}',
+      failures.map(([, how]) =>
+        JSON.stringify({
+          event: "unexpected_error",
+          where: "billing",
+          reason: reasonFor(how),
+          class: "AuthError",
+          code: "billing_unavailable",
+        }),
       ),
     );
     // A test account is refused before any Stripe call, whatever it holds.

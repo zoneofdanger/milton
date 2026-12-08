@@ -142,6 +142,13 @@ checked-out commit itself, which would count no migration as new.
   homepage's list of setup guides has no section with that id on `/setup`, or when a
   `*_COMMAND` that `/setup` imports from `connect.ts` is missing from `/agents.md`'s
   source.
+- The sitemap and robots check fails when `/robots.txt` does not point at
+  `https://www.meetmilton.com/sitemap.xml`, when `/sitemap.xml` drifts from the set of
+  indexable `apps/site/src/pages/*.astro` pages (excluding `noindex` pages), or when
+  `apps/site/vercel.json` drops their `Content-Type` headers.
+- The MCP Registry manifest check fails when root `server.json` drifts from
+  `com.meetmilton/milton`, the 100-character description cap, `MCP_URL` in `connect.ts`,
+  or tracked site/theme icon assets.
 - The shared-facts check also reads the server's TypeScript (`server/src/**/*.ts`), where
   text an AI relays, such as the `subscription_required` message, can state the price or
   trial; that message builds its price from `facts.ts`.

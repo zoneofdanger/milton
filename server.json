@@ -1,0 +1,30 @@
+{
+  "$schema": "https://static.modelcontextprotocol.io/schemas/2025-12-11/server.schema.json",
+  "name": "com.meetmilton/milton",
+  "title": "Milton",
+  "description": "Milton keeps what you wrote and what you changed. Your AI reads it before it drafts.",
+  "version": "1.0.0",
+  "websiteUrl": "https://www.meetmilton.com",
+  "repository": {
+    "url": "https://github.com/zoneofdanger/milton",
+    "source": "github"
+  },
+  "icons": [
+    {
+      "src": "https://www.meetmilton.com/apple-touch-icon.png",
+      "mimeType": "image/png",
+      "sizes": ["180x180"]
+    },
+    {
+      "src": "https://www.meetmilton.com/favicon.svg",
+      "mimeType": "image/svg+xml",
+      "sizes": ["any"]
+    }
+  ],
+  "remotes": [
+    {
+      "type": "streamable-http",
+      "url": "https://mcp.meetmilton.com/mcp"
+    }
+  ]
+}

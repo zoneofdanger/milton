@@ -299,13 +299,12 @@ test("a drafted memo stores code's own changes, unlabelled: Markdown-only ones m
     const rows = async (memo: string) =>
       (
         await local.pg.query(
-          `SELECT n,draft_start,draft_end,final_start,final_end,"before","after",truncated,about,"by",tweak_id
+          `SELECT n,draft_start,draft_end,final_start,final_end,"before","after",truncated,about
             FROM memo_changes WHERE memo_id=$1 ORDER BY n`,
           [memo],
         )
       ).rows;
-    // Each row is code's own cut of the stored texts at its offsets; no row
-    // carries a label or a link to a legacy note.
+    // Each row is code's own cut of the stored texts at its offsets.
     expect(await rows(saved.memo!.memo_id)).toEqual([
       {
         n: 0,
@@ -317,8 +316,6 @@ test("a drafted memo stores code's own changes, unlabelled: Markdown-only ones m
         after: "Dana —",
         truncated: false,
         about: null,
-        by: null,
-        tweak_id: null,
       },
       {
         n: 1,
@@ -330,8 +327,6 @@ test("a drafted memo stores code's own changes, unlabelled: Markdown-only ones m
         after: "**Thursday**",
         truncated: false,
         about: "format",
-        by: null,
-        tweak_id: null,
       },
       {
         n: 2,
@@ -343,8 +338,6 @@ test("a drafted memo stores code's own changes, unlabelled: Markdown-only ones m
         after: "–S",
         truncated: false,
         about: null,
-        by: null,
-        tweak_id: null,
       },
     ]);
     // A replay reads the counts back from the stored rows.
@@ -787,12 +780,6 @@ test("what qualifies: drafted, kept, itemized, steered memos small enough to ser
       {
         name: "final too big to serve",
         memo: { first_draft: "Hi there friend", final: `Hey there ${big}` },
-        serves: false,
-      },
-      {
-        name: "labelled row",
-        memo: { first_draft: "Hi Dana.", final: "Dana —" },
-        then: ["UPDATE memo_changes SET about='voice', by='person'"],
         serves: false,
       },
       {

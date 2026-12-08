@@ -8,7 +8,6 @@ import {
   jsonb,
   timestamp,
   primaryKey,
-  unique,
   uniqueIndex,
   foreignKey,
   index,
@@ -22,26 +21,13 @@ const tsvector = customType<{ data: string }>({ dataType: () => "tsvector" });
 
 const createdAt = () =>
   timestamp("created_at", { withTimezone: true }).notNull().defaultNow();
-// Changing this default needs a migration. Application code reads body_bytes,
-// description_bytes and report_body_bytes; nothing reads reason_bytes since the
-// card version guard went with the old writing tables (0013).
-const limits = {
-  body_bytes: 131072,
-  description_bytes: 500,
-  reason_bytes: 500,
-  report_body_bytes: 262144,
-};
 export const storeConfig = pgTable(
   "store_config",
   {
     singleton: integer("singleton").primaryKey(),
     trialsEnabled: boolean("trials_enabled").notNull().default(false),
-    limits: jsonb("limits_json").notNull().default(limits),
   },
-  (t) => [
-    check("config_singleton", sql`${t.singleton} = 1`),
-    check("config_limits_object", sql`jsonb_typeof(${t.limits}) = 'object'`),
-  ],
+  (t) => [check("config_singleton", sql`${t.singleton} = 1`)],
 );
 export const users = pgTable(
   "users",
@@ -133,25 +119,6 @@ export const identities = pgTable(
     primaryKey({ columns: [t.provider, t.subject] }),
     index("identities_by_user").on(t.userId),
     check("identities_subject", sql`${t.subject} <> ''`),
-  ],
-);
-// Assistants a person disconnected from Milton, keyed by sign-in identity and
-// OAuth client. No foreign key to users: a row outlives account deletion so a
-// later account for the same identity stays protected until reconnection.
-export const assistantDisconnects = pgTable(
-  "assistant_disconnects",
-  {
-    provider: text("provider").notNull(),
-    subject: text("subject").notNull(),
-    clientId: text("client_id").notNull(),
-    createdAt: createdAt(),
-  },
-  (t) => [
-    primaryKey({ columns: [t.provider, t.subject, t.clientId] }),
-    check(
-      "assistant_disconnects_bounds",
-      sql`char_length(${t.provider}) BETWEEN 1 AND 64 AND char_length(${t.subject}) BETWEEN 1 AND 512 AND char_length(${t.clientId}) BETWEEN 1 AND 2048`,
-    ),
   ],
 );
 // Bearer keys a person creates for headless agents. Only the SHA-256 of the
@@ -366,18 +333,11 @@ export const memos = pgTable(
     // person gave the writing.
     firstDraftState: text("first_draft_state").notNull(),
     final: text("final").notNull(),
-    rounds: integer("rounds"),
     // Normalized token Levenshtein, first draft to final, over the longer.
     change: doublePrecision("change"),
     // own: the person's words; steered: a drafted final in which code finds
     // a change from its first draft; untouched: one in which it finds none.
     tier: text("tier").notNull(),
-    // The get_report read before the draft, and the tweak ids it served.
-    reportId: text("report_id"),
-    servedTweakIds: text("served_tweak_ids")
-      .array()
-      .notNull()
-      .default(sql`'{}'::text[]`),
     clientJson: text("client_json").notNull(),
     requestId: text("request_id").notNull(),
     createdAt: createdAt(),
@@ -414,7 +374,7 @@ export const memos = pgTable(
     ),
     check(
       "memos_first_draft",
-      sql`${t.firstDraftState} IN ('kept','missing','none') AND (${t.firstDraft} IS NOT NULL) = (${t.firstDraftState} = 'kept') AND (${t.mode} IS NULL) = (${t.firstDraftState} = 'none') AND (${t.firstDraftState} <> 'none' OR ${t.rounds} IS NULL) AND (${t.change} IS NULL OR ${t.firstDraftState} = 'kept')`,
+      sql`${t.firstDraftState} IN ('kept','missing','none') AND (${t.firstDraft} IS NOT NULL) = (${t.firstDraftState} = 'kept') AND (${t.mode} IS NULL) = (${t.firstDraftState} = 'none') AND (${t.change} IS NULL OR ${t.firstDraftState} = 'kept')`,
     ),
     check(
       "memos_mode",
@@ -425,18 +385,10 @@ export const memos = pgTable(
       sql`btrim(${t.final}) <> '' AND octet_length(${t.final}) <= 262144 AND (${t.firstDraft} IS NULL OR octet_length(${t.firstDraft}) <= 262144)`,
     ),
     check(
-      "memos_rounds",
-      sql`${t.rounds} IS NULL OR ${t.rounds} BETWEEN 0 AND 1000`,
-    ),
-    check(
       "memos_change",
       sql`${t.change} IS NULL OR (${t.change} >= 0 AND ${t.change} <= 1)`,
     ),
     check("memos_tier", sql`${t.tier} IN ('own','steered','untouched')`),
-    check(
-      "memos_served",
-      sql`cardinality(${t.servedTweakIds}) <= 10 AND (${t.reportId} IS NOT NULL OR cardinality(${t.servedTweakIds}) = 0)`,
-    ),
     check(
       "memos_client_object",
       sql`jsonb_typeof(${t.clientJson}::jsonb)='object'`,
@@ -453,66 +405,10 @@ export const memos = pgTable(
     ),
   ],
 );
-// One line about what the person made an AI change. Matched through the memos
-// that cite it; its count is its number of citations. The person can reword
-// it; norm (case, spacing and trailing punctuation folded) keeps one tweak per
-// wording, so an exact repeat reuses it.
-export const tweaks = pgTable(
-  "tweaks",
-  {
-    userId: text("user_id")
-      .notNull()
-      .references(() => users.id, { onDelete: "cascade" }),
-    id: text("id").notNull(),
-    text: text("text").notNull(),
-    norm: text("norm").notNull(),
-    clientJson: text("client_json").notNull(),
-    createdAt: createdAt(),
-    // When the person last reworded it; its score counts from then.
-    textChangedAt: timestamp("text_changed_at", { withTimezone: true }),
-  },
-  (t) => [
-    primaryKey({ columns: [t.userId, t.id] }),
-    unique("tweaks_norm").on(t.userId, t.norm),
-    check("tweaks_text", oneLineCheck(t.text, 200)),
-    check("tweaks_norm_check", sql`${t.norm} <> ''`),
-    check(
-      "tweaks_client_object",
-      sql`jsonb_typeof(${t.clientJson}::jsonb)='object'`,
-    ),
-  ],
-);
-// One row per memo and tweak it taught. Forgetting a memo deletes its rows; a
-// tweak left with none is deleted in the same transaction.
-export const tweakCitations = pgTable(
-  "tweak_citations",
-  {
-    userId: text("user_id").notNull(),
-    memoId: text("memo_id").notNull(),
-    tweakId: text("tweak_id").notNull(),
-  },
-  (t) => [
-    primaryKey({ columns: [t.userId, t.memoId, t.tweakId] }),
-    foreignKey({
-      name: "tweak_citations_memo_fk",
-      columns: [t.userId, t.memoId],
-      foreignColumns: [memos.userId, memos.id],
-    }).onDelete("cascade"),
-    foreignKey({
-      name: "tweak_citations_tweak_fk",
-      columns: [t.userId, t.tweakId],
-      foreignColumns: [tweaks.userId, tweaks.id],
-    }).onDelete("cascade"),
-    index("tweak_citations_by_tweak").on(t.userId, t.tweakId),
-  ],
-);
 // What changed from a memo's kept first draft to its final (0015): one row per
 // spot code found, in text order. Offsets are UTF-16 indices into first_draft
 // and final; each side is cut to 300 characters, with truncated set. about is
-// 'format' for a Markdown-only spot and otherwise NULL; the label columns (by,
-// and about's voice and content) and tweak_id are unused in this release and
-// stay NULL. The schema still allows a labelled row whose tweak its memo cites;
-// deleting that tweak would keep the change and clear the link.
+// 'format' for a Markdown-only spot and otherwise NULL.
 export const memoChanges = pgTable(
   "memo_changes",
   {
@@ -526,12 +422,8 @@ export const memoChanges = pgTable(
     before: text("before").notNull(),
     after: text("after").notNull(),
     truncated: boolean("truncated").notNull().default(false),
-    // format, from code, for a Markdown-only spot; voice and content are
-    // unused in this release.
+    // format, from code, for a Markdown-only spot; otherwise NULL.
     about: text("about"),
-    // Unused in this release (person, asked or unasked).
-    by: text("by"),
-    tweakId: text("tweak_id"),
   },
   (t) => [
     primaryKey({ columns: [t.userId, t.memoId, t.n] }),
@@ -540,16 +432,6 @@ export const memoChanges = pgTable(
       columns: [t.userId, t.memoId],
       foreignColumns: [memos.userId, memos.id],
     }).onDelete("cascade"),
-    // Clears only tweak_id (PostgreSQL 15's column list), keeping the change.
-    foreignKey({
-      name: "memo_changes_citation_fk",
-      columns: [t.userId, t.memoId, t.tweakId],
-      foreignColumns: [
-        tweakCitations.userId,
-        tweakCitations.memoId,
-        tweakCitations.tweakId,
-      ],
-    }).onDelete("set null (tweak_id)" as "set null"),
     check("memo_changes_n", sql`${t.n} BETWEEN 0 AND 119`),
     check(
       "memo_changes_offsets",
@@ -561,52 +443,7 @@ export const memoChanges = pgTable(
     ),
     check(
       "memo_changes_labels",
-      sql`(${t.about} IS NULL OR ${t.about} IN ('voice','content','format')) AND (${t.by} IS NULL OR ${t.by} IN ('person','asked','unasked')) AND (${t.by} IS NULL) = (${t.about} IS NULL OR ${t.about} = 'format')`,
-    ),
-    check(
-      "memo_changes_tweak",
-      // IS TRUE: with about and by NULL the test is NULL, which a CHECK passes.
-      sql`${t.tweakId} IS NULL OR (${t.about} = 'voice' AND ${t.by} IN ('person','asked')) IS TRUE`,
-    ),
-  ],
-);
-// Each get_report an AI read: its id and the tweak ids it served, so a memo
-// saved after it records what was served without the AI reporting it.
-export const servedReports = pgTable(
-  "served_reports",
-  {
-    userId: text("user_id")
-      .notNull()
-      .references(() => users.id, { onDelete: "cascade" }),
-    id: text("id").notNull(),
-    tweakIds: text("tweak_ids").array().notNull(),
-    createdAt: createdAt(),
-  },
-  (t) => [
-    primaryKey({ columns: [t.userId, t.id] }),
-    check("served_reports_tweaks", sql`cardinality(${t.tweakIds}) <= 10`),
-  ],
-);
-// The person's own voice guide, append-only: the highest version is current,
-// and every save carries the version it read.
-export const coverSheets = pgTable(
-  "cover_sheets",
-  {
-    userId: text("user_id")
-      .notNull()
-      .references(() => users.id, { onDelete: "cascade" }),
-    version: integer("version").notNull(),
-    text: text("text").notNull(),
-    actorJson: text("actor_json").notNull(),
-    createdAt: createdAt(),
-  },
-  (t) => [
-    primaryKey({ columns: [t.userId, t.version] }),
-    check("cover_sheets_version", sql`${t.version} > 0`),
-    check("cover_sheets_text", sql`char_length(${t.text}) <= 1500`),
-    check(
-      "cover_sheets_actor",
-      sql`jsonb_typeof(${t.actorJson}::jsonb)='object'`,
+      sql`${t.about} IS NULL OR ${t.about} = 'format'`,
     ),
   ],
 );

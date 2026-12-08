@@ -70,28 +70,20 @@ production order and snapshots are in [migrations](deploy/migrations.md).
     only `id`, `status` and `created_at`, so with app and MCP UPDATE on `id` only (005)
     and nothing for auth, no runtime login can set `test_account`; the owner alone marks
     an account. Rerun 011 after any rerun of 005, which restores table-wide INSERT.
-  - `014-memos-roles.sql` (after `0012` and 005): MCP may insert, read and delete memos
-    and update only their context columns; insert and read kinds, served reports and
-    cover sheet versions; insert, read and delete tweaks; insert and read citations; and
-    read the Keep memos switch. App may read and delete memos and kinds, read citations,
-    read, delete and reword tweaks, read and append cover sheet versions, and read and
-    set the switch. Neither runtime can update a memo's words (a replace deletes the
-    memo and inserts its successor under the same id, with these grants;
-    [saves](saves.md#replacing-a-final)), and neither deletes citations itself:
-    forgetting a memo, deleting a tweak and account erasure remove them through the
-    foreign keys' cascades, which run as the table owner. The code uses a subset: it
-    inserts and updates no cover sheet version, legacy tweak, citation or served report,
-    and rewords no tweak ([saves](saves.md)). Those grants stay, unused, until a later
-    cleanup, on Peter's word, revokes them and drops the retired tables and columns
-    ([memos](memos.md#legacy-data)).
+  - `014-memos-roles.sql` (after `0012` and 005) and `016-memo-evidence-roles.sql`
+    (after `0015`): pre-`0018` memo grant sets that also named tables `0018` dropped;
+    neither is rerun after `0018`.
   - `015-drop-guide-roles.sql` dropped the guide roles; none exists.
-  - `016-memo-evidence-roles.sql` (after `0015`): restates 014's whole set for the memo
-    tables, revoking first, so rerun it after any rerun of 014. It adds MCP insert and
-    read on `memo_changes`, and app read on `memo_changes`, `UPDATE(request)` on
-    `memos` (the TPS page's Remove) and `UPDATE(text_changed_at)` on `tweaks` (a
-    reword). Neither runtime can change or delete a stored change; forgetting a memo,
-    deleting a tweak and account erasure remove or unlink them through the foreign keys'
-    actions, as the owner.
+  - `017-memo-roles.sql` (after `0018`): rerunnable grant set on the four surviving memo
+    tables (`memos`, `memo_kinds`, `memo_settings`, `memo_changes`), revoking first. MCP
+    may insert, read and delete memos and update only their context columns; insert and
+    read kinds and `memo_changes`; and read the Keep memos switch. App may read and
+    delete memos and kinds, update only `memos.request` (the TPS page's Remove), read
+    `memo_changes`, and read and set the Keep memos switch (`UPDATE(keep_memos,
+updated_at)`). Neither runtime can update a memo's words (a replace deletes the memo
+    and inserts its successor under the same id, with these grants;
+    [saves](saves.md#replacing-a-final)) or change or delete a stored change; forgetting
+    a memo and account erasure cascade through foreign keys as the table owner.
 - `trial_accounts.stripe_revision` (Drizzle `0011`) needs no grant file: app's
   table-wide grant on `trial_accounts` (005) covers it, and MCP's column list leaves it
   out.
@@ -129,10 +121,10 @@ production order and snapshots are in [migrations](deploy/migrations.md).
 
 ## What the schema enforces
 
-- The memo tables (`0012`) check each column's shape against the memo bounds in
-  [memos](memos.md#bounds): the first-draft state matching the first draft and mode, the
-  tier, and served tweaks only with a report id. Kind labels and tweak forms are unique
-  per account (labels in any letter case), and cover sheet versions are positive.
+- The memo tables (`0012`, retired objects dropped in `0018`) check each column's shape
+  against the memo bounds in [memos](memos.md#bounds): the first-draft state matching the
+  first draft, mode and change score, and the tier. Kind labels are unique per account in
+  any letter case.
 - A memo's search vector (summary, purpose, audience and final, English) is a generated
   column ([reports](reports.md)); the request is not in it.
 - `0015` checks a memo's `request` (only on a drafted memo, 1 to 600 characters, trimmed
@@ -140,19 +132,12 @@ production order and snapshots are in [migrations](deploy/migrations.md).
   `changes_state` (`itemized` or `too_large`, only with a kept first draft).
   `memo_changes` rows (key: account, memo, `n` from 0 to 119) cascade from their memo;
   each side is at most 300 characters and not both empty, offsets come in start/end
-  pairs with start at most end, `by` is set exactly when `about` is `voice` or
-  `content`, and a tweak sits only on a voice change by the person or asked for (the
-  check is `IS TRUE`, so a row without labels, where the test is NULL, holds none). A
-  row's tweak references its memo's citation (`(user_id, memo_id, tweak_id)` →
-  `tweak_citations`), and deleting the tweak sets only `tweak_id` to null (PostgreSQL
-  15's column list).
-- `0016` loosened three checks, ahead of code that needs them: `memos_first_draft` lets a
-  kept or missing first draft go without `rounds` (a memo with no first draft still has
-  none), and `memos_request_id` and `save_request_id` take any `request_id` of 1 to 64
-  ASCII letters, digits and `.`, `_`, `:`, `-` (`^[A-Za-z0-9._:-]{1,64}$`) instead of
-  exactly 36 characters. The code before memos and tweaks only wrote only UUIDs, and
-  rounds whenever there was a first draft; the code now writes any such id and never
-  rounds, so the previous revisions still satisfy every loosened check.
+  pairs with start at most end, and `memo_changes_labels` (tightened in `0018`) enforces
+  `about IS NULL OR about = 'format'`.
+- `0016` loosened `memos_request_id` and `save_request_id` to take any `request_id` of 1
+  to 64 ASCII letters, digits and `.`, `_`, `:`, `-` (`^[A-Za-z0-9._:-]{1,64}$`) instead
+  of exactly 36 characters (and loosened `memos_first_draft` for `rounds`, which `0018`
+  later dropped).
 - `0017` adds `memos_request_typed`, the request's line and paste rules that the save
   checks first ([memos](memos.md#the-request)): at most 11 line breaks (12 lines), and
   no line starting with `>`, an "On … wrote:" line or a `From:` or `Subject:` header,
@@ -162,13 +147,10 @@ production order and snapshots are in [migrations](deploy/migrations.md).
   (`server/test/request-rules.ts`, in the tests and the integration suite). Its one
   deliberate looseness: a space character a later Unicode version adds to JavaScript's
   `\s` passes the check while the code refuses its line (`schema.ts`).
-- In this release the save writes only code's rows: offsets, the two cut sides,
-  `truncated`, and `about` = `format` for a Markdown-only spot, else NULL. The label
-  columns (`by`, and `about`'s `voice` and `content`) and `tweak_id` exist but are
-  unused and stay NULL; the checks and the citation key above stay in place for a later
-  release ([memos](memos.md#changes)).
-- Account erasure cascades every memo, kind, tweak, citation, served report, cover sheet
-  version and switch row ([deletion](deletion.md)).
+- The save writes only code's change rows: offsets, the two cut sides, `truncated`, and
+  `about` = `format` for a Markdown-only spot, else NULL ([memos](memos.md#changes)).
+- Account erasure cascades every memo, change, kind and switch row
+  ([deletion](deletion.md)).
 - A receipt is written once with its outcome and cannot change; `save_request_hashes`
   checks the input hash's form ([saves](saves.md)).
 - `users.test_account` (`0009`, default false) marks the fictional end-to-end check
@@ -189,21 +171,24 @@ production order and snapshots are in [migrations](deploy/migrations.md).
 
 ## Migrations
 
-- There are three tracks: Drizzle (`server/drizzle/`, `0000` to `0017`), owner files
-  (`server/migrations/`, numbered up to `016`) and native auth (`apps/auth/migrations/`,
+- There are three tracks: Drizzle (`server/drizzle/`, `0000` to `0018`), owner files
+  (`server/migrations/`, numbered up to `017`) and native auth (`apps/auth/migrations/`,
   `000` to `010`).
 - Fresh installs use one Drizzle baseline (`0000_baseline.sql`: the original 14 tables,
   seven guard functions and triggers, the `milton_runtime` role and its grants, and the
   singleton `store_config` seed); a populated older database refuses it. Older revisions
   are unsupported.
-- Fresh installs apply every migration in `drizzle/` in order, with the owner files
-  through 015 between `0012` and `0013` (005 grants on tables 0013 drops; 015 runs
-  first, as in the release), and 016 after `0015`. After `0013`, `005-app-roles.sql` is
-  never rerun. `server/test/fresh-schema.ts` defines this 5-phase bootstrap manifest in
-  one place (verifying `server/drizzle/meta/_journal.json` matches every
-  `server/drizzle/*.sql` file and filtering `server/migrations/` to `.sql` files) for both
-  the single-session PGlite test (`server/test/deletion-inventory.test.ts`) and the
-  multi-role PostgreSQL 18 integration suite (`server/scripts/integration/context.ts`).
+- Fresh installs apply every migration in `drizzle/` in order across 7 phases: Drizzle
+  `0000`–`0012`, native auth, owner files through `015` (`005` grants on tables `0013`
+  drops; `015` runs before `0013`), Drizzle `0013`–`0017`, owner file `016` (`016` grants
+  on `0015`'s `memo_changes` and on retired tables `0018` drops), Drizzle `0018` onward,
+  and owner files from `017` onward. After `0013`, `005-app-roles.sql` is never rerun;
+  after `0018`, `014-memos-roles.sql` and `016-memo-evidence-roles.sql` are never rerun
+  (use `017-memo-roles.sql`). `server/test/fresh-schema.ts` defines this 7-phase
+  bootstrap manifest in one place (verifying `server/drizzle/meta/_journal.json` matches
+  every `server/drizzle/*.sql` file and filtering `server/migrations/` to `.sql` files)
+  for both the single-session PGlite test (`server/test/deletion-inventory.test.ts`) and
+  the multi-role PostgreSQL 18 integration suite (`server/scripts/integration/context.ts`).
 - **PGlite role-guard contract:** `server/drizzle/` migrations must not contain unguarded
   grants to Cloud Run login roles (`milton_app_runtime`, `milton_mcp_runtime`,
   `milton_auth_runtime`). `server/test/local-store.ts` and standalone Drizzle tests
@@ -235,7 +220,15 @@ production order and snapshots are in [migrations](deploy/migrations.md).
   rewriting them; it runs with traffic open after the request-id preflight in
   [migrations](deploy/migrations.md#additive-and-incompatible-changes).
   `0017_request_rules` added one check, validating every memo without rewriting it,
-  after the request preflight in the same section.
+  after the request preflight in the same section. `0018_drop_retired_writing` dropped
+  the five retired legacy tables (`tweak_citations`, `tweaks`, `cover_sheets`,
+  `served_reports`, `assistant_disconnects`) and six retired columns
+  (`memo_changes.{by,tweak_id}`, `memos.{rounds,report_id,served_tweak_ids}`,
+  `store_config.limits_json`), explicitly rewrote `memos_first_draft` and tightened
+  `memo_changes_labels` to `about IS NULL OR about = 'format'`, taking upfront
+  `ACCESS EXCLUSIVE` locks in runtime lock order (`users`, `store_config`, `memos`,
+  `memo_changes`, then the five retired tables) under 5 s lock and 30 s statement limits;
+  owner file `017-memo-roles.sql` restates the surviving memo table grants afterwards.
 - The unread `deleted_identities` table (`0005`), the legacy mapping table
   `milton_app.legacy_mapping` (owner file `008`), the generated `payload_bytes` columns (`0006`), the daily allowance's
   `usage_daily` table and `daily_calls` key (`0008`) and the app session's stored native
@@ -248,7 +241,7 @@ production order and snapshots are in [migrations](deploy/migrations.md).
   reverse SQL. When a migration drops something the running code reads, release the
   code first: a drop names the merged PR that stopped the code (`code-stopped-by`). Until
   Milton officially launches, there are no compatibility shims or rollback scripts. The
-  rollback-safe checklist for dropping the retired writing tables and columns is in
+  record of the deferred schema cleanup (`#235`, `#249`, `0018`) is in
   [migrations](deploy/migrations.md#deferred-schema-cleanup).
 - Run one migrator at a time. DDL and journal writes commit together; for an uncertain
   command outcome inspect the actual schema and journal before retrying.

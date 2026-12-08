@@ -9,9 +9,17 @@ import { AUTH_MIGRATIONS } from "../../apps/auth/scripts/migrations";
 export const DROP_OLD_WRITING_TAG = "0013_drop_old_writing";
 
 /** Last owner migration in server/migrations/ applied before 0013_drop_old_writing.
- * 016-memo-evidence-roles.sql grants on 0015_memo_evidence's table, so it and all
- * later owner files run after the post-drop Drizzle migrations. */
+ * 016-memo-evidence-roles.sql grants on 0015_memo_evidence's table (and retired
+ * memo tables 0018 drops), so it runs between 0013..0017 and 0018. */
 export const LAST_PRE_DROP_OWNER_FILE = "015-drop-guide-roles.sql";
+
+/** Drizzle migration that drops the retired writing tables and columns
+ * referenced by 014-memos-roles.sql and 016-memo-evidence-roles.sql; 016 must
+ * run before it and 017-memo-roles.sql runs after it. */
+export const DROP_RETIRED_WRITING_TAG = "0018_drop_retired_writing";
+
+/** Last owner migration in server/migrations/ applied before 0018_drop_retired_writing. */
+export const LAST_PRE_RETIRED_DROP_OWNER_FILE = "016-memo-evidence-roles.sql";
 
 export const AUTH_PREREQUISITES_FILE = "000-owner-prerequisites.sql";
 
@@ -38,8 +46,10 @@ export interface BootstrapManifest {
   readonly authPrerequisitesFile: string;
   readonly authMigrationFiles: readonly string[];
   readonly preDropOwnerFiles: readonly string[];
-  readonly postDropDrizzleTags: readonly string[];
-  readonly postDropOwnerFiles: readonly string[];
+  readonly preRetiredDropDrizzleTags: readonly string[];
+  readonly preRetiredDropOwnerFiles: readonly string[];
+  readonly postRetiredDropDrizzleTags: readonly string[];
+  readonly postRetiredDropOwnerFiles: readonly string[];
 }
 
 function listSqlFiles(dir: string): string[] {
@@ -62,12 +72,14 @@ export function assertJournalMatchesSqlFiles(
   );
 }
 
-/** Loads and verifies the 5-phase fresh-schema bootstrap manifest from `repoRoot`:
+/** Loads and verifies the 7-phase fresh-schema bootstrap manifest from `repoRoot`:
  * 1. Drizzle through 0012 (`preDropDrizzleTags`)
  * 2. Native auth (`authPrerequisitesFile` + `authMigrationFiles`)
  * 3. Owner files through 015 (`preDropOwnerFiles`)
- * 4. Drizzle from 0013 onward (`postDropDrizzleTags`)
- * 5. Owner files after 015 (`postDropOwnerFiles`)
+ * 4. Drizzle 0013 through 0017 (`preRetiredDropDrizzleTags`)
+ * 5. Owner file 016 (`preRetiredDropOwnerFiles`)
+ * 6. Drizzle from 0018 onward (`postRetiredDropDrizzleTags`)
+ * 7. Owner files after 016 (`postRetiredDropOwnerFiles`)
  *
  * Pure filesystem read on call — no bun:test imports, no top-level side effects,
  * and safe on percent-encoded file:// URLs (uses fileURLToPath). */
@@ -87,11 +99,27 @@ export function loadBootstrapManifest(repoRoot: URL): BootstrapManifest {
   );
   assert.ok(dropAt > 0, "the journal lists the old writing tables' drop");
 
+  const retiredDropAt = journal.entries.findIndex(
+    (entry) => entry.tag === DROP_RETIRED_WRITING_TAG,
+  );
+  assert.ok(
+    retiredDropAt > dropAt,
+    "the journal lists the retired writing tables' drop after 0013",
+  );
+
   const ownerFiles = listSqlFiles(migrationsDir);
   const lastPreDropAt = ownerFiles.indexOf(LAST_PRE_DROP_OWNER_FILE);
   assert.ok(
     lastPreDropAt >= 0,
     `server/migrations/ lists ${LAST_PRE_DROP_OWNER_FILE}`,
+  );
+
+  const lastPreRetiredDropAt = ownerFiles.indexOf(
+    LAST_PRE_RETIRED_DROP_OWNER_FILE,
+  );
+  assert.ok(
+    lastPreRetiredDropAt > lastPreDropAt,
+    `server/migrations/ lists ${LAST_PRE_RETIRED_DROP_OWNER_FILE} after ${LAST_PRE_DROP_OWNER_FILE}`,
   );
 
   return {
@@ -105,9 +133,16 @@ export function loadBootstrapManifest(repoRoot: URL): BootstrapManifest {
     authPrerequisitesFile: AUTH_PREREQUISITES_FILE,
     authMigrationFiles: AUTH_MIGRATIONS.map((name) => `${name}.up.sql`),
     preDropOwnerFiles: ownerFiles.slice(0, lastPreDropAt + 1),
-    postDropDrizzleTags: journal.entries
-      .slice(dropAt)
+    preRetiredDropDrizzleTags: journal.entries
+      .slice(dropAt, retiredDropAt)
       .map((entry) => entry.tag),
-    postDropOwnerFiles: ownerFiles.slice(lastPreDropAt + 1),
+    preRetiredDropOwnerFiles: ownerFiles.slice(
+      lastPreDropAt + 1,
+      lastPreRetiredDropAt + 1,
+    ),
+    postRetiredDropDrizzleTags: journal.entries
+      .slice(retiredDropAt)
+      .map((entry) => entry.tag),
+    postRetiredDropOwnerFiles: ownerFiles.slice(lastPreRetiredDropAt + 1),
   };
 }

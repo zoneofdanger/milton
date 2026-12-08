@@ -518,10 +518,9 @@ test("a stale client's get_cover_sheet, and each removed create_memo field in ev
         (await call("create_memo", { request_id: plainId, memo: plainMemo }))
           .value,
       ).toMatchObject({ status: "saved" });
-      // The delayed commit: no receipt when the lookup runs, then the
-      // pre-release attempt under that id commits (as the code before the
-      // release wrote it: rounds, its receipt). The resend under the same id
-      // meets that receipt as request_id_reused, never a second memo.
+      // The delayed commit: no receipt when the lookup runs, then an earlier
+      // attempt under that id commits (memo and receipt). The resend under the
+      // same id meets that receipt as request_id_reused, never a second memo.
       const delayedId = crypto.randomUUID();
       const delayedMemo = {
         final: "Delayed fictional final.",
@@ -538,8 +537,8 @@ test("a stale client's get_cover_sheet, and each removed create_memo field in ev
         ).value,
       ).toMatchObject({ field: "removed_unsaved" });
       await local.pg.query(
-        `INSERT INTO memos(user_id,id,medium,summary,mode,first_draft,first_draft_state,final,rounds,change,tier,client_json,request_id)
-         VALUES ('u',$1,'email',$2,'draft',$3,'kept',$4,1,0.5,'steered','{}',$5)`,
+        `INSERT INTO memos(user_id,id,medium,summary,mode,first_draft,first_draft_state,final,change,tier,client_json,request_id)
+         VALUES ('u',$1,'email',$2,'draft',$3,'kept',$4,0.5,'steered','{}',$5)`,
         [
           crypto.randomUUID(),
           memo.context.summary,

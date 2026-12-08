@@ -1,7 +1,7 @@
 import { afterEach, expect, setSystemTime, spyOn, test } from "bun:test";
 import { sql } from "drizzle-orm";
 import { resolveIdentityAccount } from "../src/store";
-import { memoSave, seedLegacy, vendorIntent } from "./store-fixtures";
+import { memoSave, vendorIntent } from "./store-fixtures";
 import {
   accountFixture,
   appFor,
@@ -388,12 +388,6 @@ test("the TPS page lists memos newest first, escaped, opens each only for its ow
     const untouched = await fixture.author.saveMemo(
       memoSave({ first_draft: "Same.", final: "Same.", mode: "draft" }),
     );
-    // A legacy note and cover sheet never reach the page.
-    await seedLegacy(fixture.pg, fixture.userId, {
-      cover: ["Legacy cover line"],
-      notes: ["legacy note <b>"],
-      citedBy: steered.memo!.memo_id,
-    });
     const own = await fixture.author.saveMemo(
       memoSave({ final: "My own words & more." }),
     );
@@ -420,8 +414,6 @@ test("the TPS page lists memos newest first, escaped, opens each only for its ow
     // No retired section: cover sheet, tweak list, reword form, rounds or
     // tweak score.
     for (const retired of [
-      "Legacy cover line",
-      "legacy note",
       'id="cover-sheet"',
       'id="tweaks"',
       "/tps/tweaks",
@@ -438,7 +430,7 @@ test("the TPS page lists memos newest first, escaped, opens each only for its ow
     expect(at(c)).toBeGreaterThan(0);
     expect(at(c)).toBeLessThan(at(b));
     expect(at(b)).toBeLessThan(at(a));
-    for (const foreign of ["Alpha", "alpha signs", alpha.memo, alpha.userId])
+    for (const foreign of ["Alpha", alpha.memo, alpha.userId])
       expect(html).not.toContain(foreign);
     const full = await fixture.send(`/tps/memo/${a}`);
     expect(full.status).toBe(200);
@@ -696,29 +688,24 @@ test("forget changes only the session account's memos; the retired tweak and cov
       }),
     );
     const memo = saved.memo!.memo_id;
-    // The session account's own legacy rows, which no web route may change.
-    const [note] = await seedLegacy(fixture.pg, fixture.userId, {
-      cover: ["No em dashes"],
-      notes: ["no opener", "two sentences"],
-      citedBy: memo,
-    });
-    const legacy = async (userId: string) =>
+    const dummyTweak = crypto.randomUUID();
+    const otherTweak = crypto.randomUUID();
+    const counts = async (userId: string) =>
       (
         await fixture.db.query(
           sql`SELECT (SELECT count(*)::int FROM memos WHERE user_id=${userId}) AS memos,
-            (SELECT string_agg(text||':'||coalesce(text_changed_at::text,''),',' ORDER BY id) FROM tweaks WHERE user_id=${userId}) AS tweaks,
-            (SELECT string_agg(version||':'||text,',' ORDER BY version) FROM cover_sheets WHERE user_id=${userId}) AS covers`,
+            (SELECT count(*)::int FROM memo_changes WHERE user_id=${userId}) AS changes`,
         )
       )[0];
-    const before = [await legacy(alpha.userId), await legacy(fixture.userId)];
+    const before = [await counts(alpha.userId), await counts(fixture.userId)];
     await fixture.send("/");
     // Stale POSTs from an old page, valid CSRF and Origin included: not
     // found, and nothing changes, for this account or another.
     for (const [path, fields] of [
-      ["/tps/tweaks/reword", { tweak: note!, text: "taken over" }],
-      ["/tps/tweaks/reword", { tweak: alpha.tweak, text: "taken over" }],
-      ["/tps/tweaks/delete", { tweak: note! }],
-      ["/tps/tweaks/delete", { tweak: alpha.tweak }],
+      ["/tps/tweaks/reword", { tweak: dummyTweak, text: "taken over" }],
+      ["/tps/tweaks/reword", { tweak: otherTweak, text: "taken over" }],
+      ["/tps/tweaks/delete", { tweak: dummyTweak }],
+      ["/tps/tweaks/delete", { tweak: otherTweak }],
       ["/tps/cover-sheet", { text: "Mine.", expected_version: "1" }],
       ["/tps/forget", { memo: alpha.memo }],
       ["/tps/request/remove", { memo: alpha.memo }],
@@ -728,7 +715,7 @@ test("forget changes only the session account's memos; the retired tweak and cov
         path,
         404,
       ]);
-    expect([await legacy(alpha.userId), await legacy(fixture.userId)]).toEqual(
+    expect([await counts(alpha.userId), await counts(fixture.userId)]).toEqual(
       before,
     );
     expect(
@@ -736,25 +723,21 @@ test("forget changes only the session account's memos; the retired tweak and cov
         sql`SELECT request FROM memos WHERE user_id=${alpha.userId}`,
       ),
     ).toEqual([{ request: "alpha asked for this" }]);
-    // Forgetting a memo takes its changes and leaves retired tweaks untouched.
+    // Forgetting a memo takes its changes and leaves other accounts untouched.
     const forgot = await fixture.send("/tps/forget", { memo });
     expect(forgot.status).toBe(303);
     expect(forgot.headers.get("Location")).toBe(
       appOrigin + "/?done=forgot#memos",
     );
     expect((await fixture.store.read()).memos).toEqual([]);
-    expect(await legacy(fixture.userId)).toEqual({
-      memos: 0,
-      tweaks: before[1]!.tweaks,
-      covers: "1:No em dashes",
-    });
-    expect(await legacy(alpha.userId)).toEqual(before[0]);
+    expect(await counts(fixture.userId)).toEqual({ memos: 0, changes: 0 });
+    expect(await counts(alpha.userId)).toEqual(before[0]);
   } finally {
     await fixture.dispose();
   }
 }, 30000);
 
-test("Keep memos turns off and on, and Delete all memos asks first, then deletes memos and kinds while leaving retired tables and other accounts untouched", async () => {
+test("Keep memos turns off and on, and Delete all memos asks first, then deletes memos and kinds while leaving other accounts untouched", async () => {
   const fixture = await memoPageFixture();
   try {
     const alpha = await otherAccount(fixture);
@@ -795,7 +778,7 @@ test("Keep memos turns off and on, and Delete all memos asks first, then deletes
     );
     expect((await fixture.store.read()).keep_memos).toBe(true);
 
-    const kept = await fixture.author.saveMemo(
+    await fixture.author.saveMemo(
       memoSave({
         first_draft: "Draft.",
         final: "Final.",
@@ -803,17 +786,11 @@ test("Keep memos turns off and on, and Delete all memos asks first, then deletes
         new_kind: "vendor decline",
       }),
     );
-    await seedLegacy(fixture.pg, fixture.userId, {
-      cover: ["Sign off –P"],
-      notes: ["be brief"],
-      citedBy: kept.memo!.memo_id,
-    });
     const counts = (userId: string) =>
       fixture.db.query(
         sql`SELECT (SELECT count(*) FROM memos WHERE user_id=${userId})::int AS memos,
-          (SELECT count(*) FROM tweaks WHERE user_id=${userId})::int AS tweaks,
-          (SELECT count(*) FROM memo_kinds WHERE user_id=${userId})::int AS kinds,
-          (SELECT count(*) FROM cover_sheets WHERE user_id=${userId})::int AS covers`,
+          (SELECT count(*) FROM memo_changes WHERE user_id=${userId})::int AS changes,
+          (SELECT count(*) FROM memo_kinds WHERE user_id=${userId})::int AS kinds`,
       );
     const confirm = await (await fixture.send("/account/memos/delete")).text();
     expect(confirm).toContain('<input type="hidden" name="confirm"');
@@ -828,7 +805,7 @@ test("Keep memos turns off and on, and Delete all memos asks first, then deletes
       (await fixture.send("/account/memos/delete", { confirm: "yes" })).status,
     ).toBe(400);
     expect(await counts(fixture.userId)).toEqual([
-      { memos: 1, tweaks: 1, kinds: 1, covers: 1 },
+      { memos: 1, changes: 1, kinds: 1 },
     ]);
     const deleted = await fixture.send("/account/memos/delete", {
       confirm: "delete all memos",
@@ -838,14 +815,13 @@ test("Keep memos turns off and on, and Delete all memos asks first, then deletes
       appOrigin + "/account/memos?done=deleted",
     );
     expect(await counts(fixture.userId)).toEqual([
-      { memos: 0, tweaks: 1, kinds: 0, covers: 1 },
+      { memos: 0, changes: 0, kinds: 0 },
     ]);
     expect(await counts(alpha.userId)).toEqual([
-      { memos: 1, tweaks: 2, kinds: 1, covers: 0 },
+      { memos: 1, changes: 1, kinds: 1 },
     ]);
     const exported = await fixture.store.exportTps();
     expect(exported).not.toContain("## Cover sheet");
-    expect(exported).not.toContain("Sign off –P");
   } finally {
     await fixture.dispose();
   }

@@ -243,6 +243,176 @@ export const migrationsAndRolesStages: readonly IntegrationStage<ServerIntegrati
           }
           await admin.query("DROP DATABASE milton_0016");
         }
+        {
+          // 0018 takes ACCESS EXCLUSIVE locks in users -> store_config -> memos ->
+          // memo_changes -> retired tables order under 5 s lock_timeout and 30 s
+          // statement_timeout: a held store_config (as trialStatus() reads it)
+          // fails 0018 in 5 s with 55P03, leaving all five tables and the journal
+          // intact; once released, 0018 drops them cleanly under those limits.
+          await admin.query("CREATE DATABASE milton_0018");
+          const folder = join(root, "drizzle-0018");
+          cpSync(new URL("./drizzle/", sourceRoot), folder, {
+            recursive: true,
+          });
+          const entries = journal.entries;
+          const at = entries.findIndex((e) => e.tag.startsWith("0018_"));
+          assert.ok(at > 0, "the journal lists 0018");
+          const through = (count: number) =>
+            writeFileSync(
+              join(folder, "meta/_journal.json"),
+              JSON.stringify({ ...journal, entries: entries.slice(0, count) }),
+            );
+          const connect = async (statement_timeout?: number) => {
+            const c = new pg.Client({
+              host: root,
+              port,
+              user: "disposable_cluster",
+              database: "milton_0018",
+              ...(statement_timeout ? { statement_timeout } : {}),
+            });
+            await c.connect();
+            return c;
+          };
+          const runner = await connect(20000),
+            other = await connect();
+          const run = () =>
+            migrate(drizzle(runner), { migrationsFolder: folder }).then(
+              () => ({ ok: true as const }),
+              (e: { cause?: { code?: string } }) => ({
+                ok: false as const,
+                code: e.cause?.code,
+              }),
+            );
+          try {
+            through(at);
+            assert.deepEqual(await run(), { ok: true });
+            const person = "m_00000000-0000-4000-8000-000000000018";
+            await other.query("INSERT INTO users(id) VALUES($1)", [person]);
+            await other.query(
+              `INSERT INTO cover_sheets(user_id,version,text,actor_json) VALUES ($1,1,'Fictional retired.','{"kind":"ai"}')`,
+              [person],
+            );
+            await other.query(
+              `CREATE TABLE ddl_limits(command text, statement_limit text, lock_limit text);
+               CREATE FUNCTION ddl_limits() RETURNS event_trigger LANGUAGE plpgsql AS $$
+               BEGIN
+                 INSERT INTO ddl_limits SELECT tg_tag, current_setting('statement_timeout'), current_setting('lock_timeout');
+               END $$;
+               CREATE EVENT TRIGGER ddl_limits ON ddl_command_end EXECUTE FUNCTION ddl_limits();`,
+            );
+            const retiredTables = [
+              "assistant_disconnects",
+              "cover_sheets",
+              "served_reports",
+              "tweak_citations",
+              "tweaks",
+            ];
+            const presentRetired = async () =>
+              (
+                await other.query<{ relname: string }>(
+                  "SELECT relname FROM pg_class WHERE relnamespace='public'::regnamespace AND relname=ANY($1) ORDER BY 1",
+                  [retiredTables],
+                )
+              ).rows.map((r) => r.relname);
+            const applied = async () =>
+              (
+                await other.query(
+                  "SELECT id,hash,created_at FROM drizzle.__drizzle_migrations ORDER BY id",
+                )
+              ).rows;
+            const oldJournal = await applied();
+            assert.equal(oldJournal.length, at);
+            assert.deepEqual(await presentRetired(), retiredTables);
+            const runnerPid = (
+              await runner.query("SELECT pg_backend_pid() pid")
+            ).rows[0].pid;
+            through(at + 1);
+            // Hold store_config in ACCESS SHARE (as trialStatus() reads it);
+            // 0018 locks users first, then waits on store_config and times out.
+            await other.query(
+              "BEGIN; SELECT trials_enabled FROM store_config WHERE singleton=1",
+            );
+            const started = Date.now();
+            const failed = run();
+            let waited = false;
+            for (let n = 0; n < 500; n++) {
+              const rows = (
+                await other.query(
+                  "SELECT relation::regclass::text tbl,mode,granted FROM pg_locks WHERE pid=$1 AND relation IN ('users'::regclass,'store_config'::regclass) ORDER BY 1",
+                  [runnerPid],
+                )
+              ).rows;
+              if (
+                rows.some(
+                  (r) =>
+                    r.tbl === "store_config" &&
+                    r.mode === "AccessExclusiveLock" &&
+                    !r.granted,
+                )
+              ) {
+                assert.deepEqual(rows, [
+                  {
+                    tbl: "store_config",
+                    mode: "AccessExclusiveLock",
+                    granted: false,
+                  },
+                  {
+                    tbl: "users",
+                    mode: "AccessExclusiveLock",
+                    granted: true,
+                  },
+                ]);
+                waited = true;
+                break;
+              }
+              await new Promise((resolve) => setTimeout(resolve, 10));
+            }
+            assert.ok(
+              waited,
+              "0018 waited on store_config after locking users",
+            );
+            const result = await failed;
+            const elapsed = Date.now() - started;
+            await other.query("ROLLBACK");
+            assert.deepEqual(result, { ok: false, code: "55P03" });
+            assert.ok(
+              elapsed >= 4500 && elapsed < 10000,
+              `0018's lock limit fired at ${elapsed} ms`,
+            );
+            assert.deepEqual(await presentRetired(), retiredTables);
+            assert.deepEqual(await applied(), oldJournal);
+            // Once released, 0018 succeeds atomically under 30 s / 5 s limits.
+            assert.deepEqual(await run(), { ok: true });
+            assert.equal((await applied()).length, at + 1);
+            assert.deepEqual(await presentRetired(), []);
+            assert.deepEqual(
+              (
+                await other.query(
+                  "SELECT command,statement_limit,lock_limit,count(*)::int n FROM ddl_limits WHERE command IN ('ALTER TABLE','DROP TABLE') GROUP BY 1,2,3 ORDER BY 1",
+                )
+              ).rows,
+              [
+                {
+                  command: "ALTER TABLE",
+                  statement_limit: "30s",
+                  lock_limit: "5s",
+                  n: 15,
+                },
+                {
+                  command: "DROP TABLE",
+                  statement_limit: "30s",
+                  lock_limit: "5s",
+                  n: 5,
+                },
+              ],
+              "every 0018 DDL statement runs under its 30 s statement and 5 s lock limits",
+            );
+          } finally {
+            await other.query("ROLLBACK").catch(() => {});
+            await Promise.allSettled([runner.end(), other.end()]);
+          }
+          await admin.query("DROP DATABASE milton_0018");
+        }
       },
     },
     {
@@ -689,16 +859,34 @@ export const migrationsAndRolesStages: readonly IntegrationStage<ServerIntegrati
         assert(
           await checkProductRuntimeRole(postgresDatabase(url("mcp")), "mcp"),
         );
-        // Memos (014, restated by 016): exactly the privileges 016 grants, and no
-        // runtime can change a memo's words or a stored change.
+        // 0018 dropped the five retired tables and six retired columns.
+        assert.deepEqual(
+          (
+            await owner.query(
+              "SELECT relname FROM pg_class WHERE relnamespace='public'::regnamespace AND relname IN ('assistant_disconnects','cover_sheets','served_reports','tweak_citations','tweaks')",
+            )
+          ).rows,
+          [],
+          "0018 dropped all five retired tables",
+        );
+        assert.deepEqual(
+          (
+            await owner.query(
+              `SELECT table_name||'.'||column_name col FROM information_schema.columns
+               WHERE table_schema='public'
+                 AND table_name||'.'||column_name IN ('memo_changes.by','memo_changes.tweak_id','memos.rounds','memos.report_id','memos.served_tweak_ids','store_config.limits_json')`,
+            )
+          ).rows,
+          [],
+          "0018 dropped all six retired columns",
+        );
+        // Memos (017-memo-roles.sql after 0018): exactly the privileges 017
+        // grants on the four surviving memo tables, and no runtime can change
+        // a memo's words or a stored change.
         const memoTables = [
           "memo_changes",
           "memos",
           "memo_kinds",
-          "tweaks",
-          "tweak_citations",
-          "served_reports",
-          "cover_sheets",
           "memo_settings",
         ];
         const privileges = async (role: string) =>
@@ -720,8 +908,6 @@ export const migrationsAndRolesStages: readonly IntegrationStage<ServerIntegrati
             )
           ).rows.map((r) => r.c);
         assert.deepEqual(await privileges("milton_mcp_runtime"), [
-          "cover_sheets:INSERT",
-          "cover_sheets:SELECT",
           "memo_changes:INSERT",
           "memo_changes:SELECT",
           "memo_kinds:INSERT",
@@ -730,13 +916,6 @@ export const migrationsAndRolesStages: readonly IntegrationStage<ServerIntegrati
           "memos:DELETE",
           "memos:INSERT",
           "memos:SELECT",
-          "served_reports:INSERT",
-          "served_reports:SELECT",
-          "tweak_citations:INSERT",
-          "tweak_citations:SELECT",
-          "tweaks:DELETE",
-          "tweaks:INSERT",
-          "tweaks:SELECT",
         ]);
         assert.deepEqual(await columnUpdates("milton_mcp_runtime"), [
           "memos.audience",
@@ -747,8 +926,6 @@ export const migrationsAndRolesStages: readonly IntegrationStage<ServerIntegrati
           "memos.summary",
         ]);
         assert.deepEqual(await privileges("milton_app_runtime"), [
-          "cover_sheets:INSERT",
-          "cover_sheets:SELECT",
           "memo_changes:SELECT",
           "memo_kinds:DELETE",
           "memo_kinds:SELECT",
@@ -756,17 +933,11 @@ export const migrationsAndRolesStages: readonly IntegrationStage<ServerIntegrati
           "memo_settings:SELECT",
           "memos:DELETE",
           "memos:SELECT",
-          "tweak_citations:SELECT",
-          "tweaks:DELETE",
-          "tweaks:SELECT",
         ]);
         assert.deepEqual(await columnUpdates("milton_app_runtime"), [
           "memo_settings.keep_memos",
           "memo_settings.updated_at",
           "memos.request",
-          "tweaks.norm",
-          "tweaks.text",
-          "tweaks.text_changed_at",
         ]);
         for (const role of ["milton_auth_runtime", "milton_runtime"])
           assert.deepEqual(await privileges(role), [], role);

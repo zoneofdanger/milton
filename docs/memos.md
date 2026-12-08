@@ -75,8 +75,7 @@ their AI saved a second memo with the same first draft, leaving the first one st
   replied to (never the quoted text, at most 200 characters), `medium`, and optional
   `audience` and `purpose` (at most 100 characters each).
 - An optional kind ([Kinds](#kinds)), the change score, the tier, the AI (issuer and
-  client), the request ID and its times. A new memo's retired columns stay empty:
-  `rounds` and `report_id` NULL, `served_tweak_ids` `{}` ([legacy data](#legacy-data)).
+  client), the request ID and its times.
 - Not asked for: intermediate drafts, the person's correction messages and other
   people's text. The ask is kept only as `request` ([The request](#the-request)).
 - A save whose final, first-draft state and first draft match a memo on file returns
@@ -93,7 +92,7 @@ their AI saved a second memo with the same first draft, leaving the first one st
   ([saves](saves.md#starting-text)).
 - `memo_context` replaces a memo's medium, summary, audience and purpose (an omitted
   optional field clears) and, when sent, its kind, and sets `context_updated_at`; it
-  never changes a memo's words, or an older memo's rounds and report metadata. The same
+  never changes a memo's words. The same
   context returns `unchanged`; an unknown memo is `invalid_memo`.
 - With **Keep memos** off, a memo with a first draft (kept or missing) is refused with
   `memos_off`; a final-only memo, writing the person asks to remember, still saves, and
@@ -217,8 +216,7 @@ changes: the AI-labelled changes and quote matching the spec proposed were left 
   which stays only for the bounds above: whole-spot rows would have pushed 8 of 37
   replayed memos to `too_large`, and a marked cut hides nothing on the memo page. A
   report never serves a cut row. `about` is `format` for a Markdown-only spot, code's
-  own marker, and NULL otherwise; no runtime query reads or writes `by` or `tweak_id`
-  ([database](database.md)).
+  own marker, and NULL otherwise (`memo_changes_labels`, [database](database.md)).
   No client-supplied change row, label or link is accepted.
 - A saved or unchanged result's `memo` carries `changes: {state, found}`: the state and
   the count of rows that are not format. A save's stored receipt holds only these, never a side
@@ -266,8 +264,8 @@ changes: the AI-labelled changes and quote matching the spec proposed were left 
   change score: 0, code found no change. It applies to edit memos too, whose tier is
   always `own`, and to memos saved before the rule, since it reads no stored tier.
 - From 60, it compares the last 30 days with the 30 before.
-- Rounds are no longer shown; eligibility is still a kept first draft and a change
-  score, whatever a memo's rounds. TPS.md omits the scoreboard.
+- Rounds are no longer stored or shown; eligibility is a kept first draft and a change
+  score. TPS.md omits the scoreboard.
 
 ## Kinds
 
@@ -283,22 +281,20 @@ changes: the AI-labelled changes and quote matching the spec proposed were left 
 
 ## Legacy data
 
-What earlier versions wrote, which runtime code no longer reads, writes, serves or
-explicitly deletes, ahead of dropping the retired tables and columns in the follow-up
-schema migration. Historical save receipts still replay verbatim
-([saves](saves.md#receipts)).
+The five retired writing tables (`cover_sheets`, `tweaks`, `tweak_citations`,
+`served_reports`, `assistant_disconnects`) and six retired columns
+(`memos.{rounds,report_id,served_tweak_ids}`, `memo_changes.{by,tweak_id}`,
+`store_config.limits_json`) were dropped in Drizzle `0018_drop_retired_writing` (after
+`#235` and `#249` stopped all code reading or writing them). TPS.md omits retired cover
+sheets and earlier notes ([TPS page](tps-page.md)).
 
-- `cover_sheets`: the person's former voice guide, every version.
-- `tweaks` and `tweak_citations`: notes AIs wrote from edits, with the memos that cited
-  them.
-- `served_reports`: what each earlier report served.
-- A memo's `rounds`, `report_id` and `served_tweak_ids`, and `memo_changes.by` and
-  `memo_changes.tweak_id`.
-- `usage_calls` rows naming `get_cover_sheet`.
+Only two legacy records remain in the database:
 
-No runtime query reads, inserts, updates or directly deletes these retired tables or
-columns (foreign-key cascades from `users` and `memos` still apply until the tables are
-dropped). TPS.md omits retired cover sheets and earlier notes ([TPS page](tps-page.md)).
+- Historical `save_requests.result_json` receipts from earlier saves, which still replay
+  verbatim marked as past receipts until account deletion ([saves](saves.md#receipts)).
+- Historical `usage_calls` rows naming `get_cover_sheet` or `list_reports`, which expire
+  after 90 days via `prune_usage_calls` (`get_cover_sheet` also remains a logged refused
+  tool name; [billing](billing.md#usage)).
 
 ## What the AI is told
 

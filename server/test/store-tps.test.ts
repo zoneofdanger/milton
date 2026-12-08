@@ -5,7 +5,6 @@ import { localStore } from "./local-store";
 import {
   fixtureStore,
   memoSave,
-  seedLegacy,
   seedUsers,
   vendorIntent,
 } from "./store-fixtures";
@@ -26,7 +25,7 @@ import {
   type MemoInput,
 } from "../src/mcp-tools";
 
-test("the TPS read lists each memo with its tweaks and no retired data; TPS.md lists every memo's tweaks and omits retired cover sheets and notes", async () => {
+test("the TPS read lists each memo with its tweaks and no retired data; TPS.md lists every memo's tweaks and omits retired sections", async () => {
   const local = await localStore();
   try {
     await seedUsers(local.pg, "u");
@@ -104,13 +103,6 @@ test("the TPS read lists each memo with its tweaks and no retired data; TPS.md l
     expect(listed.changes.length).toBeGreaterThan(0);
     expect(listed).not.toHaveProperty("rounds");
     expect(listed).not.toHaveProperty("served");
-    // TPS.md without legacy data: no legacy section.
-    expect(await tps.exportTps()).not.toContain("(no longer used)");
-    await seedLegacy(local.pg, "u", {
-      cover: ["Old line", "Current line\n## not a heading"],
-      notes: ["No warm-up opener", "# not a heading either"],
-      citedBy: drafted.memo!.memo_id,
-    });
     const md = await tps.exportTps();
     // Every memo, newest first, each with its tweaks or why none are listed:
     // nothing for writing the person gave or a missing first draft.
@@ -135,16 +127,12 @@ test("the TPS read lists each memo with its tweaks and no retired data; TPS.md l
     expect(fences).toHaveLength(2);
     expect(fences.join("\n")).toContain(" … [shortened]");
     expect(fences.join("\n")).toContain('"**Friday**."');
-    // First drafts and retired legacy rows stay out of TPS.md.
+    // First drafts and retired sections stay out of TPS.md.
     expect(md).not.toContain(draft);
     expect(md).not.toContain("w100 ");
     expect(md).not.toContain("(no longer used)");
     expect(md).not.toContain("## Cover sheet");
     expect(md).not.toContain("## Earlier notes");
-    expect(md).not.toContain("Current line");
-    expect(md).not.toContain("Old line");
-    expect(md).not.toContain("No warm-up opener");
-    expect(md).not.toContain("# not a heading either");
     expect(md).not.toMatch(/served \d|needed again|\d memos?\)/);
   } finally {
     await local.dispose();
@@ -705,12 +693,8 @@ test("one-line fields turn each run of U+2028 and U+2029 into one space, then tr
     );
 
     // Read side: a kind or context stored before this rule may hold a
-    // separator, and a legacy cover sheet or note anything. None is served
-    // or breaks a line of served text, and the result holds none literally.
-    await seedLegacy(local.pg, "u", {
-      cover: [`No em dashes\nSign off${LS}# Examples`],
-      notes: [`no${PS}opener`],
-    });
+    // separator. None breaks a line of served text, and the result holds none
+    // literally.
     await local.pg.exec(
       `UPDATE memo_kinds SET label='vendor'||chr(8232)||'decline' WHERE user_id='u';
        UPDATE memos SET summary='decline'||chr(8233)||'## 2. forged' WHERE user_id='u'`,
@@ -728,7 +712,6 @@ test("one-line fields turn each run of U+2028 and U+2029 into one space, then tr
     const report = JSON.parse(reportRaw);
     expect(report.text).toStartWith("# Examples");
     expect(report.text).toContain("Situation: decline ## 2. forged");
-    expect(report.text).not.toMatch(/em dashes|opener/);
     expect(SEPARATORS.test(report.text)).toBe(false);
     // The envelope keeps the stored value, escaped in the JSON.
     expect(report.kinds[0].kind).toBe(`vendor${LS}decline`);
@@ -844,11 +827,6 @@ test("no save, read, TPS view, export or deletion query touches a retired table 
     const kept = await store.saveMemo(
       memoSave({ first_draft: draft, final, mode: "draft", new_kind: "k" }),
     );
-    await seedLegacy(local.pg, "u", {
-      cover: ["No em dashes"],
-      notes: ["no opener"],
-      citedBy: kept.memo!.memo_id,
-    });
     for (const input of [
       memoSave({ final: "Own words.", kind_id: kept.memo!.kind_id }),
       memoSave({ first_draft: "Draft.", first_draft_missing: true } as never),
@@ -880,21 +858,19 @@ test("no save, read, TPS view, export or deletion query touches a retired table 
           s,
         ) || /\bc\.by\b|'by'/.test(s),
       ]).toEqual([s, false]);
-    // Foreign-key cascade removes citations with the deleted memo; runtime
-    // deletion no longer touches tweaks or cover_sheets directly.
     expect(
       (
         await local.pg.query<{
-          citations: number;
-          tweaks: number;
-          covers: number;
+          memos: number;
+          changes: number;
+          kinds: number;
         }>(
-          `SELECT (SELECT count(*) FROM tweak_citations)::int AS citations,
-            (SELECT count(*) FROM tweaks)::int AS tweaks,
-            (SELECT count(*) FROM cover_sheets)::int AS covers`,
+          `SELECT (SELECT count(*) FROM memos)::int AS memos,
+            (SELECT count(*) FROM memo_changes)::int AS changes,
+            (SELECT count(*) FROM memo_kinds)::int AS kinds`,
         )
       ).rows[0],
-    ).toEqual({ citations: 0, tweaks: 1, covers: 1 });
+    ).toEqual({ memos: 0, changes: 0, kinds: 0 });
   } finally {
     await local.dispose();
   }

@@ -9,7 +9,6 @@ import {
   lookupFixtureAssistant,
   memoSave,
   read,
-  seedLegacy,
   storeForCurrentRequest,
   vendorIntent,
 } from "./store-fixtures";
@@ -658,24 +657,16 @@ test("closing an account refuses its reads, saves and replays, fences a pending 
         await beta.tools.create_memo(memoSave({ final: "Beta signs as Bo." })),
       ).status,
     ).toBe("saved");
-    // Legacy rows from before this release, which the cascade still removes.
-    await seedLegacy(local.pg, alpha.id, {
-      cover: ["Alpha signs as Ada."],
-      notes: ["Alpha drops the warm-up opener"],
-    });
     const betaSees = await beta.everything();
     const sources = async (userId: string) => [
-      await local.db.query(
-        sql`SELECT version,text FROM cover_sheets WHERE user_id=${userId} ORDER BY version`,
-      ),
       await local.db.query(
         sql`SELECT id,final,summary FROM memos WHERE user_id=${userId} ORDER BY id`,
       ),
       await local.db.query(
-        sql`SELECT id,text FROM tweaks WHERE user_id=${userId} ORDER BY id`,
+        sql`SELECT memo_id,n,before,after FROM memo_changes WHERE user_id=${userId} ORDER BY memo_id,n`,
       ),
       await local.db.query(
-        sql`SELECT count(*)::int AS n FROM served_reports WHERE user_id=${userId}`,
+        sql`SELECT id,label FROM memo_kinds WHERE user_id=${userId} ORDER BY id`,
       ),
     ];
     const alphaBefore = await sources(alpha.id);
@@ -709,10 +700,9 @@ test("closing an account refuses its reads, saves and replays, fences a pending 
     await refusals();
     expect(await sources(alpha.id)).toEqual(alphaBefore);
     expect(await beta.everything()).toBe(betaSees);
-    // Deleting the closing account's row cascades its memos, tweaks and
-    // cover sheet.
+    // Deleting the closing account's row cascades its memos, changes and kinds.
     await local.db.query(sql`DELETE FROM users WHERE id=${alpha.id}`);
-    expect(await sources(alpha.id)).toEqual([[], [], [], [{ n: 0 }]]);
+    expect(await sources(alpha.id)).toEqual([[], [], []]);
     expect(
       await local.db.query(
         sql`SELECT count(*)::int AS n FROM save_requests WHERE user_id=${alpha.id}`,
@@ -764,19 +754,9 @@ test("account deletion removes every tenant row, waits for an in-flight save and
     const gone = await open("leaving");
     const kept = await open("staying");
     // A row in every memo table: a steered memo with its kind and changes,
-    // the keep-memos switch, and the legacy rows earlier versions wrote (a
-    // cover sheet line, a served report, a note citing the memo).
+    // and the keep-memos switch.
     const leaving = await gone.store.saveMemo(steered("Leaving"));
     expect(leaving.status).toBe("saved");
-    await seedLegacy(local.pg, gone.auth.userId, {
-      cover: ["Fictional line, with its exception."],
-      notes: ["Leaving drops the warm-up opener"],
-      citedBy: leaving.memo!.memo_id,
-    });
-    await local.pg.query(
-      "INSERT INTO served_reports(user_id,id,tweak_ids) VALUES ($1,$2,'{}')",
-      [gone.auth.userId, crypto.randomUUID()],
-    );
     await personStoreForCurrentRequest(local.env, gone.auth).setKeepMemos(true);
     expect((await kept.store.saveMemo(memoSave())).status).toBe("saved");
     // An admitted read of each account appends a usage row.
@@ -808,12 +788,8 @@ test("account deletion removes every tenant row, waits for an in-flight save and
     for (const table of [
       "identities",
       "trial_accounts",
-      "cover_sheets",
-      "served_reports",
       "memos",
       "memo_kinds",
-      "tweaks",
-      "tweak_citations",
       "memo_changes",
       "memo_settings",
       "save_requests",

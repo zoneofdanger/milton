@@ -628,14 +628,6 @@ export const loopbackHttpStages: readonly IntegrationStage<ServerIntegrationCont
             "INSERT INTO memo_settings(user_id,keep_memos) VALUES($1,false)",
             [alder.userId],
           );
-          // Legacy writing this release no longer makes, as an earlier version
-          // left it: a cover sheet, a note from edits and a served report.
-          for (const insert of [
-            `INSERT INTO cover_sheets(user_id,version,text,actor_json) VALUES ($1,1,'Fictional retired line.','{"kind":"ai"}')`,
-            `INSERT INTO tweaks(user_id,id,text,norm,client_json) VALUES ($1,gen_random_uuid()::text,'Fictional old note.','fictional old note.','{"issuer":"fixture","client_id":"fixture"}')`,
-            "INSERT INTO served_reports(user_id,id,tweak_ids) VALUES ($1,gen_random_uuid()::text,'{}')",
-          ])
-            await owner.query(insert, [alder.userId]);
           const authCookie = (s: Side) =>
             [...s.cookies]
               .filter(([k, v]) => k.startsWith("auth.meetmilton.com\t") && v)

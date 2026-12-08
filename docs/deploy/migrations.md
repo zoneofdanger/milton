@@ -38,10 +38,14 @@ are in [serving](serving.md); applied one-time migrations are recorded in
   scripts: a failed migration's rollback is the pre-migration snapshot, used only before
   code that needs the change serves. Comments inside the applied 0005, 0006, 0007 and 008
   files still name rollback files deleted on 2026-11-08; the snapshot is the rollback.
-- After 0013, `server/migrations/005-app-roles.sql` names dropped tables and fails, so it is
-  never rerun; its other grants stay in place. A fresh install applies the owner files
-  through 015 before 0013, and `server/drizzle/` migrations never assume Cloud Run roles
-  without a PL/pgSQL role guard ([database](../database.md#migrations)).
+- After `0013`, `server/migrations/005-app-roles.sql` names dropped tables and fails, so
+  it is never rerun; its other grants stay in place. After `0018`,
+  `014-memos-roles.sql` and `016-memo-evidence-roles.sql` likewise name dropped tables and
+  are never rerun (`017-memo-roles.sql` is the rerunnable grant set on the four surviving
+  memo tables). A fresh install applies owner files through `015` before `0013`, `016`
+  between `0017` and `0018`, and `017` after `0018`, and `server/drizzle/` migrations
+  never assume Cloud Run roles without a PL/pgSQL role guard
+  ([database](../database.md#migrations)).
 
 ## Additive and incompatible changes
 
@@ -94,26 +98,28 @@ pending migration in one transaction, so the scan would still run under the add'
 
 ## Deferred schema cleanup
 
-Dropping the retired writing tables and columns (`cover_sheets`, `tweaks`, `tweak_citations`,
-`memo_changes.{by,tweak_id}`, `served_reports`, `assistant_disconnects`, and
-`store_config.limits_json`) follows a three-step rollback-safe sequence:
+Dropping the five retired writing tables (`cover_sheets`, `tweaks`, `tweak_citations`,
+`served_reports`, `assistant_disconnects`) and six retired columns
+(`memo_changes.{by,tweak_id}`, `memos.{rounds,report_id,served_tweak_ids}`, and
+`store_config.limits_json`) completed via the three-step sequence:
 
-1. **Read-only production row counts and approval.** Run read-only production row-count
-   queries across all 6 retired objects — `cover_sheets`, `tweaks`, `tweak_citations`,
-   `memo_changes` (`by` and `tweak_id` non-null counts), `served_reports`, and
-   `assistant_disconnects` — and get Peter's approval ([memos](../memos.md#legacy-data)).
-2. **Code-stop PR (`#N`) merged and deployed.** Merge and deploy a code-stop PR (`#N`)
-   stopping legacy `TPS.md` reads (`cover_sheets`, `tweaks`) and memo-delete cleanups
-   (`tweaks`, `tweak_citations`), citing a PR-numbered stop reference for
-   `assistant_disconnects` (whose writers were removed before PR-numbered commits), and
-   updating `apps/site/src/pages/privacy.astro`. (`store_config.limits_json` stopped being
-   read in `#235`.)
-3. **Drop only after the rollback floor reaches `>= #N`.** Only after a subsequent release
-   raises the Cloud Run rollback floor in [serving](serving.md#the-floor) to at least
-   `#N` (and at least `#235` for `store_config.limits_json`), snapshot Neon production,
-   drop the retired tables, columns and `store_config.limits_json` with
-   `-- code-stopped-by: #235` / `#N` (and revoke their unused runtime grants), and update
-   `docs/deletion-inventory.txt` in the same PR.
+1. **Read-only production preflight and approval (2026-12-08).** Verified zero real-user
+   rows across all five retired tables and zero non-null values in the retired columns
+   (with Peter's go; [memos](../memos.md#legacy-data)).
+2. **Code-stop PRs deployed (`#235`, `#249`).** `#235` stopped reading
+   `store_config.limits_json`; `#249` stopped all remaining runtime references to the
+   retired tables and columns, aligned `trialStatus()`'s `FROM` clause to lock
+   `users -> store_config` in the same order as `0018`, and updated `privacy.astro`.
+3. **Drop migration (`0018_drop_retired_writing`) and rerunnable grants
+   (`017-memo-roles.sql`).** Applied after `#249` served 100% of Cloud Run traffic and
+   passed the 10-minute gate, following a manual Neon snapshot and private `pg_dump`
+   checkpoint, with `-- code-stopped-by: #235, #249`. `0018` takes upfront
+   `ACCESS EXCLUSIVE` locks in `users -> store_config -> memos -> memo_changes -> retired
+tables` order under 5 s lock and 30 s statement limits, rewrites `memos_first_draft`
+   and `memo_changes_labels`, and raises the rollback floor in
+   [serving](serving.md#the-floor) to `#249`. `017-memo-roles.sql` converges the grants on
+   the four surviving memo tables (`memos`, `memo_kinds`, `memo_settings`, `memo_changes`)
+   without naming dropped tables.
 
 ## The runners
 
@@ -124,7 +130,7 @@ Dropping the retired writing tables and columns (`cover_sheets`, `tweaks`, `twea
   database the server reports, the host and port the driver connected to (a `host=` or
   `port=` in the URL's query overrides its host and port), where the URL came from
   (`MILTON_OWNER_DATABASE_URL`, or `server/.dev.vars` when that variable is unset) and the
-  journal's total (`the journal holds 18 entries`); never the user, password or query.
+  journal's total (`the journal holds 19 entries`); never the user, password or query.
   Check that it names the production host and `MILTON_OWNER_DATABASE_URL`, and that the
   total matches `SELECT count(*) FROM drizzle.__drizzle_migrations;`. If the migrations
   committed but the journal could not be read afterwards, it prints an `APPLIED:` line
@@ -261,7 +267,7 @@ restore needs Peter's go.
    branch, which moves production's compute onto it: always pass `finalize: false` until
    step 4.
 3. Verify the new branch (it gets a read-write compute): row counts of `users`, `memos`,
-   `cover_sheets`, `connection_keys`, `usage_calls`, `trial_accounts`,
+   `connection_keys`, `usage_calls`, `trial_accounts`,
    `milton_auth."user"` and the Drizzle journal, and `compare_database_schema` against
    production (expect an empty diff unless a migration ran since). Writes made after the
    restore point are what the restore will lose; list them for Peter.

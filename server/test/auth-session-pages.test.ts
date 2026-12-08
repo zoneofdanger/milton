@@ -478,7 +478,8 @@ test("the TPS page lists memos newest first, escaped, opens each only for its ow
       "~~~text\nNo, thanks. <script>alert('final')</script>",
     );
     expect(text).not.toMatch(/alpha/i);
-    expect(text).toContain("## Earlier notes from your edits (no longer used)");
+    expect(text).not.toContain("## Earlier notes from your edits");
+    expect(text).not.toContain("## Cover sheet");
   } finally {
     await fixture.dispose();
   }
@@ -735,7 +736,7 @@ test("forget changes only the session account's memos; the retired tweak and cov
         sql`SELECT request FROM memos WHERE user_id=${alpha.userId}`,
       ),
     ).toEqual([{ request: "alpha asked for this" }]);
-    // Forgetting a memo takes its changes and the notes only it cited.
+    // Forgetting a memo takes its changes and leaves retired tweaks untouched.
     const forgot = await fixture.send("/tps/forget", { memo });
     expect(forgot.status).toBe(303);
     expect(forgot.headers.get("Location")).toBe(
@@ -744,7 +745,7 @@ test("forget changes only the session account's memos; the retired tweak and cov
     expect((await fixture.store.read()).memos).toEqual([]);
     expect(await legacy(fixture.userId)).toEqual({
       memos: 0,
-      tweaks: null,
+      tweaks: before[1]!.tweaks,
       covers: "1:No em dashes",
     });
     expect(await legacy(alpha.userId)).toEqual(before[0]);
@@ -753,7 +754,7 @@ test("forget changes only the session account's memos; the retired tweak and cov
   }
 }, 30000);
 
-test("Keep memos turns off and on, and Delete all memos asks first, then keeps a legacy cover sheet and other accounts", async () => {
+test("Keep memos turns off and on, and Delete all memos asks first, then deletes memos and kinds while leaving retired tables and other accounts untouched", async () => {
   const fixture = await memoPageFixture();
   try {
     const alpha = await otherAccount(fixture);
@@ -817,8 +818,10 @@ test("Keep memos turns off and on, and Delete all memos asks first, then keeps a
     const confirm = await (await fixture.send("/account/memos/delete")).text();
     expect(confirm).toContain('<input type="hidden" name="confirm"');
     expect(confirm).toContain(
-      "A cover sheet from an earlier version of Milton stays until you delete your account.",
+      "This deletes every memo with its tweaks, and every kind. It cannot be undone.",
     );
+    expect(confirm).not.toContain("cover sheet");
+    expect(confirm).not.toContain("earlier notes");
     // The download it offers as a backup leaves out first drafts; say so.
     expect(confirm).toContain("it leaves out first drafts");
     expect(
@@ -835,14 +838,14 @@ test("Keep memos turns off and on, and Delete all memos asks first, then keeps a
       appOrigin + "/account/memos?done=deleted",
     );
     expect(await counts(fixture.userId)).toEqual([
-      { memos: 0, tweaks: 0, kinds: 0, covers: 1 },
+      { memos: 0, tweaks: 1, kinds: 0, covers: 1 },
     ]);
     expect(await counts(alpha.userId)).toEqual([
       { memos: 1, tweaks: 2, kinds: 1, covers: 0 },
     ]);
-    expect(await fixture.store.exportTps()).toContain(
-      "## Cover sheet (no longer used)\n\n~~~text\nSign off –P\n~~~",
-    );
+    const exported = await fixture.store.exportTps();
+    expect(exported).not.toContain("## Cover sheet");
+    expect(exported).not.toContain("Sign off –P");
   } finally {
     await fixture.dispose();
   }

@@ -2,8 +2,7 @@
 
 This directory contains the MCP server and the TPS page web app, rendered with Hono JSX
 and Vite-built theme assets on Node 26 LTS. Postgres stores memos, their tweaks and
-request receipts, and keeps the retired cover sheets and AI-written notes of earlier
-versions for TPS.md ([memos](../docs/memos.md#legacy-data)). The self-hosted auth service in `apps/auth` handles sign-in
+request receipts ([memos](../docs/memos.md)). The self-hosted auth service in `apps/auth` handles sign-in
 and authorization ([its README](../apps/auth/README.md)).
 
 This file covers local setup and operation. How Milton behaves is in the concept files

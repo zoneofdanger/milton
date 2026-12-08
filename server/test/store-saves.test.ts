@@ -327,7 +327,7 @@ test("a replace deletes the old memo and inserts the new final under the same id
     });
     const saved = await store.saveMemo(original);
     const id = saved.memo!.memo_id;
-    // A legacy note citing only this memo goes with it, as on a forget.
+    // A citation cascades with the old memo, while retired tweaks stay untouched.
     await seedLegacy(local.pg, "replacer", {
       notes: ["no exclamation marks"],
       citedBy: id,
@@ -425,12 +425,12 @@ test("a replace deletes the old memo and inserts the new final under the same id
         }),
       ).rejects.toMatchObject({ code: "request_id_reused" });
     }
-    // One memo throughout; the orphaned note went with the first replace.
+    // One memo throughout; citations cascaded while retired tweaks were left untouched.
     expect([
       await count("memos"),
       await count("tweaks"),
       await count("tweak_citations"),
-    ]).toEqual([1, 0, 0]);
+    ]).toEqual([1, 1, 0]);
     // The original save still replays its own stored outcome, receipt and all.
     expect(await store.saveMemo(original)).toEqual({
       ...saved,

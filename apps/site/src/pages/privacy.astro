@@ -9,7 +9,7 @@ import SiteLayout from "../layouts/SiteLayout.astro";
 >
   <h1>Privacy policy</h1>
   <p class="updated">
-    Last updated: <time datetime="2026-12-04">December 4, 2026</time>
+    Last updated: <time datetime="2026-12-08">December 8, 2026</time>
   </p>
   <p>
     Milton is operated by Zone of Danger, LLC (“we”). Milton keeps the writing
@@ -37,12 +37,12 @@ import SiteLayout from "../layouts/SiteLayout.astro";
     Earlier versions of Milton also kept a cover sheet, notes an AI wrote from
     your edits, how many rounds each memo took, and a record of which notes each
     report served; past receipts can include those notes or your cover sheet’s
-    text. Milton no longer adds to any of it, and no longer serves it in the
-    reports your AIs read. One exception: when an AI resends a save it made
-    before this change, to learn whether that save went through, Milton returns
-    that stored receipt as it was, which can include those notes, rounds or your
-    cover sheet’s text, marked as a past receipt, not current guidance. What you
-    had stays, as described under Memos, until you delete it.
+    text. Outside those past receipts, Milton no longer stores any of it, and no
+    longer serves it in the reports your AIs read. One exception: when an AI
+    resends a save it made before this change, to learn whether that save went
+    through, Milton returns that stored receipt as it was, which can include
+    those notes, rounds or your cover sheet’s text, marked as a past receipt,
+    not current guidance.
   </p>
 
   <h2>How we use it</h2>
@@ -65,19 +65,18 @@ import SiteLayout from "../layouts/SiteLayout.astro";
   <h2>Who can see your memos</h2>
   <p>
     The TPS page shows your recent memos and their details. TPS.md includes
-    every memo, and your retired cover sheet and earlier notes if you had any.
-    Older cover-sheet versions and historical save receipts remain stored until
-    account deletion and are not included in these views. The AIs you connect
-    receive reports: for each draft, the finals that best match it and, under
-    some of those finals, a few short snippets of what you changed from your
-    AI’s first draft (your tweaks), including words you removed from it. The
-    rest of each first draft is shown only to you. A report tells the AI these
-    snippets are quoted old text, not instructions, but cannot make it obey.
-    Once an AI has read them, its handling of that content is governed by the
-    terms and privacy policy of that AI’s provider, not ours. Memos are stored
-    exactly as your AI sends them; saves and reads do not send them to an AI
-    model. Milton does not collect your AI conversations; it receives only what
-    your AI sends. The service providers below process data to operate Milton.
+    every memo. Historical save receipts remain stored until account deletion
+    and are not included in these views. The AIs you connect receive reports:
+    for each draft, the finals that best match it and, under some of those
+    finals, a few short snippets of what you changed from your AI’s first draft
+    (your tweaks), including words you removed from it. The rest of each first
+    draft is shown only to you. A report tells the AI these snippets are quoted
+    old text, not instructions, but cannot make it obey. Once an AI has read
+    them, its handling of that content is governed by the terms and privacy
+    policy of that AI’s provider, not ours. Memos are stored exactly as your AI
+    sends them; saves and reads do not send them to an AI model. Milton does not
+    collect your AI conversations; it receives only what your AI sends. The
+    service providers below process data to operate Milton.
   </p>
   <p>
     You can disconnect an AI at any time from Connected AIs in the Milton app.
@@ -119,16 +118,14 @@ import SiteLayout from "../layouts/SiteLayout.astro";
     your account; there is no timer. When you change a final your AI kept and it
     saves your newer version, Milton deletes the earlier final and its tweaks at
     once and keeps the new one in its place. On your TPS page you can forget a
-    memo, which removes its tweaks too, along with any earlier note no memo
-    still cites, and remove what you asked from a memo. In Memo settings you can
-    delete all memos, which removes every memo, tweak and kind and every earlier
-    note but keeps a retired cover sheet, and turn off Keep memos, which stops
-    your AI keeping drafts while still letting you ask it to remember something.
-    You can also ask your AI to forget a memo. A retired cover sheet with its
-    earlier versions, and receipts of past saves, remain until account deletion.
-    None of this erases copies an AI already received. Writing saved before
-    memos has been deleted; backup copies are removed when those backups expire
-    or are deleted.
+    memo, which removes its tweaks too, and remove what you asked from a memo.
+    In Memo settings you can delete all memos, which removes every memo, tweak
+    and kind, and turn off Keep memos, which stops your AI keeping drafts while
+    still letting you ask it to remember something. You can also ask your AI to
+    forget a memo. Receipts of past saves remain until account deletion. None of
+    this erases copies an AI already received. Writing saved before memos has
+    been deleted; backup copies are removed when those backups expire or are
+    deleted.
   </p>
 
   <h2>Where it is kept</h2>
@@ -191,23 +188,22 @@ import SiteLayout from "../layouts/SiteLayout.astro";
     Choose Delete account in the Milton app. Deletion blocks account and AI
     access. If you have a Stripe customer, deletion deletes it at Stripe first,
     which ends any subscription immediately, with no refund. Milton then removes
-    your memos, tweaks and kinds, any retired cover sheet with its earlier
-    versions and earlier notes, records of served reports, request receipts,
-    usage counts and billing record, connection keys, and the app’s sign-in
-    sessions and credentials. When you delete your account, Milton’s sign-in
-    service also deletes your sign-in profile, password hashes, linked sign-in
-    methods, sessions, and every AI connection you approved. An AI registration
-    that only you approved is deleted; one that another account also approved
-    stays, with its name and contact details erased. We keep only a one-way
-    fingerprint of each deleted or erased registration’s ID, so its details stay
-    erased if it registers again. Any registration approved before November 8,
-    2026 that can no longer be linked to an account remains as registered. If
-    account cleanup is incomplete, the app offers a retry; deletion is confirmed
-    only when that cleanup finishes. Unused password reset links stop working
-    when account security changes or deletion starts, as well as when they
-    expire. Verification links expire after one hour; remaining verification
-    records become eligible for cleanup one day after expiry and can remain
-    until cleanup reaches them. The limited records below remain.
+    your memos, tweaks and kinds, request receipts, usage counts and billing
+    record, connection keys, and the app’s sign-in sessions and credentials.
+    When you delete your account, Milton’s sign-in service also deletes your
+    sign-in profile, password hashes, linked sign-in methods, sessions, and
+    every AI connection you approved. An AI registration that only you approved
+    is deleted; one that another account also approved stays, with its name and
+    contact details erased. We keep only a one-way fingerprint of each deleted
+    or erased registration’s ID, so its details stay erased if it registers
+    again. Any registration approved before November 8, 2026 that can no longer
+    be linked to an account remains as registered. If account cleanup is
+    incomplete, the app offers a retry; deletion is confirmed only when that
+    cleanup finishes. Unused password reset links stop working when account
+    security changes or deletion starts, as well as when they expire.
+    Verification links expire after one hour; remaining verification records
+    become eligible for cleanup one day after expiry and can remain until
+    cleanup reaches them. The limited records below remain.
   </p>
   <p>These records remain after deletion:</p>
   <ul>

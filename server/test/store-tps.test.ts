@@ -26,7 +26,7 @@ import {
   type MemoInput,
 } from "../src/mcp-tools";
 
-test("the TPS read lists each memo with its tweaks and no retired data; TPS.md lists every memo's tweaks, then the retired cover sheet and notes only when present", async () => {
+test("the TPS read lists each memo with its tweaks and no retired data; TPS.md lists every memo's tweaks and omits retired cover sheets and notes", async () => {
   const local = await localStore();
   try {
     await seedUsers(local.pg, "u");
@@ -135,24 +135,16 @@ test("the TPS read lists each memo with its tweaks and no retired data; TPS.md l
     expect(fences).toHaveLength(2);
     expect(fences.join("\n")).toContain(" … [shortened]");
     expect(fences.join("\n")).toContain('"**Friday**."');
-    // First drafts stay out; the retired data comes last, fenced.
+    // First drafts and retired legacy rows stay out of TPS.md.
     expect(md).not.toContain(draft);
     expect(md).not.toContain("w100 ");
-    expect(md.indexOf("## Cover sheet (no longer used)")).toBeGreaterThan(
-      md.lastIndexOf("### "),
-    );
-    expect(md).toContain(
-      "## Cover sheet (no longer used)\n\n~~~text\nCurrent line\n## not a heading\n~~~",
-    );
+    expect(md).not.toContain("(no longer used)");
+    expect(md).not.toContain("## Cover sheet");
+    expect(md).not.toContain("## Earlier notes");
+    expect(md).not.toContain("Current line");
     expect(md).not.toContain("Old line");
-    const notes = md.slice(
-      md.indexOf(
-        "## Earlier notes from your edits (no longer used)\n\n~~~text\n",
-      ),
-    );
-    expect(notes).toEndWith("\n~~~\n");
-    expect(notes).toContain("\n- No warm-up opener\n");
-    expect(notes).toContain("\n- # not a heading either\n");
+    expect(md).not.toContain("No warm-up opener");
+    expect(md).not.toContain("# not a heading either");
     expect(md).not.toMatch(/served \d|needed again|\d memos?\)/);
   } finally {
     await local.dispose();
@@ -827,7 +819,7 @@ test("request_id takes exactly what the database's checks take: 1 to 64 of lette
   }
 });
 
-test("no new-version save, read or TPS change inserts into or updates a retired table or column; deletion still removes legacy rows", async () => {
+test("no save, read, TPS view, export or deletion query touches a retired table or column", async () => {
   const local = await localStore();
   try {
     await seedUsers(local.pg, "u");
@@ -878,32 +870,31 @@ test("no new-version save, read or TPS change inserts into or updates a retired 
     await tps.exportTps();
     await tps.removeRequest(kept.memo!.memo_id);
     await tps.setKeepMemos(true);
-    const writes = statements.filter((s) =>
-      /^\s*(WITH|INSERT|UPDATE)/i.test(s),
-    );
-    expect(writes.length).toBeGreaterThan(5);
-    for (const s of writes)
-      expect([
-        s,
-        /(INSERT INTO|UPDATE)\s+(cover_sheets|tweaks|tweak_citations|served_reports)\b/i.test(
-          s,
-        ) ||
-          (/\b(rounds|report_id|served_tweak_ids)\b/.test(
-            s.slice(0, s.search(/\bVALUES\b|\bSET\b/i) + 400),
-          ) &&
-            /^\s*(INSERT|UPDATE)/i.test(s)) ||
-          (/INSERT INTO memo_changes/i.test(s) && /\btweak_id\b/.test(s)),
-      ]).toEqual([s, false]);
-    // Deletion and its cascades still remove legacy rows.
     await tps.forgetMemo(kept.memo!.memo_id);
     await tps.deleteAllMemos();
+    expect(statements.length).toBeGreaterThan(10);
+    for (const s of statements)
+      expect([
+        s,
+        /\b(cover_sheets|tweaks|tweak_citations|served_reports|assistant_disconnects|limits_json|rounds|report_id|served_tweak_ids|tweak_id)\b/i.test(
+          s,
+        ) || /\bc\.by\b|'by'/.test(s),
+      ]).toEqual([s, false]);
+    // Foreign-key cascade removes citations with the deleted memo; runtime
+    // deletion no longer touches tweaks or cover_sheets directly.
     expect(
       (
-        await local.pg.query<{ n: number }>(
-          "SELECT (SELECT count(*) FROM tweaks)::int + (SELECT count(*) FROM tweak_citations)::int AS n",
+        await local.pg.query<{
+          citations: number;
+          tweaks: number;
+          covers: number;
+        }>(
+          `SELECT (SELECT count(*) FROM tweak_citations)::int AS citations,
+            (SELECT count(*) FROM tweaks)::int AS tweaks,
+            (SELECT count(*) FROM cover_sheets)::int AS covers`,
         )
-      ).rows[0]!.n,
-    ).toBe(0);
+      ).rows[0],
+    ).toEqual({ citations: 0, tweaks: 1, covers: 1 });
   } finally {
     await local.dispose();
   }

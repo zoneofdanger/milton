@@ -170,7 +170,7 @@ test("no tracked file links into untracked agent notes", () => {
   expect(linking.sort()).toEqual(Object.keys(TMP_LINKS).sort());
 });
 
-test("the privacy page limits 'no longer served' to reports and discloses the historical replay", () => {
+test("the privacy page limits 'no longer served' to reports and discloses historical receipt retention and replay", () => {
   const privacy = read("apps/site/src/pages/privacy.astro").replace(
     /\s+/g,
     " ",
@@ -179,6 +179,12 @@ test("the privacy page limits 'no longer served' to reports and discloses the hi
   expect(privacy).toContain("no longer serves it in the reports your AIs read");
   expect(privacy).toContain(
     "Milton returns that stored receipt as it was, which can include those notes, rounds or your cover sheet’s text, marked as a past receipt, not current guidance",
+  );
+  expect(privacy).toContain(
+    "Historical save receipts remain stored until account deletion and are not included in these views.",
+  );
+  expect(privacy).toContain(
+    "Receipts of past saves remain until account deletion.",
   );
 });
 

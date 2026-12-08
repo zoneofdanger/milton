@@ -50,10 +50,6 @@ export type ReportRead = {
   keep_memos: boolean;
 };
 
-/** The account's retired cover sheet, kept for TPS.md: its latest text and
- * version, 0 before any. */
-export const coverSheetJson = (userId: string) =>
-  sql`(SELECT json_build_object('version',version,'text',text) FROM cover_sheets WHERE user_id=${userId} ORDER BY version DESC LIMIT 1)`;
 export const keepMemos = (userId: string) =>
   sql`coalesce((SELECT keep_memos FROM memo_settings WHERE user_id=${userId}),true)`;
 
@@ -280,7 +276,7 @@ export async function readReport(
         changes: StoredChange[] | null;
       }>(sql`SELECT m.id,m.final,CASE WHEN m.id=ANY(${sql.param(withChanges)}::text[]) THEN
           (SELECT coalesce(json_agg(json_build_object('n',c.n,'before',c."before",'after',c."after",
-            'truncated',c.truncated,'about',c.about,'by',c.by,'tweak_id',c.tweak_id,
+            'truncated',c.truncated,'about',c.about,
             'draft_start',c.draft_start,'draft_end',c.draft_end,
             'final_start',c.final_start,'final_end',c.final_end) ORDER BY c.n),'[]'::json)
             FROM memo_changes c WHERE c.user_id=m.user_id AND c.memo_id=m.id

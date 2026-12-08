@@ -51,9 +51,10 @@ export async function trialStatus(
     coalesce(u.test_account,false) AS test, t.subscription_status AS status,
     t.trial_end, clock_timestamp() AS now,
     coalesce(clock_timestamp() < t.current_period_start + interval '3 days',true) AS in_grace
-    FROM store_config c LEFT JOIN trial_accounts t ON t.user_id=${userId}
-    LEFT JOIN users u ON u.id=${userId}
-    WHERE c.singleton=1`)
+    FROM (SELECT ${userId}::text AS id) a
+    LEFT JOIN users u ON u.id=a.id
+    JOIN store_config c ON c.singleton=1
+    LEFT JOIN trial_accounts t ON t.user_id=a.id`)
   )[0];
   if (!row)
     throw new StoreError("configuration", "Account access is unavailable.");

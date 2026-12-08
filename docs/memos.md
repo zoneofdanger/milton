@@ -217,7 +217,8 @@ changes: the AI-labelled changes and quote matching the spec proposed were left 
   which stays only for the bounds above: whole-spot rows would have pushed 8 of 37
   replayed memos to `too_large`, and a marked cut hides nothing on the memo page. A
   report never serves a cut row. `about` is `format` for a Markdown-only spot, code's
-  own marker, and NULL otherwise; `by` and `tweak_id` stay NULL ([database](database.md)).
+  own marker, and NULL otherwise; no runtime query reads or writes `by` or `tweak_id`
+  ([database](database.md)).
   No client-supplied change row, label or link is accepted.
 - A saved or unchanged result's `memo` carries `changes: {state, found}`: the state and
   the count of rows that are not format. A save's stored receipt holds only these, never a side
@@ -282,22 +283,22 @@ changes: the AI-labelled changes and quote matching the spec proposed were left 
 
 ## Legacy data
 
-What earlier versions wrote, which this release stops writing and no longer serves. It
-is kept, not converted: TPS.md lists the cover sheet and notes ([TPS page](tps-page.md)),
-the deletion paths remove it as before ([deletion](deletion.md)), and historical receipts
-replay it ([saves](saves.md#receipts)).
+What earlier versions wrote, which runtime code no longer reads, writes, serves or
+explicitly deletes, ahead of dropping the retired tables and columns in the follow-up
+schema migration. Historical save receipts still replay verbatim
+([saves](saves.md#receipts)).
 
 - `cover_sheets`: the person's former voice guide, every version.
 - `tweaks` and `tweak_citations`: notes AIs wrote from edits, with the memos that cited
   them.
 - `served_reports`: what each earlier report served.
-- A memo's `rounds`, `report_id` and `served_tweak_ids`, and `memo_changes.tweak_id`.
+- A memo's `rounds`, `report_id` and `served_tweak_ids`, and `memo_changes.by` and
+  `memo_changes.tweak_id`.
 - `usage_calls` rows naming `get_cover_sheet`.
 
-No new-version path inserts or updates any of these; deletion and foreign-key actions
-still may. The write grants stay, unused, until a later cleanup, on Peter's word, revokes
-them and drops the tables and columns; that cleanup deletes the cover sheet versions the
-privacy page says are kept.
+No runtime query reads, inserts, updates or directly deletes these retired tables or
+columns (foreign-key cascades from `users` and `memos` still apply until the tables are
+dropped). TPS.md omits retired cover sheets and earlier notes ([TPS page](tps-page.md)).
 
 ## What the AI is told
 

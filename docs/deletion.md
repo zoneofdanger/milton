@@ -29,31 +29,31 @@ covers:
   version, the earlier final and its tweaks are deleted at once and the new one takes
   its place ([below](#forgetting-and-delete-all)); the privacy page says so (Peter,
   2026-11-17).
-- A retired cover sheet keeps every version until the account is deleted
-  ([memos](memos.md#legacy-data)); TPS.md lists the current one.
+- Retired writing tables and columns are no longer read, written or listed in TPS.md,
+  ahead of being dropped ([memos](memos.md#legacy-data)); historical save receipts remain
+  until account deletion.
 - Usage rows are pruned on the schedule in [billing](billing.md#usage).
 
 ## Forgetting and Delete all
 
 - Forgetting a memo (on the TPS page, or `forget_memos` from the AI) deletes it, its
-  stored changes (its tweaks), its request, and its citations and any legacy note left
-  with none, so its
-  example, the changes a report quoted under it and its scoreboard numbers go too. Its
+  stored changes (its tweaks) and its request, so its example, the changes a report
+  quoted under it and its scoreboard numbers go too. Its
   kind stays until Delete all memos or account deletion, but once no memo has it, no
   report lists its label ([reports](reports.md#text)). A report read before then, or
   already running, is not recalled ([reports](reports.md#reads)).
 - `forget_memos` takes 1 to 100 ids; when none is the account's, it is refused with
   `invalid_memo`. The result lists the ids forgotten.
-- A replaced final is deleted at once, as a forget deletes it, with its stored changes,
-  request and citations; nothing of it is kept. The new final takes its id
+- A replaced final is deleted at once, as a forget deletes it, with its stored changes
+  and request; nothing of it is kept. The new final takes its id
   ([saves](saves.md#replacing-a-final)). Any of the account's AIs can replace any memo,
   with or without a stored first draft, so no outdated copy is kept. A report
   read before then is not recalled.
 - Removing a memo's request on the TPS page clears it; the memo stays.
-- "Delete all memos" removes every memo, with its changes and request, every kind and
-  every legacy note, not a retired cover sheet.
-- Citations go through the foreign keys' cascades, which run as the table owner; no
-  runtime deletes citations itself ([database](database.md)).
+- "Delete all memos" removes every memo (with its changes and request) and every kind.
+  Runtime code no longer touches the retired `tweaks` or `cover_sheets` tables
+  ([memos](memos.md#legacy-data)); foreign-key cascades from `memos` and `users` still
+  run as the table owner while those tables remain ([database](database.md)).
 
 ## Disconnecting an AI
 
@@ -84,9 +84,9 @@ covers:
 - Writing and original-incarnation app credentials are never erased before Stripe
   cancellation succeeds. Without billing configured, deleting an account with a stored
   Stripe customer stops at the Stripe step and stays retryable.
-- Account erasure removes memos (with their requests and changes), kinds, legacy notes
-  and citations, served-report records, any cover sheet and its versions, save
-  receipts, the Keep memos switch and usage rows, through cascades from `users`.
+- Account erasure removes memos (with their requests and changes), kinds, save
+  receipts, the Keep memos switch and usage rows (along with any remaining retired
+  tables while they exist), through cascades from `users`.
 - No sign-in recreates a deleted account: once the deletion is past `pending`,
   admission makes no account for that identity, even for a sign-in native read before
   the refusal ([accounts](accounts.md#admission)).

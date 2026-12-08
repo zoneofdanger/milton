@@ -127,8 +127,8 @@ Dana,` → `Dana —` keeps "Dana"); a line doesn't claim every word shown chang
   Not edit mode (untested), not `too_large`, not memos saved before 0015, not a missing
   first draft or writing the person gave. A report asks it only of the examples it
   selected; since at most three steered finals are served, at most three memos qualify.
-- **Which rows** (`servableRow`): code's unlabelled row (`about`, `by` and `tweak_id`
-  NULL, so no format row), untruncated, with all four offsets, each side at most 160
+- **Which rows** (`servableRow`): code's unlabelled row (`about` NULL, so no format row),
+  untruncated, with all four offsets, each side at most 160
   code points stored and, encoded, at most 160 without its quotes; not both sides
   whitespace (ECMAScript's, and NEL) or empty; not equal under NFC (nothing is
   normalized; this only skips). A side is never shortened: a row is served whole or not

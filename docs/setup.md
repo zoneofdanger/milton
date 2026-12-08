@@ -23,7 +23,7 @@ covers:
 ## The served script
 
 - Setup is served in `get_report`'s `setup` while `memos` is 0 on a read-and-write
-  connection, whatever legacy data the account holds ([reports](reports.md#the-envelope));
+  connection ([reports](reports.md#the-envelope));
   a read-only connection never gets `setup` and includes `permission` on every read. The
   instructions follow the presence of `setup`, not `is_empty`.
 - The AI offers it once. A request to set up Milton accepts it, and a declined offer is

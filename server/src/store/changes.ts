@@ -297,8 +297,6 @@ export type StoredChange = {
   after: string;
   truncated: boolean;
   about: string | null;
-  by: string | null;
-  tweak_id: string | null;
   draft_start: number | null;
   draft_end: number | null;
   final_start: number | null;
@@ -326,13 +324,11 @@ const codePoints = (text: string) => {
 const BLANK = /^[\s\u0085]*$/;
 
 /** The stored-column guards, which the report's query also applies:
- * code's unlabelled row (not format, no label, no tweak), untruncated, with
- * all four offsets, each side at most SERVED_SIDE code points. A necessary
- * condition only: encoding never shortens a side, but can lengthen one. */
+ * code's unlabelled row (not format), untruncated, with all four offsets,
+ * each side at most SERVED_SIDE code points. A necessary condition only:
+ * encoding never shortens a side, but can lengthen one. */
 export const storedServable = (c: StoredChange) =>
   c.about === null &&
-  c.by === null &&
-  c.tweak_id === null &&
   !c.truncated &&
   c.draft_start !== null &&
   c.draft_end !== null &&
@@ -341,7 +337,7 @@ export const storedServable = (c: StoredChange) =>
   codePoints(c.before) <= SERVED_SIDE &&
   codePoints(c.after) <= SERVED_SIDE;
 /** The SQL form of storedServable, for `memo_changes c`. */
-export const STORED_SERVABLE_SQL = `c.about IS NULL AND c.by IS NULL AND c.tweak_id IS NULL AND NOT c.truncated
+export const STORED_SERVABLE_SQL = `c.about IS NULL AND NOT c.truncated
   AND c.draft_start IS NOT NULL AND c.draft_end IS NOT NULL AND c.final_start IS NOT NULL AND c.final_end IS NOT NULL
   AND char_length(c."before")<=${SERVED_SIDE} AND char_length(c."after")<=${SERVED_SIDE}`;
 

@@ -10,8 +10,8 @@ covers:
 
 Rewritten in place by the release coordinator at every release, never appended to; the
 release's record goes in [history](../history.md). How to release and roll back:
-[releases](releases.md). As of 2026-12-08 04:52Z (after applying Drizzle
-`0018_drop_retired_writing` and owner `017-memo-roles.sql` from main at `65070f7`, #251).
+[releases](releases.md). As of 2026-12-08 22:42Z (after enabling Cloudflare Turnstile on
+`milton-auth-turnstile-0ad7def` with `milton-auth-env` version 3).
 
 ## Services
 
@@ -89,17 +89,16 @@ store_config`, and tightens account/memo-deletion copy ahead of `0018`; no schem
   `sha256:370e09df97c17ed790da17ededef9a6563e6c1e6ca8d988e478f72ee04b19037` (#124). Below that, `milton-*-tweaks-bab745d`, `milton-admit-00015-cwp` and image
   `sha256:cbc0e41cd1aad421937dbb9d45a72ad7dbeefb725db6e866e8243973ead11d04` (#121). The
   degraded pre-#121 (`6b7a679`) rollback target is retired; fix forward below #121.
-- **Auth and its jobs:** `milton-auth-wave4-0ad7def`, `milton-auth-mail` and
+- **Auth and its jobs:** `milton-auth-turnstile-0ad7def`, `milton-auth-mail` and
   `milton-auth-maint` on image
   `sha256:6168139b0d74bffde8c9203b7192e33e1ebf39ab73134974137f69787cd57074` (main at
-  `0ad7def`, tagged `runtime:auth-wave4-0ad7def`: #245 deploy-safe `openMail` structural
-  validation over allowlisted Resend fields + pure 5-file `adapter.ts` split + zero-cycle
-  check, #246 flat acyclic 5-file `provider.ts` split + guarded O(1) `verificationLinkFits`
-  short-circuit, #247 JSX-free `app-forms.ts` extraction + null-prototype `FORM_ACTIONS`/
-  `FORM_MESSAGES` fix closing `POST /form/toString` 503 + `FRESH_SESSION_MS` + O(N)
-  `hasDuplicateFormKeys`; no schema step; amd64 manifest, which Cloud Run shows,
-  `sha256:2dc2fad0…`; Node v26.14.0). Rollback, code only, service and both jobs together:
-  `milton-auth-wave2-e83974a` and image
+  `0ad7def`, tagged `runtime:auth-wave4-0ad7def`; amd64 `sha256:2dc2fad0…`; Node v26.14.0),
+  with `milton-auth` and `milton-auth-mail` pinned to `milton-auth-env` version `3`
+  (adds Cloudflare Turnstile keys for `auth.meetmilton.com`, managed widget sitekey
+  `0x4AAAAAAGmsO0HoM70p2OwY`, deployed 2026-12-08 22:42Z). Rollback to Turnstile off
+  (same image, config only): route `milton-auth` back to `milton-auth-wave4-0ad7def` and
+  re-pin `milton-auth-mail` to `milton-auth-env` version `2` (preserved). Code rollback,
+  service and both jobs together: `milton-auth-wave2-e83974a` and image
   `sha256:1180aeb939d0978d06b8d338f75e78f310c0cf3c746a7b046aa4c2dcb428eaad` (main at
   `e83974a`, tagged `runtime:auth-wave2-e83974a`; amd64 `sha256:9993d3c6…`), with no schema
   step (encrypted mail envelope unchanged across Wave 4); it can run apart from the app's.
@@ -122,18 +121,20 @@ store_config`, and tightens account/memo-deletion copy ahead of `0018`; no schem
   `sha256:35ffb003f6a5918ced32bffd039fad9ff9315e108aa98b84c243d601efe2afbd` (#121), with no
   schema step. Below that, `milton-auth-00021-2gc` and image
   `sha256:d394050c2687a6872655b6075d1e3de9f4c2defe4a05353721dd0ea31ec0a832` (#102).
-- **Site:** Vercel production deployment of main at `7ae3207` (#249 updated
-  `apps/site/src/pages/privacy.astro` for retired cover-sheet/earlier-notes removal while
-  preserving all historical `save_requests` receipt-replay disclosures, published
-  2026-12-08 04:08Z). Rollback: Vercel's previous production deployment, which stops
-  automatic publishing until undone ([releases](releases.md#rollback)).
+- **Site:** Vercel production deployment of main (latest site changes: `#254` `f9e3e9c6`
+  added `/robots.txt`, `/sitemap.xml`, and published Claude directory link; same-release
+  Turnstile PR adds the approved Turnstile and DNS check paragraph on `/privacy`).
+  Rollback: Vercel's previous production deployment, which stops automatic publishing until
+  undone ([releases](releases.md#rollback)).
 - **Secrets:** app `milton-app-env` 4 / `milton-app-key` 2, MCP `milton-mcp-env` 4 /
-  `milton-mcp-key` 2 and auth `milton-auth-env` 2 / `milton-auth-key` 1, unchanged across
-  the release of `7ae3207`; the app and MCP services still mount a volume for env version 3
-  beside 4. Admission `milton-admit-env` 2 / `milton-admit-key` 2 (admit.service.json);
-  `milton-e2e-daily` `milton-e2e-account` 1; `milton-auth-maint` `milton-auth-owner-url` 1.
+  `milton-mcp-key` 2 and auth `milton-auth-env` 3 / `milton-auth-key` 1 (`milton-auth-env`
+  version 2 preserved for Turnstile-off rollback; app and MCP still mount a volume for env
+  version 3 beside 4). Admission `milton-admit-env` 2 / `milton-admit-key` 2
+  (admit.service.json); `milton-e2e-daily` `milton-e2e-account` 1; `milton-auth-maint`
+  `milton-auth-owner-url` 1.
 - **Schedules and settings:** `milton-e2e-daily` at `7 2,14 * * *` UTC; `milton-auth-maint`
-  task timeout 600 s since 2026-12-05 ([cloud](cloud.md)); Turnstile off (no keys); every
+  task timeout 600 s since 2026-12-05 ([cloud](cloud.md)); Turnstile **on**
+  (`auth.meetmilton.com`, managed widget, sitekey `0x4AAAAAAGmsO0HoM70p2OwY`); every
   service keeps one warm instance.
 
 ## The floor
@@ -224,3 +225,6 @@ store_config`, and tightens account/memo-deletion copy ahead of `0018`; no schem
   one 303 before a bare `/login`); #229 fixed the three traps confirmed, not that hop.
 - Non-PII Stripe failure `reason` logging and `eligibility_key_mismatch` diagnostics in
   live traffic (#231).
+- One real browser sign-up on `https://auth.meetmilton.com/signup` completing Cloudflare
+  Turnstile with zero `auth_turnstile` log entries (widget rendering and CSP verified live
+  at 2026-12-08 22:42Z).

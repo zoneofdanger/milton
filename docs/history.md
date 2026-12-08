@@ -23,6 +23,17 @@ Earlier records are in git history: the last runbook holding them is at commit 4
 (`git show 492b96a:server/deploy/README.md`), and the runbook's later versions are in
 `git log -p server/deploy/README.md` until 2026-11-10, when this file began.
 
+## 2026-12-08: Enable Cloudflare Turnstile on `/signup` (`milton-auth-turnstile-0ad7def`, `milton-auth-env` v3)
+
+- **Auth config release + same-release `/privacy` update (Peter's "both" go on 2026-12-08 PST in T3 Code; approved Turnstile privacy copy from 2026-11-09):**
+  - Created Cloudflare Turnstile Managed widget `"Milton Auth"` for hostname `auth.meetmilton.com` (public sitekey `0x4AAAAAAGmsO0HoM70p2OwY`).
+  - Minted `milton-auth-env` version `3` (from v2, adding dotenvx-encrypted `AUTH_TURNSTILE_SITE_KEY` and `AUTH_TURNSTILE_SECRET_KEY`, validated against `apps/auth/src/config.ts` `readConfig()` before upload; v2 preserved for rollback).
+  - Staged and promoted `milton-auth-turnstile-0ad7def` on existing image `sha256:6168139b0d74bffde8c9203b7192e33e1ebf39ab73134974137f69787cd57074` (`0ad7def`, `minScale=1` preserved) at `2026-12-08T22:42:19Z`.
+  - Updated `milton-auth-mail` to `milton-auth-env` version `3`; manual execution `milton-auth-mail-g6g2c` succeeded.
+  - **Live checks:** `GET /api/auth/ok` 200, `/login` 200, `/forgot-password` 200, `/reset-password` (no token) 400, `/api/auth/oauth2/userinfo` (junk token) 401; `GET /signup` 200 (`cache-control: no-store`, CSP allows `challenges.cloudflare.com` in `script-src` and `frame-src`, HTML renders `cf-turnstile` with `data-sitekey="0x4AAAAAAGmsO0HoM70p2OwY"` and `data-action="signup"`).
+  - **Same-release site update:** added Peter's approved Turnstile and DNS check disclosure to `apps/site/src/pages/privacy.astro` (deployed via Vercel on merge).
+  - **Rollback:** route `milton-auth` back to `milton-auth-wave4-0ad7def` and `milton-auth-mail` back to `milton-auth-env` version `2`.
+
 ## 2026-12-08: Deferred schema cleanup Step 3 — Drizzle `0018_drop_retired_writing` & owner `017-memo-roles.sql` (PR #251)
 
 - **#251 (Peter's "Go" on the Deferred Schema Cleanup CTO decision brief on 2026-12-07 PST

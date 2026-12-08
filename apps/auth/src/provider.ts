@@ -1,5 +1,5 @@
 import { databaseOptions } from "./database.ts";
-import { createHash, createHmac } from "node:crypto";
+import { createHash } from "node:crypto";
 import { isIP } from "node:net";
 import { betterAuth } from "better-auth";
 import {
@@ -7,38 +7,14 @@ import {
   createAuthMiddleware,
   getSessionFromCtx,
 } from "better-auth/api";
-import { getCurrentAuthEndpointContext } from "@better-auth/core/context";
-import { isBrowserFetchRequest } from "@better-auth/core/utils/fetch-metadata";
-import {
-  decodeBasicCredentials,
-  parseAccessTokenAuthorization,
-} from "@better-auth/core/oauth2";
 import { jwt } from "better-auth/plugins";
-import {
-  getOAuthProviderState,
-  oauthProvider,
-} from "@better-auth/oauth-provider";
-import {
-  createCimdClientDiscovery,
-  isCimdClientIdUrlCandidate,
-  validateClientIdUrl,
-} from "@better-auth/cimd";
-import { fetchClientMetadataResource } from "@better-auth/cimd/node";
+import { oauthProvider } from "@better-auth/oauth-provider";
+import type { fetchClientMetadataResource } from "@better-auth/cimd/node";
 import type { DBFieldAttribute } from "@better-auth/core/db";
 import { PostgresDialect } from "kysely";
 import pg from "pg";
 import {
-  compactVerify,
-  createRemoteJWKSet,
-  customFetch,
-  decodeJwt,
-  decodeProtectedHeader,
-  errors,
-} from "jose";
-import { z } from "zod";
-import {
   AUTH_ORIGIN,
-  APP_ORIGIN,
   ISSUER,
   MCP_RESOURCE,
   SCOPES,
@@ -48,24 +24,37 @@ import {
   type Config,
 } from "./config.ts";
 import { credentialAdapter, transport, type RequestState } from "./adapter.ts";
-import {
-  acceptMail,
-  mailRecipientFits,
-  stashMail,
-  verificationLinkFits,
-} from "./mail.ts";
+import { acceptMail, stashMail } from "./mail.ts";
 import { mailDomain, type MailDomain } from "./mail-domain.ts";
 import { admissionClient } from "./admission.ts";
 import { validPassword } from "./password.ts";
+import { APP_SCHEME_ERROR, json, nativeEndpointEnabled } from "./http.ts";
+import { createTurnstileVerifier } from "./turnstile.ts";
 import {
-  APP_SCHEME_ERROR,
-  boundedBody,
-  guardRequest,
-  json,
-  nativeEndpointEnabled,
-  formFields,
-  unusableInput,
-} from "./http.ts";
+  ACCOUNT_DELETING,
+  appSchemeError,
+  buildNativeRequest,
+  invalid,
+  prepareNativeRequest,
+  projectWellKnownMetadata,
+  refusedTokenResponse,
+  scrubSensitiveJson,
+} from "./provider-guards.ts";
+import {
+  checkRateGate,
+  createRateSigner,
+  extractCallerCredentials,
+  storedHash,
+} from "./provider-rate-gate.ts";
+import {
+  createBindingAuthority,
+  createClientDocuments,
+} from "./provider-oauth.ts";
+
+export {
+  appSchemeError,
+  metadataDocumentUrlAllowed,
+} from "./provider-guards.ts";
 
 export type Boundaries = {
   fetch?: (
@@ -79,82 +68,18 @@ export type Boundaries = {
    * transport (fetchClientMetadataResource) by default. */
   clientDocument?: typeof fetchClientMetadataResource;
 };
-/** Any https client metadata URL on a DNS name. The plugin also refuses
- * private hosts, and fetchClientMetadataResource pins public addresses. */
-export function metadataDocumentUrlAllowed(clientIdUrl: string): boolean {
-  if (!URL.canParse(clientIdUrl)) return false;
-  const url = new URL(clientIdUrl);
-  const host = url.hostname.replace(/^\[|\]$/g, "").replace(/\.+$/, "");
-  return (
-    url.protocol === "https:" &&
-    !url.username &&
-    !url.password &&
-    !clientIdUrl.includes("#") &&
-    isIP(host) === 0 &&
-    host !== "localhost" &&
-    !host.endsWith(".localhost")
-  );
-}
-/** The authorization error a destination would carry to an app's own scheme:
- * its `error` (query or fragment) when the destination is not https and not
- * http on a loopback name (the only http a client may register), and
- * "unparsable" for one no parser reads. Undefined for a web destination or
- * one without an error. */
-export function appSchemeError(destination: string): string | undefined {
-  if (!URL.canParse(destination, AUTH_ORIGIN)) return "unparsable";
-  const url = new URL(destination, AUTH_ORIGIN);
-  if (
-    url.protocol === "https:" ||
-    (url.protocol === "http:" &&
-      ["localhost", "127.0.0.1", "[::1]"].includes(url.hostname))
-  )
-    return undefined;
-  return (
-    url.searchParams.get("error") ??
-    new URLSearchParams(url.hash.slice(1)).get("error") ??
-    undefined
-  );
-}
-const invalid = () => new APIError("BAD_REQUEST", { error: "invalid_grant" });
-// Final, not a retry: the app answered an admission 410, the account's
-// deletion having begun. Whichever path admits, the person reads this.
-const ACCOUNT_DELETING = {
-  error: "account_deleting",
-  message: "This Milton account is being deleted.",
-};
-const accountDeleting = () => new APIError("FORBIDDEN", ACCOUNT_DELETING);
-// What a Turnstile-guarded sign-up must carry. The length ceiling is the
-// wrapper's own, not native's (Better Auth's z.email() sets none): mail
-// capture's bound on a recipient.
-const signUpEmail = z.email().refine(mailRecipientFits);
-const TURNSTILE_SITEVERIFY =
-  "https://challenges.cloudflare.com/turnstile/v0/siteverify";
-// How long one siteverify call may take, connection and body included.
-const TURNSTILE_TIMEOUT_MS = 5000;
-// Cloudflare's siteverify codes that mean the token itself is bad.
-const TOKEN_ERRORS = new Set([
-  "missing-input-response",
-  "invalid-input-response",
-  "timeout-or-duplicate",
+
+const hash = (value: string) =>
+  createHash("sha256").update(value).digest("hex");
+
+const SENSITIVE_JSON_PATHS = new Set([
+  "/get-session",
+  "/list-sessions",
+  "/sign-in/email",
+  "/sign-in/social",
+  "/change-password",
 ]);
-// Every code Cloudflare documents for siteverify; only these are logged.
-const CLOUDFLARE_CODES = new Set([
-  ...TOKEN_ERRORS,
-  "missing-input-secret",
-  "invalid-input-secret",
-  "bad-request",
-  "internal-error",
-]);
-const hash = (v: string) => createHash("sha256").update(v).digest("hex");
-// The field native builds a destination from, and the page it leads to, for
-// each request that can mail a link or start a social callback.
-const DESTINATIONS = new Map<string, [string, string]>([
-  ["/request-password-reset", ["redirectTo", "/reset-password"]],
-  ["/sign-up/email", ["callbackURL", "/security"]],
-  ["/send-verification-email", ["callbackURL", "/security"]],
-  ["/sign-in/social", ["callbackURL", "/security"]],
-  ["/link-social", ["callbackURL", "/security"]],
-]);
+
 export function createProvider(
   config: Config,
   options: { pool?: pg.Pool; owner?: boolean; boundaries?: Boundaries } = {},
@@ -172,14 +97,9 @@ export function createProvider(
       query_timeout: 6000,
     });
   pool.on("error", (error) => console.error("auth_database", safeError(error)));
-  // Every rate bucket, native or the wrapper's, is an HMAC'd key in
-  // milton_guard.take_rate: one atomic statement, no plain address stored.
-  const rate = (v: string) =>
-    createHmac("sha256", config.AUTH_RATE_SECRET).update(v).digest("hex");
-  const admissionCall = admissionClient(
-    config,
-    options.boundaries?.fetch ?? fetch,
-  );
+  const rate = createRateSigner(config.AUTH_RATE_SECRET);
+  const networkFetch = options.boundaries?.fetch ?? fetch;
+  const admissionCall = admissionClient(config, networkFetch);
   // An admission that fails or is refused marks its request, so the request's
   // auth_request line names it: it fails inside native, which reports only an
   // error or a 5xx.
@@ -215,280 +135,15 @@ export function createProvider(
       state.mailFault = true;
     }
   }
-  async function correlate(
-    context: {
-      user?: { id: string; emailVerified: boolean; email: string };
-      session?: { id: string };
-      scopes: string[];
-    },
-    create: boolean,
-  ) {
-    if (!context.user?.emailVerified || !context.session) throw invalid();
-    if (
-      context.scopes.includes("milton:write") &&
-      !context.scopes.includes("milton:read")
-    )
-      throw invalid();
-    await getCurrentAuthEndpointContext();
-    const oauth = await getOAuthProviderState();
-    const q = new URLSearchParams(oauth?.query);
-    const tuple = [
-      q.get("client_id"),
-      q.get("redirect_uri"),
-      q.get("code_challenge"),
-      q.get("code_challenge_method"),
-      q.getAll("resource").sort(),
-      q.get("state"),
-      q.get("nonce"),
-    ];
-    if (!tuple[0] || !tuple[1] || !tuple[2] || tuple[3] !== "S256")
-      throw invalid();
-    if (
-      tuple[0] === config.AUTH_APP_CLIENT_ID &&
-      (q.get("redirect_uri") !== APP_ORIGIN + "/auth/callback" ||
-        q.getAll("resource").length ||
-        context.scopes.some((s) => !["openid", "profile", "email"].includes(s)))
-    )
-      throw invalid();
-    if (
-      q.getAll("resource").includes(MCP_RESOURCE) &&
-      !context.scopes.includes("milton:read")
-    )
-      throw invalid();
-    const continuation = hash(JSON.stringify(tuple));
-    const state = transport.getStore();
-    if (!state) throw invalid();
-    const user = context.user.id,
-      sid = context.session.id;
-    const original = state.users.get(user);
-    // Native asks twice in one request: authorize calls shouldRedirect then
-    // consentReferenceId, and a consent accept calls consentReferenceId then
-    // authorize's, each with the same session and stored query. So a request
-    // asks the app once: a later ask with every admission input the same
-    // shares the first's outcome, a refusal included, and a differing input
-    // admits afresh. Each ask still runs its own bind_flow, so a session or
-    // binding that ends between the two is refused at the second. Nothing
-    // outlives the request.
-    const key = JSON.stringify([
-      user,
-      sid,
-      original?.miltonIdentityIncarnation,
-      original?.miltonSecurityGeneration,
-      continuation,
-    ]);
-    let admitted = state.admissions.get(key);
-    if (!admitted) {
-      admitted = admit(user, sid, continuation);
-      state.admissions.set(key, admitted);
-    }
-    await admitted;
-    try {
-      const r = await pool.query<{ reference: string }>(
-        "SELECT * FROM milton_guard.bind_flow($1,$2,$3,$4,$5,$6,$7)",
-        [continuation, user, sid, tuple[0], tuple[4], context.scopes, create],
-      );
-      if (!r.rows[0]) throw invalid();
-      return r.rows[0].reference;
-    } catch (e) {
-      if (
-        e &&
-        typeof e === "object" &&
-        "code" in e &&
-        ["23514", "P0002"].includes(String(e.code))
-      )
-        throw invalid();
-      throw e;
-    }
-  }
-  async function claims(input: {
-    referenceId?: string;
-    user?: { id: string } | null;
-    client: { clientId: string };
-    scopes: string[];
-    resources?: string[];
-  }) {
-    const r = await pool.query<{ binding: Record<string, string> | null }>(
-      "SELECT milton_guard.binding_status($1,$2,$3,$4,$5) AS binding",
-      [
-        input.referenceId ?? "",
-        input.user?.id ?? "",
-        input.client.clientId,
-        input.scopes,
-        input.resources ?? [],
-      ],
-    );
-    const b = r.rows[0]?.binding;
-    if (!b) throw invalid();
-    return {
-      miltonBinding: b.reference,
-      miltonIdentityIncarnation: b.miltonIdentityIncarnation,
-      miltonSecurityGeneration: b.miltonSecurityGeneration,
-    };
-  }
-  // The service's own signing keys, read through native's JWKS route and
-  // kept 10 minutes, as MCP keeps them (server/src/token.ts). A key ID not in
-  // the cache reloads them at most once a second, so a new key is accepted
-  // within a second (a second rotation within 30 s also waits for native's
-  // own 30 s refetch); the read is in-process, one key-table read.
-  const signingKeys = createRemoteJWKSet(new URL(ISSUER + "/jwks"), {
-    cacheMaxAge: 600000,
-    cooldownDuration: 1000,
-    timeoutDuration: 5000,
-    [customFetch]: (url: string, init: RequestInit) =>
-      new Promise<Response>((resolve, reject) => {
-        init.signal?.addEventListener(
-          "abort",
-          () => reject(init.signal!.reason),
-          { once: true },
-        );
-        transport
-          .run(
-            {
-              path: "/jwks",
-              cleanupPath: false,
-              revokePath: false,
-              users: new Map(),
-              credentials: new Map(),
-              admissions: new Map(),
-            },
-            () => provider.handler(new Request(url)),
-          )
-          .then(resolve, reject);
-      }),
+  const { correlate, claims, admit, liveBinding } = createBindingAuthority({
+    pool,
+    config,
+    admission,
+    invokeNative: (request: Request) => provider.handler(request),
   });
-  // jose's refusals of a token, as MCP lists them; any other failure is the
-  // keys', not the token's. Several matching keys is the token's fault only
-  // when it names no key ID; under one key ID it is the key set's.
-  const tokenRefusals = new Set([
-    "ERR_JWT_INVALID",
-    "ERR_JWS_INVALID",
-    "ERR_JWS_SIGNATURE_VERIFICATION_FAILED",
-    "ERR_JOSE_ALG_NOT_ALLOWED",
-    "ERR_JOSE_NOT_SUPPORTED",
-    "ERR_JWKS_NO_MATCHING_KEY",
-  ]);
-  // UserInfo answers only while the token's binding is live, the check MCP
-  // and the app make on every call: native checks a JWT's signature and
-  // session, never its binding. A JWT's signature is checked here first, so
-  // a token the service did not sign is refused before any lookup, at the
-  // same cost whatever its claims name; native checks the rest. Its client
-  // is `azp`, the claim native validates. An opaque token is looked up by
-  // its stored hash, as the rate gate's app proof does. Anything unreadable
-  // is refused. Keys that cannot be read are the request's 503, never a
-  // refusal of an honest token.
-  async function liveBinding(token: string | undefined, stored: string) {
-    if (!token) return false;
-    if (token.split(".").length === 3) {
-      let c: Record<string, unknown>;
-      try {
-        await compactVerify(token, signingKeys, { algorithms: ["EdDSA"] });
-        c = decodeJwt(token);
-      } catch (error) {
-        if (
-          error instanceof errors.JOSEError &&
-          (tokenRefusals.has(error.code) ||
-            (error.code === "ERR_JWKS_MULTIPLE_MATCHING_KEYS" &&
-              typeof decodeProtectedHeader(token).kid !== "string"))
-        )
-          return false;
-        throw error;
-      }
-      // A claim PostgreSQL cannot take as sent is unreadable too.
-      const text = (v: unknown) =>
-        typeof v === "string" && v && !unusableInput(v) ? v : null;
-      const [binding, subject, client, scope, incarnation, generation] = [
-        c.miltonBinding,
-        c.sub,
-        c.azp,
-        c.scope,
-        c.miltonIdentityIncarnation,
-        c.miltonSecurityGeneration,
-      ].map(text);
-      if (
-        !binding ||
-        !subject ||
-        !client ||
-        !scope ||
-        !incarnation ||
-        !generation
-      )
-        return false;
-      const r = await pool.query<{ b: Record<string, string> | null }>(
-        "SELECT milton_guard.binding_status($1,$2,$3,$4,ARRAY[]::text[]) AS b",
-        [binding, subject, client, scope.split(" ")],
-      );
-      const b = r.rows[0]?.b;
-      return (
-        b?.reference === binding &&
-        b.miltonIdentityIncarnation === incarnation &&
-        b.miltonSecurityGeneration === generation
-      );
-    }
-    const r = await pool.query<{ live: boolean }>(
-      `SELECT exists(SELECT 1 FROM milton_auth."oauthAccessToken" t WHERE t."token"=$1 AND milton_guard.binding_status(coalesce(t."referenceId",''),coalesce(t."userId",''),t."clientId",array(SELECT jsonb_array_elements_text(t."scopes")),array(SELECT jsonb_array_elements_text(t."resources"))) IS NOT NULL) AS live`,
-      [stored],
-    );
-    return r.rows[0]?.live === true;
-  }
-  type Identity = {
-    verifiedEmail: string;
-    verifiedIdentities: { provider: "google" | "github"; subject: string }[];
-  };
-  async function admit(subject: string, sid: string, continuation: string) {
-    const original = transport.getStore()?.users.get(subject);
-    if (!original) throw invalid();
-    const result = await pool.query<{ identity: Identity | null }>(
-      "select milton_guard.admission_identity($1,$2,$3,$4) as identity",
-      [
-        subject,
-        sid,
-        original.miltonIdentityIncarnation,
-        original.miltonSecurityGeneration,
-      ],
-    );
-    const identity = result.rows[0]?.identity;
-    if (!identity) throw invalid();
-    const admitted = await admission("/internal/auth/admit", {
-      issuer: ISSUER,
-      subject,
-      continuation,
-      ...identity,
-    });
-    // A deletion that began after the identity read above: final, not a retry.
-    if (admitted === "deleting") throw accountDeleting();
-    if (admitted !== true)
-      throw new APIError("SERVICE_UNAVAILABLE", {
-        error: "admission_retry_required",
-      });
-  }
-  // Client metadata documents (an https client ID is its document's URL).
-  // The resolver takes a fetch permit (its per-minute, per-origin and
-  // concurrency budgets) before it checks the URL, so a client ID no
-  // document could ever be fetched for is refused here first, with the
-  // refusal the fetch would have given, and spends none of them.
-  const documents = createCimdClientDiscovery({
-    fetchClientMetadataResource:
-      options.boundaries?.clientDocument ?? fetchClientMetadataResource,
-    originBoundFields: ["post_logout_redirect_uris"],
-    metadataProfile: "mcp-2026-07-28",
-    isMetadataDocumentUrlAllowed: metadataDocumentUrlAllowed,
-  });
-  const clientDocuments: typeof documents = {
-    ...documents,
-    resolve: (ctx, clientId, existing) => {
-      const refused =
-        validateClientIdUrl(clientId) ??
-        (metadataDocumentUrlAllowed(clientId)
-          ? null
-          : "client_id URL is not permitted by the server's fetch policy");
-      if (refused)
-        throw new APIError("BAD_REQUEST", {
-          error: "invalid_client",
-          error_description: refused,
-        });
-      return documents.resolve(ctx, clientId, existing);
-    },
-  };
+  const clientDocuments = createClientDocuments(
+    options.boundaries?.clientDocument,
+  );
   const provider = betterAuth({
     baseURL: AUTH_ORIGIN,
     basePath: "/api/auth",
@@ -828,79 +483,7 @@ export function createProvider(
     ],
   });
   let inFlight = 0;
-  // Cloudflare Turnstile on email sign-up, verified here rather than by
-  // Better Auth's captcha plugin, which waits up to 10 s inside a native slot,
-  // answers every success:false (Cloudflare's internal-error too) as a bad
-  // token, and sends a /64 for IPv6. At most four verifications wait at once
-  // per process, each at most 5 s. Only Cloudflare's token codes refuse (403);
-  // anything else (another code, a malformed answer, a non-2xx, a network
-  // failure or timeout) is a retryable 503: fail closed. No remoteip is sent: this
-  // process knows only an IPv6 client's /64, and it is optional.
-  let verifying = 0;
-  const networkFetch = options.boundaries?.fetch ?? fetch;
-  async function turnstile(secret: string, token: string | null) {
-    if (!token) return json({ error: "captcha_required" }, 400);
-    // Cloudflare's own bound on a token.
-    if (token.length > 2048) return json({ error: "captcha_refused" }, 403);
-    if (verifying >= 4) return json({ error: "busy_retry" }, 429);
-    verifying++;
-    // What is logged: Cloudflare's documented code names, "other" for any
-    // other code, or one fixed label. Never the token, the secret or text
-    // the response chose.
-    let codes: string[];
-    try {
-      const r = await networkFetch(TURNSTILE_SITEVERIFY, {
-        method: "POST",
-        redirect: "error",
-        signal: AbortSignal.timeout(TURNSTILE_TIMEOUT_MS),
-        headers: { "content-type": "application/json" },
-        body: JSON.stringify({ secret, response: token }),
-      });
-      if (!r.ok) {
-        codes = ["http_error"];
-        await r.body?.cancel();
-      } else {
-        // The documented shape, strictly: success a boolean; on failure,
-        // error-codes an array of strings. Anything else is malformed.
-        const v: unknown = await r.json().catch(() => null);
-        const o =
-          v && typeof v === "object" && !Array.isArray(v)
-            ? (v as Record<string, unknown>)
-            : {};
-        const reported = o["error-codes"];
-        if (o.success === true)
-          return o.hostname === new URL(AUTH_ORIGIN).hostname &&
-            o.action === "signup"
-            ? undefined
-            : json({ error: "captcha_refused" }, 403);
-        if (
-          o.success !== false ||
-          !Array.isArray(reported) ||
-          !reported.every((c) => typeof c === "string")
-        )
-          codes = ["malformed"];
-        else if (
-          reported.length &&
-          reported.every((c) => TOKEN_ERRORS.has(c as string))
-        )
-          return json({ error: "captcha_refused" }, 403);
-        else
-          codes = (reported as string[]).map((c) =>
-            CLOUDFLARE_CODES.has(c) ? c : "other",
-          );
-      }
-    } catch (error) {
-      codes = [
-        error instanceof Error && error.name === "TimeoutError"
-          ? "timeout"
-          : "network",
-      ];
-    } finally {
-      verifying--;
-    }
-    console.error("auth_turnstile", { codes: [...new Set(codes)].slice(0, 7) });
-    return json({ error: "captcha_unavailable" }, 503);
-  }
+  const turnstile = createTurnstileVerifier(networkFetch);
   // Native sends an authorize error to the client's redirect URI, whatever its
   // scheme, often before the person has seen a Milton screen (a signed-out
   // prompt=none, a bad scope). A link to auth could so launch any handler
@@ -943,355 +526,13 @@ export function createProvider(
   }
   // The peer keys the network rate limits, so every caller names the client.
   async function respond(request: Request, peer: string): Promise<Response> {
-    const denied = guardRequest(request);
-    if (denied) return denied;
-    const u = new URL(request.url),
-      path = u.pathname.slice(9);
-    let acquired = false;
-    let source = "";
-    let body: Record<string, unknown> = {};
-    let badEscape = false;
-    // Native lowercases the type and parses by it, so every body guard below
-    // reads this one value, and native is sent only this value. Any other POST
-    // type is refused before native, as is a combined (comma-joined) header,
-    // whose later types some runtimes' formData() honours.
-    const contentType = request.headers.get("content-type") ?? "";
-    const mediaType = contentType.split(";")[0]!.trim().toLowerCase();
-    if (
-      request.method === "POST" &&
-      (contentType.includes(",") ||
-        (mediaType !== "application/json" &&
-          mediaType !== "application/x-www-form-urlencoded"))
-    )
-      return json({ error: "unsupported_media_type" }, 415);
-    try {
-      const read = await boundedBody(request);
-      if (read instanceof Response) return read;
-      source = read;
-      // Native is sent the body re-serialised from what the guards read, so
-      // no later decode (a BOM strip, another parser) can find a field the
-      // guards did not see.
-      if (source && mediaType === "application/json") {
-        body = JSON.parse(source);
-        source = JSON.stringify(body);
-      } else if (source) {
-        const fields = formFields(source);
-        if (!fields) badEscape = true;
-        else {
-          body = Object.fromEntries(fields);
-          source = fields.toString();
-        }
-      }
-      if (!body || typeof body !== "object" || Array.isArray(body))
-        return json({ error: "invalid_body" }, 400);
-    } catch (error) {
-      // JSON that does not parse is the client's; the read has already
-      // answered the client's other faults. Anything else is Milton's own,
-      // answered as the failures below are: one line, then 503.
-      if (error instanceof SyntaxError)
-        return json({ error: "invalid_body" }, 400);
-      console.error("auth_request", safeError(error));
-      return json({ error: "retryable_dependency_failure" }, 503);
-    }
-    // A request a client made wrong is refused before any database work, so a
-    // 5xx stays for Milton's own failures. Its answer is the invalid-request
-    // code of its kind: OAuth's own on OAuth paths (RFC 7591 §3.2.2 for
-    // registration, RFC 6749 §5.2 otherwise), the wrapper's elsewhere.
-    const malformed = () =>
-      json(
-        {
-          error:
-            path === "/oauth2/register"
-              ? "invalid_client_metadata"
-              : path.startsWith("/oauth2/")
-                ? "invalid_request"
-                : "invalid_body",
-        },
-        400,
-      );
-    if (
-      badEscape ||
-      unusableInput(body) ||
-      unusableInput([...u.searchParams]) ||
-      // Native's OAuth hook reads it as text before any type check.
-      (body.oauth_query !== undefined && typeof body.oauth_query !== "string")
-    )
-      return malformed();
-    // Mail capture refuses a recipient or link it cannot send only once native
-    // has created the account, which then can never be verified. So both are
-    // held here, before native, to mail capture's own checks (mail.ts).
-    if (typeof body.email === "string" && !mailRecipientFits(body.email))
-      return json({ error: "invalid_email" }, 400);
-    // The link goes to the body's `email` only where native mails that
-    // address; a social start or link ignores the field and mails the
-    // provider's, so its callback is measured for the longest one.
-    const mailedTo =
-      typeof body.email === "string" &&
-      ["/sign-up/email", "/sign-in/email", "/send-verification-email"].includes(
-        path,
-      )
-        ? body.email
-        : undefined;
-    if (
-      typeof body.callbackURL === "string" &&
-      !(await verificationLinkFits(body.callbackURL, mailedTo))
-    )
-      return malformed();
-    if (path === "/oauth2/register" && request.headers.has("authorization"))
-      return json({ error: "public_registration_only" }, 403);
-    if (
-      path.startsWith("/oauth2/") &&
-      (body.client_assertion ||
-        request.headers.has("dpop") ||
-        ["dpop_jkt", "claims", "request", "request_uri"].some((k) =>
-          u.searchParams.has(k),
-        ) ||
-        body.dpop_jkt ||
-        body.claims ||
-        (body.token_endpoint_auth_method &&
-          (typeof body.token_endpoint_auth_method !== "string" ||
-            !["none", "client_secret_post", "client_secret_basic"].includes(
-              body.token_endpoint_auth_method,
-            ))))
-    )
-      return json({ error: "unsupported_oauth_profile" }, 400);
-    if (
-      path.startsWith("/oauth2/") &&
-      Object.keys(body).some(
-        (k) =>
-          k.startsWith("backchannel_") ||
-          [
-            "enable_end_session",
-            "skip_consent",
-            "require_pkce",
-            "client_credentials_scopes",
-            "metadata",
-            "cnf",
-            "dpop_jkt",
-            "token_binding",
-            "dpop_bound_access_tokens",
-            "jwks",
-            "jwks_uri",
-            "subject_type",
-            "post_logout_redirect_uris",
-          ].includes(k),
-      )
-    )
-      return json({ error: "client_capability_refused" }, 400);
-    // A document client (an https client ID) can never end a session: the
-    // plugin refuses a document holding enable_end_session, and a refresh
-    // never sets it. So end-session gives native's own refusal of an unknown
-    // logout client before native would fetch the document: to a browser
-    // navigation, as native decides one, native's logout error page. A
-    // repeated client_id is left to native, which refuses it before any
-    // fetch.
-    if (
-      path === "/oauth2/end-session" &&
-      u.searchParams.getAll("client_id").length === 1 &&
-      isCimdClientIdUrlCandidate(u.searchParams.get("client_id")!)
-    ) {
-      const unknown = "The logout client does not exist";
-      const accept = request.headers.get("accept") ?? "";
-      if (
-        !isBrowserFetchRequest(request.headers) &&
-        (request.headers.get("sec-fetch-mode") === "navigate" ||
-          accept.includes("text/html") ||
-          accept.includes("application/xhtml+xml"))
-      )
-        return new Response(
-          `<!doctype html><html><head><meta charset="utf-8"><title>Logout error</title></head><body><main><h1>Logout error</h1><p data-oidc-logout-state="error">${unknown}</p></main></body></html>`,
-          {
-            status: 400,
-            headers: {
-              "cache-control": "no-store",
-              "content-security-policy":
-                "default-src 'none'; form-action 'self'; base-uri 'none'; frame-ancestors 'none'",
-              "content-type": "text/html; charset=utf-8",
-              pragma: "no-cache",
-              "x-content-type-options": "nosniff",
-            },
-          },
-        );
-      const refused = json(
-        { error: "invalid_client", error_description: unknown },
-        400,
-      );
-      refused.headers.set("pragma", "no-cache");
-      return refused;
-    }
-    // A redirect URI whose query already has an `error` key would read as an
-    // error even when it carries a code (so its app would get the error page
-    // after Allow). One with a character outside printable ASCII (a control
-    // character, or any non-ASCII) cannot be sent as written in a Location
-    // header: native answers its error redirect with a 5xx. So registration
-    // refuses both, and an authorize naming such a URI (a client registered
-    // before this rule, or a document client, which skips registration) gets
-    // the error page before native runs.
-    const unsendable = /[^\x20-\x7e]/;
-    if (
-      path === "/oauth2/register" &&
-      Array.isArray(body.redirect_uris) &&
-      body.redirect_uris.some(
-        (uri) =>
-          typeof uri === "string" &&
-          (unsendable.test(uri) ||
-            (URL.canParse(uri) && new URL(uri).searchParams.has("error"))),
-      )
-    )
-      return json({ error: "invalid_redirect_uri" }, 400);
-    if (
-      path === "/oauth2/authorize" &&
-      u.searchParams.getAll("redirect_uri").some((uri) => unsendable.test(uri))
-    )
-      throw authError(APP_SCHEME_ERROR);
-    if (
-      path === "/oauth2/introspect" &&
-      (request.method !== "POST" ||
-        request.headers.has("authorization") ||
-        body.client_id !== config.AUTH_APP_CLIENT_ID ||
-        mediaType !== "application/x-www-form-urlencoded" ||
-        [
-          "client_id",
-          "client_secret",
-          "client_assertion",
-          "client_assertion_type",
-        ].some((k) => u.searchParams.has(k)) ||
-        body.client_assertion)
-    )
-      return json({ error: "introspection_caller_refused" }, 403);
-    if (source && mediaType === "application/x-www-form-urlencoded") {
-      const f = new URLSearchParams(source);
-      if ([...new Set(f.keys())].some((k) => f.getAll(k).length > 1))
-        return json({ error: "ambiguous_form" }, 400);
-    }
-    // The server chooses where a mailed link leads, whatever the request
-    // carried: a reset link to the reset form, a verification link (sign-up,
-    // resend, or a social registration whose email is unverified) to account
-    // security, the destinations the app's own forms send. A social sign-in or
-    // link start names no other destination: native sends whoever follows its
-    // callback with a foreign state to the start's error destination.
-    const destination = DESTINATIONS.get(path);
-    if (destination) {
-      delete body.errorCallbackURL;
-      delete body.newUserCallbackURL;
-      body[destination[0]] = AUTH_ORIGIN + destination[1];
-      source =
-        mediaType === "application/json"
-          ? JSON.stringify(body)
-          : new URLSearchParams(body as Record<string, string>).toString();
-    }
-    // So is where a followed link leads, whatever destination it names, live
-    // token or dead: native sends a dead token to the link's own callback.
-    let target = request.url;
-    const followed =
-      path === "/verify-email"
-        ? "/security"
-        : /^\/reset-password\/[^/]+$/.test(path)
-          ? "/reset-password"
-          : undefined;
-    if (followed) {
-      const t = new URL(request.url);
-      t.searchParams.set("callbackURL", AUTH_ORIGIN + followed);
-      target = t.href;
-    }
-    // Re-encoding can grow the body, so the rebuilt body meets the incoming
-    // limit too, before any database work.
-    if (Buffer.byteLength(source) > 16384)
-      return json({ error: "request_too_large" }, 413);
-    // With Turnstile on, a sign-up reaches siteverify only with an email the
-    // per-email bucket keys, so an empty body cannot skip that bucket.
-    const turnstileOn =
-      path === "/sign-up/email" && !!config.AUTH_TURNSTILE_SECRET_KEY;
-    if (turnstileOn && !signUpEmail.safeParse(body.email).success)
-      return json({ error: "invalid_email" }, 400);
+    const prepared = await prepareNativeRequest(request, config);
+    if (prepared instanceof Response) return prepared;
+    const { path, body, turnstileOn, malformed } = prepared;
     if (inFlight >= 4) return json({ error: "busy_retry" }, 429);
     inFlight++;
-    acquired = true;
+    let acquired = true;
     const ip = isIP(peer) ? peer : "127.0.0.1";
-    // Server-side callers (the app, assistant backends) put many people
-    // behind one address, so their endpoints are keyed per client (token,
-    // revoke) or per access token (UserInfo) and address, not per address.
-    // The client is read as native reads it: a Basic header first, else the
-    // body. A client or token that is only named, not proven, is keyed on
-    // the caller's own address, so it spends nothing of anyone's elsewhere.
-    let caller: string | undefined, callerSecret: string | undefined;
-    if (
-      ["/oauth2/token", "/oauth2/introspect", "/oauth2/revoke"].includes(path)
-    ) {
-      const authorization = request.headers.get("authorization");
-      if (authorization && /^Basic +/i.test(authorization)) {
-        try {
-          const basic = decodeBasicCredentials(authorization);
-          caller = basic.clientId;
-          callerSecret = basic.clientSecret;
-        } catch {
-          // Native refuses it; only the network bucket applies.
-        }
-      } else {
-        if (typeof body.client_id === "string") caller = body.client_id;
-        if (typeof body.client_secret === "string")
-          callerSecret = body.client_secret;
-      }
-    }
-    // UserInfo's token, read by native's own parser (any scheme, any
-    // whitespace), so both always see the same token. The wrapper refuses
-    // POST UserInfo, so the header is native's only source.
-    const bearer =
-      path === "/oauth2/userinfo"
-        ? parseAccessTokenAuthorization(
-            request.headers.get("authorization") ?? undefined,
-          )?.token || undefined
-        : undefined;
-    // RFC 6750 §3: a refused bearer gets its challenge; a request with no
-    // credentials gets a bare one. Every UserInfo 401 is this one answer,
-    // whether the binding check or native refused the token.
-    const refusedToken = () => {
-      const refused = json({ error: "invalid_token" }, 401);
-      refused.headers.set(
-        "www-authenticate",
-        bearer ? 'Bearer error="invalid_token"' : "Bearer",
-      );
-      return refused;
-    };
-    // [key, window seconds, max], taken only once the gate admits.
-    const account: [string, number, number][] =
-      typeof body.email === "string"
-        ? [[rate("account:" + body.email.toLowerCase()), 60, 10]]
-        : [];
-    const scoped: [string, number, number][] = [];
-    if (path === "/oauth2/token" && caller)
-      scoped.push([rate("client:" + JSON.stringify([caller, ip])), 60, 60]);
-    if (path === "/oauth2/revoke" && caller)
-      scoped.push([rate("revoke:" + JSON.stringify([caller, ip])), 60, 30]);
-    if (bearer)
-      scoped.push([rate("userinfo:" + JSON.stringify([bearer, ip])), 60, 60]);
-    // Native's own sign-up limit (3 in 10 s per network) applies only after
-    // siteverify, so the gate takes the same limit first.
-    if (turnstileOn) scoped.push([rate("turnstile:" + ip), 10, 3]);
-    // The app proves itself by its client secret (token, introspection,
-    // revocation) or by one of its own access tokens (UserInfo), each
-    // compared with native's stored SHA-256/base64url hash in this same
-    // statement. A token proves it only while native would still accept it:
-    // unexpired, unrevoked, its client enabled, its session (if any) live,
-    // and its binding current by binding_status, the check native's claims
-    // extension makes, so a password change or disconnect ends it. A proven
-    // app request takes its own per-address ceiling in place of the network
-    // bucket and skips the scoped buckets.
-    const values: unknown[] = [];
-    const $ = (v: unknown) => (values.push(v), `$${values.length}`);
-    const stored = (v: string) =>
-      createHash("sha256").update(v).digest("base64url");
-    const proof =
-      caller === config.AUTH_APP_CLIENT_ID && callerSecret
-        ? `exists(select 1 from milton_auth."oauthClient" where "clientId"=${$(caller)} and "clientSecret"=${$(stored(callerSecret))} and "disabled" is not true)`
-        : bearer
-          ? `exists(select 1 from milton_auth."oauthAccessToken" t join milton_auth."oauthClient" c on c."clientId"=t."clientId" where t."token"=${$(stored(bearer))} and t."clientId"=${$(config.AUTH_APP_CLIENT_ID)} and t."revoked" is null and t."expiresAt">clock_timestamp() and c."disabled" is not true and (t."sessionId" is null or exists(select 1 from milton_auth.session s where s.id=t."sessionId" and s."expiresAt">clock_timestamp())) and milton_guard.binding_status(coalesce(t."referenceId",''),coalesce(t."userId",''),t."clientId",array(select jsonb_array_elements_text(t."scopes")),array(select jsonb_array_elements_text(t."resources"))) is not null)`
-          : "false";
-    const take = ([key, window, max]: [string, number, number]) =>
-      `milton_guard.take_rate(${$(key)},${$(window)}::integer,${$(max)}::integer)`;
-    const gate = `case when app then ${take([rate("first-party:" + ip), 60, 1000])} else ${take([rate("network:" + ip), 60, 120])} end`;
-    const list = (b: [string, number, number][]) =>
-      ["true", ...b.map(take)].join(",");
     // Where a failure below happened, for its auth_request line: a fixed name.
     let stage:
       | "rate_limit"
@@ -1302,18 +543,21 @@ export function createProvider(
       | "mail_queue"
       | "response" = "rate_limit";
     let state: RequestState | undefined;
-    // The gate decides first. A request it refuses creates and charges no
-    // other bucket, so one refused address cannot grow the table or spend
-    // a targeted email's bucket. CASE evaluates only the branch it selects,
-    // and the volatile CTE runs once.
-    const statement = `with g as (select app, ${gate} as admitted from (select ${proof} as app) p) select case when not admitted then array[false] when app then array[${list(account)}] else array[${list([...account, ...scoped])}] end as allowed from g`;
     try {
-      // Client credentials from a Basic header, decoded above.
-      if (unusableInput([caller, callerSecret])) return malformed();
-      const taken = await pool.query<{ allowed: boolean[] }>(statement, values);
-      const allowed = taken.rows[0]?.allowed;
-      if (!Array.isArray(allowed) || !allowed.every((a) => a === true))
-        return json({ error: "rate_limited" }, 429);
+      const credentials = extractCallerCredentials(request, path, body);
+      const { bearer } = credentials;
+      const rateDenied = await checkRateGate({
+        pool,
+        appClientId: config.AUTH_APP_CLIENT_ID,
+        rate,
+        path,
+        ip,
+        body,
+        credentials,
+        turnstileOn,
+        malformed,
+      });
+      if (rateDenied) return rateDenied;
       if (turnstileOn) {
         // Siteverify can take seconds, so it waits in its own bound, not in
         // a native slot; the slot is taken again only once it passes.
@@ -1331,39 +575,10 @@ export function createProvider(
       stage = "userinfo";
       if (
         path === "/oauth2/userinfo" &&
-        !(await liveBinding(bearer, bearer ? stored(bearer) : ""))
+        !(await liveBinding(bearer, bearer ? storedHash(bearer) : ""))
       )
-        return refusedToken();
-      const headers = new Headers(request.headers);
-      for (const k of [
-        "forwarded",
-        "x-forwarded-for",
-        "x-real-ip",
-        "x-client-ip",
-        "x-milton-transport-ip",
-        "x-captcha-response",
-      ])
-        headers.delete(k);
-      headers.set("x-milton-transport-ip", ip);
-      if (request.method === "POST") headers.set("content-type", mediaType);
-      if (path === "/oauth2/register") headers.delete("cookie");
-      // The rebuilt body has its own length, and no client header may
-      // describe the original bytes.
-      for (const k of [
-        "content-length",
-        "content-encoding",
-        "transfer-encoding",
-        "content-md5",
-        "digest",
-        "content-digest",
-      ])
-        headers.delete(k);
-      const native = new Request(target, {
-        method: request.method,
-        headers,
-        ...(request.method === "POST" ? { body: source } : {}),
-        signal: request.signal,
-      });
+        return refusedTokenResponse(bearer);
+      const native = buildNativeRequest(request, prepared, ip);
       const requestState: RequestState = {
         path,
         cleanupPath:
@@ -1448,68 +663,18 @@ export function createProvider(
       // one answer.
       if (path === "/oauth2/userinfo" && response.status === 401) {
         await response.body?.cancel();
-        return refusedToken();
+        return refusedTokenResponse(bearer);
       }
       if (path.startsWith("/.well-known/") && response.ok) {
         const metadata = (await response.json()) as Record<string, unknown>;
-        metadata.token_endpoint_auth_methods_supported = [
-          "none",
-          "client_secret_basic",
-          "client_secret_post",
-        ];
-        metadata.introspection_endpoint_auth_methods_supported = [
-          "client_secret_post",
-        ];
-        // A public client revokes its own token with its client ID alone.
-        metadata.revocation_endpoint_auth_methods_supported = [
-          "none",
-          "client_secret_basic",
-          "client_secret_post",
-        ];
-        // The wrapper refuses the claims parameter above. Native refuses
-        // prompt=select_account (no account chooser), and sends
-        // prompt=create to sign-in, not account creation.
-        metadata.claims_parameter_supported = false;
-        metadata.prompt_values_supported = ["login", "consent", "none"];
-        delete metadata.dpop_signing_alg_values_supported;
-        delete metadata.token_endpoint_auth_signing_alg_values_supported;
-        delete metadata.introspection_endpoint_auth_signing_alg_values_supported;
-        delete metadata.revocation_endpoint_auth_signing_alg_values_supported;
-        metadata.backchannel_logout_supported = false;
-        metadata.backchannel_logout_session_supported = false;
-        return json(metadata);
+        return json(projectWellKnownMetadata(metadata));
       }
       if (
         response.ok &&
-        [
-          "/get-session",
-          "/list-sessions",
-          "/sign-in/email",
-          "/sign-in/social",
-          "/change-password",
-        ].includes(path) &&
+        SENSITIVE_JSON_PATHS.has(path) &&
         response.headers.get("content-type")?.includes("application/json")
       ) {
-        const clean = (value: unknown): unknown =>
-          Array.isArray(value)
-            ? value.map(clean)
-            : value && typeof value === "object"
-              ? Object.fromEntries(
-                  Object.entries(value)
-                    .filter(
-                      ([key]) =>
-                        ![
-                          "token",
-                          "password",
-                          "accessToken",
-                          "refreshToken",
-                          "idToken",
-                        ].includes(key),
-                    )
-                    .map(([key, v]) => [key, clean(v)]),
-                )
-              : value;
-        const data = clean(await response.json());
+        const data = scrubSensitiveJson(await response.json());
         const headers = new Headers(response.headers);
         headers.delete("content-length");
         return new Response(JSON.stringify(data), {

@@ -102,14 +102,21 @@ export function mailLinkFits(link: string): boolean {
 export async function verificationLinkFits(
   callbackURL: string,
   email = LONGEST_TOKEN_ADDRESS,
+  signToken = createEmailVerificationToken,
 ): Promise<boolean> {
-  const token = await createEmailVerificationToken(
-    "x".repeat(32),
-    email,
-    undefined,
-    3600,
-    { userId: "x".repeat(32) },
-  );
+  // Worst-case 9x UTF-8 percent-encoding (4,500) + max ~3,000-char JWT + 500-char
+  // origin + fixed path/query (42) stays safely below LINK_MAX (8,192), while
+  // still delegating lone surrogates (for URIError) and invalid emails below.
+  if (
+    callbackURL.length <= 500 &&
+    callbackURL.isWellFormed() &&
+    mailRecipientFits(email) &&
+    AUTH_ORIGIN.length <= 500
+  )
+    return true;
+  const token = await signToken("x".repeat(32), email, undefined, 3600, {
+    userId: "x".repeat(32),
+  });
   return mailLinkFits(
     `${AUTH_ORIGIN}/api/auth/verify-email?token=${token}&callbackURL=${encodeURIComponent(callbackURL || "/")}`,
   );

@@ -23,6 +23,81 @@ Earlier records are in git history: the last runbook holding them is at commit 4
 (`git show 492b96a:server/deploy/README.md`), and the runbook's later versions are in
 `git log -p server/deploy/README.md` until 2026-11-10, when this file began.
 
+## 2026-12-08: Wave 4 `apps/auth` in-place decomposition & `mail.ts` deploy safety (PRs #245–#247)
+
+- **#245, #246 and #247 (Peter's "go" on the Wave 4 CTO decision brief on 2026-12-07 PST in
+  the Antigravity session; each PR built by a dedicated builder subagent and reviewed
+  independently with PASS verdicts plus dual-pass `gemini-4-carbon-high` spec review),
+  `f50461f7` -> `c27ca2e1` (#245), `0c3769c2` -> `af6fe494` (#246), `c4e1f3b6` ->
+  `0ad7deff` (#247):** Wave 4 in-place decomposition and hardening of `apps/auth`, keeping
+  Better Auth, the encrypted mail envelope format, all DB guards and every public export
+  intact. No schema step; no server, MCP, admission or site runtime change (`milton-app`,
+  `milton-mcp`, `milton-admit` and `milton-e2e-daily` stay on `87e06b8`); no new setting
+  or secret.
+  - **#245 (PR 4A — `openMail` deploy safety & pure `adapter.ts` split):** Replaced
+    `openMail`'s brittle `body()` template re-render and `m.body.from.slice(8, -1)` with
+    strict structural validation over allowlisted Resend keys (`from`, `to`, `reply_to`,
+    `subject`, `text`, `tags`), sharing `isAllowedMailFromAddress` from `config.ts`,
+    validating `m.url` before `new URL(...)`, and keeping `acceptMail`'s encrypted envelope
+    byte-identical for safe rollback; decomposed `apps/auth/src/adapter.ts` (`682 -> 88`
+    LOC) into 5 flat, zero-cycle modules (`adapter-state.ts`, `adapter-capture.ts`,
+    `adapter-credentials.ts`, `adapter-tokens.ts`, `adapter.ts`) with zero behavioral
+    change (preserving outer transaction fate-sharing and `retire_family`); added static
+    `apps/auth/test/no-cycles.test.ts` (0 runtime/type cycles) and updated `docs/accounts.md`
+    and `docs/deploy/releases.md`.
+  - **#246 (PR 4B — `provider.ts` split & guarded `verificationLinkFits`):** Decomposed
+    `apps/auth/src/provider.ts` (`1,551 -> 716` LOC) into 5 flat, strictly acyclic modules
+    (`turnstile.ts`, `provider-guards.ts`, `provider-rate-gate.ts`, `provider-oauth.ts`,
+    `provider.ts`) keeping the `betterAuth({ ... })` literal, dynamic `provider.handler`
+    invocation, and exact `prepareNativeRequest` / `checkRateGate` ordering intact; added a
+    guarded O(1) short-circuit to `verificationLinkFits` (`mail.ts`) for well-formed short
+    callbacks (`<= 500` chars) with counting stub tests in `auth-mail.test.ts`.
+  - **#247 (PR 4C — `app-forms.ts` extraction & tidy-up):** Extracted JSX-free
+    `apps/auth/src/app-forms.ts` (`app.tsx` `590 -> 460` LOC, `/form/:action` `192 -> 63`
+    LOC; `screens.tsx` untouched) with frozen null-prototype `FORM_ACTIONS` and
+    `FORM_MESSAGES` checked via `Object.hasOwn`, closing the `POST /form/toString` /
+    `constructor` prototype-key 503 bug (now returns `404` `{ error: "unknown_action" }`
+    with 0 error logs); removed dead `?notice=retry` ternary branch (keeping
+    `notice("retry")`) and dead `"client_request"` from `notMilton`; shared
+    `FRESH_SESSION_MS = 300_000` (`config.ts`) across all 4 ms sites without merging
+    asymmetric predicates; exported single-pass O(N) `hasDuplicateFormKeys` (`http.ts`)
+    used in `app-forms.ts` and `provider-guards.ts`.
+  - **Order:** auth-only release, from 02:00:34Z to 02:00:49Z (`milton-app`, `milton-mcp`,
+    `milton-admit` and `milton-e2e-daily` untouched on `87e06b8`). Auth image
+    `sha256:6168139b0d74bffde8c9203b7192e33e1ebf39ab73134974137f69787cd57074` (tagged
+    `runtime:auth-wave4-0ad7def`; amd64 `sha256:2dc2fad0…`; Node v26.14.0, user `node`),
+    built from a clean checkout of `0ad7deff`: `milton-auth-wave4-0ad7def` traffic at
+    02:00:43Z, `milton-auth-mail` at 02:00:46Z and `milton-auth-maint` at 02:00:49Z,
+    settings, secrets, `minScale=1` and `milton-auth-maint` 600 s timeout unchanged. Manual
+    E2E run `milton-e2e-daily-nz928` (02:01:27Z–02:01:49Z) and scheduled E2E run
+    `milton-e2e-daily-v5q4q` (02:07:02Z) both passed against live Wave 4 auth; manual
+    maintenance run `milton-auth-maint-kcpxr` (02:02:09Z–02:02:19Z) and every 1-minute
+    `milton-auth-mail` run through `milton-auth-mail-gcfrc` (02:12:02Z–02:12:14Z) completed
+    cleanly on the new auth image (`sha256:2dc2fad0…`).
+  - **Live:** auth `/api/auth/ok`, `/health`, `/login`, `/signup`, `/forgot-password` and
+    `/reset-password?token=x` 200 (`/reset-password` without token 400); UserInfo 401 on a
+    junk token; `/fonts/geist-latin-variable.woff2` 200 and `/fonts/geist-OFL.txt` 404;
+    `POST /form/toString` (same-origin form POST) `404` `{"error":"unknown_action"}` with
+    0 error logs (#247 verified live); app `/health` 200, MCP `/health` 200, admit
+    unauthenticated `POST /internal/auth/admit` 403.
+  - **Gate** at 02:12:39Z: clean, exit 0 with no alert open or opened since 02:00:34Z. No
+    log line at ERROR or above and no 5xx from any service or job since 02:00:34Z; no
+    request reached an older `milton-auth` revision after 02:01:00Z. The only `milton-auth`
+    warnings were the release's own expected live probes (UserInfo junk token 401,
+    `geist-OFL.txt` 404, `POST /form/toString` 404).
+  - **Checks:** PRs #245–#247 all passed CI (15/15 checks total) before merge; merged
+    `main` (`0ad7deff`) passed local `check-types`, `bun test` (`311 pass, 0 fail`),
+    `format:check`, `agent-docs check`, and `check-migrations.ts`; `main` CI (`checks`,
+    `integration`, `images`) green on `0ad7deff`.
+  - **Not observed:** real browser/client OAuth sign-in, consent and save on `0ad7def`
+    (beyond the two daily check runs) and a queued auth email opened by `milton-auth-mail`
+    with live Resend delivery on `0ad7def`. Everything earlier releases left unobserved
+    still stands.
+  - **Rollback:** code only, `milton-auth` and both auth jobs (`milton-auth-mail`,
+    `milton-auth-maint`) together to `milton-auth-wave2-e83974a` and image
+    `sha256:1180aeb9…`; no schema step, encrypted mail envelope unchanged across Wave 4,
+    and app/MCP/admit/site need no change.
+
 ## 2026-12-07: Wave 3 server Hono router, zero-cycle splits, MCP transport & site cleanup (PRs #239–#243)
 
 - **#239, #240, #241, #242 and #243 (Peter's "go" on the Wave 3 CTO decision brief on

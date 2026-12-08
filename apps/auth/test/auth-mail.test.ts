@@ -55,6 +55,80 @@ test("the mail step's limits are one check, shared by the request guard", async 
   );
 });
 
+test("verificationLinkFits short-circuits short well-formed callbacks without signing while preserving surrogate, email, and length checks", async () => {
+  const { verificationLinkFits } = await import("../src/mail.ts");
+  const { createEmailVerificationToken } = await import("better-auth/api");
+  let signCalls = 0;
+  const countingSignToken: typeof createEmailVerificationToken = (...args) => {
+    signCalls++;
+    return createEmailVerificationToken(...args);
+  };
+
+  // Valid short callbacks (<= 500 UTF-16 units) with valid or default email
+  // return true in O(1) without calling signToken.
+  for (const [callbackURL, email] of [
+    ["", undefined],
+    ["/security", "person@example.com"],
+    ["a".repeat(500), undefined],
+    ["字".repeat(500), "person@example.com"],
+    ["🔒".repeat(250), undefined],
+  ] as const) {
+    expect(
+      await verificationLinkFits(callbackURL, email, countingSignToken),
+    ).toBe(true);
+  }
+  expect(signCalls).toBe(0);
+
+  // Lone UTF-16 surrogate must NOT short-circuit and must still throw URIError.
+  await expect(
+    verificationLinkFits("\uD800", "person@example.com", countingSignToken),
+  ).rejects.toThrow(URIError);
+  expect(signCalls).toBe(1);
+
+  // Invalid or oversized email must NOT short-circuit to true.
+  signCalls = 0;
+  expect(await verificationLinkFits("/security", "", countingSignToken)).toBe(
+    true,
+  );
+  expect(signCalls).toBe(1);
+  expect(
+    await verificationLinkFits(
+      "/security",
+      "İ" + "a".repeat(307) + "@example.com",
+      countingSignToken,
+    ),
+  ).toBe(true);
+  expect(signCalls).toBe(2);
+  expect(
+    await verificationLinkFits(
+      "/security",
+      "a".repeat(7000) + "@example.com",
+      countingSignToken,
+    ),
+  ).toBe(false);
+  expect(signCalls).toBe(3);
+
+  // Callback > 500 chars runs signToken; returns true when fitting and false
+  // when the resulting verification link exceeds 8,192 chars.
+  signCalls = 0;
+  expect(
+    await verificationLinkFits(
+      "https://auth.meetmilton.com/security?" + "a".repeat(464),
+      "person@example.com",
+      countingSignToken,
+    ),
+  ).toBe(true);
+  expect(signCalls).toBe(1);
+  expect(
+    await verificationLinkFits(
+      "https://auth.meetmilton.com/security?" + "'".repeat(2700),
+      "person@example.com",
+      countingSignToken,
+    ),
+  ).toBe(false);
+  expect(signCalls).toBe(2);
+});
+
 test("the mail step itself refuses a recipient or link past its limits", async () => {
   const { stashMail } = await import("../src/mail.ts");
   const { createEmailVerificationToken } = await import("better-auth/api");

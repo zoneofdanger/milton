@@ -23,6 +23,52 @@ Earlier records are in git history: the last runbook holding them is at commit 4
 (`git show 492b96a:server/deploy/README.md`), and the runbook's later versions are in
 `git log -p server/deploy/README.md` until 2026-11-10, when this file began.
 
+## 2026-12-08: Deferred schema cleanup Step 2 — stop runtime references to retired writing tables & columns (PR #249)
+
+- **#249 (Peter's "Go" on the Deferred Schema Cleanup CTO decision brief on 2026-12-07 PST
+  in the Antigravity session, following read-only production row counts confirming 0
+  real-user rows across every retired table and column; built by a dedicated builder
+  subagent and reviewed independently with PASS verdict plus `gemini-4-carbon-high` spec
+  review), `8eee6ab9` -> `7ae3207a`:** Code-stop release ahead of Drizzle
+  `0018_drop_retired_writing`. Stops all remaining runtime SQL reads/deletes of
+  `cover_sheets`, `tweaks`, `tweak_citations`, and `memo_changes.{by,tweak_id}` (`memos.ts`,
+  `changes.ts`, `tps.ts`, `save.ts`), reorders `trialStatus()`'s `FROM` clause in
+  `trials.ts` (`users -> store_config -> trial_accounts`) to match `0018`'s upfront lock
+  order, tightens `/account/delete` and `/account/memos/delete` copy (`auth-account.tsx`),
+  and updates `/privacy` (`apps/site/src/pages/privacy.astro`) while keeping all historical
+  `save_requests` receipt-replay disclosures (`copy-drift.test.ts` strengthened). No schema
+  step yet; no auth runtime change (`milton-auth` and its jobs stay on `0ad7def`); no new
+  setting or secret; no MCP tool, argument, receipt or served-text change.
+  - **Order:** ordinary server-only order, from 04:09:05Z to 04:09:54Z (`milton-auth` and
+    its jobs untouched on `0ad7def`). Server image
+    `sha256:7f13c794a0743792dfdfdd078dba02ead9bf7f48634e5f15533df4db151357f8` (tagged
+    `runtime:server-codestop-7ae3207`; amd64 `sha256:b111fe20…`; Node v26.14.0, user
+    `node`), built from a clean checkout of `7ae3207a`: admit `milton-admit-00032-f5d` at
+    04:09:19Z; app `milton-app-codestop-7ae3207` traffic at 04:09:36Z; MCP
+    `milton-mcp-codestop-7ae3207` at 04:09:52Z; `milton-e2e-daily` at 04:09:54Z (no
+    execution active), settings and `minScale=1` unchanged. Manual E2E run
+    `milton-e2e-daily-wqkq2` (04:10:22Z–04:10:38Z) passed against the live code-stop
+    services. Vercel published updated `/privacy` automatically on merge.
+  - **Live:** app `/health` and `/` 200, forms probe PASS (403); MCP `/health` 200,
+    unauthenticated `POST /mcp` 401; admit unauthenticated `POST /internal/auth/admit` 403;
+    auth `/api/auth/ok` 200; `https://www.meetmilton.com/privacy` 200 showing December 8,
+    2026 update and preserved historical save-receipt disclosure.
+  - **Gate** at 04:21:03Z: clean, exit 0 with no alert open or opened since 04:09:05Z. No
+    log line at ERROR or above and no 5xx from any service or job since 04:09:05Z; no
+    request reached an older `milton-app`, `milton-mcp` or `milton-admit` revision after
+    04:10:15Z. Warnings were only the release's own live probes and the daily check's
+    expected 405s on MCP.
+  - **Checks:** PR #249 passed CI (5/5 checks) before merge; merged `main` (`7ae3207a`)
+    passed local `check-types`, `bun test` (`311 pass, 0 fail`), `format:check`,
+    `agent-docs check`, and `check-migrations.ts`; `main` CI (`checks`, `integration`,
+    `images`) and Vercel green on `7ae3207a`.
+  - **Not observed:** real browser/client OAuth sign-in, consent and save on `7ae3207`.
+    Everything earlier releases left unobserved still stands.
+  - **Rollback:** code only (until `0018` applies), app and MCP to `milton-*-wave3-87e06b8`,
+    admit to `milton-admit-00031-qp2` and `milton-e2e-daily` to image `sha256:591affb9…`;
+    site to Vercel's previous production deployment; no schema step, and `milton-auth` needs
+    no change.
+
 ## 2026-12-08: Wave 4 `apps/auth` in-place decomposition & `mail.ts` deploy safety (PRs #245–#247)
 
 - **#245, #246 and #247 (Peter's "go" on the Wave 4 CTO decision brief on 2026-12-07 PST in

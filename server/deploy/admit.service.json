@@ -23,7 +23,7 @@
         "timeoutSeconds": 30,
         "containers": [
           {
-            "image": "us-east4-docker.pkg.dev/milton-510506/milton/runtime@sha256:591affb9253b30b64b619fcae72e7c78665189bf91454ca5c54646a3ff16f599",
+            "image": "us-east4-docker.pkg.dev/milton-510506/milton/runtime@sha256:7f13c794a0743792dfdfdd078dba02ead9bf7f48634e5f15533df4db151357f8",
             "ports": [
               {
                 "containerPort": 8080

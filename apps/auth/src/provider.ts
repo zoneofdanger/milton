@@ -15,6 +15,7 @@ import { PostgresDialect } from "kysely";
 import pg from "pg";
 import {
   AUTH_ORIGIN,
+  FRESH_SESSION_MS,
   ISSUER,
   MCP_RESOURCE,
   SCOPES,
@@ -369,7 +370,8 @@ export function createProvider(
           });
           if (
             !session?.user.emailVerified ||
-            Date.now() - new Date(session.session.createdAt).getTime() > 300000
+            Date.now() - new Date(session.session.createdAt).getTime() >
+              FRESH_SESSION_MS
           )
             throw new APIError("FORBIDDEN", { error: "fresh_signin_required" });
         }

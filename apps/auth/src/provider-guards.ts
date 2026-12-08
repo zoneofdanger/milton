@@ -10,6 +10,7 @@ import {
   boundedBody,
   formFields,
   guardRequest,
+  hasDuplicateFormKeys,
   json,
   unusableInput,
 } from "./http.ts";
@@ -329,9 +330,7 @@ export async function prepareNativeRequest(
     return json({ error: "introspection_caller_refused" }, 403);
   if (source && mediaType === "application/x-www-form-urlencoded") {
     const fields = new URLSearchParams(source);
-    if (
-      [...new Set(fields.keys())].some((key) => fields.getAll(key).length > 1)
-    )
+    if (hasDuplicateFormKeys(fields))
       return json({ error: "ambiguous_form" }, 400);
   }
   // The server chooses where a mailed link leads, whatever the request

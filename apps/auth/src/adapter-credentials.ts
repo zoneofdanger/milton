@@ -1,5 +1,5 @@
 import type { DBAdapter } from "@better-auth/core/db/adapter";
-import { authError } from "./config.ts";
+import { FRESH_SESSION_MS, authError } from "./config.ts";
 import { captureProvenance } from "./adapter-capture.ts";
 import {
   ADAPTER_METHODS,
@@ -286,7 +286,8 @@ export async function prepareWriteInput(params: {
         current[INCARNATION] !== original[INCARNATION] ||
         current[GENERATION] !== original[GENERATION] ||
         new Date(String(session.expiresAt)).getTime() <= Date.now() ||
-        Date.now() - state.securitySession.createdAt.getTime() > 300000
+        Date.now() - state.securitySession.createdAt.getTime() >
+          FRESH_SESSION_MS
       )
         throw authError("stale_method_proof");
     }

@@ -1213,3 +1213,334 @@ test("built public assets serve only manifest fonts and never unmanifested files
     rmSync(assets, { recursive: true, force: true });
   }
 });
+
+test("form actions reject prototype keys as 404 unknown_action without logging or calling native, and refusal messages ignore prototype keys", async () => {
+  const { createApp } = await import("../src/app.tsx");
+  const assets = await versionedAssets();
+  let handlerCalls = 0;
+  let poolCalls = 0;
+  let nativeStatus = 400;
+  let nativeBody: Record<string, unknown> = { error: "toString" };
+  const app = createApp(
+    {
+      pool: {
+        query: async () => {
+          poolCalls++;
+          return { rows: [] };
+        },
+      },
+      handler: async () => {
+        handlerCalls++;
+        return Response.json(nativeBody, { status: nativeStatus });
+      },
+    } as unknown as import("../src/provider.ts").AuthService,
+    assets,
+  );
+  rmSync(assets, { recursive: true, force: true });
+  const logged = spyOn(console, "error").mockImplementation(() => {});
+  try {
+    for (const action of ["toString", "constructor", "__proto__", "valueOf"]) {
+      const r = await app.request(
+        "https://auth.meetmilton.com/form/" + action,
+        {
+          method: "POST",
+          headers: {
+            origin: "https://auth.meetmilton.com",
+            "content-type": "application/x-www-form-urlencoded",
+          },
+          body: "email=person%40example.com",
+        },
+      );
+      expect([action, r.status]).toEqual([action, 404]);
+      expect(await r.json()).toEqual({ error: "unknown_action" });
+    }
+    expect(handlerCalls).toBe(0);
+    expect(poolCalls).toBe(0);
+    expect(logged.mock.calls).toEqual([]);
+
+    for (const errorKey of [
+      "toString",
+      "constructor",
+      "__proto__",
+      "valueOf",
+    ]) {
+      nativeStatus = 400;
+      nativeBody = { error: errorKey };
+      const r = await app.request("https://auth.meetmilton.com/form/signin", {
+        method: "POST",
+        headers: {
+          origin: "https://auth.meetmilton.com",
+          "content-type": "application/x-www-form-urlencoded",
+        },
+        body: "email=person%40example.com&password=not-a-real-password",
+      });
+      expect([errorKey, r.status]).toEqual([errorKey, 400]);
+      const html = await r.text();
+      expect(html).toContain(
+        "This request could not be completed. Check your details or request a new link.",
+      );
+      expect(html).not.toContain("function ");
+      expect(html).not.toContain("[native code]");
+    }
+    expect(logged.mock.calls).toEqual([]);
+  } finally {
+    logged.mockRestore();
+  }
+});
+
+test("hasDuplicateFormKeys checks duplicate keys in a single O(N) pass without getAll", async () => {
+  const { hasDuplicateFormKeys } = await import("../src/http.ts");
+  const getAllSpy = spyOn(URLSearchParams.prototype, "getAll");
+  try {
+    expect(hasDuplicateFormKeys(new URLSearchParams(""))).toBe(false);
+    expect(hasDuplicateFormKeys(new URLSearchParams("a=1&b=2&c=3"))).toBe(
+      false,
+    );
+    expect(hasDuplicateFormKeys(new URLSearchParams("a=1&b=2&a=3"))).toBe(true);
+    expect(hasDuplicateFormKeys(new URLSearchParams("a=1&a=2"))).toBe(true);
+    expect(hasDuplicateFormKeys(new URLSearchParams("a=&a="))).toBe(true);
+    expect(hasDuplicateFormKeys(new URLSearchParams("=1&=2"))).toBe(true);
+
+    const uniqueEntries: [string, string][] = Array.from(
+      { length: 20_000 },
+      (_, i) => [`k${i}`, "v"],
+    );
+    expect(hasDuplicateFormKeys(new URLSearchParams(uniqueEntries))).toBe(
+      false,
+    );
+    uniqueEntries.push(["k0", "dup"]);
+    expect(hasDuplicateFormKeys(new URLSearchParams(uniqueEntries))).toBe(true);
+    expect(getAllSpy).not.toHaveBeenCalled();
+  } finally {
+    getAllSpy.mockRestore();
+  }
+});
+
+test("app-forms tables are frozen null-prototype records and pure helpers classify refusals and build requests", async () => {
+  const {
+    FORM_ACTIONS,
+    FORM_MESSAGES,
+    FORM_REFUSED_MESSAGE,
+    buildFormNativeRequest,
+    classifyFormRefusal,
+    formSuccessDestination,
+    parseFormSubmission,
+  } = await import("../src/app-forms.ts");
+
+  expect(Object.getPrototypeOf(FORM_ACTIONS)).toBeNull();
+  expect(Object.isFrozen(FORM_ACTIONS)).toBe(true);
+  expect(Object.getPrototypeOf(FORM_MESSAGES)).toBeNull();
+  expect(Object.isFrozen(FORM_MESSAGES)).toBe(true);
+
+  const signupFields = new URLSearchParams({
+    name: "Sam",
+    email: "sam@example.com",
+    oauth_query: "sig=abc&client_id=cid",
+  });
+  expect(
+    classifyFormRefusal(
+      "signup",
+      400,
+      { error: "password_policy" },
+      signupFields,
+    ),
+  ).toEqual({
+    kind: "form",
+    action: "signup",
+    query: new URLSearchParams("sig=abc&client_id=cid"),
+    typed: { name: "Sam", email: "sam@example.com" },
+    refusal: {
+      alert: FORM_MESSAGES.password_policy,
+      status: 400,
+      refused: { field: "password" },
+    },
+  });
+
+  expect(
+    classifyFormRefusal(
+      "change",
+      400,
+      { error: "password_policy" },
+      new URLSearchParams(),
+    ),
+  ).toEqual({
+    kind: "form",
+    action: "change",
+    refusal: {
+      alert: FORM_MESSAGES.password_policy,
+      status: 400,
+      refused: { field: "newPassword" },
+    },
+  });
+
+  expect(
+    classifyFormRefusal(
+      "reset",
+      400,
+      { error: "password_policy" },
+      new URLSearchParams({ token: "tok-1" }),
+    ),
+  ).toEqual({
+    kind: "form",
+    action: "reset",
+    token: "tok-1",
+    refusal: {
+      alert: FORM_MESSAGES.password_policy,
+      status: 400,
+      refused: { field: "newPassword" },
+    },
+  });
+
+  expect(
+    classifyFormRefusal(
+      "signin",
+      401,
+      { code: "INVALID_EMAIL_OR_PASSWORD" },
+      new URLSearchParams({ email: "sam@example.com" }),
+    ),
+  ).toEqual({
+    kind: "form",
+    action: "signin",
+    query: new URLSearchParams(),
+    email: "sam@example.com",
+    refusal: {
+      alert: FORM_MESSAGES.INVALID_EMAIL_OR_PASSWORD,
+      status: 400,
+      refused: {},
+    },
+  });
+
+  // Dead reset token falls through to try_again targeting /forgot-password.
+  expect(
+    classifyFormRefusal(
+      "reset",
+      400,
+      { code: "INVALID_TOKEN" },
+      new URLSearchParams({ token: "expired" }),
+    ),
+  ).toEqual({
+    kind: "try_again",
+    alert: FORM_REFUSED_MESSAGE,
+    retry: "/forgot-password",
+    status: 400,
+  });
+
+  // Prototype keys in native error payloads never resolve Object.prototype members.
+  for (const protoKey of ["toString", "constructor", "__proto__", "valueOf"]) {
+    expect(
+      classifyFormRefusal(
+        "signin",
+        400,
+        { error: protoKey },
+        new URLSearchParams(),
+      ),
+    ).toEqual({
+      kind: "form",
+      action: "signin",
+      query: new URLSearchParams(),
+      email: undefined,
+      refusal: {
+        alert: FORM_REFUSED_MESSAGE,
+        status: 400,
+        refused: undefined,
+      },
+    });
+  }
+
+  // 503 captcha_unavailable keeps its specific copy; generic 503 uses uncertain copy.
+  expect(
+    classifyFormRefusal(
+      "signup",
+      503,
+      { error: "captcha_unavailable" },
+      signupFields,
+    ),
+  ).toEqual({
+    kind: "try_again",
+    alert: FORM_MESSAGES.captcha_unavailable,
+    retry: "/signup",
+    status: 503,
+  });
+  expect(
+    classifyFormRefusal(
+      "signup",
+      503,
+      { error: "retryable_dependency_failure" },
+      signupFields,
+    ),
+  ).toEqual({
+    kind: "try_again",
+    alert:
+      "Milton could not confirm the outcome. Try signing in or request a new link before repeating a security change.",
+    retry: "/signup",
+    status: 503,
+  });
+
+  // 429 rate limit preserves status 429 both inline and on try_again.
+  expect(classifyFormRefusal("signin", 429, {}, new URLSearchParams())).toEqual(
+    {
+      kind: "form",
+      action: "signin",
+      query: new URLSearchParams(),
+      email: undefined,
+      refusal: {
+        alert: FORM_MESSAGES.rate_limited,
+        status: 429,
+        refused: undefined,
+      },
+    },
+  );
+  expect(
+    classifyFormRefusal(
+      "verify-email",
+      429,
+      { error: "rate_limited" },
+      new URLSearchParams(),
+    ),
+  ).toEqual({
+    kind: "try_again",
+    alert: FORM_MESSAGES.rate_limited,
+    retry: "/verify",
+    status: 429,
+  });
+
+  // Custom authOrigin works cleanly on pure parsing & native request builders.
+  const customOrigin = "https://auth.example.test";
+  const parsed = await parseFormSubmission(
+    new Request(customOrigin + "/form/signup", {
+      method: "POST",
+      headers: {
+        origin: customOrigin,
+        "content-type": "application/x-www-form-urlencoded",
+        "x-captcha-response": "browser-spoofed",
+      },
+      body: "email=sam%40example.com&oauth_query=&cf-turnstile-response=widget-token",
+    }),
+    "signup",
+    customOrigin,
+  );
+  expect(parsed instanceof Response).toBe(false);
+  if (!(parsed instanceof Response)) {
+    const native = buildFormNativeRequest(
+      parsed,
+      new Headers({
+        "x-captcha-response": "browser-spoofed",
+        "content-length": "999",
+      }),
+      customOrigin,
+    );
+    expect(native.url).toBe(customOrigin + "/api/auth/sign-up/email");
+    expect(native.headers.get("content-type")).toBe("application/json");
+    expect(native.headers.get("content-length")).toBeNull();
+    expect(native.headers.get("x-captcha-response")).toBe("widget-token");
+    expect(await native.json()).toEqual({
+      email: "sam@example.com",
+      callbackURL: customOrigin + "/security",
+    });
+  }
+
+  expect(formSuccessDestination("signin")).toBe("/login?notice=done");
+  expect(formSuccessDestination("signup")).toBe("/verify?notice=done");
+  expect(formSuccessDestination("forgot")).toBe("/forgot-password?notice=done");
+  expect(formSuccessDestination("change")).toBe("/security?notice=done");
+});

@@ -15,6 +15,15 @@ export const SCOPES = [
   "milton:write",
 ];
 const secret = z.string().min(32).max(512);
+const allowedMailFromAddress = z
+  .email()
+  .refine((v) => v.endsWith("@notifications.meetmilton.com"));
+
+/** Single source of truth for allowed outbound auth sender addresses, shared by
+ * startup config validation (`AUTH_MAIL_FROM`) and queued mail opening (`openMail`). */
+export function isAllowedMailFromAddress(value: string): boolean {
+  return allowedMailFromAddress.safeParse(value).success;
+}
 /** Where auth sends admissions: the milton-admit service's run.app origin, which
  * gets a Google ID token, or a loopback origin for local development and tests,
  * which does not and is refused in production. Nothing else. */
@@ -49,9 +58,7 @@ const schema = z.object({
   AUTH_GITHUB_CLIENT_ID: z.string().min(1),
   AUTH_GITHUB_CLIENT_SECRET: z.string().min(1),
   AUTH_RESEND_API_KEY: z.string().min(1),
-  AUTH_MAIL_FROM: z
-    .email()
-    .refine((v) => v.endsWith("@notifications.meetmilton.com")),
+  AUTH_MAIL_FROM: allowedMailFromAddress,
   // Replies to auth mail go here, not to the sending address, which takes no
   // mail. One public address, the same everywhere, so it has a default.
   AUTH_MAIL_REPLY_TO: z.email().max(254).default("support@meetmilton.com"),

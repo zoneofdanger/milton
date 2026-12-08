@@ -45,11 +45,12 @@ Local commands and landing content are in [apps/site/README.md](../apps/site/REA
 - `/agents.md` is plain Markdown (`text/markdown; charset=utf-8`, set in
   `apps/site/vercel.json`) that an AI follows to set up Milton for the person who sent
   it: check for the tools, add the server the way its client does (Claude Code, Codex,
-  Cursor's install link, VS Code, Antigravity, Gemini CLI, Claude's prefilled custom
-  connector link, or ChatGPT through the person), the person's sign-in (email and
-  password, Google or GitHub) and the trial,
+  Cursor's install link, VS Code, Antigravity, Gemini CLI, Milton's Claude directory
+  listing at `https://claude.ai/directory/connectors/milton`, or ChatGPT through the
+  person), the person's sign-in (email and password, Google or GitHub) and the trial,
   then `get_report`, whose setup script takes over (copy approved by Peter, 2026-11-19;
-  the Antigravity and Gemini CLI lines' wording approved by Peter, 2026-12-04). Its trial
+  the Antigravity and Gemini CLI lines' wording approved by Peter, 2026-12-04; Claude
+  directory link updated after publishing on 2026-12-08). Its trial
   and price come from the shared facts ([setup](setup.md#shared-facts)).
 - `apps/site/src/data/connect.ts` holds the server URL and the setup commands and links.
   `/setup`, `/agents.md`, `/llms.txt`, `/for-agents`, `/tools` and `/demo` take them from
@@ -74,6 +75,10 @@ Local commands and landing content are in [apps/site/README.md](../apps/site/REA
   contact, with `Preferred-Languages: en` and its canonical URL (Peter, 2026-11-19, for
   the Claude directory). Its `Expires` is 2027-11-19T00:00:00Z: renew it before then,
   since an expired file is treated as stale.
+- `/robots.txt` (`text/plain; charset=utf-8`) allows all crawlers (`Allow: /`) and points
+  to `https://www.meetmilton.com/sitemap.xml`. `/sitemap.xml` (`application/xml;
+charset=utf-8`) lists every indexable `.astro` page using its canonical unslashed
+  `https://www.meetmilton.com` URL and omits `noindex` pages (`/404`, `/demo`, `/lab`).
 - `/tools` is the public connector reference the AI directories ask for: setup and
   permissions (Read only, Read and write), `get_report` (`setup` while `memos` is 0 on
   read-and-write, `permission` on every read on read-only, optional trial `notice`) and
@@ -148,7 +153,7 @@ Local commands and landing content are in [apps/site/README.md](../apps/site/REA
   charge (the billing mailbox, [billing](billing.md)), and that the AI decides how it
   follows the memo.
 - `/demo` is an unlinked preview of the demo clip ([demo](demo.md)): in no navigation or
-  footer, marked `noindex` (the layout's `noindex` prop), and there is no sitemap. It plays
+  footer, marked `noindex` (the layout's `noindex` prop), and omitted from `/sitemap.xml`. It plays
   `src/data/milton-demo.cast` in asciinema-player 3.17.0 (Apache-2.0, pinned exactly),
   using the upstream prebuilt bundle and stylesheet, which the build serves from
   `/_astro/`; nothing loads from a CDN. The bundle loads with `defer`, so it doesn't hold

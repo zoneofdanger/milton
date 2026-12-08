@@ -6,6 +6,7 @@ import {
   AGENTS_PROMPT,
   ANTIGRAVITY_COMMAND,
   CLAUDE_CODE_COMMAND,
+  CLAUDE_CONNECTOR_LINK,
   CODEX_ADD_COMMAND,
   CODEX_LOGIN_COMMAND,
   GEMINI_CLI_COMMAND,
@@ -96,13 +97,10 @@ import {
     <h2 id="claude-heading">Claude</h2>
     <ol>
       <li>
-        Open Claude’s connector settings and add a custom connector named
-        Milton.
+        Open <a href={CLAUDE_CONNECTOR_LINK}>Milton in Claude’s directory ↗</a>{" "}
+        and connect it, or add a custom connector using the server URL above.
       </li>
-      <li>
-        Use the server URL above, then complete the sign-in and authorization
-        prompts.
-      </li>
+      <li>Complete the Milton sign-in and authorization prompts.</li>
       <li>
         Enable Milton in the conversation’s connectors menu before asking Claude
         to use it.

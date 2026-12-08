@@ -111,23 +111,21 @@ setting it up on their own. Parts land in this order. Every line of copy is show
 as text before it ships, and every outside submission is his to make. No anonymous or
 claimable accounts, and no copy that tells agents to route every complaint to Milton.
 
-- [ ] #46 (server, med, founder, doing) **Prepare Milton's Claude directory submission.**
-      The served-text fixes and the security contact (/support and
-      `/.well-known/security.txt`) are built. Tested in claude.ai 2026-11-19 on the
-      newcomer account (incognito, Auto mode): get_report, a save with its receipt and a
-      forget all worked when asked. Unprompted, Claude used no Milton tool for "Did you get
-      the memo?" or a drafting request, and claude.ai's Auto check blocked the first save
-      because `create_memo` is destructive (it can forget); it saved on "Yes, keep it." The
-      icon is
-      `design/milton-icon-1024.png`: `favicon.svg`'s printer at 24x on the site's ground
-      #EEEAE1 (on #FFFDF8 the paper vanished); never a face or film character's likeness.
-      Founder: Peter pastes the fields and submits at
-      claude.ai/directory/manage from his Claude account.
+- [x] #46 (server, med, founder, done 2026-12-08) **Prepare Milton's Claude directory
+      submission.** Approved and published as a Community connector at
+      `https://claude.ai/directory/connectors/milton` on 2026-12-08; `/setup` and
+      `/agents.md` now link to the directory listing. The served-text fixes and the
+      security contact (`/support` and `/.well-known/security.txt`) shipped earlier;
+      `design/milton-icon-1024.png` and `/apple-touch-icon.png` hold the printer mark on
+      `#EEEAE1`.
 
-- [ ] #47 (ops, low, founder, blocked: #46) **Publish Milton to the MCP Registry.** A
-      `server.json` for `com.meetmilton/milton` with the HTTP proof at
-      `/.well-known/mcp-registry-auth` on the site. Feeds aggregators, not Claude.
-      Founder: Peter's go to publish.
+- [ ] #47 (ops, low, founder, doing) **Publish Milton to the MCP Registry.** Root
+      `server.json` for `com.meetmilton/milton` is prepared and tested. Uses apex DNS TXT
+      proof (`v=MCPv1; k=ed25519; p=...` at `meetmilton.com`) rather than HTTP
+      `/.well-known/mcp-registry-auth`, because apex `meetmilton.com` 308-redirects to
+      `www.meetmilton.com` and the MCP Registry HTTP verifier rejects redirects. Feeds
+      aggregators, not Claude. Founder: add the DNS TXT record at `meetmilton.com` and
+      run `mcp-publisher login dns` + `mcp-publisher publish`.
 
 - [ ] #49 (server, low, founder, blocked: #46, then first-save blocks seen once listed)
       **Split create_memo so ordinary saves aren't destructive.** Parked 2026-11-19 (Peter

@@ -3,6 +3,7 @@ import { execFileSync } from "node:child_process";
 import { readFileSync } from "node:fs";
 import type { z } from "zod";
 import { PRICE_USD, STANDING_LINE, TRIAL_DAYS } from "@milton/theme/facts";
+import { MCP_URL } from "../../apps/site/src/data/connect";
 import { cookieName } from "../src/auth-oidc";
 import type { RuntimeConfig } from "../src/config";
 import { MAX_REQUEST_BYTES } from "../src/http";
@@ -498,4 +499,84 @@ test("every AI the site lists has a setup section, and /agents.md gives each set
   expect(commands.filter((name) => !agents.includes(`\${${name}}`))).toEqual(
     [],
   );
+});
+
+test("robots.txt points at www's sitemap, and sitemap.xml lists every indexable page and no noindex page", async () => {
+  const robots = read("apps/site/src/pages/robots.txt.ts");
+  expect(robots).toContain("User-agent: *");
+  expect(robots).toContain("Allow: /");
+  expect(robots).toContain("Sitemap: https://www.meetmilton.com/sitemap.xml");
+
+  const expected = tracked(":(glob)apps/site/src/pages/*.astro")
+    .filter((file) => !/\bnoindex\b/.test(read(file)))
+    .map((file) => {
+      const slug = file
+        .replace(/^apps\/site\/src\/pages\//, "")
+        .replace(/\.astro$/, "");
+      return slug === "index"
+        ? "https://www.meetmilton.com/"
+        : `https://www.meetmilton.com/${slug}`;
+    })
+    .sort();
+
+  const { GET } = await import("../../apps/site/src/pages/sitemap.xml.ts");
+  const res = await GET({
+    site: new URL("https://www.meetmilton.com"),
+  } as never);
+  const xml = await res.text();
+  const locs = [...xml.matchAll(/<loc>([^<]+)<\/loc>/g)]
+    .map((m) => m[1]!)
+    .sort();
+  expect(locs).toEqual(expected);
+  expect(locs).not.toContain("https://www.meetmilton.com/404");
+  expect(locs).not.toContain("https://www.meetmilton.com/demo");
+  expect(locs).not.toContain("https://www.meetmilton.com/lab");
+
+  const vercel = JSON.parse(read("apps/site/vercel.json")) as {
+    headers: { source: string; headers: { key: string; value: string }[] }[];
+  };
+  const headerOf = (source: string) =>
+    vercel.headers
+      .find((entry) => entry.source === source)
+      ?.headers.find((h) => h.key === "Content-Type")?.value;
+  expect(headerOf("/robots.txt")).toBe("text/plain; charset=utf-8");
+  expect(headerOf("/sitemap.xml")).toBe("application/xml; charset=utf-8");
+});
+
+test("server.json matches the MCP Registry contract and Milton's shared facts", () => {
+  const manifest = JSON.parse(read("server.json")) as {
+    $schema: string;
+    name: string;
+    title: string;
+    description: string;
+    version: string;
+    websiteUrl: string;
+    repository?: { url: string; source: string };
+    icons?: { src: string; mimeType?: string; sizes?: string[] }[];
+    remotes: { type: string; url: string }[];
+  };
+  expect(manifest.$schema).toBe(
+    "https://static.modelcontextprotocol.io/schemas/2025-12-11/server.schema.json",
+  );
+  expect(manifest.name).toBe("com.meetmilton/milton");
+  expect(manifest.title).toBe("Milton");
+  expect(manifest.description.length).toBeGreaterThanOrEqual(1);
+  expect(manifest.description.length).toBeLessThanOrEqual(100);
+  expect(manifest.version).toMatch(/^\d+\.\d+\.\d+$/);
+  expect(manifest.websiteUrl).toBe("https://www.meetmilton.com");
+  expect(manifest.repository).toEqual({
+    url: "https://github.com/zoneofdanger/milton",
+    source: "github",
+  });
+  expect(manifest.remotes).toEqual([{ type: "streamable-http", url: MCP_URL }]);
+  expect(manifest.icons?.length).toBeGreaterThan(0);
+  for (const icon of manifest.icons ?? []) {
+    expect(icon.src.startsWith("https://www.meetmilton.com/")).toBe(true);
+    const asset = icon.src.replace("https://www.meetmilton.com/", "");
+    expect(
+      tracked("apps/site/public", "packages/theme/public").some((file) =>
+        file.endsWith(`/${asset}`),
+      ),
+    ).toBe(true);
+  }
 });

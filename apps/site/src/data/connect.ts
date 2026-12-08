@@ -28,9 +28,9 @@ export const ANTIGRAVITY_COMMAND = `agy mcp add milton ${MCP_URL}`;
 export const GEMINI_CLI_COMMAND = `gemini mcp add --transport http --scope user milton ${MCP_URL}`;
 export const GEMINI_CLI_LOGIN_COMMAND = "/mcp auth milton";
 
-/** Claude's custom connector dialog with the name and URL filled in; the person
- * still confirms (https://claude.com/docs/connectors/building/directory-vs-custom). */
-export const CLAUDE_CONNECTOR_LINK = `https://claude.ai/customize/connectors?modal=add-custom-connector&connectorName=Milton&connectorUrl=${encodeURIComponent(MCP_URL)}`;
+/** Milton's published listing in Claude's connector directory. */
+export const CLAUDE_CONNECTOR_LINK =
+  "https://claude.ai/directory/connectors/milton";
 
 /** The one line a person pastes so their AI sets Milton up from /agents.md
  * (copy approved by Peter, 2026-11-19). */

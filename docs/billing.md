@@ -230,9 +230,9 @@ covers:
 
 ## Store configuration
 
-- The `store_config` singleton row holds `trials_enabled` (the retired `limits_json`
-  column is no longer read by application code, and no memo bound reads `store_config`,
-  [memos](memos.md)). If the singleton row is missing, the trial gate and new-account
+- The `store_config` singleton row holds only `singleton` and `trials_enabled` (the
+  retired `limits_json` column was dropped by `0018`, and no memo bound reads
+  `store_config`, [memos](memos.md)). If the singleton row is missing, the trial gate and new-account
   admission fail closed with `configuration`, refusing `get_report` and non-replayed
   `create_memo` calls with no usage row recorded and rolling back new-account creation.
 - The runtime roles can only read the `store_config` row: they hold `SELECT` on it and

@@ -420,12 +420,17 @@ export async function createServerIntegrationContext(): Promise<ServerIntegratio
       `INSERT INTO save_requests(user_id,request_id,input_hash,result_json) VALUES($1,gen_random_uuid()::text,repeat('a',64),'{"status":"saved","request_id":"r","forgotten":["m"]}')`,
     ])
       await owner.query(statement, ["m_00000000-0000-4000-8000-000000000001"]);
-    for (const tag of manifest.postDropDrizzleTags) await writing(tag);
-    // Rerunning 014 before 016 proves 016 cleanly restates every memo grant.
+    for (const tag of manifest.preRetiredDropDrizzleTags) await writing(tag);
+    // Rerunning 014 before 016 proves 016 cleanly restates every pre-0018 memo grant.
     await owner.query(
       readFileSync(join(manifest.migrationsDir, "014-memos-roles.sql"), "utf8"),
     );
-    for (const file of manifest.postDropOwnerFiles) {
+    for (const file of manifest.preRetiredDropOwnerFiles) {
+      const sqlText = readFileSync(join(manifest.migrationsDir, file), "utf8");
+      for (let n = 0; n < 2; n++) await owner.query(sqlText);
+    }
+    for (const tag of manifest.postRetiredDropDrizzleTags) await writing(tag);
+    for (const file of manifest.postRetiredDropOwnerFiles) {
       const sqlText = readFileSync(join(manifest.migrationsDir, file), "utf8");
       for (let n = 0; n < 2; n++) await owner.query(sqlText);
     }

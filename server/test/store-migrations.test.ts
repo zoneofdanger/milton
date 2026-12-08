@@ -1,11 +1,6 @@
 import { expect, test } from "bun:test";
 import { localStore, storeDatabase } from "./local-store";
-import {
-  fixtureStore,
-  memoSave,
-  seedLegacy,
-  seedUsers,
-} from "./store-fixtures";
+import { fixtureStore, memoSave, seedUsers } from "./store-fixtures";
 import { migrationUrl, resultLine } from "../scripts/migrate";
 import { Client } from "pg";
 import { PGlite } from "@electric-sql/pglite";
@@ -53,6 +48,35 @@ async function seedSample(
       crypto.randomUUID(),
     ],
   );
+}
+
+// Pre-0018 retired tables (cover_sheets, tweaks, tweak_citations), seeded as
+// plain SQL for historical 0012/0015/0018 migration rehearsals.
+async function seedLegacy(
+  pg: PGlite,
+  userId: string,
+  legacy: { cover?: string[]; notes?: string[]; citedBy?: string },
+) {
+  for (const [i, text] of (legacy.cover ?? []).entries())
+    await pg.query(
+      `INSERT INTO cover_sheets(user_id,version,text,actor_json) VALUES ($1,$2,$3,'{"kind":"ai","issuer":"fixture","client_id":"fixture"}')`,
+      [userId, i + 1, text],
+    );
+  const ids: string[] = [];
+  for (const text of legacy.notes ?? []) {
+    const id = crypto.randomUUID();
+    ids.push(id);
+    await pg.query(
+      `INSERT INTO tweaks(user_id,id,text,norm,client_json) VALUES ($1,$2,$3,lower($3),'{"issuer":"fixture","client_id":"fixture"}')`,
+      [userId, id, text],
+    );
+    if (legacy.citedBy)
+      await pg.query(
+        "INSERT INTO tweak_citations(user_id,memo_id,tweak_id) VALUES ($1,$2,$3)",
+        [userId, legacy.citedBy, id],
+      );
+  }
+  return ids;
 }
 
 // The current memo code names 0015's table and columns. A test that saves
@@ -345,21 +369,16 @@ test("the runtime has only current grants, its guards hold, and later tables inh
     // What the runtime and the triggers it fires run on each table. DELETE
     // only where the runtime deletes; store_config is read-only.
     const used: Record<string, string> = {
-      assistant_disconnects: "DELETE,INSERT,SELECT",
       connection_keys: "",
-      cover_sheets: "",
       identities: "INSERT,SELECT",
       memo_changes: "",
       memo_kinds: "",
       memo_settings: "",
       memos: "",
       save_requests: "INSERT,SELECT,UPDATE",
-      served_reports: "",
       store_config: "SELECT",
       stripe_events: "INSERT,SELECT,UPDATE",
       trial_accounts: "INSERT,SELECT,UPDATE",
-      tweak_citations: "",
-      tweaks: "",
       usage_calls: "",
       users: "DELETE,INSERT,SELECT,UPDATE",
     };
@@ -905,8 +924,7 @@ test("0011 adds stripe_revision; existing trial rows keep their state and start 
 });
 
 test("0012 adds empty memo tables the legacy group cannot reach; 014 grants the app and MCP runtimes exactly their privileges", async () => {
-  const local = await localStore();
-  const pg = local.pg;
+  const pg = await installed("0017");
   const tables = [
     "cover_sheets",
     "memo_kinds",
@@ -1009,7 +1027,7 @@ test("0012 adds empty memo tables the legacy group cannot reach; 014 grants the 
     // Neither runtime deletes citations itself: forgetting a memo (MCP) or
     // deleting a tweak (app) removes them through the owner's cascades.
     await seedUsers(pg, "cascade");
-    const store = fixtureStore(local.db, "cascade");
+    const store = fixtureStore(storeDatabase(pg), "cascade");
     // A memo with a legacy note citing it, as earlier versions wrote them.
     const cited = async (n: number) => {
       const saved = await store.saveMemo(
@@ -1054,13 +1072,12 @@ test("0012 adds empty memo tables the legacy group cannot reach; 014 grants the 
     expect(await citations()).toBe(0);
   } finally {
     await pg.exec("RESET ROLE").catch(() => {});
-    await local.dispose();
+    await pg.close();
   }
 });
 
 test("0015 adds memo_changes and the request, changes state and reword columns, checked; 016 restates 014 with their grants; deleting a tweak keeps its changes", async () => {
-  const local = await localStore();
-  const pg = local.pg;
+  const pg = await installed("0017");
   const tables = [
     "cover_sheets",
     "memo_changes",
@@ -1153,7 +1170,7 @@ test("0015 adds memo_changes and the request, changes state and reword columns, 
     // A drafted memo teaching a tweak, with its request: code stores its one
     // spot unlabelled.
     await seedUsers(pg, "evidence");
-    const store = fixtureStore(local.db, "evidence");
+    const store = fixtureStore(storeDatabase(pg), "evidence");
     const saved = (
       await store.saveMemo(
         memoSave({
@@ -1238,7 +1255,7 @@ test("0015 adds memo_changes and the request, changes state and reword columns, 
     expect((await rows()).rows).toEqual([]);
   } finally {
     await pg.exec("RESET ROLE").catch(() => {});
-    await local.dispose();
+    await pg.close();
   }
 });
 
@@ -1822,6 +1839,330 @@ test("0017 adds the request's line and paste rules: stored requests stay, a refu
     await rm(scratch, { recursive: true, force: true });
   }
 });
+
+test("0018 drops the five retired tables and six columns, tightens memo_changes_labels, preserves surviving data, and 017 grants exact privileges on surviving memo tables", async () => {
+  const folder = new URL("../drizzle/", import.meta.url).pathname;
+  const scratch = await mkdtemp(join(tmpdir(), "milton-0018-"));
+  const pg = await installed("0017");
+  const current = await installed("0018");
+  try {
+    await cp(folder, scratch, { recursive: true });
+    const journal = await Bun.file(join(scratch, "meta/_journal.json")).json();
+    const entries = journal.entries as { tag: string }[];
+    const at = entries.findIndex((e) => e.tag.startsWith("0018_"));
+    expect(at).toBe(18);
+    const sqlFile = await Bun.file(
+      join(scratch, `${entries[at]!.tag}.sql`),
+    ).text();
+    expect(sqlFile).toContain("-- code-stopped-by: #235, #249");
+    expect(sqlFile).toContain("SET LOCAL lock_timeout = '5s';");
+    expect(sqlFile).toContain("SET LOCAL statement_timeout = '30s';");
+    expect(sqlFile).toContain(
+      'LOCK TABLE "users", "store_config", "memos", "memo_changes", "tweak_citations", "tweaks", "cover_sheets", "served_reports", "assistant_disconnects" IN ACCESS EXCLUSIVE MODE;',
+    );
+    expect(sqlFile).not.toMatch(/\bCASCADE\b/i);
+    await writeFile(
+      join(scratch, "meta/_journal.json"),
+      JSON.stringify({ ...journal, entries: entries.slice(0, at + 1) }),
+    );
+    // Pre-0018 state: active memos (drafted with code & format changes,
+    // missing first draft, final-only), trials_enabled on store_config, a
+    // historical save receipt, and legacy rows in all five retired tables and
+    // retired memos columns.
+    await pg.exec("UPDATE store_config SET trials_enabled = true");
+    await seedUsers(pg, "kept");
+    const store = fixtureStore(storeDatabase(pg), "kept");
+    const drafted = (
+      await store.saveMemo(
+        memoSave({
+          first_draft: "Hi Dana, I hope you're well!\n\nSee you Thursday.",
+          final: "Dana —\n\nSee you **Thursday**.",
+          mode: "draft",
+          request: "Keep it short.",
+          new_kind: "vendor decline",
+        }),
+      )
+    ).memo!;
+    const missing = (
+      await store.saveMemo(
+        memoSave({
+          final: "Missing draft final.",
+          first_draft_missing: true,
+          mode: "draft",
+        }),
+      )
+    ).memo!;
+    const own = (await store.saveMemo(memoSave({ final: "Own words final." })))
+      .memo!;
+    const [legacyTweak] = await seedLegacy(pg, "kept", {
+      cover: ["Legacy cover line"],
+      notes: ["legacy tweak note"],
+      citedBy: drafted.memo_id,
+    });
+    const legacyReportId = crypto.randomUUID();
+    await pg.query(
+      "INSERT INTO served_reports(user_id,id,tweak_ids) VALUES ('kept',$1,ARRAY[$2])",
+      [legacyReportId, legacyTweak!],
+    );
+    await pg.exec(
+      "INSERT INTO assistant_disconnects(provider,subject,client_id) VALUES ('neon','legacy-sub','legacy-client')",
+    );
+    await pg.query(
+      "UPDATE memos SET rounds=2, report_id=$1, served_tweak_ids=ARRAY[$2] WHERE user_id='kept' AND id=$3",
+      [legacyReportId, legacyTweak!, drafted.memo_id],
+    );
+    const oldReceiptId = crypto.randomUUID();
+    await pg.query(
+      `INSERT INTO save_requests(user_id,request_id,input_hash,result_json) VALUES ('kept',$1,repeat('a',64),'{"status":"saved","memo":{"memo_id":"m","tier":"steered","rounds":2,"tweaks":[]},"receipt":"Kept memo: email, 2 rounds."}')`,
+      [oldReceiptId],
+    );
+    const surviving = async () => ({
+      memos: (
+        await pg.query(
+          "SELECT id,kind_id,medium,summary,audience,purpose,mode,first_draft,first_draft_state,final,change,tier,client_json,request_id,request,changes_state FROM memos ORDER BY id",
+        )
+      ).rows,
+      changes: (
+        await pg.query(
+          'SELECT memo_id,n,draft_start,draft_end,final_start,final_end,"before","after",truncated,about FROM memo_changes ORDER BY memo_id,n',
+        )
+      ).rows,
+      receipts: (
+        await pg.query(
+          "SELECT request_id,input_hash,result_json FROM save_requests ORDER BY request_id",
+        )
+      ).rows,
+      config: (
+        await pg.query(
+          "SELECT singleton,trials_enabled FROM store_config ORDER BY singleton",
+        )
+      ).rows,
+    });
+    const before = await surviving();
+    expect(before.memos).toHaveLength(3);
+    expect(
+      (before.changes as { about: string | null }[]).map((c) => c.about).sort(),
+    ).toEqual(["format", null]);
+    expect(before.config).toEqual([{ singleton: 1, trials_enabled: true }]);
+    const catalogBefore = await schemaCatalog(pg);
+    const applied = async () =>
+      (await pg.query("SELECT hash FROM drizzle.__drizzle_migrations")).rows
+        .length;
+    expect(await applied()).toBe(at);
+    // A memo_changes row with about='voice' fails 0018 whole: all tables,
+    // columns, constraints and the journal stay as they were.
+    await pg.query(
+      `INSERT INTO memo_changes(user_id,memo_id,n,"before","after",about,"by") VALUES ('kept',$1,99,'Hi!','','voice','person')`,
+      [drafted.memo_id],
+    );
+    await expect(
+      migrate(drizzle(pg), { migrationsFolder: scratch }),
+    ).rejects.toMatchObject({
+      cause: {
+        message:
+          'check constraint "memo_changes_labels" of relation "memo_changes" is violated by some row',
+      },
+    });
+    expect(await schemaCatalog(pg)).toEqual(catalogBefore);
+    expect(await applied()).toBe(at);
+    await pg.query("DELETE FROM memo_changes WHERE memo_id=$1 AND n=99", [
+      drafted.memo_id,
+    ]);
+    // Apply 0018 cleanly.
+    await migrate(drizzle(pg), { migrationsFolder: scratch });
+    expect(await applied()).toBe(at + 1);
+    const after = await schemaCatalog(current);
+    expect(await schemaCatalog(pg)).toEqual(after);
+    for (const dropped of [
+      "assistant_disconnects",
+      "cover_sheets",
+      "served_reports",
+      "tweak_citations",
+      "tweaks",
+    ])
+      expect(after.tables).not.toContain(dropped);
+    const cols = new Set(
+      (after.columns as { table_name: string; column_name: string }[]).map(
+        (c) => `${c.table_name}.${c.column_name}`,
+      ),
+    );
+    for (const dropped of [
+      "memo_changes.by",
+      "memo_changes.tweak_id",
+      "memos.rounds",
+      "memos.report_id",
+      "memos.served_tweak_ids",
+      "store_config.limits_json",
+    ])
+      expect(cols.has(dropped)).toBe(false);
+    expect(await surviving()).toEqual(before);
+    const constraintNames = new Set(
+      (after.constraints as { conname: string }[]).map((c) => c.conname),
+    );
+    for (const gone of [
+      "config_limits_object",
+      "memo_changes_citation_fk",
+      "memo_changes_tweak",
+      "memos_rounds",
+      "memos_served",
+    ])
+      expect(constraintNames.has(gone)).toBe(false);
+    expect(
+      (
+        await pg.query<{ conname: string; definition: string }>(
+          "SELECT conname,pg_get_constraintdef(oid) AS definition FROM pg_constraint WHERE conname IN ('memo_changes_labels','memos_first_draft') ORDER BY conname",
+        )
+      ).rows,
+    ).toEqual([
+      {
+        conname: "memo_changes_labels",
+        definition: "CHECK (((about IS NULL) OR (about = 'format'::text)))",
+      },
+      {
+        conname: "memos_first_draft",
+        definition:
+          "CHECK (((first_draft_state = ANY (ARRAY['kept'::text, 'missing'::text, 'none'::text])) AND ((first_draft IS NOT NULL) = (first_draft_state = 'kept'::text)) AND ((mode IS NULL) = (first_draft_state = 'none'::text)) AND ((change IS NULL) OR (first_draft_state = 'kept'::text))))",
+      },
+    ]);
+    // Post-0018 checks: memo_changes_labels refuses 'voice' and 'content' and
+    // takes NULL and 'format'; memos_first_draft still enforces its 4 rules.
+    for (const badAbout of ["voice", "content"])
+      await expect(
+        pg.query(
+          `INSERT INTO memo_changes(user_id,memo_id,n,"before","after",about) VALUES ('kept',$1,90,'a','b',$2)`,
+          [drafted.memo_id, badAbout],
+        ),
+      ).rejects.toThrow(/memo_changes_labels/);
+    for (const [n, okAbout] of [
+      [91, null],
+      [92, "format"],
+    ] as const)
+      await pg.query(
+        `INSERT INTO memo_changes(user_id,memo_id,n,"before","after",about) VALUES ('kept',$1,$2,'a','b',$3)`,
+        [drafted.memo_id, n, okAbout],
+      );
+    for (const badMemo of [
+      `INSERT INTO memos(user_id,id,medium,summary,mode,first_draft,first_draft_state,final,tier,client_json,request_id) VALUES ('kept','${crypto.randomUUID()}','email','s','draft',NULL,'kept','Final.','steered','{}','r1')`,
+      `INSERT INTO memos(user_id,id,medium,summary,mode,first_draft,first_draft_state,final,tier,client_json,request_id) VALUES ('kept','${crypto.randomUUID()}','email','s','draft',NULL,'none','Final.','own','{}','r2')`,
+      `INSERT INTO memos(user_id,id,medium,summary,mode,first_draft,first_draft_state,final,change,tier,client_json,request_id) VALUES ('kept','${crypto.randomUUID()}','email','s','draft',NULL,'missing','Final.',0.5,'steered','{}','r3')`,
+      `INSERT INTO memos(user_id,id,medium,summary,mode,first_draft,first_draft_state,final,tier,client_json,request_id) VALUES ('kept','${crypto.randomUUID()}','email','s',NULL,'Draft.','none','Final.','own','{}','r4')`,
+    ])
+      await expect(pg.query(badMemo)).rejects.toThrow(/memos_first_draft/);
+    // 017-memo-roles.sql converges cleanly on repeated runs and grants exact
+    // table and column privileges on the four surviving memo tables.
+    await pg.exec(
+      "CREATE ROLE milton_app_runtime NOLOGIN NOINHERIT; CREATE ROLE milton_mcp_runtime NOLOGIN NOINHERIT",
+    );
+    const grant017 = await Bun.file(
+      new URL("../migrations/017-memo-roles.sql", import.meta.url),
+    ).text();
+    await pg.exec(grant017);
+    await pg.exec(
+      "GRANT UPDATE,DELETE ON memo_changes TO milton_mcp_runtime; GRANT UPDATE ON memos TO milton_app_runtime",
+    );
+    await pg.exec(grant017);
+    const survivingTables = [
+      "memo_changes",
+      "memo_kinds",
+      "memo_settings",
+      "memos",
+    ];
+    const privileges = async (role: string) => ({
+      tables: (
+        await pg.query<{ relname: string; privileges: string }>(
+          `SELECT c.relname,string_agg(a.privilege_type,',' ORDER BY a.privilege_type) AS privileges
+           FROM pg_class c CROSS JOIN LATERAL aclexplode(c.relacl) a
+           WHERE a.grantee=$1::regrole AND c.relname=ANY($2) AND c.relnamespace='public'::regnamespace
+           GROUP BY 1 ORDER BY 1`,
+          [role, survivingTables],
+        )
+      ).rows.map((r) => `${r.relname}:${r.privileges}`),
+      columns: (
+        await pg.query<{ c: string }>(
+          `SELECT c.relname||'.'||t.attname||':'||string_agg(a.privilege_type,',' ORDER BY a.privilege_type) AS c
+           FROM pg_attribute t JOIN pg_class c ON c.oid=t.attrelid CROSS JOIN LATERAL aclexplode(t.attacl) a
+           WHERE a.grantee=$1::regrole AND c.relname=ANY($2) AND c.relnamespace='public'::regnamespace
+           GROUP BY c.relname,t.attname ORDER BY 1`,
+          [role, survivingTables],
+        )
+      ).rows.map((r) => r.c),
+    });
+    expect(await privileges("milton_mcp_runtime")).toEqual({
+      tables: [
+        "memo_changes:INSERT,SELECT",
+        "memo_kinds:INSERT,SELECT",
+        "memo_settings:SELECT",
+        "memos:DELETE,INSERT,SELECT",
+      ],
+      columns: [
+        "memos.audience:UPDATE",
+        "memos.context_updated_at:UPDATE",
+        "memos.kind_id:UPDATE",
+        "memos.medium:UPDATE",
+        "memos.purpose:UPDATE",
+        "memos.summary:UPDATE",
+      ],
+    });
+    expect(await privileges("milton_app_runtime")).toEqual({
+      tables: [
+        "memo_changes:SELECT",
+        "memo_kinds:DELETE,SELECT",
+        "memo_settings:INSERT,SELECT",
+        "memos:DELETE,SELECT",
+      ],
+      columns: [
+        "memo_settings.keep_memos:UPDATE",
+        "memo_settings.updated_at:UPDATE",
+        "memos.request:UPDATE",
+      ],
+    });
+    expect(await privileges("milton_runtime")).toEqual({
+      tables: [],
+      columns: [],
+    });
+    // App clears request but cannot touch memo words or memo_changes; MCP
+    // updates context and deletes memos (cascading memo_changes) but cannot
+    // touch memo words or delete memo_changes directly.
+    await pg.exec("SET ROLE milton_app_runtime");
+    await pg.query(
+      "UPDATE memos SET request=NULL WHERE user_id='kept' AND id=$1",
+      [drafted.memo_id],
+    );
+    for (const denied of [
+      `UPDATE memos SET final='rewritten' WHERE user_id='kept' AND id='${own.memo_id}'`,
+      "UPDATE memo_changes SET about='format'",
+      "DELETE FROM memo_changes",
+    ])
+      await expect(pg.query(denied)).rejects.toThrow("permission denied");
+    await pg.exec("RESET ROLE; SET ROLE milton_mcp_runtime");
+    await pg.query(
+      "UPDATE memos SET summary='updated summary' WHERE user_id='kept' AND id=$1",
+      [missing.memo_id],
+    );
+    for (const denied of [
+      `UPDATE memos SET final='rewritten' WHERE user_id='kept' AND id='${own.memo_id}'`,
+      "DELETE FROM memo_changes",
+    ])
+      await expect(pg.query(denied)).rejects.toThrow("permission denied");
+    await pg.query("DELETE FROM memos WHERE user_id='kept' AND id=$1", [
+      drafted.memo_id,
+    ]);
+    await pg.exec("RESET ROLE");
+    expect(
+      (
+        await pg.query(
+          "SELECT count(*)::int AS n FROM memo_changes WHERE user_id='kept' AND memo_id=$1",
+          [drafted.memo_id],
+        )
+      ).rows,
+    ).toEqual([{ n: 0 }]);
+  } finally {
+    await pg.exec("RESET ROLE").catch(() => {});
+    await current.close();
+    await pg.close();
+    await rm(scratch, { recursive: true, force: true });
+  }
+}, 30000);
 
 test("native 008 links each authorized registration from what survives, by identity incarnation, and applies deletion's rule to deleted identities' registrations", async () => {
   const native = (name: string) =>

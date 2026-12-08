@@ -339,11 +339,7 @@ export const testAccountAndE2eStages: readonly IntegrationStage<ServerIntegratio
             await owner.query(
               `select (select count(*) from memos where user_id=$1)::int memos,
           (select count(*) from memo_kinds where user_id=$1)::int kinds,
-          (select count(*) from tweaks where user_id=$1)::int tweaks,
           (select count(*) from memo_changes where user_id=$1)::int changes,
-          (select count(*) from tweak_citations where user_id=$1)::int citations,
-          (select count(*) from cover_sheets where user_id=$1)::int covers,
-          (select count(*) from served_reports where user_id=$1)::int reports,
           (select count(*) from save_requests where user_id=$1)::int receipts,
           (select count(*) from usage_calls where user_id=$1)::int usage`,
               [provisioned.userId],
@@ -376,11 +372,7 @@ export const testAccountAndE2eStages: readonly IntegrationStage<ServerIntegratio
         const perRun = {
           memos: 0,
           kinds: 0,
-          tweaks: 0,
           changes: 0,
-          citations: 0,
-          covers: 0,
-          reports: 0,
           receipts: 3,
           usage: 7,
         };
@@ -774,22 +766,9 @@ export const testAccountAndE2eStages: readonly IntegrationStage<ServerIntegratio
           checkLines.find((l) => l.step === "safety_gate")!.leftovers,
           1,
         );
-        // Legacy writing an earlier version left (a cover sheet, a note from edits,
-        // a served report, a receipt with rounds) is outside the report's gate: the
-        // release's owner preflight covers it. A run never reads or touches it and
-        // adds only its receipts.
-        await owner.query(
-          `INSERT INTO cover_sheets(user_id,version,text,actor_json) VALUES ($1,1,'Fictional foreign line.','{"kind":"ai"}')`,
-          [provisioned.userId],
-        );
-        await owner.query(
-          `INSERT INTO tweaks(user_id,id,text,norm,client_json) VALUES ($1,gen_random_uuid()::text,'Fictional old note.','fictional old note.','{"issuer":"fixture","client_id":"fixture"}')`,
-          [provisioned.userId],
-        );
-        await owner.query(
-          "INSERT INTO served_reports(user_id,id,tweak_ids) VALUES ($1,gen_random_uuid()::text,'{}')",
-          [provisioned.userId],
-        );
+        // A historical save receipt (with rounds/tweaks) stays in save_requests
+        // without affecting the report gate; a run leaves it untouched and adds
+        // only its own receipts.
         await owner.query(
           `INSERT INTO save_requests(user_id,request_id,input_hash,result_json) VALUES ($1,gen_random_uuid()::text,repeat('a',64),'{"status":"saved","memo":{"memo_id":"m","tier":"steered","rounds":2,"tweaks":[]},"receipt":"Kept memo: email, 2 rounds."}')`,
           [provisioned.userId],
@@ -797,16 +776,8 @@ export const testAccountAndE2eStages: readonly IntegrationStage<ServerIntegratio
         assert.deepEqual(
           await check(),
           perRun,
-          "legacy rows untouched, none added",
+          "historical receipt untouched, only run receipts added",
         );
-        assert(
-          !JSON.stringify(checkLines).includes("Fictional foreign line"),
-          "legacy text is never read into the run",
-        );
-        for (const table of ["cover_sheets", "tweaks", "served_reports"])
-          await owner.query(`delete from ${table} where user_id=$1`, [
-            provisioned.userId,
-          ]);
       },
     },
     {

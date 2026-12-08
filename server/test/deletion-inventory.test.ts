@@ -10,7 +10,9 @@ import { pathToFileURL } from "node:url";
 import {
   assertJournalMatchesSqlFiles,
   DROP_OLD_WRITING_TAG,
+  DROP_RETIRED_WRITING_TAG,
   LAST_PRE_DROP_OWNER_FILE,
+  LAST_PRE_RETIRED_DROP_OWNER_FILE,
   loadBootstrapManifest,
 } from "./fresh-schema";
 
@@ -19,46 +21,59 @@ const CLASSES = ["deleted", "hidden", "retained", "not-personal"];
 const root = new URL("../../", import.meta.url);
 const read = (path: string) => readFileSync(new URL(path, root), "utf8");
 
-/** A fresh schema from all three tracks, applied in the shared 5-phase order
+/** A fresh schema from all three tracks, applied in the shared 7-phase order
  * from fresh-schema.ts: Drizzle through 0012, native auth, owner files through
- * 015, the rest of Drizzle, then owner files after 015 (docs/database.md). */
+ * 015, Drizzle 0013..0017, owner file 016, Drizzle 0018+, then owner files from
+ * 017 onward (docs/database.md). */
 async function freshSchema() {
   const manifest = loadBootstrapManifest(root);
   const pg = new PGlite();
   const scratch = await mkdtemp(join(tmpdir(), "milton-inventory-"));
   try {
     await cp(manifest.drizzleDir, scratch, { recursive: true });
-    const journal = {
-      ...manifest.journal,
-      entries: manifest.journal.entries.slice(
-        0,
-        manifest.preDropDrizzleTags.length,
+    const writeJournalThrough = (count: number) =>
+      writeFile(
+        join(scratch, "meta/_journal.json"),
+        JSON.stringify({
+          ...manifest.journal,
+          entries: manifest.journal.entries.slice(0, count),
+        }),
+      );
+    // Phase 1: Drizzle through 0012.
+    await writeJournalThrough(manifest.preDropDrizzleTags.length);
+    await migrate(drizzle(pg), { migrationsFolder: scratch });
+    // Phase 2: Native auth. The audited inventory: this cluster has no other logins.
+    await pg.query("SELECT set_config('milton.retained_logins','[]',false)");
+    await pg.exec(
+      readFileSync(
+        join(manifest.authMigrationsDir, manifest.authPrerequisitesFile),
+        "utf8",
       ),
-    };
-    await writeFile(
-      join(scratch, "meta/_journal.json"),
-      JSON.stringify(journal),
+    );
+    for (const file of manifest.authMigrationFiles)
+      await pg.exec(
+        readFileSync(join(manifest.authMigrationsDir, file), "utf8"),
+      );
+    // Phase 3: Owner files through 015 (007-role-timeouts sets role options in database milton).
+    await pg.exec("CREATE DATABASE milton");
+    for (const file of manifest.preDropOwnerFiles)
+      await pg.exec(readFileSync(join(manifest.migrationsDir, file), "utf8"));
+    // Phase 4: Drizzle 0013 through 0017 (before 0018 drops tables 016 grants on).
+    await writeJournalThrough(
+      manifest.preDropDrizzleTags.length +
+        manifest.preRetiredDropDrizzleTags.length,
     );
     await migrate(drizzle(pg), { migrationsFolder: scratch });
   } finally {
     await rm(scratch, { recursive: true, force: true });
   }
-  // The native preparation's audited inventory: this cluster has no other logins.
-  await pg.query("SELECT set_config('milton.retained_logins','[]',false)");
-  await pg.exec(
-    readFileSync(
-      join(manifest.authMigrationsDir, manifest.authPrerequisitesFile),
-      "utf8",
-    ),
-  );
-  for (const file of manifest.authMigrationFiles)
-    await pg.exec(readFileSync(join(manifest.authMigrationsDir, file), "utf8"));
-  // 007-role-timeouts sets role options in the database named milton.
-  await pg.exec("CREATE DATABASE milton");
-  for (const file of manifest.preDropOwnerFiles)
+  // Phase 5: Owner file 016.
+  for (const file of manifest.preRetiredDropOwnerFiles)
     await pg.exec(readFileSync(join(manifest.migrationsDir, file), "utf8"));
+  // Phase 6: Drizzle from 0018 onward.
   await migrate(drizzle(pg), { migrationsFolder: manifest.drizzleDir });
-  for (const file of manifest.postDropOwnerFiles)
+  // Phase 7: Owner files from 017 onward.
+  for (const file of manifest.postRetiredDropOwnerFiles)
     await pg.exec(readFileSync(join(manifest.migrationsDir, file), "utf8"));
   return pg;
 }
@@ -244,13 +259,28 @@ test("fresh-schema manifest stays CLI-safe, handles percent-encoded paths, ignor
     expect(encodedUrl.href).toContain("%20");
     const loaded = loadBootstrapManifest(encodedUrl);
     expect(loaded.preDropDrizzleTags).toEqual(real.preDropDrizzleTags);
-    expect(loaded.postDropDrizzleTags).toEqual(real.postDropDrizzleTags);
-    expect(loaded.postDropDrizzleTags[0]).toBe(DROP_OLD_WRITING_TAG);
+    expect(loaded.preRetiredDropDrizzleTags).toEqual(
+      real.preRetiredDropDrizzleTags,
+    );
+    expect(loaded.preRetiredDropDrizzleTags[0]).toBe(DROP_OLD_WRITING_TAG);
+    expect(loaded.postRetiredDropDrizzleTags).toEqual(
+      real.postRetiredDropDrizzleTags,
+    );
+    expect(loaded.postRetiredDropDrizzleTags[0]).toBe(DROP_RETIRED_WRITING_TAG);
     expect(loaded.preDropOwnerFiles).toEqual(real.preDropOwnerFiles);
     expect(loaded.preDropOwnerFiles.at(-1)).toBe(LAST_PRE_DROP_OWNER_FILE);
-    expect(loaded.postDropOwnerFiles).toEqual(real.postDropOwnerFiles);
+    expect(loaded.preRetiredDropOwnerFiles).toEqual(
+      real.preRetiredDropOwnerFiles,
+    );
+    expect(loaded.preRetiredDropOwnerFiles.at(-1)).toBe(
+      LAST_PRE_RETIRED_DROP_OWNER_FILE,
+    );
+    expect(loaded.postRetiredDropOwnerFiles).toEqual(
+      real.postRetiredDropOwnerFiles,
+    );
     expect(loaded.preDropOwnerFiles).not.toContain(".DS_Store");
-    expect(loaded.postDropOwnerFiles).not.toContain("README.md");
+    expect(loaded.preRetiredDropOwnerFiles).not.toContain(".DS_Store");
+    expect(loaded.postRetiredDropOwnerFiles).not.toContain("README.md");
 
     await writeFile(
       join(scratch, "server", "drizzle", "9999_extra.sql"),

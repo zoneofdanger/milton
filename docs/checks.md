@@ -34,7 +34,7 @@ What to run before handing work back is in [agents/working](agents/working.md).
   prerequisite setup; exits 1 on 0 matches), and print stage-named, source-mapped,
   secret-redacted failure diagnostics (`<= 200` chars per `AssertionError` field). The
   server integration suite (`server/scripts/integration/context.ts`) and the deletion
-  inventory test share the 5-phase fresh-schema bootstrap manifest in
+  inventory test share the 7-phase fresh-schema bootstrap manifest in
   `server/test/fresh-schema.ts` ([database](database.md#migrations)).
 - Each action it uses is pinned to a full commit SHA, with its release tag in a
   trailing comment, so a moved tag cannot change what CI runs.

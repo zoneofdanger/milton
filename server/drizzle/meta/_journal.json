@@ -127,6 +127,13 @@
       "when": 1795046204373,
       "tag": "0017_request_rules",
       "breakpoints": true
+    },
+    {
+      "idx": 18,
+      "version": "7",
+      "when": 1796703330595,
+      "tag": "0018_drop_retired_writing",
+      "breakpoints": true
     }
   ]
 }

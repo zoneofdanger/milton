@@ -209,8 +209,7 @@ twice.
 - **The update** runs the replace path ([Replacing a final](#replacing-a-final)): the
   target is deleted and the save inserted under its id and creation time. Because the
   old version is deleted, not updated, its change rows go with it, and the new row
-  starts with the context-correction time (`context_updated_at`) cleared
-  ([memos](memos.md#legacy-data)). The target keeps its first draft, first-draft state
+  starts with the context-correction time (`context_updated_at`) cleared. The target keeps its first draft, first-draft state
   and mode; the save's own `first_draft`,
   `first_draft_missing` and `mode`, and the changes worked out from them, are set
   aside, so a drafted memo never becomes "your words" by being edited. Changes, change

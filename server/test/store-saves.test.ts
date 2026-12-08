@@ -6,7 +6,6 @@ import {
   lookupFixtureAssistant,
   memoSave,
   read,
-  seedLegacy,
   seedUsers,
   storeForCurrentRequest,
 } from "./store-fixtures";
@@ -327,11 +326,6 @@ test("a replace deletes the old memo and inserts the new final under the same id
     });
     const saved = await store.saveMemo(original);
     const id = saved.memo!.memo_id;
-    // A citation cascades with the old memo, while retired tweaks stay untouched.
-    await seedLegacy(local.pg, "replacer", {
-      notes: ["no exclamation marks"],
-      citedBy: id,
-    });
     const row = async () =>
       (
         await local.pg.query<{
@@ -425,12 +419,8 @@ test("a replace deletes the old memo and inserts the new final under the same id
         }),
       ).rejects.toMatchObject({ code: "request_id_reused" });
     }
-    // One memo throughout; citations cascaded while retired tweaks were left untouched.
-    expect([
-      await count("memos"),
-      await count("tweaks"),
-      await count("tweak_citations"),
-    ]).toEqual([1, 1, 0]);
+    // One memo throughout.
+    expect(await count("memos")).toBe(1);
     // The original save still replays its own stored outcome, receipt and all.
     expect(await store.saveMemo(original)).toEqual({
       ...saved,

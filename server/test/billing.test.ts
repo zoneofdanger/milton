@@ -246,13 +246,11 @@ test("the gate follows the subscription status: unknown or missing is allowed, p
       fixtureStore(local.db, userId).readReport(vendorIntent),
     ).rejects.toMatchObject({ code: "subscription_required" });
     // So does an assistant save, with no caller watching the gate: no memo
-    // and no receipt (nor any retired row).
+    // and no receipt.
     const writes = async () =>
       (
         await local.db.query<{ n: number }>(
           sql`SELECT (SELECT count(*) FROM memos WHERE user_id=${userId})
-            + (SELECT count(*) FROM cover_sheets WHERE user_id=${userId})
-            + (SELECT count(*) FROM served_reports WHERE user_id=${userId})
             + (SELECT count(*) FROM save_requests WHERE user_id=${userId}) AS n`,
         )
       )[0]!.n;

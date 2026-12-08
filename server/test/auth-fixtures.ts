@@ -17,7 +17,7 @@ import {
   personStoreForCurrentRequest,
   resolveIdentityAccount,
 } from "../src/store";
-import { fixtureStore, memoSave, seedLegacy } from "./store-fixtures";
+import { fixtureStore, memoSave } from "./store-fixtures";
 import { openTransactions } from "./local-store";
 import type { PGlite } from "@electric-sql/pglite";
 import { createHash } from "node:crypto";
@@ -665,8 +665,7 @@ export async function deletionFixture() {
   return { ...fixture, stripe, userId, remains };
 }
 
-// A second account in the same store, with a memo, its changes and a
-// legacy note of its own.
+// A second account in the same store, with a memo and its changes.
 export async function otherAccount(
   fixture: Awaited<ReturnType<typeof memoPageFixture>>,
 ) {
@@ -683,13 +682,7 @@ export async function otherAccount(
       request: "alpha asked for this",
     }),
   );
-  const [tweak] = await seedLegacy(fixture.pg, userId, {
-    notes: ["alpha signs as Ada"],
-    citedBy: saved.memo!.memo_id,
-  });
-  // A note no memo cites any more, as an earlier release could leave one.
-  await seedLegacy(fixture.pg, userId, { notes: ["alpha uncited note"] });
-  return { userId, memo: saved.memo!.memo_id, tweak: tweak! };
+  return { userId, memo: saved.memo!.memo_id };
 }
 
 /** The three services' fronts, as Cloud Run serves them. */

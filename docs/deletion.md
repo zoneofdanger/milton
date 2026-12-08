@@ -29,9 +29,9 @@ covers:
   version, the earlier final and its tweaks are deleted at once and the new one takes
   its place ([below](#forgetting-and-delete-all)); the privacy page says so (Peter,
   2026-11-17).
-- Retired writing tables and columns are no longer read, written or listed in TPS.md,
-  ahead of being dropped ([memos](memos.md#legacy-data)); historical save receipts remain
-  until account deletion.
+- The retired writing tables and columns were dropped in `0018`
+  ([memos](memos.md#legacy-data)); historical save receipts remain until account
+  deletion.
 - Usage rows are pruned on the schedule in [billing](billing.md#usage).
 
 ## Forgetting and Delete all
@@ -51,9 +51,6 @@ covers:
   read before then is not recalled.
 - Removing a memo's request on the TPS page clears it; the memo stays.
 - "Delete all memos" removes every memo (with its changes and request) and every kind.
-  Runtime code no longer touches the retired `tweaks` or `cover_sheets` tables
-  ([memos](memos.md#legacy-data)); foreign-key cascades from `memos` and `users` still
-  run as the table owner while those tables remain ([database](database.md)).
 
 ## Disconnecting an AI
 
@@ -85,8 +82,7 @@ covers:
   cancellation succeeds. Without billing configured, deleting an account with a stored
   Stripe customer stops at the Stripe step and stays retryable.
 - Account erasure removes memos (with their requests and changes), kinds, save
-  receipts, the Keep memos switch and usage rows (along with any remaining retired
-  tables while they exist), through cascades from `users`.
+  receipts, the Keep memos switch and usage rows, through cascades from `users`.
 - No sign-in recreates a deleted account: once the deletion is past `pending`,
   admission makes no account for that identity, even for a sign-in native read before
   the refusal ([accounts](accounts.md#admission)).
@@ -135,8 +131,8 @@ covers:
   wait on another owner session (the ledger, owner DDL), which the runbook rules out.
 - Kept indefinitely: registrations no account ever authorized, and ones whose only
   authorization before 008 left no consent, binding or disconnect record (revoked by the
-  AI or left to expire, then pruned). `public.assistant_disconnects` has had no writer
-  since native auth, so it names no native registration.
+  AI or left to expire, then pruned). `public.assistant_disconnects` had no writer since
+  native auth and was dropped in `0018`, so it named no native registration.
 
 ## What outlives an account
 
@@ -147,7 +143,7 @@ covers:
   tracks create as deleted by account deletion, hidden (kept, never served), retained
   (tied to no account, so deletion cannot remove it, such as anonymous client
   registrations) or not personal, with a reason. `server/test/deletion-inventory.test.ts`
-  applies all three tracks (ordered by the shared 5-phase bootstrap manifest in
+  applies all three tracks (ordered by the shared 7-phase bootstrap manifest in
   `server/test/fresh-schema.ts`, [database](database.md#migrations)) to an empty PGlite
   and fails on any text, character, JSON, bytea, tsvector, XML or enum column (or array,
   domain or composite holding one), in a table or materialized view, missing from it.

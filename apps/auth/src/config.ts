@@ -6,6 +6,7 @@ export const AUTH_ORIGIN = "https://auth.meetmilton.com";
 export const APP_ORIGIN = "https://app.meetmilton.com";
 export const ISSUER = `${AUTH_ORIGIN}/api/auth`;
 export const MCP_RESOURCE = "https://mcp.meetmilton.com/mcp";
+export const FRESH_SESSION_MS = 300_000;
 export const SCOPES = [
   "openid",
   "profile",

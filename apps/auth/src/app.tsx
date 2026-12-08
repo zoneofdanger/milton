@@ -9,6 +9,7 @@ import type { AuthService } from "./provider.ts";
 import {
   APP_ORIGIN,
   AUTH_ORIGIN,
+  FRESH_SESSION_MS,
   ISSUER,
   authError,
   logLine,
@@ -16,16 +17,21 @@ import {
 } from "./config.ts";
 import {
   APP_SCHEME_ERROR,
-  boundedBody,
   guardRequest,
   json,
   loadBalancerClient,
   SECURITY_HEADERS,
   TURNSTILE_CSP,
   TURNSTILE_SCRIPT,
-  formFields,
-  unusableInput,
 } from "./http.ts";
+import {
+  FORM_REFUSED_MESSAGE,
+  buildFormNativeRequest,
+  classifyFormRefusal,
+  formSuccessDestination,
+  parseFormSubmission,
+  type FormRefusal,
+} from "./app-forms.ts";
 import {
   Page as Shell,
   SignIn,
@@ -36,7 +42,6 @@ import {
   ConsentRestart,
   Security,
   type MethodSummary,
-  type Refused,
   type SessionSummary,
 } from "./screens.tsx";
 
@@ -118,7 +123,7 @@ export function createApp(
   app.get("/api/auth/verify-email", (c) => {
     const tokens = c.req.queries("token") ?? [];
     if (tokens.length !== 1 || !tokens[0])
-      return tryAgain(c, refused, "/verify", 400);
+      return tryAgain(c, FORM_REFUSED_MESSAGE, "/verify", 400);
     return c.html(
       <Page title="Verify your email">
         <VerifyEmail token={tokens[0]} />
@@ -175,11 +180,10 @@ export function createApp(
   app.get("/", (c) => c.redirect("/login", 303));
   // The pages a password form's refusal re-renders, with its alert and status,
   // and the inputs the alert is about when it is about what was typed.
-  type Refusal = { alert?: string; status?: 400 | 429; refused?: Refused };
   const signIn = (
     c: Context,
     query: URLSearchParams,
-    { alert, status, refused }: Refusal = {},
+    { alert, status, refused }: FormRefusal = {},
     email?: string,
   ) =>
     c.html(
@@ -195,7 +199,7 @@ export function createApp(
   const signUp = (
     c: Context,
     query: URLSearchParams,
-    { alert, status, refused }: Refusal = {},
+    { alert, status, refused }: FormRefusal = {},
     typed: { name?: string; email?: string } = {},
   ) => {
     const siteKey = auth.turnstileSiteKey;
@@ -220,7 +224,7 @@ export function createApp(
   const resetPassword = (
     c: Context,
     token: string,
-    { alert, status, refused }: Refusal = {},
+    { alert, status, refused }: FormRefusal = {},
   ) =>
     c.html(
       <Page title="Set a new password" alert={alert}>
@@ -228,9 +232,6 @@ export function createApp(
       </Page>,
       status ?? 200,
     );
-  // A refusal that cannot stay on its form; a dead reset link opens on it too.
-  const refused =
-    "This request could not be completed. Check your details or request a new link.";
   const tryAgain = (
     c: Context,
     message: string,
@@ -272,7 +273,7 @@ export function createApp(
     const token = c.req.query("token");
     return token && c.req.query("error") === undefined
       ? resetPassword(c, token)
-      : tryAgain(c, refused, "/forgot-password", 400);
+      : tryAgain(c, FORM_REFUSED_MESSAGE, "/forgot-password", 400);
   });
   // The page shows only a request native signed, checked as native checks it
   // on Allow or Deny: the signature covers every parameter, so the page reads
@@ -322,7 +323,7 @@ export function createApp(
   }
   const security = async (
     c: Context,
-    { alert, status, refused }: Refusal = {},
+    { alert, status, refused }: FormRefusal = {},
   ) => {
     const s = await current(c);
     if (!s) return c.redirect("/login", 303);
@@ -345,7 +346,8 @@ export function createApp(
           email={s.user.email}
           fresh={
             s.user.emailVerified &&
-            Date.now() - new Date(s.session.createdAt).getTime() < 300000
+            Date.now() - new Date(s.session.createdAt).getTime() <
+              FRESH_SESSION_MS
           }
           methods={methods.rows}
           sessions={sessions.rows}
@@ -357,89 +359,32 @@ export function createApp(
   };
   app.get("/security", (c) => security(c));
   app.post("/form/:action", async (c) => {
-    if (c.req.header("origin") !== AUTH_ORIGIN)
-      return json({ error: "same_origin_required" }, 403);
-    const raw = await boundedBody(c.req.raw);
-    if (raw instanceof Response) return raw;
-    const f = formFields(raw);
-    if (!f) return json({ error: "invalid_body" }, 400);
-    if ([...new Set(f.keys())].some((k) => f.getAll(k).length > 1))
-      return json({ error: "ambiguous_form" }, 400);
-    // Some actions read the database here, before native's own guards.
-    if (unusableInput([...f])) return json({ error: "invalid_body" }, 400);
-    const action = c.req.param("action");
-    const mapping: Record<string, string> = {
-      signin: "/sign-in/email",
-      signup: "/sign-up/email",
-      social: "/sign-in/social",
-      forgot: "/request-password-reset",
-      verify: "/send-verification-email",
-      "verify-email": "/verify-email",
-      reset: "/reset-password",
-      change: "/change-password",
-      link: "/link-social",
-      unlink: "/unlink-account",
-      revoke: "/revoke-session",
-      "revoke-others": "/revoke-other-sessions",
-      signout: "/sign-out",
-      consent: "/oauth2/consent",
-    };
-    const path = mapping[action];
-    if (!path) return json({ error: "unknown_action" }, 404);
-    const body: Record<string, unknown> = Object.fromEntries(f);
-    if (body.oauth_query === "") delete body.oauth_query;
-    if (action === "consent") body.accept = f.get("accept") === "true";
-    else if (["social", "link", "signin", "signup", "verify"].includes(action))
-      body.callbackURL = AUTH_ORIGIN + "/security";
-    if (action === "change") body.revokeOtherSessions = true;
-    if (action === "revoke") {
+    const parsed = await parseFormSubmission(c.req.raw, c.req.param("action"));
+    if (parsed instanceof Response) return parsed;
+    if (parsed.action === "revoke") {
       const s = await current(c);
-      if (!s || Date.now() - new Date(s.session.createdAt).getTime() > 300000)
+      if (
+        !s ||
+        Date.now() - new Date(s.session.createdAt).getTime() > FRESH_SESSION_MS
+      )
         return c.redirect("/login", 303);
       const target = await auth.pool.query<{ token: string }>(
         'select token from milton_auth.session where "userId"=$1 and id=$2',
-        [s.user.id, f.get("sessionId")],
+        [s.user.id, parsed.fields.get("sessionId")],
       );
       if (!target.rows[0]) return json({ error: "session_missing" }, 400);
-      body.token = target.rows[0].token;
-      delete body.sessionId;
+      parsed.body.token = target.rows[0].token;
+      delete parsed.body.sessionId;
     }
-    const headers = new Headers(c.req.raw.headers);
-    headers.set("content-type", "application/json");
-    headers.delete("content-length");
-    // The Turnstile widget's form field becomes the header the wrapper's
-    // siteverify check reads; a header the browser sent is never forwarded.
-    const captchaToken = f.get("cf-turnstile-response");
-    delete body["cf-turnstile-response"];
-    headers.delete("x-captcha-response");
-    if (action === "signup" && captchaToken)
-      headers.set("x-captcha-response", captchaToken);
-    // Native's verification is a GET; the verification page's POST asks it
-    // with the token alone and the server's destination, and no browser
-    // header, so it lands where a followed link always did.
     const response = await auth.handler(
-      action === "verify-email"
-        ? new Request(
-            AUTH_ORIGIN +
-              "/api/auth/verify-email?" +
-              new URLSearchParams({
-                token: f.get("token") ?? "",
-                callbackURL: AUTH_ORIGIN + "/security",
-              }).toString(),
-          )
-        : new Request(AUTH_ORIGIN + "/api/auth" + path, {
-            method: "POST",
-            headers,
-            body: JSON.stringify(body),
-          }),
+      buildFormNativeRequest(parsed, c.req.raw.headers),
       peer(c),
     );
-    const redirectHeaders = new Headers({ "cache-control": "no-store" });
-    for (const cookie of response.headers.getSetCookie())
-      redirectHeaders.append("set-cookie", cookie);
     let data: Record<string, unknown> = {};
     try {
-      data = (await response.clone().json()) as Record<string, unknown>;
+      const body: unknown = await response.clone().json();
+      if (body && typeof body === "object" && !Array.isArray(body))
+        data = body as Record<string, unknown>;
     } catch {
       /* Native redirect responses need no JSON body. */
     }
@@ -450,111 +395,36 @@ export function createApp(
     if (response.ok && typeof data.url === "string")
       return navigate(c, response, data.url);
     if (!response.ok) {
-      const key = String(data.error ?? data.code ?? "");
-      const messages: Record<string, string> = {
-        password_policy:
-          "Use 8–128 Unicode characters and avoid common passwords. Spaces are preserved.",
-        EMAIL_NOT_VERIFIED:
-          "Verify your email before signing in. You can request a new verification email.",
-        INVALID_EMAIL_OR_PASSWORD:
-          "The email or password could not be verified. Try again or request a password reset.",
-        fresh_signin_required:
-          "Sign in again before changing your account security.",
-        SESSION_NOT_FRESH:
-          "Sign in again before changing your account security.",
-        FAILED_TO_UNLINK_LAST_ACCOUNT:
-          "Keep at least one working sign-in method.",
-        rate_limited: "Too many attempts. Wait a minute and try again.",
-        captcha_required:
-          "Milton could not confirm you are a person. Try again; the check runs on the sign-up page.",
-        captcha_refused:
-          "Milton could not confirm you are a person. Try again; the check runs on the sign-up page.",
-        captcha_unavailable:
-          "Milton could not run its check that you are a person. Nothing was created. Try again shortly, or continue with Google or GitHub.",
-        busy_retry: "Milton is busy. Try again shortly.",
-      };
-      const alert =
-        messages[key] ??
-        (response.status === 429
-          ? "Too many attempts. Wait a minute and try again."
-          : refused);
-      // A password form's refusal shows on that same form, with what was typed
-      // except the password. Not a 5xx (its outcome is uncertain), nor a dead
-      // reset link, which needs a new email.
-      if (
-        response.status >= 400 &&
-        response.status < 500 &&
-        !(action === "reset" && key === "INVALID_TOKEN")
-      ) {
-        const refusal: Refusal = {
-          alert,
-          status: response.status === 429 ? 429 : 400,
-          // The inputs it is about, when it is about what was typed: the new
-          // password for the policy, and both of sign-in's for a wrong pair.
-          // Any other refusal (a rate limit, the person check, a stale sign-in,
-          // an unverified email) is about no input; its alert announces it once.
-          refused:
-            key === "password_policy"
-              ? { field: action === "signup" ? "password" : "newPassword" }
-              : key === "INVALID_EMAIL_OR_PASSWORD"
-                ? {}
-                : undefined,
-        };
-        const query = new URLSearchParams(f.get("oauth_query") ?? "");
-        const email = f.get("email") ?? undefined;
-        if (action === "signin") return signIn(c, query, refusal, email);
-        if (action === "signup")
-          return signUp(c, query, refusal, {
-            name: f.get("name") ?? undefined,
-            email,
-          });
-        if (action === "reset")
-          return resetPassword(c, f.get("token") ?? "", refusal);
-        if (action === "change") return security(c, refusal);
-      }
-      const retry =
-        action === "signup"
-          ? "/signup"
-          : action === "signin"
-            ? "/login"
-            : action === "reset"
-              ? "/forgot-password"
-              : action === "verify-email"
-                ? "/verify"
-                : "/security";
-      return tryAgain(
-        c,
-        key === "captcha_unavailable"
-          ? alert
-          : response.status === 503
-            ? "Milton could not confirm the outcome. Try signing in or request a new link before repeating a security change."
-            : alert,
-        retry,
-        response.status === 503 ? 503 : response.status === 429 ? 429 : 400,
+      const outcome = classifyFormRefusal(
+        parsed.action,
+        response.status,
+        data,
+        parsed.fields,
       );
+      if (outcome.kind === "form") {
+        if (outcome.action === "signin")
+          return signIn(c, outcome.query, outcome.refusal, outcome.email);
+        if (outcome.action === "signup")
+          return signUp(c, outcome.query, outcome.refusal, outcome.typed);
+        if (outcome.action === "reset")
+          return resetPassword(c, outcome.token, outcome.refusal);
+        return security(c, outcome.refusal);
+      }
+      return tryAgain(c, outcome.alert, outcome.retry, outcome.status);
     }
-    const destination = ["signin", "social", "signout", "reset"].includes(
-      action,
-    )
-      ? "/login"
-      : ["signup", "verify"].includes(action)
-        ? "/verify"
-        : action === "forgot"
-          ? "/forgot-password"
-          : "/security";
-    redirectHeaders.set(
-      "location",
-      destination + "?notice=" + (response.ok ? "done" : "retry"),
-    );
+    const redirectHeaders = new Headers({ "cache-control": "no-store" });
+    for (const cookie of response.headers.getSetCookie())
+      redirectHeaders.append("set-cookie", cookie);
+    redirectHeaders.set("location", formSuccessDestination(parsed.action));
     return new Response(null, { status: 303, headers: redirectHeaders });
   });
   app.onError((error, c) => {
     // One line for a failure of Milton's dependencies (the database, native),
     // with the route's pattern from the table above, never the URL. None for
-    // a failure reading the request (the client's), a destination refused as
-    // unsafe, or a session lookup auth.handler refused or has already logged.
+    // a destination refused as unsafe, a session lookup auth.handler refused
+    // or has already logged, or an authorization error kept from an app's
+    // own scheme.
     const notMilton = [
-      "client_request",
       "unsafe_native_destination",
       "native_session_unavailable",
       APP_SCHEME_ERROR,

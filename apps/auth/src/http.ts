@@ -186,6 +186,15 @@ export async function boundedBody(
 export function formFields(raw: string): URLSearchParams | undefined {
   return escapesDecode(raw) ? new URLSearchParams(raw) : undefined;
 }
+/** Whether a parsed form body repeats any field name, checked in one pass. */
+export function hasDuplicateFormKeys(fields: URLSearchParams): boolean {
+  const seen = new Set<string>();
+  for (const key of fields.keys()) {
+    if (seen.has(key)) return true;
+    seen.add(key);
+  }
+  return false;
+}
 const hexValue = (c: number) =>
   c >= 48 && c <= 57
     ? c - 48

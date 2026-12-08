@@ -213,9 +213,6 @@ store_config`, and tightens account/memo-deletion copy ahead of `0018`; no schem
   in a real inbox.
 - The login gate's 429 (30 starts a minute per network).
 - The maintenance job clearing a backlog (its first run on the new image removed 0 rows).
-- Read-only production queries the PRs ask for, each needing Peter: #199's orphan
-  accounts, accounts with an address over 320 characters, #207's count, and #194's orphan
-  Stripe customers in the Dashboard.
 - Whether Google's front end forwards TRACE (app and MCP answered 405, auth 403).
 - #229's stale pages in a browser: a sign-in older than 5 minutes seeing "Sign in again" on
   `/assistants` and `/account/delete`, and the way back after signing in (tests and the

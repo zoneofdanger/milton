@@ -344,6 +344,19 @@ secret is in the file you named.
 - Every auth message replies to `AUTH_MAIL_REPLY_TO` (default `support@meetmilton.com`,
   validated as one address) through Resend's `reply_to`, bound into the encrypted
   message like the sender; the plain-text body is unchanged.
+- Before sending, `openMail` (`apps/auth/src/mail.ts`) checks every encrypted row binding
+  (`version`, `id`, `kind`, `user`, `incarnation`, `generation`, `proofExpiresAt`, bounded
+  recipient, and a parseable `AUTH_ORIGIN` link within length limits) and validates
+  `body` structurally against the allowlisted Resend fields (`from`, `to`, `reply_to`,
+  `subject`, `text`, `tags`): `from` must carry an unquoted safe display name and an
+  `@notifications.meetmilton.com` sender checked by the `config.ts` validator shared with
+  `AUTH_MAIL_FROM`, `to` must be the single bound recipient, optional `reply_to` must fit
+  within 254 characters without CR/LF/NUL, `subject` (1–256 characters, no CR/LF/NUL) and
+  `text` (1–16,384 characters, containing the bound link) must fit their bounds, and
+  optional `tags` (at most 20 `{ name, value }` ASCII entries) must match Resend's tag
+  rules. Any other field (`cc`, `bcc`, `html`, `headers`, `attachments`, `scheduled_at`,
+  or unknown keys) refuses with `invalid_mail_binding`, and a valid `body` is returned
+  verbatim so retries remain byte-identical for Resend's `Idempotency-Key`.
 - An auth revision from before the mail queue (native 006) sends mail inline during
   the request. It is not a safe rollback target or a mixed writer: recover with a
   compatible revision that has the queue, or repair forward.

@@ -525,4 +525,325 @@ describe("auth mail queueing", () => {
       text: `Set a new password: ${s.mail!.url}\n\nIf you did not request this, ignore this message.`,
     });
   });
+
+  test("openMail accepts copy, key-order, reply_to omission, and valid tags while rejecting tampered bindings and unsafe Resend fields", async () => {
+    const { makeSignature, symmetricEncrypt } =
+      await import("better-auth/crypto");
+    const { openMail } = await import("../src/mail.ts");
+    const { isAllowedMailFromAddress } = await import("../src/config.ts");
+
+    expect(isAllowedMailFromAddress("auth@notifications.meetmilton.com")).toBe(
+      true,
+    );
+    for (const badFrom of [
+      "",
+      "auth@meetmilton.com",
+      "auth@evil.example",
+      "auth@notifications.meetmilton.com.evil.example",
+      "auth@xnotifications.meetmilton.com",
+      "@notifications.meetmilton.com",
+      "a b@notifications.meetmilton.com",
+    ])
+      expect(isAllowedMailFromAddress(badFrom)).toBe(false);
+
+    const config = fixtureConfig();
+    const mailKey = {
+      currentVersion: 1,
+      keys: new Map([
+        [1, await makeSignature("milton auth mail v1", config.AUTH_SECRET)],
+      ]),
+    };
+    const proofDate = new Date(Date.now() + 3600000);
+    const baseJob = {
+      state: "pending",
+      id: "00000000-0000-4000-8000-000000000001",
+      lease: "fictional-lease",
+      kind: "verify" as const,
+      origin_user: "fictional-user",
+      incarnation: "fictional-incarnation",
+      generation: "fictional-generation",
+      proof_expires_at: proofDate,
+      expires_at: new Date(Date.now() + 900000),
+    };
+    const baseUrl =
+      "https://auth.meetmilton.com/api/auth/verify-email?token=fictional-token&callbackURL=%2Fsecurity";
+    const baseEnvelope = () => ({
+      version: 1,
+      id: baseJob.id,
+      kind: baseJob.kind,
+      to: "person@example.com",
+      url: baseUrl,
+      user: baseJob.origin_user,
+      incarnation: baseJob.incarnation,
+      generation: baseJob.generation,
+      proofExpiresAt: proofDate.toISOString(),
+      body: {
+        from: "Milton <auth@notifications.meetmilton.com>",
+        to: ["person@example.com"],
+        reply_to: "support@meetmilton.com",
+        subject: "Verify your Milton email",
+        text: `Verify your email: ${baseUrl}\n\nIf you did not request this, ignore this message.`,
+      },
+    });
+    const seal = async (
+      rawJson: string,
+      jobOverride: Partial<typeof baseJob> = {},
+    ) =>
+      openMail(config.AUTH_SECRET, {
+        ...baseJob,
+        ...jobOverride,
+        payload: await symmetricEncrypt({ key: mailKey, data: rawJson }),
+      });
+
+    // Positive: modified subject, modified text (still containing url), reordered keys, omitted reply_to, valid tags.
+    const customBody = {
+      text: `New rolling-deploy copy with link ${baseUrl} inside.`,
+      tags: [
+        { name: "kind", value: "verify" },
+        { name: "template_v2", value: "rollout-1" },
+      ],
+      subject: "Confirm your Milton email address",
+      to: ["person@example.com"],
+      from: "Milton Support <noreply@notifications.meetmilton.com>",
+    };
+    const openedCustom = await seal(
+      JSON.stringify({ ...baseEnvelope(), body: customBody }),
+    );
+    expect(openedCustom).toEqual(customBody);
+    expect(Object.keys(openedCustom)).toEqual(Object.keys(customBody));
+    expect("reply_to" in openedCustom).toBe(false);
+
+    // Positive: empty tags array is allowed.
+    const emptyTagsBody = { ...baseEnvelope().body, tags: [] };
+    expect(
+      await seal(JSON.stringify({ ...baseEnvelope(), body: emptyTagsBody })),
+    ).toEqual(emptyTagsBody);
+
+    const expectBindingRefusal = async (
+      label: string,
+      rawJson: string,
+      jobOverride: Partial<typeof baseJob> = {},
+    ) => {
+      let caught: unknown;
+      try {
+        await seal(rawJson, jobOverride);
+      } catch (error) {
+        caught = error;
+      }
+      expect([
+        label,
+        caught instanceof Error ? caught.name : typeof caught,
+        caught instanceof Error ? caught.message : caught,
+      ]).toEqual([label, "Error", "invalid_mail_binding"]);
+    };
+
+    // Non-object top-level payloads refuse with invalid_mail_payload.
+    for (const rawPayload of ["null", "[]", '"string"', "42"])
+      await expect(seal(rawPayload)).rejects.toThrow("invalid_mail_payload");
+
+    // Forbidden Resend keys and unknown keys (including __proto__).
+    for (const [key, value] of [
+      ["cc", ["spy@evil.example"]],
+      ["bcc", ["spy@evil.example"]],
+      ["html", `<a href="${baseUrl}">verify</a>`],
+      ["headers", { "X-Evil": "1" }],
+      ["attachments", [{ filename: "a.txt", content: "QQ==" }]],
+      ["scheduled_at", "2026-12-31T00:00:00Z"],
+      ["unknown_field", "x"],
+    ] as const) {
+      const env = baseEnvelope();
+      await expectBindingRefusal(
+        `forbidden-key:${key}`,
+        JSON.stringify({ ...env, body: { ...env.body, [key]: value } }),
+      );
+    }
+    const envForProto = baseEnvelope();
+    const protoBodyJson = JSON.stringify(envForProto.body).replace(
+      /\}$/,
+      ',"__proto__":{"polluted":true}}',
+    );
+    await expectBindingRefusal(
+      "forbidden-key:__proto__",
+      JSON.stringify({ ...envForProto, body: "__REPLACE__" }).replace(
+        '"__REPLACE__"',
+        protoBodyJson,
+      ),
+    );
+
+    // Non-plain body values.
+    for (const [label, bodyValue] of [
+      ["body:null", null],
+      ["body:array", []],
+      ["body:string", "raw"],
+      ["body:number", 7],
+    ] as const)
+      await expectBindingRefusal(
+        label,
+        JSON.stringify({ ...baseEnvelope(), body: bodyValue }),
+      );
+
+    // Unsafe `from`: RFC 5322 injection, disallowed domain, invalid syntax, oversized.
+    for (const badFrom of [
+      "attacker@evil.com, Milton <noreply@notifications.meetmilton.com>",
+      "Milton <auth@notifications.meetmilton.com>, attacker@evil.com",
+      '"Milton" <auth@notifications.meetmilton.com>',
+      "Milton; <auth@notifications.meetmilton.com>",
+      "Milton\\ <auth@notifications.meetmilton.com>",
+      "Milton\r\n <auth@notifications.meetmilton.com>",
+      "Milton <auth@meetmilton.com>",
+      "Milton <auth@evil.example>",
+      "Milton <auth@notifications.meetmilton.com.evil.example>",
+      "Milton <auth@xnotifications.meetmilton.com>",
+      "Milton <@notifications.meetmilton.com>",
+      "auth@notifications.meetmilton.com",
+      `${"M".repeat(65)} <auth@notifications.meetmilton.com>`,
+      `Milton <${"a".repeat(380)}@notifications.meetmilton.com>`,
+      "",
+    ]) {
+      const env = baseEnvelope();
+      await expectBindingRefusal(
+        `bad-from:${badFrom.slice(0, 32)}`,
+        JSON.stringify({ ...env, body: { ...env.body, from: badFrom } }),
+      );
+    }
+
+    // Invalid `reply_to`: empty string, bare CR/LF/NUL, oversized, non-string.
+    for (const [label, badReplyTo] of [
+      ["reply_to:empty", ""],
+      ["reply_to:cr", "support@meetmilton.com\r"],
+      ["reply_to:lf", "support@meetmilton.com\nBcc: spy@evil.example"],
+      ["reply_to:nul", "support@meetmilton.com\0"],
+      ["reply_to:long", `${"a".repeat(240)}@meetmilton.com`],
+      ["reply_to:null", null],
+      ["reply_to:array", ["support@meetmilton.com"]],
+    ] as const) {
+      const env = baseEnvelope();
+      await expectBindingRefusal(
+        label,
+        JSON.stringify({ ...env, body: { ...env.body, reply_to: badReplyTo } }),
+      );
+    }
+
+    // Invalid `subject`: empty, oversized, bare CR/LF/NUL, non-string.
+    for (const [label, badSubject] of [
+      ["subject:empty", ""],
+      ["subject:long", "a".repeat(257)],
+      ["subject:cr", "Verify\r"],
+      ["subject:lf", "Verify\nBcc: spy@evil.example"],
+      ["subject:nul", "Verify\0"],
+      ["subject:number", 123],
+    ] as const) {
+      const env = baseEnvelope();
+      await expectBindingRefusal(
+        label,
+        JSON.stringify({ ...env, body: { ...env.body, subject: badSubject } }),
+      );
+    }
+
+    // Invalid `to`: mismatched, extra recipient, empty, non-array.
+    for (const [label, badTo] of [
+      ["to:mismatch", ["other@example.com"]],
+      ["to:two", ["person@example.com", "other@example.com"]],
+      ["to:empty", []],
+      ["to:string", "person@example.com"],
+    ] as const) {
+      const env = baseEnvelope();
+      await expectBindingRefusal(
+        label,
+        JSON.stringify({ ...env, body: { ...env.body, to: badTo } }),
+      );
+    }
+
+    // Invalid `text`: missing url, empty, oversized, non-string.
+    for (const [label, badText] of [
+      [
+        "text:missing-url",
+        "Verify your email: https://auth.meetmilton.com/other",
+      ],
+      ["text:empty", ""],
+      ["text:long", `${baseUrl} ${"a".repeat(16384)}`],
+      ["text:null", null],
+    ] as const) {
+      const env = baseEnvelope();
+      await expectBindingRefusal(
+        label,
+        JSON.stringify({ ...env, body: { ...env.body, text: badText } }),
+      );
+    }
+
+    // Invalid `tags`: non-array, > 20 items, bad elements, extra/missing keys, bad chars.
+    for (const [label, badTags] of [
+      ["tags:null", null],
+      ["tags:object", { name: "a", value: "b" }],
+      [
+        "tags:too-many",
+        Array.from({ length: 21 }, (_, idx) => ({
+          name: `k${idx}`,
+          value: "v",
+        })),
+      ],
+      ["tags:null-elem", [null]],
+      ["tags:array-elem", [[]]],
+      ["tags:missing-value", [{ name: "kind" }]],
+      ["tags:extra-key", [{ name: "kind", value: "verify", extra: "1" }]],
+      ["tags:empty-name", [{ name: "", value: "verify" }]],
+      ["tags:space", [{ name: "bad name", value: "verify" }]],
+      ["tags:newline", [{ name: "kind", value: "verify\n" }]],
+      ["tags:overlong", [{ name: "a".repeat(257), value: "v" }]],
+    ] as const) {
+      const env = baseEnvelope();
+      await expectBindingRefusal(
+        label,
+        JSON.stringify({ ...env, body: { ...env.body, tags: badTags } }),
+      );
+    }
+
+    // Malformed m.url (must throw invalid_mail_binding, NEVER TypeError), wrong origin, bad m.to.
+    for (const [label, patch] of [
+      ["url:malformed", { url: "not a url" }],
+      ["url:bad-scheme", { url: "://broken" }],
+      ["url:non-string", { url: 42 }],
+      [
+        "url:wrong-origin",
+        {
+          url: "https://evil.example/api/auth/verify-email?token=fictional",
+        },
+      ],
+      [
+        "url:overlong",
+        {
+          url: `https://auth.meetmilton.com/api/auth/verify-email?token=${"a".repeat(8200)}`,
+        },
+      ],
+      ["to:empty", { to: "" }],
+      ["to:non-string", { to: 123 }],
+      ["to:overlong", { to: `${"a".repeat(310)}@example.com` }],
+    ] as const) {
+      const env = { ...baseEnvelope(), ...patch };
+      env.body = {
+        ...env.body,
+        to: [env.to as string],
+        text: `Link: ${String(env.url)}`,
+      };
+      await expectBindingRefusal(label, JSON.stringify(env));
+    }
+
+    // Swapped row bindings on every single bound column.
+    for (const [label, patch] of [
+      ["row:version", { version: 2 }],
+      ["row:id", { id: "00000000-0000-4000-8000-000000000099" }],
+      ["row:kind", { kind: "reset" }],
+      ["row:user", { user: "other-user" }],
+      ["row:incarnation", { incarnation: "other-incarnation" }],
+      ["row:generation", { generation: "other-generation" }],
+      [
+        "row:proofExpiresAt",
+        { proofExpiresAt: new Date(proofDate.getTime() + 1000).toISOString() },
+      ],
+    ] as const)
+      await expectBindingRefusal(
+        label,
+        JSON.stringify({ ...baseEnvelope(), ...patch }),
+      );
+  });
 });

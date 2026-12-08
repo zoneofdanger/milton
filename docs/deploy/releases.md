@@ -105,11 +105,17 @@ in production without it.
   `milton-auth` once created the revision but left traffic on a tagged older revision
   (traffic named a revision, not latest; 2026-11-08, #71). Cloud Run records the image by
   its amd64 manifest digest, not the index digest, so compare by revision, not by digest.
-- **Mail job with the service.** The Reply-To (`AUTH_MAIL_REPLY_TO`, default
-  `support@meetmilton.com`) is bound into each encrypted message, so the mail job must run
-  the same image as the service. A message the old image queued still sends under the new
-  one; rolling the job back to an older image fails, as `failed`, any message the new image
-  queued in the previous 15 minutes, so roll back service and job together.
+- **Mail job with the service.** Keep `milton-auth` and `milton-auth-mail` on the same
+  image, and roll service and job back together. The encrypted envelope format is
+  unchanged across Wave 4 so earlier revisions stay rollback-safe, and Wave 4's `openMail`
+  validates `body` structurally against the allowlisted Resend fields
+  ([accounts](../accounts.md#auth-mail)) instead of re-rendering the worker's current
+  `body()` template. Earlier revisions still compare `body` byte-for-byte against their
+  own `body()` template (so a message queued under a newer `AUTH_MAIL_REPLY_TO` or copy
+  change fails on an older mail job during its 15-minute window): future `body()` copy,
+  subject, or field changes remain gated until a Wave-4+ revision becomes the rollback
+  floor in [serving](serving.md), and any new Resend field outside the allowlist (such as
+  `html`) must ship its validated reader release first.
 - Auth's Cloud Run service must resolve public DNS (the default metadata resolver does):
   the mail domain check reads MX records.
 

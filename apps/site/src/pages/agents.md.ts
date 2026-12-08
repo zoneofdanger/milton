@@ -34,8 +34,8 @@ up Milton for the person who sent you here.
      Then ask the person to run /mcp, pick Milton and sign in.
    - Gemini CLI: \`${GEMINI_CLI_COMMAND}\`.
      Then ask the person to run ${GEMINI_CLI_LOGIN_COMMAND} and sign in.
-   - Claude on the web or desktop: give the person this link to add Milton as a custom
-     connector: <${CLAUDE_CONNECTOR_LINK}>. They turn Milton on in the conversation's connectors
+   - Claude on the web or desktop: give the person this link to connect Milton from Claude's
+     directory: <${CLAUDE_CONNECTOR_LINK}>. They turn Milton on in the conversation's connectors
      menu.
    - ChatGPT: you can't add it yourself. Ask the person to open Plugins, add a custom MCP
      server with the URL above and sign in.

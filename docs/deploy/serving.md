@@ -10,8 +10,8 @@ covers:
 
 Rewritten in place by the release coordinator at every release, never appended to; the
 release's record goes in [history](../history.md). How to release and roll back:
-[releases](releases.md). As of 2026-12-07 23:54Z (after the release of main at `87e06b8`,
-#239, #240, #241, #242 and #243).
+[releases](releases.md). As of 2026-12-08 02:12Z (after the Wave 4 auth release of main
+at `0ad7def`, #245, #246 and #247).
 
 ## Services
 
@@ -80,12 +80,21 @@ release's record goes in [history](../history.md). How to release and roll back:
   `sha256:370e09df97c17ed790da17ededef9a6563e6c1e6ca8d988e478f72ee04b19037` (#124). Below that, `milton-*-tweaks-bab745d`, `milton-admit-00015-cwp` and image
   `sha256:cbc0e41cd1aad421937dbb9d45a72ad7dbeefb725db6e866e8243973ead11d04` (#121). The
   degraded pre-#121 (`6b7a679`) rollback target is retired; fix forward below #121.
-- **Auth and its jobs:** `milton-auth-wave2-e83974a`, `milton-auth-mail` and
+- **Auth and its jobs:** `milton-auth-wave4-0ad7def`, `milton-auth-mail` and
   `milton-auth-maint` on image
+  `sha256:6168139b0d74bffde8c9203b7192e33e1ebf39ab73134974137f69787cd57074` (main at
+  `0ad7def`, tagged `runtime:auth-wave4-0ad7def`: #245 deploy-safe `openMail` structural
+  validation over allowlisted Resend fields + pure 5-file `adapter.ts` split + zero-cycle
+  check, #246 flat acyclic 5-file `provider.ts` split + guarded O(1) `verificationLinkFits`
+  short-circuit, #247 JSX-free `app-forms.ts` extraction + null-prototype `FORM_ACTIONS`/
+  `FORM_MESSAGES` fix closing `POST /form/toString` 503 + `FRESH_SESSION_MS` + O(N)
+  `hasDuplicateFormKeys`; no schema step; amd64 manifest, which Cloud Run shows,
+  `sha256:2dc2fad0…`; Node v26.14.0). Rollback, code only, service and both jobs together:
+  `milton-auth-wave2-e83974a` and image
   `sha256:1180aeb939d0978d06b8d338f75e78f310c0cf3c746a7b046aa4c2dcb428eaad` (main at
-  `e83974a`, tagged `runtime:auth-wave2-e83974a`; amd64 `sha256:9993d3c6…`; Node
-  v26.14.0, aligned with server). Rollback, code only, service and both jobs together:
-  `milton-auth-tier1-d69a991` and image
+  `e83974a`, tagged `runtime:auth-wave2-e83974a`; amd64 `sha256:9993d3c6…`), with no schema
+  step (encrypted mail envelope unchanged across Wave 4); it can run apart from the app's.
+  Below that, `milton-auth-tier1-d69a991` and image
   `sha256:fef81e0f55bae77b0c2c731120ada09b940ffb2ca6bc005a17b0eed7ecc2dbca` (main at
   `d69a991`), with no schema step; it can run apart from the app's. Below that,
   `milton-auth-fresh-5129e34` and image
@@ -111,7 +120,7 @@ release's record goes in [history](../history.md). How to release and roll back:
   ([releases](releases.md#rollback)).
 - **Secrets:** app `milton-app-env` 4 / `milton-app-key` 2, MCP `milton-mcp-env` 4 /
   `milton-mcp-key` 2 and auth `milton-auth-env` 2 / `milton-auth-key` 1, unchanged across
-  the release of `87e06b8`; the app and MCP services still mount a volume for env version 3
+  the release of `0ad7def`; the app and MCP services still mount a volume for env version 3
   beside 4. Admission `milton-admit-env` 2 / `milton-admit-key` 2 (admit.service.json);
   `milton-e2e-daily` `milton-e2e-account` 1; `milton-auth-maint` `milton-auth-owner-url` 1.
 - **Schedules and settings:** `milton-e2e-daily` at `7 2,14 * * *` UTC; `milton-auth-maint`
@@ -175,8 +184,9 @@ release's record goes in [history](../history.md). How to release and roll back:
 - Whether a Checkout session opened before a deletion can still complete (#71; Peter's
   sandbox test, with the billing test).
 - The mail pause metric's `seconds>900` comparison, until the first throttle.
-- A real sign-in, consent Allow and save from each client on the `87e06b8` services (the
-  daily check covers its own sign-in, key, save, read and forget).
+- A real sign-in, consent Allow and save from each client on the `87e06b8` server /
+  `0ad7def` auth services (the daily check covers its own sign-in, key, save, read and
+  forget).
 - Whether clients' authorize requests still ask for `milton:read milton:write` (#217).
 - A client on protocol revision 2026-07-28 showing a refusal's text (#219).
 - A token with no key ID while auth's key set holds more than one key (it holds one).
@@ -192,8 +202,8 @@ release's record goes in [history](../history.md). How to release and roll back:
   `/assistants` and `/account/delete`, and the way back after signing in (tests and the
   integration suites cover them).
 - The signed-in `/security` page's header and Connected AIs links (#229).
-- A Google or GitHub sign-in round trip on the `87e06b8` revisions (the daily check signs in
-  with email and password).
+- A Google or GitHub sign-in round trip on the `87e06b8` server / `0ad7def` auth revisions
+  (the daily check signs in with email and password).
 - The unexplained hop in Peter's sign-in loop of 2026-12-05 (auth served two extra 302s and
   one 303 before a bare `/login`); #229 fixed the three traps confirmed, not that hop.
 - Non-PII Stripe failure `reason` logging and `eligibility_key_mismatch` diagnostics in

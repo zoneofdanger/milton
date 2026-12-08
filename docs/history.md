@@ -23,6 +23,57 @@ Earlier records are in git history: the last runbook holding them is at commit 4
 (`git show 492b96a:server/deploy/README.md`), and the runbook's later versions are in
 `git log -p server/deploy/README.md` until 2026-11-10, when this file began.
 
+## 2026-12-08: Deferred schema cleanup Step 3 — Drizzle `0018_drop_retired_writing` & owner `017-memo-roles.sql` (PR #251)
+
+- **#251 (Peter's "Go" on the Deferred Schema Cleanup CTO decision brief on 2026-12-07 PST
+  in the Antigravity session, including Decision 1 Option A direct floor raise to `#249`,
+  Decision 2 Option A `017-memo-roles.sql`, and Decision 3 Option A tightening
+  `memo_changes_labels`; built by a dedicated builder subagent and reviewed independently
+  with PASS verdict plus `gemini-4-carbon-high` spec review), `ab16eb09` -> `65070f78`:**
+  Applied Drizzle `0018_drop_retired_writing` and owner role file `017-memo-roles.sql`
+  against production `milton` once 100% of app, MCP, admit and `milton-e2e-daily` traffic
+  was verified on post-`#249` (`7ae3207a`) revisions. No server, auth or site image release
+  required (`#249` already stopped referencing every dropped object).
+  - **Pre-migration backups & preflight:** Manual Neon snapshot
+    `snap-rapid-mountain-b878mygj` (`before-0018-drop-retired-writing-pr251`,
+    2026-12-08 04:40:37Z, no expiry, 40.76 MB) plus private mode-0600 `pg_dump` checkpoint
+    (deleted after snapshot and gate verification). Read-only preflight confirmed journal
+    at `18` (`max_when=1795046204373`), `cover_sheets=0`, `tweaks=0`, `tweak_citations=0`,
+    `served_reports` real-user rows `=0` (60 test-account rows `<= 2026-11-12`),
+    `assistant_disconnects` post-cutover rows `=0` (4 pre-cutover rows `2026-11-02`),
+    `memo_changes.{by,tweak_id}` non-null `=0`, `memo_changes.about` outside `NULL/'format'`
+    `=0`, and `memos.{rounds,report_id}` non-null / non-empty `served_tweak_ids =0`.
+  - **Apply:** As `neondb_owner`, `bun --no-env-file run --cwd server db:migrate` applied
+    `0018_drop_retired_writing` (04:41:16Z–04:41:20Z, `PASS`, journal 19 entries) and
+    `psql -X -v ON_ERROR_STOP=1 -f server/migrations/017-memo-roles.sql` applied at
+    04:41:22Z.
+  - **Post-apply verification:** `0` remaining dropped tables (`tweak_citations`, `tweaks`,
+    `cover_sheets`, `served_reports`, `assistant_disconnects`), `0` remaining dropped
+    columns (`memo_changes.{by,tweak_id}`, `memos.{rounds,report_id,served_tweak_ids}`,
+    `store_config.limits_json`), `memos=107` and `memo_changes=255` preserved,
+    `store_config.trials_enabled=true`, rewritten `memos_first_draft` (4 active conjuncts)
+    and `memo_changes_labels` (`about IS NULL OR about = 'format'`), surviving functions
+    `milton_save_request_guard`, `milton_user_id_guard`, `prune_usage_calls`; owner
+    `aclexplode(relacl)` + `aclexplode(attacl)` verified exact table and column privileges
+    on `memos`, `memo_kinds`, `memo_settings`, `memo_changes` and `store_config`, and
+    `checkProductRuntimeRole` predicates verified `plain=scoped=bounded=true` for both
+    `milton_app_runtime` and `milton_mcp_runtime`.
+  - **Live:** app `/health` and `/` 200, forms probe PASS (403); MCP `/health` 200,
+    unauthenticated `POST /mcp` 401; admit unauthenticated `POST /internal/auth/admit` 403;
+    auth `/api/auth/ok` 200; manual E2E run `milton-e2e-daily-f5mj9` (04:41:53Z–04:42:14Z)
+    passed against the post-`0018` schema.
+  - **Gate** at 04:52:42Z: clean, exit 0 with no alert open or opened since 04:41:16Z. No
+    log line at ERROR or above and no 5xx from any service or job since 04:41:16Z. Warnings
+    were only the release's own probes, `milton-e2e-daily-f5mj9`'s expected 405s on MCP,
+    and one external 404 POST on app.
+  - **Checks:** PR #251 passed CI (5/5 checks) before merge; merged `main` (`65070f78`)
+    passed `check-migrations.ts` (`64 files locked`), `format:check`, `agent-docs check`,
+    and `main` CI (`checks`, `integration`, `images`).
+  - **Rollback floor:** Raised to `#249` (`milton-app-codestop-7ae3207`,
+    `milton-mcp-codestop-7ae3207`, `milton-admit-00032-f5d`, image `sha256:7f13c794…`); no
+    code-only rollback target exists below `#249` until a subsequent server release (fix
+    forward, or restore `snap-rapid-mountain-b878mygj`).
+
 ## 2026-12-08: Deferred schema cleanup Step 2 — stop runtime references to retired writing tables & columns (PR #249)
 
 - **#249 (Peter's "Go" on the Deferred Schema Cleanup CTO decision brief on 2026-12-07 PST

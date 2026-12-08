@@ -10,8 +10,8 @@ covers:
 
 Rewritten in place by the release coordinator at every release, never appended to; the
 release's record goes in [history](../history.md). How to release and roll back:
-[releases](releases.md). As of 2026-12-08 04:21Z (after the code-stop server release of
-main at `7ae3207`, #249).
+[releases](releases.md). As of 2026-12-08 04:52Z (after applying Drizzle
+`0018_drop_retired_writing` and owner `017-memo-roles.sql` from main at `65070f7`, #251).
 
 ## Services
 
@@ -23,9 +23,14 @@ main at `7ae3207`, #249).
   `memo_changes.{by,tweak_id}`, aligns `trialStatus()` lock order to `users ->
 store_config`, and tightens account/memo-deletion copy ahead of `0018`; no schema step
   yet and no MCP tool, argument, receipt or served-text change; amd64 manifest, which Cloud
-  Run shows, `sha256:b111fe20…`; Node v26.14.0). Rollback, code only, all four together
-  (until `0018` applies): `milton-app-wave3-87e06b8`, `milton-mcp-wave3-87e06b8`,
-  `milton-admit-00031-qp2` and the job to image
+  Run shows, `sha256:b111fe20…`; Node v26.14.0). **Rollback:** `#249` (`7ae3207`) is now
+  [the floor](#the-floor) after Drizzle `0018_drop_retired_writing` (#251) dropped the
+  retired tables and columns older revisions still query (`milton-*-wave3-87e06b8` and
+  below cannot serve against `0018`); there is **no code-only rollback target** below
+  `7ae3207` until a subsequent server release — fix forward (or restore pre-`0018` snapshot
+  `snap-rapid-mountain-b878mygj`, which loses writes since 04:40:37Z). Earlier revisions
+  below are retained in Cloud Run for history only: `milton-app-wave3-87e06b8`,
+  `milton-mcp-wave3-87e06b8`, `milton-admit-00031-qp2` and the job to image
   `sha256:591affb9253b30b64b619fcae72e7c78665189bf91454ca5c54646a3ff16f599` (main at
   `87e06b8`), with no schema step, and it can run apart from auth's. Below that,
   `milton-app-wave2-e83974a`, `milton-mcp-wave2-e83974a`, `milton-admit-00030-7gd` and the
@@ -133,30 +138,37 @@ store_config`, and tightens account/memo-deletion copy ahead of `0018`; no schem
 
 ## The floor
 
-- **App, MCP and admission never roll back below #76** (`milton-*-memos-bdac60f`,
-  `milton-admit-00005-vp2`, image `sha256:b29524412dfee440627cc2f7487317fadae4e64b597bf89fec2ce8494c4c8060`):
-  0013 (#78) dropped the tables older code reads, and its snapshot `snap-mute-water-b85o19c9`
-  is deleted (Peter, 2026-11-10). Going below means restoring the newest snapshot with the
-  old tables, `snap-holy-cloud-b8jmn8q3` (before 0012, 2026-11-09 22:24:49Z), which loses
-  every write since, every memo included. Until 2026-11-11 04:09Z, Neon's 24-hour
-  point-in-time history also reaches a moment before owner file 015 (04:09:22Z) and 0013,
-  losing less.
+- **App, MCP, admission and `milton-e2e-daily` never roll back below #249**
+  (`milton-app-codestop-7ae3207`, `milton-mcp-codestop-7ae3207`, `milton-admit-00032-f5d`,
+  image `sha256:7f13c794a0743792dfdfdd078dba02ead9bf7f48634e5f15533df4db151357f8`): Drizzle
+  `0018_drop_retired_writing` (#251, applied 2026-12-08 04:41Z) dropped `cover_sheets`,
+  `tweaks`, `tweak_citations`, `served_reports`, `assistant_disconnects`,
+  `memo_changes.{by,tweak_id}`, `memos.{rounds,report_id,served_tweak_ids}`, and
+  `store_config.limits_json`, which revisions below `#249` still query or delete. Fix
+  forward; going below `#249` requires restoring pre-`0018` snapshot
+  `snap-rapid-mountain-b878mygj` (`before-0018-drop-retired-writing-pr251`,
+  2026-12-08 04:40:37Z), which loses every write since. (Prior floor `#76` / `0013` and its
+  restore point `snap-holy-cloud-b8jmn8q3` remain recorded below for historical recovery.)
 - **Auth never rolls back below `milton-auth-00018-heq`** (#63): older auth calls the app's
   admission routes, which no revision at or above the app's floor serves.
 
 ## Schema heads
 
-- Drizzle: `0017_request_rules`, journal 18 entries (`0000_baseline` to 0017), applied
-  2026-11-19 00:22Z (#168): the check `memos_request_typed` holds the typed request's
-  12-line and pasted-mail rules, never stricter than save.ts. Every serving and rollback
-  revision above already refuses those requests before the database.
+- Drizzle: `0018_drop_retired_writing`, journal 19 entries (`0000_baseline` to `0018`),
+  applied 2026-12-08 04:41Z (#251): dropped the 5 retired legacy tables (`tweak_citations`,
+  `tweaks`, `cover_sheets`, `served_reports`, `assistant_disconnects`) and 6 retired
+  columns (`memo_changes.{by,tweak_id}`, `memos.{rounds,report_id,served_tweak_ids}`,
+  `store_config.limits_json`), and rewrote `memos_first_draft` (without `rounds`) and
+  `memo_changes_labels` (`about IS NULL OR about = 'format'`). Pre-migration snapshot below.
 - Native auth ledger: 001–010 (`010-safe-cleanup-json`, 2026-12-07 20:43Z: guards both
   `value::jsonb` casts in `milton_guard.cleanup_operation` with
   `pg_catalog.pg_input_is_valid(value, 'pg_catalog.jsonb')` so corrupt verification rows
   cannot poison cleanup). Additive and backward-compatible with `5129e34`; its
   pre-migration snapshot is below.
-- Owner files: `000-app-owner.sql` through `016-memo-evidence-roles.sql`, all applied (016 on
-  2026-11-12; rerun it after any rerun of 014). `005-app-roles.sql` is never rerun.
+- Owner files: `000-app-owner.sql` through `017-memo-roles.sql`, all applied (`017` on
+  2026-12-08 04:41Z, restating exact table and column grants on the 4 surviving memo
+  tables). `005-app-roles.sql`, `014-memos-roles.sql` and `016-memo-evidence-roles.sql`
+  name dropped tables and are never rerun.
 
 ## Snapshots to keep
 
@@ -177,6 +189,9 @@ store_config`, and tightens account/memo-deletion copy ahead of `0018`; no schem
 - `snap-purple-bird-b87bp9ou` (`before-010-safe-cleanup-json-pr233`, 2026-12-07
   20:43:13Z): the schema before native 010 (one function replaced, no data changed, so no
   code rollback needs it).
+- `snap-rapid-mountain-b878mygj` (`before-0018-drop-retired-writing-pr251`, 2026-12-08
+  04:40:37Z): the pre-`0018` schema with the 5 retired legacy tables (0 real-user rows) and
+  6 retired columns, and the restore point if ever rolling below `#249`.
 - `snap-fancy-hat-b8j5ls14` (pre-cutover, 2026-11-07): excluded from recovery; restoring it
   is Peter's decision ([migrations](migrations.md#database-recovery)).
 - Other manual pre-migration snapshots are kept until deleted; scheduled ones last 14 days.

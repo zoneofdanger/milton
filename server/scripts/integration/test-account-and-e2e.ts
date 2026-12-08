@@ -776,9 +776,8 @@ export const testAccountAndE2eStages: readonly IntegrationStage<ServerIntegratio
         );
         // Legacy writing an earlier version left (a cover sheet, a note from edits,
         // a served report, a receipt with rounds) is outside the report's gate: the
-        // release's owner preflight covers it. A run never reads it and adds only
-        // its receipts; the uncited note goes with the run's forget, as any forget
-        // removes uncited notes (docs/deletion.md).
+        // release's owner preflight covers it. A run never reads or touches it and
+        // adds only its receipts.
         await owner.query(
           `INSERT INTO cover_sheets(user_id,version,text,actor_json) VALUES ($1,1,'Fictional foreign line.','{"kind":"ai"}')`,
           [provisioned.userId],
@@ -797,14 +796,14 @@ export const testAccountAndE2eStages: readonly IntegrationStage<ServerIntegratio
         );
         assert.deepEqual(
           await check(),
-          { ...perRun, tweaks: -1 },
-          "legacy rows kept, none added",
+          perRun,
+          "legacy rows untouched, none added",
         );
         assert(
           !JSON.stringify(checkLines).includes("Fictional foreign line"),
           "legacy text is never read into the run",
         );
-        for (const table of ["cover_sheets", "served_reports"])
+        for (const table of ["cover_sheets", "tweaks", "served_reports"])
           await owner.query(`delete from ${table} where user_id=$1`, [
             provisioned.userId,
           ]);

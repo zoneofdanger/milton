@@ -5,13 +5,7 @@ import { sql } from "drizzle-orm";
 import type { StoreDatabase, StoreSession } from "./database";
 import { databaseFailure } from "./database";
 import { accountUnavailable, requireActiveAccount } from "./accounts";
-import {
-  coverSheetJson,
-  keepMemos,
-  MEDIA,
-  servesChanges,
-  type Medium,
-} from "./memos";
+import { keepMemos, MEDIA, servesChanges, type Medium } from "./memos";
 import { changeLine, servableRow } from "./changes";
 import { utf8Bytes } from "./limits";
 import { codeSpan, fenced } from "./literal";
@@ -58,8 +52,6 @@ export type TpsChange = {
   truncated: boolean;
   /** "format" for a Markdown-only spot; no other label. */
   about: "format" | null;
-  by: string | null;
-  tweak_id: string | null;
   draft_start: number | null;
   draft_end: number | null;
   final_start: number | null;
@@ -83,8 +75,7 @@ export const ASKED_LINE = 120;
 
 /** Every stored change row of memo `m`, in order. */
 const changeRowsJson = sql`(SELECT coalesce(json_agg(json_build_object('n',c.n,'before',c."before",'after',c."after",
-    'truncated',c.truncated,'about',c.about,'by',c.by,'tweak_id',c.tweak_id,
-    'draft_start',c.draft_start,
+    'truncated',c.truncated,'about',c.about,'draft_start',c.draft_start,
     'draft_end',c.draft_end,'final_start',c.final_start,'final_end',c.final_end)
     ORDER BY c.n),'[]'::json)
     FROM memo_changes c WHERE c.user_id=m.user_id AND c.memo_id=m.id)`;
@@ -225,14 +216,11 @@ export function tpsStore(db: StoreDatabase, userId: string) {
       };
     },
     /** TPS.md (docs/tps-page.md, "TPS.md"): every memo's final grouped by
-     * medium, newest first, with what the person asked and its tweaks, then
-     * the retired cover sheet and earlier notes, only when present. First
+     * medium, newest first, with what the person asked and its tweaks. First
      * drafts stay out. */
     async exportTps(): Promise<string> {
       const [row] = await db.query<{
         open: boolean;
-        cover: { text: string } | null;
-        notes: string[];
         memos: {
           medium: Medium;
           kind: string | null;
@@ -245,9 +233,6 @@ export function tpsStore(db: StoreDatabase, userId: string) {
           changes: TpsChange[];
         }[];
       }>(sql`SELECT EXISTS(SELECT 1 FROM users WHERE id=${userId} AND status='active') AS open,
-        ${coverSheetJson(userId)} AS cover,
-        (SELECT coalesce(json_agg(t.text ORDER BY t.created_at,t.id),'[]'::json)
-          FROM tweaks t WHERE t.user_id=${userId}) AS notes,
         (SELECT coalesce(json_agg(json_build_object('medium',m.medium,'kind',k.label,'summary',m.summary,
           'at',to_char(m.created_at AT TIME ZONE 'UTC','YYYY-MM-DD'),'final',m.final,'request',m.request,
           'first_draft_state',m.first_draft_state,'changes_state',m.changes_state,
@@ -281,13 +266,6 @@ export function tpsStore(db: StoreDatabase, userId: string) {
           );
         }
       }
-      if (row!.cover?.text.trim())
-        parts.push("## Cover sheet (no longer used)", fenced(row!.cover.text));
-      if (row!.notes.length)
-        parts.push(
-          "## Earlier notes from your edits (no longer used)",
-          fenced(row!.notes.map((note) => `- ${note}`).join("\n")),
-        );
       return parts.join("\n\n") + "\n";
     },
     /** Clears a memo's request, the person's own ask; its words stay. */
@@ -305,7 +283,6 @@ export function tpsStore(db: StoreDatabase, userId: string) {
     deleteAllMemos: () =>
       change(async (tx) => {
         const gone = await deleteMemos(tx, userId, "all");
-        await tx.query(sql`DELETE FROM tweaks WHERE user_id=${userId}`);
         await tx.query(sql`DELETE FROM memo_kinds WHERE user_id=${userId}`);
         return gone.length;
       }),

@@ -69,8 +69,7 @@ What each change does to memos and their tweaks is in [memos](memos.md) and
   there are too many to list). Its first draft and final load only when that memo is
   opened.
 - There is no cover sheet section, no list of tweaks across memos, no reword form, no
-  tweak score and no rounds; legacy cover sheets and notes are listed in TPS.md only
-  (milton-overlord, 2026-11-12).
+  tweak score and no rounds.
 - `/tps/memo/<id>` shows one memo in full: context; "You asked" with the request in
   full, a note that it is the person's own words or the AI's one-line note when they
   only agreed, shown only to them and never sent to an AI, and **Remove**; first draft
@@ -131,7 +130,7 @@ What each change does to memos and their tweaks is in [memos](memos.md) and
   CommonMark viewer: its summary, request, final and tweaks each go in their own
   `~~~text` fence longer than any run of tildes in that text, so none can close its
   fence and no heading, list, quote, link, emphasis, HTML or comment comes from it.
-  Every fenced text, the legacy cover sheet and notes included, has its line endings
+  Every fenced text has its line endings
   (`\r\n`, a lone `\r`) written as `\n`. The kind is a code span in the heading, its
   backtick run one longer than any in the kind and padded with one space each side, so
   only its own run closes it and nothing in it is read as Markdown, GitHub's autolinks
@@ -143,10 +142,8 @@ What each change does to memos and their tweaks is in [memos](memos.md) and
   says "Changes were not recorded for this memo."; an itemized memo with none says "No
   changes were listed."; a `too_large` memo says "Too many changes to list."; a memo
   without a kept first draft says nothing. First drafts are not in it.
-- Then, only when present: `## Cover sheet (no longer used)` with the current version,
-  and `## Earlier notes from your edits (no longer used)` with each legacy note's text,
-  no counts, each fenced. Older cover sheet versions and historical save receipts stay
-  stored until account deletion and are in neither view.
+- TPS.md includes no retired cover sheet or earlier AI-written notes. Historical save
+  receipts stay stored until account deletion and are in neither view.
 
 ## Connected AIs
 

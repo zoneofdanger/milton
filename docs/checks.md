@@ -124,9 +124,10 @@ checked-out commit itself, which would count no migration as new.
   reads trial lengths written as "30-day … trial", "free for 30 days", "first 30 days
   are free", "the 30 days" and "30 days free", and prices written as "$5.01"; a number
   filled in from `facts.ts` is not a claim.
-- The privacy check fails when the privacy page claims legacy data is never served or
-  drops its disclosure that an exact resend of a pre-release save returns that stored
-  receipt, marked as a past receipt ([saves](saves.md#receipts)).
+- The privacy check fails when the privacy page claims legacy data is never served
+  without limiting that claim to reports, drops its disclosure that an exact resend of a
+  pre-release save returns that stored receipt marked as a past receipt
+  ([saves](saves.md#receipts)), or drops its historical save-receipt retention notices.
 - The periods-and-limits check fails when a period or limit a page states (privacy,
   terms, setup, tools, research, the scoreboard and the key page) differs from the
   constant, schema, auth setting or migration SQL that enforces it, or when the privacy

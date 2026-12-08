@@ -68,8 +68,8 @@ const memoSettingsBack = (ctx: PageContext, done: keyof typeof MEMO_NOTICES) =>
   Response.redirect(`${ctx.config.appOrigin}/account/memos?done=${done}`, 303);
 
 /** Registers /account/delete, /account/memos (Keep memos switch), and
- * /account/memos/delete (confirm and delete every memo, its tweaks, every kind
- * and earlier notes from edits; a retired cover sheet stays, docs/deletion.md). */
+ * /account/memos/delete (confirm and delete every memo, its tweaks and every
+ * kind, docs/deletion.md). */
 export function registerAccountRoutes(app: BrowserRouter) {
   route(
     app,
@@ -95,12 +95,10 @@ export function registerAccountRoutes(app: BrowserRouter) {
               and their tweaks; it leaves out first drafts.
             </p>
             <p>
-              Your memos, their tweaks, anything kept from earlier versions of
-              Milton (a cover sheet and notes from your edits), save receipts
-              and usage counters are deleted. Your subscription ends
-              immediately, with no refund. Connected AIs lose access, and your
-              sign-in methods and browser sessions are removed after cleanup
-              finishes.
+              Your memos, their tweaks, save receipts and usage counters are
+              deleted. Your subscription ends immediately, with no refund.
+              Connected AIs lose access, and your sign-in methods and browser
+              sessions are removed after cleanup finishes.
             </p>
             <p>
               Milton keeps minimal one-way identity fingerprints to prevent
@@ -319,9 +317,7 @@ export function registerAccountRoutes(app: BrowserRouter) {
           "Delete all memos?",
           <>
             <p>
-              This deletes every memo with its tweaks, every kind and any
-              earlier notes from your edits. A cover sheet from an earlier
-              version of Milton stays until you delete your account. It cannot
+              This deletes every memo with its tweaks, and every kind. It cannot
               be undone. <a href="/download">Download TPS.md</a> first to keep
               your finals and their tweaks; it leaves out first drafts.
             </p>

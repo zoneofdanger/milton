@@ -469,8 +469,6 @@ const asStored = (rows: ReturnType<typeof changeRows>): StoredChange[] =>
     after: r.after,
     truncated: r.truncated,
     about: r.about,
-    by: null,
-    tweak_id: null,
     draft_start: r.draftStart,
     draft_end: r.draftEnd,
     final_start: r.finalStart,
@@ -505,8 +503,6 @@ const oracleOk = (c: StoredChange) => {
   const blank = (s: string) => /^[\s\u0085]*$/.test(s);
   return (
     c.about === null &&
-    c.by === null &&
-    c.tweak_id === null &&
     !c.truncated &&
     [c.draft_start, c.draft_end, c.final_start, c.final_end].every(
       (x) => x !== null,
@@ -935,14 +931,12 @@ test("the change query: scoped to the account, for at most three memos, at most 
     const ROW_FIELDS = [
       "after",
       "before",
-      "by",
       "draft_end",
       "draft_start",
       "final_end",
       "final_start",
       "n",
       "truncated",
-      "tweak_id",
       "about",
     ].sort();
     const ranking = statements.findIndex((x) => x.sql.includes("ts_rank"));
@@ -1067,8 +1061,6 @@ test("change blocks: rows picked first, second and last after every check, charg
     after,
     truncated: false,
     about: null,
-    by: null,
-    tweak_id: null,
     draft_start: 0,
     draft_end: before.length,
     final_start: 0,

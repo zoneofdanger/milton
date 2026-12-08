@@ -573,14 +573,11 @@ async function saveMemo(
     memo.first_draft !== undefined
       ? change(memo.first_draft, memo.final)
       : undefined;
-  // A replace deletes the old memo, its changes and any legacy note left
-  // with no citation, as forgetting does, then inserts the new one under the
-  // same id and creation time. No memo's words or changes are ever updated
-  // (docs/memos.md).
+  // A replace deletes the old memo and its changes, as forgetting does, then
+  // inserts the new one under the same id and creation time. No memo's words
+  // or changes are ever updated (docs/memos.md).
   if (target) await deleteMemos(tx, userId, [target.id]);
   const id = target?.id ?? randomUUID();
-  // rounds and report_id stay NULL and served_tweak_ids empty (their
-  // defaults): this release writes none of them (docs/memos.md).
   await tx.query(sql`INSERT INTO memos(user_id,id,kind_id,medium,summary,audience,purpose,mode,
       first_draft,first_draft_state,final,change,tier,client_json,request_id,
       request,changes_state,created_at)
@@ -591,7 +588,7 @@ async function saveMemo(
       ${memo.request ?? null},${evidence?.state ?? null},
       ${target ? sql`${target.at}::timestamptz` : sql`DEFAULT`})`);
   // Code's own list, the memo's tweaks: offsets, the cut sides and the
-  // format marker; the label, tweak and quote columns stay NULL.
+  // format marker (docs/memos.md).
   const rows = evidence?.rows ?? [];
   if (rows.length)
     await tx.query(sql`INSERT INTO memo_changes(user_id,memo_id,n,draft_start,draft_end,final_start,final_end,
@@ -636,8 +633,7 @@ async function saveMemo(
   });
 }
 
-/** A memo already on file, as a fresh outcome describes one: never its
- * retired rounds or tweaks, whatever an old row holds. */
+/** A memo already on file, as a fresh outcome describes one. */
 async function memoSummary(tx: StoreSession, userId: string, id: string) {
   const [row] = await tx.query<{
     tier: "own" | "steered" | "untouched";
@@ -662,8 +658,8 @@ async function memoSummary(tx: StoreSession, userId: string, id: string) {
   };
 }
 
-/** Deletes memos and, through the citations' cascade, what they taught; a
- * tweak left with no citation goes too. Shared with the TPS page. */
+/** Deletes memos and, by foreign-key cascade, their stored changes. Shared
+ * with the TPS page. */
 export async function deleteMemos(
   tx: StoreSession,
   userId: string,
@@ -674,9 +670,6 @@ export async function deleteMemos(
       ? sql`DELETE FROM memos WHERE user_id=${userId} RETURNING id`
       : sql`DELETE FROM memos WHERE user_id=${userId} AND id=ANY(${sql.param(ids)}::text[]) RETURNING id`,
   );
-  if (gone.length)
-    await tx.query(sql`DELETE FROM tweaks t WHERE t.user_id=${userId}
-      AND NOT EXISTS(SELECT 1 FROM tweak_citations c WHERE c.user_id=t.user_id AND c.tweak_id=t.id)`);
   return gone.map((m) => m.id).sort();
 }
 

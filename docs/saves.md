@@ -154,8 +154,8 @@ other, with `replaces` in the hashed input.
   drop the stored draft and its tweaks) tells it to resend with the same `first_draft`
   or `first_draft_missing`. Each `next` is in `mcp-outcomes.ts`.
 - **Applied** inside the savepoint: the old memo is deleted through `deleteMemos`, as a
-  forget deletes it (its changes and citations by cascade, legacy notes left with no
-  citation after it), then the new memo is inserted under the same id and the old
+  forget deletes it (its changes by cascade), then the new memo is inserted under the
+  same id and the old
   `created_at`, with its own change rows, as a normal save inserts them. No memo's words
   or change rows are updated: the MCP role can't (`016-memo-evidence-roles.sql`), and
   reports rely on it ([reports](reports.md#what-they-changed)). It needs no grant beyond
@@ -208,9 +208,8 @@ twice.
   match. One holder is the target; none, or two or more, make an ordinary save.
 - **The update** runs the replace path ([Replacing a final](#replacing-a-final)): the
   target is deleted and the save inserted under its id and creation time. Because the
-  old version is deleted, not updated, its change rows go with it, as does any legacy
-  note left without a citation, and the new row starts with the context-correction
-  time (`context_updated_at`) cleared and the retired columns at their defaults
+  old version is deleted, not updated, its change rows go with it, and the new row
+  starts with the context-correction time (`context_updated_at`) cleared
   ([memos](memos.md#legacy-data)). The target keeps its first draft, first-draft state
   and mode; the save's own `first_draft`,
   `first_draft_missing` and `mode`, and the changes worked out from them, are set

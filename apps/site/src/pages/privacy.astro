@@ -61,6 +61,13 @@ import SiteLayout from "../layouts/SiteLayout.astro";
     your email address and the message, including its verification or reset
     link.
   </p>
+  <p>
+    When you visit our sign-up page, Cloudflare Turnstile checks that you are a
+    person; Cloudflare receives your IP address and signals from your browser
+    for that check. Before sending a verification or reset email, the sign-in
+    service checks your email domain’s DNS records, sending DNS only the domain,
+    not your address.
+  </p>
 
   <h2>Who can see your memos</h2>
   <p>

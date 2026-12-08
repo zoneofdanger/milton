@@ -119,13 +119,12 @@ claimable accounts, and no copy that tells agents to route every complaint to Mi
       `design/milton-icon-1024.png` and `/apple-touch-icon.png` hold the printer mark on
       `#EEEAE1`.
 
-- [ ] #47 (ops, low, founder, doing) **Publish Milton to the MCP Registry.** Root
-      `server.json` for `com.meetmilton/milton` is prepared and tested. Uses apex DNS TXT
-      proof (`v=MCPv1; k=ed25519; p=...` at `meetmilton.com`) rather than HTTP
-      `/.well-known/mcp-registry-auth`, because apex `meetmilton.com` 308-redirects to
-      `www.meetmilton.com` and the MCP Registry HTTP verifier rejects redirects. Feeds
-      aggregators, not Claude. Founder: add the DNS TXT record at `meetmilton.com` and
-      run `mcp-publisher login dns` + `mcp-publisher publish`.
+- [x] #47 (ops, low, founder, done 2026-12-08) **Publish Milton to the MCP Registry.**
+      Published `com.meetmilton/milton@1.0.0` from root `server.json` on 2026-12-08 via
+      apex DNS TXT proof (`v=MCPv1; k=ed25519; p=...` at `meetmilton.com`, since apex
+      308-redirects to `www.meetmilton.com` and the MCP Registry HTTP verifier rejects
+      redirects). Verified `status: "active", isLatest: true` on
+      `registry.modelcontextprotocol.io`.
 
 - [ ] #49 (server, low, founder, blocked: #46, then first-save blocks seen once listed)
       **Split create_memo so ordinary saves aren't destructive.** Parked 2026-11-19 (Peter

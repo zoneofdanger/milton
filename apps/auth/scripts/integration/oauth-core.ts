@@ -667,6 +667,64 @@ export const oauthCoreStages: readonly IntegrationStage<AuthIntegrationContext>[
           ).rows[0].binding,
           "the rotated access token passes MCP's check",
         );
+        {
+          // Sliding approval: each new refresh token moves its approval's
+          // expiry to 30 days on. A refused refresh extends nothing.
+          const reference = String(rotatedClaims.miltonBinding);
+          const binding = async () =>
+            (
+              await p.owner.query(
+                "select expires_at::text expires,expires_at>now()+interval '29 days' as slid from milton_guard.authorization_binding where reference=$1",
+                [reference],
+              )
+            ).rows[0] as { expires: string; slid: boolean };
+          const setBinding = (set: string) =>
+            p.owner.query(
+              `update milton_guard.authorization_binding set ${set} where reference=$1`,
+              [reference],
+            );
+          const refreshStatus = async (refreshToken: string) =>
+            (
+              await service.handler(
+                new Request(ISSUER + "/oauth2/token", {
+                  method: "POST",
+                  headers: {
+                    "content-type": "application/x-www-form-urlencoded",
+                  },
+                  body: new URLSearchParams({
+                    grant_type: "refresh_token",
+                    refresh_token: refreshToken,
+                    resource: mcp,
+                    client_id: t3.client_id,
+                    client_secret: t3.client_secret,
+                  }),
+                }),
+                TEST_PEER,
+              )
+            ).status;
+          await setBinding("expires_at=now()+interval '1 day'");
+          const slid = await token(
+            {
+              grant_type: "refresh_token",
+              refresh_token: rotated.refresh_token!,
+              resource: mcp,
+            },
+            t3,
+          );
+          assert.equal((await binding()).slid, true, "a refresh slides");
+          for (const [set, why] of [
+            ["expires_at=now()-interval '1 second'", "an expired approval"],
+            [
+              "expires_at=now()+interval '1 day',state='revoked'",
+              "a revoked approval",
+            ],
+          ] as const) {
+            await setBinding(set);
+            const before = await binding();
+            assert.notEqual(await refreshStatus(slid.refresh_token!), 200);
+            assert.deepEqual(await binding(), before, why + " is not extended");
+          }
+        }
         const appGrant = await authorize(
           {
             client_id: client.AUTH_APP_CLIENT_ID,

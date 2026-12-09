@@ -89,7 +89,19 @@ export const migrationAndProvisioningStages: readonly IntegrationStage<AuthInteg
           from pg_proc p where p.oid='milton_guard.cleanup_operation(text,integer)'::regprocedure`,
             )
           ).rows[0];
-        let before009: unknown, before010: unknown;
+        // 011 replaces token_gate's body only: its owner, SECURITY DEFINER,
+        // search path, privileges and both triggers stay as 003 left them.
+        const tokenGate = async () =>
+          (
+            await p.owner.query(
+              `select p.proowner::regrole::text owner,p.prosecdef definer,p.proconfig config,p.proacl::text acl,
+          p.proacl is not null and not exists(select 1 from aclexplode(p.proacl) a where a.grantee=0) and not has_function_privilege('milton_auth_runtime',p.oid,'EXECUTE')
+           and not has_function_privilege('milton_app_runtime',p.oid,'EXECUTE') and not has_function_privilege('milton_mcp_runtime',p.oid,'EXECUTE') owner_only,
+          array(select t.tgrelid::regclass::text||':'||t.tgname from pg_trigger t where t.tgfoid=p.oid order by 1) triggers
+          from pg_proc p where p.oid='milton_guard.token_gate()'::regprocedure`,
+            )
+          ).rows[0];
+        let before009: unknown, before010: unknown, before011: unknown;
         // The rest over rows 001 left; this suite never needs 007.
         for (const n of AUTH_MIGRATIONS.filter(
           (n) => n !== "001-native" && n !== "007-connection-key-status",
@@ -97,6 +109,7 @@ export const migrationAndProvisioningStages: readonly IntegrationStage<AuthInteg
           if (n === "009-approvals-per-client") before009 = await consentGate();
           if (n === "010-safe-cleanup-json")
             before010 = await cleanupOperation();
+          if (n === "011-sliding-approval") before011 = await tokenGate();
           await p.owner.query(
             readFileSync(
               new URL(`../migrations/${n}.up.sql`, ctx.scriptsDir),
@@ -120,6 +133,18 @@ export const migrationAndProvisioningStages: readonly IntegrationStage<AuthInteg
           config: ["search_path=pg_catalog, pg_temp"],
           acl: (before010 as { acl: string }).acl,
           app_only: true,
+        });
+        assert.deepEqual(await tokenGate(), before011);
+        assert.deepEqual(before011, {
+          owner: "milton_auth_owner",
+          definer: true,
+          config: ["search_path=pg_catalog, pg_temp"],
+          acl: (before011 as { acl: string }).acl,
+          owner_only: true,
+          triggers: [
+            'milton_auth."oauthAccessToken":access_binding',
+            'milton_auth."oauthRefreshToken":refresh_binding',
+          ],
         });
         // Recovery005 retires only the pre-upgrade reset proof.
         for (const [id, n] of [

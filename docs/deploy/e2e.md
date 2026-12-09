@@ -42,6 +42,11 @@ and its file is `~/keys/milton.newcomer.env`. The daily check never uses it: nev
 `e2e.ts` or the job at it, and never run a hand test on `e2e@`, whose safety gate stops the
 check on any memo it did not write.
 
+`newcomer2@milton-test.invalid` (`~/keys/milton.newcomer2.env`), made the same way on
+2026-12-09 with Peter's go, holds that day's run from ChatGPT on the web over OAuth: four
+fictional memos from a bike repair shop. A first-setup test needs an account with no memos,
+so provision a fresh one for the next run; this one keeps its memos.
+
 ## The demo accounts
 
 `sam@milton-test.invalid` is a third fictional account, provisioned the same way (`--email`)

@@ -29,7 +29,7 @@ covers:
 The services and hosts are in [hosting](hosting.md); disconnecting and deleting an
 account are in [deletion](deletion.md); trials started at admission are in
 [billing](billing.md). Auth's own operations are in
-[apps/auth/README.md](../apps/auth/README.md); its 31-stage PostgreSQL 18 integration
+[apps/auth/README.md](../apps/auth/README.md); its 32-stage PostgreSQL 18 integration
 suite (`apps/auth/scripts/integration.ts`, with stage modules under
 `apps/auth/scripts/integration/`) runs unbundled under Node 26 `--experimental-strip-types`
 and supports `--list`, `--filter <substring>` (exit 1 on 0 matches), and redacted failure
@@ -196,6 +196,19 @@ The app never handles passwords or native cookies.
   `claims_parameter_supported` is false (the wrapper refuses `claims`), and the prompts
   are `login`, `consent` and `none` (native refuses `select_account`, and sends
   `create` to sign-in, which links to account creation).
+- A client metadata document client is a public client: it authenticates at the token
+  endpoint with `none` only, held to PKCE S256 and an exact redirect match (Peter,
+  2026-12-09). A document offers `none` when its `token_endpoint_auth_method` is `none`
+  or absent, or is exactly `private_key_jwt` with `token_endpoint_auth_methods_supported`
+  an array of strings holding `"none"`, as ChatGPT's default connection's document is.
+  Only that last kind is changed: auth's wrapper hands the plugin its document as
+  `none`, without its `jwks` or `jwks_uri`, so no key is stored or fetched. A document
+  offering only `private_key_jwt` is refused at authorize with JSON 400
+  `invalid_client`, before sign-in or consent and never sent to the client's redirect;
+  a secret method stays refused whatever the document lists. A stored document client
+  not marked `none`, or holding keys, is resolved as if new the next time it is used,
+  so it ends as `none` with no keys even while the plugin's cached copy of its document
+  is fresh. `client_assertion` stays refused, and the advertised methods are unchanged.
 - Public dynamic registration (`/oauth2/register`) treats a client that leaves out
   `application_type`, as MCP clients written before the 2026-07-28 revision do, as
   native when any of its redirects is `http` on `localhost`, `127.0.0.1` or `[::1]` or

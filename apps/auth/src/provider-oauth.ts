@@ -51,23 +51,128 @@ type Identity = {
   verifiedIdentities: { provider: "google" | "github"; subject: string }[];
 };
 
+// The plugin's own size limit for a document (MAX_RESPONSE_BYTES) and its
+// test for a JSON media type, both in @better-auth/cimd.
+const DOCUMENT_BYTES = 5120;
+const JSON_MEDIA = /^application\/(?:[-\w.]+\+)?json\s*(?:;|$)/i;
+
+// A document client authenticates at the token endpoint with `none` only
+// (docs/accounts.md). A document offers none when its
+// token_endpoint_auth_method is none or absent, or is exactly
+// "private_key_jwt" with token_endpoint_auth_methods_supported an array of
+// strings holding "none". Only that last kind is rewritten, to none without
+// its jwks or jwks_uri; every other document reaches the plugin unchanged, so
+// a secret method stays refused whatever it lists, and one offering only
+// private_key_jwt is refused at authorize.
+function offersNoneBesideKeys(
+  document: unknown,
+): document is Record<string, unknown> {
+  if (!document || typeof document !== "object") return false;
+  const method = (document as Record<string, unknown>)
+    .token_endpoint_auth_method;
+  const offered = (document as Record<string, unknown>)
+    .token_endpoint_auth_methods_supported;
+  return (
+    method === "private_key_jwt" &&
+    Array.isArray(offered) &&
+    offered.every((m) => typeof m === "string") &&
+    offered.includes("none")
+  );
+}
+
+// Reads a body as the plugin does, but at most one chunk past its limit, so
+// the plugin still refuses an over-size document; an abort (the plugin's
+// timeout) ends the read.
+async function readDocument(
+  body: ReadableStream<Uint8Array>,
+  signal?: AbortSignal | null,
+) {
+  const reader = body.getReader();
+  const chunks: Uint8Array[] = [];
+  let size = 0;
+  let abort = () => {};
+  const aborted = new Promise<never>((_, reject) => {
+    abort = () => reject(signal?.reason);
+  });
+  aborted.catch(() => {});
+  if (signal?.aborted) abort();
+  else signal?.addEventListener("abort", abort, { once: true });
+  try {
+    while (size <= DOCUMENT_BYTES) {
+      const { done, value } = await Promise.race([reader.read(), aborted]);
+      if (done) break;
+      chunks.push(value);
+      size += value.byteLength;
+    }
+  } finally {
+    signal?.removeEventListener("abort", abort);
+    reader.cancel().catch(() => {});
+  }
+  return new Uint8Array(Buffer.concat(chunks));
+}
+
 export function createClientDocuments(
   clientDocument: typeof fetchClientMetadataResource = fetchClientMetadataResource,
 ) {
+  // The document fetch, and only it: a redirected, non-200 or non-JSON
+  // response, or one declaring more than the limit, passes through untouched;
+  // a document that offers none beside private_key_jwt is served as a public
+  // client's, with no content-length; any other body passes as it came.
+  const offerNone: typeof fetchClientMetadataResource = async (input, init) => {
+    const response = await clientDocument(input, init);
+    const declared = Number.parseInt(
+      response.headers.get("content-length") ?? "",
+      10,
+    );
+    if (
+      response.redirected ||
+      response.status !== 200 ||
+      !JSON_MEDIA.test(response.headers.get("content-type") ?? "") ||
+      !response.body ||
+      declared > DOCUMENT_BYTES
+    )
+      return response;
+    const body = await readDocument(response.body, init?.signal);
+    const as = (text: BodyInit, headers: Headers) =>
+      new Response(text, {
+        status: 200,
+        statusText: response.statusText,
+        headers,
+      });
+    let document: unknown;
+    try {
+      document =
+        body.byteLength > DOCUMENT_BYTES
+          ? null
+          : JSON.parse(new TextDecoder().decode(body));
+    } catch {
+      document = null;
+    }
+    if (!offersNoneBesideKeys(document)) return as(body, response.headers);
+    const { jwks: _jwks, jwks_uri: _jwksUri, ...kept } = document;
+    const headers = new Headers(response.headers);
+    headers.delete("content-length");
+    return as(
+      JSON.stringify({ ...kept, token_endpoint_auth_method: "none" }),
+      headers,
+    );
+  };
   // Client metadata documents (an https client ID is its document's URL).
   // The resolver takes a fetch permit (its per-minute, per-origin and
   // concurrency budgets) before it checks the URL, so a client ID no
   // document could ever be fetched for is refused here first, with the
   // refusal the fetch would have given, and spends none of them.
   const documents = createCimdClientDiscovery({
-    fetchClientMetadataResource: clientDocument,
+    fetchClientMetadataResource: offerNone,
     originBoundFields: ["post_logout_redirect_uris"],
     metadataProfile: "mcp-2026-07-28",
     isMetadataDocumentUrlAllowed: metadataDocumentUrlAllowed,
   });
   const clientDocuments: typeof documents = {
     ...documents,
-    resolve: (ctx, clientId, existing) => {
+    // The plugin fetches a client's jwks_uri through this one, unchanged.
+    fetchClientMetadataResource: clientDocument,
+    resolve: async (ctx, clientId, existing) => {
       const refused =
         validateClientIdUrl(clientId) ??
         (metadataDocumentUrlAllowed(clientId)
@@ -78,7 +183,39 @@ export function createClientDocuments(
           error: "invalid_client",
           error_description: refused,
         });
-      return documents.resolve(ctx, clientId, existing);
+      // A stored row that is not a public client's (one stored before this
+      // rule, or by another process) is resolved as absent, so the document
+      // is applied to it again even while the plugin's cached copy is fresh.
+      const current =
+        existing?.tokenEndpointAuthMethod === "none" &&
+        !existing.jwks &&
+        !existing.jwksUri
+          ? existing
+          : null;
+      const client = await documents.resolve(ctx, clientId, current);
+      if (!client) return client;
+      if (client.tokenEndpointAuthMethod !== "none")
+        throw new APIError("BAD_REQUEST", {
+          error: "invalid_client",
+          error_description:
+            "the client metadata document offers no token endpoint authentication method this server supports (none)",
+        });
+      if (!client.jwks && !client.jwksUri) return client;
+      // The plugin's update skips the keys a public client's document lacks.
+      const cleared = await ctx.context.adapter.update<typeof client>({
+        model: "oauthClient",
+        where: [
+          { field: "clientId", value: clientId },
+          { field: "clientDiscoveryId", value: client.clientDiscoveryId! },
+        ],
+        update: { jwks: null, jwksUri: null },
+      });
+      if (!cleared)
+        throw new APIError("BAD_REQUEST", {
+          error: "invalid_client",
+          error_description: "client no longer exists",
+        });
+      return cleared;
     },
   };
   return clientDocuments;

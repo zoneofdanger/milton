@@ -105,6 +105,20 @@ The app never handles passwords or native cookies.
   maximum of 256 accommodates 128 astral characters; the endpoint hook enforces the
   128-code-point ceiling, and original and normalized expansion bounds are both checked
   before expensive hashing.
+- An email sign-up whose form carried a connection request (`oauth_query`), once native
+  accepts it, answers 303 to `/login/check-email?<the request>` in place of
+  `/verify?notice=done`: the ordinary sign-in page for that request, with a notice to
+  verify from the email and come back to this tab to sign in. The request travels
+  exactly as native signed it and the notice comes from the path, since the signature
+  covers every parameter. The notice is the same for every accepted sign-up, so it says
+  nothing about whether the address already had an account. The route checks the
+  request as consent does: with none it answers 303 to `/login`; a dead one (expired or
+  altered) gets the sign-in page without it, status 400, and the alert "This connection
+  request expired. Sign in here, then start the connection again from your AI." A sign-up with no request still lands on `/verify?notice=done`. On a sign-in or
+  sign-up page holding a request, "Forgot password?" and "Resend verification email"
+  open in a new tab (`rel="noopener"`), so this tab keeps it. A request lasts 10 minutes
+  (`codeExpiresIn`, also the authorization code's life; RFC 6749 section 4.1.2 advises at
+  most 10). Spec: [signup keeps connection](research/signup-keeps-connection-spec-2026-12-09.md).
 - Following the mailed verification link shows a page; the button verifies. The link
   (`/api/auth/verify-email?token=…`, its shape unchanged) only renders that page, the same
   for any token, carrying it in a hidden field: the token is not checked, spent or

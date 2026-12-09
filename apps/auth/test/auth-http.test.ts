@@ -810,6 +810,94 @@ test("a mailed verification link shows a page and changes nothing; only its same
   }
 });
 
+test("an email sign-up begun from an AI lands on sign-in for the same request, with a check-your-email notice", async () => {
+  const { verifyOAuthQueryParams } =
+    await import("@better-auth/oauth-provider");
+  // Native accepts every sign-up, as it does for a new or a known address.
+  const { sign, app, secret } = await consentFixture(async () =>
+    Response.json({ token: null, user: { id: "fictional" } }),
+  );
+  const origin = "https://auth.meetmilton.com";
+  const entries: [string, string][] = [
+    ["client_id", "fictional-assistant"],
+    ["redirect_uri", "https://assistant.example.invalid/callback"],
+    ["response_type", "code"],
+    ["scope", "openid milton:read milton:write"],
+    ["state", "fictional-state"],
+  ];
+  const request = await sign(entries);
+  const signUp = (fields: Record<string, string>) =>
+    app.request(origin + "/form/signup", {
+      method: "POST",
+      headers: {
+        origin,
+        "content-type": "application/x-www-form-urlencoded",
+      },
+      body: new URLSearchParams({
+        name: "Sam Rivera",
+        email: "sam@example.com",
+        password: "Fictional sign-up password",
+        ...fields,
+      }).toString(),
+    });
+  const notice =
+    "Check your email for a verification link. After you verify, come back to this tab and sign in to finish connecting your AI.";
+  const hidden = (html: string) =>
+    [...html.matchAll(/name="oauth_query" value="([^"]*)"/g)].map((m) =>
+      m[1]!.replaceAll("&amp;", "&"),
+    );
+  // With a request: the same parameters, on the check-email path.
+  const kept = await signUp({ oauth_query: request.toString() });
+  expect(kept.status).toBe(303);
+  const landing = new URL(kept.headers.get("location")!, origin);
+  expect(landing.pathname).toBe("/login/check-email");
+  expect([...landing.searchParams]).toEqual([...request]);
+  const page = await app.request(landing.href);
+  expect(page.status).toBe(200);
+  const html = await page.text();
+  expect(html).toContain("<title>Sign in · Milton</title>");
+  expect(html).toContain(`<p role="status" class="notice">${notice}</p>`);
+  // Every form on the page carries the request, and it still verifies.
+  const carried = hidden(html);
+  expect(carried).toHaveLength(3);
+  for (const query of carried)
+    expect(await verifyOAuthQueryParams(query, secret)).toBe(true);
+  // The mail links open beside the tab that holds the request.
+  expect(html).toContain(
+    '<a href="/forgot-password" target="_blank" rel="noopener">',
+  );
+  expect(html).toContain('<a href="/verify" target="_blank" rel="noopener">');
+  // Without one: as before.
+  const plain = await signUp({});
+  expect(plain.status).toBe(303);
+  expect(plain.headers.get("location")).toBe("/verify?notice=done");
+  const login = await (await app.request(origin + "/login")).text();
+  expect(login).toContain('<a href="/forgot-password">');
+  expect(login).toContain('<a href="/verify">');
+  // No request: sign-in. A dead or altered one: the expired alert, 400, no
+  // notice and nothing carried.
+  for (const query of ["", "?state=fictional-state"]) {
+    const r = await app.request(origin + "/login/check-email" + query);
+    expect(r.status).toBe(303);
+    expect(r.headers.get("location")).toBe("/login");
+  }
+  const expired = await sign(entries, {
+    exp: Math.floor(Date.now() / 1000) - 1,
+  });
+  const altered = new URLSearchParams(request);
+  altered.set("state", "fictional-other-state");
+  for (const query of [expired, altered]) {
+    const r = await app.request(origin + "/login/check-email?" + query);
+    expect(r.status).toBe(400);
+    const dead = await r.text();
+    expect(dead).toContain(
+      '<p role="alert" class="notice" id="refusal">This connection request expired. Sign in here, then start the connection again from your AI.</p>',
+    );
+    expect(dead).not.toContain(notice);
+    expect(hidden(dead)).toEqual(["", "", ""]);
+  }
+});
+
 test("native's sign-out pages render in Milton's page shell, keeping their status, cookies and confirmation form", async () => {
   const { createApp } = await import("../src/app.tsx");
   const { SECURITY_HEADERS } = await import("../src/http.ts");

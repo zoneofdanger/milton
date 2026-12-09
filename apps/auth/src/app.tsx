@@ -26,6 +26,7 @@ import {
   TURNSTILE_SCRIPT,
 } from "./http.ts";
 import {
+  EXPIRED_REQUEST_MESSAGES,
   FORM_REFUSED_MESSAGE,
   buildFormNativeRequest,
   classifyFormRefusal,
@@ -231,6 +232,10 @@ export function createApp(
     );
   const oauthQuery = (q: URLSearchParams) =>
     q.has("sig") && q.has("client_id") ? q.toString() : "";
+  // A connection request native signed and has not expired, checked as
+  // native's own hook checks a posted one.
+  const liveRequest = async (query: string) =>
+    verifyOAuthQueryParams(query, (await auth.provider.$context).secret);
   const notice = (value: string | undefined) =>
     value === "done"
       ? "Your request was accepted. Check your email, or sign in again to continue."
@@ -245,13 +250,10 @@ export function createApp(
     query: URLSearchParams,
     { alert, status, refused }: FormRefusal = {},
     email?: string,
+    shown = notice(c.req.query("notice")),
   ) =>
     c.html(
-      <Page
-        title="Sign in"
-        notice={alert ? undefined : notice(c.req.query("notice"))}
-        alert={alert}
-      >
+      <Page title="Sign in" notice={alert ? undefined : shown} alert={alert}>
         <SignIn query={oauthQuery(query)} email={email} refused={refused} />
       </Page>,
       status ?? 200,
@@ -313,6 +315,26 @@ export function createApp(
     );
   app.get("/login", (c) => signIn(c, new URL(c.req.url).searchParams));
   app.get("/signup", (c) => signUp(c, new URL(c.req.url).searchParams));
+  // Where an email sign-up that carried a connection request lands: the
+  // sign-in page for that same request. The notice comes from this path, as
+  // the signature covers every parameter of the query.
+  app.get("/login/check-email", async (c) => {
+    const query = new URL(c.req.url).searchParams;
+    const signed = oauthQuery(query);
+    if (!signed) return c.redirect("/login", 303);
+    if (!(await liveRequest(signed)))
+      return signIn(c, new URLSearchParams(), {
+        alert: EXPIRED_REQUEST_MESSAGES.signin,
+        status: 400,
+      });
+    return signIn(
+      c,
+      query,
+      {},
+      undefined,
+      "Check your email for a verification link. After you verify, come back to this tab and sign in to finish connecting your AI.",
+    );
+  });
   app.get("/verify", (c) =>
     c.html(
       <Page title="Verify your email" notice={notice(c.req.query("notice"))}>
@@ -480,7 +502,15 @@ export function createApp(
     const redirectHeaders = new Headers({ "cache-control": "no-store" });
     for (const cookie of response.headers.getSetCookie())
       redirectHeaders.append("set-cookie", cookie);
-    redirectHeaders.set("location", formSuccessDestination(parsed.action));
+    // A sign-up begun from an AI keeps its request: the person signs in here
+    // after verifying.
+    const request = parsed.fields.get("oauth_query");
+    redirectHeaders.set(
+      "location",
+      parsed.action === "signup" && request
+        ? "/login/check-email?" + new URLSearchParams(request).toString()
+        : formSuccessDestination(parsed.action),
+    );
     return new Response(null, { status: 303, headers: redirectHeaders });
   });
   app.onError((error, c) => {

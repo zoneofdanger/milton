@@ -36,7 +36,11 @@ export async function versionedAssets() {
 
 // The consent page on a real provider (its database refused), and a query
 // signed as native signs one when authorize sends the browser to /consent.
-export async function consentFixture() {
+// `handler`, when given, stands in for native; the pages keep the provider's
+// own secret.
+export async function consentFixture(
+  handler?: (request: Request) => Promise<Response>,
+) {
   const { rmSync } = await import("node:fs");
   const { createProvider } = await import("../src/provider.ts");
   const { createApp } = await import("../src/app.tsx");
@@ -49,10 +53,10 @@ export async function consentFixture() {
   };
   const pool = { on: () => pool, query: refused, connect: refused };
   const assets = await versionedAssets();
-  const app = createApp(
-    createProvider(config, { pool: pool as unknown as pg.Pool }),
-    assets,
-  );
+  const service = createProvider(config, {
+    pool: pool as unknown as pg.Pool,
+  });
+  const app = createApp(handler ? { ...service, handler } : service, assets);
   rmSync(assets, { recursive: true, force: true });
   const sign = async (
     entries: [string, string][],
@@ -79,5 +83,5 @@ export async function consentFixture() {
     app.request("https://auth.meetmilton.com/consent?" + query.toString(), {
       method,
     });
-  return { sign, page };
+  return { sign, page, app, secret: config.AUTH_SECRET };
 }

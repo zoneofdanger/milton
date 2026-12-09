@@ -56,6 +56,16 @@ export const FORM_MESSAGES = frozenNullRecord({
 export const FORM_REFUSED_MESSAGE =
   "This request could not be completed. Check your details or request a new link.";
 
+// A connection request past its signature or expiry, on the form it came with.
+// Not a FORM_MESSAGES entry: a shared one would tell a signed-in person on
+// consent to sign in (the spec in docs/research).
+export const EXPIRED_REQUEST_MESSAGES = frozenNullRecord({
+  signin:
+    "This connection request expired. Sign in here, then start the connection again from your AI.",
+  signup:
+    "This connection request expired. Create your account here, then start the connection again from your AI.",
+});
+
 const FORM_UNCERTAIN_MESSAGE =
   "Milton could not confirm the outcome. Try signing in or request a new link before repeating a security change.";
 

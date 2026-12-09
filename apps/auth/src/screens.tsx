@@ -229,8 +229,22 @@ export function SignIn({
         <a href={(signup ? "/login" : "/signup") + (query ? "?" + query : "")}>
           {signup ? "Already have an account? Sign in" : "Create an account"}
         </a>
-        <a href="/forgot-password">Forgot password?</a>
-        <a href="/verify">Resend verification email</a>
+        {/* With a connection request, these open beside this tab, which
+            keeps the request. */}
+        <a
+          href="/forgot-password"
+          target={query ? "_blank" : undefined}
+          rel={query ? "noopener" : undefined}
+        >
+          Forgot password?
+        </a>
+        <a
+          href="/verify"
+          target={query ? "_blank" : undefined}
+          rel={query ? "noopener" : undefined}
+        >
+          Resend verification email
+        </a>
       </nav>
     </>
   );

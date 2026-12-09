@@ -9,21 +9,54 @@ export const accountAndSocialStages: readonly IntegrationStage<AuthIntegrationCo
     {
       name: "signup-verify-signin",
       description:
-        "native signup; the mailed link's page changes nothing however often it is fetched, its same-origin POST verifies without login (dead, expired and used tokens land as before), and verified password signin",
+        "an AI's signed request survives the sign-up form, the check-email page, verification and the sign-in form to consent; the mailed link's page changes nothing however often it is fetched, its same-origin POST verifies without login (dead, expired and used tokens land as before), and verified password signin",
       run: async (ctx) => {
         const service = await ctx.ensureService();
         const { p, authPool, mail, call, drain, tokenOf, email, config } = ctx;
         const password = ctx.password;
-        assert.equal(
-          (
-            await call("/sign-up/email", {
-              email,
-              password,
-              name: "Fictional Person",
-            })
-          ).status,
-          200,
+        // The sign-up begins from an AI: authorize sends a signed-out person
+        // to sign-in with a signed request, and the sign-up form posts it.
+        const pages = await ctx.ensurePages();
+        const started = await ctx.documentAuthorize(
+          await ctx.documentClient("signup-keeps-connection"),
         );
+        const login = new URL(
+          started.r.headers.get("location") ??
+            ((await started.r.json()) as { url: string }).url,
+          AUTH_ORIGIN,
+        );
+        assert.equal(login.pathname, "/login");
+        const request = login.searchParams.toString();
+        const form = (action: string, fields: Record<string, string>) =>
+          pages.request(AUTH_ORIGIN + "/form/" + action, {
+            method: "POST",
+            headers: {
+              origin: AUTH_ORIGIN,
+              "content-type": "application/x-www-form-urlencoded",
+            },
+            body: new URLSearchParams(fields).toString(),
+          });
+        const carried = async (r: Response) =>
+          /name="oauth_query" value="([^"]*)"/
+            .exec(await r.text())?.[1]
+            ?.replaceAll("&amp;", "&");
+        const signedUp = await form("signup", {
+          name: "Fictional Person",
+          email,
+          password,
+          oauth_query: request,
+        });
+        await drain();
+        assert.equal(signedUp.status, 303);
+        const checkEmail = new URL(
+          signedUp.headers.get("location")!,
+          AUTH_ORIGIN,
+        );
+        assert.equal(checkEmail.pathname, "/login/check-email");
+        assert.equal(checkEmail.search, login.search);
+        const waiting = await pages.request(checkEmail.href);
+        assert.equal(waiting.status, 200);
+        assert.equal(await carried(waiting), request);
         assert.equal(mail.length, 1);
         assert.equal(ctx.cookie, "");
         assert.equal(
@@ -34,7 +67,6 @@ export const accountAndSocialStages: readonly IntegrationStage<AuthIntegrationCo
         // page and changes nothing, whoever fetches it and however often (a mail
         // scanner or previewer fetches every link); only the page's own POST
         // verifies, and lands where verification always has.
-        const pages = await ctx.ensurePages();
         const isVerified = async () =>
           (
             await authPool.query(
@@ -137,16 +169,32 @@ export const accountAndSocialStages: readonly IntegrationStage<AuthIntegrationCo
           status: 200,
           landing: AUTH_ORIGIN + "/security",
         });
-        assert.equal(
-          (
-            await call("/sign-in/email", {
-              email,
-              password: password.normalize("NFKC"),
-            })
-          ).status,
-          200,
-        );
+        // Back in the tab that began it, the same request signs in and
+        // reaches consent.
+        const signedIn = await form("signin", {
+          email,
+          password: password.normalize("NFKC"),
+          oauth_query: request,
+        });
+        assert.equal(signedIn.status, 200);
+        for (const update of signedIn.headers.getSetCookie()) {
+          const pair = update.split(";")[0]!;
+          ctx.cookies.set(
+            pair.slice(0, pair.indexOf("=")),
+            pair.slice(pair.indexOf("=") + 1),
+          );
+        }
+        ctx.cookie = [...ctx.cookies].map(([k, v]) => k + "=" + v).join("; ");
         assert(ctx.cookie.includes("__Secure-"));
+        const consent = new URL(
+          /<a href="([^"]*)">Continue<\/a>/
+            .exec(await signedIn.text())![1]!
+            .replaceAll("&amp;", "&"),
+        );
+        assert.equal(consent.pathname, "/consent");
+        const screen = await pages.request(consent.href);
+        assert.equal(screen.status, 200);
+        assert((await screen.text()).includes('action="/form/consent"'));
         const session = (await (await call("/get-session")).json()) as {
           user: { id: string };
           session: { id: string };

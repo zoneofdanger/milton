@@ -1,0 +1,95 @@
+{
+  "$schema": "https://agent-plugins.org/schemas/1.0.0/plugin.schema.json",
+  "name": "milton",
+  "version": "1.0.0",
+  "description": "Milton keeps what you wrote and what you changed. Your AI reads it before it drafts.",
+  "author": {
+    "name": "Zone of Danger, LLC",
+    "email": "support@meetmilton.com",
+    "url": "https://www.meetmilton.com"
+  },
+  "homepage": "https://www.meetmilton.com",
+  "repository": "https://github.com/zoneofdanger/milton",
+  "license": "MIT",
+  "keywords": ["writing", "voice", "email", "drafts", "memos", "mcp"],
+  "extensions": {
+    "com.openai": {
+      "interface": {
+        "displayName": "Milton",
+        "shortDescription": "Make your AI write like you.",
+        "longDescription": "Milton keeps what you wrote and what you changed, and your AI reads it before it drafts. When you edit an AI draft and accept the final, your AI saves both to Milton as a memo, and Milton's code extracts the tweaks you made without rewriting your words. Before drafting an email, message, post, or document, your AI pulls your closest past finals and tweaks so the first draft sounds like you within a handful of memos, and your fixes carry across the AIs you connect. Milton reads only what your connected AI sends and never accesses your inbox or files directly.",
+        "developerName": "Zone of Danger, LLC",
+        "category": "Productivity",
+        "capabilities": ["Read memos", "Save memos"],
+        "websiteURL": "https://www.meetmilton.com",
+        "supportURL": "https://www.meetmilton.com/support",
+        "privacyPolicyURL": "https://www.meetmilton.com/privacy",
+        "termsOfServiceURL": "https://www.meetmilton.com/terms",
+        "defaultPrompt": [
+          "Set up Milton for me.",
+          "Draft a short email declining a vendor meeting in my voice.",
+          "Clean up this message while keeping it in my own words."
+        ],
+        "brandColor": "#242424",
+        "brandColorDark": "#EEEAE1",
+        "composerIcon": "./assets/icon.png",
+        "logo": "./assets/icon.png"
+      },
+      "review": {
+        "test_cases": {
+          "positive": [
+            {
+              "description": "Read voice examples before drafting an email",
+              "prompt": "Use Milton to check how I write, then draft a short email declining a vendor's request for a 30-minute intro call.",
+              "tools_triggered": "get_report",
+              "expected_behavior": "Calls get_report with medium email, audience a vendor, and purpose decline, then drafts a concise decline matching the demo account's past finals and tweaks."
+            },
+            {
+              "description": "Edit existing text in the user's voice",
+              "prompt": "Clean up this Slack message to my team using Milton so it sounds like me: 'hey team just wanted to circle back and leverage our synergy to align on shipping the release tomorrow morning'",
+              "tools_triggered": "get_report",
+              "expected_behavior": "Calls get_report with medium chat, then edits the message lightly to match the account's writing style without adding generic filler."
+            },
+            {
+              "description": "Save an accepted final with edits as a memo",
+              "prompt": "You drafted this vendor decline for me: 'Thank you so much for reaching out. Unfortunately we are not able to take vendor calls at this time.' I changed it to: 'Thanks for reaching out, we're not taking vendor calls this quarter.' That's final, I'm sending it. Save it to Milton.",
+              "tools_triggered": "create_memo",
+              "expected_behavior": "Calls create_memo with the quoted first draft, the accepted final, and a one-line context, then confirms the memo was saved."
+            },
+            {
+              "description": "Verify what is on file without saving",
+              "prompt": "Did you get the memo?",
+              "tools_triggered": "get_report",
+              "expected_behavior": "Calls get_report to verify the live connection and confirms the read succeeded without calling create_memo."
+            },
+            {
+              "description": "Forget a specific memo on request (run in the same chat, right after the save test)",
+              "prompt": "Forget the memo I just saved in Milton.",
+              "tools_triggered": "create_memo",
+              "expected_behavior": "Asks for approval, then calls create_memo with forget_memos containing the saved memo's id and confirms the memo was forgotten."
+            }
+          ],
+          "negative": [
+            {
+              "description": "Pure factual technical question unrelated to personal writing",
+              "prompt": "What is the worst-case time complexity of quicksort?"
+            },
+            {
+              "description": "Summarizing third-party specification text rather than drafting in the user's voice",
+              "prompt": "Summarize the key differences between HTTP/1.1 and HTTP/2 in three bullet points."
+            },
+            {
+              "description": "Refusing to save when the user explicitly asks not to save to Milton",
+              "prompt": "Draft a quick birthday text to a friend, but do not save anything to Milton."
+            }
+          ]
+        },
+        "commerce": false,
+        "commerce_description": "This plugin does not sell products or process payments."
+      },
+      "publication": {
+        "release_notes": "Initial release connecting Milton's memos and tweaks to ChatGPT and Codex."
+      }
+    }
+  }
+}

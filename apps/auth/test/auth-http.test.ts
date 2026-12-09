@@ -827,10 +827,10 @@ test("a mailed verification link shows a page and changes nothing; only its same
     expect(dead.headers.get("set-cookie")).toBeNull();
     const html = await dead.text();
     expect(html).toContain(
-      "<title>Verification link didn&#39;t work · Milton</title>",
+      "<title>Verification link didn’t work · Milton</title>",
     );
     expect(html).toContain(
-      "This link didn&#39;t work. It may have expired. Send a new one, or sign in if you already verified.",
+      "This link didn’t work. It may have expired. Send a new one, or sign in if you already verified.",
     );
     expect(html).toContain('<a href="/verify">Resend verification email</a>');
     expect(html).toContain(

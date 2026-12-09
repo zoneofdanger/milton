@@ -139,7 +139,7 @@ export const accountAndSocialStages: readonly IntegrationStage<AuthIntegrationCo
         // A garbage or expired token gets the didn't-work page.
         const failed = {
           status: 400,
-          page: "Verification link didn&#39;t work",
+          page: "Verification link didn’t work",
         };
         assert.deepEqual(await confirm("fictional-garbage"), failed);
         assert.deepEqual(

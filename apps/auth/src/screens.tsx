@@ -334,7 +334,7 @@ export function VerificationFailed() {
   return (
     <>
       <p role="alert" class="notice">
-        This link didn't work. It may have expired. Send a new one, or sign in
+        This link didn’t work. It may have expired. Send a new one, or sign in
         if you already verified.
       </p>
       <p>

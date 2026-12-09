@@ -131,7 +131,7 @@ The app never handles passwords or native cookies.
   "Email verified" page: "Your email is verified. Connecting an AI? Go back to the tab
   where you created your account and sign in there.", and a plain "Sign in to Milton"
   link to the app's `/login`. With an `error` (`INVALID_TOKEN`, `TOKEN_EXPIRED` or
-  `USER_NOT_FOUND`) it is the "Verification link didn't work" page, status 400, linking
+  `USER_NOT_FOUND`) it is the "Verification link didn’t work" page, status 400, linking
   to `/verify` and the app's sign-in. Only native's success shows "Email verified"; no
   address shows it otherwise. A press refused for rate (429) or with an uncertain outcome
   (503) gets the try-again page, its "Try again" leading to `/verify`. None signs in.

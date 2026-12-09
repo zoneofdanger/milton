@@ -517,7 +517,7 @@ export function createApp(
       if (parsed.action === "verify-email" && destination)
         return new URL(destination, AUTH_ORIGIN).searchParams.has("error")
           ? c.html(
-              <Page title="Verification link didn't work">
+              <Page title="Verification link didn’t work">
                 <VerificationFailed />
               </Page>,
               400,

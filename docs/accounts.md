@@ -241,10 +241,10 @@ The app never handles passwords or native cookies.
   sends the code to, read from the signed `redirect_uri` (Peter, 2026-12-09). The
   address is where the code goes, not proof of who runs the AI: one host such as
   `chatgpt.com` serves many clients, and nothing on the screen names who runs the AI.
-  The address is what the URL parser returns, never the raw string: the hostname
-  (lowercase, and punycode for a non-ASCII name, so a look-alike shows as `xn--…`), the
-  port when it is not the scheme's default, and the full path, which wraps and is never
-  shortened. User info, query and fragment are never shown. Both the client ID and the
+  The address is what the URL parser returns, never the raw string: the hostname (for
+  http and https, lowercase, and punycode for a non-ASCII name, so a look-alike shows as
+  `xn--…`; an app's own scheme keeps its host as written), the port when it is not the
+  scheme's default, and the full path, which wraps and is never shortened. User info, query and fragment are never shown. Both the client ID and the
   address sit in `<bdi>`. A signed request with no `redirect_uri`, two, one the parser
   cannot read, or any other kind of address (`http://example.com/cb`) gets the same 400
   and restart line, with no form and no client. Native refuses a missing or unregistered

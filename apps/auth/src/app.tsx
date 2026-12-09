@@ -1,6 +1,7 @@
 /** @jsxImportSource hono/jsx */
 import { Hono, type Context } from "hono";
 import { raw } from "hono/html";
+import type { ContentfulStatusCode } from "hono/utils/http-status";
 import type { HttpBindings } from "@hono/node-server";
 import { getConnInfo } from "@hono/node-server/conninfo";
 import { staticAssets } from "@milton/theme/assets";
@@ -41,9 +42,25 @@ import {
   Consent,
   ConsentRestart,
   Security,
+  SignOutConfirm,
+  SignedOut,
+  SignOutError,
   type MethodSummary,
   type SessionSummary,
 } from "./screens.tsx";
+
+const END_SESSION_PATHS = [
+  "/api/auth/oauth2/end-session",
+  "/api/auth/oauth2/end-session/confirm",
+];
+/** The entities native's escapeHtml writes, and the characters they stand for. */
+const HTML_ENTITIES: Record<string, string> = {
+  amp: "&",
+  lt: "<",
+  gt: ">",
+  quot: '"',
+  "#39": "'",
+};
 
 export function createApp(
   auth: AuthService,
@@ -116,6 +133,43 @@ export function createApp(
       { "set-cookie": response.headers.getSetCookie() },
     );
   };
+  // Native's RP-logout pages (confirm, signed out, error) in Milton's shell,
+  // keeping native's status, cookies and confirmation form. Only their text
+  // is read, decoded once from native's escaping and escaped again by JSX; a
+  // page of any other shape is left as native wrote it.
+  const signOutPage = async (c: Context, response: Response) => {
+    const html = await response.clone().text();
+    const text = (state: string) => {
+      const found = new RegExp(
+        `<p data-oidc-logout-state="${state}">([^<]*)</p>`,
+      ).exec(html)?.[1];
+      return found?.replace(
+        /&(amp|lt|gt|quot|#39);/g,
+        (_, name: string) => HTML_ENTITIES[name]!,
+      );
+    };
+    const signedOut = text("logged-out");
+    const error = text("error");
+    const page = html.includes("data-oidc-logout-confirmation") ? (
+      <Page title="Sign out">
+        <SignOutConfirm
+          action={`${AUTH_ORIGIN}/api/auth/oauth2/end-session/confirm`}
+        />
+      </Page>
+    ) : signedOut !== undefined ? (
+      <Page title="Signed out">
+        <SignedOut message={signedOut} />
+      </Page>
+    ) : error !== undefined ? (
+      <Page title="Sign-out error">
+        <SignOutError message={error} />
+      </Page>
+    ) : undefined;
+    if (!page) return undefined;
+    return c.html(page, response.status as ContentfulStatusCode, {
+      "set-cookie": response.headers.getSetCookie(),
+    });
+  };
   // The mailed verification link opens a page and changes nothing: mail
   // scanners and link previews fetch every link in a message, so the token is
   // neither checked nor logged here, and only the page's own POST (below)
@@ -149,6 +203,11 @@ export function createApp(
       destination
     )
       return navigate(c, response, destination);
+    if (
+      END_SESSION_PATHS.includes(c.req.path) &&
+      response.headers.get("content-type")?.startsWith("text/html")
+    )
+      return (await signOutPage(c, response)) ?? response;
     return response;
   });
   // RFC 8414 §3.1: an issuer with a path also has its metadata where the

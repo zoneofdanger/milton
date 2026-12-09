@@ -58,6 +58,12 @@ The app never handles passwords or native cookies.
   referrers (origin only, no paths, queries or proofs, suppressed on HTTPS downgrade), so
   same-origin form POSTs keep Origin while missing, null or foreign Origins stay refused.
   Responses keep their security headers and native cookies.
+- Native's `/oauth2/end-session` browser pages (sign-out confirmation, signed out and
+  error) render in Milton's page shell with native's status, cookies and confirmation
+  form (`data-oidc-logout-confirmation`, POST to `/oauth2/end-session/confirm`,
+  `action=confirm`). Only native's text is carried over, decoded once and escaped again;
+  JSON, redirects and HTML of any other shape stay as native wrote them, and
+  `auth.handler` itself still returns native's own pages.
 - Auth's wrapper guards read each POST body by its lowercased media type, and native is
   sent only that type with the body re-serialised from what the guards parsed, so no
   later decode finds a field the guards missed. A POST that is not exactly

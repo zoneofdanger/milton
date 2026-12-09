@@ -530,8 +530,13 @@ export function createApp(
       return navigate(c, response, data.url);
     if (!response.ok) {
       // A request live at the check above can expire on the way to native,
-      // whose hook then refuses it: the same page, whatever was spent.
-      if (carriesRequest && data.error === "invalid_signature")
+      // whose hook then refuses it with a 400: the same page, whatever was
+      // spent. Any other status keeps its own handling (a 5xx is uncertain).
+      if (
+        carriesRequest &&
+        response.status === 400 &&
+        data.error === "invalid_signature"
+      )
         return expiredRequest();
       const outcome = classifyFormRefusal(
         parsed.action,

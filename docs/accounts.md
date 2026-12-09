@@ -146,7 +146,7 @@ The app never handles passwords or native cookies.
   again from your AI." Consent (Allow or Deny) posted with a dead request shows the
   restart page its GET shows (400). Signing in on that page leaves a session, so the
   AI's next attempt goes straight to consent. A request live at that check can expire
-  before native's own hook reads it; native's `invalid_signature` then gets the same
+  before native's own hook reads it; native's 400 `invalid_signature` then gets the same
   page, whatever was spent on the way. No `FORM_MESSAGES` entry covers
   `invalid_signature`: a shared one would tell a signed-in person on consent to sign in.
 - The security page's Sign out answers with the sign-in page and "You’re signed out.";

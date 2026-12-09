@@ -1082,6 +1082,27 @@ test("a request that expires on the way to native gets the same expired page", a
   expect(consent).toContain(
     "<p>Expired or interrupted request? Start the connection again from your AI.</p>",
   );
+  // Only native's 400 is that refusal: a 5xx with the same body stays an
+  // uncertain outcome.
+  const uncertain = await consentFixture(async () =>
+    Response.json({ error: "invalid_signature" }, { status: 503 }),
+  );
+  const r = await uncertain.app.request(origin + "/form/signin", {
+    method: "POST",
+    headers: { origin, "content-type": "application/x-www-form-urlencoded" },
+    body: new URLSearchParams({
+      oauth_query: (
+        await uncertain.sign([
+          ["client_id", "fictional-assistant"],
+          ["redirect_uri", "https://assistant.example.invalid/callback"],
+        ])
+      ).toString(),
+      email: "sam@example.com",
+      password: "Fictional sign-in password",
+    }).toString(),
+  });
+  expect(r.status).toBe(503);
+  expect(await r.text()).not.toContain("This connection request expired.");
 });
 
 test("sign out and a new password answer with sign-in and their own notices, which no address shows", async () => {

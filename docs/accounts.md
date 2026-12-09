@@ -206,9 +206,14 @@ The app never handles passwords or native cookies.
   offering only `private_key_jwt` is refused at authorize with JSON 400
   `invalid_client`, before sign-in or consent and never sent to the client's redirect;
   a secret method stays refused whatever the document lists. A stored document client
-  not marked `none`, or holding keys, is resolved as if new the next time it is used,
-  so it ends as `none` with no keys even while the plugin's cached copy of its document
-  is fresh. `client_assertion` stays refused, and the advertised methods are unchanged.
+  not marked `none`, or holding keys, is resolved as if new the next time it is used;
+  when the document it resolves offers `none`, it ends as `none` with no keys, even
+  while the plugin's cached copy of its document is fresh, unless another process
+  stores a different method for it first, which refuses that authorization. The plugin
+  stores a document offering only `private_key_jwt` before auth refuses it, so that row
+  keeps `private_key_jwt` and the document's `jwks` or `jwks_uri`, and every authorize
+  that resolves it is refused; a document with a secret method is refused before it is
+  stored. `client_assertion` stays refused, and the advertised methods are unchanged.
 - Public dynamic registration (`/oauth2/register`) treats a client that leaves out
   `application_type`, as MCP clients written before the 2026-07-28 revision do, as
   native when any of its redirects is `http` on `localhost`, `127.0.0.1` or `[::1]` or

@@ -459,29 +459,30 @@ export function createApp(
     // it, so a dead one (expired or altered) spends nothing: no rate count, no
     // Turnstile token, no password check. Its form comes back without it.
     const request = parsed.fields.get("oauth_query");
-    if (
-      request &&
-      ["signin", "signup", "social", "consent"].includes(parsed.action) &&
-      !(await liveRequest(request))
-    ) {
-      if (parsed.action === "consent") return consentRestart(c);
-      if (parsed.action === "signup")
-        return signUp(
-          c,
-          new URLSearchParams(),
-          { alert: EXPIRED_REQUEST_MESSAGES.signup, status: 400 },
-          {
-            name: parsed.fields.get("name") ?? undefined,
-            email: parsed.fields.get("email") ?? undefined,
-          },
-        );
-      return signIn(
-        c,
-        new URLSearchParams(),
-        { alert: EXPIRED_REQUEST_MESSAGES.signin, status: 400 },
-        parsed.fields.get("email") ?? undefined,
-      );
-    }
+    const carriesRequest =
+      !!request &&
+      ["signin", "signup", "social", "consent"].includes(parsed.action);
+    const expiredRequest = () =>
+      parsed.action === "consent"
+        ? consentRestart(c)
+        : parsed.action === "signup"
+          ? signUp(
+              c,
+              new URLSearchParams(),
+              { alert: EXPIRED_REQUEST_MESSAGES.signup, status: 400 },
+              {
+                name: parsed.fields.get("name") ?? undefined,
+                email: parsed.fields.get("email") ?? undefined,
+              },
+            )
+          : signIn(
+              c,
+              new URLSearchParams(),
+              { alert: EXPIRED_REQUEST_MESSAGES.signin, status: 400 },
+              parsed.fields.get("email") ?? undefined,
+            );
+    if (carriesRequest && !(await liveRequest(request)))
+      return expiredRequest();
     if (parsed.action === "revoke") {
       const s = await current(c);
       if (
@@ -532,6 +533,10 @@ export function createApp(
     if (response.ok && typeof data.url === "string")
       return navigate(c, response, data.url);
     if (!response.ok) {
+      // A request live at the check above can expire on the way to native,
+      // whose hook then refuses it: the same page, whatever was spent.
+      if (carriesRequest && data.error === "invalid_signature")
+        return expiredRequest();
       const outcome = classifyFormRefusal(
         parsed.action,
         response.status,

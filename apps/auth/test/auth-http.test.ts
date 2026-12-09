@@ -1026,6 +1026,64 @@ test("a form posted with a dead connection request comes back without it, and na
   expect(asked).toHaveLength(0);
 });
 
+test("a request that expires on the way to native gets the same expired page", async () => {
+  // Live at the app's check; native's own hook then finds it dead.
+  const { sign, app } = await consentFixture(async () =>
+    Response.json({ error: "invalid_signature" }, { status: 400 }),
+  );
+  const origin = "https://auth.meetmilton.com";
+  const live = (
+    await sign([
+      ["client_id", "fictional-assistant"],
+      ["redirect_uri", "https://assistant.example.invalid/callback"],
+      ["scope", "openid milton:read"],
+      ["state", "fictional-state"],
+    ])
+  ).toString();
+  const post = async (action: string, fields: Record<string, string>) => {
+    const r = await app.request(origin + "/form/" + action, {
+      method: "POST",
+      headers: {
+        origin,
+        "content-type": "application/x-www-form-urlencoded",
+      },
+      body: new URLSearchParams({ oauth_query: live, ...fields }).toString(),
+    });
+    return [r.status, await r.text()] as const;
+  };
+  const [signInStatus, signIn] = await post("signin", {
+    email: "sam@example.com",
+    password: "Fictional sign-in password",
+  });
+  expect(signInStatus).toBe(400);
+  expect(signIn).toContain(
+    "This connection request expired. Sign in here, then start the connection again from your AI.",
+  );
+  expect(signIn).not.toContain("fictional-state");
+  const [signUpStatus, signUp] = await post("signup", {
+    name: "Sam Rivera",
+    email: "sam@example.com",
+    password: "Fictional sign-up password",
+  });
+  expect(signUpStatus).toBe(400);
+  expect(signUp).toContain(
+    "This connection request expired. Create your account here, then start the connection again from your AI.",
+  );
+  expect(signUp).not.toContain("fictional-state");
+  const [socialStatus, social] = await post("social", { provider: "github" });
+  expect(socialStatus).toBe(400);
+  expect(social).toContain("<title>Sign in · Milton</title>");
+  expect(social).not.toContain("fictional-state");
+  const [consentStatus, consent] = await post("consent", {
+    accept: "true",
+    scope: "openid milton:read",
+  });
+  expect(consentStatus).toBe(400);
+  expect(consent).toContain(
+    "<p>Expired or interrupted request? Start the connection again from your AI.</p>",
+  );
+});
+
 test("sign out and a new password land on sign-in with their own notices", async () => {
   const { app } = await consentFixture(async () =>
     Response.json({ status: true }),

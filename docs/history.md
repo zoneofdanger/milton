@@ -23,6 +23,53 @@ Earlier records are in git history: the last runbook holding them is at commit 4
 (`git show 492b96a:server/deploy/README.md`), and the runbook's later versions are in
 `git log -p server/deploy/README.md` until 2026-11-10, when this file began.
 
+## 2026-12-09: Refresh tokens for every MCP sign-in, sliding approvals (`milton-auth-refresh-b9f9aa1`, native 011)
+
+- **#256 (`b9f9aa1`), auth only, with Peter's go in T3 Code on 2026-12-08 ("Go but include
+  sliding approval"; "There is no Milton-duo, you own everything").** It fixes T3 Code's
+  hourly disconnects. Auth adds `offline_access` to every MCP authorize, and to a refresh
+  that names its scope, so each AI gets and keeps a refresh token. Native `011` slides an
+  approval's 30 days on each new refresh token. One identity-free `auth_token_family_retired`
+  line is logged per retiring request. The protected-resource metadata and the 401
+  challenge are unchanged and still omit `offline_access`. No server, MCP tool, setting or
+  secret changed, and no site file.
+- **Database step:**
+  - Manual Neon snapshot `snap-old-waterfall-b89urmfr`
+    (`before-011-sliding-approval-pr256`, 2026-12-09 05:01:20Z), plus a private
+    `pg_dump --schema-only` checkpoint of `milton_guard` and `milton_credential`.
+  - `011-sliding-approval` was applied at 05:02:13–05:02:19Z via
+    `node --experimental-strip-types apps/auth/scripts/migrate.ts up --apply` under
+    `milton-auth-owner-url:1` (`session_user=milton_auth_delegate`,
+    `current_user=milton_auth_owner`).
+  - Verified afterwards: the ledger has 11 entries with head `011-sliding-approval`.
+    `token_gate` has owner `milton_auth_owner`, `prosecdef=true`,
+    `search_path=pg_catalog, pg_temp`, the slide in its body, and no PUBLIC execute.
+    Triggers `refresh_binding` and `access_binding` are unchanged.
+- **Order:** migration first, then auth.
+  - Auth image `sha256:075073d4209198a19139c14d7da4682b79e7e80522a5438ec78502c8133179ab`
+    (amd64 `sha256:f2ebbbc7…`; Node v26.14.0, user `node`), built from a clean checkout of
+    `b9f9aa1d`.
+  - `milton-auth-refresh-b9f9aa1` was deployed with no traffic, with the same settings,
+    `milton-auth-env` volumes, service account and limits as `turnstile`. Traffic moved
+    at 05:03:21Z.
+  - `milton-auth-mail` was updated at 05:03:28Z and `milton-auth-maint` at 05:03:31Z.
+  - Manual E2E run `milton-e2e-daily-5t2p8` (05:03:57Z–05:04:08Z) passed.
+- **Live:**
+  - Auth: `/api/auth/ok`, `/login`, `/signup`, `/forgot-password` and
+    `/reset-password?token=x` 200; `/reset-password` without a token 400; UserInfo 401 on
+    a junk token.
+  - App: `/health` and `/` 200.
+  - MCP: `/health` 200; unauthenticated `POST /mcp` 401 with the unchanged
+    `scope="milton:read milton:write"` challenge, and the metadata's `scopes_supported` is
+    unchanged.
+  - Admit: unauthenticated POST 403.
+- **Gate** at 05:14:01Z: clean, exit 0 with no alert open or opened since 05:03:00Z. No
+  log line at ERROR or above and no 5xx from any service or job since 05:03:00Z; no request
+  reached an older auth revision after 05:04:00Z; no `auth_token_family_retired` line yet.
+- **Rollback:** `milton-auth-turnstile-0ad7def`, service and both jobs together, with no
+  schema step ([serving](deploy/serving.md)).
+- **Not yet observed:** T3 Code's silent refresh about 55 minutes after Peter reconnects.
+
 ## 2026-12-08: Enable Cloudflare Turnstile on `/signup` (`milton-auth-turnstile-0ad7def`, `milton-auth-env` v3)
 
 - **Auth config release + same-release `/privacy` update (Peter's "both" go on 2026-12-08 PST in T3 Code; approved Turnstile privacy copy from 2026-11-09):**

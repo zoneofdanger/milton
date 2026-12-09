@@ -23,6 +23,40 @@ Earlier records are in git history: the last runbook holding them is at commit 4
 (`git show 492b96a:server/deploy/README.md`), and the runbook's later versions are in
 `git log -p server/deploy/README.md` until 2026-11-10, when this file began.
 
+## 2026-12-09: Style OAuth end-session logout pages (`milton-auth-logout-f542bed`, PR #259)
+
+- **#259 (`f542bedd`), auth only, with Peter's "go" in T3 Code on 2026-12-09 PST.** Wraps
+  Better Auth's `/api/auth/oauth2/end-session` and `/api/auth/oauth2/end-session/confirm`
+  HTML pages (sign-out confirmation, signed out, sign-out error) in Milton's `<Page>` shell
+  while keeping native's status, `Set-Cookie` headers, security headers, and confirm form.
+  No schema change, no server/MCP/site/secret change.
+- **Deploy:**
+  - Auth image `sha256:daadc11295fcce1e6e73be2b929215973f1c73f9ef6883217b8283a66f865a81`
+    (amd64 `sha256:727c35d6…`; Node v26.14.0, user `node`), tagged
+    `runtime:auth-logout-f542bed`, built from `f542bedd`.
+  - Staged `milton-auth-logout-f542bed` with `--no-traffic` preserving `AUTH_ADMISSION_URL`,
+    `milton-auth-key:1`, and `milton-auth-env:3`; moved 100% traffic at `17:21:58Z`.
+  - Updated `milton-auth-mail` and `milton-auth-maint` to the same image digest in the same
+    step.
+  - Manual runs passed: `milton-e2e-daily-2tptr`, `probe-forms.ts` (`PASS: form post
+reached the sign-in check (403)`), and `milton-auth-mail-m4tzl`.
+- **Live checks:**
+  - Auth: `/health`, `/api/auth/ok`, `/login`, `/signup`, `/forgot-password` 200;
+    `/reset-password` (no token) 400; UserInfo (junk token) 401; browser
+    `/api/auth/oauth2/end-session?client_id=https://documents.example.invalid/unknown.json`
+    400 (`cache-control: no-store`, `<title>Sign-out error · Milton</title>`, `auth.css`,
+    `data-oidc-logout-state="error"`).
+  - App: `/health` and `/` 200. MCP: `/health` 200, unauthenticated `POST /mcp` 401.
+    Admit: unauthenticated POST 403.
+- **Gate** at `17:33:23Z`: clean, exit 0 with 0 alerts open or opened since `17:21:58Z`, 0
+  `ERROR`+ logs or 5xx across Cloud Run services/jobs, and 0 requests on older auth
+  revisions after `17:22:30Z`.
+- **Rollback:** `milton-auth-refresh-b9f9aa1`, service and both jobs together, with no
+  schema step ([serving](deploy/serving.md)).
+- **Not yet observed:** Live browser click through Sign out confirmation → Signed out
+  return on `auth.meetmilton.com` (error state verified live; confirmation verified by unit
+  tests, Postgres integration CI, and headless render).
+
 ## 2026-12-09: Refresh tokens for every MCP sign-in, sliding approvals (`milton-auth-refresh-b9f9aa1`, native 011)
 
 - **#256 (`b9f9aa1`), auth only, with Peter's go in T3 Code on 2026-12-08 ("Go but include

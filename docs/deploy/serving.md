@@ -10,8 +10,8 @@ covers:
 
 Rewritten in place by the session running each release, never appended to; the
 release's record goes in [history](../history.md). How to release and roll back:
-[releases](releases.md). As of 2026-12-09 05:03Z (after #256, refresh tokens for every MCP
-sign-in and sliding approvals, on `milton-auth-refresh-b9f9aa1` with native `011`).
+[releases](releases.md). As of 2026-12-09 17:21Z (after #259, styled OAuth end-session
+logout pages, on `milton-auth-logout-f542bed`).
 
 ## Services
 
@@ -89,14 +89,18 @@ store_config`, and tightens account/memo-deletion copy ahead of `0018`; no schem
   `sha256:370e09df97c17ed790da17ededef9a6563e6c1e6ca8d988e478f72ee04b19037` (#124). Below that, `milton-*-tweaks-bab745d`, `milton-admit-00015-cwp` and image
   `sha256:cbc0e41cd1aad421937dbb9d45a72ad7dbeefb725db6e866e8243973ead11d04` (#121). The
   degraded pre-#121 (`6b7a679`) rollback target is retired; fix forward below #121.
-- **Auth and its jobs:** `milton-auth-refresh-b9f9aa1`, `milton-auth-mail` and
+- **Auth and its jobs:** `milton-auth-logout-f542bed`, `milton-auth-mail` and
   `milton-auth-maint` on image
-  `sha256:075073d4209198a19139c14d7da4682b79e7e80522a5438ec78502c8133179ab` (main at
-  `b9f9aa1`, tagged `runtime:auth-refresh-b9f9aa1`; amd64 `sha256:f2ebbbc7…`; Node
+  `sha256:daadc11295fcce1e6e73be2b929215973f1c73f9ef6883217b8283a66f865a81` (main at
+  `f542bedd`, tagged `runtime:auth-logout-f542bed`; amd64 `sha256:727c35d6…`; Node
   v26.14.0), with `milton-auth` and `milton-auth-mail` pinned to `milton-auth-env` version
   `3` (Cloudflare Turnstile keys for `auth.meetmilton.com`, managed widget sitekey
   `0x4AAAAAAGmsO0HoM70p2OwY`). Code rollback, service and both jobs together:
-  `milton-auth-turnstile-0ad7def` and image
+  `milton-auth-refresh-b9f9aa1` and image
+  `sha256:075073d4209198a19139c14d7da4682b79e7e80522a5438ec78502c8133179ab` (main at
+  `b9f9aa1`, tagged `runtime:auth-refresh-b9f9aa1`; amd64 `sha256:f2ebbbc7…`), with no
+  schema step (only reverts styled `/oauth2/end-session` HTML back to native's raw HTML).
+  Below that, service and both jobs together: `milton-auth-turnstile-0ad7def` and image
   `sha256:6168139b0d74bffde8c9203b7192e33e1ebf39ab73134974137f69787cd57074` (main at
   `0ad7def`, tagged `runtime:auth-wave4-0ad7def`; amd64 `sha256:2dc2fad0…`), with no
   schema step: native `011` only adds the slide, which that code runs on unchanged, but its

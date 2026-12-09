@@ -315,6 +315,13 @@ export function createApp(
       </Page>,
       status,
     );
+  const consentRestart = (c: Context) =>
+    c.html(
+      <Page title="Connect an AI">
+        <ConsentRestart />
+      </Page>,
+      400,
+    );
   app.get("/login", (c) => signIn(c, new URL(c.req.url).searchParams));
   app.get("/signup", (c) => signUp(c, new URL(c.req.url).searchParams));
   // Where an email sign-up that carried a connection request lands: the
@@ -370,13 +377,7 @@ export function createApp(
     const address = (await verifyOAuthQueryParams(query.toString(), secret))
       ? redirectAddress(query)
       : null;
-    if (!address)
-      return c.html(
-        <Page title="Connect an AI">
-          <ConsentRestart />
-        </Page>,
-        400,
-      );
+    if (!address) return consentRestart(c);
     return c.html(
       <Page title="Connect an AI">
         <Consent query={query} address={address} />
@@ -450,6 +451,33 @@ export function createApp(
   app.post("/form/:action", async (c) => {
     const parsed = await parseFormSubmission(c.req.raw, c.req.param("action"));
     if (parsed instanceof Response) return parsed;
+    // A connection request is checked here first, as native's own hook checks
+    // it, so a dead one (expired or altered) spends nothing: no rate count, no
+    // Turnstile token, no password check. Its form comes back without it.
+    const request = parsed.fields.get("oauth_query");
+    if (
+      request &&
+      ["signin", "signup", "social", "consent"].includes(parsed.action) &&
+      !(await liveRequest(request))
+    ) {
+      if (parsed.action === "consent") return consentRestart(c);
+      if (parsed.action === "signup")
+        return signUp(
+          c,
+          new URLSearchParams(),
+          { alert: EXPIRED_REQUEST_MESSAGES.signup, status: 400 },
+          {
+            name: parsed.fields.get("name") ?? undefined,
+            email: parsed.fields.get("email") ?? undefined,
+          },
+        );
+      return signIn(
+        c,
+        new URLSearchParams(),
+        { alert: EXPIRED_REQUEST_MESSAGES.signin, status: 400 },
+        parsed.fields.get("email") ?? undefined,
+      );
+    }
     if (parsed.action === "revoke") {
       const s = await current(c);
       if (
@@ -522,7 +550,6 @@ export function createApp(
       redirectHeaders.append("set-cookie", cookie);
     // A sign-up begun from an AI keeps its request: the person signs in here
     // after verifying.
-    const request = parsed.fields.get("oauth_query");
     redirectHeaders.set(
       "location",
       parsed.action === "signup" && request

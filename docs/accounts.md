@@ -134,6 +134,18 @@ The app never handles passwords or native cookies.
   to `/verify` and the app's sign-in. Only native's success shows "Email verified"; no
   address shows it otherwise. A press refused for rate (429) or with an uncertain outcome
   (503) gets the try-again page, its "Try again" leading to `/verify`. None signs in.
+- `POST /form/signin`, `/form/signup` and `/form/social` check a posted connection
+  request (`oauth_query`) with `verifyOAuthQueryParams` before anything is sent to
+  native. A dead one (expired or altered) answers 400 with the form re-rendered without
+  it, so nothing is spent on it: no rate count, no Turnstile token, no password check.
+  Sign-in, and Google or GitHub, show the sign-in page with the email kept and "This
+  connection request expired. Sign in here, then start the connection again from your
+  AI."; sign-up shows its page with the name and email kept, a fresh Turnstile widget and
+  "This connection request expired. Create your account here, then start the connection
+  again from your AI." Consent (Allow or Deny) posted with a dead request shows the
+  restart page its GET shows (400). Signing in on that page leaves a session, so the
+  AI's next attempt goes straight to consent. No `FORM_MESSAGES` entry covers native's
+  `invalid_signature`: a shared one would tell a signed-in person on consent to sign in.
 - A 4xx refusal of the sign-up, sign-in, reset or change-password form re-renders that
   page (status 400, or 429 when rate-limited) with the message in a `role="alert"`
   paragraph, refilling the typed name, email, sign-in continuation and reset token but

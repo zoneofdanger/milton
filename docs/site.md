@@ -47,10 +47,11 @@ Local commands and landing content are in [apps/site/README.md](../apps/site/REA
   it: check for the tools, add the server the way its client does (Claude Code, Codex,
   Cursor's install link, VS Code, Antigravity, Gemini CLI, Milton's Claude directory
   listing at `https://claude.ai/directory/connectors/milton`, or ChatGPT through the
-  person), the person's sign-in (email and password, Google or GitHub) and the trial,
-  then `get_report`, whose setup script takes over (copy approved by Peter, 2026-11-19;
-  the Antigravity and Gemini CLI lines' wording approved by Peter, 2026-12-04; Claude
-  directory link updated after publishing on 2026-12-08). Its trial
+  person), the person's sign-in (email and password, Google or GitHub), how a new email
+  sign-up is verified and resumed, and the trial, then `get_report`, whose setup script
+  takes over (copy approved by Peter, 2026-11-19; the Antigravity and Gemini CLI lines'
+  wording approved by Peter, 2026-12-04; Claude directory link updated after publishing
+  on 2026-12-08; the email sign-up sentence approved by Peter, 2026-12-09). Its trial
   and price come from the shared facts ([setup](setup.md#shared-facts)).
 - `apps/site/src/data/connect.ts` holds the server URL and the setup commands and links.
   `/setup`, `/agents.md`, `/llms.txt`, `/for-agents`, `/tools` and `/demo` take them from

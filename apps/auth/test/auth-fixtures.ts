@@ -65,11 +65,12 @@ export async function signQuery(
 // own secret.
 export async function consentFixture(
   handler?: (request: Request) => Promise<Response>,
+  overrides: Parameters<typeof fixtureConfig>[0] = {},
 ) {
   const { rmSync } = await import("node:fs");
   const { createProvider } = await import("../src/provider.ts");
   const { createApp } = await import("../src/app.tsx");
-  const config = fixtureConfig();
+  const config = fixtureConfig(overrides);
   const refused = async () => {
     throw new Error("fixture_database_refused");
   };

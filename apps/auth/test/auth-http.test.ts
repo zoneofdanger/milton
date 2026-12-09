@@ -942,10 +942,16 @@ test("a form posted with a dead connection request comes back without it, and na
   const asked: Request[] = [];
   // Native holds the rate gate, the Turnstile check and the password check;
   // none of them may run.
-  const { sign, app } = await consentFixture(async (request) => {
-    asked.push(request);
-    return Response.json({ error: "fixture_native_called" }, { status: 500 });
-  });
+  const { sign, app } = await consentFixture(
+    async (request) => {
+      asked.push(request);
+      return Response.json({ error: "fixture_native_called" }, { status: 500 });
+    },
+    {
+      AUTH_TURNSTILE_SITE_KEY: "0x4AAAAAAAfictional",
+      AUTH_TURNSTILE_SECRET_KEY: "fictional-turnstile-secret",
+    },
+  );
   const origin = "https://auth.meetmilton.com";
   const entries: [string, string][] = [
     ["client_id", "fictional-assistant"],
@@ -1000,6 +1006,10 @@ test("a form posted with a dead connection request comes back without it, and na
   expect(signUp).toContain('value="Sam Rivera"');
   expect(signUp).toContain('value="sam@example.com"');
   expect(carried(signUp)).toEqual(["", "", ""]);
+  // A fresh widget for the next submit.
+  expect(signUp).toContain(
+    '<div class="cf-turnstile" data-sitekey="0x4AAAAAAAfictional" data-action="signup"></div>',
+  );
   // Allow or Deny: consent's restart page, as its GET shows a dead request.
   for (const accept of ["true", "false"]) {
     const [status, html] = await post("consent", {

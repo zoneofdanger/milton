@@ -715,3 +715,50 @@ describe("OAuth profile refusals before database access", () => {
     expect(queries).toHaveLength(8);
   });
 });
+
+test("an MCP authorize gains offline_access only with exactly one MCP resource and one scope lacking it", async () => {
+  const { prepareNativeRequest } = await import("../src/provider-guards.ts");
+  const mcp = "https://mcp.meetmilton.com/mcp";
+  const scopeOf = async (params: [string, string][]) => {
+    const prepared = await prepareNativeRequest(
+      new Request(
+        "https://auth.meetmilton.com/api/auth/oauth2/authorize?" +
+          new URLSearchParams([["client_id", "fictional"], ...params]),
+      ),
+      fixtureConfig(),
+    );
+    if (prepared instanceof Response) throw new Error("refused");
+    return new URL(prepared.target).searchParams.getAll("scope");
+  };
+  const scope = "milton:read milton:write";
+  expect(
+    await scopeOf([
+      ["scope", scope],
+      ["resource", mcp],
+    ]),
+  ).toEqual([scope + " offline_access"]);
+  for (const params of [
+    [
+      ["scope", scope],
+      ["scope", scope],
+      ["resource", mcp],
+    ],
+    [
+      ["scope", scope],
+      ["resource", mcp],
+      ["resource", mcp],
+    ],
+    [
+      ["scope", scope],
+      ["resource", "https://other.example.invalid/mcp"],
+    ],
+    [["scope", scope]],
+    [
+      ["scope", "offline_access " + scope],
+      ["resource", mcp],
+    ],
+  ] as [string, string][][])
+    expect(await scopeOf(params)).toEqual(
+      params.filter(([k]) => k === "scope").map(([, v]) => v),
+    );
+});

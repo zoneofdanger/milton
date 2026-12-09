@@ -244,8 +244,10 @@ The app never handles passwords or native cookies.
   `scope` of a `GET /oauth2/authorize` with exactly one `resource`, the MCP resource, and
   exactly one `scope` that lacks it, before native parses and signs the query; a
   repeated or missing `scope` or `resource` is native's to answer. Both consent choices,
-  the code, every token and every rotation then carry it, and like any offline grant it
-  stays connected when the person's browser session ends. The app's own sign-in names no
+  the code, every token and every rotation then carry it; a refresh that names its
+  `scope` without it (native would store only that scope, so the next refresh would get
+  no refresh token) has it appended the same way. Like any offline grant it stays
+  connected when the person's browser session ends. The app's own sign-in names no
   resource and gets no refresh token.
 - An approval ends after 30 days without use, with no overall cap (Peter, 2026-12-08):
   each new refresh token for it, the first and every rotation, moves its expiry to 30

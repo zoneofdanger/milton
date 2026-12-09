@@ -356,6 +356,23 @@ export async function prepareNativeRequest(
         ? JSON.stringify(body)
         : new URLSearchParams(body as Record<string, string>).toString();
   }
+  // A refresh that names its scope gets a new refresh token holding only
+  // that scope, so one without offline_access would be the family's last.
+  // offline_access is added as on authorize (below): every refresh token
+  // native issues for an MCP approval holds it, so the scope check still
+  // passes. A missing scope is native's, and keeps the stored scopes.
+  if (
+    path === "/oauth2/token" &&
+    body.grant_type === "refresh_token" &&
+    typeof body.scope === "string" &&
+    !body.scope.split(" ").includes("offline_access")
+  ) {
+    body.scope += " offline_access";
+    source =
+      mediaType === "application/json"
+        ? JSON.stringify(body)
+        : new URLSearchParams(body as Record<string, string>).toString();
+  }
   // So is where a followed link leads, whatever destination it names, live
   // token or dead: native sends a dead token to the link's own callback.
   let target = request.url;

@@ -1041,6 +1041,17 @@ export const authAndMcpStages: readonly IntegrationStage<ServerIntegrationContex
             (await rpc(rotated.access_token, "tools/list")).status,
             200,
           );
+          // A client that names its scope on refresh, without offline_access,
+          // still gets a refresh token on every rotation, not just the first.
+          let held = rotated.refresh_token;
+          for (const n of [1, 2]) {
+            const scoped = await oidc.refreshTokenGrant(t3Client, held, {
+              resource: config.resource,
+              scope: "milton:read milton:write",
+            });
+            assert(scoped.refresh_token, `scoped refresh ${n}'s refresh token`);
+            held = scoped.refresh_token;
+          }
         }
         ctx.readGrant = readGrant;
       },

@@ -57,6 +57,20 @@ both days' commits on one date. `sam4@milton-test.invalid` (`~/keys/milton.sam4.
 on 2026-11-17, holds the published clip's two morning takes, so leave it as it is; record
 any new take on a fresh account.
 
+## The reviewer account
+
+`openai-review@milton-test.invalid` is a fictional account, provisioned the same way
+(`--email`) on 2026-12-09 with Peter's go, for OpenAI's Plugin Directory review. OpenAI
+asks for a ready demo sign-in with sample data: its email and password are entered in the
+plugin's reviewer-credentials form on OpenAI's platform, and OpenAI's platform holds an
+approval on it for its tool scans. It is marked and trial-free like the others, holds five
+fictional memos from a small coffee roaster (three emails, two chat messages) saved
+through MCP, and its file is `~/keys/milton.openai-review.env`. OpenAI may sign in to it
+at any time for later reviews, so keep it, its password and its memos as they are. Never
+run the daily check on it; the only hand runs are OpenAI's own test cases (the plugin's
+five positive and three negative cases, for the walkthrough video), which must leave the
+five memos in place.
+
 ## Provision the account
 
 Owner-only, from a checkout of the released commit after `bun install --frozen-lockfile`,

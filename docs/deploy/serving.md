@@ -10,25 +10,30 @@ covers:
 
 Rewritten in place by the session running each release, never appended to; the
 release's record goes in [history](../history.md). How to release and roll back:
-[releases](releases.md). As of 2026-12-09 17:21Z (after #259, styled OAuth end-session
-logout pages, on `milton-auth-logout-f542bed`).
+[releases](releases.md). As of 2026-12-09 18:28Z (after #261 and #262, OpenAI's
+domain-verification path and the neutral `subscription_required` refusal, on
+`milton-*-openai-97d0128`).
 
 ## Services
 
-- **App, MCP, admission, daily check:** `milton-app-codestop-7ae3207`,
-  `milton-mcp-codestop-7ae3207`, `milton-admit-00032-f5d` and job `milton-e2e-daily`, all
-  on image `sha256:7f13c794a0743792dfdfdd078dba02ead9bf7f48634e5f15533df4db151357f8` (main
-  at `7ae3207`, tagged `runtime:server-codestop-7ae3207`: #249 stops remaining runtime SQL
-  reads/deletes of `cover_sheets`, `tweaks`, `tweak_citations`, and
-  `memo_changes.{by,tweak_id}`, aligns `trialStatus()` lock order to `users ->
-store_config`, and tightens account/memo-deletion copy ahead of `0018`; no schema step
-  yet and no MCP tool, argument, receipt or served-text change; amd64 manifest, which Cloud
-  Run shows, `sha256:b111fe20…`; Node v26.14.0). **Rollback:** `#249` (`7ae3207`) is now
+- **App, MCP, admission, daily check:** `milton-app-openai-97d0128`,
+  `milton-mcp-openai-97d0128`, `milton-admit-00033-skf` and job `milton-e2e-daily`, all on
+  image `sha256:5b2e45e3e1a0701efddf7da4fcf4f695e8c72133222a4aa160a882e3cfb8e57d` (main at
+  `97d0128f`, tagged `runtime:server-openai-97d0128`: #261 answers
+  `/.well-known/openai-apps-challenge` with OpenAI's domain-verification token, and #262
+  takes the price and "subscribe" out of the `subscription_required` refusal and its next
+  step; no schema step and no MCP tool, argument or receipt change; amd64 manifest, which
+  Cloud Run shows, `sha256:234584b2…`; Node v26.14.0). **Rollback:** code only, app and
+  MCP to `milton-app-codestop-7ae3207` and `milton-mcp-codestop-7ae3207`, admit to
+  `milton-admit-00032-f5d` and the job to image
+  `sha256:7f13c794a0743792dfdfdd078dba02ead9bf7f48634e5f15533df4db151357f8` (main at
+  `7ae3207`, #249), with no schema step. It brings back the priced refusal and the 308 on
+  the challenge path, so a repeat of OpenAI's domain check would fail. `#249` is
   [the floor](#the-floor) after Drizzle `0018_drop_retired_writing` (#251) dropped the
   retired tables and columns older revisions still query (`milton-*-wave3-87e06b8` and
-  below cannot serve against `0018`); there is **no code-only rollback target** below
-  `7ae3207` until a subsequent server release — fix forward (or restore pre-`0018` snapshot
-  `snap-rapid-mountain-b878mygj`, which loses writes since 04:40:37Z). Earlier revisions
+  below cannot serve against `0018`): below `7ae3207`, fix forward (or restore pre-`0018`
+  snapshot `snap-rapid-mountain-b878mygj`, which loses writes since 2026-12-08 04:40:37Z).
+  Earlier revisions
   below are retained in Cloud Run for history only: `milton-app-wave3-87e06b8`,
   `milton-mcp-wave3-87e06b8`, `milton-admit-00031-qp2` and the job to image
   `sha256:591affb9253b30b64b619fcae72e7c78665189bf91454ca5c54646a3ff16f599` (main at
@@ -240,3 +245,8 @@ store_config`, and tightens account/memo-deletion copy ahead of `0018`; no schem
 - One real browser sign-up on `https://auth.meetmilton.com/signup` completing Cloudflare
   Turnstile with zero `auth_turnstile` log entries (widget rendering and CSP verified live
   at 2026-12-08 22:42Z).
+- The neutral `subscription_required` text as an AI relays it (#262; no lapsed account has
+  called since the release).
+- A tool call from ChatGPT through the plugin (OpenAI's platform registered, signed in,
+  got consent and listed both tools on 2026-12-09, with the reviewer account,
+  [e2e](e2e.md#the-reviewer-account)).

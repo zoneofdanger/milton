@@ -23,6 +23,61 @@ Earlier records are in git history: the last runbook holding them is at commit 4
 (`git show 492b96a:server/deploy/README.md`), and the runbook's later versions are in
 `git log -p server/deploy/README.md` until 2026-11-10, when this file began.
 
+## 2026-12-09: OpenAI domain challenge and the neutral `subscription_required` refusal (`milton-*-openai-97d0128`, PRs #261, #262)
+
+- **#261 (`8a6e740f`) and #262 (`ca6ce924`), server only, with Peter's "go" in T3 Code on
+  2026-12-09 PST to merge both and release the server image; server image from main
+  `7ae3207a` -> `97d0128f`.** Both prepare Milton's listing in OpenAI's Plugin Directory. #261 answers
+  `GET` and `HEAD` `/.well-known/openai-apps-challenge` with OpenAI's domain-verification
+  token as `text/plain`, `no-store` (405 for other methods); before it the MCP host
+  redirected that path to the app with a 308. #262 takes the price and the word
+  "subscribe" out of the `subscription_required` refusal an AI is served and out of its
+  next step, since OpenAI's plugin guidelines bar a plugin from showing plans or promoting
+  an upgrade; the browser's own subscribe page is unchanged. No schema step, no auth
+  runtime change (`milton-auth` and its jobs stay on `f542bed`), no new setting or secret,
+  and no MCP tool, argument or receipt change. It is also the first server image built
+  after #251, so it carries `store/schema.ts` without the retired tables and columns the
+  database dropped on 2026-12-08; #249 had already stopped every runtime query of them.
+  - **Order:** ordinary server-only order, from 18:27:27Z to 18:28:34Z. Server image
+    `sha256:5b2e45e3e1a0701efddf7da4fcf4f695e8c72133222a4aa160a882e3cfb8e57d` (tagged
+    `runtime:server-openai-97d0128`; amd64 `sha256:234584b2…`; Node v26.14.0, user `node`),
+    built from a clean export of `97d0128f`: admit `milton-admit-00033-skf` at 18:27:38Z;
+    app `milton-app-openai-97d0128` traffic at 18:28:23Z; MCP `milton-mcp-openai-97d0128`
+    at 18:28:29Z; `milton-e2e-daily` at 18:28:34Z (no execution active), settings and
+    `minScale=1` unchanged. Manual E2E run `milton-e2e-daily-rf6zz` (18:28:53Z–18:29:03Z)
+    passed against the new services.
+  - **Live:** app `/health` and `/` 200, forms probe PASS (403); MCP `/health` 200,
+    unauthenticated `POST /mcp` 401, another path 308 to the app, CORS preflight 200 and
+    the protected-resource metadata unchanged; admit unauthenticated `POST
+/internal/auth/admit` 403; auth `/api/auth/ok` 200; a direct `run.app` request 404.
+    `https://mcp.meetmilton.com/.well-known/openai-apps-challenge` 200, `text/plain;
+charset=utf-8`, `no-store`, body the token alone (the app host answers the same).
+  - **OpenAI's platform, after the release:** Verify Domain passed ("Domain verified"), and
+    a rescan listed `get_report` and `create_memo` with "No findings in the latest MCP
+    scan" (the first scan did not complete on OpenAI's side). It had registered a client,
+    signed in as the reviewer account and received consent before the release
+    ([e2e](deploy/e2e.md#the-reviewer-account)). The plugin is a draft, not yet submitted.
+  - **Gate** at 18:39:02Z: clean, exit 0 with no alert open or opened since 18:27:27Z. No
+    log line at ERROR or above and no 5xx from any service or job since 18:27:27Z; no
+    request reached an older `milton-app`, `milton-mcp` or `milton-admit` revision after
+    18:29:00Z. Warnings were the release's own live probes, the daily check's expected
+    405s on MCP, unauthenticated 401s on `/mcp` (the probes and OpenAI's scan) and one 404
+    for `/robots.txt` on the app host.
+  - **Checks:** PRs #261 and #262 passed CI (5/5 checks each) before merge; merged `main`
+    (`97d0128f`) passed local `check-types`, `bun test` (`317 pass, 0 fail`),
+    `format:check` and `agent-docs check`; `main` CI (`checks`, `integration`, `images`)
+    and Vercel green on `97d0128f`.
+  - **Not observed:** the neutral refusal as an AI relays it (no lapsed account has called
+    since the release), and a tool call from ChatGPT through the plugin. Everything earlier
+    releases left unobserved still stands.
+  - **Rollback:** code only, app and MCP to `milton-*-codestop-7ae3207`, admit to
+    `milton-admit-00032-f5d` and `milton-e2e-daily` to image `sha256:7f13c794…`; no schema
+    step, and `milton-auth` needs no change. It brings back the 308 on the challenge path,
+    so a repeat of OpenAI's domain check would fail.
+  - **Cleaned up:** a mistyped tag pushed one stray package, `milton/runtimenai-97d0128`
+    (`sha256:9cc24698…`), to the registry before the correct push; nothing ran it, and it
+    was deleted at 18:42Z with Peter's OK, leaving the `runtime` image as it was.
+
 ## 2026-12-09: Style OAuth end-session logout pages (`milton-auth-logout-f542bed`, PR #259)
 
 - **#259 (`f542bedd`), auth only, with Peter's "go" in T3 Code on 2026-12-09 PST.** Wraps

@@ -99,6 +99,10 @@ function isPageRequest(request: Request) {
   );
 }
 
+/** OpenAI's domain-verification token for Milton's plugin: public by design,
+ * since it is served at a public URL. */
+const OPENAI_APPS_CHALLENGE = "I0S5BDJiPLbRZTHDcSCv4xsU0e28KKUdO7NZ2v-hEBo";
+
 function createHttpApp(
   config: McpConfig,
   pages?: ReturnType<typeof browserApp>,
@@ -151,6 +155,19 @@ function createHttpApp(
         "GET, OPTIONS",
       );
     });
+  // OpenAI's plugin directory proves we control the MCP domain by fetching
+  // this path for the bare token (docs/hosting.md). Hono runs HEAD as GET
+  // and drops the body.
+  app.all("/.well-known/openai-apps-challenge", (context) =>
+    ["GET", "HEAD"].includes(context.req.raw.method)
+      ? new Response(OPENAI_APPS_CHALLENGE, {
+          headers: {
+            "Content-Type": "text/plain; charset=utf-8",
+            "Cache-Control": "no-store",
+          },
+        })
+      : new Response(null, { status: 405, headers: { Allow: "GET, HEAD" } }),
+  );
   // Stripe's webhook owns its body bound and signature check. It is routed
   // before the browser pages, so no session, cookie or CSRF check reaches it.
   if (webhook)

@@ -146,6 +146,9 @@ are in [server/README.md](../server/README.md).
 - `GET /health` returns ok.
 - `/.well-known/oauth-protected-resource` publishes the resource, its auth issuer and the
   `milton:read` and `milton:write` scopes.
+- `GET` and `HEAD` `/.well-known/openai-apps-challenge` answer on both hosts with only
+  OpenAI's domain-verification token as `text/plain`, so OpenAI's plugin directory can
+  verify the MCP host; other methods get 405.
 - `/mcp/` on the MCP host is a plain 404: the endpoint's one URL is `/mcp`, the
   resource tokens are bound to, and an MCP POST is never redirected to the app host.
 - Any other path on the MCP host redirects to the app host with a 308.

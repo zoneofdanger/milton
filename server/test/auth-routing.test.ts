@@ -416,6 +416,35 @@ test("the MCP host redirects browser paths to the app host unchanged", async () 
   expect(appSlash.headers.get("Content-Type")).toContain("text/html");
 });
 
+test("the MCP host answers OpenAI's domain challenge with the bare token, never a redirect", async () => {
+  const { createMcpApp } = await import("../src/index");
+  const app = createMcpApp({
+    issuer,
+    resource: "https://mcp.example/mcp",
+    appOrigin,
+  });
+  const challenge = (method: string, accept: string) =>
+    app(
+      new Request("https://mcp.example/.well-known/openai-apps-challenge", {
+        method,
+        headers: { Host: "mcp.example", Accept: accept },
+      }),
+    );
+  for (const accept of ["*/*", "text/html,application/xhtml+xml,*/*;q=0.8"]) {
+    const reply = await challenge("GET", accept);
+    expect(reply.status).toBe(200);
+    expect(reply.headers.get("Content-Type")).toBe("text/plain; charset=utf-8");
+    expect(await reply.text()).toBe(
+      "I0S5BDJiPLbRZTHDcSCv4xsU0e28KKUdO7NZ2v-hEBo",
+    );
+  }
+  const head = await challenge("HEAD", "*/*");
+  expect(head.status).toBe(200);
+  expect(head.headers.get("Content-Type")).toBe("text/plain; charset=utf-8");
+  expect(await head.text()).toBe("");
+  expect((await challenge("POST", "*/*")).status).toBe(405);
+});
+
 test("an unexpected error shows a browser page PC LOAD LETTER and answers everything else with the same JSON", async () => {
   // The host check runs before every route; a throwing Host read reaches onError.
   const failing = (path: string, init: RequestInit) => {

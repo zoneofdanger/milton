@@ -11,6 +11,7 @@ import {
 import { transport } from "../../src/adapter.ts";
 import { AUTH_ORIGIN, ISSUER } from "../../src/config.ts";
 import { APP_SCHEME_ERROR } from "../../src/http.ts";
+import { createProvider } from "../../src/provider.ts";
 import {
   requestWheres,
   secret,
@@ -1484,6 +1485,296 @@ export const oauthCoreStages: readonly IntegrationStage<AuthIntegrationContext>[
             [id],
           );
         }
+      },
+    },
+    {
+      name: "document-client-offers-none",
+      description:
+        "a document offering none beside private_key_jwt connects as a public client; one offering only private_key_jwt is refused at authorize; a stale private_key_jwt row ends as none",
+      run: async (ctx) => {
+        await ctx.ensureSignedInPerson();
+        const service = await ctx.ensureService();
+        const { p, call, clientDocuments, documentFetches } = ctx;
+        await p.owner.query(
+          'delete from milton_auth."rateLimit"; delete from milton_guard.rate_bucket',
+        );
+        // The rule (docs/accounts.md): a document offers none when its
+        // token_endpoint_auth_method is none or absent, or is exactly
+        // "private_key_jwt" with token_endpoint_auth_methods_supported an array
+        // of strings holding "none". Only that last one is rewritten: stored as
+        // none, its jwks and jwks_uri dropped and never fetched. A document
+        // offering only private_key_jwt is refused at authorize (400
+        // invalid_client, no sign-in or consent); a secret method stays refused
+        // whatever it lists. A stored row still marked private_key_jwt ends as
+        // none, with no keys, the next time it is resolved.
+        const host = "https://documents.example.invalid";
+        const keys = host + "/oauth/keys.json";
+        const document = (name: string, fields: Record<string, unknown>) => {
+          const id = `${host}/${name}.json`;
+          clientDocuments.set(id, {
+            client_id: id,
+            client_name: "Fictional document assistant " + name,
+            redirect_uris: [host + "/callback"],
+            grant_types: ["authorization_code", "refresh_token"],
+            response_types: ["code"],
+            ...fields,
+          });
+          return id;
+        };
+        // Shaped like the document a popular AI publishes: it registers
+        // private_key_jwt but offers none too.
+        const offersBoth = {
+          token_endpoint_auth_method: "private_key_jwt",
+          token_endpoint_auth_methods_supported: ["none", "private_key_jwt"],
+          token_endpoint_auth_signing_alg: "RS256",
+          jwks_uri: keys,
+          grant_types: [
+            "authorization_code",
+            "refresh_token",
+            "urn:ietf:params:oauth:grant-type:jwt-bearer",
+          ],
+        };
+        const row = async (id: string) =>
+          (
+            await p.owner.query(
+              'select "tokenEndpointAuthMethod" as method, jwks, "jwksUri" as "jwksUri" from milton_auth."oauthClient" where "clientId"=$1',
+              [id],
+            )
+          ).rows[0];
+        const publicRow = { method: "none", jwks: null, jwksUri: null };
+        // An authorize sent straight to one service, as documentAuthorize asks.
+        const authorize = (
+          via: { handler: typeof service.handler },
+          id: string,
+          headers: Record<string, string>,
+        ) =>
+          via.handler(
+            new Request(
+              ISSUER +
+                "/oauth2/authorize?" +
+                new URLSearchParams({
+                  client_id: id,
+                  redirect_uri: host + "/callback",
+                  response_type: "code",
+                  scope: "openid offline_access milton:read",
+                  code_challenge: createHash("sha256")
+                    .update(secret())
+                    .digest("base64url"),
+                  code_challenge_method: "S256",
+                  state: secret(),
+                  resource: "https://mcp.meetmilton.com/mcp",
+                }),
+              { headers: { origin: AUTH_ORIGIN, ...headers } },
+            ),
+            TEST_PEER,
+          );
+        const connect = async (id: string) => {
+          const { r, q, verifier } = await ctx.documentAuthorize(id);
+          const target = new URL(r.headers.get("location")!, AUTH_ORIGIN);
+          assert.equal(target.pathname, "/consent");
+          const chosen = await call("/oauth2/consent", {
+            accept: true,
+            scope: q.get("scope"),
+            oauth_query: target.searchParams.toString(),
+          });
+          assert.equal(chosen.status, 200);
+          const code = new URL(
+            ((await chosen.json()) as { url: string }).url,
+          ).searchParams.get("code");
+          assert(code);
+          const token = (body: Record<string, string>) =>
+            service.handler(
+              new Request(ISSUER + "/oauth2/token", {
+                method: "POST",
+                headers: {
+                  "content-type": "application/x-www-form-urlencoded",
+                },
+                body: new URLSearchParams({
+                  client_id: id,
+                  resource: q.get("resource")!,
+                  ...body,
+                }),
+              }),
+              TEST_PEER,
+            );
+          const exchanged = await token({
+            grant_type: "authorization_code",
+            code,
+            code_verifier: verifier,
+            redirect_uri: q.get("redirect_uri")!,
+          });
+          assert.equal(exchanged.status, 200);
+          const { refresh_token } = (await exchanged.json()) as {
+            refresh_token: string;
+          };
+          assert(refresh_token);
+          const refreshed = await token({
+            grant_type: "refresh_token",
+            refresh_token,
+          });
+          assert.equal(refreshed.status, 200);
+        };
+        // Accepted: both methods offered, no method, and none.
+        const both = document("offers-both", offersBoth);
+        await connect(both);
+        assert.deepEqual(await row(both), publicRow);
+        for (const fields of [{}, { token_endpoint_auth_method: "none" }]) {
+          const id = document(
+            "public-" + (Object.keys(fields).length ? "none" : "absent"),
+            fields,
+          );
+          await connect(id);
+          assert.deepEqual(await row(id), publicRow);
+        }
+        // Refused at authorize, signed in or not, before sign-in or consent.
+        const refusals = [
+          { token_endpoint_auth_method: "private_key_jwt", jwks_uri: keys },
+          { ...offersBoth, token_endpoint_auth_methods_supported: "none" },
+          { ...offersBoth, token_endpoint_auth_methods_supported: ["none", 7] },
+          {
+            ...offersBoth,
+            token_endpoint_auth_methods_supported: ["private_key_jwt"],
+          },
+          {
+            token_endpoint_auth_method: "client_secret_post",
+            token_endpoint_auth_methods_supported: [
+              "none",
+              "client_secret_post",
+            ],
+          },
+        ];
+        for (const [k, fields] of refusals.entries()) {
+          const { r } = await ctx.documentAuthorize(
+            document("refused-" + k, fields),
+          );
+          assert.deepEqual(
+            [
+              r.status,
+              r.headers.get("location"),
+              ((await r.json()) as { error: string }).error,
+            ],
+            [400, null, "invalid_client"],
+          );
+        }
+        // A signed-out person's browser gets the same JSON, never a redirect.
+        const browser = await authorize(service, host + "/refused-0.json", {
+          accept: "text/html",
+          "sec-fetch-mode": "navigate",
+        });
+        assert.deepEqual(
+          [
+            browser.status,
+            browser.headers.get("location"),
+            browser.headers.get("content-type"),
+            await browser.text(),
+          ],
+          [
+            400,
+            null,
+            "application/json",
+            JSON.stringify({
+              error: "invalid_client",
+              error_description:
+                "the client metadata document offers no token endpoint authentication method this server supports (none)",
+            }),
+          ],
+        );
+        // A row still marked private_key_jwt, with its key address, ends as
+        // none with no keys: in a new process (the document is fetched again
+        // and native's update skips the keys it is not given), and in this one,
+        // where the cached document returns the stored row as it is.
+        const stale = async () =>
+          p.owner.query(
+            `update milton_auth."oauthClient" set "tokenEndpointAuthMethod"='private_key_jwt', "jwksUri"=$2 where "clientId"=$1`,
+            [both, keys],
+          );
+        await stale();
+        const restarted = createProvider(ctx.config, {
+          pool: ctx.authPool,
+          boundaries: ctx.boundaries,
+        });
+        const fetched = documentFetches.filter((u) => u === both).length;
+        const afresh = await authorize(restarted, both, {
+          cookie: ctx.cookie,
+        });
+        assert.equal(
+          new URL(afresh.headers.get("location")!, AUTH_ORIGIN).pathname,
+          "/consent",
+        );
+        assert.deepEqual(await row(both), publicRow);
+        assert.equal(
+          documentFetches.filter((u) => u === both).length,
+          fetched + 1,
+        );
+        await stale();
+        await connect(both);
+        assert.deepEqual(await row(both), publicRow);
+        assert.equal(
+          documentFetches.filter((u) => u === both).length,
+          fetched + 1,
+        );
+        assert(!documentFetches.includes(keys), "no key set is ever fetched");
+        // A race: this process resolves the stale row to none, keys still
+        // stored, and just before it clears them another process stores a
+        // newer document offering only private_key_jwt. The clear then matches
+        // no row, and the authorization is refused rather than sent to consent.
+        // The other process's write is forced in front of the clearing UPDATE
+        // by a pool that runs it first, so no timing is involved.
+        await stale();
+        let raced = false;
+        const racingPool = new Proxy(ctx.authPool, {
+          get(pool, key) {
+            if (key !== "connect") {
+              const value = Reflect.get(pool, key) as unknown;
+              return typeof value === "function" ? value.bind(pool) : value;
+            }
+            return async () => {
+              const client = await pool.connect();
+              return new Proxy(client, {
+                get(target, name) {
+                  const value = Reflect.get(target, name) as unknown;
+                  if (typeof value !== "function") return value;
+                  if (name !== "query") return value.bind(target);
+                  return async (text: unknown, values?: unknown[]) => {
+                    if (
+                      !raced &&
+                      typeof text === "string" &&
+                      /"oauthClient" set "jwks" = \$1, "jwksUri" = \$2 where/.test(
+                        text,
+                      )
+                    ) {
+                      raced = true;
+                      await p.owner.query(
+                        `update milton_auth."oauthClient" set "tokenEndpointAuthMethod"='private_key_jwt' where "clientId"=$1`,
+                        [both],
+                      );
+                    }
+                    return target.query(text as string, values);
+                  };
+                },
+              });
+            };
+          },
+        });
+        const racing = createProvider(ctx.config, {
+          pool: racingPool,
+          boundaries: ctx.boundaries,
+        });
+        const refused = await authorize(racing, both, { cookie: ctx.cookie });
+        assert(raced, "the other process's write ran before the clear");
+        assert.deepEqual(
+          [refused.status, refused.headers.get("location")],
+          [400, null],
+        );
+        assert.equal(
+          ((await refused.json()) as { error: string }).error,
+          "invalid_client",
+        );
+        assert.deepEqual(await row(both), {
+          method: "private_key_jwt",
+          jwks: null,
+          jwksUri: keys,
+        });
       },
     },
     {

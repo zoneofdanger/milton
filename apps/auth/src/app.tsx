@@ -41,6 +41,7 @@ import {
   VerifyEmail,
   Consent,
   ConsentRestart,
+  redirectAddress,
   Security,
   SignOutConfirm,
   SignedOut,
@@ -340,7 +341,12 @@ export function createApp(
   app.get("/consent", async (c) => {
     const query = new URL(c.req.url).searchParams;
     const { secret } = await auth.provider.$context;
-    if (!(await verifyOAuthQueryParams(query.toString(), secret)))
+    // A signed request whose redirect_uri the screen cannot describe gets the
+    // same refusal (docs/accounts.md).
+    const address = (await verifyOAuthQueryParams(query.toString(), secret))
+      ? redirectAddress(query)
+      : null;
+    if (!address)
       return c.html(
         <Page title="Connect an AI">
           <ConsentRestart />
@@ -349,7 +355,7 @@ export function createApp(
       );
     return c.html(
       <Page title="Connect an AI">
-        <Consent query={query} />
+        <Consent query={query} address={address} />
       </Page>,
     );
   });

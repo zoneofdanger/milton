@@ -45,10 +45,13 @@ sheet, report, AI) and plain text on security screens and anything an AI reads.
       consent screen, first setup, four pasted memos kept and one holding a secret skipped,
       an unprompted read in a fresh chat, a save with two tweaks, forget, the TPS.md
       download and Disconnect. ChatGPT asks the person before each save and forget, and
-      keeps the standing line for that chat only. Still open: a real sign-up (Turnstile,
-      the verification email, the trial's start) with an address that receives mail,
-      sign-up begun from an AI's connection, claude.ai, interactive Codex, and cross-client
-      evidence of what AIs save.
+      keeps the standing line for that chat only. The same day an email sign-up begun from
+      ChatGPT's connection passed on a real mailbox: Turnstile, the verification email in
+      35 seconds, the trial's start and Add a card. It lost the connection on the way:
+      the verified person lands on a bare sign-in page, then on Account security, and has
+      to find "Continue connecting app" in ChatGPT. Still open: Google and GitHub sign-up,
+      the trial's notices and end, claude.ai, interactive Codex, and cross-client evidence
+      of what AIs save.
 
 - [ ] #31 (server, low) **Take Stripe off sign-in and deletion after launch.** The
       narrowed follow-up to PR #67 took checkout's live read and the webhook off the row lock

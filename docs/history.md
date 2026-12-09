@@ -74,8 +74,9 @@ charset=utf-8`, `no-store`, body the token alone (the app host answers the same)
     `milton-admit-00032-f5d` and `milton-e2e-daily` to image `sha256:7f13c794…`; no schema
     step, and `milton-auth` needs no change. It brings back the 308 on the challenge path,
     so a repeat of OpenAI's domain check would fail.
-  - **Left behind:** a mistyped tag pushed one stray package, `milton/runtimenai-97d0128`
-    (`sha256:9cc24698…`), to the registry before the correct push; nothing runs it.
+  - **Cleaned up:** a mistyped tag pushed one stray package, `milton/runtimenai-97d0128`
+    (`sha256:9cc24698…`), to the registry before the correct push; nothing ran it, and it
+    was deleted at 18:44Z with Peter's OK, leaving the `runtime` image as it was.
 
 ## 2026-12-09: Style OAuth end-session logout pages (`milton-auth-logout-f542bed`, PR #259)
 

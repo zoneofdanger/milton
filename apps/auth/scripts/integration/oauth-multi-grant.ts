@@ -444,9 +444,27 @@ export const oauthMultiGrantStages: readonly IntegrationStage<AuthIntegrationCon
               await states([readWrite.binding, readOnly.binding]),
               ["active", "active"],
             );
-            const rotated = await refresh(shared, readWrite.refresh_token!);
-            assert.equal(rotated.status, 200);
-            const replayed = await refresh(shared, readWrite.refresh_token!);
+            // Each retirement logs one identity-free line; a rotation none.
+            const retired: unknown[][] = [];
+            const original = console.error;
+            console.error = (...args: unknown[]) => {
+              if (args[0] === "auth_token_family_retired") retired.push(args);
+              else original(...args);
+            };
+            let replayed: Response;
+            try {
+              const rotated = await refresh(shared, readWrite.refresh_token!);
+              assert.equal(rotated.status, 200);
+              assert.deepEqual(retired, [], "a rotation retires nothing");
+              replayed = await refresh(shared, readWrite.refresh_token!);
+            } finally {
+              console.error = original;
+            }
+            assert.deepEqual(
+              retired,
+              [["auth_token_family_retired", '{"cause":"replay"}']],
+              "a replay logs one fixed line",
+            );
             assert.notEqual(
               replayed.status,
               200,

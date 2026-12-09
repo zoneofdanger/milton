@@ -1,6 +1,6 @@
 import type { DBAdapter } from "@better-auth/core/db/adapter";
 import { sql } from "kysely";
-import { authError } from "./config.ts";
+import { authError, logLine } from "./config.ts";
 import {
   ADAPTER_METHODS,
   asRow,
@@ -61,10 +61,17 @@ export function wrapTokenReferenceAdapter(params: {
             (state.revokePath &&
               args.model === "oauthRefreshToken" &&
               key !== "findOne")
-          )
+          ) {
             await sql`select milton_guard.retire_family(${original.referenceId},${original.userId},${original.clientId})`.execute(
               tx?.db ?? db,
             );
+            // One fixed line per retirement, never an ID or token, so lost
+            // refresh responses (a replay) can be counted against revokes
+            // before the reuse interval is reconsidered.
+            logLine("auth_token_family_retired", {
+              cause: state.revokePath ? "revoke" : "replay",
+            });
+          }
           args = {
             ...args,
             where: [

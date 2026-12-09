@@ -10,8 +10,9 @@ covers:
 
 Rewritten in place by the session running each release, never appended to; the
 release's record goes in [history](../history.md). How to release and roll back:
-[releases](releases.md). As of 2026-12-09 18:28Z (after #261 and #262, OpenAI's
-domain-verification path and the neutral `subscription_required` refusal, on
+[releases](releases.md). As of 2026-12-09 20:34Z (after #266 and #267, auth only: the
+consent screen says where Allow sends the code, and a document client that offers `none`
+connects as a public client, on `milton-auth-consent-6cce626`; the server stays on
 `milton-*-openai-97d0128`).
 
 ## Services
@@ -94,14 +95,23 @@ domain-verification path and the neutral `subscription_required` refusal, on
   `sha256:370e09df97c17ed790da17ededef9a6563e6c1e6ca8d988e478f72ee04b19037` (#124). Below that, `milton-*-tweaks-bab745d`, `milton-admit-00015-cwp` and image
   `sha256:cbc0e41cd1aad421937dbb9d45a72ad7dbeefb725db6e866e8243973ead11d04` (#121). The
   degraded pre-#121 (`6b7a679`) rollback target is retired; fix forward below #121.
-- **Auth and its jobs:** `milton-auth-logout-f542bed`, `milton-auth-mail` and
+- **Auth and its jobs:** `milton-auth-consent-6cce626`, `milton-auth-mail` and
   `milton-auth-maint` on image
-  `sha256:daadc11295fcce1e6e73be2b929215973f1c73f9ef6883217b8283a66f865a81` (main at
-  `f542bedd`, tagged `runtime:auth-logout-f542bed`; amd64 `sha256:727c35d6…`; Node
+  `sha256:04cc98a870a60e9d9144f00acc9b2a373576a2b97aaee1f26f94fbede820a053` (main at
+  `6cce6262`, tagged `runtime:auth-consent-6cce626`; amd64 `sha256:01cc6a8f…`; Node
   v26.14.0), with `milton-auth` and `milton-auth-mail` pinned to `milton-auth-env` version
   `3` (Cloudflare Turnstile keys for `auth.meetmilton.com`, managed widget sitekey
   `0x4AAAAAAGmsO0HoM70p2OwY`). Code rollback, service and both jobs together:
-  `milton-auth-refresh-b9f9aa1` and image
+  `milton-auth-logout-f542bed` and image
+  `sha256:daadc11295fcce1e6e73be2b929215973f1c73f9ef6883217b8283a66f865a81` (main at
+  `f542bedd`, tagged `runtime:auth-logout-f542bed`; amd64 `sha256:727c35d6…`), with no
+  schema step. It takes the address line off the consent screen and breaks ChatGPT's
+  default (metadata document) connection again: the rule stores that client as `none`,
+  and the old code, on its next fetch of the document, would mark it `private_key_jwt`,
+  so its token calls, refreshes included, would get 400 until the newer revision is back
+  (read from the code, not tried). Connections by registration, the plugin's among them,
+  are unaffected. Below that, service and both
+  jobs together: `milton-auth-refresh-b9f9aa1` and image
   `sha256:075073d4209198a19139c14d7da4682b79e7e80522a5438ec78502c8133179ab` (main at
   `b9f9aa1`, tagged `runtime:auth-refresh-b9f9aa1`; amd64 `sha256:f2ebbbc7…`), with no
   schema step (only reverts styled `/oauth2/end-session` HTML back to native's raw HTML).
@@ -247,6 +257,12 @@ domain-verification path and the neutral `subscription_required` refusal, on
   at 2026-12-08 22:42Z).
 - The neutral `subscription_required` text as an AI relays it (#262; no lapsed account has
   called since the release).
-- A tool call from ChatGPT through the plugin (OpenAI's platform registered, signed in,
-  got consent and listed both tools on 2026-12-09, with the reviewer account,
+- The consent screen's address line for an address on the person's own computer or an
+  app's own scheme, in a real client (#266; the https line was seen live with ChatGPT on
+  2026-12-09, the other two in tests only).
+- A client metadata document offering only `private_key_jwt` refused at authorize in
+  production (#267; no known client publishes one; the integration suite covers it).
+- OpenAI's platform and reviewers connecting by registration on
+  `milton-auth-consent-6cce626` (it registered, signed in, got consent and listed both
+  tools on the previous revision, with the reviewer account,
   [e2e](e2e.md#the-reviewer-account)).

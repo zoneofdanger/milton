@@ -26,6 +26,7 @@ import {
   TURNSTILE_SCRIPT,
 } from "./http.ts";
 import {
+  EXPIRED_REQUEST_MESSAGES,
   FORM_REFUSED_MESSAGE,
   buildFormNativeRequest,
   classifyFormRefusal,
@@ -39,6 +40,8 @@ import {
   EmailForm,
   ResetForm,
   VerifyEmail,
+  EmailVerified,
+  VerificationFailed,
   Consent,
   ConsentRestart,
   redirectAddress,
@@ -231,6 +234,10 @@ export function createApp(
     );
   const oauthQuery = (q: URLSearchParams) =>
     q.has("sig") && q.has("client_id") ? q.toString() : "";
+  // A connection request native signed and has not expired, checked as
+  // native's own hook checks a posted one.
+  const liveRequest = async (query: string) =>
+    verifyOAuthQueryParams(query, (await auth.provider.$context).secret);
   const notice = (value: string | undefined) =>
     value === "done"
       ? "Your request was accepted. Check your email, or sign in again to continue."
@@ -245,13 +252,10 @@ export function createApp(
     query: URLSearchParams,
     { alert, status, refused }: FormRefusal = {},
     email?: string,
+    shown = notice(c.req.query("notice")),
   ) =>
     c.html(
-      <Page
-        title="Sign in"
-        notice={alert ? undefined : notice(c.req.query("notice"))}
-        alert={alert}
-      >
+      <Page title="Sign in" notice={alert ? undefined : shown} alert={alert}>
         <SignIn query={oauthQuery(query)} email={email} refused={refused} />
       </Page>,
       status ?? 200,
@@ -311,8 +315,35 @@ export function createApp(
       </Page>,
       status,
     );
+  const consentRestart = (c: Context) =>
+    c.html(
+      <Page title="Connect an AI">
+        <ConsentRestart />
+      </Page>,
+      400,
+    );
   app.get("/login", (c) => signIn(c, new URL(c.req.url).searchParams));
   app.get("/signup", (c) => signUp(c, new URL(c.req.url).searchParams));
+  // Where an email sign-up that carried a connection request lands: the
+  // sign-in page for that same request. The notice comes from this path, as
+  // the signature covers every parameter of the query.
+  app.get("/login/check-email", async (c) => {
+    const query = new URL(c.req.url).searchParams;
+    const signed = oauthQuery(query);
+    if (!signed) return c.redirect("/login", 303);
+    if (!(await liveRequest(signed)))
+      return signIn(c, new URLSearchParams(), {
+        alert: EXPIRED_REQUEST_MESSAGES.signin,
+        status: 400,
+      });
+    return signIn(
+      c,
+      query,
+      {},
+      undefined,
+      "Check your email for a verification link. After you verify, come back to this tab and sign in to finish connecting your AI.",
+    );
+  });
   app.get("/verify", (c) =>
     c.html(
       <Page title="Verify your email" notice={notice(c.req.query("notice"))}>
@@ -346,13 +377,7 @@ export function createApp(
     const address = (await verifyOAuthQueryParams(query.toString(), secret))
       ? redirectAddress(query)
       : null;
-    if (!address)
-      return c.html(
-        <Page title="Connect an AI">
-          <ConsentRestart />
-        </Page>,
-        400,
-      );
+    if (!address) return consentRestart(c);
     return c.html(
       <Page title="Connect an AI">
         <Consent query={query} address={address} />
@@ -426,6 +451,34 @@ export function createApp(
   app.post("/form/:action", async (c) => {
     const parsed = await parseFormSubmission(c.req.raw, c.req.param("action"));
     if (parsed instanceof Response) return parsed;
+    // A connection request is checked here first, as native's own hook checks
+    // it, so a dead one (expired or altered) spends nothing: no rate count, no
+    // Turnstile token, no password check. Its form comes back without it.
+    const request = parsed.fields.get("oauth_query");
+    const carriesRequest =
+      !!request &&
+      ["signin", "signup", "social", "consent"].includes(parsed.action);
+    const expiredRequest = () =>
+      parsed.action === "consent"
+        ? consentRestart(c)
+        : parsed.action === "signup"
+          ? signUp(
+              c,
+              new URLSearchParams(),
+              { alert: EXPIRED_REQUEST_MESSAGES.signup, status: 400 },
+              {
+                name: parsed.fields.get("name") ?? undefined,
+                email: parsed.fields.get("email") ?? undefined,
+              },
+            )
+          : signIn(
+              c,
+              new URLSearchParams(),
+              { alert: EXPIRED_REQUEST_MESSAGES.signin, status: 400 },
+              parsed.fields.get("email") ?? undefined,
+            );
+    if (carriesRequest && !(await liveRequest(request)))
+      return expiredRequest();
     if (parsed.action === "revoke") {
       const s = await current(c);
       if (
@@ -455,11 +508,36 @@ export function createApp(
     }
     if (response.status >= 300 && response.status < 400) {
       const destination = response.headers.get("location");
+      // Native's verification redirect says how it went, and is not followed:
+      // the button's answer is a page, and no cookie (verifying signs no one
+      // in). Only native's own success shows "Email verified".
+      if (parsed.action === "verify-email" && destination)
+        return new URL(destination, AUTH_ORIGIN).searchParams.has("error")
+          ? c.html(
+              <Page title="Verification link didn’t work">
+                <VerificationFailed />
+              </Page>,
+              400,
+            )
+          : c.html(
+              <Page title="Email verified">
+                <EmailVerified />
+              </Page>,
+            );
       return destination ? navigate(c, response, destination) : response;
     }
     if (response.ok && typeof data.url === "string")
       return navigate(c, response, data.url);
     if (!response.ok) {
+      // A request live at the check above can expire on the way to native,
+      // whose hook then refuses it with a 400: the same page, whatever was
+      // spent. Any other status keeps its own handling (a 5xx is uncertain).
+      if (
+        carriesRequest &&
+        response.status === 400 &&
+        data.error === "invalid_signature"
+      )
+        return expiredRequest();
       const outcome = classifyFormRefusal(
         parsed.action,
         response.status,
@@ -477,10 +555,33 @@ export function createApp(
       }
       return tryAgain(c, outcome.alert, outcome.retry, outcome.status);
     }
+    // Sign out and a new password answer with the sign-in page and their own
+    // notice, from native's success alone: no address shows either notice.
+    if (parsed.action === "signout" || parsed.action === "reset") {
+      const page = await signIn(
+        c,
+        new URLSearchParams(),
+        {},
+        undefined,
+        parsed.action === "signout"
+          ? "You’re signed out."
+          : "Your password is set. Sign in to continue.",
+      );
+      for (const cookie of response.headers.getSetCookie())
+        page.headers.append("set-cookie", cookie);
+      return page;
+    }
     const redirectHeaders = new Headers({ "cache-control": "no-store" });
     for (const cookie of response.headers.getSetCookie())
       redirectHeaders.append("set-cookie", cookie);
-    redirectHeaders.set("location", formSuccessDestination(parsed.action));
+    // A sign-up begun from an AI keeps its request: the person signs in here
+    // after verifying.
+    redirectHeaders.set(
+      "location",
+      parsed.action === "signup" && request
+        ? "/login/check-email?" + new URLSearchParams(request).toString()
+        : formSuccessDestination(parsed.action),
+    );
     return new Response(null, { status: 303, headers: redirectHeaders });
   });
   app.onError((error, c) => {

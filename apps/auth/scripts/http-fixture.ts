@@ -136,6 +136,24 @@ export async function httpFixture(
       // Only the exact path: nothing deeper reaches the handler.
       assert.equal((await call(inserted + "/x")).status, 404, inserted);
     }
+    // A query signed as native signs one, live for 10 minutes.
+    const signed = async (entries: Record<string, string>) => {
+      const query = new URLSearchParams(entries);
+      query.set("exp", String(Math.floor(Date.now() / 1000) + 600));
+      const canonical = new URLSearchParams(
+        [...query].sort(([a, x], [b, y]) =>
+          a < b ? -1 : a > b ? 1 : x < y ? -1 : x > y ? 1 : 0,
+        ),
+      );
+      query.set(
+        "sig",
+        await makeSignature(
+          canonical.toString(),
+          (await auth.provider.$context).secret,
+        ),
+      );
+      return query;
+    };
     // F-3: form documents must retain same-origin POST Origin without exposing
     // URL paths/proofs in Referer. This checks policy, not browser serialization.
     {
@@ -163,24 +181,11 @@ export async function httpFixture(
       {
         // A signed consent query, from the compiled app: the form, with the
         // client it names escaped.
-        const query = new URLSearchParams({
+        const query = await signed({
           client_id: "<script>alert(1)</script>",
           redirect_uri: "https://assistant.example.invalid/callback",
           scope: "milton:read",
-          exp: String(Math.floor(Date.now() / 1000) + 600),
         });
-        const canonical = new URLSearchParams(
-          [...query].sort(([a, x], [b, y]) =>
-            a < b ? -1 : a > b ? 1 : x < y ? -1 : x > y ? 1 : 0,
-          ),
-        );
-        query.set(
-          "sig",
-          await makeSignature(
-            canonical.toString(),
-            (await auth.provider.$context).secret,
-          ),
-        );
         const r = await call("/consent?" + query.toString());
         assert.equal(r.status, 200, "signed consent page");
         assert(r.body.includes('action="/form/consent"'));
@@ -766,6 +771,13 @@ export async function httpFixture(
         "fictional_session=two; Path=/; HttpOnly; Secure; SameSite=Lax",
       ];
       const nativeConfirmation = "/api/auth/oauth2/end-session/confirm";
+      const live = (
+        await signed({
+          client_id: "fictional-assistant",
+          redirect_uri: "https://assistant.example.invalid/callback",
+          scope: "milton:read",
+        })
+      ).toString();
       for (const [action, target, escaped, redirect] of [
         [
           "social",
@@ -806,6 +818,8 @@ export async function httpFixture(
       ] as const) {
         const app = createApp(
           {
+            // The forms check a posted request with the provider's secret.
+            provider: auth.provider,
             handler: async (request: Request) => {
               assert.equal(
                 new URL(request.url).pathname,
@@ -849,7 +863,7 @@ export async function httpFixture(
             method: "POST",
             headers: { origin: AUTH_ORIGIN, ...navigation },
             body: new URLSearchParams({
-              oauth_query: "sig=fictional",
+              oauth_query: live,
               accept: "false",
             }),
           });

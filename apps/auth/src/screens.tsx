@@ -229,8 +229,22 @@ export function SignIn({
         <a href={(signup ? "/login" : "/signup") + (query ? "?" + query : "")}>
           {signup ? "Already have an account? Sign in" : "Create an account"}
         </a>
-        <a href="/forgot-password">Forgot password?</a>
-        <a href="/verify">Resend verification email</a>
+        {/* With a connection request, these open beside this tab, which
+            keeps the request. */}
+        <a
+          href="/forgot-password"
+          target={query ? "_blank" : undefined}
+          rel={query ? "noopener" : undefined}
+        >
+          Forgot password?
+        </a>
+        <a
+          href="/verify"
+          target={query ? "_blank" : undefined}
+          rel={query ? "noopener" : undefined}
+        >
+          Resend verification email
+        </a>
       </nav>
     </>
   );
@@ -297,6 +311,37 @@ export function VerifyEmail({ token }: { token: string }) {
       <input type="hidden" name="token" value={token} />
       <button type="submit">Continue</button>
     </form>
+  );
+}
+/** The answer to the verification button when native verified the address;
+ * it signs no one in. */
+export function EmailVerified() {
+  return (
+    <>
+      <p>Your email is verified.</p>
+      <p>
+        Connecting an AI? Go back to the tab where you created your account and
+        sign in there.
+      </p>
+      <p>
+        <a href={APP_ORIGIN + "/login"}>Sign in to Milton</a>
+      </p>
+    </>
+  );
+}
+/** The answer to the verification button when native refused the token. */
+export function VerificationFailed() {
+  return (
+    <>
+      <p role="alert" class="notice">
+        This link didn’t work. It may have expired. Send a new one, or sign in
+        if you already verified.
+      </p>
+      <p>
+        <a href="/verify">Resend verification email</a> ·{" "}
+        <a href={APP_ORIGIN + "/login"}>Sign in to Milton</a>
+      </p>
+    </>
   );
 }
 /** Where Allow sends the code, as the consent screen shows it. */

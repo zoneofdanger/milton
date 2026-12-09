@@ -56,6 +56,16 @@ export const FORM_MESSAGES = frozenNullRecord({
 export const FORM_REFUSED_MESSAGE =
   "This request could not be completed. Check your details or request a new link.";
 
+// A connection request past its signature or expiry, on the form it came with.
+// Not a FORM_MESSAGES entry: a shared one would tell a signed-in person on
+// consent to sign in (the spec in docs/research).
+export const EXPIRED_REQUEST_MESSAGES = frozenNullRecord({
+  signin:
+    "This connection request expired. Sign in here, then start the connection again from your AI.",
+  signup:
+    "This connection request expired. Create your account here, then start the connection again from your AI.",
+});
+
 const FORM_UNCERTAIN_MESSAGE =
   "Milton could not confirm the outcome. Try signing in or request a new link before repeating a security change.";
 
@@ -161,7 +171,8 @@ export function buildFormNativeRequest(
   const { action, path, fields, body } = submission;
   // Native's verification is a GET; the verification page's POST asks it
   // with the token alone and the server's destination, and no browser
-  // header, so it lands where a followed link always did.
+  // header. The app reads native's redirect to that destination and answers
+  // with its own page.
   if (action === "verify-email") {
     return new Request(
       authOrigin +
@@ -272,13 +283,11 @@ export function classifyFormRefusal(
 }
 
 /** Destination URL (with `?notice=done`) after a successful form submission
- * that did not redirect or return a navigation URL. */
+ * that did not redirect or return a navigation URL. Sign out and a new
+ * password never reach it: the app answers those with the sign-in page. */
 export function formSuccessDestination(action: FormAction): string {
   const destination =
-    action === "signin" ||
-    action === "social" ||
-    action === "signout" ||
-    action === "reset"
+    action === "signin" || action === "social"
       ? "/login"
       : action === "signup" || action === "verify"
         ? "/verify"

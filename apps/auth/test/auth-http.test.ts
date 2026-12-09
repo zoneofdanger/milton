@@ -12,6 +12,7 @@ import { format } from "node:util";
 import {
   consentFixture,
   fixtureConfig,
+  signQuery,
   versionedAssets,
 } from "./auth-fixtures.ts";
 
@@ -339,8 +340,10 @@ test("a refused password form stays on its page, keeping email and reset token, 
   const assets = await versionedAssets();
   const refusal = (status: number, body: Record<string, string>) =>
     Response.json(body, { status });
+  const secret = fixtureConfig().AUTH_SECRET;
   const app = createApp(
     {
+      provider: { $context: Promise.resolve({ secret }) },
       pool: {
         query: async (text: string) => ({
           rows: text.includes("milton_auth.account")
@@ -383,8 +386,10 @@ test("a refused password form stays on its page, keeping email and reset token, 
     });
     return [r.status, await r.text()] as const;
   };
-  const secret = "Fictional typed secret";
-  const query = "sig=fictional-sig&client_id=fictional-client";
+  const typed = "Fictional typed secret";
+  const query = (
+    await signQuery([["client_id", "fictional-client"]], secret)
+  ).toString();
   const cases: {
     action: string;
     fields: Record<string, string>;
@@ -415,7 +420,7 @@ test("a refused password form stays on its page, keeping email and reset token, 
     },
     {
       action: "change",
-      fields: { currentPassword: secret },
+      fields: { currentPassword: typed },
       status: 429,
       title: "Account security",
       message: "Too many attempts.",
@@ -425,18 +430,18 @@ test("a refused password form stays on its page, keeping email and reset token, 
     const password = c.action === "signup" || c.action === "signin";
     const [status, html] = await post(c.action, {
       ...c.fields,
-      [password ? "password" : "newPassword"]: secret,
+      [password ? "password" : "newPassword"]: typed,
     });
     expect(status).toBe(c.status);
     expect(html).toContain(`<title>${c.title} · Milton</title>`);
     expect(html).toContain(`<form method="post" action="/form/${c.action}">`);
     expect(html).toMatch(new RegExp(`role="alert"[^>]*>${c.message}`));
-    expect(html).not.toContain(secret);
+    expect(html).not.toContain(typed);
   }
   const [, signup] = await post("signup", {
     name: "Fictional",
     email: "person@example.com",
-    password: secret,
+    password: typed,
   });
   expect(signup).toContain(
     'name="name" type="text" autocomplete="name" value="Fictional"',
@@ -459,11 +464,11 @@ test("a refused password form stays on its page, keeping email and reset token, 
   expect(signup.match(/aria-invalid/g)).toHaveLength(1);
   const [, signin] = await post("signin", {
     email: "person@example.com",
-    password: secret,
+    password: typed,
     oauth_query: query,
   });
   expect(signin).toContain(
-    'name="oauth_query" value="sig=fictional-sig&amp;client_id=fictional-client"',
+    `name="oauth_query" value="${query.replaceAll("&", "&amp;")}"`,
   );
   expect(signin).toContain('id="refusal"');
   expect(signin).toContain('maxlength="256" aria-describedby="refusal"/>');
@@ -474,14 +479,14 @@ test("a refused password form stays on its page, keeping email and reset token, 
   expect(signin).not.toContain("aria-invalid");
   const [, reset] = await post("reset", {
     token: "fictional-reset-token",
-    newPassword: secret,
+    newPassword: typed,
   });
   expect(reset).toContain('name="token" value="fictional-reset-token"');
   expect(reset).toContain(`name="newPassword" ${newPassword}`);
   expect(described(reset)).toHaveLength(1);
   expect(reset.match(/aria-invalid/g)).toHaveLength(1);
   const [, weak] = await post("change", {
-    currentPassword: secret,
+    currentPassword: typed,
     newPassword: "short",
   });
   expect(weak).toContain(`name="newPassword" ${newPassword}`);
@@ -489,8 +494,8 @@ test("a refused password form stays on its page, keeping email and reset token, 
   expect(weak.match(/aria-invalid/g)).toHaveLength(1);
   // A rate limit is about no input: its alert alone announces it.
   const [, security] = await post("change", {
-    currentPassword: secret,
-    newPassword: secret,
+    currentPassword: typed,
+    newPassword: typed,
   });
   expect(described(security)).toEqual(['aria-describedby="password-policy"']);
   expect(security).not.toContain("aria-invalid");
@@ -503,7 +508,7 @@ test("a refused password form stays on its page, keeping email and reset token, 
   // A dead link still points to a new request; 503 keeps its own wording.
   const [spentStatus, spent] = await post("reset", {
     token: "fictional-spent",
-    newPassword: secret,
+    newPassword: typed,
   });
   expect(spentStatus).toBe(400);
   expect(spent).toContain("<title>Please try again · Milton</title>");
@@ -511,7 +516,7 @@ test("a refused password form stays on its page, keeping email and reset token, 
   expect(spent).toContain('<a href="/forgot-password">Try again</a>');
   const [busyStatus, busy] = await post("reset", {
     token: "fictional-unknown",
-    newPassword: secret,
+    newPassword: typed,
   });
   expect(busyStatus).toBe(503);
   expect(busy).toContain("Milton could not confirm the outcome.");
@@ -676,7 +681,7 @@ test("header links return to Milton on /login and /consent, and refresh the app 
   }
 });
 
-test("a mailed verification link shows a page and changes nothing; only its same-origin POST asks native", async () => {
+test("a mailed verification link shows a page and changes nothing; only its same-origin POST asks native, and answers with its own page", async () => {
   const { rmSync } = await import("node:fs");
   const { createApp } = await import("../src/app.tsx");
   const { SECURITY_HEADERS } = await import("../src/http.ts");
@@ -695,9 +700,18 @@ test("a mailed verification link shows a page and changes nothing; only its same
             { error: "retryable_dependency_failure" },
             { status: 503 },
           );
+        // Native's redirects: a dead token's carries its error.
+        const error =
+          token === "fictional-garbage"
+            ? "?error=INVALID_TOKEN"
+            : token === "fictional-expired"
+              ? "?error=TOKEN_EXPIRED"
+              : "";
         return new Response(null, {
           status: 302,
-          headers: { location: "https://auth.meetmilton.com/security" },
+          headers: {
+            location: "https://auth.meetmilton.com/security" + error,
+          },
         });
       },
     } as unknown as import("../src/provider.ts").AuthService,
@@ -782,13 +796,21 @@ test("a mailed verification link shows a page and changes nothing; only its same
   }
   expect(asked).toHaveLength(0);
   // The page's own POST asks native's verification once, with the token and
-  // the server's destination only (never one the form names), and continues
-  // where native sends it.
+  // the server's destination only (never one the form names), and answers
+  // with the verified page, following nowhere and signing no one in.
   const r = await post({ origin }, { callbackURL: "https://evil.example/" });
   expect(r.status).toBe(200);
-  expect(await r.text()).toContain(
-    '<a href="https://auth.meetmilton.com/security">Continue</a>',
+  expect(r.headers.get("set-cookie")).toBeNull();
+  const verified = await r.text();
+  expect(verified).toContain("<title>Email verified · Milton</title>");
+  expect(verified).toContain("<p>Your email is verified.</p>");
+  expect(verified).toContain(
+    "Connecting an AI? Go back to the tab where you created your account and sign in there.",
   );
+  expect(verified).toContain(
+    '<a href="https://app.meetmilton.com/login">Sign in to Milton</a>',
+  );
+  expect(verified).not.toMatch(/http-equiv="refresh"|Continue/);
   expect(asked).toHaveLength(1);
   const native = new URL(asked[0]!.url);
   expect(asked[0]!.method).toBe("GET");
@@ -798,6 +820,24 @@ test("a mailed verification link shows a page and changes nothing; only its same
     ["callbackURL", origin + "/security"],
   ]);
   expect([...asked[0]!.headers]).toEqual([]);
+  // A token native refuses: the didn't-work page, 400.
+  for (const token of ["fictional-garbage", "fictional-expired"]) {
+    const dead = await post({ origin }, { token });
+    expect(dead.status).toBe(400);
+    expect(dead.headers.get("set-cookie")).toBeNull();
+    const html = await dead.text();
+    expect(html).toContain(
+      "<title>Verification link didn’t work · Milton</title>",
+    );
+    expect(html).toContain(
+      "This link didn’t work. It may have expired. Send a new one, or sign in if you already verified.",
+    );
+    expect(html).toContain('<a href="/verify">Resend verification email</a>');
+    expect(html).toContain(
+      '<a href="https://app.meetmilton.com/login">Sign in to Milton</a>',
+    );
+    expect(html).not.toContain("Your email is verified.");
+  }
   // Refused or uncertain, the page's "Try again" goes back to asking for a
   // verification email, not to sign-in, which an unverified address cannot use.
   for (const [token, status] of [
@@ -807,6 +847,307 @@ test("a mailed verification link shows a page and changes nothing; only its same
     const refused = await post({ origin }, { token });
     expect(refused.status).toBe(status);
     expect(await refused.text()).toContain('<a href="/verify">Try again</a>');
+  }
+});
+
+test("an email sign-up begun from an AI lands on sign-in for the same request, with a check-your-email notice", async () => {
+  const { verifyOAuthQueryParams } =
+    await import("@better-auth/oauth-provider");
+  // Native accepts every sign-up, as it does for a new or a known address.
+  const { sign, app, secret } = await consentFixture(async () =>
+    Response.json({ token: null, user: { id: "fictional" } }),
+  );
+  const origin = "https://auth.meetmilton.com";
+  const entries: [string, string][] = [
+    ["client_id", "fictional-assistant"],
+    ["redirect_uri", "https://assistant.example.invalid/callback"],
+    ["response_type", "code"],
+    ["scope", "openid milton:read milton:write"],
+    ["state", "fictional-state"],
+  ];
+  const request = await sign(entries);
+  const signUp = (fields: Record<string, string>) =>
+    app.request(origin + "/form/signup", {
+      method: "POST",
+      headers: {
+        origin,
+        "content-type": "application/x-www-form-urlencoded",
+      },
+      body: new URLSearchParams({
+        name: "Sam Rivera",
+        email: "sam@example.com",
+        password: "Fictional sign-up password",
+        ...fields,
+      }).toString(),
+    });
+  const notice =
+    "Check your email for a verification link. After you verify, come back to this tab and sign in to finish connecting your AI.";
+  const hidden = (html: string) =>
+    [...html.matchAll(/name="oauth_query" value="([^"]*)"/g)].map((m) =>
+      m[1]!.replaceAll("&amp;", "&"),
+    );
+  // With a request: the same parameters, on the check-email path.
+  const kept = await signUp({ oauth_query: request.toString() });
+  expect(kept.status).toBe(303);
+  const landing = new URL(kept.headers.get("location")!, origin);
+  expect(landing.pathname).toBe("/login/check-email");
+  expect([...landing.searchParams]).toEqual([...request]);
+  const page = await app.request(landing.href);
+  expect(page.status).toBe(200);
+  const html = await page.text();
+  expect(html).toContain("<title>Sign in · Milton</title>");
+  expect(html).toContain(`<p role="status" class="notice">${notice}</p>`);
+  // Every form on the page carries the request, and it still verifies.
+  const carried = hidden(html);
+  expect(carried).toHaveLength(3);
+  for (const query of carried)
+    expect(await verifyOAuthQueryParams(query, secret)).toBe(true);
+  // The mail links open beside the tab that holds the request.
+  expect(html).toContain(
+    '<a href="/forgot-password" target="_blank" rel="noopener">',
+  );
+  expect(html).toContain('<a href="/verify" target="_blank" rel="noopener">');
+  // Without one: as before.
+  const plain = await signUp({});
+  expect(plain.status).toBe(303);
+  expect(plain.headers.get("location")).toBe("/verify?notice=done");
+  const login = await (await app.request(origin + "/login")).text();
+  expect(login).toContain('<a href="/forgot-password">');
+  expect(login).toContain('<a href="/verify">');
+  // No request: sign-in. A dead or altered one: the expired alert, 400, no
+  // notice and nothing carried.
+  for (const query of ["", "?state=fictional-state"]) {
+    const r = await app.request(origin + "/login/check-email" + query);
+    expect(r.status).toBe(303);
+    expect(r.headers.get("location")).toBe("/login");
+  }
+  const expired = await sign(entries, {
+    exp: Math.floor(Date.now() / 1000) - 1,
+  });
+  const altered = new URLSearchParams(request);
+  altered.set("state", "fictional-other-state");
+  for (const query of [expired, altered]) {
+    const r = await app.request(origin + "/login/check-email?" + query);
+    expect(r.status).toBe(400);
+    const dead = await r.text();
+    expect(dead).toContain(
+      '<p role="alert" class="notice" id="refusal">This connection request expired. Sign in here, then start the connection again from your AI.</p>',
+    );
+    expect(dead).not.toContain(notice);
+    expect(hidden(dead)).toEqual(["", "", ""]);
+  }
+});
+
+test("a form posted with a dead connection request comes back without it, and native is never asked", async () => {
+  const asked: Request[] = [];
+  // Native holds the rate gate, the Turnstile check and the password check;
+  // none of them may run.
+  const { sign, app } = await consentFixture(
+    async (request) => {
+      asked.push(request);
+      return Response.json({ error: "fixture_native_called" }, { status: 500 });
+    },
+    {
+      AUTH_TURNSTILE_SITE_KEY: "0x4AAAAAAAfictional",
+      AUTH_TURNSTILE_SECRET_KEY: "fictional-turnstile-secret",
+    },
+  );
+  const origin = "https://auth.meetmilton.com";
+  const entries: [string, string][] = [
+    ["client_id", "fictional-assistant"],
+    ["redirect_uri", "https://assistant.example.invalid/callback"],
+    ["scope", "openid milton:read"],
+    ["state", "fictional-state"],
+  ];
+  const expired = (
+    await sign(entries, { exp: Math.floor(Date.now() / 1000) - 1 })
+  ).toString();
+  const post = async (action: string, fields: Record<string, string>) => {
+    const r = await app.request(origin + "/form/" + action, {
+      method: "POST",
+      headers: {
+        origin,
+        "content-type": "application/x-www-form-urlencoded",
+      },
+      body: new URLSearchParams({ oauth_query: expired, ...fields }).toString(),
+    });
+    return [r.status, await r.text()] as const;
+  };
+  const carried = (html: string) =>
+    [...html.matchAll(/name="oauth_query" value="([^"]*)"/g)].map((m) => m[1]);
+  const signInAlert =
+    '<p role="alert" class="notice" id="refusal">This connection request expired. Sign in here, then start the connection again from your AI.</p>';
+  const [signInStatus, signIn] = await post("signin", {
+    email: "sam@example.com",
+    password: "Fictional sign-in password",
+  });
+  expect(signInStatus).toBe(400);
+  expect(signIn).toContain("<title>Sign in · Milton</title>");
+  expect(signIn).toContain(signInAlert);
+  expect(signIn).toContain('value="sam@example.com"');
+  expect(carried(signIn)).toEqual(["", "", ""]);
+  for (const provider of ["google", "github"]) {
+    const [status, html] = await post("social", { provider });
+    expect(status).toBe(400);
+    expect(html).toContain(signInAlert);
+    expect(carried(html)).toEqual(["", "", ""]);
+  }
+  const [signUpStatus, signUp] = await post("signup", {
+    name: "Sam Rivera",
+    email: "sam@example.com",
+    password: "Fictional sign-up password",
+    "cf-turnstile-response": "fictional-widget-token",
+  });
+  expect(signUpStatus).toBe(400);
+  expect(signUp).toContain("<title>Create your account · Milton</title>");
+  expect(signUp).toContain(
+    '<p role="alert" class="notice" id="refusal">This connection request expired. Create your account here, then start the connection again from your AI.</p>',
+  );
+  expect(signUp).toContain('value="Sam Rivera"');
+  expect(signUp).toContain('value="sam@example.com"');
+  expect(carried(signUp)).toEqual(["", "", ""]);
+  // A fresh widget for the next submit.
+  expect(signUp).toContain(
+    '<div class="cf-turnstile" data-sitekey="0x4AAAAAAAfictional" data-action="signup"></div>',
+  );
+  // Allow or Deny: consent's restart page, as its GET shows a dead request.
+  for (const accept of ["true", "false"]) {
+    const [status, html] = await post("consent", {
+      accept,
+      scope: "openid milton:read",
+    });
+    expect(status).toBe(400);
+    expect(html).toContain("<title>Connect an AI · Milton</title>");
+    expect(html).toContain(
+      "<p>Expired or interrupted request? Start the connection again from your AI.</p>",
+    );
+    expect(html).not.toContain('action="/form/consent"');
+  }
+  expect(asked).toHaveLength(0);
+});
+
+test("a request that expires on the way to native gets the same expired page", async () => {
+  // Live at the app's check; native's own hook then finds it dead.
+  const { sign, app } = await consentFixture(async () =>
+    Response.json({ error: "invalid_signature" }, { status: 400 }),
+  );
+  const origin = "https://auth.meetmilton.com";
+  const live = (
+    await sign([
+      ["client_id", "fictional-assistant"],
+      ["redirect_uri", "https://assistant.example.invalid/callback"],
+      ["scope", "openid milton:read"],
+      ["state", "fictional-state"],
+    ])
+  ).toString();
+  const post = async (action: string, fields: Record<string, string>) => {
+    const r = await app.request(origin + "/form/" + action, {
+      method: "POST",
+      headers: {
+        origin,
+        "content-type": "application/x-www-form-urlencoded",
+      },
+      body: new URLSearchParams({ oauth_query: live, ...fields }).toString(),
+    });
+    return [r.status, await r.text()] as const;
+  };
+  const [signInStatus, signIn] = await post("signin", {
+    email: "sam@example.com",
+    password: "Fictional sign-in password",
+  });
+  expect(signInStatus).toBe(400);
+  expect(signIn).toContain(
+    "This connection request expired. Sign in here, then start the connection again from your AI.",
+  );
+  expect(signIn).not.toContain("fictional-state");
+  const [signUpStatus, signUp] = await post("signup", {
+    name: "Sam Rivera",
+    email: "sam@example.com",
+    password: "Fictional sign-up password",
+  });
+  expect(signUpStatus).toBe(400);
+  expect(signUp).toContain(
+    "This connection request expired. Create your account here, then start the connection again from your AI.",
+  );
+  expect(signUp).not.toContain("fictional-state");
+  const [socialStatus, social] = await post("social", { provider: "github" });
+  expect(socialStatus).toBe(400);
+  expect(social).toContain("<title>Sign in · Milton</title>");
+  expect(social).not.toContain("fictional-state");
+  const [consentStatus, consent] = await post("consent", {
+    accept: "true",
+    scope: "openid milton:read",
+  });
+  expect(consentStatus).toBe(400);
+  expect(consent).toContain(
+    "<p>Expired or interrupted request? Start the connection again from your AI.</p>",
+  );
+  // Only native's 400 is that refusal: a 5xx with the same body stays an
+  // uncertain outcome.
+  const uncertain = await consentFixture(async () =>
+    Response.json({ error: "invalid_signature" }, { status: 503 }),
+  );
+  const r = await uncertain.app.request(origin + "/form/signin", {
+    method: "POST",
+    headers: { origin, "content-type": "application/x-www-form-urlencoded" },
+    body: new URLSearchParams({
+      oauth_query: (
+        await uncertain.sign([
+          ["client_id", "fictional-assistant"],
+          ["redirect_uri", "https://assistant.example.invalid/callback"],
+        ])
+      ).toString(),
+      email: "sam@example.com",
+      password: "Fictional sign-in password",
+    }).toString(),
+  });
+  expect(r.status).toBe(503);
+  expect(await r.text()).not.toContain("This connection request expired.");
+});
+
+test("sign out and a new password answer with sign-in and their own notices, which no address shows", async () => {
+  const { app } = await consentFixture(
+    async () =>
+      new Response(JSON.stringify({ status: true }), {
+        headers: {
+          "content-type": "application/json",
+          "set-cookie": "fixture.session=; Max-Age=0; Path=/",
+        },
+      }),
+  );
+  const origin = "https://auth.meetmilton.com";
+  for (const [action, fields, notice] of [
+    ["signout", {}, "You’re signed out."],
+    [
+      "reset",
+      { token: "fictional-reset-token", newPassword: "Fictional new password" },
+      "Your password is set. Sign in to continue.",
+    ],
+  ] as const) {
+    const r = await app.request(origin + "/form/" + action, {
+      method: "POST",
+      headers: {
+        origin,
+        "content-type": "application/x-www-form-urlencoded",
+      },
+      body: new URLSearchParams(fields).toString(),
+    });
+    // Native's success is the only source of the notice, and its cookies
+    // (the cleared session) still reach the browser.
+    expect(r.status).toBe(200);
+    expect(r.headers.getSetCookie()).toEqual([
+      "fixture.session=; Max-Age=0; Path=/",
+    ]);
+    const html = await r.text();
+    expect(html).toContain("<title>Sign in · Milton</title>");
+    expect(html).toContain(`<p role="status" class="notice">${notice}</p>`);
+    // A link cannot claim it.
+    for (const value of ["signed-out", "password-set"]) {
+      const linked = await (
+        await app.request(origin + "/login?notice=" + value)
+      ).text();
+      expect(linked).not.toContain(notice);
+    }
   }
 });
 

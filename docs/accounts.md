@@ -105,15 +105,56 @@ The app never handles passwords or native cookies.
   maximum of 256 accommodates 128 astral characters; the endpoint hook enforces the
   128-code-point ceiling, and original and normalized expansion bounds are both checked
   before expensive hashing.
+- An email sign-up whose form carried a connection request (`oauth_query`), once native
+  accepts it, answers 303 to `/login/check-email?<the request>` in place of
+  `/verify?notice=done`: the ordinary sign-in page for that request, with a notice to
+  verify from the email and come back to this tab to sign in. The request travels
+  exactly as native signed it and the notice comes from the path, since the signature
+  covers every parameter. The notice is the same for every accepted sign-up, so it says
+  nothing about whether the address already had an account. The route checks the
+  request as consent does: with none it answers 303 to `/login`; a dead one (expired or
+  altered) gets the sign-in page without it, status 400, and the alert "This connection
+  request expired. Sign in here, then start the connection again from your AI." A
+  sign-up with no request still lands on `/verify?notice=done`. On a sign-in or
+  sign-up page holding a request, "Forgot password?" and "Resend verification email"
+  open in a new tab (`rel="noopener"`), so this tab keeps it. A request lasts 10 minutes
+  (`codeExpiresIn`, also the authorization code's life; RFC 6749 section 4.1.2 advises at
+  most 10). Spec: [signup keeps connection](research/signup-keeps-connection-spec-2026-12-09.md).
 - Following the mailed verification link shows a page; the button verifies. The link
   (`/api/auth/verify-email?token=…`, its shape unchanged) only renders that page, the same
   for any token, carrying it in a hidden field: the token is not checked, spent or
   logged, so the page can be fetched any number of times, and a link without exactly one
   token gets the try-again page. The button POSTs to `/form/verify-email` (same-origin
   Origin required, as on every form), which asks native's verification with the token
-  and `/security` as the destination, so a live, dead, expired or used link lands where a
-  followed link always did. A press refused for rate (429) or with an uncertain outcome
-  (503) gets the try-again page, its "Try again" leading to `/verify`. Neither signs in.
+  and `/security` as the destination, and reads native's redirect instead of following
+  it. With no `error` (a live token, including a second press of one), the answer is the
+  "Email verified" page: "Your email is verified. Connecting an AI? Go back to the tab
+  where you created your account and sign in there.", and a plain "Sign in to Milton"
+  link to the app's `/login`. With an `error` (`INVALID_TOKEN`, `TOKEN_EXPIRED` or
+  `USER_NOT_FOUND`) it is the "Verification link didn’t work" page, status 400, linking
+  to `/verify` and the app's sign-in. Only native's success shows "Email verified"; no
+  address shows it otherwise. A press refused for rate (429) or with an uncertain outcome
+  (503) gets the try-again page, its "Try again" leading to `/verify`. None signs in.
+- `POST /form/signin`, `/form/signup` and `/form/social` check a posted connection
+  request (`oauth_query`) with `verifyOAuthQueryParams` before anything is sent to
+  native. A dead one (expired or altered) answers 400 with the form re-rendered without
+  it, so nothing is spent on it: no rate count, no Turnstile token, no password check.
+  Sign-in, and Google or GitHub, show the sign-in page with the email kept and "This
+  connection request expired. Sign in here, then start the connection again from your
+  AI."; sign-up shows its page with the name and email kept, a fresh Turnstile widget and
+  "This connection request expired. Create your account here, then start the connection
+  again from your AI." Consent (Allow or Deny) posted with a dead request shows the
+  restart page its GET shows (400). Signing in on that page leaves a session, so the
+  AI's next attempt goes straight to consent. A request live at that check can expire
+  before native's own hook reads it; native's 400 `invalid_signature` then gets the same
+  page, whatever was spent on the way. No `FORM_MESSAGES` entry covers
+  `invalid_signature`: a shared one would tell a signed-in person on consent to sign in.
+- The security page's Sign out answers with the sign-in page and "You’re signed out.";
+  setting a new password, with "Your password is set. Sign in to continue." Each is the
+  form's own answer to native's success, carrying native's cookies, not a redirect: no
+  address shows either notice, so a link cannot tell a signed-in person they are signed
+  out. Other forms that succeed without a destination of their own redirect with "Your
+  request was accepted. Check your email, or sign in again to continue."
 - A 4xx refusal of the sign-up, sign-in, reset or change-password form re-renders that
   page (status 400, or 429 when rate-limited) with the message in a `role="alert"`
   paragraph, refilling the typed name, email, sign-in continuation and reset token but
@@ -397,9 +438,11 @@ secret is in the file you named.
   swallowing, with no provider I/O during HTTP; failure is an uncertain, retryable 503.
 - The server chooses where a mailed link leads, whatever the request carried: a
   verification link (sign-up, resend, or a Google or GitHub registration whose email is
-  unverified) returns to `/security` and a reset link to `/reset-password`, the
-  destinations the app's own forms send. A followed link goes only there too, whatever
-  destination it names and whether its token is live or dead. A Google or GitHub sign-in
+  unverified) opens the verification page, whose button answers with the verified or
+  didn't-work page (native is given `/security`, read and not followed), and a reset
+  link leads to `/reset-password`, the destinations the app's own forms send. A followed
+  link goes only there too, whatever destination it names and whether its token is live
+  or dead. A Google or GitHub sign-in
   or link start names no destination either: its callback leads to `/security` or to the
   native error page, whoever follows it.
 - A message to a reserved `.invalid` address is never queued: it commits the no-op

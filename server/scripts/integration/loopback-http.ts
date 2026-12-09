@@ -216,9 +216,9 @@ export const loopbackHttpStages: readonly IntegrationStage<ServerIntegrationCont
           assert.equal(verified.status, 200, "verification");
           assert(
             (await verified.text()).includes(
-              `<a href="${AUTH_ORIGIN}/security">Continue</a>`,
+              "<title>Email verified · Milton</title>",
             ),
-            "verification lands on account security",
+            "verification answers with the verified page",
           );
           const subject = (
             await owner.query<{ id: string }>(

@@ -34,50 +34,63 @@ export async function versionedAssets() {
   return assets;
 }
 
-// The consent page on a real provider (its database refused), and a query
-// signed as native signs one when authorize sends the browser to /consent.
-export async function consentFixture() {
-  const { rmSync } = await import("node:fs");
-  const { createProvider } = await import("../src/provider.ts");
-  const { createApp } = await import("../src/app.tsx");
+// A query signed as native signs one when authorize sends the browser on,
+// with `secret`; by default it expires in 10 minutes, as native's do.
+export async function signQuery(
+  entries: [string, string][],
+  secret: string,
+  exp = Math.floor(Date.now() / 1000) + 600,
+) {
   const { makeSignature } = await import("better-auth/crypto");
   const { verifyOAuthQueryParams } =
     await import("@better-auth/oauth-provider");
-  const config = fixtureConfig();
+  const query = new URLSearchParams(entries);
+  query.set("exp", String(exp));
+  // Native signs every parameter but sig, sorted by name then value.
+  const canonical = new URLSearchParams(
+    [...query].sort(([a, x], [b, y]) =>
+      a < b ? -1 : a > b ? 1 : x < y ? -1 : x > y ? 1 : 0,
+    ),
+  );
+  query.set("sig", await makeSignature(canonical.toString(), secret));
+  // The fixture signs exactly as the library verifies.
+  if (exp * 1000 > Date.now())
+    expect(await verifyOAuthQueryParams(query.toString(), secret)).toBe(true);
+  return query;
+}
+
+// The consent page on a real provider (its database refused), and a query
+// signed as native signs one when authorize sends the browser to /consent.
+// `handler`, when given, stands in for native; the pages keep the provider's
+// own secret.
+export async function consentFixture(
+  handler?: (request: Request) => Promise<Response>,
+  overrides: Parameters<typeof fixtureConfig>[0] = {},
+) {
+  const { rmSync } = await import("node:fs");
+  const { createProvider } = await import("../src/provider.ts");
+  const { createApp } = await import("../src/app.tsx");
+  const config = fixtureConfig(overrides);
   const refused = async () => {
     throw new Error("fixture_database_refused");
   };
   const pool = { on: () => pool, query: refused, connect: refused };
   const assets = await versionedAssets();
-  const app = createApp(
-    createProvider(config, { pool: pool as unknown as pg.Pool }),
-    assets,
-  );
+  const service = createProvider(config, {
+    pool: pool as unknown as pg.Pool,
+  });
+  const app = createApp(handler ? { ...service, handler } : service, assets);
   rmSync(assets, { recursive: true, force: true });
-  const sign = async (
+  const sign = (
     entries: [string, string][],
     {
       secret = config.AUTH_SECRET,
-      exp = Math.floor(Date.now() / 1000) + 600,
-    } = {},
-  ) => {
-    const query = new URLSearchParams(entries);
-    query.set("exp", String(exp));
-    // Native signs every parameter but sig, sorted by name then value.
-    const canonical = new URLSearchParams(
-      [...query].sort(([a, x], [b, y]) =>
-        a < b ? -1 : a > b ? 1 : x < y ? -1 : x > y ? 1 : 0,
-      ),
-    );
-    query.set("sig", await makeSignature(canonical.toString(), secret));
-    // The fixture signs exactly as the library verifies.
-    if (exp * 1000 > Date.now())
-      expect(await verifyOAuthQueryParams(query.toString(), secret)).toBe(true);
-    return query;
-  };
+      exp,
+    }: { secret?: string; exp?: number } = {},
+  ) => signQuery(entries, secret, exp);
   const page = async (query: URLSearchParams | string, method = "GET") =>
     app.request("https://auth.meetmilton.com/consent?" + query.toString(), {
       method,
     });
-  return { sign, page };
+  return { sign, page, app, secret: config.AUTH_SECRET };
 }

@@ -1,6 +1,8 @@
 /** @jsxImportSource hono/jsx */
 import type { Child } from "hono/jsx";
 import type { StaticAssets } from "@milton/theme/assets";
+import { classifyHost, isLoopbackHost } from "@better-auth/core/utils/host";
+import { isNativePrivateUseRedirectUri } from "@better-auth/core/utils/redirect-uri";
 import { APP_ORIGIN } from "./config.ts";
 
 // Both faces render on every page; preloading lets them arrive before first
@@ -297,7 +299,46 @@ export function VerifyEmail({ token }: { token: string }) {
     </form>
   );
 }
-export function Consent({ query }: { query: URLSearchParams }) {
+/** Where Allow sends the code, as the consent screen shows it. */
+export type RedirectAddress = {
+  kind: "web" | "computer" | "app";
+  shown: string;
+};
+/**
+ * The signed request's one `redirect_uri` as the parser reads it, or null when
+ * Milton cannot describe it and the screen shows no form (docs/accounts.md).
+ */
+export function redirectAddress(
+  query: URLSearchParams,
+): RedirectAddress | null {
+  const [raw, ...more] = query.getAll("redirect_uri");
+  if (raw === undefined || more.length > 0 || !URL.canParse(raw)) return null;
+  const url = new URL(raw);
+  if (url.protocol === "https:" || url.protocol === "http:") {
+    const { kind, literal, canonical } = classifyHost(url.hostname);
+    // isLoopbackHost, plus 0.0.0.0/8 and [::] (and their IPv4-mapped forms).
+    const computer =
+      isLoopbackHost(url.hostname) ||
+      kind === "unspecified" ||
+      (literal === "ipv4" && canonical.startsWith("0."));
+    if (url.protocol === "http:" && !computer) return null;
+    const port = url.port ? ":" + url.port : "";
+    return {
+      kind: computer ? "computer" : "web",
+      shown: url.hostname + port + url.pathname,
+    };
+  }
+  if (!isNativePrivateUseRedirectUri(url)) return null;
+  const host = url.host ? "//" + url.host : "";
+  return { kind: "app", shown: url.protocol + host + url.pathname };
+}
+export function Consent({
+  query,
+  address,
+}: {
+  query: URLSearchParams;
+  address: RedirectAddress;
+}) {
   const requested = (query.get("scope") ?? "").split(" ");
   const canWrite = requested.includes("milton:write");
   if (!requested.includes("milton:read"))
@@ -313,11 +354,12 @@ export function Consent({ query }: { query: URLSearchParams }) {
       <p>
         The AI{" "}
         <strong class="identifier">
-          {query.get("client_id") ?? "Unknown client"}
+          <bdi>{query.get("client_id") ?? "Unknown client"}</bdi>
         </strong>{" "}
         is asking to connect to your writing. Check that this is the AI you
         intended.
       </p>
+      <AddressLine address={address} />
       <form method="post" action="/form/consent">
         <input type="hidden" name="oauth_query" value={query.toString()} />
         <fieldset>
@@ -369,9 +411,32 @@ export function Consent({ query }: { query: URLSearchParams }) {
     </>
   );
 }
+function AddressLine({
+  address: { kind, shown },
+}: {
+  address: RedirectAddress;
+}) {
+  const at = (
+    <strong class="identifier">
+      <bdi>{shown}</bdi>
+    </strong>
+  );
+  if (kind === "web") return <p>Allow sends you back to {at}.</p>;
+  if (kind === "app")
+    return <p>Allow opens an app on this device through {at}.</p>;
+  return (
+    <p>
+      Allow sends you back to an app on this computer, at {at}. Any app on this
+      computer can use that address. Allow only if you started this yourself.
+    </p>
+  );
+}
 const RESTART =
   "Expired or interrupted request? Start the connection again from your AI.";
-/** In place of the consent form, for a request native did not sign. */
+/**
+ * In place of the consent form, for a request native did not sign or whose
+ * redirect_uri the screen cannot describe.
+ */
 export function ConsentRestart() {
   return <p>{RESTART}</p>;
 }

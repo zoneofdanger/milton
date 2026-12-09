@@ -236,6 +236,32 @@ The app never handles passwords or native cookies.
   connection again from your AI." The signature is not tied to the browser: anyone
   holding the URL before it expires sees the same page, and Allow or Deny then needs
   their own session.
+- The consent screen shows the two facts Milton holds about the AI: the client ID its
+  request carries, in the first sentence, and, in one line under it, the address Allow
+  sends the code to, read from the signed `redirect_uri` (Peter, 2026-12-09). The
+  address is where the code goes, not proof of who runs the AI: one host such as
+  `chatgpt.com` serves many clients, and nothing on the screen names who runs the AI.
+  The address is what the URL parser returns, never the raw string: the hostname (for
+  http and https, lowercase, and punycode for a non-ASCII name, so a look-alike shows as
+  `xn--…`; an app's own scheme keeps its host as written), the port when it is not the
+  scheme's default, and the full path, which wraps and is never shortened. User info, query and fragment are never shown. Both the client ID and the
+  address sit in `<bdi>`. A signed request with no `redirect_uri`, two, one the parser
+  cannot read, or any other kind of address (`http://example.com/cb`) gets the same 400
+  and restart line, with no form and no client. Native refuses a missing or unregistered
+  `redirect_uri` before consent, and registration refuses the other kinds, so this
+  refuses nothing that works. Otherwise the line is one of three:
+  - https on a public name: "Allow sends you back to
+    **chatgpt.com/connector_platform_oauth_redirect**."
+  - http or https on this computer: "Allow sends you back to an app on this computer,
+    at **localhost:53124/callback**. Any app on this computer can use that address.
+    Allow only if you started this yourself." This computer means, after trailing dots
+    are removed, `localhost`, any name ending `.localhost`, any `127.0.0.0/8` or
+    `0.0.0.0/8` address, `[::1]`, `[::]`, and the IPv4-mapped IPv6 forms of those
+    addresses; the parser reads `https://2130706433/cb` as `127.0.0.1`, so it is one.
+  - an app's own scheme, as native's `isNativePrivateUseRedirectUri` defines it: "Allow
+    opens an app on this device through
+    **cursor://anysphere.cursor-mcp/oauth/callback**." The scheme is shown, then
+    `//host` when the address has one, then the path (`com.example.app:/oauth/callback`).
 - The consent screen offers Read only, and Read and write only when the AI's request
   includes `milton:write`. It preselects Read and write when that is offered, otherwise
   Read only; the person can still choose Read only. Read only reads memos as reports;

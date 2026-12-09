@@ -568,6 +568,7 @@ test("consent preselects Read and write when the AI asks for milton:write, else 
     const r = await page(
       await sign([
         ["client_id", "fictional-ai"],
+        ["redirect_uri", "https://assistant.example.invalid/callback"],
         ["scope", scope],
       ]),
     );
@@ -634,6 +635,7 @@ test("header links return to Milton on /login and /consent, and refresh the app 
   const consentRes = await page(
     await sign([
       ["client_id", "fictional-ai"],
+      ["redirect_uri", "https://assistant.example.invalid/callback"],
       ["scope", "openid milton:read"],
     ]),
   );
@@ -1013,6 +1015,7 @@ test("consent renders only a request the server signed: an altered, extended, ex
     await page(
       await sign([
         ["client_id", "<script>alert(1)</script>"],
+        ["redirect_uri", "https://assistant.example.invalid/callback"],
         ["scope", "openid milton:read"],
       ]),
     )
@@ -1034,6 +1037,10 @@ test("consent renders only a request the server signed: an altered, extended, ex
     ["client_id changed", changed("client_id", "fictional-impostor")],
     ["scope widened", changed("scope", "openid milton:read milton:write")],
     ["client_id twice", appended("client_id", "fictional-impostor")],
+    [
+      "redirect_uri twice",
+      appended("redirect_uri", "https://fictional-impostor.example/cb"),
+    ],
     ["unsigned parameter added", appended("login_hint", "fictional-impostor")],
     ["sig twice", appended("sig", signed.get("sig")!)],
     [
@@ -1053,6 +1060,254 @@ test("consent renders only a request the server signed: an altered, extended, ex
     expect(body, label).not.toContain("Allow connection");
   }
   expect((await page(changed("client_id", "x"), "HEAD")).status).toBe(400);
+});
+
+// The consent screen's address line: docs/accounts.md (the auth service).
+const shownAt = (address: string) =>
+  `<strong class="identifier"><bdi>${address}</bdi></strong>`;
+const backTo = (address: string) =>
+  `<p>Allow sends you back to ${shownAt(address)}.</p>`;
+const thisComputer = (address: string) =>
+  `<p>Allow sends you back to an app on this computer, at ${shownAt(address)}. Any app on this computer can use that address. Allow only if you started this yourself.</p>`;
+const opensApp = (address: string) =>
+  `<p>Allow opens an app on this device through ${shownAt(address)}.</p>`;
+const restartLine =
+  "Expired or interrupted request? Start the connection again from your AI.";
+
+test("consent says where Allow sends the person back, from the signed redirect_uri, and shows no form for an address it cannot describe", async () => {
+  const { sign, page } = await consentFixture();
+  const consent = (redirect: string, clientId = "fictional-ai") =>
+    sign([
+      ["client_id", clientId],
+      ["redirect_uri", redirect],
+      ["scope", "openid milton:read"],
+    ]);
+  const accepted: [string, string][] = [
+    [
+      "https://chatgpt.com/connector_platform_oauth_redirect",
+      backTo("chatgpt.com/connector_platform_oauth_redirect"),
+    ],
+    [
+      "http://localhost:53124/callback",
+      thisComputer("localhost:53124/callback"),
+    ],
+    [
+      "cursor://anysphere.cursor-mcp/oauth/callback",
+      opensApp("cursor://anysphere.cursor-mcp/oauth/callback"),
+    ],
+    [
+      "http://127.0.0.1:53124/callback",
+      thisComputer("127.0.0.1:53124/callback"),
+    ],
+    ["http://localhost/cb", thisComputer("localhost/cb")],
+    ["https://app.localhost/cb", thisComputer("app.localhost/cb")],
+    ["https://app.localhost./cb", thisComputer("app.localhost./cb")],
+    ["https://0.0.0.0:53124/cb", thisComputer("0.0.0.0:53124/cb")],
+    ["https://[::]:53124/cb", thisComputer("[::]:53124/cb")],
+    ["http://[::ffff:127.0.0.1]/cb", thisComputer("[::ffff:7f00:1]/cb")],
+    ["https://2130706433/cb", thisComputer("127.0.0.1/cb")],
+    [
+      "com.example.app:/oauth/callback",
+      opensApp("com.example.app:/oauth/callback"),
+    ],
+    ["https://203.0.113.7/cb", backTo("203.0.113.7/cb")],
+    ["https://xn--chatgt-9ya.com/cb", backTo("xn--chatgt-9ya.com/cb")],
+  ];
+  for (const [redirect, line] of accepted) {
+    const r = await page(await consent(redirect));
+    expect(r.status, redirect).toBe(200);
+    const body = await r.text();
+    expect(body, redirect).toContain(
+      `<p>The AI <strong class="identifier"><bdi>fictional-ai</bdi></strong> is asking to connect to your writing.`,
+    );
+    expect(body, redirect).toContain(line);
+    expect(body, redirect).toContain(
+      '<form method="post" action="/form/consent">',
+    );
+  }
+  // A document client whose code goes to another host: both are shown.
+  const cross = await (
+    await page(
+      await consent(
+        "https://callback.example.net/oauth/done",
+        "https://ai.example.com/oauth/client.json",
+      ),
+    )
+  ).text();
+  expect(cross).toContain(
+    `<p>The AI ${shownAt("https://ai.example.com/oauth/client.json")} is asking`,
+  );
+  expect(cross).toContain(backTo("callback.example.net/oauth/done"));
+  const refused: [string, URLSearchParams][] = [
+    [
+      "no redirect_uri",
+      await sign([
+        ["client_id", "fictional-ai"],
+        ["scope", "openid milton:read"],
+      ]),
+    ],
+    ["not a url", await consent("not a url")],
+    ["plain http elsewhere", await consent("http://example.com/cb")],
+    [
+      "redirect_uri signed twice",
+      await sign([
+        ["client_id", "fictional-ai"],
+        ["redirect_uri", "https://chatgpt.com/cb"],
+        ["redirect_uri", "https://example.com/cb"],
+        ["scope", "openid milton:read"],
+      ]),
+    ],
+  ];
+  for (const [label, query] of refused) {
+    const r = await page(query);
+    expect(r.status, label).toBe(400);
+    const body = await r.text();
+    expect(body, label).toContain(restartLine);
+    expect(body, label).not.toContain("<form");
+    expect(body, label).not.toContain("fictional-ai");
+    expect(body, label).not.toContain("Allow");
+  }
+});
+
+test("the consent address shows the parser's host and path, never user info, query or fragment, and warns for every same-computer host", async () => {
+  const { Consent, redirectAddress } = await import("../src/screens.tsx");
+  // Hosts the rule calls this computer, as typed in a redirect URI.
+  const computer = [
+    "localhost",
+    "LOCALHOST",
+    "localhost.",
+    "app.localhost",
+    "App.Localhost..",
+    "127.0.0.1",
+    "127.255.0.9",
+    "2130706433",
+    "0.0.0.0",
+    "0.1.2.3",
+    "[::1]",
+    "[0:0:0:0:0:0:0:1]",
+    "[::]",
+    "[::ffff:127.0.0.1]",
+    "[::ffff:7f00:1]",
+    "[::ffff:0.0.0.0]",
+    "[::ffff:0:1]",
+  ];
+  const elsewhere = [
+    "chatgpt.com",
+    "ChatGPT.com",
+    "xn--chatgt-9ya.com",
+    "chatgрt.com",
+    "203.0.113.7",
+    "10.0.0.1",
+    "1.0.0.127",
+    "[2001:db8::1]",
+    "localhost.example.com",
+    "127.0.0.1.example.com",
+  ];
+  const paths = ["/cb", "/", "/oauth/a%20b/callback"];
+  const hidden = [
+    "fictional-user",
+    "fictional-pass",
+    "fictional-q",
+    "fictional-f",
+  ];
+  let checked = 0;
+  for (const scheme of [
+    "https",
+    "http",
+    "cursor",
+    "com.example.app",
+    "ftp",
+    "ws",
+    "javascript",
+    "data",
+  ])
+    for (const host of [...computer, ...elsewhere])
+      for (const userinfo of ["", "fictional-user:fictional-pass@"])
+        for (const port of ["", ":443", ":53124"])
+          for (const path of paths)
+            for (const tail of [
+              "",
+              "?fictional-q=1",
+              "#fictional-f",
+              "?fictional-q=1#fictional-f",
+            ]) {
+              const raw = `${scheme}://${userinfo}${host}${port}${path}${tail}`;
+              const local = computer.includes(host);
+              const expected =
+                scheme === "https"
+                  ? local
+                    ? "computer"
+                    : "web"
+                  : scheme === "http"
+                    ? local
+                      ? "computer"
+                      : null
+                    : scheme === "cursor" || scheme === "com.example.app"
+                      ? "app"
+                      : null;
+              const query = new URLSearchParams([
+                ["client_id", "fictional-ai"],
+                ["redirect_uri", raw],
+                ["scope", "openid milton:read"],
+              ]);
+              const address = redirectAddress(query);
+              expect(address?.kind ?? null, raw).toBe(expected);
+              if (!address) continue;
+              const url = new URL(raw);
+              expect(address.shown, raw).toContain(url.hostname);
+              expect(address.shown, raw).toContain(url.pathname);
+              if (url.port)
+                expect(address.shown, raw).toContain(":" + url.port);
+              for (const word of hidden)
+                expect(address.shown, raw).not.toContain(word);
+              const html = String(Consent({ query, address }));
+              expect(html, raw).toContain(shownAt(address.shown));
+              expect(html.includes("Any app on this computer"), raw).toBe(
+                expected === "computer",
+              );
+              // The hidden field carries the signed query back to native.
+              const seen = html.replace(/<input type="hidden"[^>]*>/, "");
+              for (const word of hidden) expect(seen, raw).not.toContain(word);
+              checked++;
+            }
+  for (const scheme of ["com.example.app", "cursor"])
+    for (const path of paths)
+      for (const tail of ["", "?fictional-q=1#fictional-f"]) {
+        const raw = `${scheme}:${path}${tail}`;
+        const address = redirectAddress(
+          new URLSearchParams([["redirect_uri", raw]]),
+        );
+        expect(address, raw).toEqual(
+          scheme === "com.example.app"
+            ? { kind: "app", shown: `${scheme}:${path}` }
+            : null,
+        );
+      }
+  expect(checked).toBeGreaterThan(1000);
+  // No address, one the parser cannot read, or two: no form.
+  for (const query of [
+    new URLSearchParams([["client_id", "fictional-ai"]]),
+    new URLSearchParams([["redirect_uri", "not a url"]]),
+    new URLSearchParams([["redirect_uri", ""]]),
+    new URLSearchParams([
+      ["redirect_uri", "https://chatgpt.com/cb"],
+      ["redirect_uri", "https://chatgpt.com/cb"],
+    ]),
+  ])
+    expect(redirectAddress(query), query.toString()).toBeNull();
+});
+
+test("the Consent component shows a look-alike name as the parser's punycode", async () => {
+  const { Consent, redirectAddress } = await import("../src/screens.tsx");
+  const query = new URLSearchParams([
+    ["client_id", "fictional-ai"],
+    ["redirect_uri", "https://chatgрt.com/cb"],
+    ["scope", "openid milton:read"],
+  ]);
+  const address = redirectAddress(query)!;
+  const html = String(Consent({ query, address }));
+  expect(html).toContain(backTo("xn--chatgt-frf.com/cb"));
+  expect(html).not.toContain("chatgрt");
 });
 
 test("an auth form whose body is not UTF-8, over 16 KiB or holds NUL is refused before database access", async () => {

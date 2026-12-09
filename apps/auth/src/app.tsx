@@ -243,7 +243,11 @@ export function createApp(
       ? "Your request was accepted. Check your email, or sign in again to continue."
       : value === "retry"
         ? "This request could not be completed. Check your details and try again. Expired links require a new request."
-        : undefined;
+        : value === "signed-out"
+          ? "You’re signed out."
+          : value === "password-set"
+            ? "Your password is set. Sign in to continue."
+            : undefined;
   app.get("/", (c) => c.redirect("/login", 303));
   // The pages a password form's refusal re-renders, with its alert and status,
   // and the inputs the alert is about when it is about what was typed.

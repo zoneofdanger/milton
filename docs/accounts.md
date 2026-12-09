@@ -114,7 +114,8 @@ The app never handles passwords or native cookies.
   nothing about whether the address already had an account. The route checks the
   request as consent does: with none it answers 303 to `/login`; a dead one (expired or
   altered) gets the sign-in page without it, status 400, and the alert "This connection
-  request expired. Sign in here, then start the connection again from your AI." A sign-up with no request still lands on `/verify?notice=done`. On a sign-in or
+  request expired. Sign in here, then start the connection again from your AI." A
+  sign-up with no request still lands on `/verify?notice=done`. On a sign-in or
   sign-up page holding a request, "Forgot password?" and "Resend verification email"
   open in a new tab (`rel="noopener"`), so this tab keeps it. A request lasts 10 minutes
   (`codeExpiresIn`, also the authorization code's life; RFC 6749 section 4.1.2 advises at
@@ -146,6 +147,10 @@ The app never handles passwords or native cookies.
   restart page its GET shows (400). Signing in on that page leaves a session, so the
   AI's next attempt goes straight to consent. No `FORM_MESSAGES` entry covers native's
   `invalid_signature`: a shared one would tell a signed-in person on consent to sign in.
+- After the security page's Sign out, the sign-in page says "You’re signed out."; after
+  setting a new password, "Your password is set. Sign in to continue." Other forms that
+  succeed without a destination of their own keep "Your request was accepted. Check your
+  email, or sign in again to continue."
 - A 4xx refusal of the sign-up, sign-in, reset or change-password form re-renders that
   page (status 400, or 429 when rate-limited) with the message in a `role="alert"`
   paragraph, refilling the typed name, email, sign-in continuation and reset token but

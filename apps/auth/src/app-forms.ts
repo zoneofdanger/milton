@@ -282,14 +282,14 @@ export function classifyFormRefusal(
   };
 }
 
-/** Destination URL (with `?notice=done`) after a successful form submission
- * that did not redirect or return a navigation URL. */
+/** Destination URL, with its notice, after a successful form submission that
+ * did not redirect or return a navigation URL. Sign out and a new password
+ * have their own notices; the rest say `done`. */
 export function formSuccessDestination(action: FormAction): string {
+  if (action === "signout") return "/login?notice=signed-out";
+  if (action === "reset") return "/login?notice=password-set";
   const destination =
-    action === "signin" ||
-    action === "social" ||
-    action === "signout" ||
-    action === "reset"
+    action === "signin" || action === "social"
       ? "/login"
       : action === "signup" || action === "verify"
         ? "/verify"

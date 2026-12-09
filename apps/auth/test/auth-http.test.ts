@@ -1016,6 +1016,37 @@ test("a form posted with a dead connection request comes back without it, and na
   expect(asked).toHaveLength(0);
 });
 
+test("sign out and a new password land on sign-in with their own notices", async () => {
+  const { app } = await consentFixture(async () =>
+    Response.json({ status: true }),
+  );
+  const origin = "https://auth.meetmilton.com";
+  for (const [action, fields, notice] of [
+    ["signout", {}, "You’re signed out."],
+    [
+      "reset",
+      { token: "fictional-reset-token", newPassword: "Fictional new password" },
+      "Your password is set. Sign in to continue.",
+    ],
+  ] as const) {
+    const r = await app.request(origin + "/form/" + action, {
+      method: "POST",
+      headers: {
+        origin,
+        "content-type": "application/x-www-form-urlencoded",
+      },
+      body: new URLSearchParams(fields).toString(),
+    });
+    expect(r.status).toBe(303);
+    const page = await app.request(
+      new URL(r.headers.get("location")!, origin).href,
+    );
+    const html = await page.text();
+    expect(html).toContain("<title>Sign in · Milton</title>");
+    expect(html).toContain(`<p role="status" class="notice">${notice}</p>`);
+  }
+});
+
 test("native's sign-out pages render in Milton's page shell, keeping their status, cookies and confirmation form", async () => {
   const { createApp } = await import("../src/app.tsx");
   const { SECURITY_HEADERS } = await import("../src/http.ts");

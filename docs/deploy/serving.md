@@ -10,8 +10,8 @@ covers:
 
 Rewritten in place by the release coordinator at every release, never appended to; the
 release's record goes in [history](../history.md). How to release and roll back:
-[releases](releases.md). As of 2026-12-08 22:42Z (after enabling Cloudflare Turnstile on
-`milton-auth-turnstile-0ad7def` with `milton-auth-env` version 3).
+[releases](releases.md). As of 2026-12-09 05:03Z (after #256, refresh tokens for every MCP
+sign-in and sliding approvals, on `milton-auth-refresh-b9f9aa1` with native `011`).
 
 ## Services
 
@@ -89,16 +89,21 @@ store_config`, and tightens account/memo-deletion copy ahead of `0018`; no schem
   `sha256:370e09df97c17ed790da17ededef9a6563e6c1e6ca8d988e478f72ee04b19037` (#124). Below that, `milton-*-tweaks-bab745d`, `milton-admit-00015-cwp` and image
   `sha256:cbc0e41cd1aad421937dbb9d45a72ad7dbeefb725db6e866e8243973ead11d04` (#121). The
   degraded pre-#121 (`6b7a679`) rollback target is retired; fix forward below #121.
-- **Auth and its jobs:** `milton-auth-turnstile-0ad7def`, `milton-auth-mail` and
+- **Auth and its jobs:** `milton-auth-refresh-b9f9aa1`, `milton-auth-mail` and
   `milton-auth-maint` on image
+  `sha256:075073d4209198a19139c14d7da4682b79e7e80522a5438ec78502c8133179ab` (main at
+  `b9f9aa1`, tagged `runtime:auth-refresh-b9f9aa1`; amd64 `sha256:f2ebbbc7…`; Node
+  v26.14.0), with `milton-auth` and `milton-auth-mail` pinned to `milton-auth-env` version
+  `3` (Cloudflare Turnstile keys for `auth.meetmilton.com`, managed widget sitekey
+  `0x4AAAAAAGmsO0HoM70p2OwY`). Code rollback, service and both jobs together:
+  `milton-auth-turnstile-0ad7def` and image
   `sha256:6168139b0d74bffde8c9203b7192e33e1ebf39ab73134974137f69787cd57074` (main at
-  `0ad7def`, tagged `runtime:auth-wave4-0ad7def`; amd64 `sha256:2dc2fad0…`; Node v26.14.0),
-  with `milton-auth` and `milton-auth-mail` pinned to `milton-auth-env` version `3`
-  (adds Cloudflare Turnstile keys for `auth.meetmilton.com`, managed widget sitekey
-  `0x4AAAAAAGmsO0HoM70p2OwY`, deployed 2026-12-08 22:42Z). Rollback to Turnstile off
-  (same image, config only): route `milton-auth` back to `milton-auth-wave4-0ad7def` and
-  re-pin `milton-auth-mail` to `milton-auth-env` version `2` (preserved). Code rollback,
-  service and both jobs together: `milton-auth-wave2-e83974a` and image
+  `0ad7def`, tagged `runtime:auth-wave4-0ad7def`; amd64 `sha256:2dc2fad0…`), with no
+  schema step: native `011` only adds the slide, which that code runs on unchanged, but its
+  MCP sign-ins get a refresh token only when the AI asks for `offline_access`. Rollback to
+  Turnstile off as well: route `milton-auth` to `milton-auth-wave4-0ad7def` (same image as
+  `turnstile`) and re-pin `milton-auth-mail` to `milton-auth-env` version `2` (preserved).
+  Below that, service and both jobs together: `milton-auth-wave2-e83974a` and image
   `sha256:1180aeb939d0978d06b8d338f75e78f310c0cf3c746a7b046aa4c2dcb428eaad` (main at
   `e83974a`, tagged `runtime:auth-wave2-e83974a`; amd64 `sha256:9993d3c6…`), with no schema
   step (encrypted mail envelope unchanged across Wave 4); it can run apart from the app's.
@@ -161,11 +166,11 @@ store_config`, and tightens account/memo-deletion copy ahead of `0018`; no schem
   columns (`memo_changes.{by,tweak_id}`, `memos.{rounds,report_id,served_tweak_ids}`,
   `store_config.limits_json`), and rewrote `memos_first_draft` (without `rounds`) and
   `memo_changes_labels` (`about IS NULL OR about = 'format'`). Pre-migration snapshot below.
-- Native auth ledger: 001–010 (`010-safe-cleanup-json`, 2026-12-07 20:43Z: guards both
-  `value::jsonb` casts in `milton_guard.cleanup_operation` with
-  `pg_catalog.pg_input_is_valid(value, 'pg_catalog.jsonb')` so corrupt verification rows
-  cannot poison cleanup). Additive and backward-compatible with `5129e34`; its
-  pre-migration snapshot is below.
+- Native auth ledger: 001–011 (`011-sliding-approval`, 2026-12-09 05:02Z, #256: replaces
+  `milton_guard.token_gate` so each new refresh-token row moves its approval's
+  `expires_at` to `greatest(expires_at, now() + 30 days)`; checks unchanged, no data
+  changed). Additive and backward-compatible with `0ad7def`; its pre-migration snapshot is
+  below.
 - Owner files: `000-app-owner.sql` through `017-memo-roles.sql`, all applied (`017` on
   2026-12-08 04:41Z, restating exact table and column grants on the 4 surviving memo
   tables). `005-app-roles.sql`, `014-memos-roles.sql` and `016-memo-evidence-roles.sql`
@@ -193,6 +198,9 @@ store_config`, and tightens account/memo-deletion copy ahead of `0018`; no schem
 - `snap-rapid-mountain-b878mygj` (`before-0018-drop-retired-writing-pr251`, 2026-12-08
   04:40:37Z): the pre-`0018` schema with the 5 retired legacy tables (0 real-user rows) and
   6 retired columns, and the restore point if ever rolling below `#249`.
+- `snap-old-waterfall-b89urmfr` (`before-011-sliding-approval-pr256`, 2026-12-09
+  05:01:20Z): the schema before native 011 (one function replaced, no data changed, so no
+  code rollback needs it).
 - `snap-fancy-hat-b8j5ls14` (pre-cutover, 2026-11-07): excluded from recovery; restoring it
   is Peter's decision ([migrations](migrations.md#database-recovery)).
 - Other manual pre-migration snapshots are kept until deleted; scheduled ones last 14 days.

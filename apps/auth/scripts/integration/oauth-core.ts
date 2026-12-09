@@ -550,18 +550,35 @@ export const oauthCoreStages: readonly IntegrationStage<AuthIntegrationContext>[
               )
             ).rows[0].binding;
           assert(await live());
-          const revoked = await service.handler(
-            new Request(ISSUER + "/oauth2/revoke", {
-              method: "POST",
-              headers: { "content-type": "application/x-www-form-urlencoded" },
-              body: new URLSearchParams({
-                token: revoking.refresh_token!,
-                token_type_hint: "refresh_token",
-                client_id: assistant.client_id,
-                client_secret: assistant.client_secret,
+          // The revoke makes several adapter calls, each retiring the family;
+          // the request logs one line.
+          const retired: unknown[][] = [];
+          const original = console.error;
+          console.error = (...args: unknown[]) => {
+            if (args[0] === "auth_token_family_retired") retired.push(args);
+            else original(...args);
+          };
+          const revoked = await service
+            .handler(
+              new Request(ISSUER + "/oauth2/revoke", {
+                method: "POST",
+                headers: {
+                  "content-type": "application/x-www-form-urlencoded",
+                },
+                body: new URLSearchParams({
+                  token: revoking.refresh_token!,
+                  token_type_hint: "refresh_token",
+                  client_id: assistant.client_id,
+                  client_secret: assistant.client_secret,
+                }),
               }),
-            }),
-            TEST_PEER,
+              TEST_PEER,
+            )
+            .finally(() => (console.error = original));
+          assert.deepEqual(
+            retired,
+            [["auth_token_family_retired", '{"cause":"revoke"}']],
+            "a revoke logs one fixed line",
           );
           assert.equal(revoked.status, 200);
           assert.equal(

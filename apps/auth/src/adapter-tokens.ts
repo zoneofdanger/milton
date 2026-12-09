@@ -65,12 +65,15 @@ export function wrapTokenReferenceAdapter(params: {
             await sql`select milton_guard.retire_family(${original.referenceId},${original.userId},${original.clientId})`.execute(
               tx?.db ?? db,
             );
-            // One fixed line per retirement, never an ID or token, so lost
-            // refresh responses (a replay) can be counted against revokes
-            // before the reuse interval is reconsidered.
-            logLine("auth_token_family_retired", {
-              cause: state.revokePath ? "revoke" : "replay",
-            });
+            // One fixed line per retiring request (a revoke retires at each
+            // of its calls), never an ID or token, so lost refresh responses
+            // (a replay) can be counted against revokes before the reuse
+            // interval is reconsidered.
+            if (!state.familyRetired)
+              logLine("auth_token_family_retired", {
+                cause: state.revokePath ? "revoke" : "replay",
+              });
+            state.familyRetired = true;
           }
           args = {
             ...args,

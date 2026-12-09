@@ -259,9 +259,9 @@ The app never handles passwords or native cookies.
   A disconnect, a security-generation change or a begun deletion still ends an approval
   at once.
 - A refresh token is used once, with no reuse interval. A replayed one, or a revoke,
-  retires only its own approval's tokens, and each retirement logs one line with no ID,
-  email or token, `auth_token_family_retired {"cause":"replay"}` (or `"revoke"`), so lost
-  refresh responses can be counted before the interval is reconsidered.
+  retires only its own approval's tokens, and each such request logs one line with no
+  ID, email or token, `auth_token_family_retired {"cause":"replay"}` (or `"revoke"`), so
+  lost refresh responses can be counted before the interval is reconsidered.
 - An account keeps up to 10 active approvals of one AI client (Peter, 2026-11-18, after
   GitHub's 10 tokens per user and app): one client ID can stand for every install of an
   AI (Claude Code's metadata document URL is the same on every machine), so approving it

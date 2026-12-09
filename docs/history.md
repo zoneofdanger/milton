@@ -23,6 +23,82 @@ Earlier records are in git history: the last runbook holding them is at commit 4
 (`git show 492b96a:server/deploy/README.md`), and the runbook's later versions are in
 `git log -p server/deploy/README.md` until 2026-11-10, when this file began.
 
+## 2026-12-09: An email sign-up begun from an AI keeps its connection (`milton-auth-signup-ff2ca27`, PRs #272, #271)
+
+- **#272 (`ff2ca27b`), auth only, and #271 (`16a93ea0`), site only, with Peter's "go",
+  "merge 272 when the re-check passes" and then "do them all" in T3 Code on 2026-12-09
+  PST; auth image from main `6cce6262` -> `ff2ca27b`.** Both follow the spec he approved
+  that day ([research](research/signup-keeps-connection-spec-2026-12-09.md)), written
+  after the newcomer run (#270) found that an email sign-up begun from an AI lost its
+  connection. #272 sends a sign-up that carried a connection request to
+  `/login/check-email` with the same request, so signing in on that tab after verifying
+  reaches consent; answers the verification button with an "Email verified" or
+  "Verification link didn’t work" page; checks a posted request before anything else
+  and answers a dead one with a page that says to start again from the AI; opens "Forgot
+  password?" and "Resend verification email" in a new tab while the page holds a
+  request; and answers sign-out and a new password with the sign-in page and its notice,
+  which no address shows. #271 adds one sentence to step 3 of the site's `/agents.md`.
+  No schema change, no server, MCP or secret change.
+- **Review:** the spec had a read-only review (Gemini 4 Carbon, high): PASS WITH FIXES,
+  folded in before approval. #272 had an independent review (Codex GPT-6 Astra): PASS
+  WITH FIXES (three findings, fixed), a re-check PASS WITH FIXES (one finding, fixed) and
+  a second re-check PASS. CI passed on #272's head `079c39de`, on merged main `ff2ca27b`
+  and on #271's head.
+- **Deploy:**
+  - Auth image `sha256:1833c086a2414f560d07a0d506d5b9831540e61f00a8765244c1cb2f4fbcd12f`
+    (amd64 `sha256:7c5ee013…`; Node v26.14.0, user `node`), tagged
+    `runtime:auth-signup-ff2ca27`, built from a copy of the tracked files at `ff2ca27b`.
+  - Staged `milton-auth-signup-ff2ca27` with `--no-traffic`, keeping
+    `AUTH_ADMISSION_URL`, `milton-auth-key:1` and `milton-auth-env:3`; moved 100% of
+    traffic at `23:10:46Z`.
+  - Moved `milton-auth-mail` and `milton-auth-maint` to the same image digest in the same
+    step.
+  - Manual runs passed: `milton-auth-mail-z7f7b`, `milton-e2e-daily-5w64l` and
+    `probe-forms.ts` (`PASS: form post reached the sign-in check (403)`).
+  - #271 merged after the gate; Vercel published it, and
+    `https://www.meetmilton.com/agents.md` showed the sentence.
+- **Live checks:**
+  - Auth: `/health`, `/api/auth/ok`, `/login`, `/signup`, `/forgot-password` 200;
+    `/reset-password` 400 without a token and 200 with one; UserInfo (junk token) 401; an
+    unsigned `/consent` 400.
+  - The new pages by `curl`: `/login/check-email` with no request 303 to `/login`, and
+    with a request whose signature is bad 400 with the expired-request alert;
+    `/login?notice=signed-out` shows no notice; `POST /form/verify-email` with a garbage
+    token 400 "Verification link didn’t work".
+  - App: `/health` and `/` 200. MCP: `/health` 200, unauthenticated `POST /mcp` 401.
+    Admit: unauthenticated POST 403.
+  - **One real email sign-up from ChatGPT, observed:** Milton added to ChatGPT as a custom
+    MCP server with its default settings (`https://chatgpt.com/oauth/client.json`), then
+    "Create an account" with a real mailbox. The request was issued at `23:13:30Z`.
+    `/login` held both new-tab links; `/signup` carried the request and Turnstile passed
+    (0 `auth_turnstile` log lines since the release); the sign-up answered 303 at
+    `23:13:50Z` to `/login/check-email` with the identical request and the
+    check-your-email notice. The mail arrived about 25 seconds later, passing DKIM, SPF
+    and DMARC; its button answered "Email verified" at `23:15:08Z`. Sign-in on the
+    starting tab at `23:15:18Z` reached consent ("Allow sends you back to
+    **chatgpt.com/connector_platform_oauth_redirect**."); Allow with Read only at
+    `23:15:32Z`; the code exchange answered 200 to `openai-connectors-oauth/1.0` at
+    `23:15:34Z`, and `openai-mcp/1.0.0` called `/mcp` with 200 a second later. About two
+    minutes from the first page to connected, inside the request's 10. The test app was
+    then deleted from ChatGPT and the account deleted through `/account/delete` at
+    `23:17:20Z`; its email fingerprint is kept, so that address gets no second trial
+    ([deletion](deletion.md)).
+- **Gate** at `23:21:21Z`: clean, exit 0 with 0 alerts open or opened since `23:10:46Z`, 0
+  `ERROR`+ logs or 5xx across Cloud Run services and jobs, and 0 requests on older auth
+  revisions after `23:11:30Z`.
+- **Rollback:** `milton-auth-consent-6cce626`, service and both jobs together, with no
+  schema step ([serving](deploy/serving.md)); it would bring the lost connection back and
+  leave `/agents.md` step 3 describing a page that is gone.
+- **Not yet observed:** the expired-request pages after a real 10-minute wait (only a bad
+  signature, by `curl`); a dead verification link in a browser; "You’re signed out." and
+  "Your password is set. Sign in to continue."; the new-tab links clicked; a resend with
+  another callback URL; an email sign-up from an AI other than ChatGPT; a Google or
+  GitHub sign-up begun from an AI, and one whose provider email is unverified; OpenAI's
+  platform connecting by registration on this revision. The two notices are now answers
+  to a POST, so a refresh of either page asks the browser to send the form again; the
+  re-check noted that as a trade-off, not a defect, and it was not tried in production.
+  The server integration suite was not rerun by hand after #272's fix commits; CI ran it.
+
 ## 2026-12-09: The consent screen's address line and document clients that offer `none` (`milton-auth-consent-6cce626`, PRs #266, #267)
 
 - **#266 (`b47e6a6d`) and #267 (`6cce6262`), auth only, with Peter's "Merge" and then

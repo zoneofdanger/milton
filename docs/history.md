@@ -23,6 +23,64 @@ Earlier records are in git history: the last runbook holding them is at commit 4
 (`git show 492b96a:server/deploy/README.md`), and the runbook's later versions are in
 `git log -p server/deploy/README.md` until 2026-11-10, when this file began.
 
+## 2026-12-09: The consent screen's address line and document clients that offer `none` (`milton-auth-consent-6cce626`, PRs #266, #267)
+
+- **#266 (`b47e6a6d`) and #267 (`6cce6262`), auth only, with Peter's "Merge" and then
+  "Release" in T3 Code on 2026-12-09 PST; auth image from main `f542bedd` -> `6cce6262`.**
+  Both follow the spec he approved that day
+  ([research](research/consent-and-document-clients-spec-2026-12-09.md)). #266 keeps the
+  consent screen's client ID sentence and adds one line saying where Allow sends the
+  code, read from the signed `redirect_uri`, with a warning for an address on the
+  person's own computer and no form for an address it cannot describe. #267 stores a
+  client metadata document that says `private_key_jwt` but lists `"none"` as a public
+  client, without its keys, and refuses one offering only `private_key_jwt` at
+  authorize; ChatGPT's default connection, which failed at the code exchange with 400
+  after Allow, now connects. No schema change, no server, MCP, site or secret change.
+  #263, an earlier attempt at the consent screen, was closed unmerged.
+- **Review:** each PR had an independent review (Codex GPT-6 Astra, high): #266 PASS WITH
+  FIXES (a fixture and a docs line, fixed); #267 PASS WITH FIXES (a race in the stale-row
+  repair and a docs line, fixed), then a re-check PASS. CI passed on both heads and on
+  merged main `6cce6262`.
+- **Deploy:**
+  - Auth image `sha256:04cc98a870a60e9d9144f00acc9b2a373576a2b97aaee1f26f94fbede820a053`
+    (amd64 `sha256:01cc6a8f…`; Node v26.14.0, user `node`), tagged
+    `runtime:auth-consent-6cce626`, built from a copy of the tracked files at `6cce6262`.
+  - Staged `milton-auth-consent-6cce626` with `--no-traffic`, keeping
+    `AUTH_ADMISSION_URL`, `milton-auth-key:1` and `milton-auth-env:3`; moved 100% of
+    traffic at `20:34:29Z`.
+  - Moved `milton-auth-mail` and `milton-auth-maint` to the same image digest in the same
+    step.
+  - Manual runs passed: `milton-auth-mail-cqwkj`, `milton-e2e-daily-cj5zb` and
+    `probe-forms.ts` (`PASS: form post reached the sign-in check (403)`).
+- **Live checks:**
+  - Auth: `/health`, `/api/auth/ok`, `/login`, `/signup`, `/forgot-password` 200;
+    `/reset-password` 400 without a token and 200 with one; UserInfo (junk token) 401; an
+    unsigned `/consent` 400; the advertised token methods unchanged
+    (`none`, `client_secret_basic`, `client_secret_post`).
+  - App: `/health` and `/` 200. MCP: `/health` 200, unauthenticated `POST /mcp` 401.
+    Admit: unauthenticated POST 403.
+  - **ChatGPT's default connection, observed:** Milton added to ChatGPT as a custom MCP
+    server with its default settings (client registration by metadata document,
+    `https://chatgpt.com/oauth/client.json`), signed in as the reviewer account
+    ([e2e](deploy/e2e.md#the-reviewer-account)). The consent screen showed "Allow sends
+    you back to **chatgpt.com/connector_platform_oauth_redirect**."; Allow with Read only;
+    the code exchange answered 200 to `openai-connectors-oauth/1.0` at `20:37:43Z`; one
+    `get_report` call through ChatGPT returned 5 memos and saved nothing. The test app
+    and its chat were then deleted from ChatGPT, and the reviewer account still holds its
+    five memos.
+- **Gate** at `20:45:01Z`: clean, exit 0 with 0 alerts open or opened since `20:34:29Z`, 0
+  `ERROR`+ logs or 5xx across Cloud Run services and jobs, and 0 requests on older auth
+  revisions after `20:35:00Z`.
+- **Rollback:** `milton-auth-logout-f542bed`, service and both jobs together, with no
+  schema step ([serving](deploy/serving.md)); it would break ChatGPT's default connection
+  again.
+- **Not yet observed:** the address line for an address on the person's own computer or
+  an app's own scheme in a real client; a document offering only `private_key_jwt`
+  refused in production (its browser answer is raw JSON 400, not a Milton page); OpenAI's
+  platform connecting by registration on this revision; the screen in a person's browser
+  with Milton's web fonts (the builder's screenshots had none). The reviewer account
+  keeps the approval this check made for ChatGPT's document client.
+
 ## 2026-12-09: OpenAI domain challenge and the neutral `subscription_required` refusal (`milton-*-openai-97d0128`, PRs #261, #262)
 
 - **#261 (`8a6e740f`) and #262 (`ca6ce924`), server only, with Peter's "go" in T3 Code on

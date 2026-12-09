@@ -1084,9 +1084,15 @@ test("a request that expires on the way to native gets the same expired page", a
   );
 });
 
-test("sign out and a new password land on sign-in with their own notices", async () => {
-  const { app } = await consentFixture(async () =>
-    Response.json({ status: true }),
+test("sign out and a new password answer with sign-in and their own notices, which no address shows", async () => {
+  const { app } = await consentFixture(
+    async () =>
+      new Response(JSON.stringify({ status: true }), {
+        headers: {
+          "content-type": "application/json",
+          "set-cookie": "fixture.session=; Max-Age=0; Path=/",
+        },
+      }),
   );
   const origin = "https://auth.meetmilton.com";
   for (const [action, fields, notice] of [
@@ -1105,13 +1111,22 @@ test("sign out and a new password land on sign-in with their own notices", async
       },
       body: new URLSearchParams(fields).toString(),
     });
-    expect(r.status).toBe(303);
-    const page = await app.request(
-      new URL(r.headers.get("location")!, origin).href,
-    );
-    const html = await page.text();
+    // Native's success is the only source of the notice, and its cookies
+    // (the cleared session) still reach the browser.
+    expect(r.status).toBe(200);
+    expect(r.headers.getSetCookie()).toEqual([
+      "fixture.session=; Max-Age=0; Path=/",
+    ]);
+    const html = await r.text();
     expect(html).toContain("<title>Sign in · Milton</title>");
     expect(html).toContain(`<p role="status" class="notice">${notice}</p>`);
+    // A link cannot claim it.
+    for (const value of ["signed-out", "password-set"]) {
+      const linked = await (
+        await app.request(origin + "/login?notice=" + value)
+      ).text();
+      expect(linked).not.toContain(notice);
+    }
   }
 });
 

@@ -243,11 +243,7 @@ export function createApp(
       ? "Your request was accepted. Check your email, or sign in again to continue."
       : value === "retry"
         ? "This request could not be completed. Check your details and try again. Expired links require a new request."
-        : value === "signed-out"
-          ? "You’re signed out."
-          : value === "password-set"
-            ? "Your password is set. Sign in to continue."
-            : undefined;
+        : undefined;
   app.get("/", (c) => c.redirect("/login", 303));
   // The pages a password form's refusal re-renders, with its alert and status,
   // and the inputs the alert is about when it is about what was typed.
@@ -553,6 +549,22 @@ export function createApp(
         return security(c, outcome.refusal);
       }
       return tryAgain(c, outcome.alert, outcome.retry, outcome.status);
+    }
+    // Sign out and a new password answer with the sign-in page and their own
+    // notice, from native's success alone: no address shows either notice.
+    if (parsed.action === "signout" || parsed.action === "reset") {
+      const page = await signIn(
+        c,
+        new URLSearchParams(),
+        {},
+        undefined,
+        parsed.action === "signout"
+          ? "You’re signed out."
+          : "Your password is set. Sign in to continue.",
+      );
+      for (const cookie of response.headers.getSetCookie())
+        page.headers.append("set-cookie", cookie);
+      return page;
     }
     const redirectHeaders = new Headers({ "cache-control": "no-store" });
     for (const cookie of response.headers.getSetCookie())

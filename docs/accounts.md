@@ -149,10 +149,12 @@ The app never handles passwords or native cookies.
   before native's own hook reads it; native's `invalid_signature` then gets the same
   page, whatever was spent on the way. No `FORM_MESSAGES` entry covers
   `invalid_signature`: a shared one would tell a signed-in person on consent to sign in.
-- After the security page's Sign out, the sign-in page says "You’re signed out."; after
-  setting a new password, "Your password is set. Sign in to continue." Other forms that
-  succeed without a destination of their own keep "Your request was accepted. Check your
-  email, or sign in again to continue."
+- The security page's Sign out answers with the sign-in page and "You’re signed out.";
+  setting a new password, with "Your password is set. Sign in to continue." Each is the
+  form's own answer to native's success, carrying native's cookies, not a redirect: no
+  address shows either notice, so a link cannot tell a signed-in person they are signed
+  out. Other forms that succeed without a destination of their own redirect with "Your
+  request was accepted. Check your email, or sign in again to continue."
 - A 4xx refusal of the sign-up, sign-in, reset or change-password form re-renders that
   page (status 400, or 429 when rate-limited) with the message in a `role="alert"`
   paragraph, refilling the typed name, email, sign-in continuation and reset token but

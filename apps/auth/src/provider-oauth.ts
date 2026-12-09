@@ -202,18 +202,23 @@ export function createClientDocuments(
         });
       if (!client.jwks && !client.jwksUri) return client;
       // The plugin's update skips the keys a public client's document lacks.
+      // This never returns a document client that is not none or that holds
+      // keys: the clear matches only a row still none, so a row another
+      // process changed in between (or deleted) is refused, not returned.
       const cleared = await ctx.context.adapter.update<typeof client>({
         model: "oauthClient",
         where: [
           { field: "clientId", value: clientId },
           { field: "clientDiscoveryId", value: client.clientDiscoveryId! },
+          { field: "tokenEndpointAuthMethod", value: "none" },
         ],
         update: { jwks: null, jwksUri: null },
       });
       if (!cleared)
         throw new APIError("BAD_REQUEST", {
           error: "invalid_client",
-          error_description: "client no longer exists",
+          error_description:
+            "client no longer exists or no longer authenticates with none",
         });
       return cleared;
     },

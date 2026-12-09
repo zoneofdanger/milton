@@ -1714,6 +1714,67 @@ export const oauthCoreStages: readonly IntegrationStage<AuthIntegrationContext>[
           fetched + 1,
         );
         assert(!documentFetches.includes(keys), "no key set is ever fetched");
+        // A race: this process resolves the stale row to none, keys still
+        // stored, and just before it clears them another process stores a
+        // newer document offering only private_key_jwt. The clear then matches
+        // no row, and the authorization is refused rather than sent to consent.
+        // The other process's write is forced in front of the clearing UPDATE
+        // by a pool that runs it first, so no timing is involved.
+        await stale();
+        let raced = false;
+        const racingPool = new Proxy(ctx.authPool, {
+          get(pool, key) {
+            if (key !== "connect") {
+              const value = Reflect.get(pool, key) as unknown;
+              return typeof value === "function" ? value.bind(pool) : value;
+            }
+            return async () => {
+              const client = await pool.connect();
+              return new Proxy(client, {
+                get(target, name) {
+                  const value = Reflect.get(target, name) as unknown;
+                  if (typeof value !== "function") return value;
+                  if (name !== "query") return value.bind(target);
+                  return async (text: unknown, values?: unknown[]) => {
+                    if (
+                      !raced &&
+                      typeof text === "string" &&
+                      /"oauthClient" set "jwks" = \$1, "jwksUri" = \$2 where/.test(
+                        text,
+                      )
+                    ) {
+                      raced = true;
+                      await p.owner.query(
+                        `update milton_auth."oauthClient" set "tokenEndpointAuthMethod"='private_key_jwt' where "clientId"=$1`,
+                        [both],
+                      );
+                    }
+                    return target.query(text as string, values);
+                  };
+                },
+              });
+            };
+          },
+        });
+        const racing = createProvider(ctx.config, {
+          pool: racingPool,
+          boundaries: ctx.boundaries,
+        });
+        const refused = await authorize(racing, both, { cookie: ctx.cookie });
+        assert(raced, "the other process's write ran before the clear");
+        assert.deepEqual(
+          [refused.status, refused.headers.get("location")],
+          [400, null],
+        );
+        assert.equal(
+          ((await refused.json()) as { error: string }).error,
+          "invalid_client",
+        );
+        assert.deepEqual(await row(both), {
+          method: "private_key_jwt",
+          jwks: null,
+          jwksUri: keys,
+        });
       },
     },
     {

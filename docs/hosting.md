@@ -165,7 +165,8 @@ are in [server/README.md](../server/README.md).
   `Cache-Control: no-store` and `Referrer-Policy: no-referrer`.
 - Error logs hold only the location, class name, code and, when attached or on a startup
   refusal, a fixed non-PII `reason`, never messages or tokens.
-  Auth's `auth_request` and `auth_listener` lines print as one line of plain text, the
+  Auth's `auth_request`, `auth_listener` and `auth_token_family_retired`
+  ([accounts](accounts.md#the-auth-service)) lines print as one line of plain text, the
   name then the fields as JSON: `auth_request {"class":…,"code":…,"where":…}`.
   `auth_request` also names `where`: for an API call the step that failed
   (`rate_limit`, `userinfo`, `native`, `admission`, `mail_capture`, `mail_queue` or

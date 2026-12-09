@@ -961,6 +961,98 @@ export const authAndMcpStages: readonly IntegrationStage<ServerIntegrationContex
             .status,
           200,
         );
+        {
+          // A T3-shaped AI: a public client registered with no scope, asking
+          // for exactly the protected resource's scopes. Its approval still
+          // gets a refresh token, a refresh rotates it, and both access tokens
+          // reach the MCP tools.
+          const { native, transport, authCookies } = ctx;
+          const registration = await request(
+            native.handler,
+            ISSUER + "/oauth2/register",
+            authCookies,
+            {
+              client_name: "Fictional T3-shaped assistant",
+              redirect_uris: ["https://assistant.example.invalid/callback"],
+              token_endpoint_auth_method: "none",
+              grant_types: ["authorization_code", "refresh_token"],
+            },
+          );
+          assert.equal(registration.status, 201);
+          const t3 = (await registration.json()) as { client_id: string };
+          const t3Client = await oidc.discovery(
+            new URL(ISSUER),
+            t3.client_id,
+            { id_token_signed_response_alg: "EdDSA" },
+            oidc.None(),
+            {
+              [oidc.customFetch]: transport,
+              execute: [oidc.enableNonRepudiationChecks],
+              timeout: 5,
+            },
+          );
+          const verifier = oidc.randomPKCECodeVerifier(),
+            state = oidc.randomState();
+          const authorize = oidc.buildAuthorizationUrl(t3Client, {
+            redirect_uri: "https://assistant.example.invalid/callback",
+            scope: "milton:read milton:write",
+            resource: config.resource,
+            state,
+            code_challenge: await oidc.calculatePKCECodeChallenge(verifier),
+            code_challenge_method: "S256",
+          });
+          const asked = await request(
+            native.handler,
+            authorize.href,
+            authCookies,
+          );
+          const consent = new URL(asked.headers.get("Location")!, AUTH_ORIGIN);
+          assert.equal(consent.pathname, "/consent");
+          // Read and write, the screen's value: the signed query's scope.
+          const choice = await request(
+            native.handler,
+            ISSUER + "/oauth2/consent",
+            authCookies,
+            {
+              accept: true,
+              scope: consent.searchParams.get("scope"),
+              oauth_query: consent.searchParams.toString(),
+            },
+          );
+          assert.equal(choice.status, 200);
+          const t3Grant = await oidc.authorizationCodeGrant(
+            t3Client,
+            new URL(((await choice.json()) as { url: string }).url),
+            { expectedState: state, pkceCodeVerifier: verifier },
+            { resource: config.resource },
+          );
+          assert(t3Grant.refresh_token, "a T3-shaped approval's refresh token");
+          const t3List = await rpc(t3Grant.access_token, "tools/list");
+          assert.equal(t3List.status, 200);
+          assert.equal((await result(t3List)).result.tools?.length, 2);
+          const rotated = await oidc.refreshTokenGrant(
+            t3Client,
+            t3Grant.refresh_token,
+            { resource: config.resource },
+          );
+          assert(rotated.refresh_token);
+          assert.notEqual(rotated.refresh_token, t3Grant.refresh_token);
+          assert.equal(
+            (await rpc(rotated.access_token, "tools/list")).status,
+            200,
+          );
+          // A client that names its scope on refresh, without offline_access,
+          // still gets a refresh token on every rotation, not just the first.
+          let held = rotated.refresh_token;
+          for (const n of [1, 2]) {
+            const scoped = await oidc.refreshTokenGrant(t3Client, held, {
+              resource: config.resource,
+              scope: "milton:read milton:write",
+            });
+            assert(scoped.refresh_token, `scoped refresh ${n}'s refresh token`);
+            held = scoped.refresh_token;
+          }
+        }
         ctx.readGrant = readGrant;
       },
     },

@@ -227,7 +227,7 @@ export const oauthMultiGrantStages: readonly IntegrationStage<AuthIntegrationCon
     {
       name: "multi-approval-cap-and-disconnect",
       description:
-        "several approvals per account and client: up to 10 stay active, the oldest goes first, pending ones survive, a disconnect ends them all",
+        "several approvals per account and client: up to 10 stay active, the least recently used goes first, pending ones survive, a disconnect ends them all and none slides",
       run: async (ctx) => {
         const { p, appPool, mcpPool, call } = ctx;
         await withMultiApprovalHarness(
@@ -301,7 +301,9 @@ export const oauthMultiGrantStages: readonly IntegrationStage<AuthIntegrationCon
               ["revoked", ...Array(10).fill("active")],
               "an eleventh approval revokes exactly the oldest",
             );
-            const [oldest, ...kept] = approvals as [
+            const [oldest, used, unused, ...rest] = approvals as [
+              (typeof approvals)[number],
+              (typeof approvals)[number],
               (typeof approvals)[number],
               ...typeof approvals,
             ];
@@ -311,7 +313,27 @@ export const oauthMultiGrantStages: readonly IntegrationStage<AuthIntegrationCon
               200,
               "a revoked approval's refresh token is refused",
             );
-            assert.equal(await userInfoStatus(kept[0]!.access_token), 200);
+            assert.equal(await userInfoStatus(used.access_token), 200);
+            // A refresh slides its approval's expiry, so past 10 the least
+            // recently refreshed goes, not the earliest made.
+            const slid = await refresh(shared, used.refresh_token!);
+            assert.equal(slid.status, 200);
+            Object.assign(used, await slid.json());
+            approvals.push(await approve(shared));
+            assert.deepEqual(
+              await states(approvals.map((a) => a.binding)),
+              ["revoked", "active", "revoked", ...Array(9).fill("active")],
+              "a twelfth approval revokes the least recently refreshed",
+            );
+            assert.equal(await userInfoStatus(unused.access_token), 401);
+            const kept = [used, ...rest, approvals.at(-1)!];
+            const expiries = async () =>
+              (
+                await p.owner.query<{ expires_at: string }>(
+                  "select expires_at::text from milton_guard.authorization_binding where reference=any($1::text[]) order by reference",
+                  [kept.map((a) => a.binding)],
+                )
+              ).rows;
             assert.deepEqual(
               await states([otherClient.binding, elsewhere.binding]),
               ["active", "active"],
@@ -330,6 +352,17 @@ export const oauthMultiGrantStages: readonly IntegrationStage<AuthIntegrationCon
             );
             for (const a of kept)
               assert.equal(await userInfoStatus(a.access_token), 401);
+            const disconnected = await expiries();
+            assert.notEqual(
+              (await refresh(shared, used.refresh_token!)).status,
+              200,
+              "a refresh after a disconnect is refused",
+            );
+            assert.deepEqual(
+              await expiries(),
+              disconnected,
+              "a disconnected approval is not extended",
+            );
             assert.deepEqual(
               await states([otherClient.binding, elsewhere.binding]),
               ["active", "active"],
@@ -411,9 +444,27 @@ export const oauthMultiGrantStages: readonly IntegrationStage<AuthIntegrationCon
               await states([readWrite.binding, readOnly.binding]),
               ["active", "active"],
             );
-            const rotated = await refresh(shared, readWrite.refresh_token!);
-            assert.equal(rotated.status, 200);
-            const replayed = await refresh(shared, readWrite.refresh_token!);
+            // Each retirement logs one identity-free line; a rotation none.
+            const retired: unknown[][] = [];
+            const original = console.error;
+            console.error = (...args: unknown[]) => {
+              if (args[0] === "auth_token_family_retired") retired.push(args);
+              else original(...args);
+            };
+            let replayed: Response;
+            try {
+              const rotated = await refresh(shared, readWrite.refresh_token!);
+              assert.equal(rotated.status, 200);
+              assert.deepEqual(retired, [], "a rotation retires nothing");
+              replayed = await refresh(shared, readWrite.refresh_token!);
+            } finally {
+              console.error = original;
+            }
+            assert.deepEqual(
+              retired,
+              [["auth_token_family_retired", '{"cause":"replay"}']],
+              "a replay logs one fixed line",
+            );
             assert.notEqual(
               replayed.status,
               200,

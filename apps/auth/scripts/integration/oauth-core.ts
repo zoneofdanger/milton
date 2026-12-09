@@ -108,6 +108,11 @@ export const oauthCoreStages: readonly IntegrationStage<AuthIntegrationContext>[
               AUTH_ORIGIN,
             );
             assert.equal(target.pathname, "/consent");
+            assert.equal(
+              target.searchParams.get("scope"),
+              scope,
+              "a request already holding offline_access is signed unchanged",
+            );
             const { response: chosen, ...accepted } = await counted(() =>
               call("/oauth2/consent", {
                 accept: true,
@@ -545,18 +550,35 @@ export const oauthCoreStages: readonly IntegrationStage<AuthIntegrationContext>[
               )
             ).rows[0].binding;
           assert(await live());
-          const revoked = await service.handler(
-            new Request(ISSUER + "/oauth2/revoke", {
-              method: "POST",
-              headers: { "content-type": "application/x-www-form-urlencoded" },
-              body: new URLSearchParams({
-                token: revoking.refresh_token!,
-                token_type_hint: "refresh_token",
-                client_id: assistant.client_id,
-                client_secret: assistant.client_secret,
+          // The revoke makes several adapter calls, each retiring the family;
+          // the request logs one line.
+          const retired: unknown[][] = [];
+          const original = console.error;
+          console.error = (...args: unknown[]) => {
+            if (args[0] === "auth_token_family_retired") retired.push(args);
+            else original(...args);
+          };
+          const revoked = await service
+            .handler(
+              new Request(ISSUER + "/oauth2/revoke", {
+                method: "POST",
+                headers: {
+                  "content-type": "application/x-www-form-urlencoded",
+                },
+                body: new URLSearchParams({
+                  token: revoking.refresh_token!,
+                  token_type_hint: "refresh_token",
+                  client_id: assistant.client_id,
+                  client_secret: assistant.client_secret,
+                }),
               }),
-            }),
-            TEST_PEER,
+              TEST_PEER,
+            )
+            .finally(() => (console.error = original));
+          assert.deepEqual(
+            retired,
+            [["auth_token_family_retired", '{"cause":"revoke"}']],
+            "a revoke logs one fixed line",
           );
           assert.equal(revoked.status, 200);
           assert.equal(
@@ -564,6 +586,161 @@ export const oauthCoreStages: readonly IntegrationStage<AuthIntegrationContext>[
             null,
             "the approval after its refresh revoke",
           );
+        }
+        // A T3-shaped AI registers with no scope and asks for exactly the
+        // protected resource's scopes, never offline_access. Every MCP
+        // authorization gets a refresh token anyway, whichever permission the
+        // person chooses on the consent screen.
+        const t3Register = await call("/oauth2/register", {
+          client_name: "Fictional T3-shaped assistant",
+          redirect_uris: ["https://assistant.example.invalid/callback"],
+          token_endpoint_auth_method: "client_secret_post",
+          grant_types: ["authorization_code", "refresh_token"],
+        });
+        assert.equal(t3Register.status, 201);
+        const t3 = (await t3Register.json()) as OAuthClient;
+        const mcp = "https://mcp.meetmilton.com/mcp";
+        const t3Authorize = async (readOnly: boolean) => {
+          const verifier = secret();
+          const q = new URLSearchParams({
+            client_id: t3.client_id,
+            redirect_uri: "https://assistant.example.invalid/callback",
+            response_type: "code",
+            scope: "milton:read milton:write",
+            code_challenge: createHash("sha256")
+              .update(verifier)
+              .digest("base64url"),
+            code_challenge_method: "S256",
+            state: secret(),
+            resource: mcp,
+          });
+          const asked = await call("/oauth2/authorize?" + q.toString());
+          const consent = new URL(asked.headers.get("location")!, AUTH_ORIGIN);
+          assert.equal(consent.pathname, "/consent");
+          // The screen's two choices, from the signed query (screens.tsx).
+          const offered = consent.searchParams.get("scope")!.split(" ");
+          const chosen = await call("/oauth2/consent", {
+            accept: true,
+            scope: (readOnly
+              ? offered.filter((s) => s !== "milton:write")
+              : offered
+            ).join(" "),
+            oauth_query: consent.searchParams.toString(),
+          });
+          assert.equal(chosen.status, 200);
+          const code = new URL(
+            ((await chosen.json()) as { url: string }).url,
+          ).searchParams.get("code");
+          assert(code);
+          const grant = await token(
+            {
+              grant_type: "authorization_code",
+              code,
+              code_verifier: verifier,
+              redirect_uri: q.get("redirect_uri")!,
+              resource: mcp,
+            },
+            t3,
+          );
+          return { grant, offered };
+        };
+        const t3Write = await t3Authorize(false);
+        assert(t3Write.grant.refresh_token, "a T3-shaped request's refresh");
+        assert.deepEqual(t3Write.offered, [
+          "milton:read",
+          "milton:write",
+          "offline_access",
+        ]);
+        const t3Read = await t3Authorize(true);
+        assert(t3Read.grant.refresh_token, "a Read only approval's refresh");
+        assert(
+          !String(decodeJwt(t3Read.grant.access_token).scope).includes(
+            "milton:write",
+          ),
+        );
+        const rotated = await token(
+          {
+            grant_type: "refresh_token",
+            refresh_token: t3Write.grant.refresh_token!,
+            resource: mcp,
+          },
+          t3,
+        );
+        assert(rotated.refresh_token, "a refresh rotates");
+        assert.notEqual(rotated.refresh_token, t3Write.grant.refresh_token);
+        const rotatedClaims = decodeJwt(rotated.access_token);
+        assert(
+          (
+            await mcpPool.query(
+              "select milton_guard.binding_status($1,$2,$3,$4,$5) as binding",
+              [
+                rotatedClaims.miltonBinding,
+                rotatedClaims.sub,
+                t3.client_id,
+                ["milton:read", "milton:write"],
+                [mcp],
+              ],
+            )
+          ).rows[0].binding,
+          "the rotated access token passes MCP's check",
+        );
+        {
+          // Sliding approval: each new refresh token moves its approval's
+          // expiry to 30 days on. A refused refresh extends nothing.
+          const reference = String(rotatedClaims.miltonBinding);
+          const binding = async () =>
+            (
+              await p.owner.query(
+                "select expires_at::text expires,expires_at>now()+interval '29 days' as slid from milton_guard.authorization_binding where reference=$1",
+                [reference],
+              )
+            ).rows[0] as { expires: string; slid: boolean };
+          const setBinding = (set: string) =>
+            p.owner.query(
+              `update milton_guard.authorization_binding set ${set} where reference=$1`,
+              [reference],
+            );
+          const refreshStatus = async (refreshToken: string) =>
+            (
+              await service.handler(
+                new Request(ISSUER + "/oauth2/token", {
+                  method: "POST",
+                  headers: {
+                    "content-type": "application/x-www-form-urlencoded",
+                  },
+                  body: new URLSearchParams({
+                    grant_type: "refresh_token",
+                    refresh_token: refreshToken,
+                    resource: mcp,
+                    client_id: t3.client_id,
+                    client_secret: t3.client_secret,
+                  }),
+                }),
+                TEST_PEER,
+              )
+            ).status;
+          await setBinding("expires_at=now()+interval '1 day'");
+          const slid = await token(
+            {
+              grant_type: "refresh_token",
+              refresh_token: rotated.refresh_token!,
+              resource: mcp,
+            },
+            t3,
+          );
+          assert.equal((await binding()).slid, true, "a refresh slides");
+          for (const [set, why] of [
+            ["expires_at=now()-interval '1 second'", "an expired approval"],
+            [
+              "expires_at=now()+interval '1 day',state='revoked'",
+              "a revoked approval",
+            ],
+          ] as const) {
+            await setBinding(set);
+            const before = await binding();
+            assert.notEqual(await refreshStatus(slid.refresh_token!), 200);
+            assert.deepEqual(await binding(), before, why + " is not extended");
+          }
         }
         const appGrant = await authorize(
           {
@@ -635,6 +812,19 @@ export const oauthCoreStages: readonly IntegrationStage<AuthIntegrationContext>[
           refresh_token: grants.refresh_token!,
           resource: "https://mcp.meetmilton.com/mcp",
         });
+        assert(
+          (
+            await token(
+              {
+                grant_type: "refresh_token",
+                refresh_token: t3Read.grant.refresh_token!,
+                resource: mcp,
+              },
+              t3,
+            )
+          ).refresh_token,
+          "a T3-shaped approval refreshes after the person signs out",
+        );
         assert((await status()).rows[0].binding);
         const operation = randomUUID();
         await appPool.query(

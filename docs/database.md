@@ -173,7 +173,7 @@ updated_at)`). Neither runtime can update a memo's words (a replace deletes the 
 
 - There are three tracks: Drizzle (`server/drizzle/`, `0000` to `0018`), owner files
   (`server/migrations/`, numbered up to `017`) and native auth (`apps/auth/migrations/`,
-  `000` to `010`).
+  `000` to `011`).
 - Fresh installs use one Drizzle baseline (`0000_baseline.sql`: the original 14 tables,
   seven guard functions and triggers, the `milton_runtime` role and its grants, and the
   singleton `store_config` seed); a populated older database refuses it. Older revisions

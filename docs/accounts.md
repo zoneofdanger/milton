@@ -235,14 +235,41 @@ The app never handles passwords or native cookies.
   Read only; the person can still choose Read only. Read only reads memos as reports;
   Read and write also saves a memo when the person accepts a final and forgets one when
   they ask. Connection keys keep their own default ([Connection keys](#connection-keys)).
+- Every authorization for MCP gets a refresh token, whether or not the AI asked for one
+  (Peter, 2026-12-08, as other popular MCP servers do). The MCP spec leaves refresh
+  issuance to the server and keeps `offline_access` out of challenges
+  ([mcp](mcp.md#tokens)), so an AI such as T3 Code asks only for
+  `milton:read milton:write`, and without a refresh token it drops its sign-in when its
+  one-hour access token expires. So auth's wrapper appends ` offline_access` to the
+  `scope` of a `GET /oauth2/authorize` with exactly one `resource`, the MCP resource, and
+  exactly one `scope` that lacks it, before native parses and signs the query; a
+  repeated or missing `scope` or `resource` is native's to answer. Both consent choices,
+  the code, every token and every rotation then carry it; a refresh that names its
+  `scope` without it (native would store only that scope, so the next refresh would get
+  no refresh token) has it appended the same way. Like any offline grant it stays
+  connected when the person's browser session ends. The app's own sign-in names no
+  resource and gets no refresh token.
+- An approval ends after 30 days without use, with no overall cap (Peter, 2026-12-08):
+  each new refresh token for it, the first and every rotation, moves its expiry to 30
+  days on (`greatest` of the old expiry and now plus 30 days), in `token_gate` under the
+  binding lock it already holds (native 011). Only a token that passes every check moves
+  it, so an expired, revoked or superseded approval is never revived. A refresh token
+  also lasts 30 days, so an AI in daily use stays connected and one left unused for 30
+  days is signed out. The app's sign-in, with no refresh token, keeps a fixed 30 days.
+  A disconnect, a security-generation change or a begun deletion still ends an approval
+  at once.
+- A refresh token is used once, with no reuse interval. A replayed one, or a revoke,
+  retires only its own approval's tokens, and each such request logs one line with no
+  ID, email or token, `auth_token_family_retired {"cause":"replay"}` (or `"revoke"`), so
+  lost refresh responses can be counted before the interval is reconsidered.
 - An account keeps up to 10 active approvals of one AI client (Peter, 2026-11-18, after
   GitHub's 10 tokens per user and app): one client ID can stand for every install of an
   AI (Claude Code's metadata document URL is the same on every machine), so approving it
   on one machine no longer revokes its approval on another. An eleventh revokes the
-  oldest (earliest expiry, 30 days from its start) in the consent's own statement
-  (native 009; the approval being made is always kept). Another approval's consent
-  leaves a pending one of the same client to expire on its own clock. The cap of 256
-  bindings per account, in any state, is unchanged.
+  least recently used (earliest expiry, which each refresh moves on) in the consent's
+  own statement (native 009; the approval being made is always kept). Another approval's
+  consent leaves a pending one of the same client to expire on its own clock. The cap of
+  256 bindings per account, in any state, is unchanged.
 - Access is per approval, so per machine: approving Read only on one machine leaves
   another machine's Read and write as it was. To change an AI's access everywhere,
   disconnect it ([deletion](deletion.md#disconnecting-an-ai)) and reconnect.

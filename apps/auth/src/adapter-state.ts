@@ -56,6 +56,8 @@ export type RequestState = {
   admissionFailed?: boolean;
   subject?: string;
   noCredentialObserved?: string;
+  /** Set once this request has logged its token-family retirement. */
+  familyRetired?: boolean;
   originalRefresh?: OriginalToken;
   originalAccess?: OriginalToken;
   linkedSubject?: string;

@@ -3,7 +3,13 @@ import { APIError } from "better-auth/api";
 import { isBrowserFetchRequest } from "@better-auth/core/utils/fetch-metadata";
 import { isCimdClientIdUrlCandidate } from "@better-auth/cimd";
 import { z } from "zod";
-import { AUTH_ORIGIN, authError, safeError, type Config } from "./config.ts";
+import {
+  AUTH_ORIGIN,
+  MCP_RESOURCE,
+  authError,
+  safeError,
+  type Config,
+} from "./config.ts";
 import { mailRecipientFits, verificationLinkFits } from "./mail.ts";
 import {
   APP_SCHEME_ERROR,
@@ -106,8 +112,9 @@ export type PreparedNativeRequest = {
  * 1. `guardRequest`, media type check, `boundedBody` read, JSON/form parse.
  * 2. Input, recipient, verification-link, OAuth profile/capability, CIMD
  *    end-session, redirect URI, and introspect checks on the UN-REWRITTEN body.
- * 3. `DESTINATIONS` rewrite, followed-link rewrite, post-rewrite 16 KiB size
- *    check, and Turnstile email check. */
+ * 3. `DESTINATIONS` rewrite, followed-link rewrite, MCP authorize
+ *    `offline_access` rewrite, post-rewrite 16 KiB size check, and Turnstile
+ *    email check. */
 export async function prepareNativeRequest(
   request: Request,
   config: Pick<Config, "AUTH_APP_CLIENT_ID" | "AUTH_TURNSTILE_SECRET_KEY">,
@@ -361,6 +368,26 @@ export async function prepareNativeRequest(
   if (followed) {
     const rewritten = new URL(request.url);
     rewritten.searchParams.set("callbackURL", AUTH_ORIGIN + followed);
+    target = rewritten.href;
+  }
+  // Every authorization for the MCP resource carries offline_access, so it
+  // gets a refresh token whether or not the AI asked (Peter, 2026-12-08): the
+  // MCP spec leaves refresh issuance to the server and keeps offline_access
+  // out of challenges, so an AI asks for only milton:read milton:write. Native
+  // parses and signs this rewritten query, so the consent screen, the code and
+  // every token carry it. A repeated or missing scope or resource is native's.
+  const scopes = url.searchParams.getAll("scope");
+  const resources = url.searchParams.getAll("resource");
+  if (
+    path === "/oauth2/authorize" &&
+    request.method === "GET" &&
+    resources.length === 1 &&
+    resources[0] === MCP_RESOURCE &&
+    scopes.length === 1 &&
+    !scopes[0]!.split(" ").includes("offline_access")
+  ) {
+    const rewritten = new URL(request.url);
+    rewritten.searchParams.set("scope", scopes[0] + " offline_access");
     target = rewritten.href;
   }
   // Re-encoding can grow the body, so the rebuilt body meets the incoming

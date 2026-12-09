@@ -59,6 +59,7 @@ the backlog. The concept files indexed below hold everything else.
 - [hosting](docs/hosting.md) — Where Milton runs (Cloud Run services, the Vercel site), startup and configuration, every HTTP request, static assets and the operation scripts
 - [mcp](docs/mcp.md) — An MCP call from token or key to tool result, the two tools and their arguments, retired calls, outcomes and next steps, and the served-text contract
 - [memos](docs/memos.md) — What a memo, tweak and report are; what a memo holds, its tier, change score and tweaks; kinds, legacy data and when AIs save
+- [openai-plugin](docs/openai-plugin.md) — Milton's package for OpenAI's Plugin Directory (ChatGPT and Codex): its three files, how the ZIP is built, and what stays in OpenAI's portal
 - [positioning](docs/positioning.md) — What Milton is for and how to judge features, copy and backlog against it: your AI writes like you
 - [reports](docs/reports.md) — How get_report reads, writing nothing, and how a report ranks memos, picks examples and their changes, counts memos and prints its text
 - [research/agent-discovery-spec-2026-11-19](docs/research/agent-discovery-spec-2026-11-19.md) — The spec Peter approved on 2026-11-19 for agents to find Milton when a person says their AI doesn't write like them, and set it up alone; frozen

@@ -1,0 +1,24 @@
+{
+  "$schema": "https://agent-plugins.org/schemas/1.0.0/mcp.schema.json",
+  "mcpServers": {
+    "milton": {
+      "type": "streamable-http",
+      "url": "https://mcp.meetmilton.com/mcp",
+      "extensions": {
+        "com.openai": {
+          "auth": {
+            "type": "oauth",
+            "authorizationUrl": "https://auth.meetmilton.com/api/auth/oauth2/authorize",
+            "tokenUrl": "https://auth.meetmilton.com/api/auth/oauth2/token",
+            "registrationUrl": "https://auth.meetmilton.com/api/auth/oauth2/register",
+            "resource": "https://mcp.meetmilton.com/mcp",
+            "client": {
+              "mode": "dcr"
+            },
+            "baseScopes": ["milton:read", "milton:write"]
+          }
+        }
+      }
+    }
+  }
+}

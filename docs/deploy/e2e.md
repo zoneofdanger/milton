@@ -31,7 +31,7 @@ row, status, customer or notice.
 The account, the check and the job were set up on 2026-11-08 (#57 and the daily check;
 [history](../history.md#2026-11-08-test-accounts-drizzle-0009-owner-file-011-pr-57)). The
 steps below are what re-creating any of them takes. Each command touches production: the
-release coordinator runs them with Peter's go.
+session running the release runs them with Peter's go.
 
 ## The newcomer account
 
@@ -190,7 +190,7 @@ older requests have drained, followed by one manual execution. The integration s
 checks a run against an older MCP's listing (with `get_cover_sheet`) or a report without
 `memos`, confirming it refuses before writing.
 
-For the release that retires `get_cover_sheet` (memos and tweaks only), milton-duo also
+For the release that retires `get_cover_sheet` (memos and tweaks only), the operator also
 checks the account as the owner, read-only, before the release:
 
 1. Resolve the account: the native user by email `e2e@milton-test.invalid`, then the

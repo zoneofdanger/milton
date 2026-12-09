@@ -24,8 +24,9 @@ the backlog. The concept files indexed below hold everything else.
 - Memos belong to the person. Their AI saves a memo when they accept a final, and Milton's
   code, not an AI, works out its tweaks; Milton never rewrites what it is sent. Never save to Peter's account on your own initiative. His writing lives on the
   server (`https://mcp.meetmilton.com/mcp`), never in files or this repository.
-- Only the release coordinator, `milton-duo`, merges, pushes main, releases or deletes
-  landed task branches. Force-pushes and history rewrites need Peter's explicit approval.
+- Merging, pushing main, production releases, deleting landed branches, force-pushes and
+  history rewrites need Peter's explicit approval; follow
+  [publishing](docs/agents/publishing.md).
 - Paid model or provider calls need Peter's approval.
 - Never `git add -A`, `reset --hard`, `stash`, `clean` or `rebase`. Never drop or migrate
   the retained `neon_auth` schema.
@@ -37,10 +38,10 @@ the backlog. The concept files indexed below hold everything else.
 - [accounts](docs/accounts.md) — Sign-in through the self-hosted auth service, app sessions and OIDC, admission and account creation, open sign-ups, and connection keys
 - [agents/approval](docs/agents/approval.md) — What counts as Peter's approval, including his words relayed from another session, and when to ask him
 - [agents/branches](docs/agents/branches.md) — One branch and worktree per task, one change per commit, staged by explicit path
-- [agents/messaging](docs/agents/messaging.md) — What goes in another Milton session's inbox, and how sessions are found
+- [agents/messaging](docs/agents/messaging.md) — What goes in another Milton session's inbox, and when to send nothing
 - [agents/publishing](docs/agents/publishing.md) — Who may push, merge, publish and release Milton, and the rules every production release keeps
 - [agents/pull-requests](docs/agents/pull-requests.md) — What a Milton task PR records, and how checks and evidence carry across a handoff
-- [agents/roles](docs/agents/roles.md) — Who owns what on the Milton team (builders, milton-duo, milton-overlord, Designer), when review is needed, and which models run
+- [agents/roles](docs/agents/roles.md) — Who owns what on the Milton team (builders and independent reviewers), when review is needed, who may land and release, and which models run
 - [agents/working](docs/agents/working.md) — How to build and check a change in Milton: Bun, the checks to run, tests, served text, theme, shims and secrets
 - [billing](docs/billing.md) — Trials, the one plan and Stripe (checkout, portal, webhook), access by subscription status, trial notices and usage rows
 - [checks](docs/checks.md) — What CI runs on every push and PR, the migration guards, the copy-drift and contrast tests, agent-docs check, and the theme package

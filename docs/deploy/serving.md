@@ -8,7 +8,7 @@ covers:
 
 # Serving now
 
-Rewritten in place by the release coordinator at every release, never appended to; the
+Rewritten in place by the session running each release, never appended to; the
 release's record goes in [history](../history.md). How to release and roll back:
 [releases](releases.md). As of 2026-12-09 05:03Z (after #256, refresh tokens for every MCP
 sign-in and sliding approvals, on `milton-auth-refresh-b9f9aa1` with native `011`).

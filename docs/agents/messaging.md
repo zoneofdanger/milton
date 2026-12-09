@@ -1,6 +1,6 @@
 ---
 name: messaging
-description: What goes in another Milton session's inbox, and how sessions are found
+description: What goes in another Milton session's inbox, and when to send nothing
 type: rule
 ---
 
@@ -12,6 +12,4 @@ type: rule
   waking completed workers.
 - No routine completion notices, acknowledgment loops, reminders or resends of accepted
   messages.
-- Sessions are addressed by name (`milton-duo`, `milton-overlord`, and so on): list them
-  with `ListAgents` in Claude Code or `herdr agent list`. No file records current state;
-  the PR does.
+- No file records current task state; the PR does.

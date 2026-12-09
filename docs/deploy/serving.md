@@ -8,7 +8,7 @@ covers:
 
 # Serving now
 
-Rewritten in place by the release coordinator at every release, never appended to; the
+Rewritten in place by the session running each release, never appended to; the
 release's record goes in [history](../history.md). How to release and roll back:
 [releases](releases.md). As of 2026-12-08 22:42Z (after enabling Cloudflare Turnstile on
 `milton-auth-turnstile-0ad7def` with `milton-auth-env` version 3).

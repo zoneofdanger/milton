@@ -10,8 +10,8 @@ covers:
 # Migrations
 
 What each database role may do, and the schema itself, are product behaviour: see
-[database](../database.md). This file is how the release coordinator changes the production
-database. Each step needs Peter's go; the release coordinator runs it. The current heads
+[database](../database.md). This file is how the production database is changed. Each
+step needs Peter's go; the session he approves runs it. The current heads
 are in [serving](serving.md); applied one-time migrations are recorded in
 [history](../history.md).
 

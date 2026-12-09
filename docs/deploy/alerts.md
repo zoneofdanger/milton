@@ -18,12 +18,12 @@ name), then deletes only the ten hand-made policies it names (`milton-*-5xx-rati
 `-latency-p95`, `-instances`, `-errors-log` and `milton-auth-jobs-errors-log`), which stayed
 live until the first apply. A second `--apply` changes nothing. It accepts a missing
 `pending/` folder. It refuses any notification channel other than `milton-ops-email` (email,
-Peter's address), which it looks up by display name. Only the release coordinator applies,
+Peter's address), which it looks up by display name. Apply only with Peter's go,
 after review:
 
 ```sh
 bun server/scripts/monitoring.ts            # plan: create/update/unchanged/delete per resource
-bun server/scripts/monitoring.ts --apply    # release coordinator only
+bun server/scripts/monitoring.ts --apply    # only with Peter's go
 ```
 
 Delivery was tested on 2026-11-08: a temporary always-true policy opened one alert and Peter

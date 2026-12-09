@@ -12,7 +12,7 @@ covers:
 
 # Releases
 
-Production releases are run by the release coordinator, `milton-duo`, with Peter's go
+Production releases are run by the session Peter approves, with his go
 ([publishing](../agents/publishing.md)). Each command here touches production. What is
 serving now, the rollback targets and the floor are in [serving](serving.md); the
 services and their settings are in [cloud](cloud.md); schema changes follow
@@ -215,7 +215,7 @@ unused grants and dropping the retired tables and columns); after it, fix forwar
 
 1. **The old MCP first**, then drain the new MCP's requests and database work, so no new
    memo is saved under the new code from here on.
-2. **The query.** milton-duo runs it read-only. It lists every account that could then hit
+2. **The query.** The operator runs it read-only. It lists every account that could then hit
    the old scoreboard's 503 (candidates, not proven failures); it is a snapshot, not
    clearance for later writes, which is why it runs only after step 1:
 

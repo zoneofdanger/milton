@@ -59,7 +59,9 @@ covers:
   outage never cuts off a connected AI, and reads never call Stripe.
 - Expired accounts are refused for AIs with `subscription_required` (`retryable: false`),
   whose message names the billing mailbox and ends with the one link, the signed-in app
-  home; the web view and download stay open. This is not an authentication failure or an
+  home, as "Your account page has the details"; it states no price and asks no one to
+  subscribe, for every AI (Peter, 2026-12-09, for OpenAI's Plugin Directory). The web
+  view and download stay open. This is not an authentication failure or an
   empty report. New saves are checked under the account lock, in the transaction that
   would commit them ([saves](saves.md)); exact replay still recovers an already accepted
   receipt.

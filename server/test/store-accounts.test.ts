@@ -238,7 +238,9 @@ test("trial transition preserves saves and TPS while notices and access follow t
     });
     // The one link is in the message, the signed-in app home.
     expect(racingSave).not.toHaveProperty("subscription_url");
-    expect(racingSave.message).toEndWith("Subscribe at http://localhost:3001/");
+    expect(racingSave.message).toEndWith(
+      "Your account page has the details: http://localhost:3001/",
+    );
     expect(await person.read()).toEqual(tps);
     const denied = await tools.get_report({ intent: vendorIntent });
     expect(denied.isError).toBe(true);

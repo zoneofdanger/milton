@@ -202,7 +202,7 @@ export const nextSteps: Record<string, NextStep> = {
   // Account and access: tell the person.
   subscription_required: step(
     "tell_user",
-    "Tell the person Milton is paused until they subscribe and give message's link once; don't retry, and continue other work.",
+    "Tell the person Milton is paused because their account has no active subscription and give message's link once; don't retry, and continue other work.",
   ),
   account_unavailable: step(
     "tell_user",

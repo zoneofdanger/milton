@@ -165,6 +165,7 @@ export async function httpFixture(
         // client it names escaped.
         const query = new URLSearchParams({
           client_id: "<script>alert(1)</script>",
+          redirect_uri: "https://assistant.example.invalid/callback",
           scope: "milton:read",
           exp: String(Math.floor(Date.now() / 1000) + 600),
         });

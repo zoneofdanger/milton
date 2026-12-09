@@ -40,6 +40,8 @@ import {
   EmailForm,
   ResetForm,
   VerifyEmail,
+  EmailVerified,
+  VerificationFailed,
   Consent,
   ConsentRestart,
   redirectAddress,
@@ -477,6 +479,22 @@ export function createApp(
     }
     if (response.status >= 300 && response.status < 400) {
       const destination = response.headers.get("location");
+      // Native's verification redirect says how it went, and is not followed:
+      // the button's answer is a page, and no cookie (verifying signs no one
+      // in). Only native's own success shows "Email verified".
+      if (parsed.action === "verify-email" && destination)
+        return new URL(destination, AUTH_ORIGIN).searchParams.has("error")
+          ? c.html(
+              <Page title="Verification link didn't work">
+                <VerificationFailed />
+              </Page>,
+              400,
+            )
+          : c.html(
+              <Page title="Email verified">
+                <EmailVerified />
+              </Page>,
+            );
       return destination ? navigate(c, response, destination) : response;
     }
     if (response.ok && typeof data.url === "string")

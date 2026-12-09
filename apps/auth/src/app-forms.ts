@@ -171,7 +171,8 @@ export function buildFormNativeRequest(
   const { action, path, fields, body } = submission;
   // Native's verification is a GET; the verification page's POST asks it
   // with the token alone and the server's destination, and no browser
-  // header, so it lands where a followed link always did.
+  // header. The app reads native's redirect to that destination and answers
+  // with its own page.
   if (action === "verify-email") {
     return new Request(
       authOrigin +

@@ -676,7 +676,7 @@ test("header links return to Milton on /login and /consent, and refresh the app 
   }
 });
 
-test("a mailed verification link shows a page and changes nothing; only its same-origin POST asks native", async () => {
+test("a mailed verification link shows a page and changes nothing; only its same-origin POST asks native, and answers with its own page", async () => {
   const { rmSync } = await import("node:fs");
   const { createApp } = await import("../src/app.tsx");
   const { SECURITY_HEADERS } = await import("../src/http.ts");
@@ -695,9 +695,18 @@ test("a mailed verification link shows a page and changes nothing; only its same
             { error: "retryable_dependency_failure" },
             { status: 503 },
           );
+        // Native's redirects: a dead token's carries its error.
+        const error =
+          token === "fictional-garbage"
+            ? "?error=INVALID_TOKEN"
+            : token === "fictional-expired"
+              ? "?error=TOKEN_EXPIRED"
+              : "";
         return new Response(null, {
           status: 302,
-          headers: { location: "https://auth.meetmilton.com/security" },
+          headers: {
+            location: "https://auth.meetmilton.com/security" + error,
+          },
         });
       },
     } as unknown as import("../src/provider.ts").AuthService,
@@ -782,13 +791,21 @@ test("a mailed verification link shows a page and changes nothing; only its same
   }
   expect(asked).toHaveLength(0);
   // The page's own POST asks native's verification once, with the token and
-  // the server's destination only (never one the form names), and continues
-  // where native sends it.
+  // the server's destination only (never one the form names), and answers
+  // with the verified page, following nowhere and signing no one in.
   const r = await post({ origin }, { callbackURL: "https://evil.example/" });
   expect(r.status).toBe(200);
-  expect(await r.text()).toContain(
-    '<a href="https://auth.meetmilton.com/security">Continue</a>',
+  expect(r.headers.get("set-cookie")).toBeNull();
+  const verified = await r.text();
+  expect(verified).toContain("<title>Email verified · Milton</title>");
+  expect(verified).toContain("<p>Your email is verified.</p>");
+  expect(verified).toContain(
+    "Connecting an AI? Go back to the tab where you created your account and sign in there.",
   );
+  expect(verified).toContain(
+    '<a href="https://app.meetmilton.com/login">Sign in to Milton</a>',
+  );
+  expect(verified).not.toMatch(/http-equiv="refresh"|Continue/);
   expect(asked).toHaveLength(1);
   const native = new URL(asked[0]!.url);
   expect(asked[0]!.method).toBe("GET");
@@ -798,6 +815,24 @@ test("a mailed verification link shows a page and changes nothing; only its same
     ["callbackURL", origin + "/security"],
   ]);
   expect([...asked[0]!.headers]).toEqual([]);
+  // A token native refuses: the didn't-work page, 400.
+  for (const token of ["fictional-garbage", "fictional-expired"]) {
+    const dead = await post({ origin }, { token });
+    expect(dead.status).toBe(400);
+    expect(dead.headers.get("set-cookie")).toBeNull();
+    const html = await dead.text();
+    expect(html).toContain(
+      "<title>Verification link didn&#39;t work · Milton</title>",
+    );
+    expect(html).toContain(
+      "This link didn&#39;t work. It may have expired. Send a new one, or sign in if you already verified.",
+    );
+    expect(html).toContain('<a href="/verify">Resend verification email</a>');
+    expect(html).toContain(
+      '<a href="https://app.meetmilton.com/login">Sign in to Milton</a>',
+    );
+    expect(html).not.toContain("Your email is verified.");
+  }
   // Refused or uncertain, the page's "Try again" goes back to asking for a
   // verification email, not to sign-in, which an unverified address cannot use.
   for (const [token, status] of [

@@ -313,6 +313,37 @@ export function VerifyEmail({ token }: { token: string }) {
     </form>
   );
 }
+/** The answer to the verification button when native verified the address;
+ * it signs no one in. */
+export function EmailVerified() {
+  return (
+    <>
+      <p>Your email is verified.</p>
+      <p>
+        Connecting an AI? Go back to the tab where you created your account and
+        sign in there.
+      </p>
+      <p>
+        <a href={APP_ORIGIN + "/login"}>Sign in to Milton</a>
+      </p>
+    </>
+  );
+}
+/** The answer to the verification button when native refused the token. */
+export function VerificationFailed() {
+  return (
+    <>
+      <p role="alert" class="notice">
+        This link didn't work. It may have expired. Send a new one, or sign in
+        if you already verified.
+      </p>
+      <p>
+        <a href="/verify">Resend verification email</a> ·{" "}
+        <a href={APP_ORIGIN + "/login"}>Sign in to Milton</a>
+      </p>
+    </>
+  );
+}
 /** Where Allow sends the code, as the consent screen shows it. */
 export type RedirectAddress = {
   kind: "web" | "computer" | "app";

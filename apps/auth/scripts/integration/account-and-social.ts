@@ -9,7 +9,7 @@ export const accountAndSocialStages: readonly IntegrationStage<AuthIntegrationCo
     {
       name: "signup-verify-signin",
       description:
-        "an AI's signed request survives the sign-up form, the check-email page, verification and the sign-in form to consent; the mailed link's page changes nothing however often it is fetched, its same-origin POST verifies without login (dead, expired and used tokens land as before), and verified password signin",
+        "an AI's signed request survives the sign-up form, the check-email page, verification and the sign-in form to consent; the mailed link's page changes nothing however often it is fetched, its same-origin POST verifies without login and answers with the verified page (again on a second press) or, for a dead or expired token, the didn't-work page, and verified password signin",
       run: async (ctx) => {
         const service = await ctx.ensureService();
         const { p, authPool, mail, call, drain, tokenOf, email, config } = ctx;
@@ -63,10 +63,10 @@ export const accountAndSocialStages: readonly IntegrationStage<AuthIntegrationCo
           (await call("/sign-in/email", { email, password })).status,
           403,
         );
-        // The built pages over this service: following the mailed link shows a
-        // page and changes nothing, whoever fetches it and however often (a mail
-        // scanner or previewer fetches every link); only the page's own POST
-        // verifies, and lands where verification always has.
+        // Following the mailed link shows a page and changes nothing, whoever
+        // fetches it and however often (a mail scanner or previewer fetches
+        // every link); only the page's own POST verifies, and its answer is a
+        // page of its own.
         const isVerified = async () =>
           (
             await authPool.query(
@@ -104,9 +104,7 @@ export const accountAndSocialStages: readonly IntegrationStage<AuthIntegrationCo
           const html = await r.text();
           return {
             status: r.status,
-            landing: /<a href="([^"]*)">Continue<\/a>/
-              .exec(html)?.[1]
-              ?.replaceAll("&amp;", "&"),
+            page: /<title>([^<]*) · Milton<\/title>/.exec(html)?.[1],
           };
         };
         for (const headers of [
@@ -138,11 +136,12 @@ export const accountAndSocialStages: readonly IntegrationStage<AuthIntegrationCo
           403,
         );
         assert.equal(await isVerified(), false);
-        // A garbage or expired token lands where a dead link always has.
-        assert.deepEqual(await confirm("fictional-garbage"), {
-          status: 200,
-          landing: AUTH_ORIGIN + "/security?error=INVALID_TOKEN",
-        });
+        // A garbage or expired token gets the didn't-work page.
+        const failed = {
+          status: 400,
+          page: "Verification link didn&#39;t work",
+        };
+        assert.deepEqual(await confirm("fictional-garbage"), failed);
         assert.deepEqual(
           await confirm(
             await createEmailVerificationToken(
@@ -152,23 +151,15 @@ export const accountAndSocialStages: readonly IntegrationStage<AuthIntegrationCo
               -60,
             ),
           ),
-          {
-            status: 200,
-            landing: AUTH_ORIGIN + "/security?error=TOKEN_EXPIRED",
-          },
+          failed,
         );
         assert.equal(await isVerified(), false);
         // The page's POST verifies, after every fetch above.
-        assert.deepEqual(await confirm(linkToken), {
-          status: 200,
-          landing: AUTH_ORIGIN + "/security",
-        });
+        const verified = { status: 200, page: "Email verified" };
+        assert.deepEqual(await confirm(linkToken), verified);
         assert.equal(await isVerified(), true);
-        // A used link lands where a second click always has.
-        assert.deepEqual(await confirm(linkToken), {
-          status: 200,
-          landing: AUTH_ORIGIN + "/security",
-        });
+        // A second press of a live link is a success again.
+        assert.deepEqual(await confirm(linkToken), verified);
         // Back in the tab that began it, the same request signs in and
         // reaches consent.
         const signedIn = await form("signin", {

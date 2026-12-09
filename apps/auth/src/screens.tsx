@@ -375,6 +375,43 @@ const RESTART =
 export function ConsentRestart() {
   return <p>{RESTART}</p>;
 }
+/** Native's sign-out confirmation, keeping its form so the POST is unchanged. */
+export function SignOutConfirm({ action }: { action: string }) {
+  return (
+    <>
+      <p>Do you want to sign out of Milton?</p>
+      <form method="post" data-oidc-logout-confirmation="" action={action}>
+        <button type="submit" name="action" value="confirm">
+          Sign out
+        </button>
+      </form>
+    </>
+  );
+}
+/** Native's signed-out page; `message` is native's own text. */
+export function SignedOut({ message }: { message: string }) {
+  return (
+    <>
+      <p data-oidc-logout-state="logged-out">{message}</p>
+      <p>
+        <a href="/login">Sign in</a>
+      </p>
+    </>
+  );
+}
+/** Native's sign-out error; `message` is native's own description. */
+export function SignOutError({ message }: { message: string }) {
+  return (
+    <>
+      <p role="alert" class="notice" data-oidc-logout-state="error">
+        {message}
+      </p>
+      <p>
+        <a href="/login">Sign in</a>
+      </p>
+    </>
+  );
+}
 export type SessionSummary = {
   id: string;
   createdAt: string;

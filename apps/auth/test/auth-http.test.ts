@@ -808,6 +808,186 @@ test("a mailed verification link shows a page and changes nothing; only its same
   }
 });
 
+test("native's sign-out pages render in Milton's page shell, keeping their status, cookies and confirmation form", async () => {
+  const { createApp } = await import("../src/app.tsx");
+  const { SECURITY_HEADERS } = await import("../src/http.ts");
+  const assets = await versionedAssets();
+  // Native's logout pages, byte for byte as @better-auth/oauth-provider
+  // writes them, with the cookies it sets beside them.
+  const nativePage = (
+    title: string,
+    body: string,
+    status = 200,
+    cookies: string[] = [],
+  ) => {
+    const headers = new Headers({
+      "cache-control": "no-store",
+      "content-security-policy":
+        "default-src 'none'; form-action 'self'; base-uri 'none'; frame-ancestors 'none'",
+      "content-type": "text/html; charset=utf-8",
+      pragma: "no-cache",
+      "x-content-type-options": "nosniff",
+    });
+    for (const cookie of cookies) headers.append("set-cookie", cookie);
+    return new Response(
+      `<!doctype html><html><head><meta charset="utf-8"><title>${title}</title></head><body>${body}</body></html>`,
+      { status, headers },
+    );
+  };
+  const confirmCookie =
+    "__Secure-better-auth.session_token.oauth_logout_confirmation=fictional; Path=/api/auth/oauth2/end-session/confirm; HttpOnly; Secure; SameSite=Lax";
+  const cleared = [
+    "__Secure-better-auth.session_token=; Max-Age=0; Path=/; HttpOnly; Secure; SameSite=Lax",
+    "__Secure-better-auth.session_data=; Max-Age=0; Path=/; HttpOnly; Secure; SameSite=Lax",
+  ];
+  const confirmation = () =>
+    nativePage(
+      "Confirm logout",
+      '<main><h1>Confirm logout</h1><p>Do you want to log out of this account?</p><form method="post" data-oidc-logout-confirmation action="https://auth.meetmilton.com/api/auth/oauth2/end-session/confirm"><button type="submit" name="action" value="confirm">Confirm logout</button></form></main>',
+      200,
+      [confirmCookie],
+    );
+  let answer: () => Response = confirmation;
+  const app = createApp(
+    {
+      handler: async () => answer(),
+    } as unknown as import("../src/provider.ts").AuthService,
+    assets,
+  );
+  rmSync(assets, { recursive: true, force: true });
+  const origin = "https://auth.meetmilton.com";
+  const browser = { accept: "text/html", "sec-fetch-mode": "navigate" };
+  const endSession = () =>
+    app.request(
+      origin + "/api/auth/oauth2/end-session?client_id=fictional-app",
+      { headers: browser },
+    );
+  const confirm = () =>
+    app.request(origin + "/api/auth/oauth2/end-session/confirm", {
+      method: "POST",
+      headers: {
+        ...browser,
+        origin,
+        "content-type": "application/x-www-form-urlencoded",
+      },
+      body: "action=confirm",
+    });
+  const shell = (html: string, title: string) => {
+    expect(html).toStartWith("<!doctype html>");
+    expect(html).toContain(`<title>${title} · Milton</title>`);
+    expect(html).toMatch(/<link rel="stylesheet" href="\/auth\.css[^"]*"/);
+    expect(html).toContain("Milton<span>YOUR WRITING, KEPT.</span>");
+    expect(html).toContain(`<h1>${title}</h1>`);
+  };
+  const secured = (r: Response) => {
+    for (const [name, value] of Object.entries(SECURITY_HEADERS))
+      expect(r.headers.get(name)).toBe(value);
+    expect(r.headers.get("content-security-policy")).toContain(
+      "form-action 'self'",
+    );
+  };
+
+  // The confirmation keeps native's form, so its POST works as before.
+  let r = await endSession();
+  expect(r.status).toBe(200);
+  secured(r);
+  expect(r.headers.getSetCookie()).toEqual([confirmCookie]);
+  let html = await r.text();
+  shell(html, "Sign out");
+  expect(html).toContain("Do you want to sign out of Milton?");
+  expect(html).toContain(
+    '<form method="post" data-oidc-logout-confirmation="" action="https://auth.meetmilton.com/api/auth/oauth2/end-session/confirm"><button type="submit" name="action" value="confirm">Sign out</button></form>',
+  );
+  expect(html).not.toContain("Confirm logout");
+
+  // Signed out, with native's note and its clearing cookies.
+  answer = () =>
+    nativePage(
+      "Logged out",
+      '<main><p data-oidc-logout-state="logged-out">Logged out. The requested post-logout redirect was not registered.</p></main>',
+      200,
+      cleared,
+    );
+  r = await confirm();
+  expect(r.status).toBe(200);
+  secured(r);
+  expect(r.headers.getSetCookie()).toEqual(cleared);
+  html = await r.text();
+  shell(html, "Signed out");
+  expect(html).toContain(
+    '<p data-oidc-logout-state="logged-out">Logged out. The requested post-logout redirect was not registered.</p>',
+  );
+  expect(html).toContain('<p><a href="/login">Sign in</a></p>');
+
+  // An error keeps its status; its text is decoded once and escaped again,
+  // so native's escaped markup never becomes markup.
+  answer = () =>
+    nativePage(
+      "Logout error",
+      '<main><h1>Logout error</h1><p data-oidc-logout-state="error">&lt;script&gt;alert(1)&lt;/script&gt; &amp;lt; &quot;x&quot; &#39;y&#39;</p></main>',
+      400,
+      cleared,
+    );
+  for (const request of [endSession, confirm]) {
+    r = await request();
+    expect(r.status).toBe(400);
+    secured(r);
+    expect(r.headers.getSetCookie()).toEqual(cleared);
+    html = await r.text();
+    shell(html, "Sign-out error");
+    expect(html).not.toContain("<script>");
+    expect(html).toContain(
+      '<p role="alert" class="notice" data-oidc-logout-state="error">&lt;script&gt;alert(1)&lt;/script&gt; &amp;lt; &quot;x&quot; &#39;y&#39;</p>',
+    );
+    expect(html).toContain('<p><a href="/login">Sign in</a></p>');
+  }
+
+  // JSON, other HTML and other routes keep native's response.
+  answer = () =>
+    Response.json(
+      { error: "invalid_request", error_description: "fictional" },
+      { status: 400 },
+    );
+  r = await endSession();
+  expect(r.status).toBe(400);
+  expect(r.headers.get("content-type")).toStartWith("application/json");
+  expect(await r.json()).toEqual({
+    error: "invalid_request",
+    error_description: "fictional",
+  });
+  const other = "<!doctype html><html><body><p>Fictional</p></body></html>";
+  answer = () =>
+    new Response(other, {
+      status: 200,
+      headers: { "content-type": "text/html; charset=utf-8" },
+    });
+  r = await endSession();
+  expect(await r.text()).toBe(other);
+  answer = confirmation;
+  r = await app.request(origin + "/api/auth/oauth2/authorize", {
+    headers: browser,
+  });
+  expect(await r.text()).not.toContain("· Milton</title>");
+
+  // A confirmation native redirects still continues on a fresh document.
+  answer = () =>
+    new Response(null, {
+      status: 302,
+      headers: [
+        ["location", "https://app.meetmilton.com/auth/logged-out"],
+        ...cleared.map((c) => ["set-cookie", c] as [string, string]),
+      ],
+    });
+  r = await confirm();
+  expect(r.status).toBe(200);
+  expect(r.headers.getSetCookie()).toEqual(cleared);
+  html = await r.text();
+  shell(html, "Continue");
+  expect(html).toContain(
+    '<a href="https://app.meetmilton.com/auth/logged-out">Continue</a>',
+  );
+});
+
 test("consent renders only a request the server signed: an altered, extended, expired or unsigned one shows no form and no client", async () => {
   const { sign, page } = await consentFixture();
   const entries: [string, string][] = [

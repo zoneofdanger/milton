@@ -297,6 +297,35 @@ export function VerifyEmail({ token }: { token: string }) {
     </form>
   );
 }
+/** The host an https parameter of the signed query names, when it appears
+ * exactly once: the hostname only (punycode, no port, user or path). */
+const httpsHost = (query: URLSearchParams, name: string) => {
+  const values = query.getAll(name);
+  if (values.length !== 1 || !URL.canParse(values[0]!)) return "";
+  const url = new URL(values[0]!);
+  return url.protocol === "https:" ? url.hostname : "";
+};
+/** What names the AI: a host its signed request proves, never a name it
+ * registered (docs/accounts.md). */
+function ConsentClient({ query }: { query: URLSearchParams }) {
+  const host =
+    httpsHost(query, "client_id") || httpsHost(query, "redirect_uri");
+  return host ? (
+    <>
+      The AI at{" "}
+      <strong class="identifier">
+        <bdi>{host}</bdi>
+      </strong>
+    </>
+  ) : (
+    <>
+      The AI{" "}
+      <strong class="identifier">
+        {query.get("client_id") ?? "Unknown client"}
+      </strong>
+    </>
+  );
+}
 export function Consent({ query }: { query: URLSearchParams }) {
   const requested = (query.get("scope") ?? "").split(" ");
   const canWrite = requested.includes("milton:write");
@@ -311,12 +340,8 @@ export function Consent({ query }: { query: URLSearchParams }) {
   return (
     <>
       <p>
-        The AI{" "}
-        <strong class="identifier">
-          {query.get("client_id") ?? "Unknown client"}
-        </strong>{" "}
-        is asking to connect to your writing. Check that this is the AI you
-        intended.
+        <ConsentClient query={query} /> is asking to connect to your writing.
+        Check that this is the AI you intended.
       </p>
       <form method="post" action="/form/consent">
         <input type="hidden" name="oauth_query" value={query.toString()} />

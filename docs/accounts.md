@@ -236,6 +236,16 @@ The app never handles passwords or native cookies.
   connection again from your AI." The signature is not tied to the browser: anyone
   holding the URL before it expires sees the same page, and Allow or Deny then needs
   their own session.
+- The consent screen names the AI by a host its signed request proves, never by the
+  name a client registered, which anyone can choose (Peter, 2026-12-09): "The AI at
+  _host_" with the hostname of the `client_id` when that is an `https` URL (a metadata
+  document client such as Claude Code), otherwise of the `redirect_uri` when that is
+  `https` (where Allow sends the code; ChatGPT's shows `chatgpt.com`). The hostname is
+  shown as the URL parser writes it, so an international name appears in its `xn--`
+  form and no port, user, path or query is ever shown; a parameter that appears more
+  than once proves nothing. Otherwise, as for a registered client with a loopback
+  `http` redirect, the screen shows the raw `client_id` ("The AI _client_id_"), or
+  "Unknown client" without one.
 - The consent screen offers Read only, and Read and write only when the AI's request
   includes `milton:write`. It preselects Read and write when that is offered, otherwise
   Read only; the person can still choose Read only. Read only reads memos as reports;

@@ -1055,6 +1055,51 @@ test("consent renders only a request the server signed: an altered, extended, ex
   expect((await page(changed("client_id", "x"), "HEAD")).status).toBe(400);
 });
 
+test("consent names the AI by an https host its signed request proves: the client ID URL's, else the redirect's, else the raw client ID", async () => {
+  const { sign, page } = await consentFixture();
+  // The sentence naming the AI; the hidden oauth_query holds every parameter.
+  const named = async (clientId: string, redirectUri: string) => {
+    const body = await (
+      await page(
+        await sign([
+          ["client_id", clientId],
+          ["redirect_uri", redirectUri],
+          ["scope", "openid milton:read"],
+        ]),
+      )
+    ).text();
+    return /<p>The AI [\s\S]*?<\/p>/.exec(body)?.[0] ?? "";
+  };
+  const at = (host: string) =>
+    `The AI at <strong class="identifier"><bdi>${host}</bdi></strong> is asking`;
+  let shown = await named(
+    "lYHjfzTothkuxQcSrfZAoDOVqVFLptEa",
+    "https://chatgpt.com/connector/oauth/abc",
+  );
+  expect(shown).toContain(at("chatgpt.com"));
+  expect(shown).not.toContain("lYHjfzTothkuxQcSrfZAoDOVqVFLptEa");
+  shown = await named(
+    "https://claude.ai/oauth/claude-code-client-metadata",
+    "http://127.0.0.1:1234/cb",
+  );
+  expect(shown).toContain(at("claude.ai"));
+  expect(shown).not.toContain("127.0.0.1");
+  shown = await named("fictional-ai-7Q", "http://127.0.0.1:1234/cb");
+  expect(shown).toContain(
+    'The AI <strong class="identifier">fictional-ai-7Q</strong> is asking',
+  );
+  shown = await named(
+    "fictional-ai-7Q",
+    "https://user:pw@evil.example:8443/x?y=chatgpt.com",
+  );
+  expect(shown).toContain(at("evil.example"));
+  for (const part of ["user", "pw", "8443", "chatgpt.com", "fictional-ai-7Q"])
+    expect(shown).not.toContain(part);
+  shown = await named("fictional-ai-7Q", "https://exämple.example/cb");
+  expect(shown).toContain(at("xn--exmple-cua.example"));
+  expect(shown).not.toContain("exämple");
+});
+
 test("an auth form whose body is not UTF-8, over 16 KiB or holds NUL is refused before database access", async () => {
   const { createApp } = await import("../src/app.tsx");
   const assets = await versionedAssets();

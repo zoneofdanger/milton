@@ -39,9 +39,16 @@ sheet, report, AI) and plain text on security screens and anything an AI reads.
       Codex refuses every `create_memo` until it is approved, because the tool is marked
       destructive (it also forgets). The setup page now gives the config lines. It put the
       standing line in the project's AGENTS.md, not `~/.codex/AGENTS.md` as /setup says,
-      likely because of the run's sandbox; check that in interactive Codex. Still open:
-      OAuth sign-in from a client, claude.ai and ChatGPT, interactive Codex, and
-      cross-client evidence of what AIs save.
+      likely because of the run's sandbox; check that in interactive Codex. 2026-12-09:
+      ChatGPT on the web passed the whole path over OAuth on
+      `newcomer2@milton-test.invalid` (PR #270): a custom MCP server, Milton's sign-in and
+      consent screen, first setup, four pasted memos kept and one holding a secret skipped,
+      an unprompted read in a fresh chat, a save with two tweaks, forget, the TPS.md
+      download and Disconnect. ChatGPT asks the person before each save and forget, and
+      keeps the standing line for that chat only. Still open: a real sign-up (Turnstile,
+      the verification email, the trial's start) with an address that receives mail,
+      sign-up begun from an AI's connection, claude.ai, interactive Codex, and cross-client
+      evidence of what AIs save.
 
 - [ ] #31 (server, low) **Take Stripe off sign-in and deletion after launch.** The
       narrowed follow-up to PR #67 took checkout's live read and the webhook off the row lock

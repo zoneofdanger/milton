@@ -102,7 +102,7 @@ charset=utf-8`) lists every indexable `.astro` page using its canonical unslashe
   Joanna, first names only) by folder tab and one of three requests, and shows two papers
   side by side, each headed with its word count: "Your AI today" on plain paper and
   "With Milton" on a sheet, each at its own height. Visitors can't paste their own
-  writing (Peter, 2026-11-10). Peter and "Ask for something" show first.
+  writing (Peter, 2026-11-10). Bill and "Ask for something" show first.
 - The nine pairs are real drafts from the same system prompt and request through the
   `chat-latest` alias (ChatGPT's current model), which may point at a newer model over
   time: the plain ones on 2026-11-10, the Milton ones on 2026-11-12. Each Milton draft
@@ -117,7 +117,7 @@ charset=utf-8`) lists every indexable `.astro` page using its canonical unslashe
   on its first try; `try-it-milton-originals.json` beside it keeps them exactly as
   returned, with their requests, and the site does not import it. The folder's foot says
   the dashes were added.
-- The folder's foot holds a closed disclosure ("See what Milton has on file for Peter")
+- The folder's foot holds a closed disclosure ("See what Milton has on file for Bill")
   with the emails on file for that person.
 - Everything is rendered at build time with no motion. Without JavaScript every person
   and pair shows as plain sections with every email open; with it, the tabs and shared

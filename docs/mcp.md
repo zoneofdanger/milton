@@ -87,7 +87,9 @@ call itself and the text AIs are served.
   metadata (`resource_metadata`) and `scope="milton:read milton:write"`, the set and
   order `scopes_supported` lists, so a client that follows the challenge asks for what
   it asked for when the challenge named no scope; never `offline_access`, which the spec
-  keeps out of challenges. A bad token adds `error="invalid_token"`.
+  keeps out of challenges. Auth issues a refresh token without being asked
+  ([accounts](accounts.md#the-auth-service)), so the challenge never needs it. A bad
+  token adds `error="invalid_token"`.
 - A scope refusal is a 403 whose challenge carries `error="insufficient_scope"`, the
   scope the attempted action needs (`milton:read`, or `milton:read milton:write` for a
   save) and the same `resource_metadata`, on both connection kinds.

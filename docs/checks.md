@@ -150,8 +150,8 @@ checked-out commit itself, which would count no migration as new.
   `com.meetmilton/milton`, the 100-character description cap, `MCP_URL` in `connect.ts`,
   or tracked site/theme icon assets.
 - The shared-facts check also reads the server's TypeScript (`server/src/**/*.ts`), where
-  text an AI relays, such as the `subscription_required` message, can state the price or
-  trial; that message builds its price from `facts.ts`.
+  text an AI relays or a page shows can state the price or trial; a price or trial length
+  stated there must match `facts.ts`.
 - `server/test/no-cycles.test.ts` scans all `server/src/**/*.{ts,tsx}` runtime imports
   with `Bun.Transpiler` and asserts zero circular import cycles.
 

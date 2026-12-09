@@ -345,9 +345,12 @@ test("the refusal, both reminders and the instructions give the one link, true f
   const app = "https://app.example";
   const refusal = subscriptionRequired(app);
   expect(refusal.message).toBe(
-    "Milton is paused until you subscribe for $5.01/month. Your memos stay available to view and download. Billing questions: accountspayable@meetmilton.com. Subscribe at https://app.example/",
+    "Milton is paused because this account has no active subscription. Your memos stay available to view and download. Billing questions: accountspayable@meetmilton.com. Your account page has the details: https://app.example/",
   );
   expect(refusal.details).toEqual({ retryable: false });
+  // No price or upgrade prompt for the AI to relay (OpenAI plugin guideline 5.1).
+  for (const prompt of ["$", "ubscribe at", "until you subscribe"])
+    expect(refusal.message).not.toContain(prompt);
   // A paying person past grace reads this too.
   expect(refusal.message).not.toContain("trial");
   // The two reminders share one text, and someone who added a card reads it.
@@ -366,7 +369,7 @@ test("the refusal, both reminders and the instructions give the one link, true f
   expect(account).not.toContain("subscription_required");
   expect(nextSteps.subscription_required).toEqual({
     action: "tell_user",
-    text: "Tell the person Milton is paused until they subscribe and give message's link once; don't retry, and continue other work.",
+    text: "Tell the person Milton is paused because their account has no active subscription and give message's link once; don't retry, and continue other work.",
   });
   expect(nextSteps.assistant_required).toEqual({
     action: "tell_user",

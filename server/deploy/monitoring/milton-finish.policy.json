@@ -1,0 +1,77 @@
+{
+  "displayName": "milton-finish",
+  "documentation": {
+    "content": "**A deletion or disconnect is not finishing.** Cloud Run job `milton-finish` runs every 15 minutes and continues the account deletions and assistant disconnects that stopped part-way (docs/deletion.md). Each run logs `{\"message\":\"lifecycle_finish\",\"found\":…,\"finished\":…,\"failed\":…,\"oldest_minutes\":…}`, and `{\"severity\":\"ERROR\",\"message\":\"lifecycle_stalled\",\"count\":n}` when an operation that began more than 24 hours ago is still incomplete after the run; the log metric `milton-finish-stalled` counts those lines. One email per incident; it closes 30 minutes after the condition clears.\n\nCheck first:\n1. The runs: `gcloud logging read 'resource.type=\"cloud_run_job\" AND resource.labels.job_name=\"milton-finish\"' --project=milton-510506 --freshness=2h --limit=50`. `failed` above 0 with `unexpected_error` lines (`where\":\"lifecycle_finish\"`) names the failing step by class, code and reason: `stripe_*` reasons are Stripe, `store_unavailable` or a database class is Neon.\n2. Executions: `gcloud run jobs executions list --job=milton-finish --project=milton-510506 --region=us-east4 --limit=5`. A failed execution means it could not start or could not read the operations: compare the job's image and secret versions with milton-admit's (`gcloud run jobs describe milton-finish …` and `gcloud run services describe milton-admit …`).\n3. If it did not run: its Cloud Scheduler trigger `milton-finish` (state ENABLED, schedule `5,20,35,50 * * * *`, URI ending in `:run`).\n4. A stall that outlasts a Stripe or Neon outage: read the incomplete operations' progress, never their identities, with a read-only owner query on `milton_app.lifecycle` (`progress<>'complete'`, `created_at`), and name them to Peter. Nothing here is fixed by hand without Peter's word.\n\nThresholds:\n- 1 or more `lifecycle_stalled` lines in an hour. Reason: an operation incomplete a day after it began is a promise late (the privacy page says deletion ends the subscription and removes the writing), whatever the cause; four runs an hour make a stall show within the hour.\n- 2 or more failed executions in 45 minutes. Reason: one failure can be a transient database timeout; two of three consecutive runs is not.\n- No execution for 45 minutes (three missed 15-minute runs). Reason: catches a broken trigger, which fails no execution, as for `milton-auth-maint`.\n\nBacktest: none; the job and its lines are new. A Stripe outage of under a day fails steps (`failed` above 0) without paging, by design.\n",
+    "mimeType": "text/markdown"
+  },
+  "userLabels": {
+    "tier": "page"
+  },
+  "conditions": [
+    {
+      "displayName": "milton-finish: ≥ 1 stalled operation in 1 h",
+      "conditionThreshold": {
+        "filter": "metric.type = \"logging.googleapis.com/user/milton-finish-stalled\" AND resource.type = \"cloud_run_job\" AND resource.labels.job_name = \"milton-finish\"",
+        "aggregations": [
+          {
+            "alignmentPeriod": "3600s",
+            "perSeriesAligner": "ALIGN_DELTA",
+            "crossSeriesReducer": "REDUCE_SUM",
+            "groupByFields": ["resource.label.job_name"]
+          }
+        ],
+        "comparison": "COMPARISON_GT",
+        "thresholdValue": 0,
+        "duration": "0s",
+        "trigger": {
+          "count": 1
+        }
+      }
+    },
+    {
+      "displayName": "milton-finish: ≥ 2 failed executions in 45 min",
+      "conditionThreshold": {
+        "filter": "metric.type = \"run.googleapis.com/job/completed_execution_count\" AND resource.type = \"cloud_run_job\" AND resource.labels.job_name = \"milton-finish\" AND metric.labels.result = \"failed\"",
+        "aggregations": [
+          {
+            "alignmentPeriod": "2700s",
+            "perSeriesAligner": "ALIGN_DELTA",
+            "crossSeriesReducer": "REDUCE_SUM",
+            "groupByFields": ["resource.label.job_name"]
+          }
+        ],
+        "comparison": "COMPARISON_GT",
+        "thresholdValue": 1,
+        "duration": "0s",
+        "trigger": {
+          "count": 1
+        }
+      }
+    },
+    {
+      "displayName": "milton-finish: no execution for 45 min",
+      "conditionAbsent": {
+        "filter": "metric.type = \"run.googleapis.com/job/completed_execution_count\" AND resource.type = \"cloud_run_job\" AND resource.labels.job_name = \"milton-finish\"",
+        "aggregations": [
+          {
+            "alignmentPeriod": "300s",
+            "perSeriesAligner": "ALIGN_DELTA",
+            "crossSeriesReducer": "REDUCE_SUM",
+            "groupByFields": ["resource.label.job_name"]
+          }
+        ],
+        "duration": "2700s",
+        "trigger": {
+          "count": 1
+        }
+      }
+    }
+  ],
+  "combiner": "OR",
+  "enabled": true,
+  "notificationChannels": ["milton-ops-email"],
+  "alertStrategy": {
+    "autoClose": "1800s",
+    "notificationPrompts": ["OPENED"]
+  }
+}

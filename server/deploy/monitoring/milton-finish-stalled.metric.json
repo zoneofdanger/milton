@@ -1,0 +1,10 @@
+{
+  "name": "milton-finish-stalled",
+  "description": "milton-finish runs that left an account deletion or assistant disconnect incomplete more than 24 hours after it began: one JSON line each, {\"severity\":\"ERROR\",\"message\":\"lifecycle_stalled\",\"count\":n} (server/scripts/finish.ts). Read by milton-finish.",
+  "filter": "resource.type=\"cloud_run_job\" AND resource.labels.job_name=\"milton-finish\" AND jsonPayload.message=\"lifecycle_stalled\"",
+  "metricDescriptor": {
+    "metricKind": "DELTA",
+    "valueType": "INT64",
+    "unit": "1"
+  }
+}

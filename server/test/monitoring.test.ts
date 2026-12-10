@@ -72,6 +72,9 @@ const MINIMUMS: [RegExp, { duration: number; window: number }][] = [
   [/^gate: /, { duration: 0, window: 300 }],
   [/^milton-e2e-daily: ≥ 1 failed/, { duration: 0, window: 86400 }],
   [/^milton-e2e-daily: no execution for 13 h/, { duration: 46800, window: 0 }],
+  [/^milton-finish: ≥ 1 stalled operation/, { duration: 0, window: 3600 }],
+  [/^milton-finish: ≥ 2 failed/, { duration: 0, window: 2700 }],
+  [/^milton-finish: no execution for 45 min/, { duration: 2700, window: 0 }],
 ];
 
 test("page policies email only the ops channel, once per incident, and auto-close", () => {
@@ -81,6 +84,7 @@ test("page policies email only the ops channel, once per incident, and auto-clos
     "milton-auth",
     "milton-auth-mail",
     "milton-e2e-daily",
+    "milton-finish",
     "milton-instance-start",
     "milton-jobs",
     "milton-mcp",
@@ -292,4 +296,51 @@ test("one delivery pause longer than the 15-minute delivery lifetime pages", asy
       groupByFields: ["resource.label.job_name"],
     },
   ]);
+});
+
+test("the finish job's stalled line pages through its log metric, and its failed executions open the release gate", async () => {
+  const { stalledLine } = await import("../scripts/finish.ts");
+  const line = JSON.parse(stalledLine(2)) as Record<string, unknown>;
+  expect(line).toEqual({
+    severity: "ERROR",
+    message: "lifecycle_stalled",
+    count: 2,
+  });
+  const metric = loadDefinitions().find(
+    (d) => d.kind === "metric" && d.key === "milton-finish-stalled",
+  )!.body as { filter: string };
+  // The filter reads the field the job writes, as jsonPayload.
+  expect(metric.filter).toBe(
+    'resource.type="cloud_run_job" AND resource.labels.job_name="milton-finish"' +
+      ` AND jsonPayload.message="${String(line.message)}"`,
+  );
+  const policy = policies.find((p) => p.displayName === "milton-finish")!;
+  expect(policy.conditions.map((c) => c.displayName)).toEqual([
+    "milton-finish: ≥ 1 stalled operation in 1 h",
+    "milton-finish: ≥ 2 failed executions in 45 min",
+    "milton-finish: no execution for 45 min",
+  ]);
+  const stalled = policy.conditions[0]!.conditionThreshold as unknown as {
+    filter: string;
+    comparison: string;
+    thresholdValue: number;
+  };
+  expect(stalled.filter).toBe(
+    'metric.type = "logging.googleapis.com/user/milton-finish-stalled" AND resource.type = "cloud_run_job" AND resource.labels.job_name = "milton-finish"',
+  );
+  expect([stalled.comparison, stalled.thresholdValue]).toEqual([
+    "COMPARISON_GT",
+    0,
+  ]);
+  const failed = policy.conditions[1]!.conditionThreshold as unknown as {
+    thresholdValue: number;
+  };
+  expect(failed.thresholdValue).toBe(1);
+  const gate = policies.find((p) => p.displayName === "milton-release-gate")!;
+  const jobs = gate.conditions.find(
+    (c) => c.displayName === "gate: any failed job execution in 5 min",
+  )!.conditionThreshold as unknown as { filter: string };
+  expect(jobs.filter).toContain(
+    'resource.labels.job_name = one_of("milton-auth-mail", "milton-auth-maint", "milton-finish")',
+  );
 });

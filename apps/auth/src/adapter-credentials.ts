@@ -33,12 +33,24 @@ type ResolvedWriteSubject = {
   issuance: Snapshot | undefined;
 };
 
+/** The paths whose native work removes sessions, whichever it names. */
+const SESSION_REMOVAL_PATHS = [
+  "/sign-out",
+  "/change-password",
+  "/reset-password",
+  "/revoke-session",
+  "/revoke-sessions",
+  "/revoke-other-sessions",
+  "/oauth2/end-session/confirm",
+];
+
 /** The enabled native paths whose handlers look the browser's session up
  * through native's getSessionFromCtx (better-auth and oauth-provider 1.7.18:
  * the endpoint itself, sessionMiddleware, sensitiveSessionMiddleware,
  * freshSessionMiddleware, or Milton's own before-hook for the fresh-sign-in
  * routes). That lookup renews a session more than a day past its last
- * renewal, and its caller swallows a refused write as no session at all.
+ * renewal and removes one it finds expired, and its caller swallows a refused
+ * write as no session at all (`/get-session` itself answers 500).
  * Consent and continue skip that renewal (provider.ts's before-hook).
  * `/oauth2/register` also looks it up, but the wrapper drops its cookie. */
 const SESSION_READING_PATHS = [
@@ -57,6 +69,27 @@ const SESSION_READING_PATHS = [
   "/oauth2/consent",
   "/oauth2/continue",
 ];
+
+/** Native's removal of the one expired session a lookup found: a delete by
+ * that session's token alone, on a path that otherwise removes no session.
+ * prepareWriteInput holds the delete itself to a row that has expired. */
+function expiredSessionCleanup(
+  key: string,
+  args: AdapterArgs,
+  state: RequestState,
+): boolean {
+  const clause = args.where?.length === 1 ? args.where[0] : undefined;
+  return (
+    args.model === "session" &&
+    key === "delete" &&
+    SESSION_READING_PATHS.includes(state.path) &&
+    !SESSION_REMOVAL_PATHS.includes(state.path) &&
+    clause?.field === "token" &&
+    clause.operator === undefined &&
+    clause.connector === undefined &&
+    typeof clause.value === "string"
+  );
+}
 
 export function assertMutationAllowed(
   key: string,
@@ -78,16 +111,9 @@ export function assertMutationAllowed(
       ].includes(state.path) ||
         /^\/callback\/(google|github)$/.test(state.path));
     const remove =
-      ["delete", "deleteMany"].includes(key) &&
-      [
-        "/sign-out",
-        "/change-password",
-        "/reset-password",
-        "/revoke-session",
-        "/revoke-sessions",
-        "/revoke-other-sessions",
-        "/oauth2/end-session/confirm",
-      ].includes(state.path);
+      (["delete", "deleteMany"].includes(key) &&
+        SESSION_REMOVAL_PATHS.includes(state.path)) ||
+      expiredSessionCleanup(key, args, state);
     const update =
       ["update", "updateMany"].includes(key) &&
       SESSION_READING_PATHS.includes(state.path) &&
@@ -269,6 +295,16 @@ export async function prepareWriteInput(params: {
   }
 
   let input = args;
+  // Native removes a session it found expired; the delete stays exactly that,
+  // so a row that is no longer expired is kept.
+  if (write && expiredSessionCleanup(key, args, state))
+    input = {
+      ...args,
+      where: [
+        ...(args.where ?? []),
+        { field: "expiresAt", operator: "lt", value: new Date() },
+      ],
+    };
   if (verificationProof)
     input = {
       ...args,

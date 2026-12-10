@@ -9,7 +9,7 @@ export const accountAndSocialStages: readonly IntegrationStage<AuthIntegrationCo
     {
       name: "signup-verify-signin",
       description:
-        "an AI's signed request survives the sign-up form, the check-email page, verification and the sign-in form to consent; the mailed link's page changes nothing however often it is fetched, its same-origin POST verifies without login and answers with the verified page (again on a second press) or, for a dead or expired token, the didn't-work page, and verified password signin; a session a day past its last renewal is renewed by an AI's or the app's authorize, and consent uses it as it is",
+        "an AI's signed request survives the sign-up form, the check-email page, verification and the sign-in form to consent; the mailed link's page changes nothing however often it is fetched, its same-origin POST verifies without login and answers with the verified page (again on a second press) or, for a dead or expired token, the didn't-work page, and verified password signin; a session a day past its last renewal is renewed by an AI's or the app's authorize, and consent uses it as it is; an expired one is signed out without an outage",
       run: async (ctx) => {
         const service = await ctx.ensureService();
         const { p, authPool, mail, call, drain, tokenOf, email, config } = ctx;
@@ -370,6 +370,67 @@ export const accountAndSocialStages: readonly IntegrationStage<AuthIntegrationCo
             "198.51.100.65",
           );
           assert.equal(resent.status, 200);
+        }
+        {
+          // A browser holding a session that expired but is not yet cleaned
+          // up is simply signed out: native removes that row and clears the
+          // cookie, the security page sends it to sign-in, and nothing is
+          // logged as Milton's failure.
+          const signedIn = await service.handler(
+            new Request(ISSUER + "/sign-in/email", {
+              method: "POST",
+              headers: {
+                origin: AUTH_ORIGIN,
+                "content-type": "application/json",
+              },
+              body: JSON.stringify({ email, password }),
+            }),
+            "198.51.100.66",
+          );
+          assert.equal(signedIn.status, 200);
+          const expired = signedIn.headers
+            .getSetCookie()
+            .map((c) => c.split(";")[0]!)
+            .join("; ");
+          const { id } = (
+            await p.owner.query(
+              'select id from milton_auth.session where "userId"=$1 and id<>$2',
+              [session.user.id, session.session.id],
+            )
+          ).rows[0];
+          assert(id);
+          await p.owner.query(
+            `update milton_auth.session set "expiresAt"=now()-interval '1 minute' where id=$1`,
+            [id],
+          );
+          const logged: unknown[][] = [];
+          const error = console.error;
+          console.error = (...line: unknown[]) => void logged.push(line);
+          try {
+            const page = await pages.request(AUTH_ORIGIN + "/security", {
+              headers: { cookie: expired },
+            });
+            assert.equal(page.status, 303, "an expired session is signed out");
+            assert.equal(page.headers.get("location"), "/login");
+            assert(
+              page.headers
+                .getSetCookie()
+                .some((c) => /session_token=;.*Max-Age=0/i.test(c)),
+              "the expired session's cookie is cleared",
+            );
+          } finally {
+            console.error = error;
+          }
+          assert.deepEqual(logged, []);
+          assert.equal(
+            (
+              await authPool.query(
+                "select count(*)::int as n from milton_auth.session where id=$1",
+                [id],
+              )
+            ).rows[0].n,
+            0,
+          );
         }
       },
     },

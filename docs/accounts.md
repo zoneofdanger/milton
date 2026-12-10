@@ -506,8 +506,9 @@ secret is in the file you named.
   authority.
 - The native SSO session lasts seven days with database-backed rolling renewal (renewed
   at most daily): wherever native looks the session up more than a day after its last
-  renewal (an AI's or the app's authorize, the account-security forms), it is extended
-  to seven days from then and the browser gets the renewed cookie. Consent (Allow or Deny) uses the session as it is: it comes within 10 minutes
+  renewal (an AI's or the app's authorize, the security page, the account-security
+  forms), it is extended to seven days from then and the browser gets the renewed cookie,
+  with the page or redirect it is answered with. Consent (Allow or Deny) uses the session as it is: it comes within 10 minutes
   of the authorize that renewed it, and a renewal there would set the cookie, on which
   native runs authorize a second time after the code is issued. Sensitive operations,
   such as creating a connection key or deleting the account, require a sign-in within

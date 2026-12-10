@@ -217,9 +217,10 @@ export const accountAndSocialStages: readonly IntegrationStage<AuthIntegrationCo
           // A session two days past its last renewal is renewed where native
           // looks it up, as /get-session renews it: an AI's authorize reaches
           // consent, not sign-in, and the app's authorize issues its code,
-          // each extending the row and sending the renewed cookie. Consent uses the
-          // session as it is (authorize renewed it moments before) and still
-          // issues the code.
+          // each extending the row and sending the renewed cookie, as the
+          // security page sends its renewed cookie. Consent uses the session
+          // as it is (authorize renewed it moments before) and still issues
+          // the code.
           const backdate = () =>
             p.owner.query(
               `update milton_auth.session set "updatedAt"=now()-interval '2 days',"expiresAt"=now()+interval '1 hour' where id=$1`,
@@ -275,6 +276,13 @@ export const accountAndSocialStages: readonly IntegrationStage<AuthIntegrationCo
           );
           assert(appGrant.id_token, "the app's authorize renews");
           assert.equal(await rolling(), true, "the app's authorize renews");
+          await backdate();
+          const security = await pages.request(AUTH_ORIGIN + "/security", {
+            headers: { cookie: ctx.cookie },
+          });
+          assert.equal(security.status, 200);
+          assert.equal(await rolling(), true, "security renews the row");
+          assert(renewedCookie(security), "security sends the renewed cookie");
         }
         {
           // An account holds at most 64 sessions: the 65th sign-in is refused.

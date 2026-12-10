@@ -404,7 +404,7 @@ pg.Pool.prototype.end = function (...args) {
     const env = Object.fromEntries(
       Object.entries(fixtureConfig()).map(([k, v]) => [k, String(v)]),
     );
-    const run = "https://milton-admit-419545871671.us-east4.run.app";
+    const run = "https://milton-admit-000000000000.us-east4.run.app";
     const at = (url: string, NODE_ENV = "production") =>
       readConfig({ ...env, AUTH_ADMISSION_URL: url, NODE_ENV })
         .AUTH_ADMISSION_URL;
@@ -415,7 +415,7 @@ pg.Pool.prototype.end = function (...args) {
       "https://app.meetmilton.com",
       run + "/",
       run + "/internal/auth/admit",
-      "http://milton-admit-419545871671.us-east4.run.app",
+      "http://milton-admit-000000000000.us-east4.run.app",
       "https://milton-admit.us-east4.run.app:8443",
       "https://run.app.example",
       "https://user@milton-admit.us-east4.run.app",
@@ -424,7 +424,7 @@ pg.Pool.prototype.end = function (...args) {
   });
   test("admission sends a cached Google ID token on run.app, none on loopback, and fails closed without one", async () => {
     const { admissionClient } = await import("../src/admission.ts");
-    const run = "https://milton-admit-419545871671.us-east4.run.app";
+    const run = "https://milton-admit-000000000000.us-east4.run.app";
     const jwt = (exp: number) =>
       [{ alg: "RS256" }, { aud: run, exp }, "signature"]
         .map((p) =>

@@ -54,9 +54,9 @@ import { loadBootstrapManifest } from "../../test/fresh-schema";
 import type { Fetch } from "../e2e-http";
 import { ownerPools, type provisionTestAccount } from "../test-account";
 
-// The milton-admit service's deterministic run.app URL; never fetched here.
+// Fictional run.app origin matching milton-admit's shape; never fetched here.
 export const ADMIT_ORIGIN =
-  "https://milton-admit-419545871671.us-east4.run.app";
+  "https://milton-admit-000000000000.us-east4.run.app";
 
 export const secret = () => randomBytes(32).toString("hex");
 

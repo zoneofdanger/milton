@@ -22,7 +22,7 @@ export async function bundleFixture(
   dsn.password = String(database.password);
   // Production refuses a loopback admission origin. Nothing here admits, so this
   // run.app origin is never fetched.
-  const admission = "https://milton-admit-419545871671.us-east4.run.app";
+  const admission = "https://milton-admit-000000000000.us-east4.run.app";
   const workerEnv = {
     PATH: process.env.PATH,
     LC_ALL: "C",

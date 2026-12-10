@@ -92,8 +92,8 @@ Scale at $0.222 per CU-hour, the 1 CU floor is about $162 a month; each hour at 
 to $0.67, so the ceiling is about $648 a month. Snapshots and restores:
 [migrations](migrations.md#database-recovery).
 
-**Budget.** `milton-monthly-500` (billing account `019BCA-9D6FC9-B3E1DC`, project
-`milton-510506` only): $500 a month of actual spend, emailing only `milton-ops-email` at 50%
+**Budget.** `milton-monthly-500` (project `milton-510506` only; billing account in Cloud
+Console): $500 a month of actual spend, emailing only `milton-ops-email` at 50%
 and 100%, so at most two emails a month. Default emails to billing admins are off. It alerts
 and never stops anything. It covers Google Cloud only; Neon bills separately.
 

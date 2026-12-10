@@ -1,4 +1,4 @@
-import { mkdirSync, mkdtempSync, rmSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { join } from "node:path";
 import { sql, type SQL } from "drizzle-orm";
 import { PgDialect } from "drizzle-orm/pg-core";
@@ -129,6 +129,11 @@ test("an SDK client receives instructions, discovers the two tools, and reads th
     // that still says to read before writing.
     const description = client.getServerVersion()?.description;
     expect(description).toBe(serverDescription);
+    // The server and its registry manifest state one version.
+    const manifest = JSON.parse(
+      readFileSync(new URL("../../server.json", import.meta.url), "utf8"),
+    );
+    expect(client.getServerVersion()?.version).toBe(manifest.version);
     expect(serverDescription.length).toBeLessThanOrEqual(120);
     expect(serverDescription).toMatch(
       /writing\. Before drafting or editing words they'll use as their own, call get_report\./,

@@ -16,7 +16,7 @@ export const serverDescription =
   "Holds the person's writing. Before drafting or editing words they'll use as their own, call get_report.";
 const serverInfo = {
   name: "Milton",
-  version: "0.0.0",
+  version: "1.0.0",
   description: serverDescription,
 };
 

@@ -331,6 +331,8 @@ a reconnect.
 - Server info carries a description of at most 120 characters for clients that drop
   instructions: call `get_report` before drafting or editing words they'll use as their
   own.
+- Server info's version is the one root `server.json` states (`1.0.0`);
+  `server/test/mcp-protocol.test.ts` keeps the two equal.
 - `server/test/served-budget.test.ts` reads the tool descriptions an SDK client is
   served, in both connection modes, and keeps each and their total under a budget (the
   2026-11-12 sizes plus 10 to 15%, and none reaching 1,900; `create_memo`'s raised to

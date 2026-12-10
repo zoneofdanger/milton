@@ -23,6 +23,78 @@ Earlier records are in git history: the last runbook holding them is at commit 4
 (`git show 492b96a:server/deploy/README.md`), and the runbook's later versions are in
 `git log -p server/deploy/README.md` until 2026-11-10, when this file began.
 
+## 2026-12-10: Every started deletion finishes (`milton-*-finish-7e6d7b3`, job `milton-finish`, PR #278)
+
+- **#278 (`7e6d7b3e`), server, with Peter's "Go all" (the spec) and then "Go" (merging
+  #278 and releasing it, the job, its alerts and the read of production's `pending`
+  rows) in T3 Code on 2026-12-09 PST; server image from main `49f5feff` -> `7e6d7b3e`.**
+  It follows the spec he approved that day
+  ([research](research/deletion-finishes-spec-2026-12-09.md)), written after the
+  pre-launch audit found that a deletion which failed part-way could never finish: only
+  the session that started it could find it again, and once refused its identity could
+  not sign in. Starting a deletion or disconnect is now one transaction that commits at
+  `refused` or not at all; the new Cloud Run job `milton-finish` continues, every 15
+  minutes, the operations nobody retried; the retry pages say Milton keeps retrying on
+  its own. No schema change, no new secret or grant, and no MCP tool, argument or
+  receipt change. Auth is unchanged.
+- **Review:** the spec had a read-only review (Gemini 4 Carbon, high): PASS WITH FIXES,
+  folded in before approval. #278 had an independent review (Codex GPT-6 Astra): PASS
+  WITH FIXES, two findings, both fixed by the coordinating session and not re-reviewed.
+  One changed what the spec says: the job takes turns through the waiting operations
+  instead of always taking the oldest 16, so 16 that always fail cannot keep the rest
+  from a run. CI passed on #278's head `6d1174b6` and on merged main `7e6d7b3e`, whose
+  tree is the one the local checks ran on (types, 334 unit tests, format, agent-docs,
+  migration guard, server integration 51 groups, auth integration 32 of 32).
+- **Before the new code served:** a read-only owner query, twice (before the merge and at
+  `03:22:04Z`): 0 `pending` rows and 0 incomplete operations; 7 in all, 2 deletions and 5
+  disconnects, each `complete`.
+- **Deploy** (the first release of the finish job, [releases](deploy/releases.md)):
+  - Server image `sha256:76b495ce4ed338df5c0345f2490c139f6782e393b81c72a6474319710891b061`
+    (amd64 `sha256:d246aaad…`; Node v26.14.0, user `node`; `server/dist/finish.js`
+    present, and run with no settings it exits 1 with one `configuration` line), tagged
+    `runtime:server-finish-7e6d7b3`, built from a copy of the tracked files at
+    `7e6d7b3e`.
+  - Admission `milton-admit-00035-gfr` from `admit.service.json` at `03:22:22Z`
+    (unauthenticated POST 403).
+  - Staged `milton-app-finish-7e6d7b3` and `milton-mcp-finish-7e6d7b3` with
+    `--no-traffic` (env `4` beside `3`, key `2`, unchanged); moved 100% of traffic on
+    the app at `03:22:29Z` and on MCP at `03:22:36Z`; moved `milton-e2e-daily` to the
+    image at `03:22:41Z` with no execution running.
+  - Created job `milton-finish` at `03:22:56Z` on the same digest, as `milton-admit@`
+    with `milton-admit-env:2` and `milton-admit-key:2`, one task, no retries, 300 s, 1
+    CPU and 512 MiB, and gave `milton-auth-cron@` its invoker role. Its first run,
+    `milton-finish-n7mfh` (`03:23:03Z` to `03:23:27Z`), succeeded with
+    `lifecycle_finish`, `found=0`, `finished=0`, `failed=0`.
+  - Created its Cloud Scheduler trigger with a schedule that could not fire, paused it,
+    set `5,20,35,50 * * * *` UTC, read it back (`PAUSED`, the schedule, a URL ending in
+    `:run`), and resumed it at `03:24:04Z`.
+  - Only then the alerts: `monitoring.ts` planned 2 creates and 1 update, and `--apply`
+    at `03:24:32Z` created the log metric `milton-finish-stalled` and the page policy
+    `milton-finish` and added the job to the release gate's filter; a second plan showed
+    0 changes.
+  - Manual runs passed: `milton-e2e-daily-zcrlf` and `probe-forms.ts`
+    (`PASS: form post reached the sign-in check (403)`).
+- **Live checks:** app `/health` and `/` 200; MCP `/health` 200, an unauthenticated POST
+  to `/mcp` 401, CORS preflight 200, the OpenAI challenge path 200, direct `run.app` 404;
+  auth `/api/auth/ok` 200; admit unauthenticated POST 403; `get_report` 200 on the
+  fictional newcomer account by connection key.
+- **Gate** at `03:37:37Z`: clean, exit 0 with 0 alerts open or opened since `03:22:13Z`,
+  0 `ERROR`+ logs or 5xx across Cloud Run services and jobs, and 0 requests on the older
+  app, MCP or admission revisions after `03:26:00Z`. The job's first scheduled run,
+  `milton-finish-m5ck5` at `03:35:03Z`, succeeded with `found=0`.
+- **Rollback:** code only: `milton-app-audit-49f5fef`, `milton-mcp-audit-49f5fef`,
+  `milton-admit-00034-zs8` and `milton-e2e-daily` to image `sha256:384aeb23…`, with no
+  schema step ([serving](deploy/serving.md)). That image has no `finish.js`, so the job
+  stays where it is with its trigger paused, and its missed-run page follows after 45
+  minutes.
+- **Not yet observed:** the job doing real work. No operation has stalled since it
+  began, and no account was deleted in production to try it, so a stalled deletion or
+  disconnect finished by the job, the `lifecycle_stalled` line reaching its metric and
+  page, a failed start leaving no row, and the new retry wording have been seen in
+  tests only. Cloud Logging did lift the first run's line into fields
+  (`message=lifecycle_finish`), which is what the metric's filter reads. The three new
+  alert conditions cost nothing until at least 2027-09-01, then about $1.05 a month.
+
 ## 2026-12-10: The pre-launch audit fixes (`milton-*-audit-49f5fef`, `milton-auth-renewal-49f5fef`, PRs #274, #275, #276)
 
 - **#274 (`ab64aaf8`), server; #275 (`815a2efa`), checks, deploy files and the auth mail

@@ -226,7 +226,8 @@ All under `server/scripts/`.
 - `e2e.ts` checks a deployment end to end on the test account only: a browser sign-in
   (following redirects, Continue pages and native's JSON redirects, which native sends
   because Node's fetch always says `Sec-Fetch-Mode: cors`, only to the app and auth
-  origins) that must show the account and list the key's public id before the key is
+  origins, sending each cookie only under its `Path` and refusing a `__Host-` or
+  `__Secure-` cookie a browser would reject) that must show the account and list the key's public id before the key is
   sent anywhere; an MCP connection with that key listing exactly the two tools; then a
   gate before any write (the report's memo count at most 5 and equal to the examples it
   serves, every one this check's own: kind `e2e check`, your words); forgetting those

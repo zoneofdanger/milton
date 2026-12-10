@@ -23,6 +23,94 @@ Earlier records are in git history: the last runbook holding them is at commit 4
 (`git show 492b96a:server/deploy/README.md`), and the runbook's later versions are in
 `git log -p server/deploy/README.md` until 2026-11-10, when this file began.
 
+## 2026-12-10: The pre-launch audit fixes (`milton-*-audit-49f5fef`, `milton-auth-renewal-49f5fef`, PRs #274, #275, #276)
+
+- **#274 (`ab64aaf8`), server; #275 (`815a2efa`), checks, deploy files and the auth mail
+  job; #276 (`49f5feff`), auth; with Peter's "Go all" in T3 Code on 2026-12-09 PST,
+  answering a list of three: the deletion spec, merging #273 to #276, and then the server
+  and auth releases and the redirect fix. Server image from main `97d0128f` ->
+  `49f5feff`, auth image from `ff2ca27b` -> `49f5feff`.** All three fix what the
+  pre-launch production audit of 2026-12-09 found. No schema change, no secret change,
+  and no MCP tool, argument or receipt change.
+  - **#274:** a batched `create_memo` on a read-only connection gets the scope refusal
+    (403) instead of 200 with "Tool create_memo not found"; a blank final and a one-line
+    field that is not one line say what is wrong instead of "Invalid input"; a memo's
+    page shows the billing item in the account menu; the memo settings pages read only
+    `keep_memos`.
+  - **#275:** the HTTP redirect map sends `auth.meetmilton.com` to itself; the migration
+    guard takes only `lock_timeout = '5s'`; the mail job refuses to run with no
+    argument; an auth release runs maintenance once on the new image before the gate; the
+    daily check's cookie jar refuses what a browser would.
+  - **#276:** a sign-in lasts seven days from its last use on a later day, not one day
+    from sign-in; the security page and its form answers send a renewed cookie; an
+    expired session signs out instead of answering 503; an authorize that cannot return
+    to its client shows the restart page with 400.
+- **Review:** each PR had an independent review (Codex GPT-6 Astra), each PASS WITH
+  FIXES, and every finding was fixed by the coordinating session: #274 two, #275 three,
+  #276 two (a renewal inside authorize refused a JSON caller with `invalid_grant`, and a
+  refused account form dropped the renewed cookie). #276's two review fixes were not
+  re-reviewed. CI passed on each head and on merged main `49f5feff`, whose tree is the
+  one the local checks ran on (types, 329 unit tests, format, agent-docs, auth
+  integration 32 of 32).
+- **Deploy:**
+  - **Redirect map** first, on its own: exported the live `milton-mcp-http` map (it
+    matched `server/deploy/http-redirect.yaml` apart from the auth rule), validated the
+    file (`testPassed: true`), imported it at `02:27:57Z`.
+  - Server image `sha256:384aeb2340c1a15dbb655226c142d3e4b93334d8c3ce1514ed8b45fcb35e7271`
+    (amd64 `sha256:9d98c18d…`; Node v26.14.0, user `node`), tagged
+    `runtime:server-audit-49f5fef`; auth image
+    `sha256:b215ac5503a9710a63a0513b4430eb4a93f059f5c72d583eeafb5dcde6863aae` (amd64
+    `sha256:7df6604b…`; Node v26.14.0, user `node`), tagged `runtime:auth-renewal-49f5fef`;
+    both built from a copy of the tracked files at `49f5feff`.
+  - Admission `milton-admit-00034-zs8` from `admit.service.json` at `02:31:35Z`
+    (unauthenticated POST 403).
+  - Staged `milton-app-audit-49f5fef` and `milton-mcp-audit-49f5fef` with `--no-traffic`
+    (env `4` beside `3`, key `2`, unchanged); moved 100% of traffic on the app at
+    `02:32:48Z` and on MCP at `02:32:54Z`; moved `milton-e2e-daily` to the image at
+    `02:32:59Z` with no execution running.
+  - Staged `milton-auth-renewal-49f5fef` with `--no-traffic`, keeping
+    `AUTH_ADMISSION_URL`, `milton-auth-key:1` and `milton-auth-env:3`; moved 100% of
+    traffic at `02:33:23Z`; moved `milton-auth-mail` and `milton-auth-maint` to the same
+    image digest at `02:33:33Z`.
+  - Manual runs passed: `milton-auth-mail-r2jf5`; `milton-auth-maint-9wshd`
+    (`02:34:12Z` to `02:34:25Z`, its line `auth_expiry_cleanup` with `overlapped=False`,
+    `removed=0`), the first run of #275's new release step; `milton-e2e-daily-mmggf`; and
+    `probe-forms.ts` (`PASS: form post reached the sign-in check (403)`).
+- **Live checks:**
+  - HTTP redirects, each 308 with the path and query kept: `http://auth.meetmilton.com/…`
+    to `https://auth.meetmilton.com:443/…` (it went to the MCP host before),
+    `http://app.meetmilton.com/…` to the app host and `http://mcp.meetmilton.com/mcp` to
+    the MCP host. The edge took about two minutes to answer the same way every time.
+    Google's redirect names port 443 for all three hosts, as it did before.
+  - Auth: `/health`, `/api/auth/ok`, `/login`, `/signup`, `/forgot-password` 200;
+    `/reset-password` 400 without a token and 200 with one; UserInfo (junk token) 401; an
+    unsigned `/consent` 400. A browser-style authorize for an unknown client: 400 and the
+    "Connect an AI" restart page (#276). `/security` signed out, and with a session cookie
+    no row matches: 303 to `/login`.
+  - App: `/health` and `/` 200. MCP: `/health` 200, unauthenticated `POST /mcp` 401,
+    discovery document served, CORS preflight 200, the OpenAI challenge path 200, direct
+    `run.app` 404. Admit: unauthenticated POST 403.
+  - On the fictional newcomer account, by connection key: `get_report` 200, and three
+    refused saves that write nothing, each with #274's new reason (`memo.final: must not
+be empty or only whitespace`, twice, and `memo.context.summary: must be one line of
+well-formed text, at most 200 characters, …`).
+- **Gate** at `02:44:11Z`: clean, exit 0 with 0 alerts open or opened since `02:31:24Z`
+  (when admission moved, before any traffic), 0 `ERROR`+ logs or 5xx across Cloud Run
+  services and jobs, and 0 requests on the older app, MCP, auth or admission revisions
+  after `02:34:30Z`.
+- **Rollback:** server, code only: `milton-app-openai-97d0128`,
+  `milton-mcp-openai-97d0128`, `milton-admit-00033-skf` and the job to image
+  `sha256:5b2e45e3…`. Auth, service and both jobs together: `milton-auth-signup-ff2ca27`.
+  Neither needs a schema step ([serving](deploy/serving.md)). The redirect map goes back
+  by importing the exported copy, which only removes the auth rule.
+- **Not yet observed:** a sign-in still good on its eighth day (the integration suite
+  backdates a session; production has not waited); an expired session's sign-out in a
+  browser; the restart page from a real client's unreturnable authorize; the billing
+  item on a memo's page and the read-only batch refusal in production (tests cover
+  both); the mail job's refusal with no argument (the job keeps its `--apply`). The
+  stranded-deletion finding from the same audit is not in this release: its fix follows
+  the spec Peter approved with the same "Go all" and ships separately.
+
 ## 2026-12-09: An email sign-up begun from an AI keeps its connection (`milton-auth-signup-ff2ca27`, PRs #272, #271)
 
 - **#272 (`ff2ca27b`), auth only, and #271 (`16a93ea0`), site only, with Peter's "go",

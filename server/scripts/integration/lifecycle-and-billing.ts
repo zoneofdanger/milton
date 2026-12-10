@@ -1562,4 +1562,73 @@ export const lifecycleAndBillingStages: readonly IntegrationStage<ServerIntegrat
         }
       },
     },
+    {
+      name: "deletion-start-one-transaction",
+      description:
+        "a deletion whose start fails inside begin_operation, as the app's real login, leaves no lifecycle row, no native refusal and a working session, and the person's next attempt from a new session finishes",
+      run: async (ctx) => {
+        await ctx.ensureAppServices();
+        const { owner, authOwner, config } = ctx;
+        const person = await freshAccount(ctx, "start-outage@example.com");
+        const generation = async () =>
+          (
+            await authOwner.query(
+              'select "miltonSecurityGeneration" g from milton_auth."user" where id=$1',
+              [person.user.id],
+            )
+          ).rows[0].g as string;
+        const before = await generation();
+        await owner.query(
+          "create function milton_guard.fixture_begin_outage() returns trigger language plpgsql as $$ begin raise exception 'fictional begin_operation outage'; end $$",
+        );
+        await owner.query(
+          "create trigger fixture_begin_outage before insert on milton_guard.security_operation for each row execute function milton_guard.fixture_begin_outage()",
+        );
+        let outcome: unknown;
+        try {
+          outcome = await person.deletions.run("delete", randomUUID()).then(
+            ({ operation, failed }) => ({
+              progress: operation.progress,
+              failed,
+            }),
+            (error: { status?: number }) => error.status,
+          );
+        } finally {
+          await owner.query(
+            "drop trigger fixture_begin_outage on milton_guard.security_operation; drop function milton_guard.fixture_begin_outage()",
+          );
+        }
+        const recorded = async () =>
+          (
+            await owner.query(
+              "select count(*)::int n from milton_app.lifecycle where subject=$1",
+              [person.user.id],
+            )
+          ).rows[0].n as number;
+        assert.equal(await recorded(), 0, "a failed start leaves no row");
+        assert.equal(outcome, 503, "a failed start answers 503");
+        assert.equal(
+          (
+            await owner.query(
+              "select count(*)::int n from milton_guard.security_operation where origin_user=$1",
+              [person.user.id],
+            )
+          ).rows[0].n,
+          0,
+          "nor any native refusal",
+        );
+        assert.equal(await generation(), before);
+        assert(await appActive(config, person.user), "the session still works");
+        // The cookie is gone; a new session starts again and finishes.
+        const again = await appSession(ctx);
+        assert.notEqual(again.token, person.token);
+        const { operation, failed } = await again.deletions.run(
+          "delete",
+          randomUUID(),
+        );
+        assert.deepEqual([operation.progress, failed], ["complete", false]);
+        assert.equal(await recorded(), 1);
+        assert(await person.erased());
+      },
+    },
   ];

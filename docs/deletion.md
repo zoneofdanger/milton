@@ -57,12 +57,15 @@ covers:
 - Disconnect ends every approval the account holds for that AI client, on every machine
   (an AI can hold up to 10, [accounts](accounts.md#the-auth-service)), and the Connected
   AIs page offers one Disconnect per client.
-- The app persists a lifecycle UUID, the original account, subject, incarnation and
-  client, and the requester association before the first native or remote attempt;
-  retries never select current or recreated targets.
-- Disconnect commits native original-binding refusal before bounded cleanup; a failed or
-  unfinished step answers 503 with a retry page re-posting the same operation, as
-  deletion does. Reconnecting creates a new binding and never revives an old token.
+- Starting a disconnect is one transaction: it locks the account, records a lifecycle
+  UUID with the original account, subject, incarnation, client and requester
+  association, commits native original-binding refusal, and moves the row to `refused`.
+  A start that fails leaves nothing behind and answers 503; the AI stays listed and the
+  person can simply disconnect it again. Retries never select current or recreated
+  targets.
+- Bounded cleanup follows the refusal; a failed or unfinished step answers 503 with a
+  retry page re-posting the same operation, as deletion does. Reconnecting creates a new
+  binding and never revives an old token.
 
 ## Account deletion
 
@@ -73,11 +76,16 @@ covers:
   keeps the deletion disclosures and replaces the confirmation form with a "Sign in
   again" link (`/login?fresh=1&next=/account/delete`), while `POST /account/delete`
   still enforces freshness authoritatively.
-- Deletion saves the current verified-identity fingerprints as it starts, then commits
-  refusal, then Stripe cancellation, then writing erasure (which records no identity of
-  its own), and finally bounded native cleanup. An unknown inventory or cascade shape
-  leaves a retryable incomplete operation, and an incomplete operation is never
-  presented as deleted.
+- Starting a deletion is one transaction: it locks the account, saves the current
+  verified-identity fingerprints, records the operation, commits native refusal and
+  moves the row to `refused`, so a start that fails leaves nothing behind (no row, no
+  refusal, a working session) and the person can start again. When the identity already
+  has a deletion recorded, it refuses before native refusal. The account lock comes
+  before native refusal's user lock, and no path takes the two in the other order.
+- Then come Stripe cancellation, writing erasure (which records no identity of its own)
+  and finally bounded native cleanup, each committed on its own and safe to repeat. An
+  unknown inventory or cascade shape leaves a retryable incomplete operation, and an
+  incomplete operation is never presented as deleted.
 - Writing and original-incarnation app credentials are never erased before Stripe
   cancellation succeeds. Without billing configured, deleting an account with a stored
   Stripe customer stops at the Stripe step and stays retryable.
@@ -88,7 +96,7 @@ covers:
   the refusal ([accounts](accounts.md#admission)).
 - A save's receipt outlives forgetting, so it holds only the changes' state and count,
   never a change's text or a request ([saves](saves.md#receipts)).
-- Native refusal and the progress billing reads commit in one transaction. Once they do,
+- Native refusal and the progress billing reads commit in the start's one transaction. Once they do,
   nothing links a Stripe customer to the account (the link reads the deletion while
   holding the billing row). A customer Stripe made for a refused link is deleted at
   Stripe straight away, best effort (a failure is only logged), unless the row already

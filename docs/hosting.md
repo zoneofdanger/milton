@@ -206,7 +206,7 @@ All under `server/scripts/`.
 - `check-auth-integration.ts` bundles `auth-integration.ts` (and its modular stage files
   under `server/scripts/integration/`) with production minification and linked source maps,
   and executes it under Node 26 (`--enable-source-maps`) and PostgreSQL 18, mocking only
-  external boundaries. It forwards `--list` (prints the 49 stage names before Postgres
+  external boundaries. It forwards `--list` (prints the 50 stage names before Postgres
   bootstrap) and `--filter <substring>` (runs matching stages with their prerequisites,
   exiting 1 on 0 matches), and reports failures with stage name, source-mapped stack trace,
   and redacted/truncated `AssertionError` diagnostics.

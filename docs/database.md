@@ -112,6 +112,12 @@ updated_at)`). Neither runtime can update a memo's words (a replace deletes the 
   operation's later calls refuse. Transactions keep one connection. App, MCP, admit and
   auth close their pools on `SIGTERM`/`SIGINT` after in-flight requests, with an 8 s
   force-exit deadline.
+- Starting a deletion or disconnect holds the app's account lock (`users`, `FOR UPDATE`)
+  and then native refusal's user lock (`milton_auth."user"`, inside
+  `milton_guard.begin_operation`) in one transaction. No path takes them in the other
+  order: native functions never touch app tables, and sign-in reads its identity and
+  releases it before admission locks the account. A start that waits past the 10 s lock
+  limit is refused with nothing written ([deletion](deletion.md#account-deletion)).
 - A signed-in page runs its independent reads at once, each borrowing its own
   connection (at most 5 per request, on `/assistants`); no operation borrows while
   holding one, so a full pool makes reads wait, never deadlock.

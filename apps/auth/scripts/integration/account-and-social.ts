@@ -9,7 +9,7 @@ export const accountAndSocialStages: readonly IntegrationStage<AuthIntegrationCo
     {
       name: "signup-verify-signin",
       description:
-        "an AI's signed request survives the sign-up form, the check-email page, verification and the sign-in form to consent; the mailed link's page changes nothing however often it is fetched, its same-origin POST verifies without login and answers with the verified page (again on a second press) or, for a dead or expired token, the didn't-work page, and verified password signin",
+        "an AI's signed request survives the sign-up form, the check-email page, verification and the sign-in form to consent; the mailed link's page changes nothing however often it is fetched, its same-origin POST verifies without login and answers with the verified page (again on a second press) or, for a dead or expired token, the didn't-work page, and verified password signin; a session a day past its last renewal is renewed by an AI's or the app's authorize, and consent uses it as it is; an expired one is signed out without an outage",
       run: async (ctx) => {
         const service = await ctx.ensureService();
         const { p, authPool, mail, call, drain, tokenOf, email, config } = ctx;
@@ -214,6 +214,147 @@ export const accountAndSocialStages: readonly IntegrationStage<AuthIntegrationCo
         assert.equal(renewed.g, originalFence.g);
         assert.equal(renewed.rolling, true);
         {
+          // A session two days past its last renewal is renewed where native
+          // looks it up, as /get-session renews it: an AI's authorize reaches
+          // consent, not sign-in, and the app's authorize issues its code,
+          // each extending the row and sending the renewed cookie, as the
+          // security page sends its renewed cookie. Consent uses the session
+          // as it is (authorize renewed it moments before) and still issues
+          // the code.
+          const backdate = () =>
+            p.owner.query(
+              `update milton_auth.session set "updatedAt"=now()-interval '2 days',"expiresAt"=now()+interval '1 hour' where id=$1`,
+              [session.session.id],
+            );
+          const rolling = async () =>
+            (
+              await authPool.query(
+                `select "expiresAt">now()+interval '6 days' as rolling from milton_auth.session where id=$1`,
+                [session.session.id],
+              )
+            ).rows[0].rolling as boolean;
+          const renewedCookie = (r: Response) =>
+            r.headers
+              .getSetCookie()
+              .some((c) => /session_token=[^;]+;.*Max-Age=604800/i.test(c));
+          await backdate();
+          const { r: asked } = await ctx.documentAuthorize(
+            await ctx.documentClient("renews-session"),
+          );
+          const screen = new URL(
+            asked.headers.get("location") ??
+              ((await asked.json()) as { url: string }).url,
+            AUTH_ORIGIN,
+          );
+          assert.equal(screen.pathname, "/consent", "authorize renews");
+          assert.equal(await rolling(), true, "authorize renews the row");
+          assert(renewedCookie(asked), "authorize sends the renewed cookie");
+          await backdate();
+          const chosen = await call("/oauth2/consent", {
+            accept: true,
+            scope: screen.searchParams.get("scope")!,
+            oauth_query: screen.searchParams.toString(),
+          });
+          assert.equal(chosen.status, 200, "consent with a stale session");
+          assert(
+            new URL(
+              ((await chosen.json()) as { url: string }).url,
+            ).searchParams.get("code"),
+          );
+          assert.equal(await rolling(), false, "consent leaves renewal");
+          // The app's own sign-in skips consent: authorize issues its code.
+          await backdate();
+          const client = await ctx.ensureFixedClient();
+          const appGrant = await ctx.authorize(
+            {
+              client_id: client.AUTH_APP_CLIENT_ID,
+              client_secret: client.AUTH_APP_CLIENT_SECRET,
+            },
+            "openid profile email",
+            undefined,
+            false,
+          );
+          assert(appGrant.id_token, "the app's authorize renews");
+          assert.equal(await rolling(), true, "the app's authorize renews");
+          // A caller that asks for JSON gets the same one answer: the code,
+          // with the renewed cookie, and no second run's refusal.
+          await backdate();
+          const jsonAsk = new URLSearchParams({
+            client_id: client.AUTH_APP_CLIENT_ID,
+            redirect_uri: "https://app.meetmilton.com/auth/callback",
+            response_type: "code",
+            scope: "openid profile email",
+            code_challenge: "E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM",
+            code_challenge_method: "S256",
+            state: "fictional-json-state",
+          });
+          const asJson = await call(
+            "/oauth2/authorize?" + jsonAsk.toString(),
+            undefined,
+            { accept: "application/json" },
+          );
+          const answer = asJson.headers.get("location")
+            ? { url: asJson.headers.get("location")! }
+            : ((await asJson.json()) as { url?: string; error?: string });
+          assert.equal(
+            answer.error,
+            undefined,
+            "a JSON authorize is not refused",
+          );
+          assert(asJson.status < 400, "a JSON authorize is not refused");
+          assert(
+            new URL(answer.url!, AUTH_ORIGIN).searchParams.get("code"),
+            "a JSON authorize issues its code",
+          );
+          assert.equal(await rolling(), true, "a JSON authorize renews");
+          assert(renewedCookie(asJson), "a JSON authorize sends the cookie");
+          // The browser's authorize answers once too: its body is not a
+          // second run's refusal.
+          await backdate();
+          jsonAsk.set("state", "fictional-html-state");
+          const asPage = await call(
+            "/oauth2/authorize?" + jsonAsk.toString(),
+            undefined,
+            { accept: "text/html", "sec-fetch-mode": "navigate" },
+          );
+          assert.equal(asPage.status, 302);
+          assert(
+            new URL(asPage.headers.get("location")!).searchParams.get("code"),
+          );
+          assert(!(await asPage.text()).includes("invalid_grant"));
+          // A refused account form keeps the cookie native renewed: the page
+          // that replaces native's refusal sends it.
+          await backdate();
+          const refusedChange = await pages.request(
+            AUTH_ORIGIN + "/form/change",
+            {
+              method: "POST",
+              headers: {
+                origin: AUTH_ORIGIN,
+                cookie: ctx.cookie,
+                "content-type": "application/x-www-form-urlencoded",
+              },
+              body: new URLSearchParams({
+                currentPassword: "Not the fictional password 000",
+                newPassword: "Another fictional password 456",
+              }).toString(),
+            },
+          );
+          assert.equal(refusedChange.status, 400);
+          assert.equal(await rolling(), true, "a refused form renews the row");
+          assert(
+            renewedCookie(refusedChange),
+            "a refused form sends the renewed cookie",
+          );
+          await backdate();
+          const security = await pages.request(AUTH_ORIGIN + "/security", {
+            headers: { cookie: ctx.cookie },
+          });
+          assert.equal(security.status, 200);
+          assert.equal(await rolling(), true, "security renews the row");
+          assert(renewedCookie(security), "security sends the renewed cookie");
+        }
+        {
           // An account holds at most 64 sessions: the 65th sign-in is refused.
           const c = await p.owner.connect();
           try {
@@ -299,6 +440,67 @@ export const accountAndSocialStages: readonly IntegrationStage<AuthIntegrationCo
             "198.51.100.65",
           );
           assert.equal(resent.status, 200);
+        }
+        {
+          // A browser holding a session that expired but is not yet cleaned
+          // up is simply signed out: native removes that row and clears the
+          // cookie, the security page sends it to sign-in, and nothing is
+          // logged as Milton's failure.
+          const signedIn = await service.handler(
+            new Request(ISSUER + "/sign-in/email", {
+              method: "POST",
+              headers: {
+                origin: AUTH_ORIGIN,
+                "content-type": "application/json",
+              },
+              body: JSON.stringify({ email, password }),
+            }),
+            "198.51.100.66",
+          );
+          assert.equal(signedIn.status, 200);
+          const expired = signedIn.headers
+            .getSetCookie()
+            .map((c) => c.split(";")[0]!)
+            .join("; ");
+          const { id } = (
+            await p.owner.query(
+              'select id from milton_auth.session where "userId"=$1 and id<>$2',
+              [session.user.id, session.session.id],
+            )
+          ).rows[0];
+          assert(id);
+          await p.owner.query(
+            `update milton_auth.session set "expiresAt"=now()-interval '1 minute' where id=$1`,
+            [id],
+          );
+          const logged: unknown[][] = [];
+          const error = console.error;
+          console.error = (...line: unknown[]) => void logged.push(line);
+          try {
+            const page = await pages.request(AUTH_ORIGIN + "/security", {
+              headers: { cookie: expired },
+            });
+            assert.equal(page.status, 303, "an expired session is signed out");
+            assert.equal(page.headers.get("location"), "/login");
+            assert(
+              page.headers
+                .getSetCookie()
+                .some((c) => /session_token=;.*Max-Age=0/i.test(c)),
+              "the expired session's cookie is cleared",
+            );
+          } finally {
+            console.error = error;
+          }
+          assert.deepEqual(logged, []);
+          assert.equal(
+            (
+              await authPool.query(
+                "select count(*)::int as n from milton_auth.session where id=$1",
+                [id],
+              )
+            ).rows[0].n,
+            0,
+          );
         }
       },
     },

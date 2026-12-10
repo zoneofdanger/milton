@@ -681,6 +681,79 @@ test("header links return to Milton on /login and /consent, and refresh the app 
   }
 });
 
+test("the security page and its redirects carry the cookies native's session lookup set, before the response's own", async () => {
+  const { rmSync } = await import("node:fs");
+  const { createApp } = await import("../src/app.tsx");
+  const assets = await versionedAssets();
+  const renewed =
+    "__Secure-better-auth.session_token=fictional.signed; Max-Age=604800; Path=/; HttpOnly; Secure; SameSite=Lax";
+  const cleared =
+    "__Secure-better-auth.session_token=; Max-Age=0; Path=/; HttpOnly; Secure; SameSite=Lax";
+  let lookup: { session: unknown; cookie: string } = {
+    session: null,
+    cookie: cleared,
+  };
+  const app = createApp(
+    {
+      pool: {
+        query: async (text: string) => ({
+          rows: text.startsWith("select token") ? [{ token: "t" }] : [],
+        }),
+      },
+      handler: async (request: Request) => {
+        if (new URL(request.url).pathname === "/api/auth/get-session") {
+          const r = Response.json(lookup.session);
+          r.headers.append("set-cookie", lookup.cookie);
+          return r;
+        }
+        return new Response(null, {
+          status: 302,
+          headers: { location: "/security", "set-cookie": "native-own=1" },
+        });
+      },
+    } as unknown as import("../src/provider.ts").AuthService,
+    assets,
+  );
+  rmSync(assets, { recursive: true, force: true });
+  const signedIn = (createdAt: number) => ({
+    session: {
+      user: { id: "u", email: "person@example.com", emailVerified: true },
+      session: { id: "s", createdAt: new Date(createdAt).toISOString() },
+    },
+    cookie: renewed,
+  });
+  // A renewal reaches the browser with the page.
+  lookup = signedIn(Date.now() - 2 * 86400_000);
+  const page = await app.request("https://auth.meetmilton.com/security");
+  expect(page.status).toBe(200);
+  expect(page.headers.getSetCookie()).toEqual([renewed]);
+  // An ended session's clearing cookie reaches it with the redirect.
+  lookup = { session: null, cookie: cleared };
+  const signedOut = await app.request("https://auth.meetmilton.com/security");
+  expect(signedOut.status).toBe(303);
+  expect(signedOut.headers.get("location")).toBe("/login");
+  expect(signedOut.headers.getSetCookie()).toEqual([cleared]);
+  // A form's own native answer keeps its cookies, after the lookup's.
+  const form = (fields: string) =>
+    app.request("https://auth.meetmilton.com/form/revoke", {
+      method: "POST",
+      headers: {
+        origin: "https://auth.meetmilton.com",
+        "content-type": "application/x-www-form-urlencoded",
+      },
+      body: fields,
+    });
+  lookup = signedIn(Date.now() - 2 * 86400_000);
+  const stale = await form("sessionId=s");
+  expect(stale.status).toBe(303);
+  expect(stale.headers.get("location")).toBe("/login");
+  expect(stale.headers.getSetCookie()).toEqual([renewed]);
+  lookup = signedIn(Date.now());
+  const revoked = await form("sessionId=s");
+  expect(revoked.status).toBe(200);
+  expect(revoked.headers.getSetCookie()).toEqual([renewed, "native-own=1"]);
+});
+
 test("a mailed verification link shows a page and changes nothing; only its same-origin POST asks native, and answers with its own page", async () => {
   const { rmSync } = await import("node:fs");
   const { createApp } = await import("../src/app.tsx");

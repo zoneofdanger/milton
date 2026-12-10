@@ -76,6 +76,22 @@ run the daily check on it; the only hand runs are OpenAI's own test cases (the p
 five positive and three negative cases, for the walkthrough video), which must leave the
 five memos in place.
 
+## The Muse reviewer accounts
+
+`muse-review@milton-test.invalid` and `muse-review2@milton-test.invalid` are two fictional
+accounts, provisioned the same way (`--email`) on 2026-12-10 with Peter's go, for Muse's
+connector platform, which asks for at least two test sign-ins without two-step
+verification. Their emails and passwords are entered in the submission's Configuration
+step on Muse's platform, and Muse holds a token for each from its sign-in test (both
+approved Read and write for Muse's client document,
+`https://platform.muse.ai/oauth/client-metadata.json`). Both are marked and trial-free
+like the others; their files are `~/keys/milton.muse-review.env` and
+`~/keys/milton.muse-review2.env`. The first holds five fictional memos from a small plant
+nursery (three emails, two chat messages) saved through MCP with its connection key; the
+second holds none, for the first-run path. Muse's reviewers may sign in to either at any
+time, so keep the accounts, their passwords and the first one's memos as they are, and
+never run the daily check or a hand test on them.
+
 ## Provision the account
 
 Owner-only, from a checkout of the released commit after `bun install --frozen-lockfile`,

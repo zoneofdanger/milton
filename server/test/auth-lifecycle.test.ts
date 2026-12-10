@@ -27,7 +27,12 @@ import { accessSummary } from "../src/auth-assistants";
 import { ensureSubscription } from "../src/stripe";
 import { trialStatus } from "../src/store/trials";
 import { backfillSubscriptions } from "../scripts/backfill-subscriptions";
-import { finishStalled, runFinish, stalledOperations } from "../scripts/finish";
+import {
+  finishStalled,
+  runFinish,
+  stalledOperations,
+  TURN_MS,
+} from "../scripts/finish";
 
 test("account deletion needs the exact phrase and a fresh sign-in; either refusal starts nothing and changes nothing; with a customer on record and billing unconfigured it erases nothing", async () => {
   const fixture = await deletionFixture();
@@ -502,7 +507,7 @@ test("account deletion: a start that fails leaves nothing behind, and the same p
   }
 }, 30000);
 
-test("the finish job selects only this issuer's operations past pending, begun over 10 minutes ago, oldest first, at most 16", async () => {
+test("the finish job selects only this issuer's operations past pending, begun over 10 minutes ago, at most 16, oldest first and starting 16 further along each turn", async () => {
   const fixture = await accountFixture();
   const { db } = fixture.local;
   try {
@@ -527,16 +532,29 @@ test("the finish job selects only this issuer's operations past pending, begun o
     const refused: string[] = [];
     for (let minutes = 49; minutes >= 30; minutes--)
       refused.push(await row("refused", minutes));
-    const selected = await db.query<{
-      operation_id: string;
-      age_minutes: number;
-    }>(stalledOperations(issuer));
-    expect(selected.map((r) => r.operation_id)).toEqual([
-      stripeEnded,
-      erased,
-      ...refused.slice(0, 14),
+    const select = async (turn?: number) =>
+      db.query<{ operation_id: string; oldest_minutes: number }>(
+        stalledOperations(issuer, turn),
+      );
+    const waiting = [stripeEnded, erased, ...refused];
+    const selected = await select();
+    expect(selected.map((r) => r.operation_id)).toEqual(waiting.slice(0, 16));
+    expect(selected[0]!.oldest_minutes).toBe(61);
+    // 22 wait. The next turn starts at the 17th and wraps to the oldest, so
+    // the six the first turn left out are not held back by the 16 ahead.
+    const next = await select(1);
+    expect(next.map((r) => r.operation_id)).toEqual([
+      ...waiting.slice(16),
+      ...waiting.slice(0, 10),
     ]);
-    expect(selected[0]!.age_minutes).toBe(61);
+    // Whichever come first, the line reports the oldest one waiting.
+    expect(next[0]!.oldest_minutes).toBe(61);
+    expect((await select(2)).map((r) => r.operation_id)).toEqual([
+      ...waiting.slice(10),
+      ...waiting.slice(0, 4),
+    ]);
+    // A real turn number (the clock in quarter-hours) stays in range.
+    expect(await select(Math.floor(Date.now() / 900_000))).toHaveLength(16);
   } finally {
     await fixture.dispose();
   }
@@ -611,6 +629,60 @@ test("the finish job finishes a deletion nobody retried once Stripe answers, cou
     expect(stripe.calls.map((call) => call.call)).toEqual([
       "DELETE /v1/customers/cus_fixture",
     ]);
+  } finally {
+    quiet.mockRestore();
+    await fixture.dispose();
+  }
+}, 30000);
+
+test("the finish job reaches a deletion that 16 older, always-failing operations stand ahead of, on its next turn", async () => {
+  const fixture = await deletionFixture();
+  const { local, send, stripe } = fixture;
+  const quiet = spyOn(console, "error").mockImplementation(() => {});
+  try {
+    const operation = operationIn(await (await send("/account/delete")).text());
+    stripe.down = true;
+    expect(
+      (
+        await send("/account/delete", {
+          operation,
+          confirm: "delete my account",
+        })
+      ).status,
+    ).toBe(503);
+    fixture.jar.clear();
+    stripe.down = false;
+    await local.db.query(
+      sql`UPDATE milton_app.lifecycle SET created_at=now()-interval '11 minutes'`,
+    );
+    // 16 older operations that can never finish: their native record is gone.
+    for (let n = 0; n < 16; n++)
+      await local.db.query(
+        sql`INSERT INTO milton_app.lifecycle(operation_id,issuer,subject,incarnation,user_id,kind,client_id,requester_hash,progress,created_at) VALUES(${crypto.randomUUID()}::uuid,${issuer},${`gone-${n}`},'f:1',${`m_gone_${n}`},'disconnect','https://assistant.example/client',${"b".repeat(64)},'refused',now()-interval '1 hour')`,
+      );
+    // Turn 17 starts at the oldest (17 * 16 is a multiple of the 17 waiting):
+    // the 16 fill the run and the deletion gets no attempt.
+    expect(
+      await finishStalled(local.config, { clock: () => 17 * TURN_MS }),
+    ).toEqual({
+      found: 16,
+      finished: 0,
+      failed: 16,
+      oldest_minutes: 60,
+      stalled: 0,
+    });
+    expect(await fixture.remains()).toMatchObject({ account: 1, writing: 1 });
+    // The next turn starts 16 further along, at the deletion, and finishes it.
+    expect(
+      await finishStalled(local.config, { clock: () => 18 * TURN_MS }),
+    ).toEqual({
+      found: 16,
+      finished: 1,
+      failed: 15,
+      oldest_minutes: 60,
+      stalled: 0,
+    });
+    expect(await fixture.remains()).toMatchObject({ account: 0, writing: 0 });
   } finally {
     quiet.mockRestore();
     await fixture.dispose();

@@ -127,9 +127,13 @@ in. So the Cloud Run job `milton-finish` (`server/scripts/finish.ts`, every 15 m
 
 - Each run reads this issuer's operations, deletions and disconnects alike, at `refused`,
   `stripe-ended` or `writing-erased` that began more than 10 minutes ago (clear of a
-  request still at work), oldest first, at most 16, and advances each with the same step
-  code a person's retry runs, starting none after 240 s. It selects by progress, never by
+  request still at work), at most 16, and advances each with the same step code a
+  person's retry runs, starting none after 240 s. It selects by progress, never by
   account, and every step stays pinned to the row's own identity and incarnation.
+- Runs take turns. The operations are ordered oldest first, and each quarter-hour's run
+  starts 16 further along, wrapping round. So when more than 16 wait, each gets a run
+  however many ahead of it keep failing; with 16 or fewer, every run tries them all.
+  `oldest_minutes` is the age of the oldest one waiting, whichever the run took.
 - A person's retry and the job cannot both act on one step: the Stripe and erase steps
   lock the operation's row and recheck its progress, and native cleanup serialises in
   `milton_guard.cleanup_operation`, so Stripe's customer is deleted once.

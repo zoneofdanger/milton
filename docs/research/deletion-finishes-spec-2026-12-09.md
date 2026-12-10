@@ -220,5 +220,11 @@ checked against the code and held. All five fixes are folded in above:
 5. The image allowlist, job settings, exit codes, docs list and the extra integration
    tests.
 
+**Changed in the build, after approval.** The independent review of the build (Codex
+GPT-6 Astra, #278) found that "oldest first, at most 16" lets 16 operations that always
+fail keep every later one from ever getting a run. The job as built takes turns instead:
+still oldest first and 16 a run, but each run starts 16 further along and wraps round
+([deletion](../deletion.md#finishing-what-stalled)). Part 1 above is left as approved.
+
 Two statements in "Why" were also made exact: what refuses sign-in, and what a stalled
 disconnect leaves behind.

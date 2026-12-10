@@ -2,9 +2,11 @@
  * deletions and assistant disconnects that stopped part-way and that nobody
  * retried (docs/deletion.md, "Finishing what stalled"). It reads this issuer's
  * operations past `pending` and not complete that began more than 10 minutes
- * ago, oldest first, at most 16, and advances each with the step code a
- * person's retry runs, starting none after 240 s. It runs with the admission
- * service's settings: the app's database login and Stripe's API key.
+ * ago, at most 16 a run, and advances each with the step code a person's retry
+ * runs, starting none after 240 s. Runs take turns through the operations,
+ * oldest first, so ones that keep failing cannot hold the rest back. It runs
+ * with the admission service's settings: the app's database login and Stripe's
+ * API key.
  *
  * Prints one line per run, with no identity in it:
  * `{"message":"lifecycle_finish","found":n,"finished":n,"failed":n,"oldest_minutes":m}`,
@@ -30,6 +32,9 @@ export const BATCH = 16;
 export const BUDGET_MS = 240_000;
 /** Incomplete past this, an operation pages (milton-finish). */
 export const STALLED_HOURS = 24;
+/** The schedule's period. Each period is one turn, and each turn starts 16
+ * operations further along. */
+export const TURN_MS = 900_000;
 
 /** The admission settings this job reads: the issuer, the database and
  * Stripe's API key. */
@@ -45,13 +50,16 @@ export type FinishResult = {
 const rowSchema = z.object({
   operation_id: z.uuid(),
   requester_hash: z.string(),
-  age_minutes: z.coerce.number(),
+  oldest_minutes: z.coerce.number(),
 });
 
 /** The operations this run continues: this issuer's, past `pending`, not
- * complete, begun more than 10 minutes ago, oldest first, at most 16. */
-export const stalledOperations = (issuer: string) =>
-  sql`SELECT operation_id,requester_hash,floor(extract(epoch FROM now()-created_at)/60)::int AS age_minutes FROM milton_app.lifecycle WHERE issuer=${issuer} AND progress IN ('refused','stripe-ended','writing-erased') AND created_at<now()-make_interval(mins=>${MIN_AGE_MINUTES}) ORDER BY created_at,operation_id LIMIT ${BATCH}`;
+ * complete, begun more than 10 minutes ago, at most 16. They are taken oldest
+ * first, starting 16 further along each turn and wrapping round, so when more
+ * than 16 wait, every one gets a run however many ahead of it keep failing.
+ * `oldest_minutes` is the age of the oldest of them all, on every row. */
+export const stalledOperations = (issuer: string, turn = 0) =>
+  sql`WITH waiting AS (SELECT operation_id,requester_hash,floor(extract(epoch FROM now()-created_at)/60)::int AS age_minutes,row_number() OVER (ORDER BY created_at,operation_id)-1 AS place,count(*) OVER () AS total FROM milton_app.lifecycle WHERE issuer=${issuer} AND progress IN ('refused','stripe-ended','writing-erased') AND created_at<now()-make_interval(mins=>${MIN_AGE_MINUTES})) SELECT operation_id,requester_hash,max(age_minutes) OVER () AS oldest_minutes FROM waiting ORDER BY (place-(${turn}::bigint*${BATCH})%total+total)%total LIMIT ${BATCH}`;
 
 /** One pass. Throws only when the operations cannot be read; a failed step
  * counts in `failed`, and one that ends incomplete without failing (more native
@@ -65,7 +73,11 @@ export async function finishStalled(
   const rows = z
     .array(rowSchema)
     .max(BATCH)
-    .parse(await db.query(stalledOperations(config.issuer)));
+    .parse(
+      await db.query(
+        stalledOperations(config.issuer, Math.floor(started / TURN_MS)),
+      ),
+    );
   let finished = 0;
   let failed = 0;
   for (const row of rows) {
@@ -86,7 +98,7 @@ export async function finishStalled(
     found: rows.length,
     finished,
     failed,
-    oldest_minutes: rows[0]?.age_minutes ?? 0,
+    oldest_minutes: rows[0]?.oldest_minutes ?? 0,
     stalled: stalled?.count ?? 0,
   };
 }

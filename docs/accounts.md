@@ -516,8 +516,8 @@ secret is in the file you named.
 - The native SSO session lasts seven days with database-backed rolling renewal (renewed
   at most daily): wherever native looks the session up more than a day after its last
   renewal (the security page, the account-security forms), it is extended to seven days
-  from then and the browser gets the renewed cookie, with the page or redirect it is
-  answered with. An AI's or the app's authorize renews it the same way, through a
+  from then and the browser gets the renewed cookie, with the page, redirect or refusal
+  it is answered with. An AI's or the app's authorize renews it the same way, through a
   session lookup auth runs just before the authorize, and sends the renewed cookie with
   the authorize's answer. Authorize, consent (Allow or Deny) and continue themselves use
   the session as it is: a renewal inside one would set the cookie, on which native runs

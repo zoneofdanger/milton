@@ -584,6 +584,12 @@ export function createApp(
           return signUp(c, outcome.query, outcome.refusal, outcome.typed);
         if (outcome.action === "reset")
           return resetPassword(c, outcome.token, outcome.refusal);
+        // Native's refusal can carry the session cookie its lookup renewed;
+        // the page that replaces it sends that cookie too.
+        c.set("sessionCookies", [
+          ...(c.get("sessionCookies") ?? []),
+          ...response.headers.getSetCookie(),
+        ]);
         return security(c, outcome.refusal);
       }
       return tryAgain(c, outcome.alert, outcome.retry, outcome.status);

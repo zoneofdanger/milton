@@ -322,6 +322,30 @@ export const accountAndSocialStages: readonly IntegrationStage<AuthIntegrationCo
             new URL(asPage.headers.get("location")!).searchParams.get("code"),
           );
           assert(!(await asPage.text()).includes("invalid_grant"));
+          // A refused account form keeps the cookie native renewed: the page
+          // that replaces native's refusal sends it.
+          await backdate();
+          const refusedChange = await pages.request(
+            AUTH_ORIGIN + "/form/change",
+            {
+              method: "POST",
+              headers: {
+                origin: AUTH_ORIGIN,
+                cookie: ctx.cookie,
+                "content-type": "application/x-www-form-urlencoded",
+              },
+              body: new URLSearchParams({
+                currentPassword: "Not the fictional password 000",
+                newPassword: "Another fictional password 456",
+              }).toString(),
+            },
+          );
+          assert.equal(refusedChange.status, 400);
+          assert.equal(await rolling(), true, "a refused form renews the row");
+          assert(
+            renewedCookie(refusedChange),
+            "a refused form sends the renewed cookie",
+          );
           await backdate();
           const security = await pages.request(AUTH_ORIGIN + "/security", {
             headers: { cookie: ctx.cookie },

@@ -160,6 +160,18 @@ test("a new migration is numbered above main's highest, and the journal runs in 
   ).toEqual([
     "server/drizzle/0001_next.sql must start with SET LOCAL lock_timeout = '5s'; (as 0008 onward do): Neon drops the limits a client passes at connect, so without it a lock that isn't free queues requests behind this migration",
   ]);
+  // A zero lock_timeout is no timeout at all.
+  expect(
+    locked((files) => {
+      generated(101)(files);
+      files.set(
+        "server/drizzle/0001_next.sql",
+        "SET LOCAL lock_timeout = '0s';\n--> statement-breakpoint\nSELECT 1;",
+      );
+    }),
+  ).toEqual([
+    "server/drizzle/0001_next.sql must start with SET LOCAL lock_timeout = '5s'; (as 0008 onward do): Neon drops the limits a client passes at connect, so without it a lock that isn't free queues requests behind this migration",
+  ]);
   expect(locked(generated(100))).toEqual([
     "server/drizzle/meta/_journal.json: 0001_next's when (100) is not after 0000_baseline's (100); migration timestamps must strictly increase",
   ]);

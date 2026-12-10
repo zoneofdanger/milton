@@ -79,6 +79,9 @@ checked-out commit itself, which would count no migration as new.
   `apps/auth/migrations/` is numbered above main's highest in its track, with a number
   of its own; the Drizzle journal's idx and tag run without gaps and its `when` values
   strictly increase.
+- A new Drizzle migration starts with exactly `SET LOCAL lock_timeout = '5s';`, as every
+  one since 0008 does ([migrations](deploy/migrations.md#neon-lessons)); any other value,
+  `'0s'` (no timeout) included, fails.
 - `scripts/released-migrations.sha256` locks every migration file and Drizzle snapshot;
   main's entries never change. Lock a new one with
   `bun scripts/check-migrations.ts --update` and commit the manifest with it.

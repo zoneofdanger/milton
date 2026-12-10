@@ -353,7 +353,8 @@ export function checkMigrations({
   }
   // A new Drizzle migration bounds its lock waits first (0008 onward): the
   // migrator runs each file in one transaction, and Neon drops the limits a
-  // client passes at connect.
+  // client passes at connect. Exactly 5s, as every one since 0008 sets: '0s'
+  // would be no timeout at all.
   for (const [path, text] of files)
     if (
       trackOf(path)?.dir === "server/drizzle" &&
@@ -361,7 +362,7 @@ export function checkMigrations({
       isNew(path) &&
       !((first) =>
         /^SET LOCAL lock_timeout = ''$/i.test(first?.code ?? "") &&
-        /^\d+s$/.test(first?.bodies[0] ?? ""))(sqlCode(text).statements[0])
+        first?.bodies[0] === "5s")(sqlCode(text).statements[0])
     )
       fail(
         `${path} must start with SET LOCAL lock_timeout = '5s'; (as 0008 onward do): Neon drops the limits a client passes at connect, so without it a lock that isn't free queues requests behind this migration`,

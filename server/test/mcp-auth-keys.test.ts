@@ -544,6 +544,38 @@ test("scopes control discovery and direct calls; original binding revocation sur
       next: { action: "tell_user" },
     });
     expect(needsWrite.next.text).toContain("Read and write");
+    // The same save inside a JSON-RPC batch, after a read, meets the same
+    // refusal and challenge rather than the SDK's unknown-tool error.
+    const batchedSave = await handler(
+      new Request(resource, {
+        method: "POST",
+        headers: {
+          Host: "localhost:3001",
+          Authorization:
+            "Bearer " +
+            (await fixture.token("alpha", "reader", "openid milton:read")),
+          Accept: "application/json, text/event-stream",
+          "Content-Type": "application/json",
+        },
+        body: JSON.stringify([
+          { jsonrpc: "2.0", id: 1, method: "tools/list" },
+          {
+            jsonrpc: "2.0",
+            id: 2,
+            method: "tools/call",
+            params: { name: "create_memo", arguments: {} },
+          },
+        ]),
+      }),
+    );
+    expect(batchedSave.status).toBe(403);
+    expect(batchedSave.headers.get("WWW-Authenticate")).toBe(
+      `Bearer error="insufficient_scope", scope="milton:read milton:write", ${metadata}`,
+    );
+    expect(await batchedSave.json()).toMatchObject({
+      code: "insufficient_scope",
+      required_permission: "read_write",
+    });
     await local.pg.exec(
       `CREATE OR REPLACE FUNCTION milton_guard.binding_status(text,text,text,text[],text[]) RETURNS jsonb LANGUAGE plpgsql AS $$ BEGIN RAISE EXCEPTION 'fictional status outage'; END $$`,
     );
@@ -658,6 +690,16 @@ test("connection keys get exactly their scope's tools; revoked, expired, malform
       `Bearer error="insufficient_scope", scope="milton:read milton:write", resource_metadata="${origin}/.well-known/oauth-protected-resource/mcp"`,
     );
     expect((await refusedSave.json()).error).toBe("insufficient_scope");
+    // So is the same save as a one-element batch, and nothing is written.
+    const refusedBatch = await post("Bearer " + reader.key, [save]);
+    expect(refusedBatch.status).toBe(403);
+    expect(refusedBatch.headers.get("WWW-Authenticate")).toBe(
+      refusedSave.headers.get("WWW-Authenticate"),
+    );
+    expect(await refusedBatch.json()).toMatchObject({
+      error: "insufficient_scope",
+      required_permission: "read_write",
+    });
     expect(await (await post("Bearer " + writer.key, save)).text()).toContain(
       '\\"status\\":\\"saved\\"',
     );
@@ -676,7 +718,7 @@ test("connection keys get exactly their scope's tools; revoked, expired, malform
       logs
         .filter((call) => call.connection_key === reader.record.id)
         .map((call) => call.tool),
-    ).toEqual(["get_report", "create_memo"]);
+    ).toEqual(["get_report", "create_memo", "create_memo"]);
     expect(JSON.stringify(logs)).not.toContain(writer.key.slice(26));
     expect(JSON.stringify(logs)).not.toContain(reader.key.slice(26));
     // Every refusal answers exactly as an invalid OAuth token does.

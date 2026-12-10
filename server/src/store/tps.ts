@@ -182,6 +182,16 @@ export function tpsStore(db: StoreDatabase, userId: string) {
         ),
       };
     },
+    /** The memo settings alone, for the settings pages: Keep memos, read
+     * with the active-account check every read makes, and no memo. */
+    async readSettings(): Promise<{ keep_memos: boolean }> {
+      const [row] = await db.query<{ open: boolean; keep_memos: boolean }>(
+        sql`SELECT EXISTS(SELECT 1 FROM users WHERE id=${userId} AND status='active') AS open,
+          ${keepMemos(userId)} AS keep_memos`,
+      );
+      if (!row!.open) throw accountUnavailable();
+      return { keep_memos: row!.keep_memos };
+    },
     async readMemo(id: string): Promise<FullMemo | undefined> {
       const validId = id.length > 0 && !id.includes("\0");
       const [row] = await db.query<

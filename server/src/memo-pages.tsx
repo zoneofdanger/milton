@@ -22,6 +22,7 @@ async function memoAccess(ctx: PageContext, signedInUser?: SessionUser) {
   const verified = await ctx.account(user);
   const store = personStoreForCurrentRequest(ctx.config, verified);
   return {
+    user,
     store,
     chrome: {
       csrf: ctx.csrfField,
@@ -92,20 +93,24 @@ export function registerMemoRoutes(app: BrowserRouter) {
     "/tps/memo/:id",
     {
       GET: async (ctx) => {
-        const { store, chrome } = await memoAccess(ctx);
+        const { user, store, chrome } = await memoAccess(ctx);
         const rawId = MEMO_PATH.exec(ctx.url.pathname)?.[1];
-        const found =
-          rawId && ID.test(rawId) ? await store.readMemo(rawId) : undefined;
+        // The memo and the account menu's billing item, read at once; the
+        // item is chrome, so its failure shows no item, never a failed page.
+        const [found, menuBilling] = await Promise.all([
+          rawId && ID.test(rawId) ? store.readMemo(rawId) : undefined,
+          ctx.accountBilling(user),
+        ]);
         return found
           ? memoDetailPage(
-              chrome,
+              { ...chrome, menuBilling },
               found,
               ctx.url.searchParams.get("done") === "request-removed" ? (
                 <p role="status">Request removed.</p>
               ) : undefined,
             )
           : memoNotFoundPage(
-              chrome,
+              { ...chrome, menuBilling },
               "This memo is forgotten or does not exist.",
             );
       },
@@ -120,13 +125,13 @@ export function registerMemoRoutes(app: BrowserRouter) {
     "/tps/forget",
     {
       POST: async (ctx) => {
-        const { store, chrome } = await memoAccess(ctx);
+        const { user, store, chrome } = await memoAccess(ctx);
         const form = await ctx.readForm();
         const value = form.get("memo") ?? "";
         const memo = ID.test(value) ? value : undefined;
         if (!memo || !(await store.forgetMemo(memo)))
           return memoNotFoundPage(
-            chrome,
+            { ...chrome, menuBilling: await ctx.accountBilling(user) },
             "This memo is already forgotten or does not exist.",
           );
         return Response.redirect(
@@ -143,13 +148,13 @@ export function registerMemoRoutes(app: BrowserRouter) {
     "/tps/request/remove",
     {
       POST: async (ctx) => {
-        const { store, chrome } = await memoAccess(ctx);
+        const { user, store, chrome } = await memoAccess(ctx);
         const form = await ctx.readForm();
         const value = form.get("memo") ?? "";
         const memo = ID.test(value) ? value : undefined;
         if (!memo || !(await store.removeRequest(memo)))
           return memoNotFoundPage(
-            chrome,
+            { ...chrome, menuBilling: await ctx.accountBilling(user) },
             "This memo is forgotten or does not exist.",
           );
         return Response.redirect(

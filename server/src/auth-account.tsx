@@ -213,7 +213,7 @@ export function registerAccountRoutes(app: BrowserRouter) {
           await ctx.account(user),
         );
         const [view, billing] = await Promise.all([
-          store.read(),
+          store.readSettings(),
           ctx.accountBilling(user),
         ]);
         const done = url.searchParams.get("done");
@@ -309,8 +309,9 @@ export function registerAccountRoutes(app: BrowserRouter) {
           config,
           await ctx.account(user),
         );
+        // The settings read refuses an account that is no longer active.
         const [, billing] = await Promise.all([
-          store.read(),
+          store.readSettings(),
           ctx.accountBilling(user),
         ]);
         return page(

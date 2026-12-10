@@ -136,7 +136,8 @@ U+2069) is refused, never stripped: stripping can change the intended display, a
 plausible sources are pasted or hostile text. U+200E, U+200F and U+061C open no span and
 stay accepted. The final, first draft and request are never checked for them, and
 stored values are never rewritten. The input is hashed after the rule
-([saves](saves.md)).
+([saves](saves.md)). The schema's refusal names the field and the bound it broke
+([mcp](mcp.md#outcomes-and-next-steps)).
 
 ## Tiers
 

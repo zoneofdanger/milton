@@ -26,6 +26,7 @@ import {
   type Config,
 } from "./config.ts";
 import { credentialAdapter, transport, type RequestState } from "./adapter.ts";
+import { SESSION_RENEWAL_OFF_PATHS } from "./adapter-credentials.ts";
 import { acceptMail, stashMail } from "./mail.ts";
 import { mailDomain, type MailDomain } from "./mail-domain.ts";
 import { admissionClient } from "./admission.ts";
@@ -323,12 +324,13 @@ export function createProvider(
           throw new APIError("FORBIDDEN", {
             error: "native_http_context_required",
           });
-        // Consent and continue come within 10 minutes of the authorize that
-        // renewed the session, so they use it as it is. A renewal here would
-        // set the session cookie, and native's oauth-provider then runs
-        // authorize again after the code is issued, answering with that
-        // second run's refusal.
-        if (["/oauth2/consent", "/oauth2/continue"].includes(ctx.path))
+        // Authorize, consent and continue use the session as it is. A renewal
+        // here would set the session cookie, and native's oauth-provider then
+        // runs authorize again after the first run has spent the request,
+        // answering a JSON caller with that second run's refusal. handler()
+        // renews before an authorize; consent and continue follow it within
+        // 10 minutes.
+        if (SESSION_RENEWAL_OFF_PATHS.includes(ctx.path))
           await setShouldSkipSessionRefresh(true);
         const body =
           ctx.body && typeof ctx.body === "object"
@@ -505,7 +507,35 @@ export function createProvider(
   // A Deny on the consent screen still answers the waiting app: the person
   // saw Milton's screen and chose, and only that screen can post it.
   async function handler(request: Request, peer: string): Promise<Response> {
-    const response = await respond(request, peer);
+    // A session a day past its last renewal is renewed before an authorize
+    // reads it, through native's own lookup, and the renewed cookie (or the
+    // clearing of an expired one) goes out ahead of the authorize's own.
+    // The authorize itself never renews (the before-hook above).
+    let renewal: string[] = [];
+    if (
+      new URL(request.url).pathname === "/api/auth/oauth2/authorize" &&
+      request.headers.get("cookie")?.includes("session_token=")
+    ) {
+      const lookup = await respond(
+        new Request(ISSUER + "/get-session", { headers: request.headers }),
+        peer,
+      ).catch(() => undefined);
+      renewal = lookup?.headers.getSetCookie() ?? [];
+      await lookup?.body?.cancel();
+    }
+    const answered = await respond(request, peer);
+    let response = answered;
+    if (renewal.length) {
+      const headers = new Headers(answered.headers);
+      headers.delete("set-cookie");
+      for (const cookie of [...renewal, ...answered.headers.getSetCookie()])
+        headers.append("set-cookie", cookie);
+      response = new Response(answered.body, {
+        status: answered.status,
+        statusText: answered.statusText,
+        headers,
+      });
+    }
     let destination = response.headers.get("location");
     if (
       !destination &&

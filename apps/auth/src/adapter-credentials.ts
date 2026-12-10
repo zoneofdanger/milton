@@ -51,7 +51,6 @@ const SESSION_REMOVAL_PATHS = [
  * routes). That lookup renews a session more than a day past its last
  * renewal and removes one it finds expired, and its caller swallows a refused
  * write as no session at all (`/get-session` itself answers 500).
- * Consent and continue skip that renewal (provider.ts's before-hook).
  * `/oauth2/register` also looks it up, but the wrapper drops its cookie. */
 const SESSION_READING_PATHS = [
   "/get-session",
@@ -65,6 +64,17 @@ const SESSION_READING_PATHS = [
   "/revoke-session",
   "/revoke-sessions",
   "/revoke-other-sessions",
+  "/oauth2/authorize",
+  "/oauth2/consent",
+  "/oauth2/continue",
+];
+
+/** The paths whose lookup never renews (provider.ts's before-hook turns
+ * renewal off): a renewal sets the session cookie, and native's oauth-provider
+ * answers any response carrying that cookie by running authorize again. The
+ * service's handler renews through `/get-session` before an authorize instead;
+ * consent and continue follow that authorize within minutes. */
+export const SESSION_RENEWAL_OFF_PATHS = [
   "/oauth2/authorize",
   "/oauth2/consent",
   "/oauth2/continue",
@@ -117,6 +127,7 @@ export function assertMutationAllowed(
     const update =
       ["update", "updateMany"].includes(key) &&
       SESSION_READING_PATHS.includes(state.path) &&
+      !SESSION_RENEWAL_OFF_PATHS.includes(state.path) &&
       Object.keys(args.update ?? {}).every((field) =>
         ["expiresAt", "updatedAt", "ipAddress", "userAgent"].includes(field),
       );

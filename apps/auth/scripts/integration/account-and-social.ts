@@ -276,6 +276,52 @@ export const accountAndSocialStages: readonly IntegrationStage<AuthIntegrationCo
           );
           assert(appGrant.id_token, "the app's authorize renews");
           assert.equal(await rolling(), true, "the app's authorize renews");
+          // A caller that asks for JSON gets the same one answer: the code,
+          // with the renewed cookie, and no second run's refusal.
+          await backdate();
+          const jsonAsk = new URLSearchParams({
+            client_id: client.AUTH_APP_CLIENT_ID,
+            redirect_uri: "https://app.meetmilton.com/auth/callback",
+            response_type: "code",
+            scope: "openid profile email",
+            code_challenge: "E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM",
+            code_challenge_method: "S256",
+            state: "fictional-json-state",
+          });
+          const asJson = await call(
+            "/oauth2/authorize?" + jsonAsk.toString(),
+            undefined,
+            { accept: "application/json" },
+          );
+          const answer = asJson.headers.get("location")
+            ? { url: asJson.headers.get("location")! }
+            : ((await asJson.json()) as { url?: string; error?: string });
+          assert.equal(
+            answer.error,
+            undefined,
+            "a JSON authorize is not refused",
+          );
+          assert(asJson.status < 400, "a JSON authorize is not refused");
+          assert(
+            new URL(answer.url!, AUTH_ORIGIN).searchParams.get("code"),
+            "a JSON authorize issues its code",
+          );
+          assert.equal(await rolling(), true, "a JSON authorize renews");
+          assert(renewedCookie(asJson), "a JSON authorize sends the cookie");
+          // The browser's authorize answers once too: its body is not a
+          // second run's refusal.
+          await backdate();
+          jsonAsk.set("state", "fictional-html-state");
+          const asPage = await call(
+            "/oauth2/authorize?" + jsonAsk.toString(),
+            undefined,
+            { accept: "text/html", "sec-fetch-mode": "navigate" },
+          );
+          assert.equal(asPage.status, 302);
+          assert(
+            new URL(asPage.headers.get("location")!).searchParams.get("code"),
+          );
+          assert(!(await asPage.text()).includes("invalid_grant"));
           await backdate();
           const security = await pages.request(AUTH_ORIGIN + "/security", {
             headers: { cookie: ctx.cookie },

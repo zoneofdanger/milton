@@ -111,7 +111,8 @@ updated_at)`). Neither runtime can update a memo's words (a replace deletes the 
   transaction unfinished when its operation ends, is closed instead of reused, and that
   operation's later calls refuse. Transactions keep one connection. App, MCP, admit and
   auth close their pools on `SIGTERM`/`SIGINT` after in-flight requests, with an 8 s
-  force-exit deadline.
+  force-exit deadline; the `milton-finish` job, which connects as the app's login with
+  admission's payload, closes its pools when its run ends.
 - Starting a deletion or disconnect holds the app's account lock (`users`, `FOR UPDATE`)
   and then native refusal's user lock (`milton_auth."user"`, inside
   `milton_guard.begin_operation`) in one transaction. No path takes them in the other

@@ -27,6 +27,7 @@ import { accessSummary } from "../src/auth-assistants";
 import { ensureSubscription } from "../src/stripe";
 import { trialStatus } from "../src/store/trials";
 import { backfillSubscriptions } from "../scripts/backfill-subscriptions";
+import { finishStalled, runFinish, stalledOperations } from "../scripts/finish";
 
 test("account deletion needs the exact phrase and a fresh sign-in; either refusal starts nothing and changes nothing; with a customer on record and billing unconfigured it erases nothing", async () => {
   const fixture = await deletionFixture();
@@ -498,6 +499,144 @@ test("account deletion: a start that fails leaves nothing behind, and the same p
     await fixture.dispose();
   }
 }, 30000);
+
+test("the finish job selects only this issuer's operations past pending, begun over 10 minutes ago, oldest first, at most 16", async () => {
+  const fixture = await accountFixture();
+  const { db } = fixture.local;
+  try {
+    const row = async (
+      progress: string,
+      minutes: number,
+      from: string = issuer,
+    ) => {
+      const id = crypto.randomUUID();
+      await db.query(
+        sql`INSERT INTO milton_app.lifecycle(operation_id,issuer,subject,incarnation,user_id,kind,requester_hash,progress,created_at) VALUES(${id}::uuid,${from},'account','f:1','m_fixture','disconnect',${"a".repeat(64)},${progress},now()-make_interval(mins=>${minutes}))`,
+      );
+      return id;
+    };
+    // Never selected: another issuer's, still pending, complete, or too new.
+    await row("refused", 120, "https://other.example/api/auth");
+    await row("pending", 120);
+    await row("complete", 120);
+    await row("refused", 9);
+    const stripeEnded = await row("stripe-ended", 61);
+    const erased = await row("writing-erased", 60);
+    const refused: string[] = [];
+    for (let minutes = 49; minutes >= 30; minutes--)
+      refused.push(await row("refused", minutes));
+    const selected = await db.query<{
+      operation_id: string;
+      age_minutes: number;
+    }>(stalledOperations(issuer));
+    expect(selected.map((r) => r.operation_id)).toEqual([
+      stripeEnded,
+      erased,
+      ...refused.slice(0, 14),
+    ]);
+    expect(selected[0]!.age_minutes).toBe(61);
+  } finally {
+    await fixture.dispose();
+  }
+}, 30000);
+
+test("the finish job finishes a deletion nobody retried once Stripe answers, counts a failure without failing the run, and reports what is still incomplete after 24 hours", async () => {
+  const fixture = await deletionFixture();
+  const { local, send, stripe } = fixture;
+  const quiet = spyOn(console, "error").mockImplementation(() => {});
+  const progress = async () =>
+    (
+      await local.db.query<{ progress: string }>(
+        sql`SELECT progress FROM milton_app.lifecycle WHERE subject='account'`,
+      )
+    ).map((r) => r.progress);
+  try {
+    const operation = operationIn(await (await send("/account/delete")).text());
+    stripe.down = true;
+    expect(
+      (
+        await send("/account/delete", {
+          operation,
+          confirm: "delete my account",
+        })
+      ).status,
+    ).toBe(503);
+    // The person leaves; the cookie that could find the row is gone.
+    fixture.jar.clear();
+    // A request may still be at work for 10 minutes: nothing is selected.
+    expect(await finishStalled(local.config)).toEqual({
+      found: 0,
+      finished: 0,
+      failed: 0,
+      oldest_minutes: 0,
+      stalled: 0,
+    });
+    await local.db.query(
+      sql`UPDATE milton_app.lifecycle SET created_at=now()-interval '25 hours'`,
+    );
+    // An operation that cannot finish (its native record is missing), 25
+    // hours old.
+    await local.db.query(
+      sql`INSERT INTO milton_app.lifecycle(operation_id,issuer,subject,incarnation,user_id,kind,client_id,requester_hash,progress,created_at) VALUES(${crypto.randomUUID()}::uuid,${issuer},'gone','f:1','m_gone','disconnect','https://assistant.example/client',${"b".repeat(64)},'refused',now()-interval '25 hours')`,
+    );
+    // Stripe still down: both fail, the run still answers, and both count as
+    // stalled.
+    expect(await finishStalled(local.config)).toEqual({
+      found: 2,
+      finished: 0,
+      failed: 2,
+      oldest_minutes: 1500,
+      stalled: 2,
+    });
+    expect(await progress()).toEqual(["refused"]);
+    expect(await fixture.remains()).toMatchObject({ account: 1, writing: 1 });
+    // Stripe answers: the deletion finishes, which no longer counts.
+    stripe.down = false;
+    stripe.calls.length = 0;
+    expect(await finishStalled(local.config)).toMatchObject({
+      found: 2,
+      finished: 1,
+      failed: 1,
+      stalled: 1,
+    });
+    expect(await progress()).toEqual(["complete"]);
+    expect(await fixture.remains()).toEqual({
+      account: 0,
+      writing: 0,
+      sessions: 0,
+      customer: undefined,
+    });
+    expect(stripe.calls.map((call) => call.call)).toEqual([
+      "DELETE /v1/customers/cus_fixture",
+    ]);
+  } finally {
+    quiet.mockRestore();
+    await fixture.dispose();
+  }
+}, 30000);
+
+test("the finish job exits 1, printing no summary, when it cannot start", async () => {
+  const lines: string[] = [];
+  const errors: string[] = [];
+  const quiet = spyOn(console, "error").mockImplementation((line) => {
+    errors.push(String(line));
+  });
+  try {
+    expect(await runFinish({}, (line) => lines.push(line))).toBe(1);
+  } finally {
+    quiet.mockRestore();
+  }
+  expect(lines).toEqual([]);
+  expect(errors.map((line) => JSON.parse(line))).toEqual([
+    {
+      event: "unexpected_error",
+      where: "lifecycle_finish",
+      reason: "configuration",
+      class: "StoreError",
+      code: "configuration",
+    },
+  ]);
+});
 
 test("disconnect ends only a listed connection: another one is refused and starts nothing; a failed start leaves nothing; an interrupted one is offered for retry and finishes", async () => {
   const fixture = await accountFixture();

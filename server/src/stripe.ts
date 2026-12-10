@@ -1,6 +1,6 @@
 import { TRIAL_DAYS } from "@milton/theme/facts";
 import { z } from "zod";
-import type { RuntimeConfig, StripeApiConfig } from "./config";
+import type { StripeApiConfig } from "./config";
 import {
   billingForAccount,
   stripeResync,
@@ -362,7 +362,10 @@ async function deleteCustomer(billing: StripeApiConfig, customer: string) {
  * customer before Milton's own delete, which can still fail. Throws on a failed
  * delete (see deleteCustomer), including a customer on record with billing
  * unconfigured. Issues no refund. */
-export async function endStripeCustomer(config: RuntimeConfig, userId: string) {
+export async function endStripeCustomer(
+  config: StoreBindings & { billing?: StripeApiConfig },
+  userId: string,
+) {
   const store = billingForAccount(config, userId);
   const customer = await store.lockCustomer();
   if (!customer) return;

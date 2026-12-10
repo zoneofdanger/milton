@@ -10,6 +10,8 @@ import { createConnectionKey } from "../../src/store/connection-keys";
 import { postgresDatabase } from "../../src/store/database";
 import { secret, type ServerIntegrationContext } from "./context";
 import type { IntegrationStage } from "../../../scripts/integration-runner.mts";
+import { finishStalled, runFinish } from "../finish";
+import { registerAssistant } from "./auth-and-mcp";
 
 /** The app session a native sign-in makes now: its authority, its session
  * token and the lifecycle calls that session can make. */
@@ -1629,6 +1631,311 @@ export const lifecycleAndBillingStages: readonly IntegrationStage<ServerIntegrat
         assert.deepEqual([operation.progress, failed], ["complete", false]);
         assert.equal(await recorded(), 1);
         assert(await person.erased());
+      },
+    },
+    {
+      name: "finish-job-stalled-operations",
+      description:
+        "the finish job, as the app's real login with admission's settings, leaves a new operation alone, counts a failing Stripe step and exits 0, reports one stalled past 24 hours, then finishes the deletion whose cookie is gone; a person's retry racing it deletes the Stripe customer once; a stalled disconnect finishes without touching the AI the person reconnected",
+      run: async (ctx) => {
+        await ctx.ensureAppServices();
+        const { owner, authOwner, config, admitConfig, url, rpc, appCookies } =
+          ctx;
+        // Stripe for these cases: one customer per account, each delete counted;
+        // `down` fails deletes, and `hold` runs inside a delete before it answers.
+        const billing = config.billing!;
+        const shared = billing.fetch;
+        let customers = 0;
+        const deletes = new Map<string, number>();
+        const stripe = {
+          down: false,
+          hold: undefined as (() => Promise<void>) | undefined,
+        };
+        billing.fetch = async (input, init) => {
+          const path = new URL(input).pathname;
+          const customer = /^\/v1\/customers\/(cus_finish\d+)$/.exec(path)?.[1];
+          if (path === "/v1/customers" && init.method === "POST")
+            return Response.json({ id: `cus_finish${++customers}` });
+          if (path === "/v1/subscriptions" && init.method === "GET")
+            return Response.json({ data: [] });
+          if (path === "/v1/subscriptions" && init.method === "POST") {
+            const now = Math.floor(Date.now() / 1000);
+            return Response.json({
+              id: `sub_finish${customers}`,
+              status: "trialing",
+              created: now,
+              trial_end: now + 30 * 86400,
+              items: {
+                data: [
+                  {
+                    current_period_start: now,
+                    current_period_end: now + 30 * 86400,
+                  },
+                ],
+              },
+            });
+          }
+          if (customer && init.method === "DELETE") {
+            if (stripe.down) return Response.json({}, { status: 503 });
+            await stripe.hold?.();
+            deletes.set(customer, (deletes.get(customer) ?? 0) + 1);
+            return Response.json({ id: customer, deleted: true });
+          }
+          if (customer && init.method === "GET")
+            return Response.json({ deleted: deletes.has(customer) });
+          throw new Error("unexpected_fictional_stripe_request");
+        };
+        const progress = async (id: string) =>
+          (
+            await owner.query(
+              "select progress from milton_app.lifecycle where operation_id=$1",
+              [id],
+            )
+          ).rows[0].progress as string;
+        const age = (id: string, interval: string) =>
+          owner.query(
+            "update milton_app.lifecycle set created_at=now()-$2::interval where operation_id=$1",
+            [id, interval],
+          );
+        const customerOf = async (userId: string) =>
+          (
+            await owner.query(
+              "select stripe_customer_id c from trial_accounts where user_id=$1",
+              [userId],
+            )
+          ).rows[0].c as string;
+        try {
+          // A deletion whose Stripe step fails, and whose person leaves.
+          const left = await freshAccount(ctx, "finish-left@example.com");
+          const leftCustomer = await customerOf(left.userId);
+          assert.match(leftCustomer, /^cus_finish\d+$/);
+          stripe.down = true;
+          const leftId = randomUUID();
+          const first = await left.deletions.run("delete", leftId);
+          assert.deepEqual(
+            [first.failed, first.operation.progress],
+            [true, "refused"],
+          );
+          appCookies.clear();
+          assert.equal(
+            (
+              await owner.query(
+                "select count(*)::int n from milton_app.lifecycle where progress<>'complete'",
+              )
+            ).rows[0].n,
+            1,
+            "no other operation is incomplete",
+          );
+          // A request may still be at work for 10 minutes.
+          assert.deepEqual(await finishStalled(admitConfig), {
+            found: 0,
+            finished: 0,
+            failed: 0,
+            oldest_minutes: 0,
+            stalled: 0,
+          });
+          await age(leftId, "11 minutes");
+          // Stripe still failing: the row stays and counts as failed.
+          assert.deepEqual(await finishStalled(admitConfig), {
+            found: 1,
+            finished: 0,
+            failed: 1,
+            oldest_minutes: 11,
+            stalled: 0,
+          });
+          assert.equal(await progress(leftId), "refused");
+          assert.equal(await left.erased(), false);
+          // The job's own run, from its environment with no Stripe key: the
+          // step fails, the run exits 0, and 25 hours old it reports the stall.
+          await age(leftId, "25 hours");
+          const lines: string[] = [];
+          assert.equal(
+            await runFinish(
+              {
+                NODE_ENV: "production",
+                AUTH_ISSUER: ISSUER,
+                DATABASE_URL: url("app"),
+                AUTH_ADMISSION_SECRET: admitConfig.admissionSecret,
+                MILTON_TRIAL_FINGERPRINT_KEY: admitConfig.trialFingerprintKey,
+              },
+              (line) => lines.push(line),
+            ),
+            0,
+          );
+          assert.deepEqual(
+            lines.map((line) => JSON.parse(line)),
+            [
+              {
+                message: "lifecycle_finish",
+                found: 1,
+                finished: 0,
+                failed: 1,
+                oldest_minutes: 1500,
+              },
+              { severity: "ERROR", message: "lifecycle_stalled", count: 1 },
+            ],
+          );
+          // Stripe answers: one run ends the customer, erases the account and
+          // completes, and nothing is left stalled.
+          stripe.down = false;
+          assert.deepEqual(await finishStalled(admitConfig), {
+            found: 1,
+            finished: 1,
+            failed: 0,
+            oldest_minutes: 1500,
+            stalled: 0,
+          });
+          assert.equal(await progress(leftId), "complete");
+          assert(await left.erased());
+          assert.equal(deletes.get(leftCustomer), 1);
+          assert.equal(
+            (
+              await authOwner.query(
+                'select count(*)::int n from milton_auth."user" where id=$1',
+                [left.user.id],
+              )
+            ).rows[0].n,
+            0,
+            "the native user is gone",
+          );
+
+          // A person's retry and a job run on one deletion: the first to lock
+          // the row deletes the customer, the other waits and finds it done.
+          const racing = await freshAccount(ctx, "finish-race@example.com");
+          const racingCustomer = await customerOf(racing.userId);
+          stripe.down = true;
+          const raceId = randomUUID();
+          assert.equal(
+            (await racing.deletions.run("delete", raceId)).failed,
+            true,
+          );
+          await age(raceId, "11 minutes");
+          stripe.down = false;
+          const inside = gate();
+          const release = gate();
+          stripe.hold = async () => {
+            inside.open();
+            await release.opened;
+          };
+          let retried, finished;
+          try {
+            const retry = racing.deletions.run("delete", raceId);
+            const job = finishStalled(admitConfig);
+            await inside.opened;
+            await waitForLocks(
+              owner,
+              1,
+              "the other side waits on the operation's row",
+            );
+            release.open();
+            [retried, finished] = await Promise.all([retry, job]);
+          } finally {
+            release.open();
+            stripe.hold = undefined;
+          }
+          assert.deepEqual(
+            [retried.failed, retried.operation.progress],
+            [false, "complete"],
+          );
+          assert.deepEqual(finished, {
+            found: 1,
+            finished: 1,
+            failed: 0,
+            oldest_minutes: 11,
+            stalled: 0,
+          });
+          assert.equal(deletes.get(racingCustomer), 1, "one Stripe delete");
+          assert(await racing.erased());
+
+          // A disconnect whose native cleanup fails after the AI's access is
+          // stopped; the person reconnects the same AI, then leaves.
+          const person = await freshAccount(
+            ctx,
+            "finish-disconnect@example.com",
+          );
+          // Its own AI: an earlier deletion removed the suite's shared one.
+          const { assistant, authorizeAssistant } = await registerAssistant(
+            ctx,
+            "Fictional finishing assistant",
+          );
+          const before = await authorizeAssistant(
+            "openid offline_access milton:read",
+          );
+          assert.equal(
+            (await rpc(before.access_token, "tools/list")).status,
+            200,
+          );
+          const reference = (await connections(config, person.user)).items.find(
+            (c) => c.client_id === assistant.client_id,
+          )?.reference;
+          assert(reference);
+          await owner.query(
+            "create function milton_guard.fixture_cleanup_outage() returns trigger language plpgsql as $$ begin raise exception 'fictional cleanup outage'; end $$",
+          );
+          await owner.query(
+            "create trigger fixture_cleanup_outage before update on milton_guard.security_operation for each row execute function milton_guard.fixture_cleanup_outage()",
+          );
+          const disconnectId = randomUUID();
+          let stalled;
+          try {
+            stalled = await person.deletions.run(
+              "disconnect",
+              disconnectId,
+              reference,
+            );
+          } finally {
+            await owner.query(
+              "drop trigger fixture_cleanup_outage on milton_guard.security_operation; drop function milton_guard.fixture_cleanup_outage()",
+            );
+          }
+          assert.deepEqual(
+            [stalled.failed, stalled.operation.progress],
+            [true, "refused"],
+          );
+          assert.equal(
+            (await rpc(before.access_token, "tools/list")).status,
+            401,
+          );
+          const after = await authorizeAssistant(
+            "openid offline_access milton:read",
+          );
+          assert.equal(
+            (await rpc(after.access_token, "tools/list")).status,
+            200,
+          );
+          appCookies.clear();
+          await age(disconnectId, "11 minutes");
+          assert.deepEqual(await finishStalled(admitConfig), {
+            found: 1,
+            finished: 1,
+            failed: 0,
+            oldest_minutes: 11,
+            stalled: 0,
+          });
+          assert.equal(await progress(disconnectId), "complete");
+          assert.equal(
+            (
+              await authOwner.query(
+                'select count(*)::int n from milton_auth."oauthAccessToken" where "referenceId"=$1',
+                [reference],
+              )
+            ).rows[0].n,
+            0,
+            "the stopped approval's tokens are cleaned",
+          );
+          assert.equal(
+            (await rpc(after.access_token, "tools/list")).status,
+            200,
+            "the reconnected AI keeps working",
+          );
+          assert.equal(
+            (await rpc(before.access_token, "tools/list")).status,
+            401,
+          );
+        } finally {
+          stripe.down = false;
+          billing.fetch = shared;
+        }
       },
     },
   ];

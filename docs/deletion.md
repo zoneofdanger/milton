@@ -4,6 +4,7 @@ description: What the person controls and how long Milton keeps it: forgetting, 
 type: behaviour
 covers:
   - server/src/auth-lifecycle.ts
+  - server/scripts/finish.ts
   - docs/deletion-inventory.txt
   - server/src/store/save.ts
   - server/src/store/tps.ts
@@ -64,8 +65,9 @@ covers:
   person can simply disconnect it again. Retries never select current or recreated
   targets.
 - Bounded cleanup follows the refusal; a failed or unfinished step answers 503 with a
-  retry page re-posting the same operation, as deletion does. Reconnecting creates a new
-  binding and never revives an old token.
+  retry page re-posting the same operation, as deletion does, and the
+  [finish job](#finishing-what-stalled) continues it if nobody retries. Reconnecting
+  creates a new binding and never revives an old token.
 
 ## Account deletion
 
@@ -114,6 +116,34 @@ covers:
   credential without its binding. Every code, token, session or consent that named a
   missing binding is refused (each gate looks the binding up strictly), and the deletion
   record keeps `bind_flow` from making a new one.
+
+## Finishing what stalled
+
+A deletion or disconnect is found again only through the session that started it, whose
+cookie lasts at most an hour, and once a deletion is past `pending` its identity cannot sign
+in. So the Cloud Run job `milton-finish` (`server/scripts/finish.ts`, every 15 minutes,
+[cloud](deploy/cloud.md#finish-job-milton-finish)) finishes what a person left
+(spec: [deletion finishes](research/deletion-finishes-spec-2026-12-09.md)):
+
+- Each run reads this issuer's operations, deletions and disconnects alike, at `refused`,
+  `stripe-ended` or `writing-erased` that began more than 10 minutes ago (clear of a
+  request still at work), oldest first, at most 16, and advances each with the same step
+  code a person's retry runs, starting none after 240 s. It selects by progress, never by
+  account, and every step stays pinned to the row's own identity and incarnation.
+- A person's retry and the job cannot both act on one step: the Stripe and erase steps
+  lock the operation's row and recheck its progress, and native cleanup serialises in
+  `milton_guard.cleanup_operation`, so Stripe's customer is deleted once.
+- An operation counts as finished only when it then reads `complete`; one call cleans a
+  bounded number of native rows, and the next run continues the rest.
+- It runs as the admission service's identity with its payload (the app's database login
+  and Stripe's key), which already hold every grant the steps use.
+- It logs one line per run, with no identity in it:
+  `{"message":"lifecycle_finish","found":n,"finished":n,"failed":n,"oldest_minutes":m}`
+  (`failed` counts steps that threw, each also logged by class and code), and after the
+  run, when any operation that began more than 24 hours ago is still incomplete,
+  `{"severity":"ERROR","message":"lifecycle_stalled","count":n}`, which pages
+  ([alerts](deploy/alerts.md)). It exits 0 when single operations fail (a Stripe outage
+  fails them for a while) and 1 when it cannot start or cannot read the operations.
 
 ## AI registrations
 

@@ -27,7 +27,7 @@ What to run before handing work back is in [agents/working](agents/working.md).
 
 - CI (`.github/workflows/checks.yml`) runs on every push and pull request to main: the
   migration guards, the concept docs check, types, tests, formatting, the site upload
-  build, and both integration suites (the server's 50-stage auth rehearsal and the
+  build, and both integration suites (the server's 51-stage auth rehearsal and the
   32-stage `apps/auth` suite) on PostgreSQL 18 under Node 26. It holds no secrets and does
   not deploy. Both integration entrypoints support `--list` (instant stage listing with no
   Postgres cluster), `--filter <substring>` (case-insensitive substring match with

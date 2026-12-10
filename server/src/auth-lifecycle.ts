@@ -1,11 +1,12 @@
 import { sql } from "drizzle-orm";
 import { z } from "zod";
-import type { RuntimeConfig } from "./config";
+import type { RuntimeConfig, StripeApiConfig } from "./config";
 import {
   database,
   lockActiveAccount,
   lookupIdentityAccount,
   StoreError,
+  type StoreBindings,
 } from "./store";
 import type { StoreDatabase, StoreSession } from "./store/database";
 import type { PageContext, SessionUser } from "./auth-session";
@@ -273,11 +274,17 @@ async function startOperation(
     throw unavailable();
   }
 }
+/** What advancing an operation reads: the database and Stripe's API key. The
+ * app's settings and the admission settings the finish job runs with both fit. */
+export type AdvanceConfig = StoreBindings & { billing?: StripeApiConfig };
 /** Every phase commits independently. A lost response cannot erase the original
- * association or rewind Stripe/writing progress; native retries keep one UUID. */
-async function advanceOperation(
-  config: RuntimeConfig,
-  original: Operation,
+ * association or rewind Stripe/writing progress; native retries keep one UUID.
+ * A person's retry and the finish job (scripts/finish.ts) can both call it on
+ * one operation: the Stripe and erase phases lock the row and recheck its
+ * progress, and native cleanup serialises in cleanup_operation. */
+export async function advanceOperation(
+  config: AdvanceConfig,
+  original: Pick<Operation, "operation_id" | "requester_hash">,
   onProgress?: (op: Operation) => void,
 ) {
   const read = async () =>

@@ -40,7 +40,7 @@ const STAGES: readonly IntegrationStage<ServerIntegrationContext>[] = [
   ...loopbackHttpStages,
 ];
 
-const EXPECTED_STAGE_COUNT = 50;
+const EXPECTED_STAGE_COUNT = 51;
 assert.equal(
   STAGES.length,
   EXPECTED_STAGE_COUNT,

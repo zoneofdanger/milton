@@ -10,7 +10,7 @@ now is in [serving](../../docs/deploy/serving.md); past releases are in
 [history](../../docs/history.md).
 
 Never apply `app.service.json` or `mcp.service.json` with `services replace`: they pin the
-pre-cutover release ([releases](../../docs/deploy/releases.md#server-image-app-mcp-admission-and-the-daily-check)).
+pre-cutover release ([releases](../../docs/deploy/releases.md#server-image-app-mcp-admission-and-the-jobs)).
 
 The alert policies' documentation cites "Release verification and rollback" in this file:
 that is now [releases](../../docs/deploy/releases.md#rollback). Older pointers into this

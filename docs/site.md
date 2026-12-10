@@ -25,6 +25,9 @@ Local commands and landing content are in [apps/site/README.md](../apps/site/REA
   forwarded-client packages, `packages/runtime/package.json`, `server/package.json`, and
   the root `package.json`, `bun.lock` and `tsconfig.base.json`. CI builds that same set
   ([checks](checks.md)).
+- `apps/site/vercel.json` sets `"trailingSlash": false`, so slashed page URLs
+  redirect with HTTP 308 to their canonical unslashed paths (matching `/sitemap.xml`
+  and every `<link rel="canonical">`).
 - Fonts are served with a one-year immutable cache header.
 - Every response also carries `X-Content-Type-Options: nosniff`,
   `Referrer-Policy: strict-origin-when-cross-origin` and

@@ -10,23 +10,27 @@ covers:
 
 Rewritten in place by the session running each release, never appended to; the
 release's record goes in [history](../history.md). How to release and roll back:
-[releases](releases.md). As of 2026-12-10 19:57Z (after #287 `c75a0a3f`: the MCP host
-answers Muse's domain challenge, on `milton-*-muse-c75a0a3`; auth stays on
+[releases](releases.md). As of 2026-12-10 23:08Z (after #290 `7483a444`: MCP server
+info reports version `1.0.0`, on `milton-*-version-7483a44`; auth stays on
 `milton-auth-renewal-49f5fef`).
 
 ## Services
 
-- **App, MCP, admission, daily check, finish job:** `milton-app-muse-c75a0a3`,
-  `milton-mcp-muse-c75a0a3`, `milton-admit-00037-znt` and jobs `milton-e2e-daily` and
+- **App, MCP, admission, daily check, finish job:** `milton-app-version-7483a44`,
+  `milton-mcp-version-7483a44`, `milton-admit-00038-5q9` and jobs `milton-e2e-daily` and
   `milton-finish`, all on image
-  `sha256:8c7cdc3f11be9b3a30ae2bb678debfdfaf3f4a7549b15bbc438dfe2965722e86` (main at
-  `c75a0a3f`, #287, tagged `runtime:server-muse-c75a0a3`: one public route on the MCP
-  host, `/.well-known/muse-challenge/<token>`, answering Muse's domain check with the
-  bare `muse-challenge=<token>` line; no schema step, no secret change, and no MCP tool,
-  argument or receipt change; amd64 manifest, which Cloud Run shows, `sha256:08f980ff…`;
-  Node v26.14.0). **Rollback:** code only, app and MCP to `milton-app-setup-6fb7726` and
-  `milton-mcp-setup-6fb7726`, admit to `milton-admit-00036-7kf`, and both jobs
-  (`milton-e2e-daily` and `milton-finish`) to image
+  `sha256:ef156f69c9ba0f235387bb68a6ae316b80d08114392106101671f33354d1f0e0` (main at
+  `7483a444`, #290, tagged `runtime:server-version-7483a44`: MCP server info reports
+  version `1.0.0`, the one root `server.json` states, where it said `0.0.0`; no schema
+  step, no secret change, and no MCP tool, argument or receipt change; amd64 manifest,
+  which Cloud Run shows, `sha256:30b70373…`; Node v26.14.0). **Rollback:** code only, app
+  and MCP to `milton-app-muse-c75a0a3` and `milton-mcp-muse-c75a0a3`, admit to
+  `milton-admit-00037-znt`, and both jobs (`milton-e2e-daily` and `milton-finish`) to
+  image `sha256:8c7cdc3f11be9b3a30ae2bb678debfdfaf3f4a7549b15bbc438dfe2965722e86` (main
+  at `c75a0a3f`, #287, tagged `runtime:server-muse-c75a0a3`; amd64 `sha256:08f980ff…`),
+  with no schema step. It brings back version `0.0.0` in server info. Below that, app
+  and MCP to `milton-app-setup-6fb7726` and `milton-mcp-setup-6fb7726`, admit to
+  `milton-admit-00036-7kf`, and both jobs to image
   `sha256:1baa9ef155a65166598de203c2946b78f374cc40401d1ab9315d54ea5e046bc4` (main at
   `6fb77268`, tagged `runtime:server-setup-6fb7726`; amd64 `sha256:a683aefb…`), with no
   schema step. It brings back the 308 on Muse's challenge path, so a repeat of Muse's
@@ -338,5 +342,6 @@ answers Muse's domain challenge, on `milton-*-muse-c75a0a3`; auth stays on
 - Muse's connector platform calling a tool: on 2026-12-10 its "Verify file" check of the
   #287 challenge passed, and its client document signed in as both
   [Muse reviewer accounts](e2e.md#the-muse-reviewer-accounts), got consent and a token,
-  and listed both tools. No `get_report` or `create_memo` call from Muse has been seen,
-  and its review of the listing has not happened.
+  and listed both tools. After #290 the first account's sign-in check was run again and
+  Muse's listing reads "Milton 1.0.0". No `get_report` or `create_memo` call from Muse
+  has been seen, and its review of the listing has not happened.

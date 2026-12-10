@@ -76,9 +76,11 @@ word, in this order:
    `SELECT kind, count(*) FROM milton_app.lifecycle WHERE progress='pending' GROUP BY kind;`
    The expected answer is none. Any found are named to Peter, never changed: the job does
    not continue them, and a deletion stuck there blocks that identity's next deletion.
-2. **The server release as above**, then **create the job and its trigger** as
-   [cloud](cloud.md#finish-job-milton-finish) lists (the trigger created paused, then
-   resumed), and run the job once by hand: it must exit 0.
+2. **The server release, steps 1 to 4 above only** (admission, app and MCP, the daily
+   check). Step 5 updates a job that does not exist yet, so skip it this once. Then
+   **create the job and its trigger** as [cloud](cloud.md#finish-job-milton-finish) lists
+   (the trigger created paused, then resumed), and run the job once by hand: it must
+   exit 0 with its `lifecycle_finish` line.
 3. **Only then apply the alerts** (`bun server/scripts/monitoring.ts`, then `--apply`,
    [alerts](alerts.md)): the `milton-finish-stalled` metric, the `milton-finish` policy and
    the gate's job filter. A missed-run condition needs one data point first.

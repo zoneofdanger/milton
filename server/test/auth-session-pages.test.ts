@@ -743,6 +743,17 @@ test("Keep memos turns off and on, and Delete all memos asks first, then deletes
     const alpha = await otherAccount(fixture);
     const settings = await (await fixture.send("/account/memos")).text();
     expect(settings).toContain("Turn off Keep memos");
+    // The settings pages read the setting alone, never the memos the TPS
+    // page lists: with the memos out of reach, both still render.
+    await fixture.db.query(sql`ALTER TABLE memos RENAME TO hidden_memos`);
+    const quiet = spyOn(console, "error").mockImplementation(() => {});
+    try {
+      for (const path of ["/account/memos", "/account/memos/delete"])
+        expect([path, (await fixture.send(path)).status]).toEqual([path, 200]);
+    } finally {
+      quiet.mockRestore();
+      await fixture.db.query(sql`ALTER TABLE hidden_memos RENAME TO memos`);
+    }
     const off = await fixture.send("/account/memos", { keep: "off" });
     expect(off.status).toBe(303);
     expect(off.headers.get("Location")).toBe(
@@ -831,7 +842,18 @@ test("a live session whose account is closing refuses its pages with account_una
   const fixture = await memoPageFixture();
   try {
     await fixture.db.query(sql`UPDATE users SET status='deleting'`);
-    for (const path of ["/", "/tps-report", "/assistants", "/account/memos"]) {
+    // The settings read checks the account itself, as every read does.
+    await expect(fixture.store.readSettings()).rejects.toMatchObject({
+      code: "account_unavailable",
+      status: 403,
+    });
+    for (const path of [
+      "/",
+      "/tps-report",
+      "/assistants",
+      "/account/memos",
+      "/account/memos/delete",
+    ]) {
       const response = await fixture.send(path);
       expect(response.status).toBe(403);
       expect(await response.text()).toContain(

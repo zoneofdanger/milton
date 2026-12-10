@@ -10,22 +10,30 @@ covers:
 
 Rewritten in place by the session running each release, never appended to; the
 release's record goes in [history](../history.md). How to release and roll back:
-[releases](releases.md). As of 2026-12-09 23:10Z (after #272, auth only: an email sign-up
-begun from an AI keeps its connection request, the verification button answers with a
-verified page, and a dead request gets its own page, on `milton-auth-signup-ff2ca27`; the
-server stays on `milton-*-openai-97d0128`).
+[releases](releases.md). As of 2026-12-10 02:33Z (after #274, #275 and #276, the
+pre-launch audit fixes: the server on `milton-*-audit-49f5fef`, auth on
+`milton-auth-renewal-49f5fef`, and the auth host's rule live in the load balancer's HTTP
+redirect map).
 
 ## Services
 
-- **App, MCP, admission, daily check:** `milton-app-openai-97d0128`,
-  `milton-mcp-openai-97d0128`, `milton-admit-00033-skf` and job `milton-e2e-daily`, all on
-  image `sha256:5b2e45e3e1a0701efddf7da4fcf4f695e8c72133222a4aa160a882e3cfb8e57d` (main at
-  `97d0128f`, tagged `runtime:server-openai-97d0128`: #261 answers
-  `/.well-known/openai-apps-challenge` with OpenAI's domain-verification token, and #262
-  takes the price and "subscribe" out of the `subscription_required` refusal and its next
-  step; no schema step and no MCP tool, argument or receipt change; amd64 manifest, which
-  Cloud Run shows, `sha256:234584b2…`; Node v26.14.0). **Rollback:** code only, app and
-  MCP to `milton-app-codestop-7ae3207` and `milton-mcp-codestop-7ae3207`, admit to
+- **App, MCP, admission, daily check:** `milton-app-audit-49f5fef`,
+  `milton-mcp-audit-49f5fef`, `milton-admit-00034-zs8` and job `milton-e2e-daily`, all on
+  image `sha256:384aeb2340c1a15dbb655226c142d3e4b93334d8c3ce1514ed8b45fcb35e7271` (main at
+  `49f5feff`, tagged `runtime:server-audit-49f5fef`: #274 refuses a batched `create_memo`
+  on a read-only connection with the scope refusal, gives a reason for a blank final and
+  for a one-line field that is not one line, shows the billing item on a memo's page and
+  reads only `keep_memos` on the memo settings pages; #275 makes the daily check's cookie
+  jar refuse what a browser would; no schema step and no MCP tool, argument or receipt
+  change; amd64 manifest, which Cloud Run shows, `sha256:9d98c18d…`; Node v26.14.0).
+  **Rollback:** code only, app and MCP to `milton-app-openai-97d0128` and
+  `milton-mcp-openai-97d0128`, admit to `milton-admit-00033-skf` and the job to image
+  `sha256:5b2e45e3e1a0701efddf7da4fcf4f695e8c72133222a4aa160a882e3cfb8e57d` (main at
+  `97d0128f`, #261 and #262), with no schema step. It brings back #274's four bugs: a
+  batched save on a read-only connection answers 200 with "Tool create_memo not found",
+  the three refusals say only "Invalid input", a memo's page has no billing item, and
+  the memo settings pages read the whole TPS page. Below that, app and MCP to
+  `milton-app-codestop-7ae3207` and `milton-mcp-codestop-7ae3207`, admit to
   `milton-admit-00032-f5d` and the job to image
   `sha256:7f13c794a0743792dfdfdd078dba02ead9bf7f48634e5f15533df4db151357f8` (main at
   `7ae3207`, #249), with no schema step. It brings back the priced refusal and the 308 on
@@ -95,13 +103,21 @@ server stays on `milton-*-openai-97d0128`).
   `sha256:370e09df97c17ed790da17ededef9a6563e6c1e6ca8d988e478f72ee04b19037` (#124). Below that, `milton-*-tweaks-bab745d`, `milton-admit-00015-cwp` and image
   `sha256:cbc0e41cd1aad421937dbb9d45a72ad7dbeefb725db6e866e8243973ead11d04` (#121). The
   degraded pre-#121 (`6b7a679`) rollback target is retired; fix forward below #121.
-- **Auth and its jobs:** `milton-auth-signup-ff2ca27`, `milton-auth-mail` and
+- **Auth and its jobs:** `milton-auth-renewal-49f5fef`, `milton-auth-mail` and
   `milton-auth-maint` on image
-  `sha256:1833c086a2414f560d07a0d506d5b9831540e61f00a8765244c1cb2f4fbcd12f` (main at
-  `ff2ca27b`, tagged `runtime:auth-signup-ff2ca27`; amd64 `sha256:7c5ee013…`; Node
+  `sha256:b215ac5503a9710a63a0513b4430eb4a93f059f5c72d583eeafb5dcde6863aae` (main at
+  `49f5feff`, tagged `runtime:auth-renewal-49f5fef`; amd64 `sha256:7df6604b…`; Node
   v26.14.0), with `milton-auth` and `milton-auth-mail` pinned to `milton-auth-env` version
   `3` (Cloudflare Turnstile keys for `auth.meetmilton.com`, managed widget sitekey
   `0x4AAAAAAGmsO0HoM70p2OwY`). Code rollback, service and both jobs together:
+  `milton-auth-signup-ff2ca27` and image
+  `sha256:1833c086a2414f560d07a0d506d5b9831540e61f00a8765244c1cb2f4fbcd12f` (main at
+  `ff2ca27b`, tagged `runtime:auth-signup-ff2ca27`; amd64 `sha256:7c5ee013…`), with no
+  schema step. It brings back #276's four bugs (a sign-in ends a day after it began, the
+  security page drops a renewed cookie, an expired session answers 503, and an authorize
+  that cannot return shows a bare sign-in page) and #275's mail job passing with no
+  argument; a session the newer code renewed stays valid on the older code until it
+  expires. Below that, service and both jobs together:
   `milton-auth-consent-6cce626` and image
   `sha256:04cc98a870a60e9d9144f00acc9b2a373576a2b97aaee1f26f94fbede820a053` (main at
   `6cce6262`, tagged `runtime:auth-consent-6cce626`; amd64 `sha256:01cc6a8f…`), with no
@@ -276,7 +292,13 @@ server stays on `milton-*-openai-97d0128`).
   2026-12-09, the other two in tests only).
 - A client metadata document offering only `private_key_jwt` refused at authorize in
   production (#267; no known client publishes one; the integration suite covers it).
+- #276 in a browser: a sign-in still good on its eighth day, after a use on a later day
+  (the integration suite backdates a session; production has not waited); an expired
+  session's sign-out page; and the restart page from a real client's unreturnable
+  authorize (seen by `curl` with an unknown client).
+- #274's billing item on a memo's page and the read-only batch refusal, in production
+  (tests cover both; the three reworded refusals were seen live on the test account).
 - OpenAI's platform and reviewers connecting by registration on
-  `milton-auth-signup-ff2ca27` (it registered, signed in, got consent and listed both
+  `milton-auth-renewal-49f5fef` (it registered, signed in, got consent and listed both
   tools on `milton-auth-logout-f542bed`, with the reviewer account,
   [e2e](e2e.md#the-reviewer-account)).

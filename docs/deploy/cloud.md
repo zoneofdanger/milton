@@ -132,9 +132,10 @@ After propagation, verify TLS 1.0/1.1 refusal and trusted TLS 1.2/1.3 connection
 `auth.meetmilton.com` each go to their own host over HTTPS, and every other host to
 `mcp.meetmilton.com`, keeping the path and query. Until 2026-12-09 the file had no auth
 rule, so `http://auth.meetmilton.com/reset-password?token=…` went to the MCP host, which
-sent it on to the app host, which has no such page; the auth rule is live once the file
-is imported (`gcloud compute url-maps import milton-mcp-http --global --source=…`, Peter's
-go). Preserve the certificate DNS authorization CNAMEs for app, MCP and auth. Apex, www and
+sent it on to the app host, which has no such page; the auth rule has been live since the
+file was imported on 2026-12-10 02:27Z
+(`gcloud compute url-maps import milton-mcp-http --global --source=…`, Peter's go).
+Preserve the certificate DNS authorization CNAMEs for app, MCP and auth. Apex, www and
 mail records stay unchanged. Validate URL maps with
 `gcloud compute url-maps validate --global --load-balancing-scheme=EXTERNAL_MANAGED --source=<file>`
 before importing them; adding a `tests:` list (host, path, `expectedOutputUrl`,

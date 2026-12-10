@@ -335,7 +335,8 @@ answers Muse's domain challenge, on `milton-*-muse-c75a0a3`; auth stays on
 - `6fb77268` onboarding on real clients: first setup on an empty account (with and without
   a mail tool) and second-AI setup via `/agents.md` step 5 (tracked in TODO #8), plus
   visual inspection of the updated empty TPS page in a browser.
-- Muse's connector platform signing in: its "Verify file" check of the #287 challenge
-  passed on 2026-12-10, and an authorize request naming its client document reached the
-  sign-in page, but its client has not yet been seen through consent, the token exchange
-  and a listing of both tools.
+- Muse's connector platform calling a tool: on 2026-12-10 its "Verify file" check of the
+  #287 challenge passed, and its client document signed in as both
+  [Muse reviewer accounts](e2e.md#the-muse-reviewer-accounts), got consent and a token,
+  and listed both tools. No `get_report` or `create_memo` call from Muse has been seen,
+  and its review of the listing has not happened.

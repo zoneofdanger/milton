@@ -31,8 +31,3 @@ export const GEMINI_CLI_LOGIN_COMMAND = "/mcp auth milton";
 /** Milton's published listing in Claude's connector directory. */
 export const CLAUDE_CONNECTOR_LINK =
   "https://claude.ai/directory/connectors/milton";
-
-/** The one line a person pastes so their AI sets Milton up from /agents.md
- * (copy approved by Peter, 2026-11-19). */
-export const AGENTS_PROMPT =
-  "Set up Milton for me: read https://www.meetmilton.com/agents.md and follow it.";

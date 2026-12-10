@@ -49,10 +49,14 @@ Local commands and landing content are in [apps/site/README.md](../apps/site/REA
   listing at `https://claude.ai/directory/connectors/milton`, or ChatGPT through the
   person), the person's sign-in (email and password, Google or GitHub), how a new email
   sign-up is verified and resumed, and the trial, then `get_report`, whose setup script
-  takes over (copy approved by Peter, 2026-11-19; the Antigravity and Gemini CLI lines'
-  wording approved by Peter, 2026-12-04; Claude directory link updated after publishing
-  on 2026-12-08; the email sign-up sentence approved by Peter, 2026-12-09). Its trial
-  and price come from the shared facts ([setup](setup.md#shared-facts)).
+  takes over and includes the standing line. A last step has an AI that got no setup
+  script (a second AI on an account with memos, or a read-only connection) show the
+  standing line and ask before adding it (copy approved by Peter, 2026-11-19; the
+  Antigravity and Gemini CLI lines' wording approved by Peter, 2026-12-04; Claude
+  directory link updated after publishing on 2026-12-08; the email sign-up sentence
+  approved by Peter, 2026-12-09; the standing-line step approved by Peter, 2026-12-10).
+  Its trial, price and standing line come from the shared facts
+  ([setup](setup.md#shared-facts)).
 - `apps/site/src/data/connect.ts` holds the server URL and the setup commands and links.
   `/setup`, `/agents.md`, `/llms.txt`, `/for-agents`, `/tools` and `/demo` take them from
   it; `/for-agents` writes its headless Claude Code, Antigravity and Gemini CLI commands
@@ -97,8 +101,8 @@ charset=utf-8`) lists every indexable `.astro` page using its canonical unslashe
   Markdown-file question answered in the open, then four closed questions; and the
   closing "Did you get the memo?" with the button again and a fictional phone message.
   "Try Milton free" is the only button. Its swappable lines sit in one object at the top
-  of `apps/site/src/pages/index.astro`. The slip's second row is the onboarding row, "Your
-  AI finds a few emails you sent. Only the ones you pick go on file." (Peter, 2026-11-13).
+  of `apps/site/src/pages/index.astro`. The slip's optional onboarding row is empty and
+  hidden, so the slip shows the three steps (Peter, 2026-12-10).
 - The try-it folder lets a visitor pick one of three fictional people (Bill, Peter,
   Joanna, first names only) by folder tab and one of three requests, and shows two papers
   side by side, each headed with its word count: "Your AI today" on plain paper and
@@ -134,10 +138,10 @@ charset=utf-8`) lists every indexable `.astro` page using its canonical unslashe
   taking focus (from the panel or from elsewhere), so focus never lands on a control the
   open panel covers. It stays open when the window loses focus and when a click on its
   plain text moves focus to the page's main region.
-- Under the server URL, `/setup` shows "Or paste this into your AI:" and the one-line
-  prompt "Set up Milton for me: read https://www.meetmilton.com/agents.md and follow it."
-  as plain text, with a "Copy" button that appears only with JavaScript (copy approved by
-  Peter, 2026-11-19). A copy says "Copied. Paste it into your AI.", sends a "Setup prompt
+- Under the server URL, `/setup` shows "Or paste this into your AI:" and the shared setup
+  prompt ([setup](setup.md#the-setup-prompt)), the same one the widget copies, as plain
+  text, with a "Copy" button that appears only with JavaScript (copy approved by Peter,
+  2026-11-19; one shared prompt since 2026-12-10). A copy says "Copied. Paste it into your AI.", sends a "Setup prompt
   copy" Vercel Analytics event, and without a clipboard selects the line instead. The
   homepage doesn't show it.
 - Both copy buttons on `/setup` report in a polite status region that is on the page,

@@ -219,12 +219,11 @@ function sheet({ view, email, date, comment, csrf, notices }: SheetView) {
         <div class="form-empty">
           <p class="empty-placeholder">No memos on file yet.</p>
           <p>
-            <a href="/assistants#connect">Follow the setup steps</a> to connect
-            an AI, then give it about five things you wrote and sent: it can
-            find them in your email if it already has access, or you paste them.
-            Your AI keeps each one you approve as a memo here.
+            <a href="/assistants#connect">Connect an AI</a> and start writing.
+            Each final you accept becomes a memo here, and drafts sound like you
+            within a handful of them.
           </p>
-          <p>Once connected, copy this prompt into your AI:</p>
+          <p>Copy this prompt into your AI to finish setup:</p>
           <blockquote class="setup-copy">
             <p>{SETUP_PROMPT}</p>
           </blockquote>

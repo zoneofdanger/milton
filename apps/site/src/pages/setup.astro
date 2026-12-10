@@ -2,8 +2,8 @@
 import SiteLayout from "../layouts/SiteLayout.astro";
 import AssistantSetup from "../components/AssistantSetup.astro";
 import { STANDING_LINE } from "@milton/theme/facts";
+import { SETUP_PROMPT } from "@milton/theme/setup-prompt";
 import {
-  AGENTS_PROMPT,
   ANTIGRAVITY_COMMAND,
   CLAUDE_CODE_COMMAND,
   CLAUDE_CONNECTOR_LINK,
@@ -17,7 +17,7 @@ import {
 
 <SiteLayout
   title="Connect your AI | Milton"
-  description="Connect your AI and start with about five things you wrote and sent, found by your AI in your email or pasted. Setup guidance and connection requirements for Milton."
+  description="Connect Milton to your AI, add the standing line, and start writing. Setup guidance and connection requirements for Milton."
   legal
 >
   <p class="eyebrow">## A little paperwork. Once.</p>
@@ -26,16 +26,17 @@ import {
     <strong>Connect Milton. Say “set up Milton.”</strong>
   </p>
   <p>
-    If your AI can already search your email, it offers to find about five
-    emails you wrote and sent and shows you each one in full. Milton keeps only
-    the ones you approve, exactly as shown, so drafts start from how you
-    actually write. Otherwise it asks you to paste a few. Milton never reads
+    Your AI confirms the connection and shows you the standing line. Then just
+    start writing. Each final you accept becomes a memo, and drafts sound like
+    you within a handful of them. If your AI can already search your email, it
+    also offers to find about five emails you wrote and sent and shows you each
+    one in full; Milton keeps only the ones you approve, and Milton never reads
     your inbox.
   </p>
   <p>
-    Then it shows you the standing line. Have something to fix right now? Paste
-    it and ask your AI to “clean this up.” It should fix what you asked, keep
-    the rest in your words, and briefly list the changes. Setup can wait.
+    Have something to fix right now? Paste it and ask your AI to “clean this
+    up.” It should fix what you asked, keep the rest in your words, and briefly
+    list the changes. Setup can wait.
   </p>
   <p>
     Milton connects through MCP, a standard that lets AIs use tools. You need a
@@ -61,7 +62,7 @@ import {
     <p>Or paste this into your AI:</p>
     <div class="agents-prompt-row">
       <p class="agents-prompt-text">
-        <code data-agents-prompt-text>{AGENTS_PROMPT}</code>
+        <code data-agents-prompt-text>{SETUP_PROMPT}</code>
       </p>
       <button class="secondary" type="button" data-copy-agents-prompt hidden>
         Copy
@@ -240,25 +241,26 @@ approval_mode = "approve"`}</code></pre>
   <section id="first-preference" aria-labelledby="first-heading">
     <h2 id="first-heading">Start with your own words.</h2>
     <p>
-      New accounts start empty. If your AI already has your email connected, it
-      can offer to find about five emails you sent in the last 90 days. It reads
-      at most about 30, shows you each candidate in full, and keeps only the
-      ones you approve by number, exactly as shown. Your AI uses its own
-      connection; Milton never reads your inbox and gets no email permissions.
-      The option appears only when your AI can already search your email; it
-      won’t ask you to connect it.
+      New accounts start empty. Just start writing: each final you accept
+      becomes a memo, and drafts sound like you within a handful of them. Want a
+      head start? Paste a few emails, messages or posts you wrote and sent,
+      unedited, and your AI keeps each as a memo, exactly as you pasted it
+      (using only your own writing, skipping automated, forwarded and other
+      people’s text).
     </p>
     <p>
-      Otherwise, paste about five emails, messages or posts you wrote and sent,
-      unedited. Your AI keeps each as a memo, exactly as you pasted it. Either
-      way it should use only your own writing, skipping automated, forwarded and
-      other people’s text. No emails to start? Just write. Each final you accept
-      becomes a memo, and drafts sound like you within a handful of them.
+      If your AI already has your email connected, setup also offers to find
+      about five emails you sent in the last 90 days. It reads at most about 30,
+      shows you each candidate in full, and keeps only the ones you approve by
+      number, exactly as shown. Your AI uses its own connection; Milton never
+      reads your inbox and gets no email permissions. The option appears only
+      when your AI can already search your email; it won’t ask you to connect
+      it.
     </p>
     <p>
-      Or start with a writing task: paste an email or DM to clean up, or ask for
-      a new draft. Your AI reads what you have on file and should change only
-      what you asked. You choose the final text.
+      Paste an email or DM to clean up, or ask for a new draft. Your AI reads
+      what you have on file and should change only what you asked. You choose
+      the final text.
     </p>
     <p>
       When you accept a final, by approving it, saying it’s done, or copying it

@@ -85,7 +85,7 @@ the backlog. The concept files indexed below hold everything else.
 - [research/stated-lines-test-2026-11-12](docs/research/stated-lines-test-2026-11-12.md) — 2026-11-12 offline test, fictional people: hard lines served as "tweaks they said" broke as rarely as on a cover sheet, on two models; neither shipped
 - [research/writing-evidence-2026](docs/research/writing-evidence-2026.md) — November 2026 reading of three papers and GBrain's record: examples beat nothing, formality is the default to override, and much is untested
 - [saves](docs/saves.md) — How a create_memo save commits: the account lock, receipts, replay and request hashing, refusals, savepoints and the request size
-- [setup](docs/setup.md) — First setup on an account with no memos (offered once, optional sent emails or about five pastes, the standing line), setup prompt and shared facts
+- [setup](docs/setup.md) — First setup on an account with no memos (offered once, the standing line, optional sent emails, then start writing), setup prompt and shared facts
 - [site](docs/site.md) — The static site at meetmilton.com: what Astro builds it from, what Vercel uploads and publishes, and what its pages do
 - [tps-page](docs/tps-page.md) — The web app a signed-in person sees: the TPS page, one memo, memo settings, the TPS.md export and the Connected AIs page
 

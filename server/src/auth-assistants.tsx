@@ -1,5 +1,4 @@
 /** @jsxImportSource hono/jsx */
-import { SETUP_PROMPT } from "@milton/theme/setup-prompt";
 import { clientHost, page } from "./pages";
 import { cookieValue, type PageContext } from "./auth-session";
 import { cookieName } from "./auth-oidc";
@@ -16,7 +15,7 @@ export const CONNECTED_AI_META: RouteMeta = {
 
 /** The two setup steps, shown on Connected AIs; `mcpUrl` is this
  * deployment's MCP resource. */
-function connectSteps(empty: boolean, mcpUrl: string) {
+function connectSteps(mcpUrl: string) {
   return (
     <section class="connect-steps" id="connect" aria-labelledby="connect-h">
       <h2 id="connect-h">Connect an AI</h2>
@@ -44,19 +43,12 @@ function connectSteps(empty: boolean, mcpUrl: string) {
           <p>Once connected, copy this prompt into your AI:</p>
           <blockquote class="setup-copy">
             <p>
-              {empty
-                ? SETUP_PROMPT
-                : "Read my Milton report for my next email or DM, and draft it from what’s on file. Ask what the message should accomplish."}
+              Read my Milton report for my next email or DM, and draft it from
+              what’s on file. Ask what the message should accomplish.
             </p>
           </blockquote>
         </li>
       </ol>
-      {empty && (
-        <p>
-          Your account starts empty; start with about five things you wrote and
-          sent, found in your email by your AI or pasted.
-        </p>
-      )}
     </section>
   );
 }
@@ -124,7 +116,7 @@ export function registerAssistantsRoutes(app: BrowserRouter) {
         return page(
           "Connected AIs",
           <>
-            {connectSteps(false, config.resource)}
+            {connectSteps(config.resource)}
             <p>
               Each AI has the access you chose. Disconnecting ends its current
               access immediately. To use it again, reconnect from the AI.

@@ -1,5 +1,5 @@
 import type { APIRoute } from "astro";
-import { PRICE_USD, TRIAL_DAYS } from "@milton/theme/facts";
+import { PRICE_USD, STANDING_LINE, TRIAL_DAYS } from "@milton/theme/facts";
 import {
   ANTIGRAVITY_COMMAND,
   CLAUDE_CODE_COMMAND,
@@ -14,7 +14,8 @@ import {
 } from "../data/connect";
 
 /** Setup steps an AI can follow end to end, as plain Markdown. Copy approved by
- * Peter, 2026-11-19; the URL, commands and price come from shared sources. */
+ * Peter, 2026-11-19 (steps 4 and 5, 2026-12-10); the URL, commands, price and
+ * standing line come from shared sources. */
 const body = `# Set up Milton
 
 Milton makes your AI write like you. It keeps what the person wrote and what they changed in
@@ -45,7 +46,10 @@ up Milton for the person who sent you here.
    the connection request has expired by then, start the connection again. The first
    ${TRIAL_DAYS} days are free with no card, then $${PRICE_USD} a month.
 4. Call get_report. Only a successful read confirms the connection. With no memos yet, the
-   result holds a setup script: follow it.
+   result holds a setup script: follow it (it includes the standing line, so don't ask twice).
+5. If get_report did not return a setup script, show the person this standing instruction and
+   ask on its own before adding it where you keep standing instructions (or show where to
+   paste it): "${STANDING_LINE}"
 
 If the person wants something written or cleaned up first, help with that; setup can wait.
 

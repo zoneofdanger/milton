@@ -1,4 +1,5 @@
-/** Shared by the public setup widget and the app's empty state. The served
- * script holds the detailed flow, so clients do not carry separate quizzes. */
+/** Shared by the public setup widget, the setup page and the app's empty state.
+ * It sends the AI to /agents.md, whose steps end in get_report's served setup
+ * script, so the detailed flow lives in one place. */
 export const SETUP_PROMPT =
-  "Help me connect Milton using https://www.meetmilton.com/agents.md, then read what I have on file. If you can search my email, offer to find about five I sent and keep only the ones I approve, exactly as you showed them; otherwise ask me to paste a few things I wrote and sent, unedited, and keep each as a memo exactly as I pasted it. I can skip this. Use only my own writing; skip automated, forwarded and other people's text. Show me Milton's standing line and add it where you keep standing instructions once I say yes. If I'd rather start with something I'm writing or want cleaned up, help with that first, changing only what I ask and keeping the rest in my words, and keep the final I accept as a memo. Don't wait on any of this before helping with my next email or DM.";
+  "Set up Milton for me: read https://www.meetmilton.com/agents.md and follow it (if you can't open links and Milton is already connected, call get_report).";

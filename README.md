@@ -47,12 +47,13 @@ The hosted service is at [meetmilton.com](https://www.meetmilton.com), with a 30
 2. Add `https://mcp.meetmilton.com/mcp` in your AI's MCP or connector settings,
    then complete sign-in and approve the connection. Availability depends on the
    AI and your plan.
-3. Ask your AI "Did you get the memo?" An empty account offers setup once: if your AI
-   can already search your email, it offers to find about five emails you sent and
-   keeps only the ones you approve, exactly as shown; otherwise paste a few, kept
-   exactly as pasted. Milton never reads your inbox, and none of this has to happen before your AI helps. No emails
-   to start? Just write. Each final you accept becomes a memo, and drafts sound like
-   you within a handful of them.
+3. Ask your AI "Did you get the memo?" An empty account offers setup once: it shows
+   Milton's standing line, and if your AI can already search your email, it offers to
+   find about five emails you sent and keeps only the ones you approve, exactly as
+   shown. Milton never reads your inbox, and none of this has to happen before your AI
+   helps. Just start writing: each final you accept becomes a memo, and drafts sound
+   like you within a handful of them (you can also paste a few things you wrote for a
+   head start).
 4. For the next email or DM, give your AI the facts. It reads the report for that
    draft and writes. When you accept the final, it keeps the memo.
 

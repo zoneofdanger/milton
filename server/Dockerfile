@@ -13,6 +13,7 @@ COPY server/src server/src
 COPY server/scripts/build.ts server/scripts/build.ts
 COPY server/scripts/e2e.ts server/scripts/e2e.ts
 COPY server/scripts/e2e-http.ts server/scripts/e2e-http.ts
+COPY server/scripts/finish.ts server/scripts/finish.ts
 COPY apps/auth/src/recipient.ts apps/auth/src/recipient.ts
 COPY server/vite.config.ts server/vite.config.ts
 COPY server/tsconfig.json server/tsconfig.json
@@ -27,6 +28,7 @@ WORKDIR /repo
 COPY server/package.json ./server/package.json
 COPY --from=build /repo/server/dist/cloud-run.js ./server/dist/cloud-run.js
 COPY --from=build /repo/server/dist/e2e.js ./server/dist/e2e.js
+COPY --from=build /repo/server/dist/finish.js ./server/dist/finish.js
 COPY --from=build /repo/server/public ./server/public
 USER node
 EXPOSE 8080

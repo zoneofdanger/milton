@@ -13,6 +13,7 @@
 !server/scripts/build.ts
 !server/scripts/e2e.ts
 !server/scripts/e2e-http.ts
+!server/scripts/finish.ts
 !apps/site/package.json
 !apps/auth/package.json
 !apps/auth/src/recipient.ts

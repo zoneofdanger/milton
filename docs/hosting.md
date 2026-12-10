@@ -193,8 +193,9 @@ All under `server/scripts/`.
 
 - `build.ts` empties `server/public/` and builds the CSS with Vite, versions the public
   assets by content hash, clears top-level `.js` and `.js.map` bundles in `server/dist/`,
-  and bundles the Cloud Run and end-to-end check (`e2e.js`, the `milton-e2e-daily` job)
-  entries with Bun, minified except identifiers, with source maps the image leaves out.
+  and bundles the Cloud Run, end-to-end check (`e2e.js`, the `milton-e2e-daily` job) and
+  finish (`finish.js`, the `milton-finish` job) entries with Bun, minified except
+  identifiers, with source maps the image leaves out.
 - `dev.ts` serves the app on loopback and rebuilds the CSS on change.
 - `migrate.ts` applies writing migrations only as `neondb_owner`; explicit `--app-auth`
   applies the app-only migration 005 after native 004 as an approved app migration
@@ -206,7 +207,7 @@ All under `server/scripts/`.
 - `check-auth-integration.ts` bundles `auth-integration.ts` (and its modular stage files
   under `server/scripts/integration/`) with production minification and linked source maps,
   and executes it under Node 26 (`--enable-source-maps`) and PostgreSQL 18, mocking only
-  external boundaries. It forwards `--list` (prints the 49 stage names before Postgres
+  external boundaries. It forwards `--list` (prints the 51 stage names before Postgres
   bootstrap) and `--filter <substring>` (runs matching stages with their prerequisites,
   exiting 1 on 0 matches), and reports failures with stage name, source-mapped stack trace,
   and redacted/truncated `AssertionError` diagnostics.
@@ -226,6 +227,9 @@ All under `server/scripts/`.
   mode-0600 env file and refuses an existing email or file and any address outside
   `.invalid`, before any write; after a failure, `--resume` with the same file converges
   on the marked account, verifying it before signing in.
+- `finish.ts` is the `milton-finish` job: it finishes the deletions and disconnects that
+  stopped part-way, with the admission service's settings
+  ([deletion](deletion.md#finishing-what-stalled)).
 - `e2e.ts` checks a deployment end to end on the test account only: a browser sign-in
   (following redirects, Continue pages and native's JSON redirects, which native sends
   because Node's fetch always says `Sec-Fetch-Mode: cors`, only to the app and auth

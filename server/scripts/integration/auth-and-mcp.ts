@@ -21,6 +21,90 @@ import {
 import type { ServerIntegrationContext } from "./context";
 import type { IntegrationStage } from "../../../scripts/integration-runner.mts";
 
+/** A newly registered AI client, and its authorization of the signed-in
+ * person (consenting when asked) for `scope`. */
+export async function registerAssistant(
+  ctx: ServerIntegrationContext,
+  clientName: string,
+) {
+  const { native, transport, config, request, authCookies } = ctx;
+  const registration = await request(
+    native.handler,
+    ISSUER + "/oauth2/register",
+    authCookies,
+    {
+      client_name: clientName,
+      redirect_uris: ["https://assistant.example.invalid/callback"],
+      token_endpoint_auth_method: "client_secret_post",
+      scope: "openid offline_access milton:read milton:write",
+      grant_types: ["authorization_code", "refresh_token"],
+    },
+  );
+  assert.equal(registration.status, 201);
+  const assistant = (await registration.json()) as {
+    client_id: string;
+    client_secret: string;
+  };
+  const assistantClient = await oidc.discovery(
+    new URL(ISSUER),
+    assistant.client_id,
+    { id_token_signed_response_alg: "EdDSA" },
+    oidc.ClientSecretPost(assistant.client_secret),
+    {
+      [oidc.customFetch]: transport,
+      execute: [oidc.enableNonRepudiationChecks],
+      timeout: 5,
+    },
+  );
+  const authorizeAssistant = async (scope: string) => {
+    const state = oidc.randomState(),
+      nonce = oidc.randomNonce(),
+      verifier = oidc.randomPKCECodeVerifier();
+    const authorize = oidc.buildAuthorizationUrl(assistantClient, {
+      redirect_uri: "https://assistant.example.invalid/callback",
+      scope,
+      resource: config.resource,
+      state,
+      nonce,
+      code_challenge: await oidc.calculatePKCECodeChallenge(verifier),
+      code_challenge_method: "S256",
+    });
+    const response = await request(native.handler, authorize.href, authCookies);
+    let destination = response.headers.get("Location");
+    if (!destination)
+      destination = ((await response.json()) as { url: string }).url;
+    assert(destination);
+    if (new URL(destination, AUTH_ORIGIN).pathname === "/consent") {
+      const choice = await request(
+        native.handler,
+        ISSUER + "/oauth2/consent",
+        authCookies,
+        {
+          accept: true,
+          scope,
+          oauth_query: new URL(
+            destination,
+            AUTH_ORIGIN,
+          ).searchParams.toString(),
+        },
+      );
+      assert.equal(choice.status, 200);
+      destination = ((await choice.json()) as { url: string }).url;
+    }
+    return oidc.authorizationCodeGrant(
+      assistantClient,
+      new URL(destination, AUTH_ORIGIN),
+      {
+        expectedState: state,
+        expectedNonce: nonce,
+        pkceCodeVerifier: verifier,
+      },
+      { resource: config.resource },
+    );
+  };
+  return { assistant, assistantClient, authorizeAssistant };
+}
+
 export const authAndMcpStages: readonly IntegrationStage<ServerIntegrationContext>[] =
   [
     {
@@ -144,84 +228,8 @@ export const authAndMcpStages: readonly IntegrationStage<ServerIntegrationContex
         await owner.query(
           'delete from milton_auth."rateLimit"; delete from milton_guard.rate_bucket',
         );
-        const registration = await request(
-          native.handler,
-          ISSUER + "/oauth2/register",
-          authCookies,
-          {
-            client_name: "Fictional controlled assistant",
-            redirect_uris: ["https://assistant.example.invalid/callback"],
-            token_endpoint_auth_method: "client_secret_post",
-            scope: "openid offline_access milton:read milton:write",
-            grant_types: ["authorization_code", "refresh_token"],
-          },
-        );
-        assert.equal(registration.status, 201);
-        const assistant = (await registration.json()) as {
-          client_id: string;
-          client_secret: string;
-        };
-        const assistantClient = await oidc.discovery(
-          new URL(ISSUER),
-          assistant.client_id,
-          { id_token_signed_response_alg: "EdDSA" },
-          oidc.ClientSecretPost(assistant.client_secret),
-          {
-            [oidc.customFetch]: transport,
-            execute: [oidc.enableNonRepudiationChecks],
-            timeout: 5,
-          },
-        );
-        const authorizeAssistant = async (scope: string) => {
-          const state = oidc.randomState(),
-            nonce = oidc.randomNonce(),
-            verifier = oidc.randomPKCECodeVerifier();
-          const authorize = oidc.buildAuthorizationUrl(assistantClient, {
-            redirect_uri: "https://assistant.example.invalid/callback",
-            scope,
-            resource: config.resource,
-            state,
-            nonce,
-            code_challenge: await oidc.calculatePKCECodeChallenge(verifier),
-            code_challenge_method: "S256",
-          });
-          const response = await request(
-            native.handler,
-            authorize.href,
-            authCookies,
-          );
-          let destination = response.headers.get("Location");
-          if (!destination)
-            destination = ((await response.json()) as { url: string }).url;
-          assert(destination);
-          if (new URL(destination, AUTH_ORIGIN).pathname === "/consent") {
-            const choice = await request(
-              native.handler,
-              ISSUER + "/oauth2/consent",
-              authCookies,
-              {
-                accept: true,
-                scope,
-                oauth_query: new URL(
-                  destination,
-                  AUTH_ORIGIN,
-                ).searchParams.toString(),
-              },
-            );
-            assert.equal(choice.status, 200);
-            destination = ((await choice.json()) as { url: string }).url;
-          }
-          return oidc.authorizationCodeGrant(
-            assistantClient,
-            new URL(destination, AUTH_ORIGIN),
-            {
-              expectedState: state,
-              expectedNonce: nonce,
-              pkceCodeVerifier: verifier,
-            },
-            { resource: config.resource },
-          );
-        };
+        const { assistant, assistantClient, authorizeAssistant } =
+          await registerAssistant(ctx, "Fictional controlled assistant");
         const grant = await authorizeAssistant(
           "openid offline_access milton:read milton:write",
         );

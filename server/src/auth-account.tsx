@@ -40,7 +40,7 @@ const retryDeletionPage = (ctx: PageContext, op: Operation) =>
       <p>
         {op.progress === "pending"
           ? "Account deletion has not been confirmed. Retry to continue this original request."
-          : "Account deletion is incomplete. Access has been stopped. Retry to finish deleting this original account."}
+          : "Account deletion is incomplete. Access has been stopped. Retry to finish, or close this page: Milton keeps retrying on its own until it is done."}
       </p>
       {op.progress === "writing-erased" && (
         <p>

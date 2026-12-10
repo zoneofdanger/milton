@@ -82,7 +82,12 @@ const retryForm = (csrfField: PageContext["csrfField"], op: Operation) => (
   <>
     <p>
       Disconnect cleanup is incomplete. Retry to finish disconnecting{" "}
-      <bdi>{clientHost(op.client_id) || op.client_id}</bdi>.
+      <bdi>{clientHost(op.client_id) || op.client_id}</bdi>
+      {/* Only a row from before starts became one transaction is pending, and
+       the finish job continues only rows past pending. */}
+      {op.progress === "pending"
+        ? "."
+        : ", or close this page: Milton keeps retrying on its own until it is done."}
     </p>
     <form method="post" action="/assistants/disconnect">
       {csrfField()}

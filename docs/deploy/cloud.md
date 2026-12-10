@@ -49,7 +49,7 @@ Service manifests in `server/deploy/` pin an immutable image and secret versions
 contain configuration and secret references, never values.
 [admit.service.json](../../server/deploy/admit.service.json) is kept at the serving image;
 `app.service.json` and `mcp.service.json` are not kept current and are never applied (see
-[releases](releases.md#server-image-app-mcp-admission-and-the-daily-check)).
+[releases](releases.md#server-image-app-mcp-admission-and-the-jobs)).
 [auth.service.template.json](../../server/deploy/auth.service.template.json) and
 [auth-mail-job.preparation.json](../../server/deploy/auth-mail-job.preparation.json) are
 deliberately non-deployable.
@@ -78,7 +78,9 @@ Cloud Scheduler triggers both as `milton-auth-cron@`. An auth release moves both
 new image too. Check a trigger's URL ends in `:run`: a shell expansion once
 turned it into `un`, and the jobs silently got 404s. For mail throttling, use the
 [owner-only throttle procedure](../../apps/auth/README.md#throttle-inspection-and-recovery-prepared-not-enabled).
-The daily end-to-end check is its own job, `milton-e2e-daily` ([e2e](e2e.md)).
+The daily end-to-end check is its own job, `milton-e2e-daily` ([e2e](e2e.md)), and so is
+`milton-finish`, which finishes stalled deletions and disconnects
+([below](#finish-job-milton-finish)); both run on the server image.
 
 **Database.** The production Neon endpoint `ep-curly-cherry-b8l7hc8f` has autosuspend off
 (`suspend_timeout_seconds: -1`, since 2026-11-07) and autoscales from 1 to 4 CU (Peter,
@@ -196,7 +198,10 @@ balancer, and the admission bearer was the only check (critique finding 8).
   and role audit for the same privileges; the audit runs as the app's
   (`MILTON_SERVICE=app server/scripts/check-runtime-role.ts` with the admit payload). The
   trade-off: a change to any of those six values (the database password, the Stripe key)
-  is minted into both payloads.
+  is minted into both payloads. The payload has a second user: the `milton-finish` job
+  runs as `milton-admit@` with the same `milton-admit-env` and `milton-admit-key` versions
+  ([below](#finish-job-milton-finish)), so a new payload version moves the service and the
+  job together.
 - **Settings** ([admit.service.json](../../server/deploy/admit.service.json)): concurrency 40
   (the database pool's maximum, so each request can hold a connection; auth can have at most
   24 calls in flight, 3 instances × 8); timeout 30 s (auth gives up at 5 s, but an admission
@@ -217,6 +222,80 @@ balancer, and the admission bearer was the only check (critique finding 8).
 
 The one-time steps that created it are recorded in
 [history](../history.md#2026-11-08-admission-service-release-order-pr-63).
+
+## Finish job (`milton-finish`)
+
+The Cloud Run job `milton-finish` finishes the account deletions and assistant disconnects
+that stopped part-way and that nobody retried ([deletion](../deletion.md#finishing-what-stalled);
+spec: [deletion finishes](../research/deletion-finishes-spec-2026-12-09.md)).
+
+- **Image and entry.** The server image, `node server/dist/finish.js`. Every server release
+  moves it with the services, and a rollback moves it back ([releases](releases.md)).
+- **Identity and secrets.** The admission service's: service account `milton-admit@`, its
+  payload `milton-admit-env` and key `milton-admit-key` at the numeric versions
+  `milton-admit` serves ([serving](serving.md)), mounted as the service mounts them
+  (`MILTON_ENCRYPTED_ENV_FILE=/run/milton/.env`). That payload already holds the app's
+  database login, whose grants cover every step, and Stripe's key. No new secret, service
+  account, grant or HTTP route; it reads `admitRuntimeConfig`, so it needs the payload's
+  admission values too, which it does not use.
+- **Settings.** As `milton-e2e-daily`: one task, no retries, a 300-second task timeout
+  (the run starts nothing after 240 s), 1 CPU and 512 MiB. Cloud Scheduler triggers it
+  every 15 minutes, off the maintenance job's quarter-hours (`5,20,35,50 * * * *` UTC), as
+  `milton-auth-cron@`.
+- **Alerts.** `milton-finish` pages on a day-old incomplete operation, two failed runs in
+  45 minutes or none for 45 minutes, and the release gate watches its failed runs
+  ([alerts](alerts.md)).
+- **Cost.** A few seconds of one vCPU per run, inside Cloud Run's free tier.
+
+To create it (`gcloud run jobs create` does not execute it; do not add `--execute-now`), on
+the image the services serve, with the admission versions from [serving](serving.md):
+
+```sh
+gcloud run jobs create milton-finish \
+  --project=milton-510506 --region=us-east4 \
+  --image=us-east4-docker.pkg.dev/milton-510506/milton/runtime@sha256:<SERVER_DIGEST> \
+  --service-account=milton-admit@milton-510506.iam.gserviceaccount.com \
+  --command=node \
+  --args=server/dist/finish.js \
+  --set-env-vars=MILTON_ENCRYPTED_ENV_FILE=/run/milton/.env \
+  --set-secrets=/run/milton/.env=milton-admit-env:<ENV_VERSION>,DOTENV_PRIVATE_KEY=milton-admit-key:<KEY_VERSION> \
+  --tasks=1 --parallelism=1 --max-retries=0 --task-timeout=300s \
+  --cpu=1 --memory=512Mi \
+  --labels=app=milton,component=finish
+gcloud run jobs add-iam-policy-binding milton-finish \
+  --project=milton-510506 --region=us-east4 \
+  --member=serviceAccount:milton-auth-cron@milton-510506.iam.gserviceaccount.com \
+  --role=roles/run.invoker
+gcloud run jobs execute milton-finish --project=milton-510506 --region=us-east4 --wait
+```
+
+The first execution must succeed, its log line
+`{"message":"lifecycle_finish","found":0,…}` (or the count of rows that stalled before the
+job existed). Then the trigger, created with a schedule that cannot fire soon, paused, then
+given its real schedule while paused (`gcloud scheduler jobs create http` has no `--paused`
+flag):
+
+```sh
+gcloud scheduler jobs create http milton-finish \
+  --project=milton-510506 --location=us-east4 \
+  --schedule='0 0 1 1 *' --time-zone=Etc/UTC \
+  --uri=https://run.googleapis.com/v2/projects/milton-510506/locations/us-east4/jobs/milton-finish:run \
+  --http-method=POST \
+  --oauth-service-account-email=milton-auth-cron@milton-510506.iam.gserviceaccount.com \
+  --max-retry-attempts=0 --attempt-deadline=30s \
+  --description='Milton: finish stalled deletions and disconnects'
+gcloud scheduler jobs pause milton-finish --project=milton-510506 --location=us-east4
+gcloud scheduler jobs update http milton-finish --project=milton-510506 --location=us-east4 --schedule='5,20,35,50 * * * *'
+gcloud scheduler jobs describe milton-finish --project=milton-510506 --location=us-east4 \
+  --format='value(state,schedule,httpTarget.uri)'
+# required: PAUSED  5,20,35,50 * * * *  …/jobs/milton-finish:run   (the URL must end in :run)
+gcloud scheduler jobs resume milton-finish --project=milton-510506 --location=us-east4
+```
+
+Apply its alert policy only after that passing run, so the missed-run condition has a data
+point ([alerts](alerts.md)). A new `milton-admit-env` or `milton-admit-key` version is set on
+the job with `gcloud run jobs update milton-finish --set-secrets=…` (the same flag as above)
+in the step that moves the service.
 
 ## Secrets
 

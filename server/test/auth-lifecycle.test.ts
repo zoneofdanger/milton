@@ -27,6 +27,12 @@ import { accessSummary } from "../src/auth-assistants";
 import { ensureSubscription } from "../src/stripe";
 import { trialStatus } from "../src/store/trials";
 import { backfillSubscriptions } from "../scripts/backfill-subscriptions";
+import {
+  finishStalled,
+  runFinish,
+  stalledOperations,
+  TURN_MS,
+} from "../scripts/finish";
 
 test("account deletion needs the exact phrase and a fresh sign-in; either refusal starts nothing and changes nothing; with a customer on record and billing unconfigured it erases nothing", async () => {
   const fixture = await deletionFixture();
@@ -157,7 +163,9 @@ test("account deletion: a Stripe failure keeps the account and its writing; retr
     const failed = await send("/account/delete", confirm);
     expect(failed.status).toBe(503);
     const failedPage = await failed.text();
-    expect(failedPage).toContain("Account deletion is incomplete.");
+    expect(failedPage).toContain(
+      "Account deletion is incomplete. Access has been stopped. Retry to finish, or close this page: Milton keeps retrying on its own until it is done.",
+    );
     expect(failedPage).toContain(`name="operation" value="${operation}"`);
     expect(failedPage).not.toContain("Your writing has been erased.");
     expect(await fixture.remains()).toEqual(before);
@@ -461,7 +469,7 @@ test("account deletion: a checkout expires its session when the deletion finishe
   }
 }, 30000);
 
-test("account deletion: native refusal and the progress billing reads commit together", async () => {
+test("account deletion: a start that fails leaves nothing behind, and the same person's next attempt succeeds", async () => {
   const fixture = await deletionFixture();
   const { local, send } = fixture;
   const quiet = spyOn(console, "error").mockImplementation(() => {});
@@ -474,17 +482,21 @@ test("account deletion: native refusal and the progress billing reads commit tog
     await local.pg.exec(
       `CREATE TRIGGER fixture_refusal_outage BEFORE UPDATE ON milton_app.lifecycle FOR EACH ROW WHEN (NEW.progress='refused') EXECUTE FUNCTION fixture_refusal_outage()`,
     );
-    expect((await send("/account/delete", confirm)).status).toBe(503);
-    // Neither committed: native deletion has not begun, so billing reading
-    // the operation as pending is right, and the session still works.
+    const failed = await send("/account/delete", confirm);
+    expect(failed.status).toBe(503);
+    expect(await failed.text()).not.toContain("Finish account deletion");
+    // Starting is one transaction: no operation row, no native refusal, and
+    // the session still works.
     const native = await local.db.query(
       sql`SELECT 1 FROM milton_guard.fixture_operation`,
     );
-    const progress = await local.db.query<{ progress: string }>(
-      sql`SELECT progress FROM milton_app.lifecycle`,
-    );
-    expect([native.length, progress]).toEqual([0, [{ progress: "pending" }]]);
+    const rows = await local.db.query(sql`SELECT 1 FROM milton_app.lifecycle`);
+    expect([native.length, rows.length]).toEqual([0, 0]);
     expect((await send("/tps-report")).status).toBe(200);
+    // The page offers a new deletion, not a retry.
+    expect(await (await send("/account/delete")).text()).toContain(
+      "Type <code>delete my account</code>",
+    );
     await local.pg.exec(
       `DROP TRIGGER fixture_refusal_outage ON milton_app.lifecycle`,
     );
@@ -495,7 +507,212 @@ test("account deletion: native refusal and the progress billing reads commit tog
   }
 }, 30000);
 
-test("disconnect ends only a listed connection: another one is refused and starts nothing; an interrupted one is offered for retry and finishes", async () => {
+test("the finish job selects only this issuer's operations past pending, begun over 10 minutes ago, at most 16, oldest first and starting 16 further along each turn", async () => {
+  const fixture = await accountFixture();
+  const { db } = fixture.local;
+  try {
+    const row = async (
+      progress: string,
+      minutes: number,
+      from: string = issuer,
+    ) => {
+      const id = crypto.randomUUID();
+      await db.query(
+        sql`INSERT INTO milton_app.lifecycle(operation_id,issuer,subject,incarnation,user_id,kind,requester_hash,progress,created_at) VALUES(${id}::uuid,${from},'account','f:1','m_fixture','disconnect',${"a".repeat(64)},${progress},now()-make_interval(mins=>${minutes}))`,
+      );
+      return id;
+    };
+    // Never selected: another issuer's, still pending, complete, or too new.
+    await row("refused", 120, "https://other.example/api/auth");
+    await row("pending", 120);
+    await row("complete", 120);
+    await row("refused", 9);
+    const stripeEnded = await row("stripe-ended", 61);
+    const erased = await row("writing-erased", 60);
+    const refused: string[] = [];
+    for (let minutes = 49; minutes >= 30; minutes--)
+      refused.push(await row("refused", minutes));
+    const select = async (turn?: number) =>
+      db.query<{ operation_id: string; oldest_minutes: number }>(
+        stalledOperations(issuer, turn),
+      );
+    const waiting = [stripeEnded, erased, ...refused];
+    const selected = await select();
+    expect(selected.map((r) => r.operation_id)).toEqual(waiting.slice(0, 16));
+    expect(selected[0]!.oldest_minutes).toBe(61);
+    // 22 wait. The next turn starts at the 17th and wraps to the oldest, so
+    // the six the first turn left out are not held back by the 16 ahead.
+    const next = await select(1);
+    expect(next.map((r) => r.operation_id)).toEqual([
+      ...waiting.slice(16),
+      ...waiting.slice(0, 10),
+    ]);
+    // Whichever come first, the line reports the oldest one waiting.
+    expect(next[0]!.oldest_minutes).toBe(61);
+    expect((await select(2)).map((r) => r.operation_id)).toEqual([
+      ...waiting.slice(10),
+      ...waiting.slice(0, 4),
+    ]);
+    // A real turn number (the clock in quarter-hours) stays in range.
+    expect(await select(Math.floor(Date.now() / 900_000))).toHaveLength(16);
+  } finally {
+    await fixture.dispose();
+  }
+}, 30000);
+
+test("the finish job finishes a deletion nobody retried once Stripe answers, counts a failure without failing the run, and reports what is still incomplete after 24 hours", async () => {
+  const fixture = await deletionFixture();
+  const { local, send, stripe } = fixture;
+  const quiet = spyOn(console, "error").mockImplementation(() => {});
+  const progress = async () =>
+    (
+      await local.db.query<{ progress: string }>(
+        sql`SELECT progress FROM milton_app.lifecycle WHERE subject='account'`,
+      )
+    ).map((r) => r.progress);
+  try {
+    const operation = operationIn(await (await send("/account/delete")).text());
+    stripe.down = true;
+    expect(
+      (
+        await send("/account/delete", {
+          operation,
+          confirm: "delete my account",
+        })
+      ).status,
+    ).toBe(503);
+    // The person leaves; the cookie that could find the row is gone.
+    fixture.jar.clear();
+    // A request may still be at work for 10 minutes: nothing is selected.
+    expect(await finishStalled(local.config)).toEqual({
+      found: 0,
+      finished: 0,
+      failed: 0,
+      oldest_minutes: 0,
+      stalled: 0,
+    });
+    await local.db.query(
+      sql`UPDATE milton_app.lifecycle SET created_at=now()-interval '25 hours'`,
+    );
+    // An operation that cannot finish (its native record is missing), 25
+    // hours old.
+    await local.db.query(
+      sql`INSERT INTO milton_app.lifecycle(operation_id,issuer,subject,incarnation,user_id,kind,client_id,requester_hash,progress,created_at) VALUES(${crypto.randomUUID()}::uuid,${issuer},'gone','f:1','m_gone','disconnect','https://assistant.example/client',${"b".repeat(64)},'refused',now()-interval '25 hours')`,
+    );
+    // Stripe still down: both fail, the run still answers, and both count as
+    // stalled.
+    expect(await finishStalled(local.config)).toEqual({
+      found: 2,
+      finished: 0,
+      failed: 2,
+      oldest_minutes: 1500,
+      stalled: 2,
+    });
+    expect(await progress()).toEqual(["refused"]);
+    expect(await fixture.remains()).toMatchObject({ account: 1, writing: 1 });
+    // Stripe answers: the deletion finishes, which no longer counts.
+    stripe.down = false;
+    stripe.calls.length = 0;
+    expect(await finishStalled(local.config)).toMatchObject({
+      found: 2,
+      finished: 1,
+      failed: 1,
+      stalled: 1,
+    });
+    expect(await progress()).toEqual(["complete"]);
+    expect(await fixture.remains()).toEqual({
+      account: 0,
+      writing: 0,
+      sessions: 0,
+      customer: undefined,
+    });
+    expect(stripe.calls.map((call) => call.call)).toEqual([
+      "DELETE /v1/customers/cus_fixture",
+    ]);
+  } finally {
+    quiet.mockRestore();
+    await fixture.dispose();
+  }
+}, 30000);
+
+test("the finish job reaches a deletion that 16 older, always-failing operations stand ahead of, on its next turn", async () => {
+  const fixture = await deletionFixture();
+  const { local, send, stripe } = fixture;
+  const quiet = spyOn(console, "error").mockImplementation(() => {});
+  try {
+    const operation = operationIn(await (await send("/account/delete")).text());
+    stripe.down = true;
+    expect(
+      (
+        await send("/account/delete", {
+          operation,
+          confirm: "delete my account",
+        })
+      ).status,
+    ).toBe(503);
+    fixture.jar.clear();
+    stripe.down = false;
+    await local.db.query(
+      sql`UPDATE milton_app.lifecycle SET created_at=now()-interval '11 minutes'`,
+    );
+    // 16 older operations that can never finish: their native record is gone.
+    for (let n = 0; n < 16; n++)
+      await local.db.query(
+        sql`INSERT INTO milton_app.lifecycle(operation_id,issuer,subject,incarnation,user_id,kind,client_id,requester_hash,progress,created_at) VALUES(${crypto.randomUUID()}::uuid,${issuer},${`gone-${n}`},'f:1',${`m_gone_${n}`},'disconnect','https://assistant.example/client',${"b".repeat(64)},'refused',now()-interval '1 hour')`,
+      );
+    // Turn 17 starts at the oldest (17 * 16 is a multiple of the 17 waiting):
+    // the 16 fill the run and the deletion gets no attempt.
+    expect(
+      await finishStalled(local.config, { clock: () => 17 * TURN_MS }),
+    ).toEqual({
+      found: 16,
+      finished: 0,
+      failed: 16,
+      oldest_minutes: 60,
+      stalled: 0,
+    });
+    expect(await fixture.remains()).toMatchObject({ account: 1, writing: 1 });
+    // The next turn starts 16 further along, at the deletion, and finishes it.
+    expect(
+      await finishStalled(local.config, { clock: () => 18 * TURN_MS }),
+    ).toEqual({
+      found: 16,
+      finished: 1,
+      failed: 15,
+      oldest_minutes: 60,
+      stalled: 0,
+    });
+    expect(await fixture.remains()).toMatchObject({ account: 0, writing: 0 });
+  } finally {
+    quiet.mockRestore();
+    await fixture.dispose();
+  }
+}, 30000);
+
+test("the finish job exits 1, printing no summary, when it cannot start", async () => {
+  const lines: string[] = [];
+  const errors: string[] = [];
+  const quiet = spyOn(console, "error").mockImplementation((line) => {
+    errors.push(String(line));
+  });
+  try {
+    expect(await runFinish({}, (line) => lines.push(line))).toBe(1);
+  } finally {
+    quiet.mockRestore();
+  }
+  expect(lines).toEqual([]);
+  expect(errors.map((line) => JSON.parse(line))).toEqual([
+    {
+      event: "unexpected_error",
+      where: "lifecycle_finish",
+      reason: "configuration",
+      class: "StoreError",
+      code: "configuration",
+    },
+  ]);
+});
+
+test("disconnect ends only a listed connection: another one is refused and starts nothing; a failed start leaves nothing; an interrupted one is offered for retry, says Milton keeps retrying, and finishes", async () => {
   const fixture = await accountFixture();
   const { local, send } = fixture;
   const quiet = spyOn(console, "error").mockImplementation(() => {});
@@ -522,8 +739,9 @@ test("disconnect ends only a listed connection: another one is refused and start
     const unchanged = await listing();
     expect(unchanged).toContain('name="connection" value="listed-ref"');
     expect(unchanged).not.toContain("Disconnect cleanup is incomplete");
-    // When native begin_operation fails, the answer is a retry page for the
-    // same operation, and the request stays listed for retry.
+    // When native begin_operation fails, nothing is recorded: the answer is an
+    // error page, the AI stays listed with no retry, and disconnecting it
+    // again starts afresh.
     await local.db.query(
       sql`UPDATE milton_guard.fixture_authority SET fail='begin_operation'`,
     );
@@ -532,22 +750,49 @@ test("disconnect ends only a listed connection: another one is refused and start
       operation,
     });
     expect(failed.status).toBe(503);
-    const failedPage = await failed.text();
-    expect(failedPage).toContain("Finish disconnecting");
-    expect(failedPage).toContain(
-      "Retry to finish disconnecting <bdi>assistant.example</bdi>.",
-    );
-    expect(operationIn(failedPage)).toBe(operation);
+    expect(await failed.text()).not.toContain("Finish disconnecting");
+    expect(
+      await local.db.query(sql`SELECT 1 FROM milton_app.lifecycle`),
+    ).toEqual([]);
     await local.db.query(
       sql`UPDATE milton_guard.fixture_authority SET fail=NULL`,
     );
-    const pending = await listing();
-    expect(pending).toContain(
-      "Retry to finish disconnecting <bdi>assistant.example</bdi>.",
+    const relisted = await listing();
+    expect(relisted).toContain('name="connection" value="listed-ref"');
+    expect(relisted).not.toContain("Disconnect cleanup is incomplete");
+    // When native cleanup fails after the refusal, the retry page for the same
+    // operation says Milton keeps retrying, and the request stays listed.
+    await local.db.query(
+      sql`UPDATE milton_guard.fixture_authority SET fail='cleanup_operation'`,
     );
+    const interrupted = await send("/assistants/disconnect", {
+      connection: "listed-ref",
+      operation: operationIn(relisted),
+    });
+    expect(interrupted.status).toBe(503);
+    const interruptedPage = await interrupted.text();
+    const retryLine =
+      "Retry to finish disconnecting <bdi>assistant.example</bdi>, or close this page: Milton keeps retrying on its own until it is done.";
+    expect(interruptedPage).toContain("Finish disconnecting");
+    expect(interruptedPage).toContain(retryLine);
+    expect(operationIn(interruptedPage)).toBe(operationIn(relisted));
+    await local.db.query(
+      sql`UPDATE milton_guard.fixture_authority SET fail=NULL`,
+    );
+    expect(await listing()).toContain(retryLine);
+    // A row still pending from before starts were one transaction promises no
+    // retry, and the retry still continues it.
+    await local.db.query(
+      sql`UPDATE milton_app.lifecycle SET progress='pending'`,
+    );
+    const legacy = await listing();
+    expect(legacy).toContain(
+      "Retry to finish disconnecting <bdi>assistant.example</bdi>.</p>",
+    );
+    expect(legacy).not.toContain("keeps retrying");
     // The retry form carries only the operation.
     const retry = await send("/assistants/disconnect", {
-      operation: operationIn(failedPage),
+      operation: operationIn(interruptedPage),
     });
     expect(retry.status).toBe(303);
     expect(retry.headers.get("Location")).toBe(appOrigin + "/assistants");

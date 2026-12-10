@@ -31,6 +31,8 @@ const cloud = await Bun.build({
     new URL("../src/cloud-run.ts", import.meta.url).pathname,
     // The daily end-to-end check, run as the Cloud Run job milton-e2e-daily.
     new URL("./e2e.ts", import.meta.url).pathname,
+    // Finishing stalled deletions and disconnects, the Cloud Run job milton-finish.
+    new URL("./finish.ts", import.meta.url).pathname,
   ],
   outdir: new URL("../dist/", import.meta.url).pathname,
   naming: "[name].js",
@@ -45,4 +47,4 @@ const cloud = await Bun.build({
 });
 if (!cloud.success)
   throw new Error("Bundling the Cloud Run entrypoint failed.");
-console.log("Bundled app/MCP and end-to-end check entrypoints.");
+console.log("Bundled app/MCP, end-to-end check and finish job entrypoints.");

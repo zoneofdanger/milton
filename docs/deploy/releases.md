@@ -32,11 +32,12 @@ release's record to [history](../history.md).
 
 Do not delete validation or production resources as part of an ordinary release.
 
-## Server image: app, MCP, admission and the daily check
+## Server image: app, MCP, admission and the jobs
 
 One image runs `milton-app`, `milton-mcp` and `milton-admit` (`MILTON_SERVICE` picks the
-role) and carries `server/dist/e2e.js` for `milton-e2e-daily`. Each image includes the app,
-MCP and admit roles and the browser assets.
+role) and carries `server/dist/e2e.js` for `milton-e2e-daily` and `server/dist/finish.js`
+for `milton-finish`. Each image includes the app, MCP and admit roles and the browser
+assets.
 
 1. Build `server/Dockerfile` from the repository root for Linux amd64, push the image to
    `us-east4-docker.pkg.dev/milton-510506/milton/runtime` and record its digest. Verify the
@@ -57,6 +58,35 @@ MCP and admit roles and the browser assets.
    `gcloud run jobs update milton-e2e-daily --image=…@sha256:<digest>` (see
    [e2e](e2e.md#across-a-release)). A check on one image can fail against the other image's
    MCP, and the job pins its own image, so a service release or rollback does not move it.
+5. **The finish job after the services:** `gcloud run jobs update milton-finish
+--image=…@sha256:<digest>`, checked with `gcloud run jobs describe`, then one manual run
+   (`gcloud run jobs execute milton-finish --project=milton-510506 --region=us-east4 --wait`)
+   that exits 0 with its `lifecycle_finish` line. It pins its own image too; the release
+   gate watches its failed runs. When a release mints a new `milton-admit-env` or
+   `milton-admit-key` version, set it on the job in the same step
+   ([cloud](cloud.md#finish-job-milton-finish)).
+
+### First release of the finish job
+
+The release that brings `milton-finish` (spec:
+[deletion finishes](../research/deletion-finishes-spec-2026-12-09.md)), once, with Peter's
+word, in this order:
+
+1. **Read the `pending` rows** (read-only, owner connection), before the new code serves:
+   `SELECT kind, count(*) FROM milton_app.lifecycle WHERE progress='pending' GROUP BY kind;`
+   The expected answer is none. Any found are named to Peter, never changed: the job does
+   not continue them, and a deletion stuck there blocks that identity's next deletion.
+2. **The server release, steps 1 to 4 above only** (admission, app and MCP, the daily
+   check). Step 5 updates a job that does not exist yet, so skip it this once. Then
+   **create the job and its trigger** as [cloud](cloud.md#finish-job-milton-finish) lists
+   (the trigger created paused, then resumed), and run the job once by hand: it must
+   exit 0 with its `lifecycle_finish` line.
+3. **Only then apply the alerts** (`bun server/scripts/monitoring.ts`, then `--apply`,
+   [alerts](alerts.md)): the `milton-finish-stalled` metric, the `milton-finish` policy and
+   the gate's job filter. A missed-run condition needs one data point first.
+
+Afterwards record the job, its image and its secret versions in [serving](serving.md) and
+the release in [history](../history.md).
 
 ## When MCP's tools change
 
@@ -148,6 +178,8 @@ in production without it.
    auth (`/api/auth/ok`), app home 200, MCP 401 unauthenticated, the forms probe, one manual
    `milton-e2e-daily` run passing
    (`gcloud run jobs execute milton-e2e-daily --project=milton-510506 --region=us-east4 --wait`),
+   one manual `milton-finish` run exiting 0 on the new image
+   ([above](#server-image-app-mcp-admission-and-the-jobs)),
    admit 403 without a token
    (`curl -s -o /dev/null -w '%{http_code}\n' -X POST https://milton-admit-419545871671.us-east4.run.app/internal/auth/admit`),
    and, after an auth release, UserInfo 401 on a junk token, `/login`, `/signup` and
@@ -203,6 +235,9 @@ gcloud run revisions list --service=milton-app --project=milton-510506 --region=
 - Roll `milton-e2e-daily` back after app and MCP (it pins its own image), under the same
   conditions as forward: no active or pending execution, no manual start, the switch done
   before the next scheduled run, then one manual execution.
+- Roll `milton-finish` back with app and admission (it pins its own image), then one manual
+  run exiting 0. A rollback below its first release deletes nothing: pause its trigger
+  instead, since an older image has no `server/dist/finish.js`.
 - Roll the auth service and both auth jobs back together (the mail note above).
 - If a revision is no longer available, restore its saved service manifest with its pinned
   image and matching secret versions using the release procedure above.

@@ -4,6 +4,7 @@ description: What the person controls and how long Milton keeps it: forgetting, 
 type: behaviour
 covers:
   - server/src/auth-lifecycle.ts
+  - server/scripts/finish.ts
   - docs/deletion-inventory.txt
   - server/src/store/save.ts
   - server/src/store/tps.ts
@@ -57,12 +58,16 @@ covers:
 - Disconnect ends every approval the account holds for that AI client, on every machine
   (an AI can hold up to 10, [accounts](accounts.md#the-auth-service)), and the Connected
   AIs page offers one Disconnect per client.
-- The app persists a lifecycle UUID, the original account, subject, incarnation and
-  client, and the requester association before the first native or remote attempt;
-  retries never select current or recreated targets.
-- Disconnect commits native original-binding refusal before bounded cleanup; a failed or
-  unfinished step answers 503 with a retry page re-posting the same operation, as
-  deletion does. Reconnecting creates a new binding and never revives an old token.
+- Starting a disconnect is one transaction: it locks the account, records a lifecycle
+  UUID with the original account, subject, incarnation, client and requester
+  association, commits native original-binding refusal, and moves the row to `refused`.
+  A start that fails leaves nothing behind and answers 503; the AI stays listed and the
+  person can simply disconnect it again. Retries never select current or recreated
+  targets.
+- Bounded cleanup follows the refusal; a failed or unfinished step answers 503 with a
+  retry page re-posting the same operation, as deletion does, and the
+  [finish job](#finishing-what-stalled) continues it if nobody retries. Reconnecting
+  creates a new binding and never revives an old token.
 
 ## Account deletion
 
@@ -73,11 +78,16 @@ covers:
   keeps the deletion disclosures and replaces the confirmation form with a "Sign in
   again" link (`/login?fresh=1&next=/account/delete`), while `POST /account/delete`
   still enforces freshness authoritatively.
-- Deletion saves the current verified-identity fingerprints as it starts, then commits
-  refusal, then Stripe cancellation, then writing erasure (which records no identity of
-  its own), and finally bounded native cleanup. An unknown inventory or cascade shape
-  leaves a retryable incomplete operation, and an incomplete operation is never
-  presented as deleted.
+- Starting a deletion is one transaction: it locks the account, saves the current
+  verified-identity fingerprints, records the operation, commits native refusal and
+  moves the row to `refused`, so a start that fails leaves nothing behind (no row, no
+  refusal, a working session) and the person can start again. When the identity already
+  has a deletion recorded, it refuses before native refusal. The account lock comes
+  before native refusal's user lock, and no path takes the two in the other order.
+- Then come Stripe cancellation, writing erasure (which records no identity of its own)
+  and finally bounded native cleanup, each committed on its own and safe to repeat. An
+  unknown inventory or cascade shape leaves a retryable incomplete operation, and an
+  incomplete operation is never presented as deleted.
 - Writing and original-incarnation app credentials are never erased before Stripe
   cancellation succeeds. Without billing configured, deleting an account with a stored
   Stripe customer stops at the Stripe step and stays retryable.
@@ -88,7 +98,7 @@ covers:
   the refusal ([accounts](accounts.md#admission)).
 - A save's receipt outlives forgetting, so it holds only the changes' state and count,
   never a change's text or a request ([saves](saves.md#receipts)).
-- Native refusal and the progress billing reads commit in one transaction. Once they do,
+- Native refusal and the progress billing reads commit in the start's one transaction. Once they do,
   nothing links a Stripe customer to the account (the link reads the deletion while
   holding the billing row). A customer Stripe made for a refused link is deleted at
   Stripe straight away, best effort (a failure is only logged), unless the row already
@@ -106,6 +116,42 @@ covers:
   credential without its binding. Every code, token, session or consent that named a
   missing binding is refused (each gate looks the binding up strictly), and the deletion
   record keeps `bind_flow` from making a new one.
+
+## Finishing what stalled
+
+A deletion or disconnect is found again only through the session that started it, whose
+cookie lasts at most an hour, and once a deletion is past `pending` its identity cannot sign
+in. So the Cloud Run job `milton-finish` (`server/scripts/finish.ts`, every 15 minutes,
+[cloud](deploy/cloud.md#finish-job-milton-finish)) finishes what a person left
+(spec: [deletion finishes](research/deletion-finishes-spec-2026-12-09.md)):
+
+- Each run reads this issuer's operations, deletions and disconnects alike, at `refused`,
+  `stripe-ended` or `writing-erased` that began more than 10 minutes ago (clear of a
+  request still at work), at most 16, and advances each with the same step code a
+  person's retry runs, starting none after 240 s. It selects by progress, never by
+  account, and every step stays pinned to the row's own identity and incarnation.
+- Runs take turns. The operations are ordered oldest first, and each quarter-hour's run
+  starts 16 further along, wrapping round. So when more than 16 wait, each gets a run
+  however many ahead of it keep failing; with 16 or fewer, every run tries them all.
+  `oldest_minutes` is the age of the oldest one waiting, whichever the run took.
+- A person's retry and the job cannot both act on one step: the Stripe and erase steps
+  lock the operation's row and recheck its progress, and native cleanup serialises in
+  `milton_guard.cleanup_operation`, so Stripe's customer is deleted once.
+- An operation counts as finished only when it then reads `complete`; one call cleans a
+  bounded number of native rows, and the next run continues the rest.
+- It runs as the admission service's identity with its payload (the app's database login
+  and Stripe's key), which already hold every grant the steps use.
+- It logs one line per run, with no identity in it:
+  `{"message":"lifecycle_finish","found":n,"finished":n,"failed":n,"oldest_minutes":m}`
+  (`failed` counts steps that threw, each also logged by class and code), and after the
+  run, when any operation that began more than 24 hours ago is still incomplete,
+  `{"severity":"ERROR","message":"lifecycle_stalled","count":n}`, which pages
+  ([alerts](deploy/alerts.md)). It exits 0 when single operations fail (a Stripe outage
+  fails them for a while) and 1 when it cannot start or cannot read the operations.
+- The retry pages say the person can leave: "Retry to finish, or close this page: Milton
+  keeps retrying on its own until it is done." A row still at `pending`, written before
+  starting became one transaction (2026-12-09), keeps the old wording, since the job does
+  not continue it; the code that advances one stays.
 
 ## AI registrations
 

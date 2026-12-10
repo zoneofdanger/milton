@@ -154,7 +154,10 @@ What each change does to memos and their tweaks is in [memos](memos.md) and
   device: "Read and write" or "Read only" when it has one approval, otherwise each
   access with its count of approvals, such as "Read and write on 2 devices · Read only
   on 1 device". Each row has one Disconnect, which ends all of that client's approvals.
-  It also lists original incomplete disconnects; a full native page (64 approvals) says
-  the listing is incomplete. Disconnecting is in [deletion](deletion.md).
+  It also lists original incomplete disconnects, each with a Retry that says Milton keeps
+  retrying on its own until it is done (a row from before 2026-12-09 still at `pending`
+  says only to retry); a full native page (64 approvals) says the listing is incomplete.
+  Disconnecting is in [deletion](deletion.md), and the job that finishes a stalled one in
+  [deletion](deletion.md#finishing-what-stalled).
 - It also lists connection keys and, when the sign-in is fresh, the key form
   ([accounts](accounts.md#connection-keys)).

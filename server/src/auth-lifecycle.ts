@@ -1,11 +1,12 @@
 import { sql } from "drizzle-orm";
 import { z } from "zod";
-import type { RuntimeConfig } from "./config";
+import type { RuntimeConfig, StripeApiConfig } from "./config";
 import {
   database,
   lockActiveAccount,
   lookupIdentityAccount,
   StoreError,
+  type StoreBindings,
 } from "./store";
 import type { StoreDatabase, StoreSession } from "./store/database";
 import type { PageContext, SessionUser } from "./auth-session";
@@ -233,12 +234,26 @@ async function startOperation(
         403,
       );
     const metadata = proof?.data;
+    // One transaction: the row commits only at `refused`, with native refusal
+    // and the eligibility it saved, so a failed start leaves nothing behind and
+    // every row the finish job reads is one it can continue. The account lock
+    // comes before begin_operation's native user lock; no path takes them in
+    // the other order.
     await database(config).transaction(async (tx) => {
       if (!(await lockActiveAccount(tx, config.issuer, user.id, userId)))
         throw invalid();
       if (metadata) await saveEligibility(tx, config, userId, metadata);
+      const inserted = await tx.query(
+        sql`INSERT INTO milton_app.lifecycle(operation_id,issuer,subject,incarnation,user_id,client_id,kind,requester_hash) VALUES(${id}::uuid,${config.issuer},${user.id},${user.incarnation},${userId},${client},${kind},${hash(token)}) ON CONFLICT DO NOTHING RETURNING operation_id`,
+      );
+      // Another deletion recorded for this identity, or this operation already
+      // started: begin nothing; the read below takes only this session's own.
+      if (!inserted.length) return;
       await tx.query(
-        sql`INSERT INTO milton_app.lifecycle(operation_id,issuer,subject,incarnation,user_id,client_id,kind,requester_hash) VALUES(${id}::uuid,${config.issuer},${user.id},${user.incarnation},${userId},${client},${kind},${hash(token)}) ON CONFLICT DO NOTHING`,
+        sql`SELECT milton_guard.begin_operation(${id},${user.id},${user.incarnation},${kind === "disconnect" ? client : null},${kind})`,
+      );
+      await tx.query(
+        sql`UPDATE milton_app.lifecycle SET progress='refused' WHERE operation_id=${id}::uuid AND progress='pending'`,
       );
     });
     const operation = await findOperation(config, token, id, kind);
@@ -259,11 +274,17 @@ async function startOperation(
     throw unavailable();
   }
 }
+/** What advancing an operation reads: the database and Stripe's API key. The
+ * app's settings and the admission settings the finish job runs with both fit. */
+export type AdvanceConfig = StoreBindings & { billing?: StripeApiConfig };
 /** Every phase commits independently. A lost response cannot erase the original
- * association or rewind Stripe/writing progress; native retries keep one UUID. */
-async function advanceOperation(
-  config: RuntimeConfig,
-  original: Operation,
+ * association or rewind Stripe/writing progress; native retries keep one UUID.
+ * A person's retry and the finish job (scripts/finish.ts) can both call it on
+ * one operation: the Stripe and erase phases lock the row and recheck its
+ * progress, and native cleanup serialises in cleanup_operation. */
+export async function advanceOperation(
+  config: AdvanceConfig,
+  original: Pick<Operation, "operation_id" | "requester_hash">,
   onProgress?: (op: Operation) => void,
 ) {
   const read = async () =>
@@ -281,6 +302,7 @@ async function advanceOperation(
   let op = note(await read());
   if (op.progress === "complete") return op;
   if (op.progress === "pending") {
+    // Only a row written before starts became one transaction (2026-12-09).
     // One transaction: billing reads a deletion as begun from this progress, so
     // native refusal never commits while it still reads pending. A retry of a
     // refusal that did commit returns the original operation.

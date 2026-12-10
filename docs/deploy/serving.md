@@ -10,23 +10,30 @@ covers:
 
 Rewritten in place by the session running each release, never appended to; the
 release's record goes in [history](../history.md). How to release and roll back:
-[releases](releases.md). As of 2026-12-10 02:33Z (after #274, #275 and #276, the
-pre-launch audit fixes: the server on `milton-*-audit-49f5fef`, auth on
-`milton-auth-renewal-49f5fef`, and the auth host's rule live in the load balancer's HTTP
-redirect map).
+[releases](releases.md). As of 2026-12-10 03:24Z (after #278: starting a deletion or
+disconnect is one transaction, and the new job `milton-finish` finishes the ones that
+stall, on `milton-*-finish-7e6d7b3`; auth stays on `milton-auth-renewal-49f5fef`).
 
 ## Services
 
-- **App, MCP, admission, daily check:** `milton-app-audit-49f5fef`,
-  `milton-mcp-audit-49f5fef`, `milton-admit-00034-zs8` and job `milton-e2e-daily`, all on
+- **App, MCP, admission, daily check, finish job:** `milton-app-finish-7e6d7b3`,
+  `milton-mcp-finish-7e6d7b3`, `milton-admit-00035-gfr` and jobs `milton-e2e-daily` and
+  `milton-finish`, all on image
+  `sha256:76b495ce4ed338df5c0345f2490c139f6782e393b81c72a6474319710891b061` (main at
+  `7e6d7b3e`, tagged `runtime:server-finish-7e6d7b3`: #278 starts a deletion or disconnect
+  in one transaction, adds `server/dist/finish.js` for `milton-finish`, and tells a person
+  on a retry page that Milton keeps retrying; no schema step and no MCP tool, argument or
+  receipt change; amd64 manifest, which Cloud Run shows, `sha256:d246aaad…`; Node
+  v26.14.0). **Rollback:** code only, app and MCP to `milton-app-audit-49f5fef` and
+  `milton-mcp-audit-49f5fef`, admit to `milton-admit-00034-zs8` and `milton-e2e-daily` to
   image `sha256:384aeb2340c1a15dbb655226c142d3e4b93334d8c3ce1514ed8b45fcb35e7271` (main at
-  `49f5feff`, tagged `runtime:server-audit-49f5fef`: #274 refuses a batched `create_memo`
-  on a read-only connection with the scope refusal, gives a reason for a blank final and
-  for a one-line field that is not one line, shows the billing item on a memo's page and
-  reads only `keep_memos` on the memo settings pages; #275 makes the daily check's cookie
-  jar refuse what a browser would; no schema step and no MCP tool, argument or receipt
-  change; amd64 manifest, which Cloud Run shows, `sha256:9d98c18d…`; Node v26.14.0).
-  **Rollback:** code only, app and MCP to `milton-app-openai-97d0128` and
+  `49f5feff`, #274 and #275), with no schema step. That image has no
+  `server/dist/finish.js`, so `milton-finish` is not rolled back with it: pause its
+  trigger (`gcloud scheduler jobs pause milton-finish`) and expect its missed-run page
+  after 45 minutes ([releases](releases.md#rollback)). It brings back a start in two
+  transactions, so a start that fails between them leaves a `pending` row that blocks
+  that identity's next deletion, and nothing finishes a stalled operation while the
+  trigger is paused. Below that, app and MCP to `milton-app-openai-97d0128` and
   `milton-mcp-openai-97d0128`, admit to `milton-admit-00033-skf` and the job to image
   `sha256:5b2e45e3e1a0701efddf7da4fcf4f695e8c72133222a4aa160a882e3cfb8e57d` (main at
   `97d0128f`, #261 and #262), with no schema step. It brings back #274's four bugs: a
@@ -179,9 +186,12 @@ redirect map).
   `milton-mcp-key` 2 and auth `milton-auth-env` 3 / `milton-auth-key` 1 (`milton-auth-env`
   version 2 preserved for Turnstile-off rollback; app and MCP still mount a volume for env
   version 3 beside 4). Admission `milton-admit-env` 2 / `milton-admit-key` 2
-  (admit.service.json); `milton-e2e-daily` `milton-e2e-account` 1; `milton-auth-maint`
+  (admit.service.json), and `milton-finish` reads the same two at the same versions, as
+  `milton-admit@`; `milton-e2e-daily` `milton-e2e-account` 1; `milton-auth-maint`
   `milton-auth-owner-url` 1.
-- **Schedules and settings:** `milton-e2e-daily` at `7 2,14 * * *` UTC; `milton-auth-maint`
+- **Schedules and settings:** `milton-e2e-daily` at `7 2,14 * * *` UTC; `milton-finish` at
+  `5,20,35,50 * * * *` UTC since 2026-12-10 (one task, no retries, 300 s);
+  `milton-auth-maint`
   task timeout 600 s since 2026-12-05 ([cloud](cloud.md)); Turnstile **on**
   (`auth.meetmilton.com`, managed widget, sitekey `0x4AAAAAAGmsO0HoM70p2OwY`); every
   service keeps one warm instance.
@@ -292,6 +302,11 @@ redirect map).
   2026-12-09, the other two in tests only).
 - A client metadata document offering only `private_key_jwt` refused at authorize in
   production (#267; no known client publishes one; the integration suite covers it).
+- #278 doing real work: `milton-finish` has only found 0 operations (none has stalled
+  since it began); a deletion or disconnect that stalls and is finished by the job, the
+  `lifecycle_stalled` line and its page, a start that fails and leaves no row, and the
+  new retry wording have been seen in tests only. No account was deleted in production
+  to try them.
 - #276 in a browser: a sign-in still good on its eighth day, after a use on a later day
   (the integration suite backdates a session; production has not waited); an expired
   session's sign-out page; and the restart page from a real client's unreturnable

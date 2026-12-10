@@ -12,6 +12,9 @@ export type MemoViewChrome = {
   email?: string;
   /** Stripe is configured. */
   billing?: boolean;
+  /** The account menu's billing item on pages that do not read the trial
+   * status themselves (one memo, its not-found page). */
+  menuBilling?: BillingItem;
   /** Fixed values for tests; a request otherwise uses today (UTC) and a
    * random comment. */
   now?: () => Date;
@@ -311,7 +314,7 @@ function sheet({ view, email, date, comment, csrf, notices }: SheetView) {
 
 const chrome = (
   ctx: MemoViewChrome,
-  billing?: BillingItem,
+  billing = ctx.menuBilling,
   here?: "report",
 ) => ({
   account: { csrf: ctx.csrf, email: ctx.email, here, billing },

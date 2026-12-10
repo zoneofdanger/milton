@@ -223,9 +223,10 @@ covers:
 
 ## In the app
 
-- With billing configured, the account menu on every signed-in page offers Add a card in
-  a trial, Subscribe when expired, and Manage billing when paid; early access shows
-  nothing. If the status read fails, the page still renders, with no billing item.
+- With billing configured, the account menu on every signed-in page (a memo's page and
+  its not-found page included) offers Add a card in a trial, Subscribe when expired, and
+  Manage billing when paid; early access shows nothing. If the status read fails, the
+  page still renders, with no billing item.
 - A note above the TPS page shows only in a trial's last 7 days or when expired, with the
   same button; it shows nothing when paid or earlier in a trial.
 - Without billing configured there are no buttons.

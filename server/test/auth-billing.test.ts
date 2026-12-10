@@ -5,7 +5,7 @@ import {
   lookupIdentityAccount,
   StoreError,
 } from "../src/store";
-import { memoSave } from "./store-fixtures";
+import { fixtureStore, memoSave } from "./store-fixtures";
 import {
   accountFixture,
   appFor,
@@ -291,6 +291,16 @@ test("the account menu offers the way to pay on every signed-in page, and the no
   };
   const quiet = spyOn(console, "error").mockImplementation(() => {});
   try {
+    // A memo of the account's own, so its page is a signed-in page too.
+    const { userId } = await lookupIdentityAccount(local.env, {
+      provider: issuer,
+      subject: "account",
+    });
+    const saved = await fixtureStore(local.db, userId).saveMemo(memoSave());
+    const memoPages = [
+      `/tps/memo/${saved.memo!.memo_id}`,
+      `/tps/memo/${crypto.randomUUID()}`,
+    ];
     // Early access: nothing anywhere, even with billing on.
     expect(await read()).toMatchObject({ menu: undefined, note: null });
     await local.db.query(sql`UPDATE store_config SET trials_enabled=true`);
@@ -299,7 +309,13 @@ test("the account menu offers the way to pay on every signed-in page, and the no
     );
     // Every signed-in page carries the menu item, with its own CSRF field.
     await set("trialing");
-    for (const path of ["/", "/tps-report", "/assistants", "/account/delete"])
+    for (const path of [
+      "/",
+      "/tps-report",
+      "/assistants",
+      "/account/delete",
+      ...memoPages,
+    ])
       expect([path, await read(path)]).toEqual([
         path,
         { menu: ["checkout", "Add a card"], csrf: true, note: null },
@@ -332,19 +348,23 @@ test("the account menu offers the way to pay on every signed-in page, and the no
     expect((await read()).menu).toEqual(["checkout", "Subscribe"]);
     for (const status of ["active", "past_due"]) {
       await set(status);
-      expect(await read()).toEqual({
-        menu: ["portal", "Manage billing"],
-        csrf: true,
-        note: null,
-      });
+      for (const path of ["/", ...memoPages])
+        expect([path, await read(path)]).toEqual([
+          path,
+          { menu: ["portal", "Manage billing"], csrf: true, note: null },
+        ]);
     }
     // A failed status read costs the item, never the page.
     await local.db.query(
       sql`ALTER TABLE trial_accounts RENAME COLUMN current_period_start TO hidden_clock`,
     );
-    for (const path of ["/", "/assistants", "/account/delete"]) {
+    for (const path of ["/", "/assistants", "/account/delete", ...memoPages]) {
       const response = await send(path);
-      expect([path, response.status]).toEqual([path, 200]);
+      // The second memo page is the not-found one, a 404 either way.
+      expect([path, response.status]).toEqual([
+        path,
+        path === memoPages[1] ? 404 : 200,
+      ]);
       expect(await response.text()).not.toContain('action="/billing');
     }
     await local.db.query(

@@ -1,3 +1,6 @@
+// The stage runner both integration suites share (server/scripts/auth-integration.ts
+// and apps/auth/scripts/integration.ts). Test-only: neither image's build context
+// names scripts/, so it never ships.
 import assert from "node:assert/strict";
 
 export interface IntegrationStage<Ctx> {

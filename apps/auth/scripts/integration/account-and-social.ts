@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { createEmailVerificationToken } from "better-auth/api";
 import { AUTH_ORIGIN, ISSUER } from "../../src/config.ts";
 import { TEST_PEER, type AuthIntegrationContext } from "./context.ts";
-import type { IntegrationStage } from "./runner.ts";
+import type { IntegrationStage } from "../../../../scripts/integration-runner.mts";
 
 export const accountAndSocialStages: readonly IntegrationStage<AuthIntegrationContext>[] =
   [

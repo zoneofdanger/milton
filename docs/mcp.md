@@ -82,7 +82,8 @@ call itself and the text AIs are served.
   stale-positive fallback. A bad binding refuses before scope, and scope before the
   account.
 - Every call requires `milton:read`; `create_memo` also requires `milton:write`,
-  including direct calls. Read grants list one tool; write grants list two.
+  including direct calls and a call anywhere in a JSON-RPC batch, which refuses the
+  whole batch before any call runs. Read grants list one tool; write grants list two.
 - A missing or bad token gets a 401 whose `WWW-Authenticate` carries the sign-in
   metadata (`resource_metadata`) and `scope="milton:read milton:write"`, the set and
   order `scopes_supported` lists, so a client that follows the challenge asks for what
@@ -126,8 +127,8 @@ How a person creates and revokes keys is in [accounts](accounts.md).
 - At most 8 key lookups run at once in a process; beyond that, a quick 503 with
   `Retry-After: 1`.
 - These limits are per instance, and MCP runs at most 3 instances.
-- A read key lists one tool and is refused `create_memo` (403); a read-and-write key
-  lists two. Key saves are attributed to the key's id.
+- A read key lists one tool and is refused `create_memo` (403), alone or in a batch; a
+  read-and-write key lists two. Key saves are attributed to the key's id.
 - Keys pass the same trial and billing gates as OAuth calls.
 - A key's last use is recorded at most once a minute; failing to record it never fails
   the call.
@@ -257,7 +258,11 @@ a reconnect.
   exist, so the person checks their TPS page and TPS.md before a save with a new
   request_id). `tool_replaced` rereads with `get_report`.
 - The SDK's plain-text argument refusals become such bodies, `invalid_arguments` with
-  the SDK's text as `message`.
+  the SDK's text as `message`. That text names each field and why, never only "Invalid
+  input": a blank memo's words say they "must not be empty or only whitespace", and a
+  one-line field ([memos](memos.md#bounds)) that is empty, too long, not well-formed
+  text or holds a line break, tab or other control character says it must be one line
+  of at most its limit.
 - Memo codes get their own steps: `request_too_large` resaves the memo without
   `started_from`, with `first_draft_missing` in place of a sent `first_draft`; `memos_off` stops saving drafts, saving only writing
   the person asks to remember; `invalid_kind` and `invalid_memo` reread for a valid id.

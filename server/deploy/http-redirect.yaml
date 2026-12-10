@@ -9,10 +9,19 @@ hostRules:
   - hosts:
       - app.meetmilton.com
     pathMatcher: browser-app
+  - hosts:
+      - auth.meetmilton.com
+    pathMatcher: auth
 pathMatchers:
   - name: browser-app
     defaultUrlRedirect:
       hostRedirect: app.meetmilton.com
+      httpsRedirect: true
+      redirectResponseCode: PERMANENT_REDIRECT
+      stripQuery: false
+  - name: auth
+    defaultUrlRedirect:
+      hostRedirect: auth.meetmilton.com
       httpsRedirect: true
       redirectResponseCode: PERMANENT_REDIRECT
       stripQuery: false

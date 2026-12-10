@@ -56,22 +56,47 @@ function jsonRedirect(response: Response, body: string) {
   return undefined;
 }
 
+/** A cookie's default path (RFC 6265 5.1.4): the request path up to its last
+ * slash, or "/". */
+const defaultPath = (path: string) =>
+  path.lastIndexOf("/") > 0 ? path.slice(0, path.lastIndexOf("/")) : "/";
+/** Whether a request path is under a cookie's path (RFC 6265 5.1.4). */
+const underPath = (path: string, cookiePath: string) =>
+  path === cookiePath ||
+  (path.startsWith(cookiePath) &&
+    (cookiePath.endsWith("/") || path[cookiePath.length] === "/"));
+/** `expires` is epoch milliseconds; a session cookie has none. */
+type Cookie = { name: string; value: string; path: string; expires?: number };
+
 /** A cookie jar per host and manual redirects, as a browser keeps host-only
- * Secure cookies. Only the given origins are ever requested. */
+ * Secure cookies: a cookie goes only to paths under its Path, and a `__Host-`
+ * or `__Secure-` cookie a browser would reject (`__Secure-` without Secure;
+ * `__Host-` without Secure, with a Path other than `/` or with a Domain that
+ * is not empty) fails the request with `cookie_rejected`, since a browser
+ * would sign the person out. A cookie past its Max-Age, or its Expires when
+ * it has no Max-Age, is dropped and never sent. Only the given origins are
+ * ever requested. */
 export function browser(origins: Origins, fetcher: Fetch = fetch) {
   const allowed = new Set([origins.app, origins.auth]);
-  const jars = new Map<string, Map<string, string>>();
+  // Per host, keyed by name and path, as a browser keys them.
+  const jars = new Map<string, Map<string, Cookie>>();
   async function go(url: string, form?: Record<string, string>) {
     const u = new URL(url);
     if (!allowed.has(u.origin)) fail("unexpected_origin");
-    const jar = jars.get(u.host) ?? new Map<string, string>();
+    const jar = jars.get(u.host) ?? new Map<string, Cookie>();
     jars.set(u.host, jar);
     const headers = new Headers({
       Accept: "text/html",
       "Sec-Fetch-Mode": "navigate",
     });
-    if (jar.size)
-      headers.set("Cookie", [...jar].map(([k, v]) => `${k}=${v}`).join("; "));
+    for (const [key, c] of jar)
+      if (c.expires !== undefined && c.expires <= Date.now()) jar.delete(key);
+    // Longer paths first, as browsers order them.
+    const sent = [...jar.values()]
+      .filter((c) => underPath(u.pathname, c.path))
+      .sort((a, b) => b.path.length - a.path.length);
+    if (sent.length)
+      headers.set("Cookie", sent.map((c) => `${c.name}=${c.value}`).join("; "));
     if (form) {
       headers.set("Content-Type", "application/x-www-form-urlencoded");
       headers.set("Origin", u.origin);
@@ -85,13 +110,44 @@ export function browser(origins: Origins, fetcher: Fetch = fetch) {
       signal: AbortSignal.timeout(REQUEST_MS),
     });
     for (const cookie of response.headers.getSetCookie()) {
-      const pair = cookie.split(";")[0]!;
+      const [pair = "", ...rest] = cookie.split(";");
       const i = pair.indexOf("=");
       if (i < 1) continue;
-      const name = pair.slice(0, i),
-        value = pair.slice(i + 1);
-      if (/;\s*Max-Age=0/i.test(cookie) || value === "") jar.delete(name);
-      else jar.set(name, value);
+      const name = pair.slice(0, i).trim(),
+        value = pair.slice(i + 1).trim();
+      // The last of a repeated attribute wins, as in a browser.
+      const attributes = new Map(
+        rest.map((a) => {
+          const j = a.indexOf("=");
+          return j < 0
+            ? [a.trim().toLowerCase(), ""]
+            : [a.slice(0, j).trim().toLowerCase(), a.slice(j + 1).trim()];
+        }),
+      );
+      const path = attributes.get("path");
+      if (
+        (/^__(secure|host)-/i.test(name) && !attributes.has("secure")) ||
+        // An empty Domain is ignored, so the cookie stays host-only.
+        (/^__host-/i.test(name) && (path !== "/" || !!attributes.get("domain")))
+      )
+        fail("cookie_rejected");
+      // A well-formed Max-Age wins over Expires; neither is a session cookie.
+      const maxAge = attributes.get("max-age") ?? "";
+      const until = Date.parse(attributes.get("expires") ?? "");
+      const expires = /^-?\d+$/.test(maxAge)
+        ? Date.now() + Number(maxAge) * 1000
+        : Number.isNaN(until)
+          ? undefined
+          : until;
+      const stored: Cookie = {
+        name,
+        value,
+        path: path?.startsWith("/") ? path : defaultPath(u.pathname),
+        ...(expires === undefined ? {} : { expires }),
+      };
+      const key = `${name};${stored.path}`;
+      if (expires !== undefined && expires <= Date.now()) jar.delete(key);
+      else jar.set(key, stored);
     }
     return response;
   }

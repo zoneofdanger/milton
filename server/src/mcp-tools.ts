@@ -20,15 +20,19 @@ export const BIDI_MESSAGE = "holds a bidirectional control character";
 /** One line of at most `max` characters (docs/memos.md, "Bounds"): each run
  * of U+2028 and U+2029 becomes one space, then the value is trimmed and must
  * hold no control character and no BIDI_CONTROL. The input is hashed after
- * this. */
+ * this. Each refusal says why, after the field's path, in the SDK's text. */
 export const oneLine = (max: number) =>
   z
     .string()
     .overwrite(joinSeparators)
     .trim()
-    .min(1)
-    .max(max)
-    .refine((v) => v.isWellFormed() && !/[\p{Cc}]/u.test(v))
+    .min(1, {
+      message: `must not be empty: one line of at most ${max} characters`,
+    })
+    .max(max, { message: `must be one line of at most ${max} characters` })
+    .refine((v) => v.isWellFormed() && !/[\p{Cc}]/u.test(v), {
+      message: `must be one line of well-formed text, at most ${max} characters, with no line break, tab or other control character`,
+    })
     .refine((v) => !BIDI_CONTROL.test(v), { message: BIDI_MESSAGE });
 /** A memo or kind id: well formed, with no NUL, as a memo's words are. */
 const id = z
@@ -88,16 +92,20 @@ export function malformedIntent(intent: unknown) {
   return `get_report intent: ${[...broken].join("; ")}. Nothing was read.`;
 }
 
-/** A memo's words: up to the 256 KiB request cap, well formed, with no NUL. */
+/** A memo's words: up to the 256 KiB request cap, non-blank, well formed,
+ * with no NUL. */
 const words = z
   .string()
   .max(262144)
+  .refine((v) => v.trim().length > 0, {
+    message: "must not be empty or only whitespace",
+  })
   .refine(
-    (v) =>
-      v.trim().length > 0 &&
-      v.isWellFormed() &&
-      !v.includes("\0") &&
-      utf8Bytes(v) <= 262144,
+    (v) => v.isWellFormed() && !v.includes("\0") && utf8Bytes(v) <= 262144,
+    {
+      message:
+        "must be well-formed text of at most 256 KiB, with no NUL character",
+    },
   );
 export const memoContextInput = z
   .strictObject({

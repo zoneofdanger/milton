@@ -120,6 +120,8 @@ What each change does to memos and their tweaks is in [memos](memos.md) and
 - `/account/memos` holds the **Keep memos** switch, on by default ([memos](memos.md)).
 - "Delete all memos" asks on its own page (`/account/memos/delete`) and runs only with
   the confirming field ([deletion](deletion.md)).
+- Both pages read only the Keep memos switch, in one statement that also checks the
+  account is active, never the memos or scoreboard the TPS page reads.
 
 ## TPS.md
 

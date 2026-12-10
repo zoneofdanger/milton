@@ -49,7 +49,11 @@ sheet, report, AI) and plain text on security screens and anything an AI reads.
       ChatGPT's connection passed on a real mailbox: Turnstile, the verification email in
       35 seconds, the trial's start and Add a card. It lost the connection on the way:
       the verified person lands on a bare sign-in page, then on Account security, and has
-      to find "Continue connecting app" in ChatGPT. Still open: Google and GitHub sign-up,
+      to find "Continue connecting app" in ChatGPT. #272 and #271 closed that gap the
+      same day: a second email sign-up from ChatGPT on a real mailbox kept its request
+      through the check-your-email page, the verified page and sign-in on the starting
+      tab, and was connected about two minutes after it began
+      ([history](docs/history.md)). Still open: Google and GitHub sign-up,
       the trial's notices and end, claude.ai, interactive Codex, and cross-client evidence
       of what AIs save.
 

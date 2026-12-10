@@ -18,7 +18,7 @@ import {
 } from "../e2e-http";
 import { mintKey, provisionTestAccount } from "../test-account";
 import { ADMIT_ORIGIN, secret, type ServerIntegrationContext } from "./context";
-import type { IntegrationStage } from "./runner";
+import type { IntegrationStage } from "../../../scripts/integration-runner.mts";
 
 const SURFACE_NAMES = ["get_report", "download", "web"] as const;
 type Surface = (typeof SURFACE_NAMES)[number];

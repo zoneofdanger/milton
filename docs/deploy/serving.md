@@ -10,10 +10,10 @@ covers:
 
 Rewritten in place by the session running each release, never appended to; the
 release's record goes in [history](../history.md). How to release and roll back:
-[releases](releases.md). As of 2026-12-09 20:34Z (after #266 and #267, auth only: the
-consent screen says where Allow sends the code, and a document client that offers `none`
-connects as a public client, on `milton-auth-consent-6cce626`; the server stays on
-`milton-*-openai-97d0128`).
+[releases](releases.md). As of 2026-12-09 23:10Z (after #272, auth only: an email sign-up
+begun from an AI keeps its connection request, the verification button answers with a
+verified page, and a dead request gets its own page, on `milton-auth-signup-ff2ca27`; the
+server stays on `milton-*-openai-97d0128`).
 
 ## Services
 
@@ -95,13 +95,20 @@ connects as a public client, on `milton-auth-consent-6cce626`; the server stays 
   `sha256:370e09df97c17ed790da17ededef9a6563e6c1e6ca8d988e478f72ee04b19037` (#124). Below that, `milton-*-tweaks-bab745d`, `milton-admit-00015-cwp` and image
   `sha256:cbc0e41cd1aad421937dbb9d45a72ad7dbeefb725db6e866e8243973ead11d04` (#121). The
   degraded pre-#121 (`6b7a679`) rollback target is retired; fix forward below #121.
-- **Auth and its jobs:** `milton-auth-consent-6cce626`, `milton-auth-mail` and
+- **Auth and its jobs:** `milton-auth-signup-ff2ca27`, `milton-auth-mail` and
   `milton-auth-maint` on image
-  `sha256:04cc98a870a60e9d9144f00acc9b2a373576a2b97aaee1f26f94fbede820a053` (main at
-  `6cce6262`, tagged `runtime:auth-consent-6cce626`; amd64 `sha256:01cc6a8f…`; Node
+  `sha256:1833c086a2414f560d07a0d506d5b9831540e61f00a8765244c1cb2f4fbcd12f` (main at
+  `ff2ca27b`, tagged `runtime:auth-signup-ff2ca27`; amd64 `sha256:7c5ee013…`; Node
   v26.14.0), with `milton-auth` and `milton-auth-mail` pinned to `milton-auth-env` version
   `3` (Cloudflare Turnstile keys for `auth.meetmilton.com`, managed widget sitekey
   `0x4AAAAAAGmsO0HoM70p2OwY`). Code rollback, service and both jobs together:
+  `milton-auth-consent-6cce626` and image
+  `sha256:04cc98a870a60e9d9144f00acc9b2a373576a2b97aaee1f26f94fbede820a053` (main at
+  `6cce6262`, tagged `runtime:auth-consent-6cce626`; amd64 `sha256:01cc6a8f…`), with no
+  schema step. It brings back #272's gap: an email sign-up begun from an AI lands on
+  `/verify` without its connection, the verification button leads to a bare sign-in page,
+  and a dead request gets the generic refusal; step 3 of the site's `/agents.md` (#271)
+  would then describe a page that is gone. Below that, service and both jobs together:
   `milton-auth-logout-f542bed` and image
   `sha256:daadc11295fcce1e6e73be2b929215973f1c73f9ef6883217b8283a66f865a81` (main at
   `f542bedd`, tagged `runtime:auth-logout-f542bed`; amd64 `sha256:727c35d6…`), with no
@@ -145,9 +152,11 @@ connects as a public client, on `milton-auth-consent-6cce626`; the server stays 
   `sha256:35ffb003f6a5918ced32bffd039fad9ff9315e108aa98b84c243d601efe2afbd` (#121), with no
   schema step. Below that, `milton-auth-00021-2gc` and image
   `sha256:d394050c2687a6872655b6075d1e3de9f4c2defe4a05353721dd0ea31ec0a832` (#102).
-- **Site:** Vercel production deployment of main (latest site changes: `#254` `f9e3e9c6`
-  added `/robots.txt`, `/sitemap.xml`, and published Claude directory link; same-release
-  Turnstile PR adds the approved Turnstile and DNS check paragraph on `/privacy`).
+- **Site:** Vercel production deployment of main (latest site changes: `#271` `16a93ea0`
+  added the email sign-up sentence to step 3 of `/agents.md`, which describes pages only
+  `milton-auth-signup-ff2ca27` and later serve; `#254` `f9e3e9c6` added `/robots.txt`,
+  `/sitemap.xml`, and published Claude directory link; same-release Turnstile PR adds the
+  approved Turnstile and DNS check paragraph on `/privacy`).
   Rollback: Vercel's previous production deployment, which stops automatic publishing until
   undone ([releases](releases.md#rollback)).
 - **Secrets:** app `milton-app-env` 4 / `milton-app-key` 2, MCP `milton-mcp-env` 4 /
@@ -237,8 +246,8 @@ connects as a public client, on `milton-auth-consent-6cce626`; the server stays 
 - Whether clients' authorize requests still ask for `milton:read milton:write` (#217).
 - A client on protocol revision 2026-07-28 showing a refusal's text (#219).
 - A token with no key ID while auth's key set holds more than one key (it holds one).
-- A mailed verification link's page and button, and a resend with another callback URL,
-  in a real inbox.
+- A resend of the verification email with another callback URL, in a real inbox (the
+  mailed link's page and button were seen in one on 2026-12-09, [history](../history.md)).
 - The login gate's 429 (30 starts a minute per network).
 - The maintenance job clearing a backlog (its first run on the new image removed 0 rows).
 - Whether Google's front end forwards TRACE (app and MCP answered 405, auth 403).
@@ -252,9 +261,14 @@ connects as a public client, on `milton-auth-consent-6cce626`; the server stays 
   one 303 before a bare `/login`); #229 fixed the three traps confirmed, not that hop.
 - Non-PII Stripe failure `reason` logging and `eligibility_key_mismatch` diagnostics in
   live traffic (#231).
-- One real browser sign-up on `https://auth.meetmilton.com/signup` completing Cloudflare
-  Turnstile with zero `auth_turnstile` log entries (widget rendering and CSP verified live
-  at 2026-12-08 22:42Z).
+- #272's pages a person has not yet met in a browser: the expired-request sign-in and
+  sign-up pages and consent's restart page after a real 10-minute wait (a request with a
+  bad signature got the sign-in one by `curl`); the "Verification link didn’t work" page
+  from a real expired link (a garbage token got it by `curl`); "You’re signed out." and
+  "Your password is set. Sign in to continue."; and the new-tab links clicked (their
+  `target` and `rel` were read on the live page).
+- An email sign-up begun from an AI other than ChatGPT, and a Google or GitHub sign-up
+  begun from any AI.
 - The neutral `subscription_required` text as an AI relays it (#262; no lapsed account has
   called since the release).
 - The consent screen's address line for an address on the person's own computer or an
@@ -263,6 +277,6 @@ connects as a public client, on `milton-auth-consent-6cce626`; the server stays 
 - A client metadata document offering only `private_key_jwt` refused at authorize in
   production (#267; no known client publishes one; the integration suite covers it).
 - OpenAI's platform and reviewers connecting by registration on
-  `milton-auth-consent-6cce626` (it registered, signed in, got consent and listed both
-  tools on the previous revision, with the reviewer account,
+  `milton-auth-signup-ff2ca27` (it registered, signed in, got consent and listed both
+  tools on `milton-auth-logout-f542bed`, with the reviewer account,
   [e2e](e2e.md#the-reviewer-account)).

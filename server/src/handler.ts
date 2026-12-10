@@ -277,6 +277,20 @@ export function createMiltonHandler(
       // refusals before SDK dispatch are observed.
       const call = incomingTool.safeParse(message);
       if (call.success) pending = knownTool(call.data.params.name);
+      // A save needs write whether it comes alone or inside a JSON-RPC batch;
+      // a read-only connection lists no create_memo, so without this a
+      // batched save would reach the SDK's unknown-tool error, not the scope
+      // refusal and challenge.
+      const saves = (Array.isArray(message) ? message : [message]).some(
+        (member) => {
+          const parsed = incomingTool.safeParse(member);
+          return parsed.success && parsed.data.params.name === "create_memo";
+        },
+      );
+      const refuseSave = (text: string) => {
+        pending = "create_memo";
+        return new AuthError("insufficient_scope", text, 403);
+      };
       const authorization = request.headers.get("Authorization");
       let auth: AssistantAuth,
         assistant: { issuer: string; clientId: string },
@@ -294,11 +308,9 @@ export function createMiltonHandler(
         if (!key) throw invalidKey();
         keyId = key.keyId;
         write = key.scope === "read_write";
-        if (call.success && call.data.params.name === "create_memo" && !write)
-          throw new AuthError(
-            "insufficient_scope",
+        if (saves && !write)
+          throw refuseSave(
             "This connection key is read only. Create a key that can save.",
-            403,
           );
         auth = key.auth;
         assistant = { issuer: "connection_key", clientId: key.keyId };
@@ -316,17 +328,12 @@ export function createMiltonHandler(
             value: bindingStatus(config, identity),
             admit(status) {
               checkBinding(status, identity);
-              if (
-                !scopes.includes("milton:read") ||
-                (call.success &&
-                  call.data.params.name === "create_memo" &&
-                  !scopes.includes("milton:write"))
-              )
-                throw new AuthError(
-                  "insufficient_scope",
-                  "Reconnect this AI with the permission this action needs.",
-                  403,
-                );
+              const reconnect =
+                "Reconnect this AI with the permission this action needs.";
+              if (saves && !scopes.includes("milton:write"))
+                throw refuseSave(reconnect);
+              if (!scopes.includes("milton:read"))
+                throw new AuthError("insufficient_scope", reconnect, 403);
             },
             outage: unavailable,
           },

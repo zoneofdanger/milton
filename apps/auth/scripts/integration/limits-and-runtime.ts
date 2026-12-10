@@ -6,7 +6,7 @@ import { checkRuntimeRole } from "../../src/roles.ts";
 import { bundleFixture } from "../bundle-fixture.ts";
 import { httpFixture } from "../http-fixture.ts";
 import { secret, type AuthIntegrationContext } from "./context.ts";
-import type { IntegrationStage } from "./runner.ts";
+import type { IntegrationStage } from "../../../../scripts/integration-runner.mts";
 
 export const limitsAndRuntimeStages: readonly IntegrationStage<AuthIntegrationContext>[] =
   [

@@ -113,7 +113,12 @@ describe("owner script refusals", () => {
   });
   test("each script prints its refusal code before any database work", () => {
     const outDir = mkdtempSync(join(tmpdir(), "milton-owner-out-"));
-    const run = (script: string, args: string[], url?: string) => {
+    const run = (
+      script: string,
+      args: string[],
+      url?: string,
+      env: Record<string, string> = {},
+    ) => {
       const r = Bun.spawnSync(
         [
           "node",
@@ -127,6 +132,7 @@ describe("owner script refusals", () => {
             HOME: process.env.HOME,
             MILTON_OWNER_OUTPUT_DIR: outDir,
             ...(url ? { AUTH_OWNER_DATABASE_URL: url } : {}),
+            ...env,
           },
           stdout: "pipe",
           stderr: "pipe",
@@ -180,6 +186,17 @@ describe("owner script refusals", () => {
           ),
         ]);
       }
+      // No argument is the mail job's local dry run, but in a Cloud Run job
+      // (which sets CLOUD_RUN_JOB) a dropped --apply is refused, so the job
+      // fails instead of passing every minute while it sends nothing.
+      expect(run("deliver.ts", []).exit).toBe(0);
+      const job = run("deliver.ts", [], undefined, {
+        CLOUD_RUN_JOB: "milton-auth-mail",
+      });
+      expect([job.exit, job.stderr]).toEqual([
+        1,
+        expect.stringMatching(/auth_mail_pass.*APPLY_ARGS_REQUIRED/),
+      ]);
       // Checks that need no database or file refuse before the output exists.
       const config = run(
         "provision.ts",

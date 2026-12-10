@@ -144,6 +144,10 @@ in. So the Cloud Run job `milton-finish` (`server/scripts/finish.ts`, every 15 m
   `{"severity":"ERROR","message":"lifecycle_stalled","count":n}`, which pages
   ([alerts](deploy/alerts.md)). It exits 0 when single operations fail (a Stripe outage
   fails them for a while) and 1 when it cannot start or cannot read the operations.
+- The retry pages say the person can leave: "Retry to finish, or close this page: Milton
+  keeps retrying on its own until it is done." A row still at `pending`, written before
+  starting became one transaction (2026-12-09), keeps the old wording, since the job does
+  not continue it; the code that advances one stays.
 
 ## AI registrations
 

@@ -158,7 +158,9 @@ test("account deletion: a Stripe failure keeps the account and its writing; retr
     const failed = await send("/account/delete", confirm);
     expect(failed.status).toBe(503);
     const failedPage = await failed.text();
-    expect(failedPage).toContain("Account deletion is incomplete.");
+    expect(failedPage).toContain(
+      "Account deletion is incomplete. Access has been stopped. Retry to finish, or close this page: Milton keeps retrying on its own until it is done.",
+    );
     expect(failedPage).toContain(`name="operation" value="${operation}"`);
     expect(failedPage).not.toContain("Your writing has been erased.");
     expect(await fixture.remains()).toEqual(before);
@@ -638,7 +640,7 @@ test("the finish job exits 1, printing no summary, when it cannot start", async 
   ]);
 });
 
-test("disconnect ends only a listed connection: another one is refused and starts nothing; a failed start leaves nothing; an interrupted one is offered for retry and finishes", async () => {
+test("disconnect ends only a listed connection: another one is refused and starts nothing; a failed start leaves nothing; an interrupted one is offered for retry, says Milton keeps retrying, and finishes", async () => {
   const fixture = await accountFixture();
   const { local, send } = fixture;
   const quiet = spyOn(console, "error").mockImplementation(() => {});
@@ -686,8 +688,8 @@ test("disconnect ends only a listed connection: another one is refused and start
     const relisted = await listing();
     expect(relisted).toContain('name="connection" value="listed-ref"');
     expect(relisted).not.toContain("Disconnect cleanup is incomplete");
-    // When native cleanup fails after the refusal, the answer is a retry page
-    // for the same operation, and the request stays listed for retry.
+    // When native cleanup fails after the refusal, the retry page for the same
+    // operation says Milton keeps retrying, and the request stays listed.
     await local.db.query(
       sql`UPDATE milton_guard.fixture_authority SET fail='cleanup_operation'`,
     );
@@ -698,7 +700,7 @@ test("disconnect ends only a listed connection: another one is refused and start
     expect(interrupted.status).toBe(503);
     const interruptedPage = await interrupted.text();
     const retryLine =
-      "Retry to finish disconnecting <bdi>assistant.example</bdi>.";
+      "Retry to finish disconnecting <bdi>assistant.example</bdi>, or close this page: Milton keeps retrying on its own until it is done.";
     expect(interruptedPage).toContain("Finish disconnecting");
     expect(interruptedPage).toContain(retryLine);
     expect(operationIn(interruptedPage)).toBe(operationIn(relisted));
@@ -706,6 +708,16 @@ test("disconnect ends only a listed connection: another one is refused and start
       sql`UPDATE milton_guard.fixture_authority SET fail=NULL`,
     );
     expect(await listing()).toContain(retryLine);
+    // A row still pending from before starts were one transaction promises no
+    // retry, and the retry still continues it.
+    await local.db.query(
+      sql`UPDATE milton_app.lifecycle SET progress='pending'`,
+    );
+    const legacy = await listing();
+    expect(legacy).toContain(
+      "Retry to finish disconnecting <bdi>assistant.example</bdi>.</p>",
+    );
+    expect(legacy).not.toContain("keeps retrying");
     // The retry form carries only the operation.
     const retry = await send("/assistants/disconnect", {
       operation: operationIn(interruptedPage),

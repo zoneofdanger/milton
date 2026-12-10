@@ -154,7 +154,7 @@ export const oauthCoreStages: readonly IntegrationStage<AuthIntegrationContext>[
     {
       name: "authorize-error-app-scheme-refusal",
       description:
-        "an authorize error is sent to an https or loopback client as native sends it, never to an app's own scheme; Deny and Allow still answer the app",
+        "an authorize error is sent to an https or loopback client as native sends it, never to an app's own scheme; Deny and Allow still answer the app; one native cannot send to the client gets consent's restart page",
       run: async (ctx) => {
         await ctx.ensureSignedInPerson();
         const client = await ctx.ensureFixedClient();
@@ -396,6 +396,32 @@ export const oauthCoreStages: readonly IntegrationStage<AuthIntegrationContext>[
               );
           }
           await clear();
+          // An authorize native cannot answer at the client's redirect URI (no
+          // client ID, an unknown one, a redirect URI never registered) lands on
+          // consent's restart page, status 400, not on a bare sign-in page, and
+          // shows nothing from the query. A plain visit to / still signs in.
+          const pages = await ctx.ensurePages();
+          const restart =
+            "<p>Expired or interrupted request? Start the connection again from your AI.</p>";
+          for (const change of [
+            { client_id: "" },
+            { client_id: "fictional-unknown-client" },
+            { redirect_uri: "https://elsewhere.example.invalid/callback" },
+          ] as Record<string, string>[]) {
+            await clear();
+            const r = await pages.request(
+              ISSUER +
+                ask("https://assistant.example.invalid/callback", change),
+              { headers: nav },
+            );
+            const html = await r.text();
+            assert.equal(r.status, 400, JSON.stringify(change));
+            assert(html.includes(restart), JSON.stringify(change));
+            assert(!/fictional-unknown|elsewhere|client not found/.test(html));
+          }
+          const home = await pages.request(AUTH_ORIGIN + "/");
+          assert.equal(home.status, 303);
+          assert.equal(home.headers.get("location"), "/login");
         }
       },
     },

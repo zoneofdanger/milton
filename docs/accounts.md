@@ -53,7 +53,8 @@ The app never handles passwords or native cookies.
 - Own form destinations and direct native URL-encoded browser form POST redirects
   (including logout confirmation) share an escaped fresh-document Continue navigation
   under strict same-origin form policy; direct GET, JSON/fetch and machine calls keep
-  native redirects, except an authorization error bound for an app's own scheme (below).
+  native redirects, except an authorization error bound for an app's own scheme or one
+  native cannot send to the client at all (below).
   Finalized native, static and refusal responses use strict-origin
   referrers (origin only, no paths, queries or proofs, suppressed on HTTPS downgrade), so
   same-origin form POSTs keep Origin while missing, null or foreign Origins stay refused.
@@ -279,6 +280,14 @@ The app never handles passwords or native cookies.
   to the app, and Allow still sends the code: the person chose on Milton's screen. A
   `prompt=none` never yields a code: each new authorize needs its own consent, and
   repeating an approved one is refused (400 `invalid_grant`).
+- An authorize native cannot send to the client at all (no `client_id`, an unknown
+  client, a `redirect_uri` the client never registered) goes, as a browser navigation,
+  to native's error page, which leads only to a bare sign-in. Auth's pages answer it
+  instead with consent's restart page, status 400: "Expired or interrupted request?
+  Start the connection again from your AI.", keeping native's cookies and showing
+  nothing from the query. A JSON caller still gets native's answer, and a failed Google
+  or GitHub sign-in still goes through native's error page to sign-in. A plain visit to
+  `/` still goes to `/login`.
 - Registration refuses (400 `invalid_redirect_uri`) a redirect URI whose query already
   has an `error` key, which would read as an error even beside a code, or that holds a
   character outside printable ASCII, which no Location header carries as written (native

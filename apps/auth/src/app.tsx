@@ -207,6 +207,21 @@ export function createApp(
     const accept = c.req.header("accept") ?? "";
     const mode = c.req.header("sec-fetch-mode");
     const destination = response.headers.get("location");
+    // An authorize native cannot answer at the client's redirect URI (no
+    // client ID, an unknown one, a redirect URI never registered) goes to
+    // native's error page, which leads only to a bare sign-in. The person
+    // gets consent's restart page instead, and nothing from the query.
+    if (
+      c.req.path === "/api/auth/oauth2/authorize" &&
+      destination &&
+      new URL(destination, AUTH_ORIGIN).href.startsWith(ISSUER + "/error?")
+    ) {
+      await response.body?.cancel();
+      const page = await consentRestart(c);
+      for (const cookie of response.headers.getSetCookie())
+        page.headers.append("set-cookie", cookie);
+      return page;
+    }
     // Native validates and executes first. Only an HTML form navigation needs
     // a new document; fetch/JSON, machine POSTs and every GET keep native output.
     if (

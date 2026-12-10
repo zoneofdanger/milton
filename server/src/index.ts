@@ -103,6 +103,11 @@ function isPageRequest(request: Request) {
  * since it is served at a public URL. */
 const OPENAI_APPS_CHALLENGE = "I0S5BDJiPLbRZTHDcSCv4xsU0e28KKUdO7NZ2v-hEBo";
 
+/** Muse's domain-verification token for Milton's connector: public by design,
+ * since it is served at a public URL. */
+const MUSE_CHALLENGE =
+  "5574745c69dfe4258a427b9fa5e49adebbe622929b1890a32051067af500554a";
+
 function createHttpApp(
   config: McpConfig,
   pages?: ReturnType<typeof browserApp>,
@@ -161,6 +166,18 @@ function createHttpApp(
   app.all("/.well-known/openai-apps-challenge", (context) =>
     ["GET", "HEAD"].includes(context.req.raw.method)
       ? new Response(OPENAI_APPS_CHALLENGE, {
+          headers: {
+            "Content-Type": "text/plain; charset=utf-8",
+            "Cache-Control": "no-store",
+          },
+        })
+      : new Response(null, { status: 405, headers: { Allow: "GET, HEAD" } }),
+  );
+  // Muse's connector directory does the same at a path naming the token, for
+  // the bare "muse-challenge=<token>" line. Only this exact path answers.
+  app.all(`/.well-known/muse-challenge/${MUSE_CHALLENGE}`, (context) =>
+    ["GET", "HEAD"].includes(context.req.raw.method)
+      ? new Response(`muse-challenge=${MUSE_CHALLENGE}`, {
           headers: {
             "Content-Type": "text/plain; charset=utf-8",
             "Cache-Control": "no-store",

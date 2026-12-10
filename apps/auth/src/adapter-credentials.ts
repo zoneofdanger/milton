@@ -33,6 +33,31 @@ type ResolvedWriteSubject = {
   issuance: Snapshot | undefined;
 };
 
+/** The enabled native paths whose handlers look the browser's session up
+ * through native's getSessionFromCtx (better-auth and oauth-provider 1.7.18:
+ * the endpoint itself, sessionMiddleware, sensitiveSessionMiddleware,
+ * freshSessionMiddleware, or Milton's own before-hook for the fresh-sign-in
+ * routes). That lookup renews a session more than a day past its last
+ * renewal, and its caller swallows a refused write as no session at all.
+ * Consent and continue skip that renewal (provider.ts's before-hook).
+ * `/oauth2/register` also looks it up, but the wrapper drops its cookie. */
+const SESSION_READING_PATHS = [
+  "/get-session",
+  "/list-sessions",
+  "/list-accounts",
+  "/send-verification-email",
+  "/verify-email",
+  "/change-password",
+  "/link-social",
+  "/unlink-account",
+  "/revoke-session",
+  "/revoke-sessions",
+  "/revoke-other-sessions",
+  "/oauth2/authorize",
+  "/oauth2/consent",
+  "/oauth2/continue",
+];
+
 export function assertMutationAllowed(
   key: string,
   args: AdapterArgs,
@@ -65,7 +90,7 @@ export function assertMutationAllowed(
       ].includes(state.path);
     const update =
       ["update", "updateMany"].includes(key) &&
-      ["/get-session"].includes(state.path) &&
+      SESSION_READING_PATHS.includes(state.path) &&
       Object.keys(args.update ?? {}).every((field) =>
         ["expiresAt", "updatedAt", "ipAddress", "userAgent"].includes(field),
       );

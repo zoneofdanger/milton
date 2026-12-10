@@ -9,7 +9,7 @@ export const accountAndSocialStages: readonly IntegrationStage<AuthIntegrationCo
     {
       name: "signup-verify-signin",
       description:
-        "an AI's signed request survives the sign-up form, the check-email page, verification and the sign-in form to consent; the mailed link's page changes nothing however often it is fetched, its same-origin POST verifies without login and answers with the verified page (again on a second press) or, for a dead or expired token, the didn't-work page, and verified password signin",
+        "an AI's signed request survives the sign-up form, the check-email page, verification and the sign-in form to consent; the mailed link's page changes nothing however often it is fetched, its same-origin POST verifies without login and answers with the verified page (again on a second press) or, for a dead or expired token, the didn't-work page, and verified password signin; a session a day past its last renewal is renewed by an AI's or the app's authorize, and consent uses it as it is",
       run: async (ctx) => {
         const service = await ctx.ensureService();
         const { p, authPool, mail, call, drain, tokenOf, email, config } = ctx;
@@ -213,6 +213,69 @@ export const accountAndSocialStages: readonly IntegrationStage<AuthIntegrationCo
         assert.equal(renewed.i, originalFence.i);
         assert.equal(renewed.g, originalFence.g);
         assert.equal(renewed.rolling, true);
+        {
+          // A session two days past its last renewal is renewed where native
+          // looks it up, as /get-session renews it: an AI's authorize reaches
+          // consent, not sign-in, and the app's authorize issues its code,
+          // each extending the row and sending the renewed cookie. Consent uses the
+          // session as it is (authorize renewed it moments before) and still
+          // issues the code.
+          const backdate = () =>
+            p.owner.query(
+              `update milton_auth.session set "updatedAt"=now()-interval '2 days',"expiresAt"=now()+interval '1 hour' where id=$1`,
+              [session.session.id],
+            );
+          const rolling = async () =>
+            (
+              await authPool.query(
+                `select "expiresAt">now()+interval '6 days' as rolling from milton_auth.session where id=$1`,
+                [session.session.id],
+              )
+            ).rows[0].rolling as boolean;
+          const renewedCookie = (r: Response) =>
+            r.headers
+              .getSetCookie()
+              .some((c) => /session_token=[^;]+;.*Max-Age=604800/i.test(c));
+          await backdate();
+          const { r: asked } = await ctx.documentAuthorize(
+            await ctx.documentClient("renews-session"),
+          );
+          const screen = new URL(
+            asked.headers.get("location") ??
+              ((await asked.json()) as { url: string }).url,
+            AUTH_ORIGIN,
+          );
+          assert.equal(screen.pathname, "/consent", "authorize renews");
+          assert.equal(await rolling(), true, "authorize renews the row");
+          assert(renewedCookie(asked), "authorize sends the renewed cookie");
+          await backdate();
+          const chosen = await call("/oauth2/consent", {
+            accept: true,
+            scope: screen.searchParams.get("scope")!,
+            oauth_query: screen.searchParams.toString(),
+          });
+          assert.equal(chosen.status, 200, "consent with a stale session");
+          assert(
+            new URL(
+              ((await chosen.json()) as { url: string }).url,
+            ).searchParams.get("code"),
+          );
+          assert.equal(await rolling(), false, "consent leaves renewal");
+          // The app's own sign-in skips consent: authorize issues its code.
+          await backdate();
+          const client = await ctx.ensureFixedClient();
+          const appGrant = await ctx.authorize(
+            {
+              client_id: client.AUTH_APP_CLIENT_ID,
+              client_secret: client.AUTH_APP_CLIENT_SECRET,
+            },
+            "openid profile email",
+            undefined,
+            false,
+          );
+          assert(appGrant.id_token, "the app's authorize renews");
+          assert.equal(await rolling(), true, "the app's authorize renews");
+        }
         {
           // An account holds at most 64 sessions: the 65th sign-in is refused.
           const c = await p.owner.connect();

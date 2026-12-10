@@ -6,6 +6,7 @@ import {
   APIError,
   createAuthMiddleware,
   getSessionFromCtx,
+  setShouldSkipSessionRefresh,
 } from "better-auth/api";
 import { jwt } from "better-auth/plugins";
 import { oauthProvider } from "@better-auth/oauth-provider";
@@ -322,6 +323,13 @@ export function createProvider(
           throw new APIError("FORBIDDEN", {
             error: "native_http_context_required",
           });
+        // Consent and continue come within 10 minutes of the authorize that
+        // renewed the session, so they use it as it is. A renewal here would
+        // set the session cookie, and native's oauth-provider then runs
+        // authorize again after the code is issued, answering with that
+        // second run's refusal.
+        if (["/oauth2/consent", "/oauth2/continue"].includes(ctx.path))
+          await setShouldSkipSessionRefresh(true);
         const body =
           ctx.body && typeof ctx.body === "object"
             ? (ctx.body as Record<string, unknown>)

@@ -505,8 +505,13 @@ secret is in the file you named.
   the auth SSO session, with no refresh or offline scope, never a restamp of old
   authority.
 - The native SSO session lasts seven days with database-backed rolling renewal (renewed
-  at most daily). Sensitive operations, such as creating a connection key or deleting
-  the account, require a sign-in within the last five minutes.
+  at most daily): wherever native looks the session up more than a day after its last
+  renewal (an AI's or the app's authorize, the account-security forms), it is extended
+  to seven days from then and the browser gets the renewed cookie. Consent (Allow or Deny) uses the session as it is: it comes within 10 minutes
+  of the authorize that renewed it, and a renewal there would set the cookie, on which
+  native runs authorize a second time after the code is issued. Sensitive operations,
+  such as creating a connection key or deleting the account, require a sign-in within
+  the last five minutes.
 - An app session row holds the cookie's SHA-256, the native issuer, subject, sid,
   binding, incarnation, generation and verified email, and its expiry. The native access
   token is used only within the sign-in request (UserInfo and introspection) and never

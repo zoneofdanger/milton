@@ -17,7 +17,7 @@ Local commands and landing content are in [apps/site/README.md](../apps/site/REA
 
 - Astro builds static pages (`output: "static"`, site `https://www.meetmilton.com`) and
   copies the shared fonts and favicons from the theme into `apps/site/public/` alongside
-  the site's own static assets (`og-image.png`, `apple-touch-icon.png`, `milton-demo-16x9.mp4`); the site serves
+  the site's own static assets (`og-image.png`, `apple-touch-icon.png`); the site serves
   the theme's Latin JetBrains Mono subset at the regular font URL.
 - Vercel builds and publishes the site from main on every push; a branch build is only
   ever a preview. Vercel hosts nothing else.

@@ -19,7 +19,7 @@ import {
   storeForCurrentRequest,
 } from "../../test/store-fixtures";
 import type { ServerIntegrationContext } from "./context";
-import type { IntegrationStage } from "./runner";
+import type { IntegrationStage } from "../../../scripts/integration-runner.mts";
 
 export const authAndMcpStages: readonly IntegrationStage<ServerIntegrationContext>[] =
   [

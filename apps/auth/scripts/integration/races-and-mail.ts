@@ -17,7 +17,7 @@ import {
   TEST_PEER,
   type AuthIntegrationContext,
 } from "./context.ts";
-import type { IntegrationStage } from "./runner.ts";
+import type { IntegrationStage } from "../../../../scripts/integration-runner.mts";
 
 export const racesAndMailStages: readonly IntegrationStage<AuthIntegrationContext>[] =
   [

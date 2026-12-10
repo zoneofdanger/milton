@@ -16,7 +16,7 @@ import {
 } from "../e2e-http";
 import { mintKey, provisionTestAccount, TEST_EMAIL } from "../test-account";
 import type { ServerIntegrationContext } from "./context";
-import type { IntegrationStage } from "./runner";
+import type { IntegrationStage } from "../../../scripts/integration-runner.mts";
 
 const CHECK_INTENT = {
   situation: "fictional e2e check",

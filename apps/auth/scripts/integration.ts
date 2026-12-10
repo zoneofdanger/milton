@@ -15,7 +15,7 @@ import {
   runSelectedStages,
   selectStages,
   type IntegrationStage,
-} from "./integration/runner.ts";
+} from "../../../scripts/integration-runner.mts";
 
 const [
   rateAndPrivs,

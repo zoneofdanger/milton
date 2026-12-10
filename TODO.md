@@ -53,9 +53,18 @@ sheet, report, AI) and plain text on security screens and anything an AI reads.
       same day: a second email sign-up from ChatGPT on a real mailbox kept its request
       through the check-your-email page, the verified page and sign-in on the starting
       tab, and was connected about two minutes after it began
-      ([history](docs/history.md)). Still open: Google and GitHub sign-up,
-      the trial's notices and end, claude.ai, interactive Codex, and cross-client evidence
-      of what AIs save.
+      ([history](docs/history.md)). 2026-12-10: rehearsed the new `6fb77268` onboarding
+      live on ChatGPT web with a fresh real-mailbox account: Turnstile sign-up, email
+      verification, empty TPS page visually verified, OAuth consent (address line + Read
+      and write), the 22-word `SETUP_PROMPT` on an empty account with Gmail connected
+      (standing line first with ChatGPT's interactive "Approve and remember" / "Skip"
+      memory prompt, optional Gmail search offer with consent, no paste ask), empty-report
+      draft + two tweaks saved with receipt `Kept memo: vendor decline.` and verified on
+      the TPS page, second-AI `/agents.md` step 5 on `memos === 1` in a fresh chat (read
+      `/agents.md`, verified saved memo, asked before adding standing line, zero mention
+      of email search or pastes), and Disconnect. Still open: Google and GitHub sign-up,
+      the trial's notices and end, claude.ai (empty account without mail connected),
+      interactive Codex, and cross-client evidence of what AIs save.
 
 - [ ] #31 (server, low) **Take Stripe off sign-in and deletion after launch.** The
       narrowed follow-up to PR #67 took checkout's live read and the webhook off the row lock
@@ -125,22 +134,7 @@ setting it up on their own. Parts land in this order. Every line of copy is show
 as text before it ships, and every outside submission is his to make. No anonymous or
 claimable accounts, and no copy that tells agents to route every complaint to Milton.
 
-- [x] #46 (server, med, founder, done 2026-12-08) **Prepare Milton's Claude directory
-      submission.** Approved and published as a Community connector at
-      `https://claude.ai/directory/connectors/milton` on 2026-12-08; `/setup` and
-      `/agents.md` now link to the directory listing. The served-text fixes and the
-      security contact (`/support` and `/.well-known/security.txt`) shipped earlier;
-      `design/milton-icon-1024.png` and `/apple-touch-icon.png` hold the printer mark on
-      `#EEEAE1`.
-
-- [x] #47 (ops, low, founder, done 2026-12-08) **Publish Milton to the MCP Registry.**
-      Published `com.meetmilton/milton@1.0.0` from root `server.json` on 2026-12-08 via
-      apex DNS TXT proof (`v=MCPv1; k=ed25519; p=...` at `meetmilton.com`, since apex
-      308-redirects to `www.meetmilton.com` and the MCP Registry HTTP verifier rejects
-      redirects). Verified `status: "active", isLatest: true` on
-      `registry.modelcontextprotocol.io`.
-
-- [ ] #49 (server, low, founder, blocked: #46, then first-save blocks seen once listed)
+- [ ] #49 (server, low, founder, blocked: first-save blocks seen once listed)
       **Split create_memo so ordinary saves aren't destructive.** Parked 2026-11-19 (Peter
       agreed). `create_memo` saves, replaces, forgets and corrects context, so it is
       `destructiveHint: true`. In the claude.ai test (#46), Auto mode blocked the first

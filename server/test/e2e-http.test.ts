@@ -50,8 +50,38 @@ test("the check refuses a prefixed cookie a browser would reject", async () => {
   for (const cookie of [
     "__Host-milton-session=s; Path=/; Secure; HttpOnly; SameSite=Lax",
     "__Secure-better-auth.session_token=t; Path=/; Secure; Domain=auth.meetmilton.com",
+    // An empty Domain is ignored, so the cookie is still host-only.
+    "__Host-milton-session=s; Path=/; Secure; Domain=",
   ])
     expect(
       await code(fake({ "/": [cookie] }).b.go(PRODUCTION.auth + "/")),
     ).toBe("passed");
+});
+
+test("the check's cookie jar drops a cookie a browser would have expired", async () => {
+  const sentAfter = async (...cookies: string[]) => {
+    const { b, sent } = fake({ "/start": cookies });
+    await b.go(PRODUCTION.app + "/start");
+    await b.go(PRODUCTION.app + "/");
+    return sent["/"];
+  };
+  const live = "__Host-milton-session=s; Path=/; Secure";
+  const past = "Expires=Thu, 01 Jan 1970 00:00:00 GMT";
+  const future = "Expires=Fri, 01 Jan 2100 00:00:00 GMT";
+  // Set already expired: never sent.
+  expect(await sentAfter(`${live}; ${past}`)).toBeNull();
+  expect(await sentAfter(`${live}; Max-Age=0`)).toBeNull();
+  // A later Set-Cookie that expires it removes the one held.
+  expect(await sentAfter(live, `${live}; ${past}`)).toBeNull();
+  expect(await sentAfter(live, `${live}; Max-Age=-1`)).toBeNull();
+  // Max-Age wins over Expires, both ways.
+  expect(await sentAfter(`${live}; Max-Age=600; ${past}`)).toBe(
+    "__Host-milton-session=s",
+  );
+  expect(await sentAfter(`${live}; Max-Age=0; ${future}`)).toBeNull();
+  // An empty value is a value, not a deletion.
+  expect(await sentAfter("__Host-milton-csrf=; Path=/; Secure")).toBe(
+    "__Host-milton-csrf=",
+  );
+  expect(await sentAfter(`${live}; ${future}`)).toBe("__Host-milton-session=s");
 });

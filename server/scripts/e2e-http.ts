@@ -65,14 +65,17 @@ const underPath = (path: string, cookiePath: string) =>
   path === cookiePath ||
   (path.startsWith(cookiePath) &&
     (cookiePath.endsWith("/") || path[cookiePath.length] === "/"));
-type Cookie = { name: string; value: string; path: string };
+/** `expires` is epoch milliseconds; a session cookie has none. */
+type Cookie = { name: string; value: string; path: string; expires?: number };
 
 /** A cookie jar per host and manual redirects, as a browser keeps host-only
  * Secure cookies: a cookie goes only to paths under its Path, and a `__Host-`
  * or `__Secure-` cookie a browser would reject (`__Secure-` without Secure;
- * `__Host-` without Secure, with a Path other than `/` or with a Domain)
- * fails the request with `cookie_rejected`, since a browser would sign the
- * person out. Only the given origins are ever requested. */
+ * `__Host-` without Secure, with a Path other than `/` or with a Domain that
+ * is not empty) fails the request with `cookie_rejected`, since a browser
+ * would sign the person out. A cookie past its Max-Age, or its Expires when
+ * it has no Max-Age, is dropped and never sent. Only the given origins are
+ * ever requested. */
 export function browser(origins: Origins, fetcher: Fetch = fetch) {
   const allowed = new Set([origins.app, origins.auth]);
   // Per host, keyed by name and path, as a browser keys them.
@@ -86,6 +89,8 @@ export function browser(origins: Origins, fetcher: Fetch = fetch) {
       Accept: "text/html",
       "Sec-Fetch-Mode": "navigate",
     });
+    for (const [key, c] of jar)
+      if (c.expires !== undefined && c.expires <= Date.now()) jar.delete(key);
     // Longer paths first, as browsers order them.
     const sent = [...jar.values()]
       .filter((c) => underPath(u.pathname, c.path))
@@ -122,18 +127,26 @@ export function browser(origins: Origins, fetcher: Fetch = fetch) {
       const path = attributes.get("path");
       if (
         (/^__(secure|host)-/i.test(name) && !attributes.has("secure")) ||
-        (/^__host-/i.test(name) && (path !== "/" || attributes.has("domain")))
+        // An empty Domain is ignored, so the cookie stays host-only.
+        (/^__host-/i.test(name) && (path !== "/" || !!attributes.get("domain")))
       )
         fail("cookie_rejected");
-      const stored = {
+      // A well-formed Max-Age wins over Expires; neither is a session cookie.
+      const maxAge = attributes.get("max-age") ?? "";
+      const until = Date.parse(attributes.get("expires") ?? "");
+      const expires = /^-?\d+$/.test(maxAge)
+        ? Date.now() + Number(maxAge) * 1000
+        : Number.isNaN(until)
+          ? undefined
+          : until;
+      const stored: Cookie = {
         name,
         value,
         path: path?.startsWith("/") ? path : defaultPath(u.pathname),
+        ...(expires === undefined ? {} : { expires }),
       };
       const key = `${name};${stored.path}`;
-      const maxAge = attributes.get("max-age") ?? "";
-      if ((/^-?\d+$/.test(maxAge) && Number(maxAge) <= 0) || value === "")
-        jar.delete(key);
+      if (expires !== undefined && expires <= Date.now()) jar.delete(key);
       else jar.set(key, stored);
     }
     return response;

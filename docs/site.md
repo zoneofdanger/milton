@@ -30,11 +30,14 @@ Local commands and landing content are in [apps/site/README.md](../apps/site/REA
   and every `<link rel="canonical">`).
 - Fonts are served with a one-year immutable cache header.
 - Every response also carries `X-Content-Type-Options: nosniff`,
-  `Referrer-Policy: strict-origin-when-cross-origin` and
-  `Content-Security-Policy: frame-ancestors 'none'`, so no other site can frame a page;
-  the policy sets nothing else. All of `apps/site/vercel.json`'s header blocks apply
-  together; none repeats a header another sets. HSTS is left to Vercel's default for a
-  custom domain.
+  `Referrer-Policy: strict-origin-when-cross-origin`,
+  `Permissions-Policy: camera=(), microphone=(), geolocation=()`, and a
+  `Content-Security-Policy` restricting loads to `'self'` (with `'unsafe-inline'` for
+  Astro scripts/styles, `'wasm-unsafe-eval'` for `/demo`'s `asciinema-player`,
+  `img-src 'self' data:`, `frame-ancestors 'none'`, `base-uri 'self'`,
+  `form-action 'self'` and `object-src 'none'`). All of `apps/site/vercel.json`'s
+  header blocks apply together; none repeats a header another sets. HSTS is left to
+  Vercel's default for a custom domain.
 
 ## Pages
 

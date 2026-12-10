@@ -81,12 +81,26 @@ export function createApp(
   );
   const app = new Hono<{
     Bindings: HttpBindings;
-    Variables: { staticAsset: boolean; turnstile: boolean };
+    Variables: {
+      staticAsset: boolean;
+      turnstile: boolean;
+      sessionCookies: string[];
+    };
   }>();
   app.use("*", async (c, next) => {
     const denied = guardRequest(c.req.raw);
     if (denied) c.res = denied;
     else await next();
+    // The cookies native's session lookup set (a renewal, or the clearing of
+    // an ended session) reach the browser with whatever answers it, before
+    // the answer's own, so a later native answer about the session wins.
+    const lookup = c.get("sessionCookies");
+    if (lookup?.length) {
+      const own = c.res.headers.getSetCookie();
+      c.header("set-cookie", undefined);
+      for (const cookie of [...lookup, ...own])
+        c.header("set-cookie", cookie, { append: true });
+    }
     for (const [k, v] of Object.entries(SECURITY_HEADERS))
       // A served static asset keeps its own Cache-Control (immutable when the
       // URL's version matches, otherwise no-cache); all else stays no-store.
@@ -193,6 +207,21 @@ export function createApp(
     const accept = c.req.header("accept") ?? "";
     const mode = c.req.header("sec-fetch-mode");
     const destination = response.headers.get("location");
+    // An authorize native cannot answer at the client's redirect URI (no
+    // client ID, an unknown one, a redirect URI never registered) goes to
+    // native's error page, which leads only to a bare sign-in. The person
+    // gets consent's restart page instead, and nothing from the query.
+    if (
+      c.req.path === "/api/auth/oauth2/authorize" &&
+      destination &&
+      new URL(destination, AUTH_ORIGIN).href.startsWith(ISSUER + "/error?")
+    ) {
+      await response.body?.cancel();
+      const page = await consentRestart(c);
+      for (const cookie of response.headers.getSetCookie())
+        page.headers.append("set-cookie", cookie);
+      return page;
+    }
     // Native validates and executes first. Only an HTML form navigation needs
     // a new document; fetch/JSON, machine POSTs and every GET keep native output.
     if (
@@ -405,6 +434,10 @@ export function createApp(
       }),
       peer(c),
     );
+    c.set("sessionCookies", [
+      ...(c.get("sessionCookies") ?? []),
+      ...r.headers.getSetCookie(),
+    ]);
     if (!r.ok) throw authError("native_session_unavailable");
     return (await r.json()) as {
       user: { id: string; email: string; emailVerified: boolean };
@@ -551,6 +584,12 @@ export function createApp(
           return signUp(c, outcome.query, outcome.refusal, outcome.typed);
         if (outcome.action === "reset")
           return resetPassword(c, outcome.token, outcome.refusal);
+        // Native's refusal can carry the session cookie its lookup renewed;
+        // the page that replaces it sends that cookie too.
+        c.set("sessionCookies", [
+          ...(c.get("sessionCookies") ?? []),
+          ...response.headers.getSetCookie(),
+        ]);
         return security(c, outcome.refusal);
       }
       return tryAgain(c, outcome.alert, outcome.retry, outcome.status);

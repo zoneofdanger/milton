@@ -116,6 +116,15 @@ in production without it.
   subject, or field changes remain gated until a Wave-4+ revision becomes the rollback
   floor in [serving](serving.md), and any new Resend field outside the allowlist (such as
   `html`) must ship its validated reader release first.
+- **Run maintenance once on the new image.** `milton-auth-maint` runs only every 15
+  minutes, so the release gate's 10-minute wait can close before it has run on the new
+  image. After moving both jobs, check `gcloud run jobs describe milton-auth-maint` names
+  the new image, then run it by hand and wait for it
+  (`gcloud run jobs execute milton-auth-maint --project=milton-510506 --region=us-east4 --wait`;
+  a run can take about 7½ minutes at worst, [cloud](cloud.md#cloud-resources)). Only a
+  succeeded execution passes, and the gate below waits for it. An overlap with a scheduled
+  run is safe: the later one logs `overlapped: true` and exits 0
+  ([apps/auth/README.md](../../apps/auth/README.md#live-authority-admission-and-lifecycle)).
 - Auth's Cloud Run service must resolve public DNS (the default metadata resolver does):
   the mail domain check reads MX records.
 
@@ -140,10 +149,13 @@ in production without it.
    admit 403 without a token
    (`curl -s -o /dev/null -w '%{http_code}\n' -X POST https://milton-admit-419545871671.us-east4.run.app/internal/auth/admit`),
    and, after an auth release, UserInfo 401 on a junk token, `/login`, `/signup` and
-   `/forgot-password` 200, and `/reset-password` 200 only with a `token` query (since #213 a
-   request with no token gets the try-again page with 400).
+   `/forgot-password` 200, `/reset-password` 200 only with a `token` query (since #213 a
+   request with no token gets the try-again page with 400), and one manual
+   `milton-auth-maint` execution on the new image succeeded
+   ([above](#auth-image-the-service-and-both-jobs)).
 5. **Release gate.** Note the UTC time traffic moved, wait 10 minutes (the gate's 5-minute
-   windows plus metric and log ingestion delay), then run one query:
+   windows plus metric and log ingestion delay) and, after an auth release, until the manual
+   maintenance run has succeeded, then run one query:
 
    ```sh
    DEPLOYED=2026-11-08T04:26:00Z   # when traffic moved, UTC

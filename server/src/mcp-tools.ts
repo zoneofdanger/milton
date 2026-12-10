@@ -31,7 +31,7 @@ export const oneLine = (max: number) =>
     })
     .max(max, { message: `must be one line of at most ${max} characters` })
     .refine((v) => v.isWellFormed() && !/[\p{Cc}]/u.test(v), {
-      message: `must be one line of at most ${max} characters, with no line break, tab or other control character`,
+      message: `must be one line of well-formed text, at most ${max} characters, with no line break, tab or other control character`,
     })
     .refine((v) => !BIDI_CONTROL.test(v), { message: BIDI_MESSAGE });
 /** A memo or kind id: well formed, with no NUL, as a memo's words are. */

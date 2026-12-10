@@ -1599,9 +1599,18 @@ test("create_memo refusals for a blank final and for a one-line field that isn't
       ["purpose", 100],
     ] as const) {
       const broken = { ...context, [field]: twoLines };
-      const said = `context.${field}: must be one line of at most ${max} characters, with no line break, tab or other control character`;
+      const said = `context.${field}: must be one line of well-formed text, at most ${max} characters, with no line break, tab or other control character`;
       expect(
         await refusal({ memo: { final: "Tuesday works.", context: broken } }),
+      ).toContain(`memo.${said}`);
+      // A lone surrogate is none of those: the same sentence still names it.
+      expect(
+        await refusal({
+          memo: {
+            final: "Tuesday works.",
+            context: { ...context, [field]: "a delivery\ud800" },
+          },
+        }),
       ).toContain(`memo.${said}`);
       expect(
         await refusal({ memo_context: { memo_id: "m1", context: broken } }),

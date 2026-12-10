@@ -23,6 +23,51 @@ Earlier records are in git history: the last runbook holding them is at commit 4
 (`git show 492b96a:server/deploy/README.md`), and the runbook's later versions are in
 `git log -p server/deploy/README.md` until 2026-11-10, when this file began.
 
+## 2026-12-10: One short setup prompt, standing line first, no paste ask (`milton-*-setup-6fb7726`, commit `6fb77268`)
+
+- **`6fb77268`, server and site, with Peter's "go" (the spec), "Merge agent/revisit-onboarding-setup-prompt into main, push main..." (direct fast-forward merge while GitHub's PR creation API returned HTTP 500s) and "go" (Cloud Run server release) in T3 Code on 2026-12-10 PST; server image from main `7e6d7b3e` -> `6fb77268`.**
+  Replaces the 146-word `SETUP_PROMPT` and duplicate `AGENTS_PROMPT` with one 22-word
+  prompt pointing at `/agents.md` (with a `get_report` fallback), adds `/agents.md` step 5
+  so second and read-only AIs still offer the standing line, reorders `setupScript`
+  (confirm read, standing line, optional mail search only with a signed-in mail tool,
+  ready to write with pasting only as an optional head start), hides the homepage slip's
+  onboarding row, aligns `/setup`, the empty TPS page, `/research` and `README.md`, and
+  removes dead empty-state code in Connected AIs. No schema change, no secret change, and
+  no MCP tool, argument or receipt change. Auth is unchanged.
+- **Review and checks:** the spec had a read-only cold review (Claude Fable 5.2, high):
+  PASS WITH FIXES, all must-fix findings folded in before approval. Local checks on
+  `6fb77268` passed before merge (`check-types`, `bun test` 334 pass, `format:check`,
+  `agent-docs check --base origin/main`, `build`, `build:site-upload`, all exit 0).
+- **Deploy** (server image, [releases](deploy/releases.md)):
+  - Server image `sha256:1baa9ef155a65166598de203c2946b78f374cc40401d1ab9315d54ea5e046bc4`
+    (amd64 `sha256:a683aefb5f222b698167eebf364b25a60e55ffde7befe6bd31d47d33a26a8211`; Node
+    v26.14.0, user `node`, fails closed without secrets, new `SETUP_PROMPT` present in
+    `server/dist/cloud-run.js`), tagged `runtime:server-setup-6fb7726`, built from a clean
+    `git archive` of `6fb77268`.
+  - Admission `milton-admit-00036-7kf` from `admit.service.json` at `17:15:06Z`
+    (`--dry-run` first; `minScale=1`, unauthenticated POST 403).
+  - Staged `milton-app-setup-6fb7726` and `milton-mcp-setup-6fb7726` with `--no-traffic`
+    (env `4` beside `3`, key `2`, unchanged); moved 100% of traffic on the app at
+    `17:16:10Z` and on MCP at `17:16:30Z`; moved `milton-e2e-daily` and `milton-finish` to
+    the image by `17:16:37Z` with no execution running.
+  - Manual runs passed: `milton-finish-8tj49` (exit 0, `lifecycle_finish`, `found=0`,
+    `finished=0`, `failed=0`), `milton-e2e-daily-dmv59` (exit 0), and `probe-forms.ts`
+    (`PASS: form post reached the sign-in check (403)`).
+- **Live checks:** app `/health` and `/` 200, HTTP redirect 308; MCP `/health` 200,
+  unauthenticated POST `/mcp` 401, CORS preflight 200, direct `run.app` 404; auth
+  `/api/auth/ok` 200; admit unauthenticated POST 403; Vercel site live with `/agents.md`
+  step 5 and `/setup` showing the new 22-word prompt in both the widget and inline box.
+- **Gate** at `17:27:32Z`: clean, exit 0 with 0 alerts open or opened since `17:15:06Z`,
+  0 `ERROR`+ logs or 5xx across Cloud Run services and jobs, and 0 requests on older app,
+  MCP or admission revisions after `17:18:00Z`. The first scheduled `milton-finish` run on
+  the new image (`milton-finish-2txmm` at `17:20:05Z`) succeeded (`1 / 1`).
+- **Rollback:** code only: `milton-app-finish-7e6d7b3`, `milton-mcp-finish-7e6d7b3`,
+  `milton-admit-00035-gfr`, and both jobs (`milton-e2e-daily` and `milton-finish`) to
+  image `sha256:76b495ce…`, with no schema step ([serving](deploy/serving.md)).
+- **Not yet observed:** real-client onboarding on an empty account (with and without a
+  mail tool) and second-AI setup via `/agents.md` step 5 (tracked in TODO #8), and visual
+  inspection of the updated empty TPS page in a browser.
+
 ## 2026-12-10: Every started deletion finishes (`milton-*-finish-7e6d7b3`, job `milton-finish`, PR #278)
 
 - **#278 (`7e6d7b3e`), server, with Peter's "Go all" (the spec) and then "Go" (merging

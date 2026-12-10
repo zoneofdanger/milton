@@ -10,21 +10,28 @@ covers:
 
 Rewritten in place by the session running each release, never appended to; the
 release's record goes in [history](../history.md). How to release and roll back:
-[releases](releases.md). As of 2026-12-10 03:24Z (after #278: starting a deletion or
-disconnect is one transaction, and the new job `milton-finish` finishes the ones that
-stall, on `milton-*-finish-7e6d7b3`; auth stays on `milton-auth-renewal-49f5fef`).
+[releases](releases.md). As of 2026-12-10 17:27Z (after `6fb77268`: one short setup
+prompt, standing line first in setup, no paste ask without a mail tool, on
+`milton-*-setup-6fb7726`; auth stays on `milton-auth-renewal-49f5fef`).
 
 ## Services
 
-- **App, MCP, admission, daily check, finish job:** `milton-app-finish-7e6d7b3`,
-  `milton-mcp-finish-7e6d7b3`, `milton-admit-00035-gfr` and jobs `milton-e2e-daily` and
+- **App, MCP, admission, daily check, finish job:** `milton-app-setup-6fb7726`,
+  `milton-mcp-setup-6fb7726`, `milton-admit-00036-7kf` and jobs `milton-e2e-daily` and
   `milton-finish`, all on image
+  `sha256:1baa9ef155a65166598de203c2946b78f374cc40401d1ab9315d54ea5e046bc4` (main at
+  `6fb77268`, tagged `runtime:server-setup-6fb7726`: one 22-word `SETUP_PROMPT` without
+  mail or paste mentions, reordered `setupScript` with standing line first and pasting
+  only as an optional head start, updated empty TPS page copy, dead empty branch removed
+  from Connected AIs; no schema step, no secret change, and no MCP tool, argument or
+  receipt change; amd64 manifest, which Cloud Run shows, `sha256:a683aefb…`; Node
+  v26.14.0). **Rollback:** code only, app and MCP to `milton-app-finish-7e6d7b3` and
+  `milton-mcp-finish-7e6d7b3`, admit to `milton-admit-00035-gfr`, and both jobs
+  (`milton-e2e-daily` and `milton-finish`) to image
   `sha256:76b495ce4ed338df5c0345f2490c139f6782e393b81c72a6474319710891b061` (main at
-  `7e6d7b3e`, tagged `runtime:server-finish-7e6d7b3`: #278 starts a deletion or disconnect
-  in one transaction, adds `server/dist/finish.js` for `milton-finish`, and tells a person
-  on a retry page that Milton keeps retrying; no schema step and no MCP tool, argument or
-  receipt change; amd64 manifest, which Cloud Run shows, `sha256:d246aaad…`; Node
-  v26.14.0). **Rollback:** code only, app and MCP to `milton-app-audit-49f5fef` and
+  `7e6d7b3e`, tagged `runtime:server-finish-7e6d7b3`, #278; amd64 `sha256:d246aaad…`),
+  with no schema step: served setup text and empty-page copy only. Below that, app and
+  MCP to `milton-app-audit-49f5fef` and
   `milton-mcp-audit-49f5fef`, admit to `milton-admit-00034-zs8` and `milton-e2e-daily` to
   image `sha256:384aeb2340c1a15dbb655226c142d3e4b93334d8c3ce1514ed8b45fcb35e7271` (main at
   `49f5feff`, #274 and #275), with no schema step. That image has no
@@ -175,7 +182,10 @@ stall, on `milton-*-finish-7e6d7b3`; auth stays on `milton-auth-renewal-49f5fef`
   `sha256:35ffb003f6a5918ced32bffd039fad9ff9315e108aa98b84c243d601efe2afbd` (#121), with no
   schema step. Below that, `milton-auth-00021-2gc` and image
   `sha256:d394050c2687a6872655b6075d1e3de9f4c2defe4a05353721dd0ea31ec0a832` (#102).
-- **Site:** Vercel production deployment of main (latest site changes: `#271` `16a93ea0`
+- **Site:** Vercel production deployment of main (latest site changes: `6fb77268`
+  replaced `SETUP_PROMPT` and removed `AGENTS_PROMPT`, added `/agents.md` step 5 for the
+  standing line on second/read-only AIs, hid the homepage slip's onboarding row, and
+  aligned `/setup` and `/research`; `#271` `16a93ea0`
   added the email sign-up sentence to step 3 of `/agents.md`, which describes pages only
   `milton-auth-signup-ff2ca27` and later serve; `#254` `f9e3e9c6` added `/robots.txt`,
   `/sitemap.xml`, and published Claude directory link; same-release Turnstile PR adds the
@@ -317,3 +327,6 @@ stall, on `milton-*-finish-7e6d7b3`; auth stays on `milton-auth-renewal-49f5fef`
   `milton-auth-renewal-49f5fef` (it registered, signed in, got consent and listed both
   tools on `milton-auth-logout-f542bed`, with the reviewer account,
   [e2e](e2e.md#the-reviewer-account)).
+- `6fb77268` onboarding on real clients: first setup on an empty account (with and without
+  a mail tool) and second-AI setup via `/agents.md` step 5 (tracked in TODO #8), plus
+  visual inspection of the updated empty TPS page in a browser.

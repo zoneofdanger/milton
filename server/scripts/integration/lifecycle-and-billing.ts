@@ -11,6 +11,96 @@ import { postgresDatabase } from "../../src/store/database";
 import { secret, type ServerIntegrationContext } from "./context";
 import type { IntegrationStage } from "../../../scripts/integration-runner.mts";
 
+/** The app session a native sign-in makes now: its authority, its session
+ * token and the lifecycle calls that session can make. */
+async function appSession(ctx: ServerIntegrationContext) {
+  const { appPool, app, native, config, request, authCookies, appCookies } =
+    ctx;
+  const start = await request(app, config.appOrigin + "/login", appCookies);
+  const authorized = await request(
+    native.handler,
+    start.headers.get("Location")!,
+    authCookies,
+  );
+  assert.equal(
+    (await request(app, authorized.headers.get("Location")!, appCookies))
+      .status,
+    303,
+  );
+  const authority = (
+    await appPool.query(
+      "select subject,sid,binding,incarnation,generation from milton_app.session order by created_at desc limit 1",
+    )
+  ).rows[0];
+  const user = { ...authority, id: authority.subject };
+  const token = appCookies.get("__Host-milton-session")!;
+  return { user, token, deletions: ctx.lifecycleFor(user, token) };
+}
+
+/** A new verified person, signed in to native and the app, with an account. */
+async function freshAccount(ctx: ServerIntegrationContext, email: string) {
+  const { owner, native, config, request, authCookies, appCookies, mail } = ctx;
+  await owner.query(
+    'delete from milton_auth."rateLimit"; delete from milton_guard.rate_bucket',
+  );
+  authCookies.clear();
+  appCookies.clear();
+  const password = "Fictional deletion race password";
+  await request(native.handler, ISSUER + "/sign-up/email", authCookies, {
+    email,
+    password,
+    name: "Fictional race",
+  });
+  await native.handler(
+    new Request(mail.findLast((m) => m.kind === "verify")!.url),
+  );
+  assert.equal(
+    (
+      await request(native.handler, ISSUER + "/sign-in/email", authCookies, {
+        email,
+        password,
+      })
+    ).status,
+    200,
+  );
+  const session = await appSession(ctx);
+  const { userId } = await lookupIdentityAccount(config, {
+    provider: ISSUER,
+    subject: session.user.subject,
+  });
+  const erased = async () =>
+    (
+      await owner.query("select count(*)::int n from users where id=$1", [
+        userId,
+      ])
+    ).rows[0].n === 0;
+  return { ...session, userId, erased };
+}
+
+/** Until `n` lock requests are waiting. */
+async function waitForLocks(
+  owner: ServerIntegrationContext["owner"],
+  n: number,
+  what: string,
+) {
+  for (let waited = 0; ; waited += 20) {
+    const waiting = (
+      await owner.query<{ n: number }>(
+        "select count(*)::int n from pg_locks where not granted",
+      )
+    ).rows[0]!.n;
+    if (waiting >= n) return;
+    assert(waited < 5000, what);
+    await new Promise((resolve) => setTimeout(resolve, 20));
+  }
+}
+
+const gate = () => {
+  let open = () => {};
+  const opened = new Promise<void>((resolve) => (open = resolve));
+  return { open: () => open(), opened };
+};
+
 export const lifecycleAndBillingStages: readonly IntegrationStage<ServerIntegrationContext>[] =
   [
     {
@@ -1181,7 +1271,6 @@ export const lifecycleAndBillingStages: readonly IntegrationStage<ServerIntegrat
         await ctx.ensureAppServices();
         const {
           owner,
-          appPool,
           url,
           app,
           native,
@@ -1189,107 +1278,24 @@ export const lifecycleAndBillingStages: readonly IntegrationStage<ServerIntegrat
           request,
           authCookies,
           appCookies,
-          mail,
           stripe,
           lifecycleFor,
         } = ctx;
         {
           const signedUp = async (email: string) => {
-            await owner.query(
-              'delete from milton_auth."rateLimit"; delete from milton_guard.rate_bucket',
+            const { userId, user, token, erased } = await freshAccount(
+              ctx,
+              email,
             );
-            authCookies.clear();
-            appCookies.clear();
-            const racePassword = "Fictional deletion race password";
-            await request(
-              native.handler,
-              ISSUER + "/sign-up/email",
-              authCookies,
-              {
-                email,
-                password: racePassword,
-                name: "Fictional race",
-              },
-            );
-            await native.handler(
-              new Request(mail.findLast((m) => m.kind === "verify")!.url),
-            );
-            assert.equal(
-              (
-                await request(
-                  native.handler,
-                  ISSUER + "/sign-in/email",
-                  authCookies,
-                  { email, password: racePassword },
-                )
-              ).status,
-              200,
-            );
-            const start = await request(
-              app,
-              config.appOrigin + "/login",
-              appCookies,
-            );
-            const authorized = await request(
-              native.handler,
-              start.headers.get("Location")!,
-              authCookies,
-            );
-            assert.equal(
-              (
-                await request(
-                  app,
-                  authorized.headers.get("Location")!,
-                  appCookies,
-                )
-              ).status,
-              303,
-            );
-            const authority = (
-              await appPool.query(
-                "select subject,sid,binding,incarnation,generation from milton_app.session order by created_at desc limit 1",
-              )
-            ).rows[0];
-            const { userId } = await lookupIdentityAccount(config, {
-              provider: ISSUER,
-              subject: authority.subject,
-            });
             // Waiting for its trial, as the subscription backfill finds an account.
             await owner.query(
               "update trial_accounts set stripe_customer_id=null,stripe_subscription_id=null,subscription_status=null where user_id=$1",
               [userId],
             );
-            const deletions = lifecycleFor(
-              { ...authority, id: authority.subject },
-              appCookies.get("__Host-milton-session")!,
-            );
-            const erased = async () =>
-              (
-                await owner.query(
-                  "select count(*)::int n from users where id=$1",
-                  [userId],
-                )
-              ).rows[0].n === 0;
-            return { userId, deletions, erased };
+            return { userId, deletions: lifecycleFor(user, token), erased };
           };
-          // Until `n` lock requests are waiting.
-          const lockWaiters = async (n: number, what: string) => {
-            for (let waited = 0; ; waited += 20) {
-              const waiting = (
-                await owner.query<{ n: number }>(
-                  "select count(*)::int n from pg_locks where not granted",
-                )
-              ).rows[0]!.n;
-              if (waiting >= n) return;
-              assert(waited < 5000, what);
-              await new Promise((resolve) => setTimeout(resolve, 20));
-            }
-          };
-          const gate = () => {
-            let open = () => {};
-            const opened = new Promise<void>((resolve) => (open = resolve));
-            return { open: () => open(), opened };
-          };
+          const lockWaiters = (n: number, what: string) =>
+            waitForLocks(owner, n, what);
           // The Stripe stub for these cases: each call is recorded, and a customer or
           // subscription create awaits its hook before it answers.
           const billing = config.billing!;

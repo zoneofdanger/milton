@@ -17,7 +17,7 @@ Local commands and landing content are in [apps/site/README.md](../apps/site/REA
 
 - Astro builds static pages (`output: "static"`, site `https://www.meetmilton.com`) and
   copies the shared fonts and favicons from the theme into `apps/site/public/` alongside
-  the site's own static assets (`og-image.png`, `apple-touch-icon.png`, `milton-demo-16x9.mp4`); the site serves
+  the site's own static assets (`og-image.png`, `apple-touch-icon.png`); the site serves
   the theme's Latin JetBrains Mono subset at the regular font URL.
 - Vercel builds and publishes the site from main on every push; a branch build is only
   ever a preview. Vercel hosts nothing else.
@@ -25,13 +25,19 @@ Local commands and landing content are in [apps/site/README.md](../apps/site/REA
   forwarded-client packages, `packages/runtime/package.json`, `server/package.json`, and
   the root `package.json`, `bun.lock` and `tsconfig.base.json`. CI builds that same set
   ([checks](checks.md)).
+- `apps/site/vercel.json` sets `"trailingSlash": false`, so slashed page URLs
+  redirect with HTTP 308 to their canonical unslashed paths (matching `/sitemap.xml`
+  and every `<link rel="canonical">`).
 - Fonts are served with a one-year immutable cache header.
 - Every response also carries `X-Content-Type-Options: nosniff`,
-  `Referrer-Policy: strict-origin-when-cross-origin` and
-  `Content-Security-Policy: frame-ancestors 'none'`, so no other site can frame a page;
-  the policy sets nothing else. All of `apps/site/vercel.json`'s header blocks apply
-  together; none repeats a header another sets. HSTS is left to Vercel's default for a
-  custom domain.
+  `Referrer-Policy: strict-origin-when-cross-origin`,
+  `Permissions-Policy: camera=(), microphone=(), geolocation=()`, and a
+  `Content-Security-Policy` restricting loads to `'self'` (with `'unsafe-inline'` for
+  Astro scripts/styles, `'wasm-unsafe-eval'` for `/demo`'s `asciinema-player`,
+  `img-src 'self' data:`, `frame-ancestors 'none'`, `base-uri 'self'`,
+  `form-action 'self'` and `object-src 'none'`). All of `apps/site/vercel.json`'s
+  header blocks apply together; none repeats a header another sets. HSTS is left to
+  Vercel's default for a custom domain.
 
 ## Pages
 

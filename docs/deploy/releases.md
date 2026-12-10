@@ -122,9 +122,11 @@ in production without it.
   the new image, then run it by hand and wait for it
   (`gcloud run jobs execute milton-auth-maint --project=milton-510506 --region=us-east4 --wait`;
   a run can take about 7½ minutes at worst, [cloud](cloud.md#cloud-resources)). Only a
-  succeeded execution passes, and the gate below waits for it. An overlap with a scheduled
-  run is safe: the later one logs `overlapped: true` and exits 0
-  ([apps/auth/README.md](../../apps/auth/README.md#live-authority-admission-and-lifecycle)).
+  succeeded execution whose log line says `"overlapped":false` passes, and the gate below
+  waits for it. A run that overlaps a scheduled one is safe but proves nothing: it logs
+  `overlapped: true`, skips the expiry cleanup and exits 0
+  ([apps/auth/README.md](../../apps/auth/README.md#live-authority-admission-and-lifecycle)),
+  so wait for the other execution to finish and run it again.
 - Auth's Cloud Run service must resolve public DNS (the default metadata resolver does):
   the mail domain check reads MX records.
 

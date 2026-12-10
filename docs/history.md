@@ -23,6 +23,58 @@ Earlier records are in git history: the last runbook holding them is at commit 4
 (`git show 492b96a:server/deploy/README.md`), and the runbook's later versions are in
 `git log -p server/deploy/README.md` until 2026-11-10, when this file began.
 
+## 2026-12-10: The MCP host answers Muse's domain challenge (`milton-*-muse-c75a0a3`, PR #287)
+
+- **#287 (`c75a0a3f`), server, with Peter's "Merge and release" (merging #287 once CI was
+  green, the server release, the live check and pressing Muse's "Verify file") in T3 Code
+  on 2026-12-10 PST; server image from main `6fb77268` -> `c75a0a3f`.** Muse's connector
+  platform proves control of the MCP host by fetching
+  `/.well-known/muse-challenge/<token>`, which must answer 200 with only the line
+  `muse-challenge=<token>` as plain text, with no sign-in and no redirect. The MCP host's
+  catch-all sent that path to the app host with a 308. #287 adds the route beside
+  OpenAI's challenge (#261): `GET` and `HEAD` answer 200 `text/plain; charset=utf-8` with
+  `Cache-Control: no-store`, other methods 405, and only Milton's one token answers. No
+  schema change, no secret change, and no MCP tool, argument or receipt change. Auth and
+  the site are unchanged.
+- **Review and checks:** a builder session (Claude Code, Opus 5.5) wrote it; the
+  coordinating session, which did not, read the diff and reran the four checks on
+  `179f100f` (`check-types`, `bun test` 335 pass, `format:check`, `agent-docs check`, all
+  exit 0). CI passed on #287 (`checks`, `integration`, `images`). No separate cold
+  review: one route copying #261's shape. The merge commit's tree equals `179f100f`'s.
+- **Deploy** (server image, [releases](deploy/releases.md)):
+  - Server image `sha256:8c7cdc3f11be9b3a30ae2bb678debfdfaf3f4a7549b15bbc438dfe2965722e86`
+    (amd64 `sha256:08f980ffa2ef8bf1e7d4e038b172271ab7ffaa9bbd09742ddf07e1a2bc1969a3`; Node
+    v26.14.0, user `node`, fails closed without secrets, the route and token present in
+    `server/dist/cloud-run.js`), tagged `runtime:server-muse-c75a0a3`, built from a clean
+    `git archive` of `c75a0a3f`.
+  - Admission `milton-admit-00037-znt` from `admit.service.json` at `19:44:21Z`
+    (`--dry-run` first; unauthenticated POST 403).
+  - Staged `milton-app-muse-c75a0a3` and `milton-mcp-muse-c75a0a3` with `--no-traffic`
+    at `19:45:11Z` (env `3` beside `4`, key `2`, unchanged); moved 100% of traffic on the
+    app at `19:45:43Z` and on MCP at `19:45:49Z`; moved `milton-e2e-daily` and
+    `milton-finish` to the image by `19:46:21Z` with no execution running.
+  - Manual runs passed: `milton-finish-wrqwr` (exit 0, `lifecycle_finish`, `found=0`,
+    `finished=0`, `failed=0`), `milton-e2e-daily-6lkwq` (exit 0), and `probe-forms.ts`
+    (`PASS: form post reached the sign-in check (403)`).
+- **Live checks:** the challenge URL on `mcp.meetmilton.com` answers `GET` 200
+  `text/plain; charset=utf-8`, `no-store`, with the exact line, and `HEAD` 200; another
+  token under the prefix still gets the 308; OpenAI's challenge 200; app `/health` and
+  `/` 200, HTTP redirect 308; MCP `/health` 200, unauthenticated POST `/mcp` 401, CORS
+  preflight 200, direct `run.app` 404; auth `/api/auth/ok` 200; admit unauthenticated
+  POST 403. Muse's "Verify file" then passed in its portal (11:47 AM PST).
+- **Gate** at `19:56:47Z`: clean, exit 0 with 0 alerts open or opened since `19:44:21Z`,
+  0 `ERROR`+ logs or 5xx across Cloud Run services and jobs, and 0 requests on older app,
+  MCP or admission revisions after `19:47:00Z`. The first scheduled `milton-finish` run on
+  the new image (`milton-finish-9p9mr` at `19:50:06Z`) succeeded (`1 / 1`).
+- **Rollback:** code only: `milton-app-setup-6fb7726`, `milton-mcp-setup-6fb7726`,
+  `milton-admit-00036-7kf`, and both jobs (`milton-e2e-daily` and `milton-finish`) to
+  image `sha256:1baa9ef1…`, with no schema step ([serving](deploy/serving.md)). It
+  brings back the 308 on the challenge path, so a repeat of Muse's check would fail.
+- **Not yet observed:** Muse's client signing in through consent to a token and listing
+  both tools (an authorize request naming its client document reached the sign-in
+  page), and Muse's review of the listing. Muse's challenge expires on 2026-12-17; a new
+  challenge after that means a new token and another release.
+
 ## 2026-12-10: One short setup prompt, standing line first, no paste ask (`milton-*-setup-6fb7726`, commit `6fb77268`)
 
 - **`6fb77268`, server and site, with Peter's "go" (the spec), "Merge agent/revisit-onboarding-setup-prompt into main, push main..." (direct fast-forward merge while GitHub's PR creation API returned HTTP 500s) and "go" (Cloud Run server release) in T3 Code on 2026-12-10 PST; server image from main `7e6d7b3e` -> `6fb77268`.**

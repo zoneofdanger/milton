@@ -258,7 +258,10 @@ a reconnect.
   exist, so the person checks their TPS page and TPS.md before a save with a new
   request_id). `tool_replaced` rereads with `get_report`.
 - The SDK's plain-text argument refusals become such bodies, `invalid_arguments` with
-  the SDK's text as `message`.
+  the SDK's text as `message`. That text names each field and why, never only "Invalid
+  input": a blank memo's words say they "must not be empty or only whitespace", and a
+  one-line field ([memos](memos.md#bounds)) that is empty, too long or holds a line
+  break, tab or other control character says it must be one line of at most its limit.
 - Memo codes get their own steps: `request_too_large` resaves the memo without
   `started_from`, with `first_draft_missing` in place of a sent `first_draft`; `memos_off` stops saving drafts, saving only writing
   the person asks to remember; `invalid_kind` and `invalid_memo` reread for a valid id.

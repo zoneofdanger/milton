@@ -1561,3 +1561,54 @@ test("mixed-shape memos hit memoShape, bidi checks stay schema-scoped, and valid
     await local.dispose();
   }
 });
+
+test("create_memo refusals for a blank final and for a one-line field that isn't one line say what is wrong", async () => {
+  const server = createMiltonServer(stubStore(), () => {});
+  const client = new Client({ name: "refusal-reason-test", version: "1.0.0" });
+  const [clientTransport, serverTransport] =
+    InMemoryTransport.createLinkedPair();
+  try {
+    await server.connect(serverTransport);
+    await client.connect(clientTransport);
+    const context = {
+      summary: "confirming a fictional delivery date",
+      medium: "email" as const,
+    };
+    const refusal = async (args: Record<string, unknown>) => {
+      const result = await client.callTool({
+        name: "create_memo",
+        arguments: { request_id: crypto.randomUUID(), ...args },
+      });
+      expect(result.isError).toBe(true);
+      const body = read(result as never);
+      expect(body).toMatchObject({
+        error: "invalid_arguments",
+        next: { action: "fix_input" },
+      });
+      expect(body.message).not.toContain("Invalid input");
+      return body.message as string;
+    };
+    for (const final of ["", " \n\t "])
+      expect(await refusal({ memo: { final, context } })).toContain(
+        "memo.final: must not be empty or only whitespace",
+      );
+    const twoLines = "confirming a delivery\nand a fictional invoice";
+    for (const [field, max] of [
+      ["summary", 200],
+      ["audience", 100],
+      ["purpose", 100],
+    ] as const) {
+      const broken = { ...context, [field]: twoLines };
+      const said = `context.${field}: must be one line of at most ${max} characters, with no line break, tab or other control character`;
+      expect(
+        await refusal({ memo: { final: "Tuesday works.", context: broken } }),
+      ).toContain(`memo.${said}`);
+      expect(
+        await refusal({ memo_context: { memo_id: "m1", context: broken } }),
+      ).toContain(`memo_context.${said}`);
+    }
+  } finally {
+    await client.close();
+    await server.close();
+  }
+});

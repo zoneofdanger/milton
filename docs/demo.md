@@ -266,3 +266,22 @@ Code's partial redraws, so the input box never appeared.
 
 - The idle limit trims only pauses with no output. Claude Code's spinner redraws while a
   reply is written, so model time stays in the cast at full length.
+
+## Email demo video
+
+`scripts/demo/render-video.ts` renders the 29.5 s Office Space coworker-email comparison
+video (`apps/site/public/milton-demo-16x9.mp4`, 1920×1080 30 fps H.264) from the real
+Bill and Peter outputs in `apps/site/src/data/try-it.json` (with Office Space recipient
+names and the same plain-draft em dashes noted in [site](site.md)). It serves the HTML
+scenes with the theme fonts from `packages/theme/public/fonts/`, captures every frame via
+headless Google Chrome over CDP, and pipes PNG frames into `ffmpeg`. The trial length is
+imported from `packages/theme/facts.ts`.
+
+Needs Bun, Google Chrome (`CHROME_PATH` overrides auto-detection) and `ffmpeg`
+(`FFMPEG_PATH` overrides auto-detection).
+
+```sh
+bun scripts/demo/render-video.ts                           # 16:9 -> apps/site/public/milton-demo-16x9.mp4
+bun scripts/demo/render-video.ts --4x3 --out <path>.mp4    # 4:3 (1440x1080)
+bun scripts/demo/render-video.ts --keyframes-only <dir>    # 5 scene PNGs, no ffmpeg
+```

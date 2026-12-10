@@ -128,14 +128,20 @@ gcloud compute target-https-proxies update milton-mcp --global --ssl-policy=milt
 
 After propagation, verify TLS 1.0/1.1 refusal and trusted TLS 1.2/1.3 connections.
 `milton-mcp-http` provides only a method-preserving 308 HTTPS redirect using
-[http-redirect.yaml](../../server/deploy/http-redirect.yaml). Preserve the certificate DNS
-authorization CNAMEs for app, MCP and auth. Apex, www and mail records stay unchanged.
-Validate URL maps with
+[http-redirect.yaml](../../server/deploy/http-redirect.yaml): `app.meetmilton.com` and
+`auth.meetmilton.com` each go to their own host over HTTPS, and every other host to
+`mcp.meetmilton.com`, keeping the path and query. Until 2026-12-09 the file had no auth
+rule, so `http://auth.meetmilton.com/reset-password?token=…` went to the MCP host, which
+sent it on to the app host, which has no such page; the auth rule is live once the file
+is imported (`gcloud compute url-maps import milton-mcp-http --global --source=…`, Peter's
+go). Preserve the certificate DNS authorization CNAMEs for app, MCP and auth. Apex, www and
+mail records stay unchanged. Validate URL maps with
 `gcloud compute url-maps validate --global --load-balancing-scheme=EXTERNAL_MANAGED --source=<file>`
-before importing them. ⚠ Neither file holds the `auth.meetmilton.com` host rule:
-`https-routing.yaml` sends every host but app to `milton-mcp`, and `http-redirect.yaml`
-redirects every host but app to `mcp.meetmilton.com`. Importing either as it is would route
-the auth host to MCP, so export the live map first and work from that.
+before importing them; adding a `tests:` list (host, path, `expectedOutputUrl`,
+`expectedRedirectResponseCode`) to a scratch copy checks where each host goes. ⚠
+`https-routing.yaml` does not hold the `auth.meetmilton.com` host rule: it sends every
+host but app to `milton-mcp`, so importing it as it is would route the auth host to MCP.
+Export the live map first and work from that.
 
 **DMARC (Peter's go, 2026-11-09):** Cloudflare DMARC Management is enabled for
 meetmilton.com, at `p=none` with reports in the Cloudflare dashboard (`notifications.`

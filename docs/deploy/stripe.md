@@ -42,6 +42,11 @@ in.
 Payment methods come from the Dashboard's default payment method configuration, which is
 Peter's. No code sets payment method types.
 
+The one live product is named "Milton", with the description "Milton makes your AI write
+like you." (Peter, 2026-12-10). Both are Dashboard settings and no code sets them: the
+server names only the price. Customers see the name as their plan in the portal, and Stripe
+shows the description at Checkout and in the portal.
+
 Stripe's customer emails are Dashboard settings too, and no code sends them. In live mode,
 all three stay on:
 

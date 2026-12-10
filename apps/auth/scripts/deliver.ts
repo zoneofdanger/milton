@@ -9,7 +9,10 @@ import { refusal } from "../src/refusal.ts";
 
 // No argument is the dry run; exactly --apply delivers. Anything else is
 // refused, so a mistyped job argument fails instead of passing as a dry run.
-if (process.argv.length === 2) {
+// In a Cloud Run job (which sets CLOUD_RUN_JOB) no argument is refused too: a
+// job whose --apply was dropped would otherwise pass every minute and send
+// nothing.
+if (process.argv.length === 2 && !process.env.CLOUD_RUN_JOB) {
   console.log(
     "Dry run: no database or mail operation. Explicit --apply requires auth runtime environment.",
   );

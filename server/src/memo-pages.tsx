@@ -148,13 +148,13 @@ export function registerMemoRoutes(app: BrowserRouter) {
     "/tps/request/remove",
     {
       POST: async (ctx) => {
-        const { store, chrome } = await memoAccess(ctx);
+        const { user, store, chrome } = await memoAccess(ctx);
         const form = await ctx.readForm();
         const value = form.get("memo") ?? "";
         const memo = ID.test(value) ? value : undefined;
         if (!memo || !(await store.removeRequest(memo)))
           return memoNotFoundPage(
-            chrome,
+            { ...chrome, menuBilling: await ctx.accountBilling(user) },
             "This memo is forgotten or does not exist.",
           );
         return Response.redirect(

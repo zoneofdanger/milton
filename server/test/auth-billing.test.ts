@@ -271,8 +271,8 @@ test("the account menu offers the way to pay on every signed-in page, and the no
       trial_end=clock_timestamp()+${left}::interval,
       current_period_start=clock_timestamp()-${renewed}::interval`);
   // The two places billing can appear on a page, cut out of its HTML.
-  const read = async (path = "/") => {
-    const html = await (await send(path)).text();
+  const read = async (path = "/", form?: Record<string, string>) => {
+    const html = await (await send(path, form)).text();
     const panel = html.slice(
       html.indexOf('<div class="menu-panel"'),
       html.indexOf("</header>"),
@@ -317,6 +317,12 @@ test("the account menu offers the way to pay on every signed-in page, and the no
       ...memoPages,
     ])
       expect([path, await read(path)]).toEqual([
+        path,
+        { menu: ["checkout", "Add a card"], csrf: true, note: null },
+      ]);
+    // The not-found answers to a memo's two forms are signed-in pages too.
+    for (const path of ["/tps/forget", "/tps/request/remove"])
+      expect([path, await read(path, { memo: crypto.randomUUID() })]).toEqual([
         path,
         { menu: ["checkout", "Add a card"], csrf: true, note: null },
       ]);

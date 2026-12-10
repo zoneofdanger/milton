@@ -145,7 +145,12 @@ body), each request bounded at 15 s:
 
 1. `secrets`: the email must end `.invalid` and the key be well formed.
 2. `sign_in`: app `/login`, the auth sign-in page and form, the code flow; the app must show
-   "Signed in as" this email.
+   "Signed in as" this email. Its cookie jar keeps cookies as a browser does: each goes
+   only to paths under its `Path`, and a `__Secure-` cookie without `Secure`, or a
+   `__Host-` cookie without `Secure`, with a `Path` other than `/` or with a `Domain`
+   that is not empty, fails the step with `cookie_rejected`, since a browser would refuse
+   it and sign the person out. A cookie past its `Max-Age`, or its `Expires` when it has
+   no `Max-Age`, is dropped and never sent.
 3. `key_owner`, before any MCP request: Connected AIs must show this email and list
    this key's public id, or the run stops with `key_not_on_account` and the key is never
    sent, so another account's key supplied by mistake is never authenticated or marked

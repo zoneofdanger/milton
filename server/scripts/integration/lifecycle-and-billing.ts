@@ -9,7 +9,7 @@ import { lookupIdentityAccount, StoreError } from "../../src/store";
 import { createConnectionKey } from "../../src/store/connection-keys";
 import { postgresDatabase } from "../../src/store/database";
 import { secret, type ServerIntegrationContext } from "./context";
-import type { IntegrationStage } from "./runner";
+import type { IntegrationStage } from "../../../scripts/integration-runner.mts";
 
 export const lifecycleAndBillingStages: readonly IntegrationStage<ServerIntegrationContext>[] =
   [

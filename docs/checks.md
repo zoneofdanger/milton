@@ -32,7 +32,9 @@ What to run before handing work back is in [agents/working](agents/working.md).
   not deploy. Both integration entrypoints support `--list` (instant stage listing with no
   Postgres cluster), `--filter <substring>` (case-insensitive substring match with
   prerequisite setup; exits 1 on 0 matches), and print stage-named, source-mapped,
-  secret-redacted failure diagnostics (`<= 200` chars per `AssertionError` field). The
+  secret-redacted failure diagnostics (`<= 200` chars per `AssertionError` field), from
+  one shared stage runner, `scripts/integration-runner.mts`, which is test-only: neither
+  image's build context names `scripts/`, so it ships in neither image. The
   server integration suite (`server/scripts/integration/context.ts`) and the deletion
   inventory test share the 7-phase fresh-schema bootstrap manifest in
   `server/test/fresh-schema.ts` ([database](database.md#migrations)).
@@ -79,6 +81,9 @@ checked-out commit itself, which would count no migration as new.
   `apps/auth/migrations/` is numbered above main's highest in its track, with a number
   of its own; the Drizzle journal's idx and tag run without gaps and its `when` values
   strictly increase.
+- A new Drizzle migration starts with exactly `SET LOCAL lock_timeout = '5s';`, as every
+  one since 0008 does ([migrations](deploy/migrations.md#neon-lessons)); any other value,
+  `'0s'` (no timeout) included, fails.
 - `scripts/released-migrations.sha256` locks every migration file and Drizzle snapshot;
   main's entries never change. Lock a new one with
   `bun scripts/check-migrations.ts --update` and commit the manifest with it.

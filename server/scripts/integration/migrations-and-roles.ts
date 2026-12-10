@@ -23,7 +23,7 @@ import { POOL_IDLE_MS, postgresDatabase } from "../../src/store/database";
 import { compareRequestRules } from "../../test/request-rules";
 import { checkProductRuntimeRole } from "../check-runtime-role";
 import type { ServerIntegrationContext } from "./context";
-import type { IntegrationStage } from "./runner";
+import type { IntegrationStage } from "../../../scripts/integration-runner.mts";
 
 export const migrationsAndRolesStages: readonly IntegrationStage<ServerIntegrationContext>[] =
   [

@@ -9,7 +9,7 @@ import {
   type AuthIntegrationContext,
   type OAuthClient,
 } from "./context.ts";
-import type { IntegrationStage } from "./runner.ts";
+import type { IntegrationStage } from "../../../../scripts/integration-runner.mts";
 
 async function withMultiApprovalHarness(
   ctx: AuthIntegrationContext,

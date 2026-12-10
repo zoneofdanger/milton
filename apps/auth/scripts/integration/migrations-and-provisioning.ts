@@ -25,7 +25,7 @@ import {
   type OutputFs,
 } from "../provision.ts";
 import { secret, TEST_PEER, type AuthIntegrationContext } from "./context.ts";
-import type { IntegrationStage } from "./runner.ts";
+import type { IntegrationStage } from "../../../../scripts/integration-runner.mts";
 
 export const migrationAndProvisioningStages: readonly IntegrationStage<AuthIntegrationContext>[] =
   [

@@ -16,7 +16,7 @@ import {
   runSelectedStages,
   selectStages,
   type IntegrationStage,
-} from "./integration/runner";
+} from "../../scripts/integration-runner.mts";
 import { testAccountAndE2eStages } from "./integration/test-account-and-e2e";
 
 const [

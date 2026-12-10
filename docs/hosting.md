@@ -72,7 +72,10 @@ are in [server/README.md](../server/README.md).
   Its build context is an allowlist: `.dockerignore` (for auth,
   `apps/auth/Dockerfile.dockerignore`) names each file the build reads and leaves out
   hidden files such as `.env*` and `.dev.vars`, keys, tests, dependencies and build
-  output at any depth. The auth service has its own image (`apps/auth/Dockerfile`).
+  output at any depth. The auth service has its own image (`apps/auth/Dockerfile`),
+  which ships only `cloud-run.js`, the jobs' `deliver.js` and `maintain.js`, and the
+  public assets; the `app.js` its build also writes for the integration fixtures stays
+  out.
 - The app role serves browser pages and an exact list of public assets; the MCP role
   needs no browser cookie secret.
 - `admit` (`milton-admit`) serves only auth's `POST /internal/auth/admit` and
@@ -226,7 +229,8 @@ All under `server/scripts/`.
 - `e2e.ts` checks a deployment end to end on the test account only: a browser sign-in
   (following redirects, Continue pages and native's JSON redirects, which native sends
   because Node's fetch always says `Sec-Fetch-Mode: cors`, only to the app and auth
-  origins) that must show the account and list the key's public id before the key is
+  origins, sending each cookie only under its `Path` and refusing a `__Host-` or
+  `__Secure-` cookie a browser would reject) that must show the account and list the key's public id before the key is
   sent anywhere; an MCP connection with that key listing exactly the two tools; then a
   gate before any write (the report's memo count at most 5 and equal to the examples it
   serves, every one this check's own: kind `e2e check`, your words); forgetting those

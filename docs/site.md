@@ -103,36 +103,31 @@ charset=utf-8`) lists every indexable `.astro` page using its canonical unslashe
   "Try Milton free" is the only button. Its swappable lines sit in one object at the top
   of `apps/site/src/pages/index.astro`. The slip's optional onboarding row is empty and
   hidden, so the slip shows the three steps (Peter, 2026-12-10).
-- The try-it folder lets a visitor pick one of three fictional people (Bill, Peter,
-  Joanna, first names only) by folder tab and one of three requests, and shows two papers
-  side by side, each headed with its word count: "Your AI today" on plain paper and
-  "With Milton" on a sheet, each at its own height. Visitors can't paste their own
-  writing (Peter, 2026-11-10). Bill and "Ask for something" show first.
-- The nine pairs are real drafts from the same system prompt and request through the
-  `chat-latest` alias (ChatGPT's current model), which may point at a newer model over
-  time: the plain ones on 2026-11-10, the Milton ones on 2026-11-12. Each Milton draft
-  was given what Milton serves after setup: its instructions, its two tools and one
-  `get_report` result holding the person's five pasted emails as examples, with no change
-  lines, since these people have no first drafts yet. They are stored in
-  `apps/site/src/data/try-it.json`, whose provenance note lists every edit: the bold
-  markers around the subject line are dropped on both sides, two or three spaced em
-  dashes were added by hand to each "Your AI today" email for effect (Peter,
-  2026-11-10), Bill's fictional employer is renamed in the plain emails, and one plain
-  email's subject is shortened. The "With Milton" emails are otherwise as generated, each
-  on its first try; `try-it-milton-originals.json` beside it keeps them exactly as
-  returned, with their requests, and the site does not import it. The folder's foot says
-  the dashes were added.
-- The folder's foot holds a closed disclosure ("See what Milton has on file for Bill")
-  with the emails on file for that person.
-- Everything is rendered at build time with no motion. Without JavaScript every person
-  and pair shows as plain sections with every email open; with it, the tabs and shared
-  request picker (real buttons with `aria-pressed`) swap the pair in place without
-  announcements. On screens up to 767px wide the price caption sits above the tabs, the
-  requests are one native select, and the plain email shows its first lines with a
-  "Read all N words" button, so both papers start in the first screen. Picks, and clicks
-  on the hero's "Try Milton free" button (not the closing one), are wired in
-  `apps/site/src/pages/index.astro` and sent as Vercel Analytics custom events with the
-  current pick.
+- The try-it walkthrough (`TryItBox.astro`, replaced 2026-12-10 per Peter) is a pure
+  HTML/CSS/JS animated player matching `milton-demo-16x9.mp4` without loading a video:
+  three looping scenes (Bill Lumbergh's email comparison, Bill's code-diff memo tweaks on
+  a TPS Report sheet, and Peter Gibbons's email comparison) with scene tabs (`aria-pressed`),
+  a clickable progress bar, and a Play/Pause button. Visitors can't paste their own writing
+  (Peter, 2026-11-10).
+- The Bill and Peter email pairs come from the real drafts stored in
+  `apps/site/src/data/try-it.json` (generated from the same system prompt and request
+  through `chat-latest`: plain ones on 2026-11-10, Milton ones on 2026-11-12, each Milton
+  draft given one `get_report` result holding five pasted emails; `try-it-milton-originals.json`
+  keeps them as returned). As noted in the walkthrough's footer, spaced em dashes were added
+  by hand to each plain email for effect (Peter, 2026-11-10), Bill's fictional employer is
+  renamed in the plain email, and Office Space recipient names (Michael Bolton, Tom
+  Smykowski) are substituted in the display.
+- Under the stage sit the provenance note and a closed disclosure ("See what Milton has on
+  file for Bill" / "Peter") showing the five emails on file from `try-it.json`.
+- Motion is allowed on the homepage walkthrough (Peter, 2026-12-10). Without JavaScript all
+  three scenes render stacked and fully revealed; with `prefers-reduced-motion: reduce`, the
+  player starts paused on Bill's fully revealed frame; off-screen playback pauses via
+  `IntersectionObserver`. Clicking a scene tab jumps straight to that scene's completed
+  frame and pauses auto-advance. On screens up to 820px wide the side-by-side email cards
+  and diff rows stack vertically, and up to 767px the price caption sits above the tabs.
+  Scene tab picks, and clicks on the hero's "Try Milton free" button (not the closing one),
+  are wired in `apps/site/src/pages/index.astro` and sent as Vercel Analytics custom events
+  with the current pick.
 - The setup widget on `/setup` copies the shared setup prompt ([setup](setup.md)), falls back to
   manual selection, and closes on Escape, an outside click, or any element outside it
   taking focus (from the panel or from elsewhere), so focus never lands on a control the

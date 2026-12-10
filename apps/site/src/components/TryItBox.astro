@@ -1,244 +1,708 @@
 ---
 import data from "../data/try-it.json";
 
-/* Static: every person and request is in the HTML. Without script all of it
-   reads as plain sections; the script shows the tabs, the request picker and
-   one pair. */
-type Side = {
-  words: number;
-};
-type Pair = {
-  plain: string;
-  milton: string;
-  changed: { plain: Side; milton: Side };
-};
+/* Pure HTML/CSS/JS animated walkthrough matching apps/site/public/milton-demo-16x9.mp4.
+   Without script all three scenes render stacked and fully revealed; with script,
+   it auto-plays Bill -> How it works -> Peter on a loop, honors
+   prefers-reduced-motion, and lets visitors jump between scenes or pause. */
 type Person = {
   id: string;
   name: string;
-  role: string;
   pastes: { situation: string; text: string }[];
-  pairs: Record<string, Pair>;
 };
 
 interface Props {
-  /** The mono caption beside the tabs (above them on a phone). */
+  /** The mono caption above the stage (price and trial). */
   caption: string;
-  /** The line at the folder's foot, saying how the emails were made. */
+  /** The provenance note under the stage. */
   note: string;
 }
 const { caption, note } = Astro.props;
 
 const people = data.people as Person[];
-const { requests, defaults } = data;
+const billPastes = people.find((p) => p.id === "bill")?.pastes ?? [];
+const peterPastes = people.find((p) => p.id === "peter")?.pastes ?? [];
+
+const scenes = [
+  { id: "bill", label: "Bill Lumbergh", role: "manager" },
+  { id: "tweaks", label: "How it works", role: "code diff" },
+  { id: "peter", label: "Peter Gibbons", role: "engineer" },
+] as const;
 ---
 
 <section
-  class="try-it"
+  class="demo-box"
   aria-labelledby="try-it-title"
   data-try-it
-  data-person={defaults.person}
-  data-request={defaults.request}
+  data-person="bill"
+  data-request="ask"
 >
   <h2 class="visually-hidden" id="try-it-title">
     See the difference
   </h2>
-  <p class="file-caption file-caption-phone">{caption}</p>
-  <div class="tab-row">
+
+  <p class="price-caption price-caption-phone">{caption}</p>
+
+  <div class="controls-bar">
     <div
-      class="tabs"
+      class="scene-tabs"
       role="group"
-      aria-label="Fictional person"
+      aria-label="Demo scenes"
       data-picker
       hidden
     >
-      {people.map((person) => (
+      {scenes.map((scene, idx) => (
         <button
           type="button"
-          class="tab"
-          data-pick="person"
-          value={person.id}
-          aria-pressed={person.id === defaults.person ? "true" : "false"}
+          class="scene-tab"
+          data-scene-pick={scene.id}
+          aria-pressed={idx === 0 ? "true" : "false"}
         >
-          <span class="tab-in">
-            <span class="tab-name">{person.name}</span>
-            <span class="tab-role">
-              <span class="tab-dot"> · </span>
-              {person.role}
-            </span>
-          </span>
+          <span class="tab-name">{scene.label}</span>
+          <span class="tab-role"> · {scene.role}</span>
         </button>
       ))}
     </div>
-    <p class="file-caption file-caption-wide">{caption}</p>
+
+    <div class="controls-right">
+      <p class="price-caption price-caption-wide">{caption}</p>
+      <button
+        type="button"
+        class="play-toggle"
+        data-play-toggle
+        aria-label="Pause walkthrough"
+        hidden
+      >
+        <span class="play-dot" aria-hidden="true"></span>
+        <span data-play-label>Pause</span>
+      </button>
+    </div>
   </div>
-  <div class="folder">
+
+  <div class="stage" data-stage>
     <div
-      class="requests"
-      role="group"
-      aria-labelledby="try-it-request-label"
-      data-picker
+      class="progress-track"
+      role="progressbar"
+      aria-label="Walkthrough progress"
+      aria-valuemin="0"
+      aria-valuemax="100"
+      aria-valuenow="0"
+      data-progress-track
       hidden
     >
-      <span class="requests-label" id="try-it-request-label">
-        Request
-      </span>
-      <div class="requests-options">
-        {requests.map((request) => (
-          <button
-            type="button"
-            class="request"
-            data-pick="request"
-            value={request.id}
-            aria-pressed={request.id === defaults.request ? "true" : "false"}
-          >
-            {request.label}
-          </button>
-        ))}
-      </div>
-      <select
-        class="request-select"
-        data-request-select
-        aria-labelledby="try-it-request-label"
-      >
-        {requests.map((request) => (
-          <option value={request.id} selected={request.id === defaults.request}>
-            {request.label}
-          </option>
-        ))}
-      </select>
+      <div class="progress-fill" data-progress-fill></div>
     </div>
-    {people.map((person) => (
-      <div class="person" data-person-group={person.id}>
-        <h3 class="static-heading">
-          {person.name} · {person.role}
-        </h3>
-        {requests.map((request) => {
-          const pair = person.pairs[request.id]!;
-          const clipId = `try-it-plain-${person.id}-${request.id}`;
-          return (
-            <div class="pair" data-pair={request.id}>
-              <h4 class="static-heading">
-                {person.name} · {request.label}
-              </h4>
-              <div class="papers">
-                <article class="paper paper-plain" aria-label="Your AI today">
-                  <p class="paper-head">
-                    <span>Your AI today</span>
-                    <span class="words">
-                      <b>{pair.changed.plain.words}</b> words
-                    </span>
-                  </p>
-                  <div class="clip" id={clipId}>
-                    <p class="email">{pair.plain}</p>
-                  </div>
-                  <button
-                    type="button"
-                    class="read-all"
-                    aria-expanded="false"
-                    aria-controls={clipId}
-                    data-read-all
-                  >
-                    Read all {pair.changed.plain.words} words
-                  </button>
-                  <span class="stamp" aria-hidden="true">
-                    Sounds like AI
-                  </span>
-                </article>
-                <article class="paper paper-milton" aria-label="With Milton">
-                  <p class="paper-head">
-                    <span>With Milton</span>
-                    <span class="words">
-                      <b>{pair.changed.milton.words}</b> words
-                    </span>
-                  </p>
-                  <p class="email">{pair.milton}</p>
-                  <span class="stamp" aria-hidden="true">
-                    Approved
-                  </span>
-                </article>
+
+    <div class="stage-grid">
+      <!-- SCENE 1: BILL LUMBERGH (MANAGER) -->
+      <div class="scene compare-scene is-active" data-scene="bill">
+        <div class="top-row">
+          <span class="persona-pill">
+            COWORKER #1 · BILL LUMBERGH (MANAGER)
+          </span>
+          <span class="site-tag">5 past emails on file · no style guide</span>
+        </div>
+
+        <div class="prompt-strip">
+          <span class="prompt-label">PROMPT</span>
+          <span class="prompt-text" data-bill-prompt>
+            "Ask Michael for the Q3 vendor spend summary before my Friday
+            review."
+          </span>
+        </div>
+
+        <div class="columns">
+          <article
+            class="email-card"
+            aria-label="Plain AI (no Milton)"
+            data-bill-plain
+          >
+            <div class="email-head">
+              <span>Plain AI (no Milton)</span>
+              <span class="word-badge">69 words</span>
+            </div>
+            <div class="email-meta">
+              <div>
+                <strong>To:</strong> Michael Bolton, analyst
+              </div>
+              <div>
+                <strong>Subject:</strong> Q3 Vendor Spend Summary – Due Thursday
               </div>
             </div>
-          );
-        })}
-        <div class="folder-foot">
-          <p class="folder-note">{note}</p>
-          <details class="setup-emails">
-            <summary>See what Milton has on file for {person.name}</summary>
-            <div class="setup-content">
-              <p class="eyebrow">Emails on file</p>
-              <ol class="setup-list">
-                {person.pastes.map((paste) => (
-                  <li>
-                    <p class="setup-situation">{paste.situation}</p>
-                    <p class="setup-text">{paste.text}</p>
-                  </li>
-                ))}
-              </ol>
+            <div class="email-body">
+              <p>Hi Michael,</p>
+              <p>
+                <span class="hl-bad" data-b-bad="0">
+                  Could you please prepare
+                </span>{" "}
+                the Q3 vendor spend summary{" "}
+                <span class="hl-bad" data-b-bad="1">
+                  — including a breakdown of spending by department?
+                </span>
+              </p>
+              <p>
+                I'll be reviewing the summary with my director on Friday at
+                10:00 AM{" "}
+                <span class="hl-bad" data-b-bad="2">
+                  — so I'll need it by Thursday, to allow time for my review.
+                </span>
+              </p>
+              <p>
+                Please upload the completed summary to the team's shared folder
+                once it's ready.
+              </p>
+              <p>
+                <span class="hl-bad" data-b-bad="3">
+                  Thanks for your help.
+                  <br />
+                  Best, Bill
+                </span>
+              </p>
             </div>
-          </details>
+          </article>
+
+          <article
+            class="email-card milton"
+            aria-label="With Milton (first draft)"
+            data-bill-milton
+          >
+            <div class="email-head">
+              <span>With Milton (first draft)</span>
+              <span class="word-badge">56 words</span>
+            </div>
+            <div class="email-meta">
+              <div>
+                <strong>To:</strong> Michael Bolton, analyst
+              </div>
+              <div>
+                <strong>Subject:</strong> Q3 Vendor Spend Summary – Needed by
+                Thursday
+              </div>
+            </div>
+            <div class="email-body">
+              <p>Hi Michael,</p>
+              <p>
+                <span class="hl-good" data-b-good="0">
+                  Yeahhh, so I'm going to need
+                </span>{" "}
+                that Q3 vendor spend summary, with the breakdown by department,
+                by Thursday, November 12.
+              </p>
+              <p>
+                I've got a review with my director on Friday the 13th at 10, so{" "}
+                <span class="hl-good" data-b-good="1">
+                  if you could just make sure it's in the team's shared folder
+                  by Thursday, that'd be great.
+                </span>
+              </p>
+              <p>
+                <span class="hl-good" data-b-good="2">
+                  Mmkay?
+                </span>
+              </p>
+              <p>
+                <span class="hl-good" data-b-good="3">
+                  Thanks,
+                  <br />
+                  Bill
+                </span>
+              </p>
+            </div>
+          </article>
+        </div>
+
+        <div class="diff-strip" data-bill-diff>
+          <span>
+            <span class="k">WHAT CHANGED</span>"Could you please…" → "Yeahhh, so
+            I'm…" · cut em dashes · Best, Bill → Thanks, Bill
+          </span>
+          <span class="diff-count">69 → 56 words</span>
         </div>
       </div>
-    ))}
+
+      <!-- SCENE 2: HOW MILTON WORKS (CODE DIFF TWEAKS) -->
+      <div class="scene mech-scene" data-scene="tweaks">
+        <div class="top-row">
+          <span class="persona-pill">
+            HOW IT WORKS · NO STYLE GUIDES · NO LLM SUMMARIES
+          </span>
+          <span class="site-tag">MCP tools: get_report · create_memo</span>
+        </div>
+
+        <p class="mech-title">
+          You edit an AI draft. Plain code keeps the diff.
+        </p>
+
+        <div class="tps-sheet">
+          <div class="sheet-bar">
+            <span class="brand">TPS REPORT · BILL LUMBERGH'S MEMO TWEAKS</span>
+            <span>EXACT CODE DIFF</span>
+          </div>
+          <div class="tps-subbar">
+            <span>Memo: Team update on new expense system</span>
+            <span>Never rewrites your words · never reads your inbox</span>
+          </div>
+          <div class="tweaks-list">
+            <div class="tweak-row" data-tw="0">
+              <div class="tweak-del">
+                I wanted to give you a quick update on our new expense system —
+                Ledgerline —
+              </div>
+              <div class="tweak-arrow" aria-hidden="true">
+                →
+              </div>
+              <div class="tweak-add">
+                Yeahhh, so we're going to be moving over to a new expense system
+                called Ledgerline
+              </div>
+            </div>
+            <div class="tweak-row" data-tw="1">
+              <div class="tweak-del">
+                Thanks for your cooperation as we make this transition!
+              </div>
+              <div class="tweak-arrow" aria-hidden="true">
+                →
+              </div>
+              <div class="tweak-add">
+                if you could just keep an eye out for those, that'd be great.
+              </div>
+            </div>
+            <div class="tweak-row" data-tw="2">
+              <div class="tweak-del">Best regards, Bill</div>
+              <div class="tweak-arrow" aria-hidden="true">
+                →
+              </div>
+              <div class="tweak-add">mmkay? Thanks, Bill</div>
+            </div>
+          </div>
+          <div class="tps-bottom">
+            <span>
+              <span class="gold">NEXT DRAFT:</span> Your AI reads your closest
+              finals + tweaks first
+            </span>
+            <span>Fixes carry across AIs</span>
+          </div>
+        </div>
+      </div>
+
+      <!-- SCENE 3: PETER GIBBONS (ENGINEER) -->
+      <div class="scene compare-scene" data-scene="peter">
+        <div class="top-row">
+          <span class="persona-pill blue">
+            COWORKER #2 · PETER GIBBONS (ENGINEER)
+          </span>
+          <span class="site-tag">
+            Blunt, minimal · no pleasantries · signs "—P"
+          </span>
+        </div>
+
+        <div class="prompt-strip">
+          <span class="prompt-label">PROMPT</span>
+          <span class="prompt-text" data-peter-prompt>
+            "Ask Tom for checkout error copy and the save-card default before
+            Thursday’s cut."
+          </span>
+        </div>
+
+        <div class="columns">
+          <article
+            class="email-card"
+            aria-label="Plain AI (no Milton)"
+            data-peter-plain
+          >
+            <div class="email-head">
+              <span>Plain AI (no Milton)</span>
+              <span class="word-badge">92 words</span>
+            </div>
+            <div class="email-meta">
+              <div>
+                <strong>To:</strong> Tom Smykowski, product manager
+              </div>
+              <div>
+                <strong>Subject:</strong> Checkout Release — Decision Needed
+              </div>
+            </div>
+            <div class="email-body compact">
+              <p>
+                <span class="hl-bad" data-p-bad="0">
+                  Hi Tom,
+                </span>
+              </p>
+              <p>
+                <span class="hl-bad" data-p-bad="1">
+                  As we get ready for the upcoming checkout release,
+                </span>{" "}
+                I need two things from you to finalize the implementation:
+              </p>
+              <ul>
+                <li>
+                  <strong>Final error message copy</strong> — Can you send me
+                  the approved wording for the new checkout page?
+                </li>
+                <li>
+                  <strong>Save card checkbox</strong> — Can you confirm whether
+                  it should be checked by default?
+                </li>
+              </ul>
+              <p>
+                Could you please send both by Wednesday? The release branch is
+                being cut Thursday morning{" "}
+                <span class="hl-bad" data-p-bad="2">
+                  — so I need these finalized before then.
+                </span>
+              </p>
+              <p>
+                <span class="hl-bad" data-p-bad="3">
+                  Thanks for your help!
+                  <br />
+                  Peter
+                </span>
+              </p>
+            </div>
+          </article>
+
+          <article
+            class="email-card milton"
+            aria-label="With Milton (first draft)"
+            data-peter-milton
+          >
+            <div class="email-head">
+              <span>With Milton (first draft)</span>
+              <span class="word-badge">43 words</span>
+            </div>
+            <div class="email-meta">
+              <div>
+                <strong>To:</strong> Tom Smykowski, product manager
+              </div>
+              <div>
+                <strong>Subject:</strong> Checkout — copy and save card default
+              </div>
+            </div>
+            <div class="email-body compact">
+              <p>
+                <span class="hl-blue" data-p-good="0">
+                  Tom, need two things before the checkout release:
+                </span>
+              </p>
+              <ul>
+                <li>
+                  Final wording for the error messages on the new checkout page.
+                </li>
+                <li>
+                  Decision on whether the "save card" checkbox is checked by
+                  default.
+                </li>
+              </ul>
+              <p>
+                <span class="hl-blue" data-p-good="1">
+                  Need both by Wednesday, Nov 11. Release branch gets cut
+                  Thursday morning.
+                </span>
+              </p>
+              <p>
+                <span class="hl-blue" data-p-good="2">
+                  —P
+                </span>
+              </p>
+            </div>
+          </article>
+        </div>
+
+        <div class="diff-strip" data-peter-diff>
+          <span>
+            <span class="k">WHAT CHANGED</span>cut "Hi Tom," &amp; "Thanks for
+            your help!" · half the length · signs "—P"
+          </span>
+          <span class="diff-count">92 → 43 words</span>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <div class="stage-foot">
+    <p class="folder-note">{note} Office Space recipient names substituted.</p>
+    <div class="pastes-wrap">
+      <details class="setup-emails" data-pastes="bill">
+        <summary>See what Milton has on file for Bill</summary>
+        <div class="setup-content">
+          <p class="eyebrow">Emails on file</p>
+          <ol class="setup-list">
+            {billPastes.map((paste) => (
+              <li>
+                <p class="setup-situation">{paste.situation}</p>
+                <p class="setup-text">{paste.text}</p>
+              </li>
+            ))}
+          </ol>
+        </div>
+      </details>
+      <details class="setup-emails" data-pastes="peter" hidden>
+        <summary>See what Milton has on file for Peter</summary>
+        <div class="setup-content">
+          <p class="eyebrow">Emails on file</p>
+          <ol class="setup-list">
+            {peterPastes.map((paste) => (
+              <li>
+                <p class="setup-situation">{paste.situation}</p>
+                <p class="setup-text">{paste.text}</p>
+              </li>
+            ))}
+          </ol>
+        </div>
+      </details>
+    </div>
   </div>
 </section>
 
-<!-- Inline and synchronous, so the pickers and the one default pair are set
-     before first paint and the page does not jump when it loads. -->
+<!-- Inline and synchronous so the controls and first frame paint cleanly with
+     no jump. Auto-plays on load unless prefers-reduced-motion is enabled. -->
 <script is:inline>
   (() => {
     const box = document.currentScript.previousElementSibling;
-    const select = box.querySelector("[data-request-select]");
-    const show = () => {
-      for (const group of box.querySelectorAll("[data-person-group]"))
-        group.hidden = group.dataset.personGroup !== box.dataset.person;
-      for (const pair of box.querySelectorAll("[data-pair]"))
-        pair.hidden = pair.dataset.pair !== box.dataset.request;
-      for (const button of box.querySelectorAll("[data-pick]"))
-        button.setAttribute(
+    if (!box) return;
+
+    const BILL_PROMPT =
+      '"Ask Michael for the Q3 vendor spend summary before my Friday review."';
+    const PETER_PROMPT =
+      '"Ask Tom for checkout error copy and the save-card default before Thursday\u2019s cut."';
+
+    const SCENES = [
+      { id: "bill", start: 0, duration: 9.6, fullOffset: 7.4 },
+      { id: "tweaks", start: 9.6, duration: 6.0, fullOffset: 4.0 },
+      { id: "peter", start: 15.6, duration: 7.8, fullOffset: 5.8 },
+    ];
+    const TOTAL = 23.4;
+
+    const progressTrack = box.querySelector("[data-progress-track]");
+    const progressFill = box.querySelector("[data-progress-fill]");
+    const playToggle = box.querySelector("[data-play-toggle]");
+    const playLabel = box.querySelector("[data-play-label]");
+    const sceneEls = new Map(
+      [...box.querySelectorAll("[data-scene]")].map((el) => [
+        el.dataset.scene,
+        el,
+      ]),
+    );
+    const tabEls = [...box.querySelectorAll("[data-scene-pick]")];
+    const billPastesEl = box.querySelector('[data-pastes="bill"]');
+    const peterPastesEl = box.querySelector('[data-pastes="peter"]');
+
+    const billPromptEl = box.querySelector("[data-bill-prompt]");
+    const billPlainEl = box.querySelector("[data-bill-plain]");
+    const billMiltonEl = box.querySelector("[data-bill-milton]");
+    const billDiffEl = box.querySelector("[data-bill-diff]");
+    const billBadEls = [...box.querySelectorAll("[data-b-bad]")];
+    const billGoodEls = [...box.querySelectorAll("[data-b-good]")];
+
+    const twEls = [...box.querySelectorAll("[data-tw]")];
+
+    const peterPromptEl = box.querySelector("[data-peter-prompt]");
+    const peterPlainEl = box.querySelector("[data-peter-plain]");
+    const peterMiltonEl = box.querySelector("[data-peter-milton]");
+    const peterDiffEl = box.querySelector("[data-peter-diff]");
+    const peterBadEls = [...box.querySelectorAll("[data-p-bad]")];
+    const peterGoodEls = [...box.querySelectorAll("[data-p-good]")];
+
+    const clamp01 = (v) => Math.max(0, Math.min(1, v));
+    const easeOut = (x) => 1 - Math.pow(1 - clamp01(x), 3);
+
+    const revealEl = (el, p, dy = 14) => {
+      if (!el) return;
+      const e = easeOut(p);
+      el.style.opacity = String(e);
+      el.style.transform = `translateY(${((1 - e) * dy).toFixed(2)}px)`;
+    };
+
+    const toggleHighlight = (el, cls, on) => {
+      if (!el) return;
+      el.classList.toggle(cls, on);
+    };
+
+    const reducedMotion = window.matchMedia(
+      "(prefers-reduced-motion: reduce)",
+    ).matches;
+
+    let currentTime = reducedMotion ? SCENES[0].fullOffset : 0;
+    let playing = !reducedMotion;
+    let inView = true;
+    let lastTs = null;
+    let rafId = null;
+    let activeId = "bill";
+
+    const updateControls = () => {
+      if (playToggle && playLabel) {
+        playToggle.setAttribute(
+          "aria-label",
+          playing ? "Pause walkthrough" : "Play walkthrough",
+        );
+        playToggle.dataset.playing = playing ? "true" : "false";
+        playLabel.textContent = playing ? "Pause" : "Play";
+      }
+    };
+
+    const render = (t) => {
+      const wrapped = ((t % TOTAL) + TOTAL) % TOTAL;
+      currentTime = wrapped;
+      const pct = clamp01(wrapped / TOTAL) * 100;
+      if (progressFill) progressFill.style.width = `${pct.toFixed(3)}%`;
+      if (progressTrack)
+        progressTrack.setAttribute("aria-valuenow", String(Math.round(pct)));
+
+      let active = SCENES[0];
+      if (wrapped >= SCENES[2].start) active = SCENES[2];
+      else if (wrapped >= SCENES[1].start) active = SCENES[1];
+
+      if (active.id !== activeId) {
+        activeId = active.id;
+        box.dataset.person = active.id;
+      }
+
+      for (const [id, el] of sceneEls) {
+        el.classList.toggle("is-active", id === active.id);
+      }
+      for (const btn of tabEls) {
+        btn.setAttribute(
           "aria-pressed",
-          String(button.value === box.dataset[button.dataset.pick]),
+          String(btn.dataset.scenePick === active.id),
         );
-      if (select) select.value = box.dataset.request;
-    };
-    const pick = (kind, value) => {
-      if (box.dataset[kind] === value) return;
-      box.dataset[kind] = value;
-      show();
-      box.dispatchEvent(new Event("try-it-pick"));
-    };
-    box.addEventListener("click", (event) => {
-      const more = event.target.closest("button[data-read-all]");
-      if (more) {
-        // The button goes once the email is open; focus moves to the email.
-        const clip = document.getElementById(
-          more.getAttribute("aria-controls"),
+      }
+      if (billPastesEl && peterPastesEl) {
+        const showPeter = active.id === "peter";
+        billPastesEl.hidden = showPeter;
+        peterPastesEl.hidden = !showPeter;
+      }
+
+      if (active.id === "bill") {
+        const s = wrapped - SCENES[0].start;
+        if (billPromptEl) {
+          const typed = Math.floor(clamp01(s / 1.1) * BILL_PROMPT.length);
+          billPromptEl.textContent = BILL_PROMPT.slice(0, typed);
+        }
+        revealEl(billPlainEl, (s - 0.8) / 0.45, 16);
+        billBadEls.forEach((el, idx) =>
+          toggleHighlight(el, "hl-bad", s >= 2.1 + idx * 0.25),
         );
-        more.setAttribute("aria-expanded", "true");
-        clip.tabIndex = -1;
-        clip.focus({ preventScroll: true });
+        revealEl(billMiltonEl, (s - 3.6) / 0.45, 16);
+        billGoodEls.forEach((el, idx) =>
+          toggleHighlight(el, "hl-good", s >= 4.4 + idx * 0.35),
+        );
+        revealEl(billDiffEl, (s - 6.0) / 0.4, 10);
+      } else if (active.id === "tweaks") {
+        const s = wrapped - SCENES[1].start;
+        twEls.forEach((el, idx) => revealEl(el, (s - (0.3 + idx)) / 0.4, 14));
+      } else if (active.id === "peter") {
+        const s = wrapped - SCENES[2].start;
+        if (peterPromptEl) {
+          const typed = Math.floor(clamp01(s / 1.0) * PETER_PROMPT.length);
+          peterPromptEl.textContent = PETER_PROMPT.slice(0, typed);
+        }
+        revealEl(peterPlainEl, (s - 0.7) / 0.4, 16);
+        peterBadEls.forEach((el, idx) =>
+          toggleHighlight(el, "hl-bad", s >= 1.6 + idx * 0.2),
+        );
+        revealEl(peterMiltonEl, (s - 2.8) / 0.4, 16);
+        peterGoodEls.forEach((el, idx) =>
+          toggleHighlight(el, "hl-blue", s >= 3.5 + idx * 0.35),
+        );
+        revealEl(peterDiffEl, (s - 4.8) / 0.4, 10);
+      }
+    };
+
+    const tick = (ts) => {
+      if (!playing || !inView) {
+        rafId = null;
+        lastTs = null;
         return;
       }
-      const button = event.target.closest("button[data-pick]");
-      if (button) pick(button.dataset.pick, button.value);
-    });
-    // On a phone the three requests are one native select.
-    select?.addEventListener("change", () => pick("request", select.value));
+      if (lastTs !== null) {
+        const dt = Math.min(0.1, (ts - lastTs) / 1000);
+        render(currentTime + dt);
+      }
+      lastTs = ts;
+      rafId = requestAnimationFrame(tick);
+    };
+
+    const startLoop = () => {
+      if (rafId !== null || !playing || !inView) return;
+      lastTs = null;
+      rafId = requestAnimationFrame(tick);
+    };
+
+    const stopLoop = () => {
+      if (rafId !== null) {
+        cancelAnimationFrame(rafId);
+        rafId = null;
+      }
+      lastTs = null;
+    };
+
     for (const picker of box.querySelectorAll("[data-picker]"))
       picker.hidden = false;
+    if (progressTrack) progressTrack.hidden = false;
+    if (playToggle) playToggle.hidden = false;
     box.dataset.ready = "";
-    show();
+
+    box.addEventListener("click", (event) => {
+      const tab = event.target.closest("button[data-scene-pick]");
+      if (tab) {
+        const scene = SCENES.find((s) => s.id === tab.dataset.scenePick);
+        if (!scene) return;
+        playing = false;
+        stopLoop();
+        render(scene.start + scene.fullOffset);
+        updateControls();
+        box.dispatchEvent(new Event("try-it-pick"));
+        return;
+      }
+
+      if (event.target.closest("button[data-play-toggle]")) {
+        playing = !playing;
+        if (playing) {
+          const cur = SCENES.find((s) => s.id === activeId) ?? SCENES[0];
+          if (currentTime >= cur.start + cur.fullOffset - 0.1) {
+            render(cur.start);
+          }
+          startLoop();
+        } else {
+          stopLoop();
+        }
+        updateControls();
+      }
+    });
+
+    if (progressTrack) {
+      progressTrack.addEventListener("click", (event) => {
+        const rect = progressTrack.getBoundingClientRect();
+        if (!rect.width) return;
+        const frac = clamp01((event.clientX - rect.left) / rect.width);
+        render(frac * TOTAL);
+      });
+    }
+
+    if ("IntersectionObserver" in window) {
+      const observer = new IntersectionObserver(
+        (entries) => {
+          inView = entries.some((e) => e.isIntersecting);
+          if (inView && playing) startLoop();
+          else stopLoop();
+        },
+        { threshold: 0.15 },
+      );
+      observer.observe(box);
+    }
+
+    render(currentTime);
+    updateControls();
+    if (playing) startLoop();
   })();
 </script>
 
 <style>
-  /* The try-it box is a manila folder: three tabs, the folder body holding
-     the request picker, two papers and a foot. Its own layer, so nothing in
-     it is drawn over the hero's or the page's popovers. */
-  .try-it {
+  .demo-box {
     isolation: isolate;
     min-width: 0;
   }
-  :where(h2, h3, h4, p, figure, ul, ol) {
+  :where(h2, p, ul, ol) {
     margin: 0;
   }
   [hidden] {
@@ -252,475 +716,507 @@ const { requests, defaults } = data;
     clip-path: inset(50%);
     white-space: nowrap;
   }
-  .file-caption {
-    color: var(--muted);
-    font: var(--text-caption) / var(--leading-label) var(--font-mono);
-    text-transform: uppercase;
-    letter-spacing: 0.06em;
-  }
 
-  /* Tabs: each is drawn as a border-coloured shape with a 1px-inset inner
-     shape, so the chamfered corner keeps its outline. The pressed tab is a
-     pixel taller and covers the folder's top border, joining the body. */
-  .tab-row {
-    position: relative;
-    z-index: 1;
+  /* ---- TOP CONTROLS BAR ---- */
+  .controls-bar {
     display: flex;
     align-items: flex-end;
+    justify-content: space-between;
     gap: var(--space-4);
-    margin-bottom: -1px;
+    flex-wrap: wrap;
+    margin-bottom: -2px;
+    position: relative;
+    z-index: 2;
   }
-  .tabs {
+  .scene-tabs {
     display: flex;
-    align-items: flex-end;
+    flex-wrap: wrap;
     gap: 6px;
   }
-  .tab {
-    --chamfer: 14px;
-    position: relative;
-    flex: none;
-    width: 190px;
-    min-height: 46px;
-    margin: 0 0 1px;
-    padding: 1px 1px 0;
-    border: 0;
-    background: var(--hairline);
-    clip-path: polygon(
-      0 0,
-      calc(100% - var(--chamfer)) 0,
-      100% var(--chamfer),
-      100% 100%,
-      0 100%
-    );
+  .scene-tab {
+    appearance: none;
+    border: 2px solid var(--hairline);
+    border-bottom: 2px solid var(--ink);
+    background: var(--surface);
+    color: var(--muted);
+    padding: 10px 16px;
+    min-height: var(--touch-target);
+    font: 600 var(--text-small) / 1.2 var(--font-sans);
+    cursor: pointer;
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
+    transition:
+      background-color 120ms ease,
+      color 120ms ease;
+  }
+  .scene-tab:hover {
     color: var(--ink);
-    font: 400 0.9375rem / 1.2 var(--font-sans);
-    text-align: left;
+    border-color: var(--ink);
   }
-  .tab:hover {
-    background: var(--hairline);
+  .scene-tab[aria-pressed="true"] {
+    background: var(--sheet-bar);
+    border-color: var(--ink);
+    color: var(--sheet-bar-ink);
   }
-  .tab-in {
-    flex: 1;
-    align-self: stretch;
+  .scene-tab:focus-visible,
+  .play-toggle:focus-visible {
+    outline: 3px solid var(--ink);
+    outline-offset: 2px;
+  }
+  .tab-role {
+    font-family: var(--font-mono);
+    font-size: var(--text-caption);
+    font-weight: 400;
+  }
+  .controls-right {
     display: flex;
     align-items: center;
-    padding: 0 var(--space-4);
-    background: var(--ground);
-    clip-path: polygon(
-      0 0,
-      calc(100% - var(--chamfer) + 0.6px) 0,
-      100% calc(var(--chamfer) - 0.6px),
-      100% 100%,
-      0 100%
-    );
+    gap: var(--space-4);
+    padding-bottom: 10px;
   }
-  .tab:hover .tab-in {
+  .price-caption {
+    font: var(--text-caption) / var(--leading-label) var(--font-mono);
+    letter-spacing: 0.06em;
+    text-transform: uppercase;
+    color: var(--muted);
+  }
+  .price-caption-phone {
+    display: none;
+    margin-bottom: var(--space-2);
+  }
+  .play-toggle {
+    appearance: none;
+    border: 1.5px solid var(--ink);
     background: var(--surface);
+    color: var(--ink);
+    padding: 6px 12px;
+    min-height: 36px;
+    font: 600 var(--text-caption) / 1 var(--font-mono);
+    letter-spacing: 0.06em;
+    text-transform: uppercase;
+    cursor: pointer;
+    display: inline-flex;
+    align-items: center;
+    gap: 7px;
   }
-  .tab[aria-pressed="true"],
-  .tab[aria-pressed="true"]:hover {
-    min-height: 48px;
-    margin-bottom: 0;
+  .play-toggle:hover {
+    background: var(--sheet-bar);
+  }
+  .play-dot {
+    width: 7px;
+    height: 7px;
+    border-radius: 50%;
+    background: var(--stamp-red);
+  }
+  .play-toggle[data-playing="false"] .play-dot {
+    background: var(--muted);
+  }
+
+  /* ---- STAGE SHELL (MATCHES MP4 CARBON COPY FRAME) ---- */
+  .stage {
+    position: relative;
+    background: var(--ground);
+    border: 2px solid var(--ink);
+    box-shadow: 4px 4px 0 var(--hairline);
+    overflow: hidden;
+  }
+  .progress-track {
+    width: 100%;
+    height: 5px;
+    background: #ddd6c8;
+    cursor: pointer;
+  }
+  .progress-fill {
+    height: 100%;
+    width: 0%;
     background: var(--ink);
   }
-  .tab[aria-pressed="true"] .tab-in {
-    background: var(--sheet-bar);
-    color: var(--sheet-bar-ink);
-    font-weight: 600;
-  }
-  /* The chamfer would clip an outside outline, so focus is drawn inside. */
-  .tab:focus-visible {
-    outline: none;
-  }
-  .tab:focus-visible .tab-in {
-    outline: 2px solid var(--ink);
-    outline-offset: -5px;
-  }
-  .tab-dot {
-    white-space: pre;
-  }
-  .file-caption-wide {
-    margin-left: auto;
-    padding-bottom: var(--space-2);
-    text-align: right;
-  }
-  .file-caption-phone {
-    display: none;
-  }
-
-  .folder {
-    padding: var(--space-6);
-    border: 1px solid var(--ink);
-    background: var(--sheet-bar);
-    color: var(--sheet-bar-ink);
-  }
-  .person,
-  .pair {
+  .stage-grid {
     display: grid;
-    min-width: 0;
   }
-  .pair {
-    gap: var(--space-4);
+  .demo-box[data-ready] .scene {
+    grid-area: 1 / 1;
+    opacity: 0;
+    visibility: hidden;
+    pointer-events: none;
   }
-  /* Rules between groups only when all of them show, without script. */
-  .try-it:not([data-ready]) .person + .person {
-    margin-top: var(--space-8);
-    padding-top: var(--space-6);
-    border-top: 1px solid var(--ink);
+  .demo-box[data-ready] .scene.is-active {
+    opacity: 1;
+    visibility: visible;
+    pointer-events: auto;
   }
-  .try-it:not([data-ready]) .pair + .pair {
-    margin-top: var(--space-8);
-  }
-  .static-heading {
-    font-size: var(--text-subtitle);
-  }
-  .person > .static-heading {
-    margin-bottom: var(--space-4);
-  }
-  .pair > .static-heading {
-    font: var(--text-small) / var(--leading-label) var(--font-mono);
-    letter-spacing: 0.06em;
-    text-transform: uppercase;
-  }
-  /* With the pickers showing, the headings only name the groups for
-     screen readers. */
-  .try-it[data-ready] .static-heading {
-    position: absolute;
-    width: 1px;
-    height: 1px;
-    overflow: hidden;
-    clip-path: inset(50%);
-    white-space: nowrap;
+  .demo-box:not([data-ready]) .scene + .scene {
+    border-top: 2px solid var(--ink);
   }
 
-  /* Requests: text buttons, the pressed one bold with a heavier rule. */
-  .requests {
-    display: flex;
-    flex-wrap: wrap;
-    align-items: center;
-    gap: 0 var(--space-6);
-    margin: calc(-1 * var(--space-3)) 0 var(--space-3);
-  }
-  .requests-label {
-    font: var(--text-caption) / var(--leading-label) var(--font-mono);
-    text-transform: uppercase;
-    letter-spacing: 0.06em;
-  }
-  .requests-options {
-    display: flex;
-    flex-wrap: wrap;
-    gap: 0 var(--space-6);
-  }
-  .request,
-  .request:hover {
-    min-height: var(--touch-target);
-    padding: 0;
-    border: 0;
-    background: none;
-    color: var(--sheet-bar-ink);
-    font: 400 0.9375rem / 1.3 var(--font-sans);
-    justify-content: flex-start;
-    justify-self: start;
-    text-align: left;
-    text-decoration: underline;
-    text-decoration-thickness: 1px;
-    text-underline-offset: 0.35em;
-  }
-  .request[aria-pressed="true"] {
-    font-weight: 600;
-    text-decoration-thickness: 2px;
-  }
-  .request-select {
-    display: none;
-  }
-
-  /* The papers keep their own heights; the plain one is plain paper on the
-     ground, the Milton one a sheet. */
-  .papers {
-    display: grid;
-    grid-template-columns: repeat(2, minmax(0, 1fr));
-    gap: 28px;
-    align-items: start;
-  }
-  .paper {
-    position: relative;
+  /* ---- COMPARISON SCENES (BILL & PETER) ---- */
+  .compare-scene,
+  .mech-scene {
+    padding: 24px 28px 22px;
     display: flex;
     flex-direction: column;
-    gap: var(--space-3);
-    min-width: 0;
-    padding: 18px var(--space-6) 0;
+    gap: 16px;
   }
-  .paper-plain {
-    --paper: var(--ground);
-    border: 1px solid var(--hairline);
-    background: var(--ground);
+  .top-row {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    flex-wrap: wrap;
+    gap: 8px 16px;
+  }
+  .persona-pill {
+    display: inline-flex;
+    align-items: center;
+    padding: 6px 14px;
+    border: 2px solid var(--ink);
+    background: var(--sheet-bar);
+    color: var(--sheet-bar-ink);
+    font: 700 13px / 1.2 var(--font-mono);
+    letter-spacing: 0.06em;
+    text-transform: uppercase;
+  }
+  .persona-pill.blue {
+    background: var(--stamp-blue);
+    border-color: var(--stamp-blue);
+    color: var(--surface);
+  }
+  .site-tag {
+    font: 13px / 1.3 var(--font-mono);
     color: var(--muted);
   }
-  .paper-milton {
-    --paper: var(--surface);
-    border: 1px solid var(--ink);
+  .prompt-strip {
     background: var(--surface);
-    box-shadow: var(--shadow-sheet);
-    color: var(--ink);
-  }
-  .paper-head {
+    border: 1.5px solid var(--ink);
+    padding: 12px 18px;
     display: flex;
-    justify-content: space-between;
     align-items: baseline;
-    gap: var(--space-3);
-    font: var(--text-caption) / 1.2 var(--font-mono);
+    gap: 14px;
+    min-height: 50px;
+  }
+  .prompt-label {
+    font: 12px / 1 var(--font-mono);
     text-transform: uppercase;
-    letter-spacing: 0.06em;
+    letter-spacing: 0.08em;
+    color: var(--muted);
+    flex: none;
   }
-  .paper-milton .paper-head {
-    color: var(--ink);
-  }
-  .words {
-    white-space: nowrap;
-  }
-  .words b {
-    color: var(--ink);
-    font: 400 var(--text-subtitle) / 1 var(--font-mono);
+  .prompt-text {
+    font: 650 19px / 1.3 var(--font-sans);
     letter-spacing: -0.02em;
+    color: var(--ink);
   }
-  .email {
-    font: 0.9375rem / 1.6 var(--font-sans);
-    white-space: pre-wrap;
-    overflow-wrap: anywhere;
+  .columns {
+    flex: 1;
+    display: grid;
+    grid-template-columns: minmax(0, 1fr) minmax(0, 1fr);
+    gap: 20px;
   }
-  .clip {
-    position: relative;
-  }
-  .read-all {
-    display: none;
-  }
-  /* Below the email, over the paper's lower edge, so it never covers text.
-     A solid surface behind it keeps its contrast the tested pair. */
-  .stamp {
-    position: relative;
-    z-index: 1;
-    align-self: flex-end;
-    margin: auto -8px -14px 0;
-    padding: 6px var(--space-3);
-    border: 2px solid currentColor;
-    outline: 1px solid currentColor;
-    outline-offset: 2px;
+  .email-card {
     background: var(--surface);
-    color: var(--stamp-red);
-    transform: rotate(-8deg);
-    font: 0.8125rem / 1 var(--font-mono);
-    letter-spacing: 0.15em;
-    text-transform: uppercase;
-    white-space: nowrap;
-    pointer-events: none;
-    user-select: none;
+    border: 2px solid var(--hairline);
+    box-shadow: 0 10px 28px rgba(36, 36, 36, 0.06);
+    display: flex;
+    flex-direction: column;
+    overflow: hidden;
   }
-  .paper-milton .stamp {
-    margin-bottom: -18px;
-    padding: var(--space-2) 14px;
-    color: var(--stamp-blue);
-    font-size: var(--text-subtitle);
+  .email-card.milton {
+    border-color: var(--ink);
+    box-shadow: 0 14px 34px rgba(36, 36, 36, 0.12);
+  }
+  .email-head {
+    padding: 11px 18px;
+    border-bottom: 1.5px solid var(--hairline);
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 10px;
+    font: 13px / 1.2 var(--font-mono);
+    letter-spacing: 0.07em;
+    text-transform: uppercase;
+    background: #f2ede2;
+    color: var(--muted);
+  }
+  .email-card.milton .email-head {
+    background: var(--ink);
+    border-bottom-color: var(--ink);
+    color: var(--surface);
+  }
+  .word-badge {
+    font-size: 11px;
+    padding: 2px 8px;
+    border: 1px solid currentColor;
+    white-space: nowrap;
+  }
+  .email-meta {
+    padding: 11px 18px 10px;
+    border-bottom: 1px dashed #ccc5b6;
+    font: 12.5px / 1.45 var(--font-mono);
+    color: var(--muted);
+  }
+  .email-meta strong {
+    color: var(--ink);
+    font-weight: 600;
+  }
+  .email-body {
+    padding: 16px 20px;
+    flex: 1;
+    font: 16px / 1.48 var(--font-sans);
+    color: var(--ink);
+    display: flex;
+    flex-direction: column;
+    gap: 11px;
+  }
+  .email-body.compact {
+    font-size: 15px;
+    line-height: 1.44;
+    gap: 9px;
+  }
+  .email-body ul {
+    padding-left: 20px;
+    display: flex;
+    flex-direction: column;
+    gap: 5px;
+  }
+  .hl-bad {
+    background: rgba(163, 58, 42, 0.16);
+    color: #8c2a1c;
+    padding: 1px 3px;
+    border-bottom: 2px solid var(--stamp-red);
+  }
+  .hl-good {
+    background: var(--sheet-bar);
+    color: #1a1a1a;
+    padding: 1px 4px;
+    font-weight: 600;
+  }
+  .hl-blue {
+    background: rgba(31, 78, 140, 0.14);
+    color: #153969;
+    padding: 1px 4px;
+    font-weight: 600;
+  }
+  .diff-strip {
+    background: var(--ink);
+    color: var(--surface);
+    padding: 11px 18px;
+    font: 13.5px / 1.4 var(--font-mono);
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 12px;
+    flex-wrap: wrap;
+  }
+  .diff-strip .k {
+    color: var(--sheet-bar);
+    font-weight: 700;
+    margin-right: 10px;
+  }
+  .diff-count {
+    white-space: nowrap;
   }
 
-  /* The foot: the note at the left, the setup disclosure at the right. Open,
-     the disclosure takes its own row across the folder. */
-  .folder-foot {
+  /* ---- SCENE 2: CODE DIFF TWEAKS ---- */
+  .mech-title {
+    font: 750 clamp(1.5rem, 2.8vw, 2.2rem) / 1.1 var(--font-sans);
+    letter-spacing: -0.03em;
+    color: var(--ink);
+  }
+  .tps-sheet {
+    flex: 1;
+    background: var(--surface);
+    border: 2px solid var(--ink);
+    box-shadow: 0 14px 36px rgba(36, 36, 36, 0.09);
     display: flex;
-    flex-wrap: wrap;
-    justify-content: space-between;
+    flex-direction: column;
+    overflow: hidden;
+  }
+  .sheet-bar {
+    background: var(--sheet-bar);
+    border-bottom: 2px solid var(--ink);
+    padding: 12px 24px;
+    display: flex;
     align-items: center;
-    gap: 0 var(--space-4);
-    margin-top: var(--space-6);
-    margin-bottom: calc(-1 * var(--space-3));
-    font-size: 0.8125rem;
+    justify-content: space-between;
+    gap: 12px;
+    flex-wrap: wrap;
+    font: 14px / 1.2 var(--font-mono);
+    letter-spacing: 0.07em;
+    text-transform: uppercase;
+    color: var(--sheet-bar-ink);
+  }
+  .sheet-bar .brand {
+    font-weight: 700;
+  }
+  .tps-subbar {
+    padding: 10px 24px;
+    border-bottom: 1px solid var(--hairline);
+    background: #f5f0e4;
+    display: flex;
+    justify-content: space-between;
+    gap: 12px;
+    flex-wrap: wrap;
+    font: 13px / 1.3 var(--font-mono);
+    color: var(--muted);
+  }
+  .tweaks-list {
+    flex: 1;
+    padding: 20px 24px;
+    display: flex;
+    flex-direction: column;
+    justify-content: center;
+    gap: 14px;
+  }
+  .tweak-row {
+    border: 1.5px solid #d5cebf;
+    background: #fffdf7;
+    padding: 14px 18px;
+    display: grid;
+    grid-template-columns: minmax(0, 1fr) auto minmax(0, 1fr);
+    align-items: center;
+    gap: 16px;
+  }
+  .tweak-del {
+    font: 16px / 1.38 var(--font-sans);
+    color: #8c2a1c;
+    background: rgba(163, 58, 42, 0.1);
+    padding: 8px 12px;
+    text-decoration: line-through;
+    border-left: 4px solid var(--stamp-red);
+  }
+  .tweak-arrow {
+    font: 700 20px / 1 var(--font-mono);
+    color: var(--ink);
+  }
+  .tweak-add {
+    font: 600 16px / 1.38 var(--font-sans);
+    color: #1a1a1a;
+    background: #efe5cc;
+    padding: 8px 12px;
+    border-left: 4px solid var(--ink);
+  }
+  .tps-bottom {
+    border-top: 1.5px solid var(--ink);
+    padding: 12px 24px;
+    background: var(--ink);
+    color: var(--surface);
+    font: 13.5px / 1.35 var(--font-mono);
+    display: flex;
+    justify-content: space-between;
+    gap: 12px;
+    flex-wrap: wrap;
+  }
+  .tps-bottom .gold {
+    color: var(--sheet-bar);
+    font-weight: 700;
+  }
+
+  /* ---- FOOTER & EMAILS ON FILE DISCLOSURE ---- */
+  .stage-foot {
+    margin-top: var(--space-3);
+    display: flex;
+    align-items: flex-start;
+    justify-content: space-between;
+    gap: var(--space-3) var(--space-6);
+    flex-wrap: wrap;
   }
   .folder-note {
-    flex: 1 1 18rem;
+    font: var(--text-caption) / var(--leading-label) var(--font-mono);
+    color: var(--muted);
+    max-width: 72ch;
+  }
+  .pastes-wrap {
+    margin-left: auto;
   }
   .setup-emails {
-    flex: 0 1 auto;
-    min-width: 0;
-  }
-  .setup-emails[open] {
-    flex-basis: 100%;
-  }
-  .setup-emails summary {
-    display: flex;
-    align-items: center;
-    justify-content: flex-end;
-    gap: var(--space-2);
-    min-height: var(--touch-target);
-    cursor: pointer;
-    list-style: none;
-    text-decoration: underline;
-    text-underline-offset: 0.25em;
-  }
-  .setup-emails summary::-webkit-details-marker {
-    display: none;
-  }
-  .setup-emails summary::after {
-    content: "▾";
-    content: "▾" / "";
-    text-decoration: none;
-  }
-  .setup-emails[open] summary::after {
-    content: "▴";
-    content: "▴" / "";
-  }
-  .setup-content {
-    margin-bottom: var(--space-3);
-    padding: var(--space-5) var(--space-6);
-    border: 1px solid var(--ink);
-    background: var(--surface);
-    color: var(--ink);
-  }
-  .setup-content > .eyebrow + * {
-    margin-top: var(--space-2);
-  }
-  .setup-content > * + .eyebrow {
-    margin-top: var(--space-5);
-  }
-  .setup-list {
-    display: grid;
-    gap: var(--space-3);
-    padding-inline-start: var(--space-5);
     font-size: var(--text-small);
   }
-  .setup-situation {
+  .setup-emails > summary {
+    font: var(--text-caption) / var(--leading-label) var(--font-mono);
+    color: var(--ink);
+    cursor: pointer;
+    text-decoration: underline;
+    text-underline-offset: 3px;
+  }
+  .setup-content {
+    margin-top: var(--space-4);
+    padding: var(--space-5);
+    background: var(--surface);
+    border: 1px solid var(--hairline);
+    max-width: 72ch;
+  }
+  .setup-content .eyebrow {
+    font: var(--text-caption) / var(--leading-label) var(--font-mono);
+    letter-spacing: 0.08em;
+    text-transform: uppercase;
     color: var(--muted);
+    margin-bottom: var(--space-3);
+  }
+  .setup-list {
+    padding-left: 1.25rem;
+    display: flex;
+    flex-direction: column;
+    gap: var(--space-4);
+  }
+  .setup-situation {
+    font: 600 var(--text-caption) / var(--leading-label) var(--font-mono);
+    color: var(--muted);
+    margin-bottom: 4px;
   }
   .setup-text {
-    font: var(--text-small) / var(--leading-label) var(--font-mono);
-    white-space: pre-wrap;
-    overflow-wrap: anywhere;
+    font-size: var(--text-small);
+    line-height: 1.5;
+    white-space: pre-line;
   }
 
-  @media (max-width: 767px) {
-    .tabs {
-      flex: 1 1 auto;
-      gap: 4px;
+  /* ---- RESPONSIVE ---- */
+  @media (max-width: 820px) {
+    .columns {
+      grid-template-columns: 1fr;
     }
-    .tab {
-      flex: 1 1 0;
-      width: auto;
-      min-height: 50px;
+    .tweak-row {
+      grid-template-columns: 1fr;
+      gap: 8px;
     }
-    .tab[aria-pressed="true"],
-    .tab[aria-pressed="true"]:hover {
-      min-height: 52px;
+    .tweak-arrow {
+      transform: rotate(90deg);
+      justify-self: center;
     }
-    .tab-in {
+    .compare-scene,
+    .mech-scene {
+      padding: 18px 16px 16px;
+    }
+    .prompt-strip {
       flex-direction: column;
-      align-items: flex-start;
-      justify-content: center;
-      padding: 0 10px;
+      gap: 6px;
+    }
+    .prompt-text {
+      font-size: 16.5px;
+    }
+  }
+  @media (max-width: 767px) {
+    .controls-bar {
+      margin-bottom: var(--space-3);
+      gap: var(--space-2);
+    }
+    .controls-right {
+      padding-bottom: 0;
+    }
+    .price-caption-wide {
+      display: none;
+    }
+    .price-caption-phone {
+      display: block;
     }
     .tab-role {
-      font-size: var(--text-caption);
-      font-weight: 400;
-    }
-    .tab-dot {
       display: none;
     }
-    .file-caption-wide {
-      display: none;
+    .scene-tab {
+      padding: 8px 12px;
+      font-size: 13px;
     }
-    /* Tighter tracking keeps the price on one line at 360px. */
-    .file-caption-phone {
-      display: block;
-      margin-bottom: 10px;
-      letter-spacing: 0.02em;
-    }
-    .folder {
-      padding: var(--space-4) 14px 18px;
-    }
-    .requests {
-      margin-top: calc(-1 * var(--space-2));
-    }
-    /* One row: the three requests are a native select, so both papers
-       start in the first screen. */
-    .requests {
-      flex-wrap: nowrap;
-      gap: var(--space-3);
-    }
-    .requests-label {
-      flex: none;
-    }
-    .requests-options {
-      display: none;
-    }
-    .request-select {
-      display: block;
-      flex: 1 1 0;
-      width: 0;
-      min-width: 0;
-      min-height: var(--touch-target);
-      padding: 0 var(--space-3);
-      border: 1px solid var(--ink);
-      border-radius: 0;
-      background: var(--surface);
-      color: var(--ink);
-      font: 600 var(--text-small) / 1.3 var(--font-sans);
-    }
-    .email {
-      font-size: var(--text-small);
-      line-height: 1.5;
-    }
-    .papers {
-      grid-template-columns: minmax(0, 1fr);
-      gap: var(--space-4);
-    }
-    .paper {
-      gap: 10px;
-      padding: 14px var(--space-4) 0;
-    }
-    .paper-milton .stamp {
-      margin-bottom: -12px;
-    }
-    .folder-foot {
-      display: grid;
-      margin-top: 34px;
-      margin-bottom: 0;
-    }
-    .folder-note {
-      flex: none;
-    }
-    .setup-emails summary {
-      justify-content: flex-start;
-    }
-    .setup-content {
-      padding: var(--space-4);
-    }
-    /* Only with script, so the email is never cut short without a way to
-       open it: the plain email shows its first lines, fading into the
-       paper, and a button opens the rest. */
-    .try-it[data-ready] .read-all[aria-expanded="false"] {
-      display: inline-flex;
-      align-items: center;
-      align-self: flex-start;
-      min-height: var(--touch-target);
-      padding: 0;
-      border: 0;
-      background: none;
-      color: var(--ink);
-      font: 600 var(--text-small) / 1.4 var(--font-sans);
-      text-decoration: underline;
-      text-underline-offset: 0.25em;
-    }
-    .try-it[data-ready] .clip:has(+ .read-all[aria-expanded="false"]) {
-      max-height: calc(var(--text-small) * 1.5 * 8);
-      overflow: hidden;
-    }
-    .try-it[data-ready] .clip:has(+ .read-all[aria-expanded="false"])::after {
-      content: "";
-      position: absolute;
-      inset: auto 0 0;
-      height: calc(var(--text-small) * 1.5 * 1.25);
-      background: linear-gradient(transparent, var(--paper));
-      pointer-events: none;
-    }
-    .read-all + .stamp {
-      margin-top: 4px;
+    .pastes-wrap {
+      margin-left: 0;
     }
   }
 </style>

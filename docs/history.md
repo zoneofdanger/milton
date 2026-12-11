@@ -23,6 +23,62 @@ Earlier records are in git history: the last runbook holding them is at commit 4
 (`git show 492b96a:server/deploy/README.md`), and the runbook's later versions are in
 `git log -p server/deploy/README.md` until 2026-11-10, when this file began.
 
+## 2026-12-10: MCP server info reports version 1.0.0 (`milton-*-version-7483a44`, PR #290)
+
+- **#290 (`7483a444`), server, with Peter's "go" (open the PR) and "Merge and release"
+  (merging #290 once CI was green, the server release, the gate, reading the live
+  version, this records PR and running Muse's sign-in check again) in T3 Code on
+  2026-12-10 PST; server image from main `c75a0a3f` -> `7483a444`.** The MCP server's
+  server info said version `0.0.0`, which Muse's connector platform shows to reviewers
+  as "Milton 0.0.0". #290 sets it to `1.0.0`, the version root `server.json` states,
+  and the SDK protocol test now reads `server.json` so the two cannot drift. No schema
+  change, no secret change, and no MCP tool, argument or receipt change. Auth and the
+  site are unchanged. In between, #288 and #289 changed only docs and
+  `admit.service.json`'s recorded digest.
+- **Review and checks:** a builder session (Claude Code, Opus 5.5) wrote it; the
+  coordinating session, which did not, read the diff, reran the four checks on
+  `90c7b69e` (`check-types`, `bun test` 335 pass, `format:check`, `agent-docs check`, all
+  exit 0) and saw the new assertion fail with the source set to `9.9.9`. CI passed on
+  #290 (`checks`, `integration`, `images`). No separate cold review: one constant. The
+  merge commit's tree equals `90c7b69e`'s.
+- **Deploy** (server image, [releases](deploy/releases.md)):
+  - Server image `sha256:ef156f69c9ba0f235387bb68a6ae316b80d08114392106101671f33354d1f0e0`
+    (amd64 `sha256:30b703732d09d7229117ec1651989c2bb2edf1d9bbf29db3a64bd74ca6ba8fcf`; Node
+    v26.14.0, user `node`, fails closed without secrets, `name:"Milton",version:"1.0.0"`
+    in `server/dist/cloud-run.js`), tagged `runtime:server-version-7483a44`, built from a
+    clean `git archive` of `7483a444`.
+  - Admission `milton-admit-00038-5q9` from `admit.service.json` at `22:56:06Z`
+    (`--dry-run` first; unauthenticated POST 403).
+  - Staged `milton-app-version-7483a44` and `milton-mcp-version-7483a44` with
+    `--no-traffic` at `22:56:37Z` (both `Ready`; env `3` beside `4`, key `2`, unchanged);
+    moved 100% of traffic on the app at `22:57:00Z` and on MCP at `22:57:07Z`; moved
+    `milton-e2e-daily` and `milton-finish` to the image by `22:57:19Z` with no execution
+    running.
+  - Manual runs passed: `milton-finish-dgqw7` (exit 0, `lifecycle_finish`, `found=0`,
+    `finished=0`, `failed=0`), `milton-e2e-daily-ck58w` (exit 0, `done`), and
+    `probe-forms.ts` (`PASS: form post reached the sign-in check (403)`).
+- **Live checks:** an `initialize` on `mcp.meetmilton.com/mcp` with the test account's
+  connection key answers server info `Milton` `1.0.0`, protocol `2025-11-25`; app
+  `/health` and `/` 200, HTTP redirect 308; MCP `/health` 200, unauthenticated POST
+  `/mcp` 401, CORS preflight 200, direct `run.app` 404 on app and MCP; auth
+  `/api/auth/ok` 200; admit unauthenticated POST 403; OpenAI's challenge 200; Muse's
+  challenge 200 with the exact line, another token 308. Muse's listing kept its stored
+  copy on "Refresh" (no request reached MCP), so the first
+  [reviewer account](deploy/e2e.md#the-muse-reviewer-accounts)'s sign-in check was run
+  again; it passed, and the listing then read "Milton 1.0.0", both tools, listed
+  3:01 PM PST.
+- **Gate** at `23:08:18Z`: clean, exit 0 with 0 alerts open or opened since `22:56:06Z`,
+  0 `ERROR`+ logs or 5xx across Cloud Run services and jobs, and 0 requests on older app,
+  MCP or admission revisions after `22:58:10Z`. The first scheduled `milton-finish` run on
+  the new image (`milton-finish-krdn9` at `23:05:07Z`) succeeded (`1 / 1`).
+- **Rollback:** code only: `milton-app-muse-c75a0a3`, `milton-mcp-muse-c75a0a3`,
+  `milton-admit-00037-znt`, and both jobs (`milton-e2e-daily` and `milton-finish`) to
+  image `sha256:8c7cdc3f…`, with no schema step ([serving](deploy/serving.md)). It
+  brings back version `0.0.0` in server info.
+- **Not yet observed:** a `get_report` or `create_memo` call from Muse, and Muse's
+  review of the listing. Whether Muse re-reads server info on its own after a later
+  release is unknown; its "Refresh" did not.
+
 ## 2026-12-10: The MCP host answers Muse's domain challenge (`milton-*-muse-c75a0a3`, PR #287)
 
 - **#287 (`c75a0a3f`), server, with Peter's "Merge and release" (merging #287 once CI was

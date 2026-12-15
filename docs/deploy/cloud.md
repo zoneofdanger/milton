@@ -24,8 +24,9 @@ release onto this is in [releases](releases.md); which revisions serve now is in
 | none (`run.app`, invoker-only)         | Auth's admission calls, Cloud Run `milton-admit`, no load balancer    |
 
 Neon PostgreSQL is the source of truth. Sign-in is the self-hosted auth service at
-`https://auth.meetmilton.com/api/auth` (since 2026-11-07). Managed Neon Auth is disabled,
-with its `neon_auth` schema and data retained.
+`https://auth.meetmilton.com/api/auth` (since 2026-11-07). Managed Neon Auth is not used
+(its retired `neon_auth` schema was removed when the old PG 18 project was deleted on
+2026-12-15).
 
 The app and MCP are live on GCP. Vercel hosts only the static Astro site. The retired
 combined Vercel `milton-mcp` project, deployments, aliases, project secrets and firewall
@@ -69,7 +70,7 @@ Auth runs as Cloud Run `milton-auth` with service account `milton-auth@` and ing
 `internal-and-cloud-load-balancing`. Two Cloud Run jobs run on the auth image:
 `milton-auth-mail` (every minute; `deliver.js --apply`, task timeout 180 s, retries 0) and
 `milton-auth-maint` (every 15 minutes, service account `milton-auth-maint@`, secret
-`milton-auth-owner-url` 1, which also prunes usage rows older than 90 days;
+`milton-auth-owner-url` 2, which also prunes usage rows older than 90 days;
 `maintain.js --apply`, retries 0). Maintenance removes expired auth rows for at most 240 s a
 run, then prunes; a run can last about 7½ minutes at worst, so its task timeout is 600 s
 since 2026-12-05 (it was 60 s); check this before lowering it
@@ -82,7 +83,7 @@ The daily end-to-end check is its own job, `milton-e2e-daily` ([e2e](e2e.md)), a
 `milton-finish`, which finishes stalled deletions and disconnects
 ([below](#finish-job-milton-finish)); both run on the server image.
 
-**Database.** The production Neon project `delicate-bar-06632826` (PostgreSQL 19,
+**Database.** The production Neon project `delicate-bar-06632826` (`milton`, PostgreSQL 19,
 `aws-us-east-1`, branch `br-hidden-bird-amepp9uk`, endpoint `ep-quiet-sound-am9hyagh`,
 migrated from PG 18 on 2026-12-15) has autosuspend off (`suspend_timeout_seconds: -1`) and
 autoscales from 1 to 4 CU (matching the PG 18 setup from 2026-11-08). Neon sets
@@ -90,9 +91,7 @@ autoscales from 1 to 4 CU (matching the PG 18 setup from 2026-11-08). Neon sets
 spare: app and MCP hold at most 40 connections per instance and auth 8 per instance (3
 instances max). On Neon Scale at $0.222 per CU-hour, the 1 CU floor is about $162 a month;
 each hour at 4 CU adds up to $0.67, so the ceiling is about $648 a month. The retired PG 18
-project `gentle-flower-39594008` (branch `br-muddy-mode-b88xfprl`, endpoint
-`ep-curly-cherry-b8l7hc8f`, autosuspend enabled at 300 s) is retained as the rollback
-archive and holds the disabled, retained `neon_auth` schema. Snapshots and restores:
+project (`gentle-flower-39594008`) was deleted on 2026-12-15. Snapshots and restores:
 [migrations](migrations.md#database-recovery).
 
 **Budget.** `milton-monthly-500` (project `milton-510506` only; billing account in Cloud

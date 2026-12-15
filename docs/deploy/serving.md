@@ -263,36 +263,13 @@ PostgreSQL from 18 to 19 onto project `delicate-bar-06632826`, endpoint
 
 ## Snapshots to keep
 
-- `snap-holy-cloud-b8jmn8q3` (`before-0012-memos-pr76`): the newest copy of the old writing
-  tables, old receipts and guide roles since `snap-mute-water-b85o19c9` was deleted, and so
-  the restore point for going below [the floor](#the-floor). The scheduled snapshots that
-  still hold them are older and expire by 2026-11-23; older manual ones lose more.
-- `snap-lingering-rice-b8pg8kxw` (`before-0014-drop-source-hash-pr82`): the only copy of
-  `save_requests.source_hash`.
-- `snap-dry-block-b8hc81mt` (`before-0015-memo-evidence-pr109`, 2026-11-12 02:16:00Z): the
-  schema before 0015 (additive, so the code rollback does not need it).
-- `snap-curly-water-b8d140f8` (`before-0016-loosen-checks-pr119`, 2026-11-12 19:39:21Z):
-  the schema before 0016 (it only loosens checks, so no code rollback needs it).
-- `snap-round-shape-b8ndkdn2` (`before-009-approvals-per-client-pr152`, 2026-11-18
-  18:53:19Z): the schema before native 009 (one function changed, no data).
-- `snap-icy-violet-b8pu7936` (`before-0017-request-rules-pr168`, 2026-11-19 00:22:00Z):
-  the schema before 0017 (one added check, no data changed, so no code rollback needs it).
-- `snap-purple-bird-b87bp9ou` (`before-010-safe-cleanup-json-pr233`, 2026-12-07
-  20:43:13Z): the schema before native 010 (one function replaced, no data changed, so no
-  code rollback needs it).
-- `snap-rapid-mountain-b878mygj` (`before-0018-drop-retired-writing-pr251`, 2026-12-08
-  04:40:37Z): the pre-`0018` schema with the 5 retired legacy tables (0 real-user rows) and
-  6 retired columns, and the restore point if ever rolling below `#249`.
-- `snap-old-waterfall-b89urmfr` (`before-011-sliding-approval-pr256`, 2026-12-09
-  05:01:20Z): the schema before native 011 (one function replaced, no data changed, so no
-  code rollback needs it).
-- `snap-odd-rain-b8yd3yov` (`before-pg19-cutover-2026-12-15`, 2026-12-15 18:58:29Z, on the
-  archived PG 18 project `gentle-flower-39594008`): frozen pre-cutover snapshot of PG 18
-  immediately before the PG 19 migration; the retired PG 18 project also retains the
-  disabled `neon_auth` schema.
-- `snap-fancy-hat-b8j5ls14` (pre-cutover, 2026-11-07): excluded from recovery; restoring it
-  is Peter's decision ([migrations](migrations.md#database-recovery)).
-- Other manual pre-migration snapshots are kept until deleted; scheduled ones last 14 days.
+- `snap-weathered-lake-amzruufz` (`baseline-pg19-2026-12-15`, 2026-12-15 19:37:56Z, on
+  `delicate-bar-06632826` / `br-hidden-bird-amepp9uk`): baseline manual snapshot taken on
+  PostgreSQL 19 immediately before deleting the retired PG 18 project.
+- Manual pre-migration snapshots on `delicate-bar-06632826` are kept until deleted;
+  scheduled daily snapshots (11:00 UTC) last 14 days. Pre-PG-19 snapshots on the retired
+  project `gentle-flower-39594008` were removed when that project was deleted on 2026-12-15
+  ([history](../history.md)).
 
 ## Open, not yet observed
 

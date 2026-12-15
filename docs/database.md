@@ -41,8 +41,6 @@ production order and snapshots are in [migrations](deploy/migrations.md).
   project setting). Product rehearsals use a disposable PostgreSQL database and
   fictional identities; build work does not read private writing. Verified production
   source-schema and metadata reconciliation remains a separate owner gate.
-- The managed `neon_auth` schema and its data are retained, disabled, and never dropped
-  or migrated.
 
 ## Runtime roles
 

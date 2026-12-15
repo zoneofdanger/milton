@@ -23,6 +23,21 @@ Earlier records are in git history: the last runbook holding them is at commit 4
 (`git show 492b96a:server/deploy/README.md`), and the runbook's later versions are in
 `git log -p server/deploy/README.md` until 2026-11-10, when this file began.
 
+## 2026-12-15: Retire old PG 18 Neon project (`gentle-flower-39594008`)
+
+- **Cleanup after #292, with Peter's "do #2", "get rid of it now safely" and "go" in T3
+  Code on 2026-12-15 PST.** Renamed `delicate-bar-06632826` from `milton-pg19` to `milton`
+  and `gentle-flower-39594008` to `milton-pg18-archive`; took baseline manual snapshot
+  `snap-weathered-lake-amzruufz` (`baseline-pg19-2026-12-15`, `19:37:56Z`) on PG 19;
+  confirmed `gentle-flower-39594008` remained `idle` with zero activity since `19:00:42Z`;
+  deleted `gentle-flower-39594008` (along with the disabled `neon_auth` schema and
+  pre-PG-19 snapshots; Neon retains a 7-day `recover_project` window); disabled
+  `milton-auth-owner-url:1` (the `*-env` PG 18 versions remain enabled because Cloud Run
+  keeps them as unmounted `spec.volumes` entries on the live revisions); confirmed app,
+  MCP and auth `/health` / `/api/auth/ok` 200 and 0 open alerts. Also applied the three
+  monitoring policy documentation updates from #292 (`monitoring.ts --apply`, 0 create, 3
+  update, 15 unchanged, 0 delete).
+
 ## 2026-12-15: Neon PostgreSQL 18 to 19 migration (`milton-*-pg19-20261215`, `delicate-bar-06632826`)
 
 - **Database migration (no code or schema change), with Peter's "i want to do it now, help

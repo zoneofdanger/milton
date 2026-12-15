@@ -23,6 +23,58 @@ Earlier records are in git history: the last runbook holding them is at commit 4
 (`git show 492b96a:server/deploy/README.md`), and the runbook's later versions are in
 `git log -p server/deploy/README.md` until 2026-11-10, when this file began.
 
+## 2026-12-15: Neon PostgreSQL 18 to 19 migration (`milton-*-pg19-20261215`, `delicate-bar-06632826`)
+
+- **Database migration (no code or schema change), with Peter's "i want to do it now, help
+  me do it safely" and "go" (records/CI PR) in T3 Code on 2026-12-15 PST.** Neon locks each
+  project to its creation major version, so Milton moved from PG 18.7 (`gentle-flower-39594008`,
+  branch `br-muddy-mode-b88xfprl`, endpoint `ep-curly-cherry-b8l7hc8f`) to a new PG 19.0
+  project (`delicate-bar-06632826`, `milton-pg19`, `aws-us-east-1`, branch
+  `br-hidden-bird-amepp9uk`, endpoint `ep-quiet-sound-am9hyagh`, 1–4 CU autoscaling,
+  `suspend_timeout_seconds: -1`, 24 h PITR, daily 11:00 UTC snapshots retained 14 days).
+  The disabled `neon_auth` schema was excluded (`--exclude-schema=neon_auth`) and remains
+  retained on the archived, suspended PG 18 project.
+- **Pre-cutover rehearsal and checks:**
+  - Installed local `postgresql@19` (19.0) and passed both integration suites against PG 19
+    (`server/scripts/check-auth-integration.ts` and `apps/auth` 32/32 groups, exit 0).
+  - Created all 9 `milton_*` roles in SQL (matching Neon's branch role list 1:1, zero
+    `neon_superuser` memberships, fresh 44-char passwords for runtime logins and
+    `milton_auth_delegate`).
+  - Rehearsed `pg_dump -Fc --exclude-schema=neon_auth` → filtered `--single-transaction
+--exit-on-error` `pg_restore` (temporarily granting `INHERIT TRUE` on `milton_app_owner`
+    and `milton_auth_owner` to `neondb_owner` during restore so schema/function ownership
+    preserved without `-O`, and filtering only Neon's two internal `cloud_admin` default
+    ACL TOC lines), applied `007-role-timeouts.up.sql`, restarted compute, and minted new
+    numeric Secret Manager versions (`milton-app-env:5`, `milton-mcp-env:5`,
+    `milton-admit-env:3`, `milton-auth-env:4`, `milton-auth-owner-url:2`), verifying all
+    non-DB keys byte-identical and `check-runtime-role.ts` `ok` for `app`, `mcp` and `admit`.
+- **Cutover (`18:58Z` to `19:02:21Z`, ~4-minute write-freeze):**
+  - Paused all four Cloud Scheduler triggers (`milton-auth-mail-minutely`,
+    `milton-auth-maint-15min`, `milton-finish`, `milton-e2e-daily`), set ingress on
+    `milton-app`, `milton-mcp` and `milton-auth` to `internal`, confirmed all three public
+    endpoints returned 404, 0 running job executions, and 0 active connections on PG 18.
+  - Took manual pre-cutover snapshot `snap-odd-rain-b8yd3yov`
+    (`before-pg19-cutover-2026-12-15`, `18:58:29Z`), recreated a clean `milton` DB on PG 19,
+    ran the final dump/restore (`443 KB`) + `007-role-timeouts.up.sql`, verified **exact
+    row-count parity across all 42 tables**, restarted PG 19 compute, and passed
+    `check-runtime-role.ts` (`ok` for `app`, `mcp`, `admit`).
+  - Rolled out `milton-admit-00039-p8g` (`milton-admit-env:3`),
+    `milton-app-pg19-20261215` (`milton-app-env:5`), `milton-mcp-pg19-20261215`
+    (`milton-mcp-env:5`), `milton-auth-pg19-20261215` (`milton-auth-env:4`), and updated
+    jobs `milton-finish`, `milton-auth-mail` and `milton-auth-maint` (`milton-auth-owner-url:2`);
+    restored public ingress (`internal-and-cloud-load-balancing`) and resumed all four
+    schedulers at `19:02:21Z` (same container images as #290 and `49f5feff`, all `minScale=1`).
+- **Live verification and gate:**
+  - All 10 canonical HTTP probes passed (`app` `/health` & `/` 200, `mcp` `/health` 200 &
+    `/mcp` 401, `auth` `/api/auth/ok`, `/login`, `/signup`, `/forgot-password` 200 &
+    `/reset-password` 400, `admit` 403) plus `probe-forms.ts` (`PASS`).
+  - Manual runs passed: `milton-e2e-daily` (exit 0), `milton-finish` (`found=0`, exit 0),
+    `milton-auth-maint` (`auth_expiry_cleanup`, `overlapped=False`, `removed=2`, exit 0),
+    and `milton-auth-mail` (`auth_mail_pass`, exit 0).
+  - Gate checked at `19:12:07Z`: 0 alerts open or opened since `19:02:21Z`.
+  - Old PG 18 endpoint `ep-curly-cherry-b8l7hc8f` switched to `suspend_timeout_seconds: 300`
+    and confirmed `idle` (suspended at `19:08:02Z`, zero connections since `19:00:42Z`).
+
 ## 2026-12-10: MCP server info reports version 1.0.0 (`milton-*-version-7483a44`, PR #290)
 
 - **#290 (`7483a444`), server, with Peter's "go" (open the PR) and "Merge and release"

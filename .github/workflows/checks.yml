@@ -50,13 +50,13 @@ jobs:
       # Vercel builds the site from only what .vercelignore keeps; build that same set.
       - run: bun run build:site-upload
 
-  # Both integration suites on a disposable PostgreSQL 18 cluster each, under Node 26.
+  # Both integration suites on a disposable PostgreSQL 19 cluster each, under Node 26.
   # They open no external network and need no secrets.
   integration:
     runs-on: ubuntu-latest
     timeout-minutes: 15
     env:
-      PG_BIN: /usr/lib/postgresql/18/bin
+      PG_BIN: /usr/lib/postgresql/19/bin
     steps:
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
         with:
@@ -67,13 +67,13 @@ jobs:
       - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: 26
-      # PostgreSQL 18 binaries from the PGDG apt repository, without a default cluster.
+      # PostgreSQL 19 binaries from the PGDG apt repository, without a default cluster.
       - run: |
           sudo apt-get update -q
           sudo apt-get install -yq postgresql-common
           sudo /usr/share/postgresql-common/pgdg/apt.postgresql.org.sh -y
           echo 'create_main_cluster = false' | sudo tee -a /etc/postgresql-common/createcluster.conf
-          sudo apt-get install -yq postgresql-18
+          sudo apt-get install -yq postgresql-19
       - run: bun install --frozen-lockfile
       - run: bun --no-env-file server/scripts/check-auth-integration.ts
       # The auth suite runs the built bundle as well as the source.

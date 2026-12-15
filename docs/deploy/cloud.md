@@ -82,14 +82,17 @@ The daily end-to-end check is its own job, `milton-e2e-daily` ([e2e](e2e.md)), a
 `milton-finish`, which finishes stalled deletions and disconnects
 ([below](#finish-job-milton-finish)); both run on the server image.
 
-**Database.** The production Neon endpoint `ep-curly-cherry-b8l7hc8f` has autosuspend off
-(`suspend_timeout_seconds: -1`, since 2026-11-07) and autoscales from 1 to 4 CU (Peter,
-2026-11-08; it was pinned at 1). Neon sets `max_connections` from the max size: 1802 at 4 CU
-(450 at 1), and the change restarted the compute once, with no 5xx or errors. The pools fit
-with room to spare: app and MCP hold at most 40 connections per instance and auth 8 per
-instance (3 instances max), all through the pooler (10,000 client connections). On Neon
-Scale at $0.222 per CU-hour, the 1 CU floor is about $162 a month; each hour at 4 CU adds up
-to $0.67, so the ceiling is about $648 a month. Snapshots and restores:
+**Database.** The production Neon project `delicate-bar-06632826` (PostgreSQL 19,
+`aws-us-east-1`, branch `br-hidden-bird-amepp9uk`, endpoint `ep-quiet-sound-am9hyagh`,
+migrated from PG 18 on 2026-12-15) has autosuspend off (`suspend_timeout_seconds: -1`) and
+autoscales from 1 to 4 CU (matching the PG 18 setup from 2026-11-08). Neon sets
+`max_connections` from the max size: 1802 at 4 CU (450 at 1). The pools fit with room to
+spare: app and MCP hold at most 40 connections per instance and auth 8 per instance (3
+instances max). On Neon Scale at $0.222 per CU-hour, the 1 CU floor is about $162 a month;
+each hour at 4 CU adds up to $0.67, so the ceiling is about $648 a month. The retired PG 18
+project `gentle-flower-39594008` (branch `br-muddy-mode-b88xfprl`, endpoint
+`ep-curly-cherry-b8l7hc8f`, autosuspend enabled at 300 s) is retained as the rollback
+archive and holds the disabled, retained `neon_auth` schema. Snapshots and restores:
 [migrations](migrations.md#database-recovery).
 
 **Budget.** `milton-monthly-500` (project `milton-510506` only; billing account in Cloud

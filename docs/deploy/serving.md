@@ -10,20 +10,28 @@ covers:
 
 Rewritten in place by the session running each release, never appended to; the
 release's record goes in [history](../history.md). How to release and roll back:
-[releases](releases.md). As of 2026-12-10 23:08Z (after #290 `7483a444`: MCP server
-info reports version `1.0.0`, on `milton-*-version-7483a44`; auth stays on
-`milton-auth-renewal-49f5fef`).
+[releases](releases.md). As of 2026-12-15 19:02Z (after migrating production Neon
+PostgreSQL from 18 to 19 onto project `delicate-bar-06632826`, endpoint
+`ep-quiet-sound-am9hyagh`: `milton-app-pg19-20261215`, `milton-mcp-pg19-20261215`,
+`milton-admit-00039-p8g`, and `milton-auth-pg19-20261215`, same images as #290 and
+`49f5feff`).
 
 ## Services
 
-- **App, MCP, admission, daily check, finish job:** `milton-app-version-7483a44`,
-  `milton-mcp-version-7483a44`, `milton-admit-00038-5q9` and jobs `milton-e2e-daily` and
+- **App, MCP, admission, daily check, finish job:** `milton-app-pg19-20261215`,
+  `milton-mcp-pg19-20261215`, `milton-admit-00039-p8g` and jobs `milton-e2e-daily` and
   `milton-finish`, all on image
   `sha256:ef156f69c9ba0f235387bb68a6ae316b80d08114392106101671f33354d1f0e0` (main at
   `7483a444`, #290, tagged `runtime:server-version-7483a44`: MCP server info reports
-  version `1.0.0`, the one root `server.json` states, where it said `0.0.0`; no schema
-  step, no secret change, and no MCP tool, argument or receipt change; amd64 manifest,
-  which Cloud Run shows, `sha256:30b70373…`; Node v26.14.0). **Rollback:** code only, app
+  version `1.0.0`, the one root `server.json` states, where it said `0.0.0`; PostgreSQL 19
+  cutover updated only the pinned secret versions to `milton-app-env:5`,
+  `milton-mcp-env:5`, and `milton-admit-env:3`, with no schema or code change; amd64
+  manifest, which Cloud Run shows, `sha256:30b70373…`; Node v26.14.0). **Rollback:** do not
+  route traffic back to pre-2026-12-15 revisions (`milton-*-version-7483a44` and earlier),
+  which still pin the PG 18 secret versions (`env:4`/`env:2`) pointing at the frozen PG 18
+  project; to roll back code while staying on PG 19, deploy the target image with the PG 19
+  secret versions (`milton-app-env:5`, `milton-mcp-env:5`, `milton-admit-env:3`). Earlier
+  code targets on PG 18 (historical): app
   and MCP to `milton-app-muse-c75a0a3` and `milton-mcp-muse-c75a0a3`, admit to
   `milton-admit-00037-znt`, and both jobs (`milton-e2e-daily` and `milton-finish`) to
   image `sha256:8c7cdc3f11be9b3a30ae2bb678debfdfaf3f4a7549b15bbc438dfe2965722e86` (main
@@ -126,13 +134,17 @@ info reports version `1.0.0`, on `milton-*-version-7483a44`; auth stays on
   `sha256:370e09df97c17ed790da17ededef9a6563e6c1e6ca8d988e478f72ee04b19037` (#124). Below that, `milton-*-tweaks-bab745d`, `milton-admit-00015-cwp` and image
   `sha256:cbc0e41cd1aad421937dbb9d45a72ad7dbeefb725db6e866e8243973ead11d04` (#121). The
   degraded pre-#121 (`6b7a679`) rollback target is retired; fix forward below #121.
-- **Auth and its jobs:** `milton-auth-renewal-49f5fef`, `milton-auth-mail` and
+- **Auth and its jobs:** `milton-auth-pg19-20261215`, `milton-auth-mail` and
   `milton-auth-maint` on image
   `sha256:b215ac5503a9710a63a0513b4430eb4a93f059f5c72d583eeafb5dcde6863aae` (main at
   `49f5feff`, tagged `runtime:auth-renewal-49f5fef`; amd64 `sha256:7df6604b…`; Node
   v26.14.0), with `milton-auth` and `milton-auth-mail` pinned to `milton-auth-env` version
-  `3` (Cloudflare Turnstile keys for `auth.meetmilton.com`, managed widget sitekey
-  `0x4AAAAAAGmsO0HoM70p2OwY`). Code rollback, service and both jobs together:
+  `4` (PG 19 `AUTH_DATABASE_URL` + Cloudflare Turnstile keys for `auth.meetmilton.com`,
+  managed widget sitekey `0x4AAAAAAGmsO0HoM70p2OwY`) and `milton-auth-maint` pinned to
+  `milton-auth-owner-url` version `2`. **Rollback:** pre-2026-12-15 revisions
+  (`milton-auth-renewal-49f5fef` and earlier) still pin `milton-auth-env:3` (PG 18); to
+  roll back auth code on PG 19, deploy the target image with `milton-auth-env:4` and
+  `milton-auth-owner-url:2`. Earlier code targets (historical):
   `milton-auth-signup-ff2ca27` and image
   `sha256:1833c086a2414f560d07a0d506d5b9831540e61f00a8765244c1cb2f4fbcd12f` (main at
   `ff2ca27b`, tagged `runtime:auth-signup-ff2ca27`; amd64 `sha256:7c5ee013…`), with no
@@ -201,13 +213,13 @@ info reports version `1.0.0`, on `milton-*-version-7483a44`; auth stays on
   approved Turnstile and DNS check paragraph on `/privacy`).
   Rollback: Vercel's previous production deployment, which stops automatic publishing until
   undone ([releases](releases.md#rollback)).
-- **Secrets:** app `milton-app-env` 4 / `milton-app-key` 2, MCP `milton-mcp-env` 4 /
-  `milton-mcp-key` 2 and auth `milton-auth-env` 3 / `milton-auth-key` 1 (`milton-auth-env`
-  version 2 preserved for Turnstile-off rollback; app and MCP still mount a volume for env
-  version 3 beside 4). Admission `milton-admit-env` 2 / `milton-admit-key` 2
-  (admit.service.json), and `milton-finish` reads the same two at the same versions, as
+- **Secrets:** app `milton-app-env` 5 / `milton-app-key` 2, MCP `milton-mcp-env` 5 /
+  `milton-mcp-key` 2 and auth `milton-auth-env` 4 / `milton-auth-key` 1 (previous PG 18
+  versions `app-env` 4, `mcp-env` 4, `auth-env` 3/2 preserved enabled for historical
+  revisions). Admission `milton-admit-env` 3 / `milton-admit-key` 2
+  (`admit.service.json`), and `milton-finish` reads the same two at the same versions, as
   `milton-admit@`; `milton-e2e-daily` `milton-e2e-account` 1; `milton-auth-maint`
-  `milton-auth-owner-url` 1.
+  `milton-auth-owner-url` 2.
 - **Schedules and settings:** `milton-e2e-daily` at `7 2,14 * * *` UTC; `milton-finish` at
   `5,20,35,50 * * * *` UTC since 2026-12-10 (one task, no retries, 300 s);
   `milton-auth-maint`
@@ -274,6 +286,10 @@ info reports version `1.0.0`, on `milton-*-version-7483a44`; auth stays on
 - `snap-old-waterfall-b89urmfr` (`before-011-sliding-approval-pr256`, 2026-12-09
   05:01:20Z): the schema before native 011 (one function replaced, no data changed, so no
   code rollback needs it).
+- `snap-odd-rain-b8yd3yov` (`before-pg19-cutover-2026-12-15`, 2026-12-15 18:58:29Z, on the
+  archived PG 18 project `gentle-flower-39594008`): frozen pre-cutover snapshot of PG 18
+  immediately before the PG 19 migration; the retired PG 18 project also retains the
+  disabled `neon_auth` schema.
 - `snap-fancy-hat-b8j5ls14` (pre-cutover, 2026-11-07): excluded from recovery; restoring it
   is Peter's decision ([migrations](migrations.md#database-recovery)).
 - Other manual pre-migration snapshots are kept until deleted; scheduled ones last 14 days.

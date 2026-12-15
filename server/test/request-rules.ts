@@ -3,7 +3,7 @@
 // (memos_request and memos_request_typed, read from pg_constraint). Peter's
 // rule, 2026-11-18: the database is never stricter than the code, so every
 // request the code accepts must pass it. test/store-migrations.test.ts runs
-// it on PGlite under Bun; scripts/auth-integration.ts on PostgreSQL 18 under
+// it on PGlite under Bun; scripts/auth-integration.ts on PostgreSQL 19 under
 // Node 26, production's engines.
 import { memoInput } from "../src/mcp-tools";
 import { checkMemo } from "../src/store/save";

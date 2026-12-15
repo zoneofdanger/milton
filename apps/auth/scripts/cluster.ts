@@ -92,7 +92,7 @@ export function selfSignedCertificate(
   return { cert, key };
 }
 
-/** A disposable PostgreSQL 18 cluster on a free 127.0.0.1 `port` with TLS and
+/** A disposable PostgreSQL 19 cluster on a free 127.0.0.1 `port` with TLS and
  * quiet logs. The `disposable_cluster` superuser is trusted over the socket in
  * `dir` and over local TCP; `hba` adds the lines for every other login.
  * PostgreSQL cannot listen on port 0, so the port is one the system just
@@ -104,7 +104,7 @@ export async function startCluster(options: {
   portRefusal: string;
   hba: string;
 }) {
-  const bin = process.env.PG_BIN ?? "/opt/homebrew/opt/postgresql@18/bin";
+  const bin = process.env.PG_BIN ?? "/opt/homebrew/opt/postgresql@19/bin";
   const dir = mkdtempSync(join(tmpdir(), options.prefix));
   const data = join(dir, "pgdata");
   const command = (name: string, args: string[]) => {

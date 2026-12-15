@@ -69,7 +69,7 @@
               "secretName": "milton-admit-env",
               "items": [
                 {
-                  "key": "2",
+                  "key": "3",
                   "path": ".env"
                 }
               ]

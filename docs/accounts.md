@@ -29,7 +29,7 @@ covers:
 The services and hosts are in [hosting](hosting.md); disconnecting and deleting an
 account are in [deletion](deletion.md); trials started at admission are in
 [billing](billing.md). Auth's own operations are in
-[apps/auth/README.md](../apps/auth/README.md); its 32-stage PostgreSQL 18 integration
+[apps/auth/README.md](../apps/auth/README.md); its 32-stage PostgreSQL 19 integration
 suite (`apps/auth/scripts/integration.ts`, with stage modules under
 `apps/auth/scripts/integration/`) runs unbundled under Node 26 `--experimental-strip-types`
 and supports `--list`, `--filter <substring>` (exit 1 on 0 matches), and redacted failure

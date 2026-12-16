@@ -49,7 +49,7 @@ deployed yet.
   - `voice_stt_jobs`: one speech-to-text job per recording track (`mic` or `system`).
   - `voice_people`, `voice_speakers`, `voice_segments`: named people, each recording's
     diarized speakers (`self`, `remote` or `unknown`; deleting a person clears only the
-    speaker's `person_id`) and the verbatim transcript, one row per utterance, with
+    speaker's `person_id`) and the verbatim transcript, one row per turn, with
     `bleed_suppressed` for mic speech the system track overlapped.
   - `voice_chunks`: bounded transcript and summary chunks (at most 8,000 characters)
     with speaker names, searched through a generated `simple` text-search vector.
@@ -164,8 +164,10 @@ memory ([cloud](deploy/cloud.md#voice-services)): a 4-hour track's samples
   cut so its bytes and samples are never both held. It skips a track without speech,
   sends a track of at most 25 minutes whole (as its `gs://` object) and a longer one as
   verbatim FLAC windows under `stt-raw/` (deleted once sent), four windows at once so a
-  4-hour dual-track call finishes well inside 840 s, stitches speakers, tags mic bleed,
-  and publishes speakers, segments and chunks in one transaction. Before every track
+  4-hour dual-track call finishes well inside 840 s, and stitches each track's speakers.
+  Once every track is stitched it splits their utterances into turns, then tags mic
+  bleed on each turn (`stt/energy-gate`), orders all turns by start time, and publishes
+  speakers, segments and chunks in one transaction. Before every track
   read, window write and provider call it checks the lease still holds (recording
   live, account active and not deleting); if not, it stops and answers `discarded`.
   Each provider call's Gemini seconds are added to the reservation's period as the call
@@ -253,8 +255,10 @@ too, so retries never spend without bound.
   only its own routes, the pre-erase fence and its operation check, bodies bounded before
   sign-in, create's refusals (no allowance, too many waiting, a changed retry), Gemini
   seconds counted per call and a deletion stopping the next, a mismatched track failing
-  at once, and a reaper pass (a removal whose storage failed, a stale upload, `30d`
-  audio and an orphan cleared; paused audio kept).
+  at once, a reaper pass (a removal whose storage failed, a stale upload, `30d`
+  audio and an orphan cleared; paused audio kept), and a dual-track call returned as
+  one part per track stored as alternating turns, with an echo on the mic tagged as
+  bleed on its own.
 - `server/test/voice-deletion.test.ts` runs account deletion through the app with the
   worker behind its purge: pre-erase while the account exists, post-erase after, both on
   record, a purge outage that erases nothing until a retry finishes, and deletion failing
@@ -323,7 +327,17 @@ and a stand-in for Cloud KMS, so they make no network or paid call.
     `speaker_1`, `speaker_2` and so on in order of first speech. An utterance that
     crosses a cut is split at it by word start (without words, it goes whole to the
     side holding its midpoint), so no speech is lost or doubled.
-  - Mic speech is bleed when at least half of it falls in 20 ms frames where the
+  - Turns: a provider may return one utterance per speaker run, and a one-speaker
+    track is one run across the other party's turns, so after stitching every
+    utterance is split between two consecutive words when the silence between them
+    (from one word's end to the next's start) is at least 2 s (`TURN_PAUSE_MS`), or at
+    least 300 ms (`TURN_MIN_GAP_MS`) and a word on another track of the recording
+    starts inside it. A piece keeps its speaker, takes its text from its words (joined
+    with spaces, as a cut does) and its times from its first and last word; an
+    utterance not split is kept as it was, and one without words is never split. No
+    word is lost, doubled or reordered. Splitting changes nothing sent to the provider
+    and no billed or counted seconds.
+  - Mic speech is bleed when at least half of a turn falls in 20 ms frames where the
     system track is above −50 dBFS, or within 200 ms after; bleed stays in the
     transcript rows but out of the Markdown, the chunks and the summary.
 - `stt/gemini-transcribe`: the default provider, `gemini-3.5-transcribe` through
@@ -353,6 +367,6 @@ and a stand-in for Cloud KMS, so they make no network or paid call.
 - `markdown`: the file a recording syncs to, `YYYY/MM/YYYY-MM-DD-HHmm-<id>.md` in the
   person's time zone, where `<id>` is the first 8 characters of the recording id, so a
   retitled recording keeps its file: YAML frontmatter, the title, the TL;DR and
-  summary, then one `[HH:MM:SS] **Name:** text` line per utterance, escaped as plain
+  summary, then one `[HH:MM:SS] **Name:** text` line per turn, escaped as plain
   text. It also packs transcript lines and summary paragraphs into the bounded
   `voice_chunks` rows, cleared of NUL and lone surrogates after every cut.

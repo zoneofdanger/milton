@@ -1,15 +1,17 @@
 // One recording's transcription (docs/voice.md): each track is checked against
 // what finalize recorded, decoded, gated for speech (a silent track is never
 // sent), cut into windows of at most 25 minutes, transcribed a few windows at
-// a time, and its speakers stitched across windows. The mic is always the
-// person who recorded; on a dual-track call, mic speech the system track
-// overlapped is tagged as bleed.
+// a time, and its speakers stitched across windows. Then every track's
+// utterances are split into turns at word-time silences (where another track
+// spoke, or a long pause). The mic is always the person who recorded; on a
+// dual-track call, mic turns the system track overlapped are tagged as bleed.
 import { FlacError, parseFlac } from "@milton/voice/flac";
 import { decodeFlac, encodeFlacVerbatim } from "@milton/voice/flac-codec";
 import {
   detectSpeech,
   overlapTags,
   planWindows,
+  splitTurns,
   stitchSpeakers,
   tagBleed,
 } from "@milton/voice/stt/energy-gate";
@@ -71,6 +73,10 @@ export async function transcribeRecording(
     a.role === b.role ? 0 : a.role === "system" ? -1 : 1,
   );
   let bleedTags: boolean[] | undefined;
+  const heardByTrack: {
+    role: AudioTrack["role"];
+    utterances: TranscribedUtterance[];
+  }[] = [];
   for (const track of order) {
     // A recording deleted meanwhile has no audio left to read.
     await ensureActive();
@@ -143,14 +149,29 @@ export async function transcribeRecording(
     );
     result.gemini_seconds += trackSeconds;
     result.billed_seconds = Math.max(result.billed_seconds, trackSeconds);
-    const utterances = stitchSpeakers(
-      heard.map((utterances, n) => ({
-        window: windows[n]!,
-        utterances,
-      })),
-    ).filter((u) => u.text.trim());
-    if (track.role === "mic") {
-      if (!utterances.length) continue;
+    heardByTrack.push({
+      role: track.role,
+      utterances: stitchSpeakers(
+        heard.map((utterances, n) => ({
+          window: windows[n]!,
+          utterances,
+        })),
+      ).filter((u) => u.text.trim()),
+    });
+  }
+  // Turns are split once every track is stitched, since a split on one track
+  // depends on when the others spoke. Bleed is tagged after, on each piece:
+  // tagging asks whether half a range lies under system audio, and a 52 s
+  // mic block spanning both parties' turns would be judged as a whole, its
+  // own speech and any picked-up remote speech averaged together. Tagged
+  // per turn, a piece the person said while the system was quiet is kept
+  // and a piece the mic heard from the system is suppressed. The split reads
+  // only words, so the order never changes where a split falls.
+  const turns = splitTurns(heardByTrack.map((t) => t.utterances));
+  heardByTrack.forEach(({ role }, k) => {
+    const utterances = turns[k]!.filter((u) => u.text.trim());
+    if (role === "mic") {
+      if (!utterances.length) return;
       result.speakers.push({ key: "mic", raw_label: "self", role: "self" });
       const bleed = bleedTags
         ? tagBleed(utterances, bleedTags)
@@ -180,7 +201,8 @@ export async function transcribeRecording(
           bleed_suppressed: false,
         });
     }
-  }
+  });
+  // Both tracks' turns, interleaved by when they began.
   result.segments.sort(
     (a, b) => a.start_ms - b.start_ms || a.end_ms - b.end_ms,
   );

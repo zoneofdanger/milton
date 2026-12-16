@@ -27,6 +27,7 @@ import {
   accountPrefixes,
   clearRecordingStorage,
   recordingPrefixes,
+  sttRawPrefix,
   type GcsClient,
 } from "./gcs";
 import {
@@ -218,6 +219,26 @@ export function createVoiceWorker(
     return true;
   }
 
+  /** A stage stopped because its recording went away (deleted, or the
+   * account closing): a window kept while the removal cleared its storage
+   * would be left behind, so stt-raw/ is cleared again once nothing is
+   * running. A lease lost to another stage keeps its windows for that one.
+   * Errors are logged; the bucket's one-day rule is the last resort. */
+  async function discarded(lease: Lease) {
+    try {
+      const live = await store.liveRecordings([
+        { user_id: lease.userId, id: lease.recordingId },
+      ]);
+      if (!live.size)
+        await deps.gcs.deletePrefix(
+          sttRawPrefix(lease.userId, lease.recordingId),
+        );
+    } catch (error) {
+      logUnexpected("voice_clear_windows", error);
+    }
+    return reply({ status: "discarded" });
+  }
+
   /** Ends a try that threw. An error that may pass is tried again through
    * Cloud Tasks (503) while the round has tries left, then waits for a slow
    * round (200, so Cloud Tasks drops the task and the reaper requeues it
@@ -287,8 +308,7 @@ export function createVoiceWorker(
       );
     } catch (error) {
       // Deleted, closing or taken over meanwhile: nothing more to do.
-      if (error instanceof LeaseLostError)
-        return reply({ status: "discarded" });
+      if (error instanceof LeaseLostError) return discarded(lease);
       if (
         !(error instanceof TranscriptionError) &&
         !(error instanceof FlacError)
@@ -310,7 +330,11 @@ export function createVoiceWorker(
       return publishFailed(lease, "transcribe", error);
     }
     // Deleted, or the account began closing, meanwhile: nothing was kept.
-    if (!published) return reply({ status: "discarded" });
+    if (!published) return discarded(lease);
+    // The windows' transcripts are stored now; their copies go.
+    await deps.gcs
+      .deletePrefix(sttRawPrefix(lease.userId, lease.recordingId))
+      .catch((error) => logUnexpected("voice_clear_windows", error));
     // A lost enqueue is requeued by the reaper (store.ts, STALLED).
     await enqueue("summarize", {
       user_id: lease.userId,

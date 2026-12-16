@@ -2,7 +2,8 @@
 // audio lives, and where the worker writes provider windows. Every object name
 // is built here from an account id, a recording id and a track role, never
 // from a caller's text, under one of three prefixes the bucket's lifecycle
-// rules know: staging/ (1-day TTL), audio/ and stt-raw/ (1-day TTL).
+// rules know: staging/ (1-day TTL), audio/ and stt-raw/ (1-day TTL: provider
+// windows and the transcript each returned).
 import type { TrackRole } from "@milton/voice/types";
 import { GoogleError, type Fetch } from "./google";
 
@@ -42,6 +43,28 @@ export function sttRawObject(
 ) {
   checked(userId, recordingId);
   return `stt-raw/${userId}/${recordingId}/${role}-${window}.flac`;
+}
+/** One window's transcript as the provider returned it, kept so a retry of
+ * the same audio and window re-uses it instead of paying again. `key` hashes
+ * the track's bytes, the provider and the window's bounds, so another
+ * recording, track, window or stored file never matches. It holds transcript
+ * text: removed once the transcript is published, with the recording's or
+ * account's storage, and by the bucket's one-day rule. */
+export function sttResultObject(
+  userId: string,
+  recordingId: string,
+  role: TrackRole,
+  window: number,
+  key: string,
+) {
+  checked(userId, recordingId);
+  if (!/^[0-9a-f]{32}$/.test(key)) throw new Error("invalid window key");
+  return `stt-raw/${userId}/${recordingId}/${role}-${window}-${key}.json`;
+}
+/** Every stt-raw/ object of one recording: its windows and their results. */
+export function sttRawPrefix(userId: string, recordingId: string) {
+  checked(userId, recordingId);
+  return `stt-raw/${userId}/${recordingId}/`;
 }
 /** Every prefix holding one account's objects. */
 export function accountPrefixes(userId: string) {
@@ -93,10 +116,11 @@ export interface GcsClient {
     options?: CallOptions & { generation?: string },
   ): Promise<Uint8Array>;
   read(object: string, options?: CallOptions): Promise<Uint8Array>;
+  /** Stores an object, as audio/flac unless another type is named. */
   write(
     object: string,
     bytes: Uint8Array,
-    options?: CallOptions,
+    options?: CallOptions & { contentType?: string },
   ): Promise<void>;
   /** Copies `from` to `to`; with sourceGeneration, only that generation. */
   copy(
@@ -274,7 +298,7 @@ export function cloudStorage(options: {
         `${API}/upload/storage/v1/b/${bucket}/o?uploadType=media&name=${encodeURIComponent(object)}`,
         {
           method: "POST",
-          headers: { "content-type": "audio/flac" },
+          headers: { "content-type": options.contentType ?? "audio/flac" },
           body: new Blob([bytes as Uint8Array<ArrayBuffer>]),
           signal: options.signal,
         },

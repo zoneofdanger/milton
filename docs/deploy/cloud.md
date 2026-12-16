@@ -323,7 +323,8 @@ Live since 2026-12-16 ([voice](../voice.md); what serves now is in
 - **Bucket `milton-voice-app`** (`us-east4`, uniform access, public access prevention
   enforced, no soft delete): `audio/` holds finalized tracks until their recording or
   account is deleted, with no lifecycle rule in v0 (Peter, 2026-12-16); objects under
-  `staging/` and `stt-raw/` are deleted after one day. Both voice service accounts hold
+  `staging/` and `stt-raw/` (provider windows and each window's transcript, kept so a
+  retry does not pay again) are deleted after one day. Both voice service accounts hold
   `roles/storage.objectAdmin` on it, and the Vertex AI Service Agent
   (`service-419545871671@gcp-sa-aiplatform.iam.gserviceaccount.com`)
   `roles/storage.objectViewer`, so Gemini can read a track sent as its `gs://` object.

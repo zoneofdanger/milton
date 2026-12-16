@@ -184,14 +184,22 @@ flight (about 96 MB each), about 1.4 GB at the peak by arithmetic, not measured.
 - Transcribe reads each track and checks it is the file finalize recorded (its size
   and STREAMINFO duration) before decoding, letting the file go once decoded and before
   the next track is read, so a file is held beside samples only while it decodes. It
-  skips a track without speech,
-  sends a track of at most 25 minutes whole (as its `gs://` object) and a longer one as
-  verbatim FLAC windows under `stt-raw/` (deleted once sent). Both tracks' windows go
-  through one pool, four at a time (`WINDOW_CONCURRENCY`): a 4-hour dual-track call is
-  20 to 40 windows, 5 to 10 rounds of provider calls; whether that fits in 840 s has not
-  been measured, as no call that long has been run. Then it stitches each track's
-  speakers.
-  Once every track is stitched it splits their utterances into turns, then tags mic
+  skips a track without speech, sends a track of at most 25 minutes whole (as its
+  `gs://` object) and a longer one as verbatim FLAC windows under `stt-raw/` (deleted
+  once sent). Both tracks' windows go through one pool, four at a time
+  (`WINDOW_CONCURRENCY`): a 4-hour dual-track call is 20 to 40 windows, 5 to 10 rounds
+  of provider calls; whether that fits in 840 s has not been measured, as no call that
+  long has been run. Then it stitches each track's speakers.
+  Each window's transcript is kept as it returns, under `stt-raw/` as JSON named by a
+  hash of the track's bytes, the provider and the window's bounds, so a retry of the
+  same audio and window (after another window's failure, a failed publish, a slow round
+  or the person's Retry within the bucket's one day) reads it instead of paying again,
+  costing no provider seconds and counting none; another recording, track, window or
+  stored file never matches. These hold transcript text: a published transcript deletes
+  them, a recording's or account's deletion and retention clear them with its other
+  prefixes, a stage stopped because its recording went away clears them again once
+  nothing runs, and the bucket deletes any left after a day. Their contents are never
+  logged. Once every track is stitched it splits their utterances into turns, then tags mic
   bleed on each turn (`stt/energy-gate`), orders all turns by start time, and publishes
   speakers, segments and chunks in one transaction. Before every track
   read, window write and provider call it checks the lease still holds (recording

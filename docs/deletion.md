@@ -37,7 +37,9 @@ covers:
 - Voice audio follows each recording's retention (`keep`, `30d` or `delete_after_stt`).
   Audio of a recording that failed under `delete_after_stt` goes 7 days after the
   failure, the window to Retry; audio paused over quota goes after 60 days, and the
-  recording then ends failed ([voice](voice.md#the-worker)).
+  recording then ends failed ([voice](voice.md#the-worker)). A long call's window
+  transcripts, kept in storage so a retry does not pay again, go when its transcript is
+  stored, with the recording or account, or after one day at most.
 
 ## Forgetting and Delete all
 

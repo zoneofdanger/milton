@@ -962,6 +962,61 @@ test("each Gemini call counts as it returns, a deletion stops the next one, and 
   }
 });
 
+test("a window transcribed once is kept until published: a retry re-uses it without paying or counting again, and a deletion removes it", async () => {
+  const f = await voiceFixture();
+  try {
+    const { userId, token } = await f.account("voice-kept-windows");
+    const gemini = async () =>
+      Number(
+        (
+          await f.local.db.query<{ s: number }>(
+            sql`SELECT coalesce(sum(gemini_seconds),0)::int AS s FROM voice_usage_periods WHERE user_id=${userId}`,
+          )
+        )[0]!.s,
+      );
+    const transcribe = f.provider.provider.transcribeTrack;
+    // The system track comes back; the mic's call meets an outage.
+    f.provider.provider.transcribeTrack = async (input) => {
+      if (input.trackRole === "mic")
+        throw new TranscriptionError("http_error", true, 503);
+      return transcribe(input);
+    };
+    const { id } = await f.upload(token, { mic, system });
+    await f.call(token, "POST", `/v1/recordings/${id}/finalize`);
+    expect((await f.runTask(0)).body).toEqual({ status: "retry" });
+    const kept = f.gcs.under(`stt-raw/${userId}/${id}/`);
+    expect(kept).toEqual([
+      expect.stringMatching(/\/system-0-[0-9a-f]{32}\.json$/),
+    ]);
+    expect(await gemini()).toBe(2);
+    // The retry pays for the mic only, and counts only it.
+    f.provider.provider.transcribeTrack = transcribe;
+    expect((await f.runTask(0)).body).toEqual({ status: "transcript_ready" });
+    expect(f.provider.calls.map((c) => c.trackRole)).toEqual(["system", "mic"]);
+    expect(await gemini()).toBe(4);
+    const [segments] = await f.local.db.query<{ n: number }>(
+      sql`SELECT count(*)::int AS n FROM voice_segments WHERE recording_id=${id}`,
+    );
+    expect(segments!.n).toBe(2);
+    // Published: the kept windows are gone.
+    expect(f.gcs.under(`stt-raw/${userId}/${id}/`)).toEqual([]);
+    // Deleting a recording removes its kept windows with its audio.
+    f.provider.provider.transcribeTrack = async (input) => {
+      if (input.trackRole === "mic")
+        throw new TranscriptionError("http_error", true, 503);
+      return transcribe(input);
+    };
+    const removed = await f.upload(token, { mic, system });
+    await f.call(token, "POST", `/v1/recordings/${removed.id}/finalize`);
+    expect((await f.runTask(2)).body).toEqual({ status: "retry" });
+    expect(f.gcs.under(`stt-raw/${userId}/${removed.id}/`)).toHaveLength(1);
+    await f.call(token, "DELETE", `/v1/recordings/${removed.id}`);
+    expect(f.gcs.under(`stt-raw/${userId}/${removed.id}/`)).toEqual([]);
+  } finally {
+    await f.local.dispose();
+  }
+});
+
 test("a summary that fails for good prints one stage-failed line; a silent call prints none", async () => {
   const f = await voiceFixture();
   const printed = spyOn(console, "log").mockImplementation(() => {});

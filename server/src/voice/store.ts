@@ -1122,7 +1122,8 @@ export interface TranscriptResult {
   /** The longest track's provider-counted seconds; recorded seconds settle
    * on it, at most what was reserved. */
   billed_seconds: number;
-  /** All Gemini audio seconds, both tracks and window overlaps included. */
+  /** Gemini audio seconds this run paid for, both tracks and window overlaps
+   * included; a window kept from an earlier try costs none. */
   gemini_seconds: number;
 }
 

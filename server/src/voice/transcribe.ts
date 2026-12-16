@@ -3,8 +3,12 @@
 // sent) and cut into windows of at most 25 minutes; both tracks' windows are
 // transcribed a few at a time in one pool, and each track's speakers stitched
 // across its windows. Then every track's utterances are split into turns at
-// word-time silences (where another track spoke, or a long pause). The mic is always the person who recorded; on a
-// dual-track call, mic turns the system track overlapped are tagged as bleed.
+// word-time silences (where another track spoke, or a long pause). The mic is
+// always the person who recorded; on a dual-track call, mic turns the system
+// track overlapped are tagged as bleed. Each window's transcript is kept under
+// stt-raw/ as it returns, so a retry re-uses it instead of paying again.
+import { createHash } from "node:crypto";
+import { z } from "zod";
 import { FlacError, parseFlac } from "@milton/voice/flac";
 import { decodeFlac, encodeFlacVerbatim } from "@milton/voice/flac-codec";
 import {
@@ -25,7 +29,7 @@ import {
   type CaptureMode,
   type TimeRange,
 } from "@milton/voice/types";
-import { sttRawObject, type GcsClient } from "./gcs";
+import { sttRawObject, sttResultObject, type GcsClient } from "./gcs";
 import type { AudioTrack, TranscriptResult } from "./store";
 
 const SAMPLES_PER_MS = SAMPLE_RATE_HZ / 1000;
@@ -38,6 +42,44 @@ const SAMPLES_PER_MS = SAMPLE_RATE_HZ / 1000;
  * window in flight holds about 96 MB, below) and Vertex AI's per-minute
  * request rate low. */
 export const WINDOW_CONCURRENCY = 4;
+
+/** A window's kept transcript, as stored under stt-raw/ (sttResultObject). */
+const keptWindow = z.strictObject({
+  v: z.literal(1),
+  audioSeconds: z.number().min(0),
+  utterances: z.array(
+    z.strictObject({
+      speakerLabel: z.string(),
+      startMs: z.number(),
+      endMs: z.number(),
+      text: z.string(),
+      words: z.array(
+        z.strictObject({
+          text: z.string(),
+          startMs: z.number(),
+          endMs: z.number(),
+        }),
+      ),
+    }),
+  ),
+});
+type KeptWindow = z.infer<typeof keptWindow>;
+
+/** A window's kept transcript, or undefined when there is none or it cannot
+ * be read (gone to the bucket's one-day rule meanwhile, or damaged): then the
+ * window is transcribed again. Its text is never logged. */
+async function readKept(gcs: GcsClient, object: string, signal: AbortSignal) {
+  try {
+    if (!(await gcs.head(object, { signal }))) return undefined;
+    const bytes = await gcs.read(object, { signal });
+    const parsed = keptWindow.safeParse(
+      JSON.parse(new TextDecoder().decode(bytes)),
+    );
+    return parsed.success ? parsed.data : undefined;
+  } catch {
+    return undefined;
+  }
+}
 
 /** The stage's lease stopped holding (the recording was deleted, the account
  * began closing, or another stage took over): nothing more is spent. */
@@ -98,10 +140,16 @@ export async function transcribeRecording(
     role: AudioTrack["role"];
     object: string;
     pcm: Int16Array;
+    /** SHA-256 of the file as read: a kept window matches these bytes only. */
+    hash: string;
     durationMs: number;
     regions: TimeRange[];
     windows: TranscribeWindow[];
+    /** Provider seconds of every window, kept ones included: what the
+     * recording's reservation settles on. */
     seconds: number;
+    /** Provider seconds paid in this run: kept windows cost nothing. */
+    spent: number;
   }[] = [];
   for (const track of order) {
     // A recording deleted meanwhile has no audio left to read.
@@ -114,6 +162,7 @@ export async function transcribeRecording(
     if (flac.byteLength !== track.bytes) throw new FlacError("truncated");
     if (parseFlac(flac).durationMs !== track.duration_ms)
       throw new FlacError("unsupported_format");
+    const hash = createHash("sha256").update(flac).digest("hex");
     const pcm = decodeFlac(flac);
     flac = undefined;
     const durationMs = Math.floor(pcm.length / SAMPLES_PER_MS);
@@ -126,10 +175,12 @@ export async function transcribeRecording(
       role: track.role,
       object: track.object,
       pcm,
+      hash,
       durationMs,
       regions: gate.regions,
       windows: planWindows(durationMs, gate.regions),
       seconds: 0,
+      spent: 0,
     });
   }
   const jobs = planned.flatMap((p, t) =>
@@ -142,6 +193,23 @@ export async function transcribeRecording(
     const { t, n } = jobs[j]!;
     const track = planned[t]!;
     const w = track.windows[n]!;
+    // The same file, provider and window bounds: nothing else may match.
+    const kept = sttResultObject(
+      recording.userId,
+      recording.recordingId,
+      track.role,
+      n,
+      createHash("sha256")
+        .update(`${track.hash}\n${deps.provider.id}\n${w.startMs}\n${w.endMs}`)
+        .digest("hex")
+        .slice(0, 32),
+    );
+    const reused = await readKept(deps.gcs, kept, signal);
+    if (reused) {
+      // Paid and counted on an earlier try: no provider call, no usage.
+      track.seconds += reused.audioSeconds;
+      return reused.utterances;
+    }
     // A whole track in one window is sent as uploaded; a window of a
     // longer one is written as its own file for the provider to read.
     const whole = w.startMs === 0 && w.endMs >= track.durationMs;
@@ -173,6 +241,21 @@ export async function transcribeRecording(
         signal,
       });
       track.seconds += transcript.audioSeconds;
+      track.spent += transcript.audioSeconds;
+      // Kept before anything else can fail, so a later failure (another
+      // window, a usage write, the publish) does not throw this one away. A
+      // failed write only means a retry pays for this window again.
+      const body: KeptWindow = {
+        v: 1,
+        audioSeconds: transcript.audioSeconds,
+        utterances: transcript.utterances,
+      };
+      await deps.gcs
+        .write(kept, new TextEncoder().encode(JSON.stringify(body)), {
+          signal,
+          contentType: "application/json",
+        })
+        .catch(() => {});
       await deps.onProviderUsage?.(transcript.audioSeconds);
       return transcript.utterances;
     } finally {
@@ -190,7 +273,7 @@ export async function transcribeRecording(
   );
   jobs.forEach(({ t, n }, j) => (byWindow[t]![n] = heard[j]!));
   const heardByTrack = planned.map((track, t) => {
-    result.gemini_seconds += track.seconds;
+    result.gemini_seconds += track.spent;
     result.billed_seconds = Math.max(result.billed_seconds, track.seconds);
     return {
       role: track.role,

@@ -440,6 +440,103 @@ test("over its allowance a recording waits in quota_paused with its audio kept",
   }
 });
 
+test("the person's Retry starts a failed recording again or rechecks a paused one; re-summaries are counted apart from automatic tries", async () => {
+  const f = await voiceFixture();
+  try {
+    const { userId, token } = await f.account("voice-retry");
+    const column = async (id: string, name: string) =>
+      (
+        await f.local.db.query<Record<string, unknown>>(
+          sql`SELECT ${sql.raw(name)} AS v FROM voice_recordings WHERE id=${id}`,
+        )
+      )[0]!.v;
+    const transcribe = f.provider.provider.transcribeTrack;
+    f.provider.provider.transcribeTrack = async () => {
+      throw new TranscriptionError("blocked");
+    };
+    const failed = async () => {
+      const { id } = await f.upload(token, { mic });
+      await f.call(token, "POST", `/v1/recordings/${id}/finalize`);
+      await f.runTask(f.tasks.queued.length - 1);
+      expect(await column(id, "status")).toBe("failed");
+      return id;
+    };
+    const retry = (id: string) =>
+      f.call(token, "POST", `/v1/recordings/${id}/retry`);
+    const id = await failed();
+    const limited = await failed();
+    const gone = await failed();
+    f.provider.provider.transcribeTrack = transcribe;
+    // Started again: a new version queued, the reservation taken again.
+    const queued = f.tasks.queued.length;
+    expect(await retry(id)).toEqual({
+      status: 200,
+      body: { status: "transcribing" },
+    });
+    expect(f.tasks.queued.length).toBe(queued + 1);
+    expect(
+      await f.local.db.query(
+        sql`SELECT reserved_seconds,settled_at FROM voice_usage_reservations WHERE recording_id=${id}`,
+      ),
+    ).toEqual([{ reserved_seconds: 2, settled_at: null }]);
+    expect((await f.runTask(queued)).body).toEqual({
+      status: "transcript_ready",
+    });
+    expect((await f.runTask(queued + 1)).body).toEqual({ status: "ready" });
+    expect(await column(id, "person_retries")).toBe(1);
+    expect((await retry(id)).body.error).toBe("not_retryable");
+    await f.local.db.query(
+      sql`UPDATE voice_recordings SET person_retries=3 WHERE id=${limited}`,
+    );
+    expect(await retry(limited)).toMatchObject({
+      status: 429,
+      body: { error: "retry_limit" },
+    });
+    await f.local.db.query(
+      sql`UPDATE voice_recordings SET audio_tracks=NULL,storage_cleared_at=now() WHERE id=${gone}`,
+    );
+    expect(await retry(gone)).toMatchObject({
+      status: 409,
+      body: { error: "audio_gone" },
+    });
+    // Over the allowance a retried one waits, and a paused one is rechecked.
+    await f.local.db.query(sql`UPDATE store_config SET trials_enabled=true`);
+    await f.local.db.query(
+      sql`INSERT INTO trial_accounts(user_id,started_at,subscription_status) VALUES(${userId},now(),'trialing') ON CONFLICT (user_id) DO UPDATE SET subscription_status='trialing'`,
+    );
+    await f.local.db.query(
+      sql`INSERT INTO voice_usage_periods(user_id,period_key,billed_seconds) VALUES(${userId},'trial',3599)`,
+    );
+    await f.local.db.query(
+      sql`UPDATE voice_recordings SET person_retries=0 WHERE id=${limited}`,
+    );
+    expect((await retry(limited)).body).toEqual({ status: "quota_paused" });
+    expect(await column(limited, "person_retries")).toBe(0);
+    await f.local.db.query(
+      sql`UPDATE voice_usage_periods SET billed_seconds=0 WHERE user_id=${userId}`,
+    );
+    expect((await retry(limited)).body).toEqual({ status: "transcribing" });
+    // An outage that used the summary's automatic tries leaves the person's
+    // re-summaries; those are limited on their own.
+    await f.local.db.query(
+      sql`UPDATE voice_recordings SET status='summary_failed',summarize_attempts=${MAX_SUMMARIZE_ATTEMPTS} WHERE id=${id}`,
+    );
+    const resummarize = () =>
+      f.call(token, "POST", `/v1/recordings/${id}/resummarize`);
+    expect((await resummarize()).status).toBe(202);
+    expect(await column(id, "summarize_attempts")).toBe(0);
+    await f.local.db.query(
+      sql`UPDATE voice_recordings SET status='ready',resummarize_requests=3 WHERE id=${id}`,
+    );
+    expect(await resummarize()).toMatchObject({
+      status: 429,
+      body: { error: "summarize_limit" },
+    });
+  } finally {
+    await f.local.dispose();
+  }
+});
+
 test("a read key reads but cannot write, and one account never sees another's recordings", async () => {
   const f = await voiceFixture();
   try {

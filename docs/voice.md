@@ -116,6 +116,16 @@ above its login's 30 s statement timeout (its pool sets the same 30 s).
   deleted, the copies are deleted; on a transient failure while still live, the copies
   stay so a concurrent finalize retry cannot lose its audio, and stale uploads and
   orphans are reaped. A repeat answers the status it has.
+- `POST /v1/recordings/{id}/retry` (write, no body) is the person's Retry. A `failed`
+  recording whose audio is still stored is admitted again as at finalize: its
+  automatic counts start afresh, it takes a new stage version and is queued (200
+  `{"status":"transcribing"}`), or, as its failure gave its reserved seconds back and
+  the quota is decided again, it waits in `quota_paused` (200
+  `{"status":"quota_paused"}`, its paused time starting anew). A `quota_paused` one has
+  its quota checked again, as a repeated finalize would. Other statuses answer 409
+  `not_retryable`; audio no longer stored, 409 `audio_gone`. At most 3 retries of a
+  failed recording start a transcription (429 `retry_limit`): each runs a whole
+  transcription again, up to 15 provider tries a track.
 - `POST /v1/recordings/{id}/cancel` (before transcription) and `DELETE
 /v1/recordings/{id}` tombstone the recording: its words, speakers, summaries, chunks
   and jobs go at once, and unused reserved seconds go back. The tombstone keeps its
@@ -133,7 +143,9 @@ above its login's 30 s statement timeout (its pool sets the same 30 s).
 - `GET /v1/recordings/{id}` gives the speakers, current summary and segments.
   `PATCH /v1/recordings/{id}/speakers/{speaker}` names a speaker and rebuilds the
   recording's search chunks in the same transaction. `POST …/resummarize` queues a new
-  summary (202), at most 3 tries a recording (429 `summarize_limit`).
+  summary (202) of a `ready` or `summary_failed` recording, at most 3 requests a
+  recording (429 `summarize_limit`), counted (`resummarize_requests`) apart from the
+  summary's automatic tries, so an outage never uses up the person's.
 - `GET` and `PATCH /v1/settings`: default retention, whether AIs may read transcripts,
   the quota, and an own speech-to-text provider, which v0 refuses (422
   `byok_provider_unsupported`): transcription always runs on Gemini.

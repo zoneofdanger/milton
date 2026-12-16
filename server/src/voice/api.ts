@@ -570,6 +570,18 @@ export function createVoiceApi(config: VoiceApiConfig, deps: VoiceApiDeps) {
     }),
   );
 
+  // The person's Retry of a failed or paused recording.
+  app.post(
+    "/v1/recordings/:id/retry",
+    route("write", async (c, access) => {
+      const id = recordingId(c);
+      const result = await storeFor(access).retry(id);
+      if (result.queued)
+        await enqueue(access, "transcribe", id, result.stage_version);
+      return reply({ status: result.status });
+    }),
+  );
+
   app.post(
     "/v1/recordings/:id/resummarize",
     route("write", async (c, access) => {

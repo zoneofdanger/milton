@@ -63,6 +63,8 @@ export interface RecordingRow {
   transcribe_attempts: number;
   retry_round: number;
   retry_at: Date | null;
+  person_retries: number;
+  resummarize_requests: number;
   audio_tracks: AudioTrack[] | null;
   upload_sessions: UploadSession[] | null;
   duration_ms: number | null;
@@ -93,6 +95,15 @@ export const MAX_TRANSCRIBE_ATTEMPTS = 3;
  * recording is failed for the person to retry. Each round runs the stage's
  * full tries again, so the total stays bounded. */
 export const SLOW_RETRY_SECONDS = [900, 3600, 4 * 3600, 12 * 3600] as const;
+/** Retries the person may make of one failed recording. Each runs a whole
+ * transcription again, up to 15 provider tries a track (3 a round, 5
+ * rounds), so 3 bounds one recording at four full runs; the fair-use cap
+ * bounds the account. */
+export const MAX_PERSON_RETRIES = 3;
+/** Summaries the person may ask again for one recording. Each is a summarizer
+ * call over the whole transcript, with its own automatic tries, counted
+ * apart (summarize_attempts) so an outage never uses up the person's. */
+export const MAX_RESUMMARIZE_REQUESTS = 3;
 /** A stage's lease: Cloud Run's 900 s request timeout plus a margin, so a
  * lease outlives the request holding it. */
 export const LEASE_SECONDS = 960;
@@ -123,7 +134,7 @@ export const READABLE: readonly RecordingStatus[] = [
 ];
 
 const RECORDING_COLUMN_NAMES =
-  "id,user_id,sync_seq,title,title_source,capture_mode,space,audio_retention,status,stage_version,lease_id,summarize_attempts,transcribe_attempts,retry_round,retry_at,audio_tracks,upload_sessions,duration_ms,recorded_at,error_code,deleted_at,finalized_at,storage_cleared_at,updated_at";
+  "id,user_id,sync_seq,title,title_source,capture_mode,space,audio_retention,status,stage_version,lease_id,summarize_attempts,transcribe_attempts,retry_round,retry_at,person_retries,resummarize_requests,audio_tracks,upload_sessions,duration_ms,recorded_at,error_code,deleted_at,finalized_at,storage_cleared_at,updated_at";
 const RECORDING_COLUMNS = sql.raw(RECORDING_COLUMN_NAMES);
 /** The same columns of voice_recordings aliased r, beside a join. */
 const R_COLUMNS = sql.raw(
@@ -139,6 +150,8 @@ const asRecording = (row: Record<string, unknown>): RecordingRow => ({
   transcribe_attempts: Number(row.transcribe_attempts),
   retry_round: Number(row.retry_round),
   retry_at: row.retry_at ? new Date(row.retry_at as string) : null,
+  person_retries: Number(row.person_retries),
+  resummarize_requests: Number(row.resummarize_requests),
   duration_ms: row.duration_ms === null ? null : Number(row.duration_ms),
   recorded_at: new Date(row.recorded_at as string),
   updated_at: new Date(row.updated_at as string),
@@ -459,6 +472,75 @@ export function voiceStore(db: StoreDatabase, userId: string) {
     if (!row || row.deleted_at) throw notFound();
     return row;
   };
+  /** Finalize's quota decision, on a recording's verified audio: over the
+   * allowance or the fair-use cap it waits in quota_paused, its audio kept;
+   * otherwise its seconds are reserved and it is queued for transcription
+   * under a new stage version, every automatic count afresh. A failed one
+   * (the person's Retry) that starts again counts against person_retries;
+   * one that pauses instead starts its paused time (finalized_at) anew, as
+   * it was never paused before. The caller holds the account lock. */
+  const admit = async (
+    tx: StoreSession,
+    row: RecordingRow,
+    audio: AudioTrack[],
+    quota: Quota,
+  ) => {
+    const id = row.id;
+    const retried = row.status === "failed";
+    const durationMs = Math.max(...audio.map((t) => t.duration_ms));
+    const seconds = Math.ceil(durationMs / 1000);
+    // Provider audio this period, retries and deleted recordings
+    // included: at the fair-use cap new work waits like over quota.
+    const gemini = quota.period_key
+      ? Number(
+          (
+            await tx.query<{ s: number | string }>(
+              sql`SELECT coalesce((SELECT gemini_seconds FROM voice_usage_periods WHERE user_id=${userId} AND period_key=${quota.period_key}),0) AS s`,
+            )
+          )[0]?.s ?? 0,
+        )
+      : 0;
+    if (
+      !quota.period_key ||
+      quota.remaining_seconds < seconds ||
+      gemini >= fairUseGeminiSeconds(quota.allowed_seconds)
+    ) {
+      await touch(
+        tx,
+        userId,
+        id,
+        sql`status='quota_paused',audio_tracks=${JSON.stringify(audio)}::jsonb,upload_sessions=NULL,duration_ms=${durationMs},error_code=NULL,finalized_at=${retried ? sql`now()` : sql`coalesce(finalized_at,now())`}`,
+      );
+      return {
+        status: "quota_paused" as const,
+        stage_version: row.stage_version,
+        remaining_seconds: quota.remaining_seconds,
+        queued: false,
+      };
+    }
+    // A failure settled its reservation at 0; a Retry reserves again, in
+    // the current period. An open reservation is never replaced.
+    await tx.query(sql`INSERT INTO voice_usage_reservations(recording_id,user_id,period_key,reserved_seconds)
+      VALUES(${id},${userId},${quota.period_key},${seconds})
+      ON CONFLICT (recording_id) DO UPDATE SET period_key=EXCLUDED.period_key,reserved_seconds=EXCLUDED.reserved_seconds,settled_at=NULL
+      WHERE voice_usage_reservations.settled_at IS NOT NULL`);
+    for (const track of audio)
+      await tx.query(sql`INSERT INTO voice_stt_jobs(user_id,recording_id,track_role,provider,status)
+        VALUES(${userId},${id},${track.role},'gemini','queued') ON CONFLICT (user_id,recording_id,track_role) DO NOTHING`);
+    const stage = row.stage_version + 1;
+    await touch(
+      tx,
+      userId,
+      id,
+      sql`status='transcribing',stage_version=${stage},lease_id=NULL,lease_expires_at=NULL,enqueued_at=NULL,audio_tracks=${JSON.stringify(audio)}::jsonb,upload_sessions=NULL,duration_ms=${durationMs},error_code=NULL,finalized_at=coalesce(finalized_at,now()),transcribe_attempts=0,summarize_attempts=0,retry_round=0,retry_at=NULL${retried ? sql`,person_retries=person_retries+1` : sql``}`,
+    );
+    return {
+      status: "transcribing" as const,
+      stage_version: stage,
+      remaining_seconds: quota.remaining_seconds - seconds,
+      queued: true,
+    };
+  };
   const store = {
     recording: (id: string) => mine(db, id),
 
@@ -608,55 +690,43 @@ export function voiceStore(db: StoreDatabase, userId: string) {
         const audio = tracks ?? row.audio_tracks;
         if (!audio?.length)
           throw conflict("upload_incomplete", "The upload is not complete.");
-        const durationMs = Math.max(...audio.map((t) => t.duration_ms));
-        const seconds = Math.ceil(durationMs / 1000);
-        // Provider audio this period, retries and deleted recordings
-        // included: at the fair-use cap new work waits like over quota.
-        const gemini = quota.period_key
-          ? Number(
-              (
-                await tx.query<{ s: number | string }>(
-                  sql`SELECT coalesce((SELECT gemini_seconds FROM voice_usage_periods WHERE user_id=${userId} AND period_key=${quota.period_key}),0) AS s`,
-                )
-              )[0]?.s ?? 0,
-            )
-          : 0;
-        if (
-          !quota.period_key ||
-          quota.remaining_seconds < seconds ||
-          gemini >= fairUseGeminiSeconds(quota.allowed_seconds)
-        ) {
-          await touch(
-            tx,
-            userId,
-            id,
-            sql`status='quota_paused',audio_tracks=${JSON.stringify(audio)}::jsonb,upload_sessions=NULL,duration_ms=${durationMs},error_code=NULL,finalized_at=coalesce(finalized_at,now())`,
+        return admit(tx, row, audio, quota);
+      });
+    },
+
+    /** The person's Retry (POST …/retry). A failed recording whose audio is
+     * still stored is admitted again as at finalize, its automatic counts
+     * afresh: a failure gave its reserved seconds back, so the quota is
+     * decided again and it may wait in quota_paused. Within
+     * MAX_PERSON_RETRIES of those that start a transcription. A paused one
+     * has its quota checked again, as a repeated finalize would. */
+    async retry(id: string) {
+      return db.transaction(async (tx) => {
+        const { account, testAccount } = await lockVoiceAccount(tx, userId);
+        const row = await live(tx, id, true);
+        if (row.status !== "failed" && row.status !== "quota_paused")
+          throw conflict(
+            "not_retryable",
+            "Only a failed or paused recording can be retried.",
           );
-          return {
-            status: "quota_paused" as const,
-            stage_version: row.stage_version,
-            remaining_seconds: quota.remaining_seconds,
-            queued: false,
-          };
-        }
-        await tx.query(sql`INSERT INTO voice_usage_reservations(recording_id,user_id,period_key,reserved_seconds)
-          VALUES(${id},${userId},${quota.period_key},${seconds}) ON CONFLICT (recording_id) DO NOTHING`);
-        for (const track of audio)
-          await tx.query(sql`INSERT INTO voice_stt_jobs(user_id,recording_id,track_role,provider,status)
-            VALUES(${userId},${id},${track.role},'gemini','queued') ON CONFLICT (user_id,recording_id,track_role) DO NOTHING`);
-        const stage = row.stage_version + 1;
-        await touch(
+        if (!row.audio_tracks?.length)
+          throw conflict(
+            "audio_gone",
+            "This recording's audio is no longer stored, so it cannot be retried.",
+          );
+        if (row.status === "failed" && row.person_retries >= MAX_PERSON_RETRIES)
+          throw new StoreError(
+            "retry_limit",
+            "This recording has been retried as many times as allowed.",
+            429,
+          );
+        const quota = await readQuota(
           tx,
           userId,
-          id,
-          sql`status='transcribing',stage_version=${stage},lease_id=NULL,lease_expires_at=NULL,enqueued_at=NULL,audio_tracks=${JSON.stringify(audio)}::jsonb,upload_sessions=NULL,duration_ms=${durationMs},error_code=NULL,finalized_at=coalesce(finalized_at,now())`,
+          testAccount,
+          account.voice_test_enabled,
         );
-        return {
-          status: "transcribing" as const,
-          stage_version: stage,
-          remaining_seconds: quota.remaining_seconds - seconds,
-          queued: true,
-        };
+        return admit(tx, row, row.audio_tracks, quota);
       });
     },
 
@@ -729,7 +799,9 @@ export function voiceStore(db: StoreDatabase, userId: string) {
       });
     },
 
-    /** Queues another summary, within MAX_SUMMARIZE_ATTEMPTS per recording. */
+    /** Queues another summary at the person's request, within
+     * MAX_RESUMMARIZE_REQUESTS per recording; its automatic tries start
+     * afresh. */
     async resummarize(id: string) {
       return db.transaction(async (tx) => {
         await lockVoiceAccount(tx, userId);
@@ -739,7 +811,7 @@ export function voiceStore(db: StoreDatabase, userId: string) {
             "not_ready",
             "This recording is still being transcribed or summarized.",
           );
-        if (row.summarize_attempts >= MAX_SUMMARIZE_ATTEMPTS)
+        if (row.resummarize_requests >= MAX_RESUMMARIZE_REQUESTS)
           throw new StoreError(
             "summarize_limit",
             "This recording has been summarized as many times as allowed.",
@@ -750,7 +822,7 @@ export function voiceStore(db: StoreDatabase, userId: string) {
           tx,
           userId,
           id,
-          sql`status='summarizing',stage_version=${stage},lease_id=NULL,lease_expires_at=NULL,enqueued_at=NULL,error_code=NULL`,
+          sql`status='summarizing',stage_version=${stage},lease_id=NULL,lease_expires_at=NULL,enqueued_at=NULL,error_code=NULL,resummarize_requests=resummarize_requests+1,summarize_attempts=0,retry_round=0,retry_at=NULL`,
         );
         return { stage_version: stage };
       });

@@ -309,6 +309,7 @@ export const voiceStages: readonly IntegrationStage<ServerIntegrationContext>[] 
           ["GET", `/v1/recordings/${id}`],
           ["DELETE", `/v1/recordings/${id}`],
           ["POST", `/v1/recordings/${id}/resummarize`],
+          ["POST", `/v1/recordings/${id}/retry`],
         ] as const)
           assert.equal(
             (await voice.call(otherKey, method, path)).status,

@@ -124,7 +124,12 @@ export const ORPHAN_BUDGET_MS = 60_000;
 /** A provider call's usage write is tried this many times, 0.5 s and then
  * 1 s apart, before its seconds wait for the stage's end (publish or
  * release), which adds them in its own transaction: a connection blip passes
- * in that time, and the paid transcript is never thrown away for it. */
+ * in that time, and the paid transcript is never thrown away for it.
+ * Leaving a failed write to the stage's next try instead would lose the
+ * seconds: the window is kept under stt-raw/ and the next try re-uses it
+ * without a provider call (transcribe.ts), so nothing counts it again.
+ * Only a database down from the call through the stage's end loses them
+ * (one voice_usage line each time; at most one try's windows). */
 export const USAGE_WRITE_TRIES = 3;
 /** An object younger than this may belong to a recording whose create or
  * finalize is still committing; the orphan sweep leaves it. */

@@ -1,7 +1,11 @@
 import { describe, expect, test } from "bun:test";
 import { createHash } from "node:crypto";
 import { FlacError, parseFlac } from "./src/flac.ts";
-import { decodeFlac, encodeFlacVerbatim } from "./src/flac-codec.ts";
+import {
+  alignedBits,
+  decodeFlac,
+  encodeFlacVerbatim,
+} from "./src/flac-codec.ts";
 import {
   buildSearchChunks,
   escapeInline,
@@ -38,6 +42,7 @@ import {
 } from "./src/summarize/gemini-summarize.ts";
 import {
   GEMINI_CHUNK_MAX_MS,
+  MAX_TRACK_BYTES,
   PAID_VOICE_SECONDS,
   TRIAL_VOICE_SECONDS,
   voiceAllowance,
@@ -1187,5 +1192,11 @@ describe("flac codec", () => {
     const rate = window.slice();
     rate[42 + 2] = (rate[42 + 2]! & 0xf0) | 4; // 8 kHz rate code
     expect(refused(rate)).toBe("unsupported_format");
+  });
+  test("a frame end is found past 256 MiB into a 4-hour track", () => {
+    // 2^31 bits in: a 32-bit mask would wrap negative here.
+    expect(alignedBits(2 ** 31 + 1)).toBe(2 ** 31 + 8);
+    expect(alignedBits(2 ** 31 + 8)).toBe(2 ** 31 + 8);
+    expect(alignedBits(MAX_TRACK_BYTES * 8 - 3)).toBe(MAX_TRACK_BYTES * 8);
   });
 });

@@ -68,8 +68,12 @@ planted=(
   packages/forwarded-client/fictional.test.ts
   packages/runtime/src/.local.ts
   packages/runtime/src/fictional.test.ts
+  packages/voice/src/.local.ts
+  packages/voice/src/fictional.test.ts
+  packages/voice/src/fictional.key
+  packages/voice/voice.local.ts
 )
-for tree in server/src apps/auth/src packages/runtime/src; do
+for tree in server/src apps/auth/src packages/runtime/src packages/voice/src; do
   for dir in .secrets fictional-dir.key FICTIONAL-DIR.PEM node_modules/pkg dist; do
     planted+=("$tree/$dir/leak.ts")
   done

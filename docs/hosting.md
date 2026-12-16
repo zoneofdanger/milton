@@ -49,6 +49,7 @@ are in [server/README.md](../server/README.md).
 | `mcp.meetmilton.com`                   | Hono MCP, Cloud Run `milton-mcp`, Google external HTTPS balancer |
 | `auth.meetmilton.com`                  | Self-hosted Better Auth (`apps/auth`), Cloud Run `milton-auth`   |
 | none (`run.app`, invoker-only)         | Auth's admission calls, Cloud Run `milton-admit`, no balancer    |
+| not deployed yet                       | Voice API `milton-voice` and worker `milton-voice-worker`        |
 
 - Bun installs, builds and tests; Node 26 LTS runs deployed server code, with both
   `server/Dockerfile` and `apps/auth/Dockerfile` pinned to the same Node 26.14.0 runtime
@@ -84,7 +85,16 @@ are in [server/README.md](../server/README.md).
   admits only auth's service account, whose Google ID token auth sends in
   `X-Serverless-Authorization`, and the admission bearer stays the second check. It
   reads only `AUTH_ISSUER`, `DATABASE_URL`, `AUTH_ADMISSION_SECRET`,
-  `MILTON_TRIAL_FINGERPRINT_KEY` and the Stripe settings.
+  `MILTON_TRIAL_FINGERPRINT_KEY`, the Stripe settings and the voice worker's
+  `VOICE_WORKER_URL` and `VOICE_WORKER_SECRET` (for deletions `milton-finish` advances).
+- The same image also carries `voice-api.js` and `voice-worker.js`, the voice services'
+  entrypoints, run by command rather than `MILTON_SERVICE` ([voice](voice.md)). They
+  listen as the others do, with 60 s and 900 s request timeouts, and refuse startup on a
+  missing or malformed `DATABASE_URL`, `VOICE_BUCKET`, `VOICE_TASKS_QUEUE`,
+  `VOICE_TASKS_INVOKER`, `VOICE_WORKER_URL` (a `run.app` origin, or loopback outside
+  production) or `VOICE_WORKER_SECRET` (32 to 512 characters); the API also needs
+  `AUTH_ISSUER`, `MCP_RESOURCE` and `VOICE_ORIGIN`, and the worker
+  `VOICE_VERTEX_PROJECT`. Both reach Google APIs with the metadata server's token.
 - Startup decrypts a dotenvx payload file (`MILTON_ENCRYPTED_ENV_FILE`, or
   `AUTH_ENCRYPTED_ENV_FILE` on auth) through the shared `@milton/runtime` package with a
   separate platform-held `DOTENV_PRIVATE_KEY`; missing or invalid decryption fails

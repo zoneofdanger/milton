@@ -29,6 +29,7 @@
 !packages/runtime/package.json
 !packages/runtime/src/**/*.ts
 !packages/voice/package.json
+!packages/voice/src/**/*.ts
 # Never, at any depth, even under a line above (the last matching line wins, so these
 # stay last): hidden files (.env*, .dev.vars, .DS_Store, editor swap files), keys in any
 # case, tests, dependencies and build output. Each /** line keeps out files below such a

@@ -1,6 +1,11 @@
 import { sql } from "drizzle-orm";
 import { z } from "zod";
-import type { RuntimeConfig, StripeApiConfig } from "./config";
+import type {
+  RuntimeConfig,
+  StripeApiConfig,
+  VoicePurgeConfig,
+} from "./config";
+import { voicePurgeClient } from "./voice/purge-client";
 import {
   database,
   lockActiveAccount,
@@ -274,9 +279,44 @@ async function startOperation(
     throw unavailable();
   }
 }
-/** What advancing an operation reads: the database and Stripe's API key. The
- * app's settings and the admission settings the finish job runs with both fit. */
-export type AdvanceConfig = StoreBindings & { billing?: StripeApiConfig };
+/** What advancing an operation reads: the database, Stripe's API key and the
+ * voice worker's purge. The app's settings and the admission settings the
+ * finish job runs with both fit. */
+export type AdvanceConfig = StoreBindings & {
+  billing?: StripeApiConfig;
+  voicePurge?: VoicePurgeConfig;
+};
+
+/** The voice purge's record for a deletion (milton_app.voice_purge), made
+ * once with the account it purges. */
+async function voicePurgeRow(config: AdvanceConfig, op: Operation) {
+  await database(config).query(
+    sql`INSERT INTO milton_app.voice_purge(operation_id,user_id) VALUES(${op.operation_id}::uuid,${op.user_id}) ON CONFLICT DO NOTHING`,
+  );
+  const row = (
+    await database(config).query<{
+      user_id: string;
+      pre_erased_at: Date | null;
+      storage_purged_at: Date | null;
+    }>(
+      sql`SELECT user_id,pre_erased_at,storage_purged_at FROM milton_app.voice_purge WHERE operation_id=${op.operation_id}::uuid`,
+    )
+  )[0];
+  if (!row) throw unavailable();
+  return row;
+}
+/** Voice's pre-erase, once per deletion: the worker marks the account
+ * deleting (no voice write or stage publish lands after it), ends its open
+ * uploads and deletes its stored audio. */
+async function voicePreErase(config: AdvanceConfig, op: Operation) {
+  if (!config.voicePurge) return;
+  const row = await voicePurgeRow(config, op);
+  if (row.pre_erased_at) return;
+  await voicePurgeClient(config.voicePurge)(row.user_id, "pre-erase");
+  await database(config).query(
+    sql`UPDATE milton_app.voice_purge SET pre_erased_at=now() WHERE operation_id=${op.operation_id}::uuid AND pre_erased_at IS NULL`,
+  );
+}
 /** Every phase commits independently. A lost response cannot erase the original
  * association or rewind Stripe/writing progress; native retries keep one UUID.
  * A person's retry and the finish job (scripts/finish.ts) can both call it on
@@ -347,6 +387,10 @@ export async function advanceOperation(
       }),
     );
     if (stripeEnded) op = note({ ...op, progress: "stripe-ended" });
+    // Before the account's rows go: once they are erased nothing can find
+    // the account's open uploads. Skipped once writing is erased.
+    if (config.voicePurge && (await read()).progress === "stripe-ended")
+      await voicePreErase(config, op);
     let writingErased = false;
     await database(config).withConnection((connection) =>
       connection.transaction(async (tx) => {
@@ -358,6 +402,13 @@ export async function advanceOperation(
           )[0],
         );
         if (current.progress !== "stripe-ended") return;
+        // Never erased before voice's pre-erase is recorded.
+        if (config.voicePurge) {
+          const purge = await tx.query(
+            sql`SELECT 1 FROM milton_app.voice_purge WHERE operation_id=${op.operation_id}::uuid AND pre_erased_at IS NOT NULL`,
+          );
+          if (!purge.length) throw unavailable();
+        }
         // Nothing links a customer once deletion has begun, but one linked
         // anyway (by an image without that refusal, while a release rolls out)
         // is ended here, holding the billing row until the erase, so the account
@@ -382,6 +433,27 @@ export async function advanceOperation(
     op = note(await read());
     if (op.progress !== "writing-erased" && op.progress !== "complete")
       throw unavailable();
+    // After the erase: sweep what a stage or upload wrote meanwhile, until
+    // nothing of the account is left in voice storage.
+    if (config.voicePurge && op.progress === "writing-erased") {
+      const row = await voicePurgeRow(config, op);
+      if (!row.storage_purged_at) {
+        const purge = voicePurgeClient(config.voicePurge);
+        // Writing erased without a pre-erase (the purge was configured
+        // later): run it now, so both steps are on record.
+        if (!row.pre_erased_at) {
+          await purge(row.user_id, "pre-erase");
+          await database(config).query(
+            sql`UPDATE milton_app.voice_purge SET pre_erased_at=now() WHERE operation_id=${op.operation_id}::uuid AND pre_erased_at IS NULL`,
+          );
+        }
+        const { remaining } = await purge(row.user_id, "post-erase");
+        if (remaining !== 0) throw unavailable();
+        await database(config).query(
+          sql`UPDATE milton_app.voice_purge SET storage_purged_at=now() WHERE operation_id=${op.operation_id}::uuid AND storage_purged_at IS NULL`,
+        );
+      }
+    }
   }
   if (op.progress !== "complete") {
     for (let attempt = 0; attempt < 4; attempt++) {

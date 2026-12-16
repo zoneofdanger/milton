@@ -98,6 +98,12 @@ covers:
   through `user_id` composite foreign keys ([voice](voice.md)). The voice storage purge
   that pairs with it is tracked in `milton_app.voice_purge` (owner file 019), beside the
   lifecycle operation, whose five progress states are unchanged.
+- With the voice worker configured (`VOICE_WORKER_URL`, `VOICE_WORKER_SECRET`), the
+  step after Stripe first asks it to pre-erase (mark the account's voice `deleting`, end
+  its uploads, delete its stored audio), and the erase refuses to run until that is on
+  record; after the erase, a post-erase sweep must report nothing left before native
+  cleanup. A purge that fails leaves the operation incomplete and retryable, and both
+  steps run at most once per operation ([voice](voice.md#deletion)).
 - No sign-in recreates a deleted account: once the deletion is past `pending`,
   admission makes no account for that identity, even for a sign-in native read before
   the refusal ([accounts](accounts.md#admission)).

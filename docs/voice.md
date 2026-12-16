@@ -1,9 +1,10 @@
 ---
 name: voice
-description: Milton Voice v0 as built so far: the voice tables and who may touch them, the voice purge record, deletion, and the @milton/voice package
+description: Milton Voice v0 as built: the voice API and worker, voice tables and grants, quota, deletion's storage purge, and the @milton/voice package
 type: behaviour
 covers:
   - packages/voice/**
+  - server/src/voice/**
   - server/migrations/018-voice-roles.sql
   - server/migrations/019-voice-purge.up.sql
   - apps/auth/migrations/012-voice-auth-grants.up.sql
@@ -13,9 +14,10 @@ covers:
 
 Milton Voice records a call on the Mac, transcribes it and summarizes it, and lets the
 person's AIs search the transcripts. Written memos and `get_report` do not change: no
-spoken words reach a report. This file describes what is built; the services, the Mac
-app and the transcript tools come later. The `@milton/voice` package holds the pieces
-they will share.
+spoken words reach a report. This file describes what is built: the voice API
+(`milton-voice`) and its worker (`milton-voice-worker`), both in `server/src/voice/`, and
+the `@milton/voice` package they share. The Mac app comes later, and neither service is
+deployed yet.
 
 ## Tables
 
@@ -60,21 +62,119 @@ they will share.
   account lets AIs read them; never a stored key, usage, a job or an operational column.
 - The app has no voice table grant. It records the purge in `milton_app.voice_purge`.
 
+## The voice API
+
+`server/dist/voice-api.js` (`createVoiceApi`, `api.ts`) serves the Mac app and any other
+client of the person's, on its own origin (`VOICE_ORIGIN`) with a 60 s request timeout,
+above its login's 30 s statement timeout.
+
+- It accepts what MCP accepts, checked the same way: a sign-in token for MCP's resource
+  (`MCP_RESOURCE`) whose native binding is read live, or a connection key (`mk_…`,
+  with the same lookup limits). `milton:read` (a `read` key) reads; changing anything
+  needs `milton:write` (a `read_write` key), or it answers 403 `insufficient_scope`.
+  Errors are JSON: `{error, message, …}`.
+- `POST /v1/recordings` takes the Mac app's recording id, capture mode, recording time,
+  optional title, space, retention and time anchors, and each track's size (and
+  optional CRC32C). `dual_track` sends `mic` and `system`, `mic_only` sends `mic`. It
+  answers 201 with one Cloud Storage resumable upload URL per track (made outside any
+  transaction, so a retry with the same id gets the same URLs) and the seconds left.
+- `POST /v1/recordings/{id}/finalize` checks each upload is there, the declared size
+  (and checksum), and that its first 64 KiB is 16 kHz mono 16-bit FLAC
+  (`flac`), at most 4 hours long; a refusal is 422 (`invalid_upload`, `invalid_flac`
+  with the track and reason, `too_long`) and keeps the upload. Then it copies the
+  tracks from `staging/` to `audio/`, reserves the longest track's seconds and queues
+  transcription, or, over the allowance, keeps the audio in `quota_paused`. A repeat
+  answers the status it has.
+- `POST /v1/recordings/{id}/cancel` (before transcription) and `DELETE
+/v1/recordings/{id}` tombstone the recording: its words, speakers, summaries, chunks
+  and jobs go at once, unused reserved seconds go back, and its upload sessions and
+  stored objects are ended and deleted, best effort (what remains expires or is swept).
+- `GET /v1/sync?after_seq=&limit=` (1 to 50, default 20, at most 8 MiB) answers changes
+  in order: each recording as it is, with its Markdown once readable, or
+  `{id, sync_seq, deleted: true}`, then `next_seq` and `has_more`. Every change a
+  person or stage makes takes the account's next `sync_seq`.
+- `GET /v1/recordings/{id}` gives the speakers, current summary and segments.
+  `PATCH /v1/recordings/{id}/speakers/{speaker}` names a speaker and rebuilds the
+  recording's search chunks in the same transaction. `POST …/resummarize` queues a new
+  summary (202), at most 3 tries a recording (429 `summarize_limit`).
+- `GET` and `PATCH /v1/settings`: default retention, whether AIs may read transcripts,
+  the quota, and an own speech-to-text provider, which v0 refuses (422
+  `byok_provider_unsupported`): transcription always runs on Gemini.
+- `GET /v1/byok-keys` lists stored provider keys by provider, version, last 4
+  characters and date; `PUT /v1/byok-keys/{provider}` seals a new version with Cloud
+  KMS (`VOICE_KMS_KEY`; unset, 503 `byok_unavailable`), and `DELETE` revokes it. No
+  response holds a key or its ciphertext.
+
+## The worker
+
+`server/dist/voice-worker.js` (`createVoiceWorker`, `worker.ts`) is private: Cloud Run's
+invoker check admits only the services that call it, and the worker secret
+(`VOICE_WORKER_SECRET`, compared in constant time) is its second check. Cloud Tasks puts
+its own OIDC token in `Authorization`, so tasks carry the secret in
+`X-Voice-Worker-Secret`; deletion's purge sends it as the bearer. Its request timeout is
+900 s, the longest a task delivery waits; each stage stops itself at 840 s.
+
+- `POST /internal/voice/tasks/transcribe` and `…/summarize` take
+  `{user_id, recording_id, stage_version}` (task names `<recording>-<stage>-<version>`,
+  so a repeat enqueue is a no-op). A stage leases the recording for 960 s under its
+  version; a task for an older version, a deleted recording or a closing account
+  answers 200 and does nothing, and a publish whose lease is no longer current is
+  discarded, so a late or duplicate delivery never overwrites newer work.
+- Transcribe reads each track, skips one without speech, sends a track of at most
+  25 minutes whole (as its `gs://` object) and a longer one as verbatim FLAC windows
+  under `stt-raw/` (deleted once sent), stitches speakers, tags mic bleed, and
+  publishes speakers, segments and chunks in one transaction. The reservation settles
+  on the seconds the provider counted (never more than reserved) and Gemini's seconds
+  are added to the period. With `delete_after_stt` the audio is then deleted. Audio
+  that does not decode fails at once; other errors are retried 3 times in all
+  (503 for rate limits and outages, so Cloud Tasks backs off).
+- Summarize sends the transcript without bleed (none left: `summary_failed`), and
+  publishes the title (unless the person set one), the TL;DR, the Markdown summary as
+  the current version, suggested speaker names, and chunks, retried 3 times.
+- `POST /internal/voice/reap` (for Cloud Scheduler) requeues up to 50 stages whose
+  lease expired or that were never leased, failing those past their tries, and fails
+  recordings left in `quota_paused` over 14 days, deleting their audio.
+- `POST /internal/voice/purge-user` `{user_id, phase}`: deletion's storage purge, below.
+- Not built yet: deleting audio kept under `30d` retention after 30 days, and any
+  provider other than Gemini.
+
+## Quota
+
+The allowance is `voiceAllowance` (below), read with `store_config` and the account's
+trial row in the same transaction that locks the account. Finalize reserves a
+recording's seconds against the period, keyed by recording so a retry reserves once;
+transcription settles them on what the provider counted, and deleting an unsettled
+recording returns them. Over the allowance a recording waits in `quota_paused` with
+its audio kept, up to 14 days.
+
 ## Deletion
 
 - Account erasure removes every voice row through the cascades
   ([deletion](deletion.md#account-deletion)); the deletion inventory classifies each
   voice column.
+- With `VOICE_WORKER_URL` and `VOICE_WORKER_SECRET` set on the app and admission
+  services (all or nothing; unset, deletion runs as before and storage is not purged),
+  account deletion calls the worker twice:
+  - pre-erase, after Stripe and before the account's rows are erased: the account is
+    marked `deleting` and every recording's stage version moves on, so no request
+    writes and no stage publishes from then on; its open upload sessions are ended and
+    its `staging/`, `audio/` and `stt-raw/` objects deleted. The erase refuses to run
+    until this is on record.
+  - post-erase, once the rows are gone: up to 5 sweeps of those prefixes, answering
+    what remains; the deletion goes on only when nothing does.
 - `milton_app.voice_purge` (owner file `019-voice-purge.up.sql`) keeps, per deletion
-  operation, the account id and when the voice storage pre-erase and the post-erase
-  sweep finished. It cascades from the lifecycle operation, not from `users`, so the
-  sweep can still find the account's storage after its rows are gone. The lifecycle's
-  five progress states do not change.
+  operation, the account id and when the pre-erase and the post-erase sweep finished,
+  so a retry (the person's or `milton-finish`'s) resumes where it stopped. It cascades
+  from the lifecycle operation, not from `users`, so the sweep can still find the
+  account's storage after its rows are gone. The lifecycle's five progress states do
+  not change. A purge that fails leaves the operation incomplete and retryable.
+- For a `run.app` worker the purge call carries a Google ID token in
+  `X-Serverless-Authorization` for Cloud Run's invoker check.
 
 ## The voice package
 
-`packages/voice` (`@milton/voice`) is source only, with no runtime dependencies; no
-service imports it yet. Its tests (`voice.test.ts`) use fictional people, fake fetches
+`packages/voice` (`@milton/voice`) is source only, with no runtime dependencies; the
+voice API and worker import it. Its tests (`voice.test.ts`) use fictional people, fake fetches
 and a stand-in for Cloud KMS, so they make no network or paid call.
 
 - `types`: the enums the 0019 checks allow, and the limits, each beside its reason:

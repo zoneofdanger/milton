@@ -261,6 +261,33 @@ final class AudioCoreTests: TempDirTestCase {
         _ = try engine.stop(reason: "user_stop")
         XCTAssertEqual(try j.recording(s.id)?.state, .damaged, "a later Stop never seals it as whole")
     }
+
+    /// Storage that stops keeping up: once ten seconds of a track wait on the capture queue,
+    /// capture fails visibly (no unbounded queue, nothing dropped silently); what was already
+    /// queued is still written before the recording ends damaged.
+    func testCaptureBacklogIsBoundedAndStopsVisibly() throws {
+        let j = try RecoveryJournal(directory: tmp.appendingPathComponent("j"))
+        let s = try RecordingSession(journal: j, captureMode: .micOnly)
+        final class Failures: @unchecked Sendable { let lock = NSLock(); var reasons: [String] = [] }
+        let failures = Failures()
+        let engine = CaptureEngine(session: s) { e in
+            if case .failed(let why) = e { failures.lock.withLock { failures.reasons.append(why) } }
+        }
+        let fmt = AVAudioFormat(standardFormatWithSampleRate: 16_000, channels: 1)!
+        try engine.prepareForTesting(micFormat: fmt, systemFormat: nil)
+        let buf = AVAudioPCMBuffer(pcmFormat: fmt, frameCapacity: 16_000)!
+        buf.frameLength = 16_000
+        for i in 0..<16_000 { buf.floatChannelData![0][i] = 0.3 * sin(Float(i) * 0.17) }
+        let resume = engine.stallWorkForTesting()
+        for _ in 0..<10 { engine.deliverForTesting(track: "mic", buf, hostTime: HostClock.now) }
+        XCTAssertEqual(failures.lock.withLock { failures.reasons }, [], "ten seconds may wait")
+        engine.deliverForTesting(track: "mic", buf, hostTime: HostClock.now)
+        XCTAssertEqual(failures.lock.withLock { failures.reasons }, ["mic: storage fell 10 s behind the recording"])
+        resume()
+        engine.drainForTesting()
+        XCTAssertEqual(s.frames("mic"), 160_000, "the queued ten seconds were written")
+        XCTAssertEqual(try j.recording(s.id)?.state, .damaged)
+    }
 }
 
 /// Simulated drift: true host time of each track's samples integrates 1/(fs * (1 + ppm(t))).

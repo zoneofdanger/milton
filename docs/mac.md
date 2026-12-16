@@ -68,11 +68,14 @@ signed for distribution yet; the voice API it calls has been live since 2026-12-
   track loses its tail.
 - Every device and engine change (start, stop, the sleep seal, a configuration change,
   ending the probe) runs on one serial queue; samples are copied out of the device buffer
-  inside its callback and converted and written on a second serial queue.
-- A capture failure (a write, the journal, a conversion or a device rebuild fails) stops
-  the recording at once rather than dropping buffers: the inputs stop, each segment is
-  sealed as far as the disk allows, and the recording is marked `damaged` ("Recording
-  stopped early" and the reason) for the person to Upload anyway or Discard.
+  inside its callback and converted and written on a second serial queue. At most 10 s of
+  a track's audio may wait on that queue (a healthy writer is well under the 1 s
+  checkpoint); beyond that storage is not keeping up, and capture fails as below.
+- A capture failure (a write, the journal, a conversion, a device rebuild, or storage
+  falling 10 s behind) stops the recording at once rather than dropping buffers: the
+  inputs stop, what is queued is written, each segment is sealed as far as the disk
+  allows, and the recording is marked `damaged` ("Recording stopped early" and the
+  reason) for the person to Upload anyway or Discard.
 - An engine configuration change (a new input device or format) is journaled, the old tap
   and converter are replaced by ones for the new format (the old tail written), the next
   buffer anchors the new clock, and the engine restarts.

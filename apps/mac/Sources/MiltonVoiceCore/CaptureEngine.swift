@@ -290,6 +290,12 @@ public final class CaptureEngine: @unchecked Sendable {
     public static let fifoCapSamples = 30 * 16_000
     /// After this much one-sided backlog the stalled track counts as silence.
     static let stallSamples = 2 * 16_000
+    /// Seconds of one track's audio that may wait on the capture queue. A healthy writer is
+    /// well under a second behind (the checkpoint's F_FULLFSYNC runs once a second); ten
+    /// seconds behind, storage is not keeping up with real time, so capture stops visibly
+    /// rather than holding ever more undurable audio in memory (about 3.8 MB a track at
+    /// 48 kHz stereo Float32 at this limit).
+    static let maxPendingSeconds = 10.0
 
     public let session: RecordingSession
     private let engine = AVAudioEngine()
@@ -323,6 +329,8 @@ public final class CaptureEngine: @unchecked Sendable {
     // Shared by every queue.
     /// Why capture failed, once it has.
     private let failure = OSAllocatedUnfairLock<String?>(initialState: nil)
+    /// Seconds of each track's audio handed to `work` and not yet written.
+    private let pending = OSAllocatedUnfairLock<[String: Double]>(initialState: [:])
     private let onEvent: @Sendable (Event) -> Void
 
     public init(session: RecordingSession, onEvent: @escaping @Sendable (Event) -> Void) {
@@ -368,10 +376,7 @@ public final class CaptureEngine: @unchecked Sendable {
             let tap = try ProcessTapCapture(mode: .globalExcluding(me.map { [$0] } ?? []), name: "system")
             let sc = try TrackConverter(inputFormat: tap.format)
             work.sync { sysConverter = sc }
-            tap.onBuffer = { [weak self] buf, host in
-                guard let self else { return }
-                self.work.async { self.ingest(track: "system", buf, hostTime: host) }
-            }
+            tap.onBuffer = { [weak self] buf, host in self?.enqueue(track: "system", buf, hostTime: host) }
             try tap.start()
             systemTap = tap
             if probing, let me {
@@ -412,9 +417,9 @@ public final class CaptureEngine: @unchecked Sendable {
     private func installMicTapLocked(format: AVAudioFormat) {
         engine.inputNode.installTap(onBus: 0, bufferSize: 4096, format: format) { [weak self] buf, when in
             // The engine reuses its buffer after this returns: copy the samples now.
-            guard let self, let copy = PCM.copy(buf) else { return }
-            let host = when.hostTime
-            self.work.async { self.ingest(track: "mic", copy, hostTime: host) }
+            guard let self else { return }
+            guard let copy = PCM.copy(buf) else { return self.failCapture("mic: no memory to copy a buffer") }
+            self.enqueue(track: "mic", copy, hostTime: when.hostTime)
         }
         micTapInstalled = true
     }
@@ -479,6 +484,26 @@ public final class CaptureEngine: @unchecked Sendable {
     }
 
     // MARK: Samples (work queue)
+
+    /// Hands a copied buffer to `work` unless that track already has `maxPendingSeconds`
+    /// waiting there; then capture fails visibly instead of queueing without limit.
+    private func enqueue(track: String, _ buf: AVAudioPCMBuffer, hostTime: UInt64) {
+        guard failure.withLock({ $0 }) == nil else { return }
+        let seconds = buf.format.sampleRate > 0 ? Double(buf.frameLength) / buf.format.sampleRate : 0
+        let admitted = pending.withLock { p -> Bool in
+            let waiting = p[track, default: 0]
+            guard waiting + seconds <= Self.maxPendingSeconds else { return false }
+            p[track] = waiting + seconds
+            return true
+        }
+        guard admitted else {
+            return failCapture("\(track): storage fell \(Int(Self.maxPendingSeconds)) s behind the recording")
+        }
+        work.async { [self] in
+            ingest(track: track, buf, hostTime: hostTime)
+            pending.withLock { $0[track, default: 0] -= seconds }
+        }
+    }
 
     private func ingest(track: String, _ buf: AVAudioPCMBuffer, hostTime: UInt64) {
         guard !session.sealed, !writeFailed else { return }
@@ -654,11 +679,18 @@ public final class CaptureEngine: @unchecked Sendable {
     /// Hands a buffer to the capture queue exactly as a device callback does.
     func deliverForTesting(track: String, _ buf: AVAudioPCMBuffer, hostTime: UInt64) {
         guard let copy = PCM.copy(buf) else { return }
-        work.async { self.ingest(track: track, copy, hostTime: hostTime) }
+        enqueue(track: track, copy, hostTime: hostTime)
     }
 
     /// Waits until the capture queue has handled everything given to it so far.
     func drainForTesting() { work.sync {} }
+
+    /// Holds the capture queue, as storage that stops keeping up does; call the result to let
+    /// it go on.
+    func stallWorkForTesting() -> () -> Void {
+        work.suspend()
+        return { self.work.resume() }
+    }
 }
 
 /// Microphone and system-audio permission state, read without prompting.

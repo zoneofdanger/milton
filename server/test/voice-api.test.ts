@@ -1070,7 +1070,7 @@ test("a retry prints no stage-failed line; the last try, used tries and the reap
       sql`UPDATE voice_stt_jobs SET attempts=3 WHERE recording_id=${lost.id}`,
     );
     await f.local.db.query(
-      sql`UPDATE voice_recordings SET updated_at=now()-interval '1 hour' WHERE id=${lost.id}`,
+      sql`UPDATE voice_recordings SET updated_at=now()-interval '1 hour',enqueued_at=NULL WHERE id=${lost.id}`,
     );
     expect((await reap()).status).toBe(200);
     expect(failedLines().slice(3)).toEqual([
@@ -1095,14 +1095,26 @@ test("a reap pass whose requeue cannot be enqueued still finishes the others and
   const quiet = spyOn(console, "error").mockImplementation(() => {});
   try {
     const { token } = await f.account("voice-reap-enqueue");
-    // Two stages never leased (their enqueue was lost) for an hour.
+    // Two stages whose enqueue was lost an hour ago: none on record.
     for (let i = 0; i < 2; i++) {
       const { id } = await f.upload(token, { mic });
       await f.call(token, "POST", `/v1/recordings/${id}/finalize`);
       await f.local.db.query(
-        sql`UPDATE voice_recordings SET updated_at=now()-interval '1 hour' WHERE id=${id}`,
+        sql`UPDATE voice_recordings SET updated_at=now()-interval '1 hour',enqueued_at=NULL WHERE id=${id}`,
       );
     }
+    // A stage queued an hour ago and only waiting its turn (a backlog) is
+    // left to Cloud Tasks; one queued for 7 hours was lost and is requeued.
+    const waiting = await f.upload(token, { mic });
+    await f.call(token, "POST", `/v1/recordings/${waiting.id}/finalize`);
+    const dropped = await f.upload(token, { mic });
+    await f.call(token, "POST", `/v1/recordings/${dropped.id}/finalize`);
+    await f.local.db.query(
+      sql`UPDATE voice_recordings SET updated_at=now()-interval '1 hour',enqueued_at=now()-interval '1 hour' WHERE id=${waiting.id}`,
+    );
+    await f.local.db.query(
+      sql`UPDATE voice_recordings SET updated_at=now()-interval '7 hours',enqueued_at=now()-interval '7 hours' WHERE id=${dropped.id}`,
+    );
     const queued = f.tasks.queued.length;
     const enqueue = f.tasks.queue.enqueue;
     let refused = 0;
@@ -1120,16 +1132,24 @@ test("a reap pass whose requeue cannot be enqueued still finishes the others and
     const failed = await reap();
     expect(failed.status).toBe(503);
     expect(await failed.json()).toEqual({
-      requeued: 1,
+      requeued: 2,
       abandoned: 0,
       cleared: 0,
       retained: 0,
       orphans: 0,
     });
-    expect(f.tasks.queued).toHaveLength(queued + 1);
+    expect(f.tasks.queued).toHaveLength(queued + 2);
+    expect(
+      f.tasks.queued.slice(queued).map((q) => q.task.recording_id),
+    ).not.toContain(waiting.id);
     f.tasks.queue.enqueue = enqueue;
     const clean = await reap();
     expect(clean.status).toBe(200);
+    // The waiting one still is not; the refused one, its new version not
+    // on record, is requeued once ENQUEUE_GRACE_SECONDS pass.
+    expect(
+      f.tasks.queued.slice(queued).map((q) => q.task.recording_id),
+    ).not.toContain(waiting.id);
   } finally {
     quiet.mockRestore();
     await f.local.dispose();

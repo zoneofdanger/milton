@@ -47,7 +47,7 @@ import {
   stagingObject,
   type GcsClient,
 } from "./gcs";
-import type { TaskQueue } from "./tasks";
+import type { Stage, TaskQueue } from "./tasks";
 import {
   sessionUris,
   voiceStore,
@@ -339,6 +339,27 @@ export function createVoiceApi(config: VoiceApiConfig, deps: VoiceApiDeps) {
     }),
   );
 
+  /** Queues a stage version and records that it was queued. A failure is
+   * logged, never answered: the reaper requeues a version whose enqueue is
+   * not on record (store.ts, STALLED). */
+  async function enqueue(
+    access: Access,
+    stage: Stage,
+    id: string,
+    stageVersion: number,
+  ) {
+    try {
+      await deps.tasks.enqueue(stage, {
+        user_id: access.userId,
+        recording_id: id,
+        stage_version: stageVersion,
+      });
+      await storeFor(access).markEnqueued(id, stageVersion);
+    } catch (error) {
+      logUnexpected("voice_enqueue", error);
+    }
+  }
+
   /** Ends sessions no row will track, best effort: a session left open
    * can only write its staging object, which expires in a day and which
    * finalize reads only at the generation it checked. */
@@ -457,14 +478,7 @@ export function createVoiceApi(config: VoiceApiConfig, deps: VoiceApiDeps) {
         throw error;
       }
       if (result.queued)
-        await deps.tasks
-          .enqueue("transcribe", {
-            user_id: access.userId,
-            recording_id: id,
-            stage_version: result.stage_version,
-          })
-          // The reaper requeues a stage that was never leased.
-          .catch((error) => logUnexpected("voice_enqueue", error));
+        await enqueue(access, "transcribe", id, result.stage_version);
       if (tracks)
         for (const s of row.upload_sessions ?? [])
           await deps.gcs.deleteObject(s.object).catch(() => {});
@@ -561,13 +575,7 @@ export function createVoiceApi(config: VoiceApiConfig, deps: VoiceApiDeps) {
     route("write", async (c, access) => {
       const id = recordingId(c);
       const { stage_version } = await storeFor(access).resummarize(id);
-      await deps.tasks
-        .enqueue("summarize", {
-          user_id: access.userId,
-          recording_id: id,
-          stage_version,
-        })
-        .catch((error) => logUnexpected("voice_enqueue", error));
+      await enqueue(access, "summarize", id, stage_version);
       return reply({ recording_id: id, status: "summarizing" }, 202);
     }),
   );

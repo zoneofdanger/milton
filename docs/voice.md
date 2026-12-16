@@ -204,8 +204,14 @@ memory ([cloud](deploy/cloud.md#voice-services)): a 4-hour track's samples
 - `POST /internal/voice/reap` (a Cloud Scheduler job sending `X-Voice-Worker-Secret`)
   does one bounded pass, each item on its own so one failure never ends it, and only
   for active accounts not being deleted (the purge owns those):
-  - requeues up to 50 stages whose lease expired or that were never leased, rechecking
-    every condition under the row lock, and fails those past their tries;
+  - requeues, under a new stage version, up to 50 stages Cloud Tasks lost: a lease past
+    its expiry (its worker died), a version whose enqueue is not on record 2 minutes
+    after it was set (`enqueued_at`, written when an enqueue succeeds or a delivery
+    answers retry; the enqueue runs right after the commit and gives up after 10 s), or
+    one queued 6 hours and never leased (2 dispatches at once and stages of at most 15
+    minutes clear a backlog of 48 in that time). A stage only waiting its turn in the
+    queue is left alone. Every condition is rechecked under the row lock, and stages
+    past their tries are failed;
   - tombstones up to 50 uploads left in `uploading` over 24 hours;
   - clears up to 50 tombstones' storage (sessions ended, prefixes deleted, a listing
     empty) and sets `storage_cleared_at`;

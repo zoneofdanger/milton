@@ -26,7 +26,12 @@ import {
   recordingPrefixes,
   type GcsClient,
 } from "./gcs";
-import { WORKER_SECRET_HEADER, type TaskQueue } from "./tasks";
+import {
+  WORKER_SECRET_HEADER,
+  type Stage,
+  type StageTask,
+  type TaskQueue,
+} from "./tasks";
 import { MAX_TRANSCRIBE_ATTEMPTS, voiceWorkerStore, type Lease } from "./store";
 import { LeaseLostError, transcribeRecording } from "./transcribe";
 import { speakerName } from "./names";
@@ -175,6 +180,13 @@ export function createVoiceWorker(
     return parsed.success ? parsed.data : undefined;
   };
 
+  /** Queues a stage task and records that it was queued (enqueued_at), so
+   * the reaper leaves it to Cloud Tasks. */
+  async function enqueue(stage: Stage, task: StageTask) {
+    await deps.tasks.enqueue(stage, task);
+    await store.markEnqueued(task);
+  }
+
   /** Deletes a live recording's stored audio (every track and window under
    * its prefixes) and forgets it once confirmed gone. Errors reach the
    * caller; nothing is forgotten unless every delete succeeded. */
@@ -258,13 +270,12 @@ export function createVoiceWorker(
     }
     // Deleted, or the account began closing, meanwhile: nothing was kept.
     if (!published) return reply({ status: "discarded" });
-    await deps.tasks
-      .enqueue("summarize", {
-        user_id: lease.userId,
-        recording_id: lease.recordingId,
-        stage_version: published.stage_version,
-      })
-      .catch((error) => logUnexpected("voice_enqueue", error));
+    // A lost enqueue is requeued by the reaper (store.ts, STALLED).
+    await enqueue("summarize", {
+      user_id: lease.userId,
+      recording_id: lease.recordingId,
+      stage_version: published.stage_version,
+    }).catch((error) => logUnexpected("voice_enqueue", error));
     // Kept only until transcribed; a failed delete is retried by the reaper.
     if (published.recording.audio_retention === "delete_after_stt")
       await dropAudio(lease.userId, lease.recordingId).catch((error) =>
@@ -393,7 +404,7 @@ export function createVoiceWorker(
           const next = await store.reap(row);
           if (!next) return;
           if (next.failed) return logStageFailed(next.failed, next.reason);
-          await deps.tasks.enqueue(next.stage, next.task);
+          await enqueue(next.stage, next.task);
           requeued++;
         });
     });

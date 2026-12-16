@@ -84,6 +84,17 @@ export const MAX_TRANSCRIBE_ATTEMPTS = 3;
 /** A stage's lease: Cloud Run's 900 s request timeout plus a margin, so a
  * lease outlives the request holding it. */
 export const LEASE_SECONDS = 960;
+/** A stage version whose enqueue is not on record this long after it was set
+ * was never queued (the enqueue failed, or the process stopped between the
+ * commit and the call): the enqueue runs right after the commit and gives up
+ * after 10 s (tasks.ts), so two minutes leaves margin for a slow request. */
+export const ENQUEUE_GRACE_SECONDS = 120;
+/** A stage queued this long and never leased is presumed lost (Cloud Tasks
+ * dropped it after its 5 attempts, or the queue was purged). The queue
+ * dispatches 2 at once and a stage runs at most 15 minutes, so 6 hours clears
+ * a backlog of 48 full-length stages ahead of it; a stage only waiting its
+ * turn is never requeued, which would start a 4 GiB instance to do nothing. */
+export const QUEUED_WAIT_SECONDS = 6 * 3600;
 /** Open recordings an account may hold of each kind: waiting for uploads
  * (each may hold two resumable sessions) and paused over quota (each keeps
  * up to two 4-hour tracks). Bounds storage one account can claim. */
@@ -137,7 +148,7 @@ const sameTracks = (a: UploadSession[] | null, b: UploadSession[]) => {
 };
 /** What a tombstone keeps: its id, sync sequence and what storage it still
  * owes (upload_sessions, audio_tracks) until storage_cleared_at is set. */
-const TOMBSTONE = sql`deleted_at=now(),storage_cleared_at=NULL,title=NULL,title_source=NULL,space=NULL,time_anchors=NULL,lease_id=NULL,lease_expires_at=NULL,stage_version=stage_version+1`;
+const TOMBSTONE = sql`deleted_at=now(),storage_cleared_at=NULL,title=NULL,title_source=NULL,space=NULL,time_anchors=NULL,lease_id=NULL,lease_expires_at=NULL,stage_version=stage_version+1,enqueued_at=NULL`;
 
 export const notFound = () =>
   new StoreError("not_found", "No such recording.", 404);
@@ -552,6 +563,12 @@ export function voiceStore(db: StoreDatabase, userId: string) {
       });
     },
 
+    /** Notes that the enqueue of this stage version succeeded, so the
+     * reaper leaves it to Cloud Tasks (enqueued_at). One row's own lock and
+     * nothing else: no sync change, no account lock. */
+    markEnqueued: (id: string, stageVersion: number) =>
+      markEnqueued(db, userId, id, stageVersion),
+
     /** Finalizes verified tracks: over quota the recording waits in
      * quota_paused, its audio kept; otherwise its seconds are reserved and
      * it is queued for transcription. A recording already past this point
@@ -617,7 +634,7 @@ export function voiceStore(db: StoreDatabase, userId: string) {
           tx,
           userId,
           id,
-          sql`status='transcribing',stage_version=${stage},lease_id=NULL,lease_expires_at=NULL,audio_tracks=${JSON.stringify(audio)}::jsonb,upload_sessions=NULL,duration_ms=${durationMs},error_code=NULL,finalized_at=coalesce(finalized_at,now())`,
+          sql`status='transcribing',stage_version=${stage},lease_id=NULL,lease_expires_at=NULL,enqueued_at=NULL,audio_tracks=${JSON.stringify(audio)}::jsonb,upload_sessions=NULL,duration_ms=${durationMs},error_code=NULL,finalized_at=coalesce(finalized_at,now())`,
         );
         return {
           status: "transcribing" as const,
@@ -718,7 +735,7 @@ export function voiceStore(db: StoreDatabase, userId: string) {
           tx,
           userId,
           id,
-          sql`status='summarizing',stage_version=${stage},lease_id=NULL,lease_expires_at=NULL,error_code=NULL`,
+          sql`status='summarizing',stage_version=${stage},lease_id=NULL,lease_expires_at=NULL,enqueued_at=NULL,error_code=NULL`,
         );
         return { stage_version: stage };
       });
@@ -1158,7 +1175,7 @@ export function voiceWorkerStore(db: StoreDatabase) {
           tx,
           lease.userId,
           lease.recordingId,
-          sql`status='transcript_ready',stage_version=${stage},lease_id=NULL,lease_expires_at=NULL,error_code=NULL`,
+          sql`status='transcript_ready',stage_version=${stage},lease_id=NULL,lease_expires_at=NULL,enqueued_at=NULL,error_code=NULL`,
         );
         return { stage_version: stage, recording: row };
       });
@@ -1217,7 +1234,7 @@ export function voiceWorkerStore(db: StoreDatabase) {
     },
 
     /** Ends a stage that did not finish. `retry`: the lease is let go for
-     * Cloud Tasks to try again. Otherwise transcription fails (its seconds
+     * Cloud Tasks to try again, so the stage counts as queued from now. Otherwise transcription fails (its seconds
      * go back) or the summary fails once its attempts are used, the
      * transcript staying readable. Answers whether it wrote: not when the
      * lease no longer holds or the account is gone or closing. */
@@ -1232,7 +1249,7 @@ export function voiceWorkerStore(db: StoreDatabase) {
         if (!(await fenced(tx, lease))) return false;
         if (outcome === "retry") {
           await tx.query(
-            sql`UPDATE voice_recordings SET lease_id=NULL,lease_expires_at=NULL,error_code=${code},updated_at=now() WHERE user_id=${lease.userId} AND id=${lease.recordingId}`,
+            sql`UPDATE voice_recordings SET lease_id=NULL,lease_expires_at=NULL,enqueued_at=now(),error_code=${code},updated_at=now() WHERE user_id=${lease.userId} AND id=${lease.recordingId}`,
           );
           return true;
         }
@@ -1372,10 +1389,10 @@ export function voiceWorkerStore(db: StoreDatabase) {
       );
     },
 
-    /** Recordings a stage lost: a lease past its expiry, or a stage queued
-     * and never leased (its enqueue failed) for over LEASE_SECONDS. Only
-     * active accounts not being deleted, so closed ones never fill the
-     * batch. */
+    /** Recordings a stage lost (STALLED): a lease past its expiry, an
+     * enqueue not on record after ENQUEUE_GRACE_SECONDS, or a stage queued
+     * and never leased for QUEUED_WAIT_SECONDS. Only active accounts not
+     * being deleted, so closed ones never fill the batch. */
     async stalled(limit: number) {
       return db.query<{
         user_id: string;
@@ -1427,7 +1444,7 @@ export function voiceWorkerStore(db: StoreDatabase) {
         }
         const version = recording.stage_version + 1;
         await tx.query(
-          sql`UPDATE voice_recordings SET stage_version=${version},lease_id=NULL,lease_expires_at=NULL,updated_at=now() WHERE user_id=${row.user_id} AND id=${row.id}`,
+          sql`UPDATE voice_recordings SET stage_version=${version},lease_id=NULL,lease_expires_at=NULL,enqueued_at=NULL,updated_at=now() WHERE user_id=${row.user_id} AND id=${row.id}`,
         );
         return {
           stage: stage as "transcribe" | "summarize",
@@ -1439,6 +1456,13 @@ export function voiceWorkerStore(db: StoreDatabase) {
         };
       });
     },
+
+    /** Notes that a stage task was enqueued (enqueued_at). */
+    markEnqueued: (task: {
+      user_id: string;
+      recording_id: string;
+      stage_version: number;
+    }) => markEnqueued(db, task.user_id, task.recording_id, task.stage_version),
 
     /** Uploads left unfinished over STALE_UPLOAD_HOURS, of active
      * accounts not being deleted. */
@@ -1518,12 +1542,28 @@ export function voiceWorkerStore(db: StoreDatabase) {
 }
 
 /** A stage the reaper may requeue, for the recording aliased r: live, in a
- * stage, and either leased past its expiry or never leased for over
- * LEASE_SECONDS. */
+ * stage, and either leased past its expiry (its worker died), or not leased
+ * and either never known to be queued for ENQUEUE_GRACE_SECONDS (the enqueue
+ * was lost) or queued for QUEUED_WAIT_SECONDS (the task was). A stage only
+ * waiting its turn in the queue is left to Cloud Tasks. */
 const STALLED = sql`r.deleted_at IS NULL AND r.status IN ('transcribing','transcript_ready','summarizing')
   AND ((r.lease_id IS NOT NULL AND r.lease_expires_at<now())
-    OR (r.lease_id IS NULL AND r.updated_at<now()-make_interval(secs=>${LEASE_SECONDS})))`;
+    OR (r.lease_id IS NULL AND r.enqueued_at IS NULL AND r.updated_at<now()-make_interval(secs=>${ENQUEUE_GRACE_SECONDS}))
+    OR (r.lease_id IS NULL AND r.enqueued_at<now()-make_interval(secs=>${QUEUED_WAIT_SECONDS})))`;
 export type VoiceWorkerStore = ReturnType<typeof voiceWorkerStore>;
+
+/** Records that the enqueue of a recording's stage version succeeded, if
+ * that version is still current. */
+async function markEnqueued(
+  db: StoreSession,
+  userId: string,
+  recordingId: string,
+  stageVersion: number,
+) {
+  await db.query(
+    sql`UPDATE voice_recordings SET enqueued_at=now() WHERE user_id=${userId} AND id=${recordingId} AND stage_version=${stageVersion} AND deleted_at IS NULL`,
+  );
+}
 
 /** Fails transcription and gives its reserved seconds back. */
 async function failTranscription(

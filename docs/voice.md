@@ -104,7 +104,9 @@ above its login's 30 s statement timeout (its pool sets the same 30 s).
 - `POST /v1/recordings/{id}/finalize` first checks the recording is live and the
   account active and not being deleted, then that each upload is there, the declared
   size (and checksum), and that its first 64 KiB is 16 kHz mono 16-bit FLAC (`flac`),
-  at most 4 hours long; a refusal is 422 (`invalid_upload`, `invalid_flac` with the
+  at most 4 hours long, and that the file is no larger than that much audio can be
+  (`maxTrackBytes`: the 64 KiB holding its metadata plus 1.05 times 32,000 bytes a
+  second of the header's duration); a refusal is 422 (`invalid_upload`, `invalid_flac` with the
   track and reason, `too_long`) and keeps the upload. The header read and the copy from
   `staging/` to `audio/` are pinned to the generation it checked, so a later upload
   through a leftover session is never what is kept. Then it reserves the longest
@@ -266,7 +268,8 @@ too, so retries never spend without bound.
 - `server/test/voice-api.test.ts` runs the API and worker on PGlite through stand-ins for
   Cloud Storage, Cloud Tasks, KMS and the models (`voice-fixtures.ts`, FLAC made with
   `encodeFlacVerbatim`): upload to summary, sync and its tombstone, a rename that
-  reindexes, a corrupt FLAC refused (422) with its upload kept, `quota_paused`, write-only
+  reindexes, a corrupt FLAC and a file too large for its header's duration refused
+  (422) with its upload kept, `quota_paused`, write-only
   provider keys, read keys refused writes, two accounts kept apart, each secret opening
   only its own routes, the pre-erase fence and its operation check, bodies bounded before
   sign-in, create's refusals (no allowance, too many waiting, a changed retry), Gemini

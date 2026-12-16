@@ -359,7 +359,7 @@ test("a recording goes from upload to a summarized transcript, syncs, renames, a
   }
 });
 
-test("finalize refuses audio that is not 16 kHz mono FLAC and keeps the upload", async () => {
+test("finalize refuses audio that is not 16 kHz mono FLAC, or larger than its header allows, and keeps the upload", async () => {
   const f = await voiceFixture();
   try {
     const { userId, token } = await f.account("voice-corrupt");
@@ -376,6 +376,18 @@ test("finalize refuses audio that is not 16 kHz mono FLAC and keeps the upload",
     });
     expect(f.gcs.under(`staging/${userId}/${id}/`)).toHaveLength(1);
     expect(f.tasks.queued).toEqual([]);
+    // A real header whose duration the file is far too large for: refused
+    // before anything is copied or reserved.
+    const padded = new Uint8Array(mic.length + 200_000);
+    padded.set(mic);
+    const oversized = await f.upload(token, { mic: padded });
+    expect(
+      await f.call(token, "POST", `/v1/recordings/${oversized.id}/finalize`),
+    ).toMatchObject({
+      status: 422,
+      body: { error: "invalid_upload", track: "mic" },
+    });
+    expect(f.gcs.under(`audio/${userId}/`)).toEqual([]);
     // Cancel ends it and clears its storage.
     const cancelled = await f.call(
       token,
@@ -383,7 +395,7 @@ test("finalize refuses audio that is not 16 kHz mono FLAC and keeps the upload",
       `/v1/recordings/${id}/cancel`,
     );
     expect(cancelled.status).toBe(200);
-    expect(f.gcs.under(`staging/${userId}/`)).toEqual([]);
+    expect(f.gcs.under(`staging/${userId}/${id}/`)).toEqual([]);
   } finally {
     await f.local.dispose();
   }

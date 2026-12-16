@@ -11,10 +11,12 @@ import { FlacError, parseFlac } from "@milton/voice/flac";
 import { ByokError, sealKey, type KmsClient } from "@milton/voice/crypto/byok";
 import {
   AUDIO_RETENTIONS,
+  BITS_PER_SAMPLE,
   CAPTURE_MODES,
   MAX_RECORDING_MS,
   MAX_TRACK_BYTES,
   PROVIDER_ID_PATTERN,
+  SAMPLE_RATE_HZ,
   TRACK_ROLES,
   type TrackRole,
 } from "@milton/voice/types";
@@ -68,6 +70,17 @@ export const BYOK_STT_PROVIDERS: readonly string[] = [];
 
 /** How much of an upload finalize reads to check its FLAC header. */
 export const HEADER_BYTES = 65_536;
+/** The most bytes a track as long as its header says can take: its metadata,
+ * which must fit in the HEADER_BYTES finalize reads (parseFlac needs a frame
+ * after it there), plus 16 kHz mono 16-bit PCM (32,000 bytes a second) times
+ * 1.05 for frame headers, the margin MAX_TRACK_BYTES uses (verbatim frames
+ * add under 1%; an encoder never stores more than verbatim). A 1 s header on
+ * a 484 MB file is refused instead of reserving 1 s and failing in decode. */
+export const maxTrackBytes = (durationMs: number) =>
+  HEADER_BYTES +
+  Math.ceil(
+    ((durationMs * SAMPLE_RATE_HZ * (BITS_PER_SAMPLE / 8)) / 1000) * 1.05,
+  );
 const BODY_BYTES = 65_536;
 
 const RECORDING_ID =
@@ -400,6 +413,11 @@ export function createVoiceApi(config: VoiceApiConfig, deps: VoiceApiDeps) {
           }
           if (durationMs > MAX_RECORDING_MS)
             throw bad("too_long", "Recordings are at most 4 hours.");
+          if (head.size > maxTrackBytes(durationMs))
+            throw bad(
+              "invalid_upload",
+              "The uploaded track is larger than its length allows.",
+            );
           tracks.push({
             role: s.role as TrackRole,
             object: audioObject(access.userId, id, s.role as TrackRole),

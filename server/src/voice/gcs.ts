@@ -329,7 +329,9 @@ export function cloudStorage(options: {
         {
           method: "POST",
           headers: { "content-type": options.contentType ?? "audio/flac" },
-          body: new Blob([bytes as Uint8Array<ArrayBuffer>]),
+          // The bytes themselves, not a Blob of them: a Blob copies a
+          // window's 48 MB once more while it uploads.
+          body: bytes as Uint8Array<ArrayBuffer>,
           signal: options.signal,
         },
       );

@@ -375,8 +375,8 @@ Live since 2026-12-16 ([voice](../voice.md); what serves now is in
   new one; then the API's `VOICE_WORKER_SECRET` and the reap job's
   `X-Voice-Worker-Secret` header; then, once the queue holds no task enqueued before
   (`gcloud tasks list` shows none older than the API's release), remove
-  `VOICE_WORKER_SECRET_PREVIOUS` from the worker. The secret is still sent only in
-  that header. The purge secret rotates the same way: the worker gets the
+  `VOICE_WORKER_SECRET_PREVIOUS` from the worker. The secret is taken only in that
+  header, never as a bearer. The purge secret rotates the same way: the worker gets the
   new value as `VOICE_PURGE_SECRET` and the old one as `VOICE_PURGE_SECRET_PREVIOUS`
   (optional; 32 to 512 characters, never a worker secret), so it admits both; then the
   app, admission and `milton-finish` get the new `VOICE_PURGE_SECRET`; then, once all

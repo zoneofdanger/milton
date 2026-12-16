@@ -258,12 +258,10 @@ export function createVoiceWorker(
    * taken does not say which matched. */
   const admits = (presented: string | null, accepted: Buffer[]) =>
     accepted.map((secret) => matches(presented, secret)).some(Boolean);
-  /** Stages and the reaper: the worker secret only. */
+  /** Stages and the reaper: the worker secret, only in its header (Cloud
+   * Tasks' own OIDC token fills Authorization). */
   const workerAdmitted = (request: Request) =>
-    admits(
-      request.headers.get(WORKER_SECRET_HEADER) ?? bearer(request),
-      workerSecrets,
-    );
+    admits(request.headers.get(WORKER_SECRET_HEADER), workerSecrets);
   /** Purges: the purge secret, only in Authorization. */
   const purgeAdmitted = (request: Request) =>
     admits(bearer(request), purgeSecrets);

@@ -200,14 +200,15 @@ secret (`VOICE_WORKER_SECRET`): Cloud Tasks puts its own OIDC token in
 `Authorization`, so tasks and the Cloud Scheduler reap job carry it in
 `X-Voice-Worker-Secret`; during a rotation the worker also admits the secret before
 it (`VOICE_WORKER_SECRET_PREVIOUS`, optional, never the purge secret;
-[cloud](deploy/cloud.md#voice-services)). The purge
+[cloud](deploy/cloud.md#voice-services)), and never takes it as a bearer. The purge
 takes only the purge secret (`VOICE_PURGE_SECRET`, 32 to 512 characters, never equal
 to a worker secret; during a rotation also `VOICE_PURGE_SECRET_PREVIOUS`) as its
-bearer, so neither caller can act as the other. Its request timeout is 900 s, the longest a task delivery
-waits; each stage stops itself 690 s after taking its lease (`STAGE_TIMEOUT_MS`), leaving
-30 s for taking it, 60 s for the publish or release (a budget: each statement is
-bounded at 30 s, the transaction is not), and 80 s for the cleanup after a publish: the
-summary's enqueue (10 s), every storage delete under one 40 s signal
+bearer, so neither caller can act as the other. Its request timeout is 900 s, the
+longest a task delivery waits; each stage stops itself 690 s after taking its lease
+(`STAGE_TIMEOUT_MS`), leaving 30 s for taking it, 60 s for the publish or release (a
+budget: each statement is bounded at 30 s, the transaction is not), and 80 s for the
+cleanup after a publish: the summary's enqueue (10 s), every storage delete under one
+40 s signal
 (`CLEANUP_STORAGE_MS`, the rest left to the reaper) and forgetting deleted audio (one
 statement). It runs one request per instance with 4 GiB of
 memory ([cloud](deploy/cloud.md#voice-services)): a 4-hour call's two tracks of samples

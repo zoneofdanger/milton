@@ -815,9 +815,10 @@ test("the worker admits only its secret and ends malformed tasks", async () => {
     expect(
       (await post({ [WORKER_SECRET_HEADER]: "x".repeat(40) })).status,
     ).toBe(401);
+    // The worker secret is taken only in its header, never as a bearer.
     expect(
       (await post({ Authorization: `Bearer ${WORKER_SECRET}` })).status,
-    ).toBe(200);
+    ).toBe(401);
     // The purge's secret opens no stage.
     expect((await post({ [WORKER_SECRET_HEADER]: PURGE_SECRET })).status).toBe(
       401,
@@ -832,7 +833,6 @@ test("the worker admits only its secret and ends malformed tasks", async () => {
     ).toEqual({ status: "invalid" });
     // Each malformed task prints one fixed line, never its payload.
     expect(printed.mock.calls.map(([line]) => String(line))).toEqual([
-      invalidTaskLine("transcribe"),
       invalidTaskLine("transcribe"),
     ]);
     const get = await f.worker(

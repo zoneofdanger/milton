@@ -72,6 +72,11 @@ export const ORPHAN_PAGE_SIZE = 1_000;
 export const ORPHAN_MAX_PAGES = 50;
 export const ORPHAN_DELETE_CAP = 200;
 export const ORPHAN_BUDGET_MS = 60_000;
+/** A provider call's usage write is tried this many times, 0.5 s and then
+ * 1 s apart, before its seconds wait for the stage's end (publish or
+ * release), which adds them in its own transaction: a connection blip passes
+ * in that time, and the paid transcript is never thrown away for it. */
+export const USAGE_WRITE_TRIES = 3;
 /** An audio/ object younger than this may belong to a finalize still
  * committing; the orphan sweep leaves it. */
 export const ORPHAN_GRACE_MS = 10 * 60 * 1000;
@@ -224,7 +229,13 @@ export function createVoiceWorker(
    * would be left behind, so stt-raw/ is cleared again once nothing is
    * running. A lease lost to another stage keeps its windows for that one.
    * Errors are logged; the bucket's one-day rule is the last resort. */
-  async function discarded(lease: Lease) {
+  async function discarded(lease: Lease, uncountedSeconds = 0) {
+    // Paid seconds whose usage write failed still count, the recording gone
+    // or not (as recordProviderUsage counts them).
+    if (uncountedSeconds > 0)
+      await store
+        .recordProviderUsage(lease, uncountedSeconds)
+        .catch((error) => logUnexpected("voice_usage", error));
     try {
       const live = await store.liveRecordings([
         { user_id: lease.userId, id: lease.recordingId },
@@ -249,12 +260,13 @@ export function createVoiceWorker(
     stage: "transcribe" | "summarize",
     code: string,
     mayPass: boolean,
+    uncountedSeconds = 0,
   ) {
     const failedStatus = stage === "transcribe" ? "failed" : "summary_failed";
     const max =
       stage === "transcribe" ? MAX_TRANSCRIBE_ATTEMPTS : MAX_SUMMARIZE_ATTEMPTS;
     if (mayPass && lease.attempts < max) {
-      await store.release(lease, stage, "retry", code);
+      await store.release(lease, stage, "retry", code, uncountedSeconds);
       return reply({ status: "retry" }, 503);
     }
     const end = await store.release(
@@ -262,6 +274,7 @@ export function createVoiceWorker(
       stage,
       mayPass ? "exhausted" : "failed",
       code,
+      uncountedSeconds,
     );
     if (end === "waiting") {
       console.log(stageWaitingLine(stage, code));
@@ -277,13 +290,30 @@ export function createVoiceWorker(
     lease: Lease,
     stage: "transcribe" | "summarize",
     error: unknown,
+    uncountedSeconds = 0,
   ) {
     logUnexpected("voice_publish", error);
-    return stageEnded(lease, stage, "publish_failed", true);
+    return stageEnded(lease, stage, "publish_failed", true, uncountedSeconds);
   }
 
   async function transcribe(lease: Lease) {
     const tracks = lease.recording.audio_tracks ?? [];
+    // Seconds paid for whose usage write failed USAGE_WRITE_TRIES times:
+    // counted by whatever ends the stage.
+    const uncounted = { seconds: 0 };
+    const countUsage = async (seconds: number) => {
+      for (let tries = 1; ; tries++)
+        try {
+          return await store.recordProviderUsage(lease, seconds);
+        } catch (error) {
+          if (tries >= USAGE_WRITE_TRIES) {
+            logUnexpected("voice_usage", error);
+            uncounted.seconds += Math.ceil(seconds);
+            return;
+          }
+          await new Promise((done) => setTimeout(done, 500 * tries));
+        }
+    };
     let result;
     try {
       if (!tracks.length) throw new FlacError("truncated");
@@ -293,8 +323,7 @@ export function createVoiceWorker(
           provider: deps.provider,
           signal: AbortSignal.timeout(STAGE_TIMEOUT_MS),
           verifyActive: () => store.leaseActive(lease),
-          onProviderUsage: (seconds) =>
-            store.recordProviderUsage(lease, seconds),
+          onProviderUsage: countUsage,
           ...(deps.windowConcurrency
             ? { concurrency: deps.windowConcurrency }
             : {}),
@@ -308,7 +337,8 @@ export function createVoiceWorker(
       );
     } catch (error) {
       // Deleted, closing or taken over meanwhile: nothing more to do.
-      if (error instanceof LeaseLostError) return discarded(lease);
+      if (error instanceof LeaseLostError)
+        return discarded(lease, uncounted.seconds);
       if (
         !(error instanceof TranscriptionError) &&
         !(error instanceof FlacError)
@@ -321,15 +351,21 @@ export function createVoiceWorker(
         "transcribe",
         errorCode(error),
         retryable(error),
+        uncounted.seconds,
       );
     }
     let published;
     try {
-      published = await store.publishTranscript(lease, result);
+      published = await store.publishTranscript(
+        lease,
+        result,
+        uncounted.seconds,
+      );
     } catch (error) {
-      return publishFailed(lease, "transcribe", error);
+      return publishFailed(lease, "transcribe", error, uncounted.seconds);
     }
-    // Deleted, or the account began closing, meanwhile: nothing was kept.
+    // Deleted, or the account began closing, meanwhile: nothing was kept
+    // (the publish counted any uncounted seconds before its fence).
     if (!published) return discarded(lease);
     // The windows' transcripts are stored now; their copies go.
     await deps.gcs

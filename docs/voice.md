@@ -205,8 +205,12 @@ flight (about 96 MB each), about 1.4 GB at the peak by arithmetic, not measured.
   read, window write and provider call it checks the lease still holds (recording
   live, account active and not deleting); if not, it stops and answers `discarded`.
   Each provider call's Gemini seconds are added to the reservation's period as the call
-  returns, even if the recording is later deleted or fails; publishing settles only the
-  recorded seconds, on what the provider counted and never more than reserved. With
+  returns, even if the recording is later deleted or fails. A usage write that fails is
+  tried 3 times (`USAGE_WRITE_TRIES`, 0.5 s and 1 s apart) and never fails the window:
+  seconds still uncounted are added by whatever ends the stage, in its own transaction
+  (the publish, a release, or a discard), so the paid transcript is kept and the seconds
+  still count. Only if that last write fails too are they lost. Publishing settles only
+  the recorded seconds, on what the provider counted and never more than reserved. With
   `delete_after_stt` the audio and windows are then deleted, and forgotten
   (`storage_cleared_at`) only once all deletes succeeded; otherwise the reaper retries.
   Only errors that may pass later are retried: rate limits and 5xx, a dropped, reset or

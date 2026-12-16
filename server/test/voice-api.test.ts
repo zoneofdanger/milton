@@ -1017,6 +1017,41 @@ test("a window transcribed once is kept until published: a retry re-uses it with
   }
 });
 
+test("a usage write that keeps failing loses no transcript: its seconds are counted when the transcript is stored", async () => {
+  const f = await voiceFixture();
+  const quiet = spyOn(console, "error").mockImplementation(() => {});
+  try {
+    const { userId, token } = await f.account("voice-usage-write");
+    const { id } = await f.upload(token, { mic });
+    await f.call(token, "POST", `/v1/recordings/${id}/finalize`);
+    // Every try of the call's usage write meets a dropped connection.
+    const transaction = f.local.db.transaction;
+    let refuse = 0;
+    f.local.db.transaction = (async (work: never) => {
+      if (refuse > 0) {
+        refuse--;
+        throw new Error("fictional connection reset");
+      }
+      return transaction.call(f.local.db, work);
+    }) as typeof transaction;
+    const transcribe = f.provider.provider.transcribeTrack;
+    f.provider.provider.transcribeTrack = async (input) => {
+      const heard = await transcribe(input);
+      refuse = 3;
+      return heard;
+    };
+    expect((await f.runTask(0)).body).toEqual({ status: "transcript_ready" });
+    expect(refuse).toBe(0);
+    const [usage] = await f.local.db.query<{ g: number; b: number }>(
+      sql`SELECT gemini_seconds::int AS g,billed_seconds::int AS b FROM voice_usage_periods WHERE user_id=${userId}`,
+    );
+    expect(usage).toEqual({ g: 2, b: 2 });
+  } finally {
+    quiet.mockRestore();
+    await f.local.dispose();
+  }
+});
+
 test("a summary that fails for good prints one stage-failed line; a silent call prints none", async () => {
   const f = await voiceFixture();
   const printed = spyOn(console, "log").mockImplementation(() => {});

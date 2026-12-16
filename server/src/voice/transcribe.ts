@@ -99,7 +99,9 @@ export async function transcribeRecording(
      * written and every provider call. */
     verifyActive?: () => Promise<boolean>;
     /** Called with each provider call's audio seconds as it returns, so the
-     * period counts what was spent even if the stage later fails. */
+     * period counts what was spent even if the stage later fails. A throw
+     * here fails the window and throws its paid transcript away, so the
+     * worker's retries a failed write and never throws (USAGE_WRITE_TRIES). */
     onProviderUsage?: (audioSeconds: number) => Promise<void>;
     concurrency?: number;
   },

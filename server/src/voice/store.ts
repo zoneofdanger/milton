@@ -1232,9 +1232,21 @@ export function voiceWorkerStore(db: StoreDatabase) {
      * transcript_ready with a new stage version for its summary. Null, with
      * nothing written, when the lease no longer holds (deleted, account
      * closing or erased, or a newer stage). */
-    async publishTranscript(lease: Lease, result: TranscriptResult) {
+    async publishTranscript(
+      lease: Lease,
+      result: TranscriptResult,
+      uncountedSeconds = 0,
+    ) {
       return db.transaction(async (tx) => {
         if (!(await lockIfLive(tx, lease.userId))) return null;
+        // Paid seconds whose usage write failed are counted here, before
+        // the fence, so they count even when the publish is discarded.
+        await addGeminiSeconds(
+          tx,
+          lease.userId,
+          lease.recordingId,
+          uncountedSeconds,
+        );
         const row = await fenced(tx, lease);
         if (!row) return null;
         const ids = new Map(
@@ -1348,18 +1360,27 @@ export function voiceWorkerStore(db: StoreDatabase) {
     },
 
     /** Ends a stage that did not finish. `retry`: the lease is let go for
-     * Cloud Tasks to try again, so the stage counts as queued from now. Otherwise transcription fails (its seconds
-     * go back) or the summary fails once its attempts are used, the
-     * transcript staying readable. Answers whether it wrote: not when the
-     * lease no longer holds or the account is gone or closing. */
+     * Cloud Tasks to try again, so the stage counts as queued from now.
+     * Otherwise transcription fails (its seconds go back) or the summary
+     * fails once its attempts are used, the transcript staying readable.
+     * Paid seconds whose usage write failed are counted first, whatever the
+     * outcome. Answers whether it wrote: not when the lease no longer holds
+     * or the account is gone or closing. */
     async release(
       lease: Lease,
       stage: "transcribe" | "summarize",
       outcome: "retry" | "exhausted" | "failed",
       code: string,
+      uncountedSeconds = 0,
     ): Promise<"retry" | "waiting" | "failed" | null> {
       return db.transaction(async (tx) => {
         if (!(await lockIfLive(tx, lease.userId))) return null;
+        await addGeminiSeconds(
+          tx,
+          lease.userId,
+          lease.recordingId,
+          uncountedSeconds,
+        );
         const row = await fenced(tx, lease);
         if (!row) return null;
         if (outcome === "retry") {
@@ -1407,19 +1428,15 @@ export function voiceWorkerStore(db: StoreDatabase) {
      * reserved against, at once and whatever later happens to the
      * recording, so the fair-use cap sees every call. */
     async recordProviderUsage(lease: Lease, audioSeconds: number) {
-      const seconds = Math.ceil(audioSeconds);
-      if (!(seconds > 0)) return;
+      if (!(Math.ceil(audioSeconds) > 0)) return;
       await db.transaction(async (tx) => {
         if (!(await lockIfLive(tx, lease.userId))) return;
-        const reservation = (
-          await tx.query<{ period_key: string }>(
-            sql`SELECT period_key FROM voice_usage_reservations WHERE recording_id=${lease.recordingId} AND user_id=${lease.userId}`,
-          )
-        )[0];
-        if (!reservation) return;
-        await tx.query(sql`INSERT INTO voice_usage_periods(user_id,period_key,gemini_seconds)
-          VALUES(${lease.userId},${reservation.period_key},${seconds})
-          ON CONFLICT (user_id,period_key) DO UPDATE SET gemini_seconds=voice_usage_periods.gemini_seconds+EXCLUDED.gemini_seconds`);
+        await addGeminiSeconds(
+          tx,
+          lease.userId,
+          lease.recordingId,
+          audioSeconds,
+        );
       });
     },
 
@@ -1740,6 +1757,28 @@ async function markEnqueued(
   await db.query(
     sql`UPDATE voice_recordings SET enqueued_at=now() WHERE user_id=${userId} AND id=${recordingId} AND stage_version=${stageVersion} AND deleted_at IS NULL`,
   );
+}
+
+/** Adds provider audio seconds to the period the recording reserved
+ * against, whatever has happened to the recording since. The caller holds
+ * the account lock. */
+async function addGeminiSeconds(
+  tx: StoreSession,
+  userId: string,
+  recordingId: string,
+  audioSeconds: number,
+) {
+  const seconds = Math.ceil(audioSeconds);
+  if (!(seconds > 0)) return;
+  const reservation = (
+    await tx.query<{ period_key: string }>(
+      sql`SELECT period_key FROM voice_usage_reservations WHERE recording_id=${recordingId} AND user_id=${userId}`,
+    )
+  )[0];
+  if (!reservation) return;
+  await tx.query(sql`INSERT INTO voice_usage_periods(user_id,period_key,gemini_seconds)
+    VALUES(${userId},${reservation.period_key},${seconds})
+    ON CONFLICT (user_id,period_key) DO UPDATE SET gemini_seconds=voice_usage_periods.gemini_seconds+EXCLUDED.gemini_seconds`);
 }
 
 /** Fails transcription and gives its reserved seconds back. */

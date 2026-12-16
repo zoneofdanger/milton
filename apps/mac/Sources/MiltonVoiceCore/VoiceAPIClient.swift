@@ -183,8 +183,9 @@ public struct VoiceAPIError: Error, Equatable, Sendable, CustomStringConvertible
 /// once for a newer token (single-flight refresh) and retries; it never logs a token or any
 /// transcript text.
 public struct VoiceAPIClient: Sendable {
-    /// Where the voice API is served. Not deployed yet: unverified (docs/mac.md). The app
-    /// takes its base URL through `VoiceEndpoints.baseURL(configured:)`, never as typed.
+    /// Where the voice API is served (live since 2026-12-16; the app itself has not yet been
+    /// run against it, docs/mac.md). The app takes its base URL through
+    /// `VoiceEndpoints.baseURL(configured:)`, never as typed.
     public static let defaultBaseURL = VoiceEndpoints.defaultBaseURL
     public let baseURL: URL
     public let transport: HTTPTransport

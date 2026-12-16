@@ -280,8 +280,9 @@ signed for distribution yet; the voice API it calls has been live since 2026-12-
   is refused and the app signs out as above. By design it keeps every recording held on
   this Mac and every transcript file in the transcripts folder: they are the person's
   copies, and nothing on this Mac deletes them because the account is gone. The recordings
-  stay listed under that account, never upload to another one, and go only when the person
-  discards them; the transcript files stay until the person removes them.
+  keep that account's id in the journal and never upload to another account (signed in as
+  another, they are listed as another account's); the transcript files stay until the
+  person removes them.
 
 ## Transcript sync
 

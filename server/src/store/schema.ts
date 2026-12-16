@@ -600,7 +600,23 @@ export const voiceRecordings = pgTable(
     stageVersion: integer("stage_version").notNull().default(0),
     leaseId: uuid("lease_id"),
     leaseExpiresAt: timestamp("lease_expires_at", { withTimezone: true }),
+    // Automatic tries of the current stage in its current round (0020):
+    // Cloud Tasks deliveries and reaped leases, reset when a slow round
+    // starts. A person's own requests are counted apart.
     summarizeAttempts: integer("summarize_attempts").notNull().default(0),
+    transcribeAttempts: integer("transcribe_attempts").notNull().default(0),
+    // Slow rounds the current stage has used, and when the next is due: a
+    // retryable failure that used up the fast tries waits here (status
+    // unchanged) until the reaper requeues it.
+    retryRound: integer("retry_round").notNull().default(0),
+    retryAt: timestamp("retry_at", { withTimezone: true }),
+    // When Cloud Tasks last took the current stage version: its enqueue
+    // succeeded, or a delivery answered retry. NULL: not known to be queued.
+    enqueuedAt: timestamp("enqueued_at", { withTimezone: true }),
+    // The person's own requests: Retry of a failed or paused recording, and
+    // re-summarize.
+    personRetries: integer("person_retries").notNull().default(0),
+    resummarizeRequests: integer("resummarize_requests").notNull().default(0),
     audioTracks: jsonb("audio_tracks"),
     uploadSessions: jsonb("upload_sessions"),
     timeAnchors: jsonb("time_anchors"),
@@ -622,7 +638,7 @@ export const voiceRecordings = pgTable(
     unique("voice_recordings_user_id_id").on(t.userId, t.id),
     unique("voice_recordings_user_sync_seq").on(t.userId, t.syncSeq),
     index("voice_recordings_by_user").on(t.userId, t.recordedAt),
-    // The reaper's four scans, each a partial index so none reads the table.
+    // The reaper's scans, each a partial index so none reads the table.
     index("voice_recordings_active_stage")
       .on(t.updatedAt)
       .where(
@@ -639,6 +655,17 @@ export const voiceRecordings = pgTable(
     index("voice_recordings_stale_upload")
       .on(t.updatedAt)
       .where(sql`${t.deletedAt} IS NULL AND ${t.status} = 'uploading'`),
+    // Retention's other two scans (0020): audio paused over quota, by when
+    // it was finalized, and delete_after_stt audio not yet cleared (few rows:
+    // in-flight, paused, failed in the last 7 days, or a delete that failed).
+    index("voice_recordings_paused")
+      .on(t.finalizedAt)
+      .where(sql`${t.deletedAt} IS NULL AND ${t.status} = 'quota_paused'`),
+    index("voice_recordings_delete_after_stt")
+      .on(t.updatedAt)
+      .where(
+        sql`${t.deletedAt} IS NULL AND ${t.audioTracks} IS NOT NULL AND ${t.storageClearedAt} IS NULL AND ${t.audioRetention} = 'delete_after_stt'`,
+      ),
     check(
       "voice_recordings_title",
       sql`(${t.title} IS NULL OR char_length(${t.title}) BETWEEN 1 AND 200) AND (${t.titleSource} IS NULL OR ${t.titleSource} IN ('ai','user'))`,
@@ -660,6 +687,10 @@ export const voiceRecordings = pgTable(
       sql`${t.syncSeq} >= 1 AND ${t.stageVersion} >= 0 AND ${t.summarizeAttempts} >= 0 AND (${t.durationMs} IS NULL OR ${t.durationMs} >= 0)`,
     ),
     check("voice_recordings_lease", leasePair(t.leaseId, t.leaseExpiresAt)),
+    check(
+      "voice_recordings_retries",
+      sql`${t.transcribeAttempts} >= 0 AND ${t.retryRound} >= 0 AND ${t.personRetries} >= 0 AND ${t.resummarizeRequests} >= 0`,
+    ),
   ],
 );
 // Seconds held against a period while a recording transcribes, settled on

@@ -181,6 +181,11 @@ to, so it runs in this order, after a snapshot:
    it refuses with nothing recorded; run it again after.
 5. Once the voice login has its password, the role audit with `MILTON_SERVICE=voice`.
 
+The voice retries release (`0020`) runs, after a snapshot: Drizzle `0020_voice_retries`
+as `neondb_owner` (additive, traffic may stay open), then owner file
+`020-voice-retries-roles.sql` as `neondb_owner`, then the voice API and worker release,
+then the role audit with `MILTON_SERVICE=voice`, which now also requires 020's grants.
+
 ## Neon lessons
 
 - **Neon drops connect-time limits.** Its proxy and pooler drop the

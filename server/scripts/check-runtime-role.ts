@@ -73,7 +73,9 @@ export async function checkProductRuntimeRole(
         AND has_column_privilege('milton_app.voice_purge','storage_purged_at','SELECT')
         AND NOT has_any_column_privilege('milton_app.voice_purge','INSERT,UPDATE,REFERENCES')
         AND NOT has_table_privilege('milton_app.voice_purge','DELETE')
-        AND NOT has_table_privilege('milton_app.lifecycle','DELETE')))
+        AND NOT has_table_privilege('milton_app.lifecycle','DELETE')
+        AND has_column_privilege('public.voice_recordings','enqueued_at','UPDATE')
+        AND has_column_privilege('public.voice_usage_reservations','period_key','UPDATE')))
       AND (${service}<>'app' OR (
         has_column_privilege('public.voice_accounts','user_id','SELECT')
         AND NOT has_column_privilege('public.voice_accounts','deleting','SELECT')

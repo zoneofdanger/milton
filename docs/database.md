@@ -114,6 +114,12 @@ updated_at)`). Neither runtime can update a memo's words (a replace deletes the 
     `voice_purge`'s operation, account and two times, so the worker can check that a
     purge names a real deletion; it can write neither. `lifecycle.progress` keeps its
     five states.
+  - `020-voice-retries-roles.sql` (as `neondb_owner`, after `0020` and after 018, and
+    rerun whenever 018 is): grants only, adding to 018's voice grants `UPDATE` on the
+    `0020` columns of `voice_recordings` (the automatic try counter and slow retry
+    rounds, when Cloud Tasks last took the stage, the person's Retry and re-summarize
+    counts) and on `voice_usage_reservations.period_key`, which a person's Retry
+    reserves against the period current then. MCP and the app get nothing new.
 - `trial_accounts.stripe_revision` (Drizzle `0011`) needs no grant file: app's
   table-wide grant on `trial_accounts` (005) covers it, and MCP's column list leaves it
   out.
@@ -213,7 +219,9 @@ updated_at)`). Neither runtime can update a memo's words (a replace deletes the 
   `^[a-z0-9_-]{2,32}$`; a stored key's nonce is 12 bytes. `voice_chunks.tsv` is a
   generated `simple` search vector with GIN indexes on it and on speaker names, and at
   most one summary per recording is current. Recordings carry `finalized_at` and
-  `storage_cleared_at`, with four partial indexes for the reaper's scans, and
+  `storage_cleared_at`, with partial indexes for the reaper's scans (four in `0019`, two
+  more in `0020`: paused audio by finalize time, and `delete_after_stt` audio not yet
+  cleared), and
   `store_config.voice_enabled` (default false) is the voice purge's activation switch.
   `0019` also widened `usage_calls_tool` to
   the three transcript tools and revoked the legacy group's default grants on every
@@ -293,6 +301,14 @@ updated_at)`). Neither runtime can update a memo's words (a replace deletes the 
   owner file `017-memo-roles.sql` restates the surviving memo table grants afterwards.
 - The voice release runs Drizzle `0019`, owner files `018` and `019`, then native
   `012`, in the order in [migrations](deploy/migrations.md#the-voice-release).
+- `0020_voice_retries` adds six `voice_recordings` columns with constant defaults or
+  NULL, so no row is rewritten: `transcribe_attempts` (the transcribe stage's automatic
+  tries in its round, beside `summarize_attempts`), `retry_round` and `retry_at` (slow
+  retry rounds used and the next one's time), `enqueued_at` (when Cloud Tasks last took
+  the current stage version), `person_retries` and `resummarize_requests` (the person's
+  own requests), a check that the four counters are non-negative, and the two
+  retention indexes above. Then owner file `020`, then the code
+  ([voice](voice.md)).
 - The unread `deleted_identities` table (`0005`), the legacy mapping table
   `milton_app.legacy_mapping` (owner file `008`), the generated `payload_bytes` columns (`0006`), the daily allowance's
   `usage_daily` table and `daily_calls` key (`0008`) and the app session's stored native

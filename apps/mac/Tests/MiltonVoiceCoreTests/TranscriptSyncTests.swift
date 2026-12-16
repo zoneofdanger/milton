@@ -268,6 +268,29 @@ final class TranscriptSyncTests: TempDirTestCase {
         let r2 = try await synced2.syncNow()
         XCTAssertEqual(r2.written, 0)
         XCTAssertEqual(try j2.lastSyncSeq(), 0, "new folder's reset cursor stays at 0")
+
+        // Invalidating and cancelling an in-flight sync returns cleanly without throwing
+        // CancellationError (so folder changes / sign-outs never surface as Sync failed).
+        let j3 = try RecoveryJournal(directory: tmp.appendingPathComponent("j3"))
+        try j3.activateAccount("key:a")
+        final class HangingTransport: HTTPTransport, @unchecked Sendable {
+            let started = DispatchSemaphore(value: 0)
+            func send(_ request: URLRequest) async throws -> (Data, HTTPURLResponse) {
+                started.signal()
+                try await Task.sleep(nanoseconds: 5_000_000_000)
+                return (Data(), http(request.url, 200))
+            }
+        }
+        let hanging = HangingTransport()
+        let api3 = VoiceAPIClient(baseURL: URL(string: "https://voice.meetmilton.com")!, transport: hanging, auth: StaticAuth())
+        let synced3 = engine(j3, api: api3)
+        let inFlight = Task { try await synced3.syncNow() }
+        XCTAssertEqual(hanging.started.wait(timeout: .now() + 2), .success)
+        synced3.invalidate()
+        await synced3.cancel()
+        let r3 = try await inFlight.value
+        XCTAssertEqual(r3.written, 0)
+        XCTAssertEqual(try j3.lastSyncSeq(), 0)
     }
 
     /// An unwritable transcripts folder (or read-only month subfolder) fails the pass cleanly

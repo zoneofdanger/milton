@@ -93,7 +93,7 @@ final class AppModel {
             Task { await previous.cancel() }
         }
         _ = try? journal.activateSyncRoot(transcriptsFolder.standardizedFileURL.path)
-        sync = TranscriptSyncEngine(journal: journal, api: api, root: transcriptsFolder)
+        sync = TranscriptSyncEngine(journal: journal, api: api, root: transcriptsFolder, activateRootOnStart: false)
     }
 
     /// At launch: restore the sign-in, recover anything a crash left open, then upload, sync
@@ -260,12 +260,12 @@ final class AppModel {
         guard signedIn != nil, let sync else { return }
         do {
             let r = try await sync.syncNow()
-            if !r.conflicts.isEmpty {
-                lastError = "Kept your edits; Milton's update saved beside them (\(r.conflicts.count))."
-            } else if !r.skipped.isEmpty {
+            if !r.skipped.isEmpty {
                 lastError = "Skipped \(r.skipped.count) transcript(s) that could not be saved."
             } else if !r.failed.isEmpty {
                 lastError = "Could not save \(r.failed.count) transcript(s); will retry."
+            } else if !r.conflicts.isEmpty {
+                lastError = "Kept your edits; Milton's update saved beside them (\(r.conflicts.count))."
             }
         } catch { lastError = "Sync failed: \(Self.describe(error))" }
         await refreshAuthState()
@@ -366,7 +366,10 @@ final class AppModel {
             sync?.invalidate()
             await sync?.cancel()
             if try journal?.activateAccount(key) == true { library = [] }
-            if let journal { sync = TranscriptSyncEngine(journal: journal, api: api, root: transcriptsFolder) }
+            if let journal {
+                _ = try? journal.activateSyncRoot(transcriptsFolder.standardizedFileURL.path)
+                sync = TranscriptSyncEngine(journal: journal, api: api, root: transcriptsFolder, activateRootOnStart: false)
+            }
             accountKey = key
             signedIn = c.summary
             await recoverAndUpload()
@@ -389,7 +392,10 @@ final class AppModel {
             accountKey = nil
             settings = nil
             byokKeys = []
-            if let journal { sync = TranscriptSyncEngine(journal: journal, api: api, root: transcriptsFolder) }
+            if let journal {
+                _ = try? journal.activateSyncRoot(transcriptsFolder.standardizedFileURL.path)
+                sync = TranscriptSyncEngine(journal: journal, api: api, root: transcriptsFolder, activateRootOnStart: false)
+            }
             refreshLocal()
         }
     }

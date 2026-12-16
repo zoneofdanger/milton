@@ -354,6 +354,7 @@ public actor UploadManager {
                 // Probe again next time: the session knows what it holds.
                 try journal.setState(rec.id, .uploading, error: e.code)
                 try journal.run("UPDATE uploads SET state='in_progress' WHERE recording_id=? AND state='uploaded'", [.text(rec.id)])
+                try journal.backOff(rec.id, error: e.code, now: now())
                 return .preserved(Self.describe(e))
             case (404, _) where askedBefore:
                 // Never re-uploaded on its own: the person may have deleted it elsewhere.

@@ -552,7 +552,13 @@ public actor AuthStore: AuthProviding {
         if let expectedAccountKey, c.accountKey != expectedAccountKey { throw VoiceError.accountChanged }
         guard case .oauth(let t) = c else { return c.bearer }
         if t.expiresAt.timeIntervalSince(now()) > 60 { return t.accessToken }
-        let fresh = try await refreshed(from: t)
+        let fresh: OAuthTokens
+        do {
+            fresh = try await refreshed(from: t)
+        } catch {
+            if let expectedAccountKey, (try? credential())?.accountKey != expectedAccountKey { throw VoiceError.accountChanged }
+            throw error
+        }
         if let expectedAccountKey, (try? credential())?.accountKey != expectedAccountKey { throw VoiceError.accountChanged }
         return fresh.accessToken
     }
@@ -566,7 +572,13 @@ public actor AuthStore: AuthProviding {
         guard case .oauth(let t) = c else { return nil }
         // Another request already refreshed past the rejected token: use the new one.
         if t.accessToken != rejected { return t.accessToken }
-        let fresh = try await refreshed(from: t)
+        let fresh: OAuthTokens
+        do {
+            fresh = try await refreshed(from: t)
+        } catch {
+            if let expectedAccountKey, (try? credential())?.accountKey != expectedAccountKey { throw VoiceError.accountChanged }
+            throw error
+        }
         if let expectedAccountKey, (try? credential())?.accountKey != expectedAccountKey { throw VoiceError.accountChanged }
         return fresh.accessToken
     }

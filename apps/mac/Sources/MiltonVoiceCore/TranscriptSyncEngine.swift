@@ -42,6 +42,7 @@ public actor TranscriptSyncEngine {
     private let api: VoiceAPIClient?
     public let root: URL
     private let timeZone: TimeZone
+    private let activateRootOnStart: Bool
     private let now: @Sendable () -> Date
     private var running: Task<Report, Error>?
     private let invalidated = OSAllocatedUnfairLock(initialState: false)
@@ -57,11 +58,13 @@ public actor TranscriptSyncEngine {
     }
 
     public init(journal: RecoveryJournal, api: VoiceAPIClient?, root: URL = TranscriptSyncEngine.defaultRoot(),
-                timeZone: TimeZone = .current, now: @escaping @Sendable () -> Date = { Date() }) {
+                timeZone: TimeZone = .current, activateRootOnStart: Bool = true,
+                now: @escaping @Sendable () -> Date = { Date() }) {
         self.journal = journal
         self.api = api
         self.root = root
         self.timeZone = timeZone
+        self.activateRootOnStart = activateRootOnStart
         self.now = now
     }
 
@@ -96,11 +99,17 @@ public actor TranscriptSyncEngine {
     /// made while a sync runs joins it.
     @discardableResult
     public func syncNow(pageSize: Int = 50) async throws -> Report {
-        if let running, !running.isCancelled { return try await running.value }
+        if let running, !running.isCancelled {
+            do { return try await running.value } catch is CancellationError where isInvalidated || running.isCancelled { return Report() }
+        }
         let task = Task { try await self.run(pageSize: pageSize) }
         running = task
         defer { if running == task { running = nil } }
-        return try await task.value
+        do {
+            return try await task.value
+        } catch is CancellationError where isInvalidated || task.isCancelled {
+            return Report()
+        }
     }
 
     static let systemicErrnos: Set<Int32> = [EACCES, EPERM, EROFS, ENOSPC, EDQUOT, EIO, ENXIO, ENODEV]
@@ -126,7 +135,7 @@ public actor TranscriptSyncEngine {
             throw VoiceError.io("Transcripts folder is not writable")
         }
         guard !isInvalidated, !Task.isCancelled else { return Report() }
-        try journal.activateSyncRoot(syncRoot)
+        if activateRootOnStart { try journal.activateSyncRoot(syncRoot) }
         let activeAccount = try journal.activeAccountKey()
         let context = (account: activeAccount, root: syncRoot)
         func stillValid() throws -> Bool {
@@ -142,6 +151,10 @@ public actor TranscriptSyncEngine {
             do {
                 page = try await api.sync(afterSeq: cursor, limit: pageSize, accountKey: activeAccount)
             } catch VoiceError.accountChanged {
+                return report
+            } catch is CancellationError {
+                return report
+            } catch let e as URLError where e.code == .cancelled && (isInvalidated || Task.isCancelled) {
                 return report
             }
             guard try stillValid() else { return report }

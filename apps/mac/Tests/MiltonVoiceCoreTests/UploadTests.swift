@@ -377,23 +377,121 @@ final class UploadTests: TempDirTestCase {
         XCTAssertEqual(try j.localAudioFiles(s.id).count, 2, "local audio stays intact for account A")
     }
 
-    /// Repeated SessionGone (404/499) backs off exponentially instead of looping every pass.
-    func testRepeatedSessionGoneBacksOff() async throws {
+    /// Switching accounts while an OAuth token refresh is in flight for finalize maps to
+    /// accountChanged, sends zero requests under B, and resets finalize_attempted so A can
+    /// recover cleanly later.
+    func testAccountSwitchDuringFinalizeOAuthRefreshResetsFinalizeAttempted() async throws {
         let j = try RecoveryJournal(directory: tmp)
+        func jwt(_ sub: String) -> String {
+            let h = PKCE.base64url(json(["alg": "EdDSA"]))
+            let p = PKCE.base64url(json(["iss": "https://auth.test/api/auth", "sub": sub]))
+            return "\(h).\(p).sig"
+        }
+        let keyB = "mk_" + String(repeating: "e", count: 22) + "_" + String(repeating: "f", count: 43)
+        final class SwitchDuringRefresh: HTTPTransport, @unchecked Sendable {
+            weak var auth: AuthStore?
+            let keyB: String
+            let freshToken: String
+            init(keyB: String, freshToken: String) { self.keyB = keyB; self.freshToken = freshToken }
+            func send(_ request: URLRequest) async throws -> (Data, HTTPURLResponse) {
+                try await auth?.signIn(connectionKey: keyB)
+                return (json(["access_token": freshToken, "refresh_token": "rt-2", "expires_in": 3600]), http(request.url, 200))
+            }
+        }
+        let switcher = SwitchDuringRefresh(keyB: keyB, freshToken: jwt("user-a"))
+        let auth = AuthStore(keychain: InMemoryKeychainStore(),
+                             oauth: OAuthClient(config: FakeAuthServer.config, transport: switcher))
+        switcher.auth = auth
+        try await auth.signIn(tokens: OAuthTokens(
+            accessToken: jwt("user-a"), refreshToken: "rt-1",
+            expiresAt: Date().addingTimeInterval(-10), scope: "openid milton:read milton:write",
+            clientID: "client-1", tokenEndpoint: "https://auth.test/api/auth/oauth2/token"))
+        let fetchedA = await auth.activeAccountKey()
+        let accountA = try XCTUnwrap(fetchedA)
         let backend = FakeVoiceBackend()
-        backend.finalizeMode = .error(404, "not_found", [:])
-        let t0 = 1_700_000_000.0
-        let api = VoiceAPIClient(baseURL: URL(string: "https://voice.meetmilton.com")!, transport: backend, auth: StaticAuth())
-        let manager = UploadManager(journal: j, api: api, storage: backend, pause: { _ in }, now: { t0 })
+        let api = VoiceAPIClient(baseURL: URL(string: "https://voice.meetmilton.com")!, transport: backend, auth: auth)
+        let manager = UploadManager(journal: j, api: api, storage: backend, pause: { _ in })
         let s = try makeSealedRecording(j, seconds: 1)
-        try j.claimUnowned(accountKey: "key:a")
-        let outcome = await manager.process(s.id, expectedAccountKey: "key:a")
-        XCTAssertEqual(outcome, .preserved("reupload"))
+        try j.claimUnowned(accountKey: accountA)
+        try Packager.encode(j, s.id)
+        try j.setState(s.id, .uploaded)
+
+        let outcome = await manager.process(s.id, expectedAccountKey: accountA)
+        XCTAssertEqual(outcome, .preserved("account changed"))
+        XCTAssertEqual(backend.requestCount, 0, "no finalize call sent under account B")
         let rec = try XCTUnwrap(j.recording(s.id))
-        XCTAssertGreaterThanOrEqual(rec.attempts, 1)
-        XCTAssertGreaterThan(rec.nextAttemptAt ?? 0, t0)
-        // Not due yet at t0: processPending skips it instead of re-uploading immediately.
-        let skipped = await manager.processPending(accountKey: "key:a")
-        XCTAssertEqual(skipped, [:])
+        XCTAssertEqual(rec.state, .uploaded)
+        XCTAssertEqual(rec.finalizeAttempted, false, "finalize_attempted reset because finalize never left")
+        XCTAssertEqual(rec.attempts, 0, "account switch does not incur retry backoff")
+        XCTAssertEqual(try j.localAudioFiles(s.id).count, 2)
+    }
+
+    /// Repeated SessionGone (404/499), 409 recording_exists, and 409 upload_incomplete all back
+    /// off instead of looping every pass.
+    func testRepeatedSessionGoneBacksOff() async throws {
+        let t0 = 1_700_000_000.0
+        // 1) Finalize 404 SessionGone
+        let j1 = try RecoveryJournal(directory: tmp.appendingPathComponent("j1"))
+        let b1 = FakeVoiceBackend()
+        b1.finalizeMode = .error(404, "not_found", [:])
+        let m1 = UploadManager(journal: j1,
+                               api: VoiceAPIClient(baseURL: URL(string: "https://voice.meetmilton.com")!, transport: b1, auth: StaticAuth()),
+                               storage: b1, pause: { _ in }, now: { t0 })
+        let s1 = try makeSealedRecording(j1, seconds: 1)
+        try j1.claimUnowned(accountKey: "key:a")
+        let o1 = await m1.process(s1.id, expectedAccountKey: "key:a")
+        XCTAssertEqual(o1, .preserved("reupload"))
+        let r1 = try XCTUnwrap(j1.recording(s1.id))
+        XCTAssertGreaterThanOrEqual(r1.attempts, 1)
+        XCTAssertGreaterThan(r1.nextAttemptAt ?? 0, t0)
+        let p1 = await m1.processPending(accountKey: "key:a")
+        XCTAssertEqual(p1, [:])
+
+        // 2) Repeated chunk 499 SessionGone
+        let j2 = try RecoveryJournal(directory: tmp.appendingPathComponent("j2"))
+        let b2 = FakeVoiceBackend()
+        b2.chunkStatuses = [499, 499]
+        let m2 = UploadManager(journal: j2,
+                               api: VoiceAPIClient(baseURL: URL(string: "https://voice.meetmilton.com")!, transport: b2, auth: StaticAuth()),
+                               storage: b2, pause: { _ in }, now: { t0 })
+        let s2 = try makeSealedRecording(j2, seconds: 1)
+        try j2.claimUnowned(accountKey: "key:a")
+        let o2 = await m2.process(s2.id, expectedAccountKey: "key:a")
+        XCTAssertEqual(o2, .preserved("reupload"))
+        let r2 = try XCTUnwrap(j2.recording(s2.id))
+        XCTAssertGreaterThanOrEqual(r2.attempts, 1)
+        XCTAssertGreaterThan(r2.nextAttemptAt ?? 0, t0)
+
+        // 3) Repeated 409 recording_exists
+        let j3 = try RecoveryJournal(directory: tmp.appendingPathComponent("j3"))
+        let b3 = FakeVoiceBackend()
+        b3.createError = (409, "recording_exists")
+        let m3 = UploadManager(journal: j3,
+                               api: VoiceAPIClient(baseURL: URL(string: "https://voice.meetmilton.com")!, transport: b3, auth: StaticAuth()),
+                               storage: b3, pause: { _ in }, now: { t0 })
+        let s3 = try makeSealedRecording(j3, seconds: 1)
+        try j3.claimUnowned(accountKey: "key:a")
+        let o3 = await m3.process(s3.id, expectedAccountKey: "key:a")
+        XCTAssertEqual(o3, .preserved("reupload"))
+        let r3 = try XCTUnwrap(j3.recording(s3.id))
+        XCTAssertGreaterThanOrEqual(r3.attempts, 1)
+        XCTAssertGreaterThan(r3.nextAttemptAt ?? 0, t0)
+
+        // 4) Finalize 409 upload_incomplete
+        let j4 = try RecoveryJournal(directory: tmp.appendingPathComponent("j4"))
+        let b4 = FakeVoiceBackend()
+        b4.finalizeMode = .error(409, "upload_incomplete", [:])
+        let m4 = UploadManager(journal: j4,
+                               api: VoiceAPIClient(baseURL: URL(string: "https://voice.meetmilton.com")!, transport: b4, auth: StaticAuth()),
+                               storage: b4, pause: { _ in }, now: { t0 })
+        let s4 = try makeSealedRecording(j4, seconds: 1)
+        try j4.claimUnowned(accountKey: "key:a")
+        let o4 = await m4.process(s4.id, expectedAccountKey: "key:a")
+        XCTAssertEqual(o4, .preserved("upload_incomplete"))
+        let r4 = try XCTUnwrap(j4.recording(s4.id))
+        XCTAssertGreaterThanOrEqual(r4.attempts, 1)
+        XCTAssertGreaterThan(r4.nextAttemptAt ?? 0, t0)
+        let p4 = await m4.processPending(accountKey: "key:a")
+        XCTAssertEqual(p4, [:])
     }
 }

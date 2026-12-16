@@ -191,12 +191,16 @@ signed for distribution yet, and the voice API it calls is not deployed.
 ## Transcript sync
 
 - `GET /v1/sync` is paged from a saved cursor, which moves only past items applied. Calls
-  made while a sync runs join it, so pages never interleave. An item whose id is not a
-  lowercase UUID is skipped, and one no newer than what was applied for its recording is
-  stale and ignored. An item that fails holds the cursor just before it while the rest of
-  the page still applies; after five failed tries it is skipped.
-- The cursor and manifest belong to the transcripts folder: choosing another folder starts
-  the sync over, so every transcript is written into the new one.
+  made while a sync runs join it, so pages never interleave. Before fetching, the engine
+  verifies the transcripts folder is writable. An item whose id is not a lowercase UUID is
+  skipped, and one no newer than what was applied for its recording is stale and ignored.
+  A per-item error holds the cursor just before it while the rest of the page still applies;
+  after five failed tries it is skipped. A systemic storage error (unwritable folder,
+  read-only volume, out of space, or SQLite failure) stops the page immediately and never
+  skips items.
+- The cursor and manifest belong to the transcripts folder and active account: choosing
+  another folder or switching accounts invalidates and cancels any running sync, starts the
+  sync over, and prevents stale pages from updating the reset state.
 - Each recording has one file, `YYYY/MM/YYYY-MM-DD-HHmm-<first 8 of its id>.md` in the
   Mac's time zone when first written, so a retitle keeps it. Writes go to a temp file
   beside it and `rename()`.

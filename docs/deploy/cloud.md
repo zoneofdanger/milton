@@ -351,8 +351,8 @@ Live since 2026-12-16 ([voice](../voice.md); what serves now is in
   (`gcloud tasks list` shows none older than the API's release), remove
   `VOICE_WORKER_SECRET_PREVIOUS` from the worker. The secret is still sent only in
   that header.
-  `VOICE_KMS_KEY` is unset in v0 (Peter, 2026-12-16), so own-provider keys answer 503
-  `byok_unavailable`.
+  The voice services use no Cloud KMS key: own-provider keys were removed, and none was
+  ever stored.
 - **Edge:** serverless NEG and backend `milton-voice` (with the HSTS header), URL-map
   host rule `voice.meetmilton.com` in `milton-mcp` and its redirect in
   `milton-mcp-http`, certificate and DNS authorization `milton-voice`, cert-map entry

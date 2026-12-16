@@ -158,12 +158,8 @@ above its login's 30 s statement timeout (its pool sets the same 30 s).
 - `GET` and `PATCH /v1/settings`: the account (`account_id`, the Milton user id, `m_`
   and a UUID, the same whichever credential is used) and whether this credential may
   change recordings (`can_write`), then default retention, whether AIs may read
-  transcripts, the quota, and an own speech-to-text provider, which v0 refuses (422
-  `byok_provider_unsupported`): transcription always runs on Gemini.
-- `GET /v1/byok-keys` lists stored provider keys by provider, version, last 4
-  characters and date; `PUT /v1/byok-keys/{provider}` seals a new version with Cloud
-  KMS (`VOICE_KMS_KEY`; unset, 503 `byok_unavailable`), and `DELETE` revokes it. No
-  response holds a key or its ciphertext.
+  transcripts and the quota. Transcription always runs on Gemini: there is no own
+  provider key, setting or route.
 
 ## The worker
 
@@ -353,11 +349,10 @@ spend without bound.
 ## Checks
 
 - `server/test/voice-api.test.ts` runs the API and worker on PGlite through stand-ins for
-  Cloud Storage, Cloud Tasks, KMS and the models (`voice-fixtures.ts`, FLAC made with
+  Cloud Storage, Cloud Tasks and the models (`voice-fixtures.ts`, FLAC made with
   `encodeFlacVerbatim`): upload to summary, sync and its tombstone, a rename that
   reindexes, a corrupt FLAC and a file too large for its header's duration refused
-  (422) with its upload kept, `quota_paused`, write-only
-  provider keys, read keys refused writes, two accounts kept apart, each secret opening
+  (422) with its upload kept, `quota_paused`, read keys refused writes, two accounts kept apart, each secret opening
   only its own routes, the pre-erase fence and its operation check, bodies bounded before
   sign-in, create's refusals (no allowance, too many waiting, a changed retry), Gemini
   seconds counted per call and a deletion stopping the next, a mismatched track failing
@@ -397,8 +392,8 @@ spend without bound.
 ## The voice package
 
 `packages/voice` (`@milton/voice`) is source only, with no runtime dependencies; the
-voice API and worker import it. Its tests (`voice.test.ts`) use fictional people, fake fetches
-and a stand-in for Cloud KMS, so they make no network or paid call.
+voice API and worker import it. Its tests (`voice.test.ts`) use fictional people and fake
+fetches, so they make no network or paid call.
 
 - `types`: the enums the 0019 checks allow, and the limits, each beside its reason:
   - Quotas count recorded seconds, once per recording whatever its tracks: 5.0 hours
@@ -429,8 +424,7 @@ and a stand-in for Cloud KMS, so they make no network or paid call.
   so it is never copied (a 25-minute window is about 48 MB). Its test decodes a file
   another encoder (ffmpeg) made, to the samples that encoder decodes.
 - `stt/provider`: the `TranscriptionProvider` interface (one track in, timed diarized
-  utterances and billed audio seconds out) and a registry of providers by id, so a
-  person's own provider can be added beside the default without changing callers.
+  utterances and billed audio seconds out), which Gemini, the only provider, implements.
 - `stt/energy-gate`, on 16-bit PCM:
   - Speech is 300 ms or more of 30 ms frames above −40 dBFS; a track without it is
     never sent to a provider.
@@ -484,12 +478,6 @@ and a stand-in for Cloud KMS, so they make no network or paid call.
   `://` and the `.` of `www.` not already escaped gets a backslash, so speech can make no
   link, image, autolink or raw HTML in a file another app opens. A blocked or truncated
   reply is refused; a malformed or empty one is retried.
-- `crypto/byok`: a person's own provider key is sealed with a fresh 256-bit data key
-  (AES-256-GCM, 96-bit nonce) that Cloud KMS wraps; both layers bind the account,
-  provider and key version as additional authenticated data, so a row copied to
-  another account, provider or version does not open. Only the last 4 characters are
-  shown. The Cloud KMS adapter calls the REST `encrypt` and `decrypt` methods, each
-  stopped after 15 s.
 - `markdown`: the file a recording syncs to, `YYYY/MM/YYYY-MM-DD-HHmm-<id>.md` in the
   person's time zone, where `<id>` is the first 8 characters of the recording id, so a
   retitled recording keeps its file: YAML frontmatter, the title, the TL;DR and

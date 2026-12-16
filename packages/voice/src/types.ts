@@ -5,7 +5,6 @@
 export const RECORDING_STATUSES = [
   "uploading",
   "quota_paused",
-  "byok_key_error",
   "transcribing",
   "transcript_ready",
   "summarizing",
@@ -44,9 +43,6 @@ export type ChunkKind = (typeof CHUNK_KINDS)[number];
 
 export const TITLE_SOURCES = ["ai", "user"] as const;
 export type TitleSource = (typeof TITLE_SOURCES)[number];
-
-/** A provider id, as voice_byok_keys.provider and voice_stt_jobs.provider check it. */
-export const PROVIDER_ID_PATTERN = /^[a-z0-9_-]{2,32}$/;
 
 // Audio format the Mac app uploads (Core Audio FLAC): 16 kHz, mono, 16-bit.
 export const SAMPLE_RATE_HZ = 16_000;

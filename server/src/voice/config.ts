@@ -16,8 +16,6 @@ export interface VoiceApiConfig extends StoreBindings {
   workerUrl: string;
   workerSecret: string;
   invoker: string;
-  /** The Cloud KMS key that wraps provider keys; unset, keys cannot be added. */
-  kmsKey?: string;
 }
 
 export interface VoiceWorkerConfig extends StoreBindings {
@@ -47,8 +45,6 @@ const QUEUE =
   /^projects\/[a-z][a-z0-9-]{4,28}[a-z0-9]\/locations\/[a-z0-9-]+\/queues\/[A-Za-z0-9-]{1,100}$/;
 const ACCOUNT_EMAIL = /^[a-z0-9-]{6,30}@[a-z0-9-]+\.iam\.gserviceaccount\.com$/;
 const PROJECT = /^[a-z][a-z0-9-]{4,28}[a-z0-9]$/;
-const KMS_KEY =
-  /^projects\/[^/]+\/locations\/[^/]+\/keyRings\/[^/]+\/cryptoKeys\/[^/]+$/;
 
 function shared(env: NodeJS.ProcessEnv) {
   const secret = env.VOICE_WORKER_SECRET ?? "";
@@ -88,8 +84,7 @@ export function voiceApiConfig(env: NodeJS.ProcessEnv): VoiceApiConfig {
     !validUrl(env, origin) ||
     issuer.href.endsWith("/") ||
     resource.pathname !== "/mcp" ||
-    origin.href !== origin.origin + "/" ||
-    (env.VOICE_KMS_KEY !== undefined && !KMS_KEY.test(env.VOICE_KMS_KEY))
+    origin.href !== origin.origin + "/"
   )
     throw refuse();
   return {
@@ -97,7 +92,6 @@ export function voiceApiConfig(env: NodeJS.ProcessEnv): VoiceApiConfig {
     issuer: issuer.href,
     resource: resource.href,
     origin: origin.origin,
-    ...(env.VOICE_KMS_KEY ? { kmsKey: env.VOICE_KMS_KEY } : {}),
   };
 }
 

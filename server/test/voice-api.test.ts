@@ -1,6 +1,6 @@
 // The voice API and worker end to end on a local store: upload, finalize,
-// transcribe, summarize, sync, rename, delete, provider keys, and who may do
-// what. Cloud Storage, Cloud Tasks, KMS and the models are stand-ins
+// transcribe, summarize, sync, rename, delete, and who may do what. Cloud
+// Storage, Cloud Tasks and the models are stand-ins
 // (voice-fixtures.ts); fictional people and words only.
 import { sql } from "drizzle-orm";
 import { expect, spyOn, test } from "bun:test";
@@ -37,7 +37,6 @@ import {
 } from "@milton/voice/stt/provider";
 import {
   fakeGcs,
-  fakeKms,
   fakeProvider,
   fakeSummarizer,
   fakeTasks,
@@ -94,7 +93,7 @@ async function voiceFixture({
     tasks: tasks.queue,
     verify: fixture.verify,
   };
-  let api = createVoiceApi(config, deps);
+  const api = createVoiceApi(config, deps);
   const worker = createVoiceWorker(
     {
       storeDatabase: local.db,
@@ -190,9 +189,6 @@ async function voiceFixture({
     call,
     runTask,
     upload,
-    withKms() {
-      api = createVoiceApi(config, { ...deps, kms: fakeKms });
-    },
     fixture,
     config,
   };
@@ -661,6 +657,15 @@ test("a read key reads but cannot write, and one account never sees another's re
         })
       ).body.mcp_transcripts_enabled,
     ).toBe(false);
+    // Own-provider keys are gone: their routes and settings fields.
+    expect((await f.call(writer.key, "GET", "/v1/byok-keys")).status).toBe(404);
+    expect(
+      (
+        await f.call(writer.key, "PATCH", "/v1/settings", {
+          byok_stt_provider: "openai",
+        })
+      ).status,
+    ).toBe(400);
     // Turning AI access off blocks read-only tokens and keys on /v1/sync and
     // /v1/recordings/:id too; write connections (the Mac app) keep reading.
     expect(await f.call(readToken, "GET", "/v1/sync")).toMatchObject({
@@ -701,56 +706,6 @@ test("a read key reads but cannot write, and one account never sees another's re
     ).toBe(409);
     expect((await f.call(a.token, "GET", `/v1/recordings/${id}`)).status).toBe(
       200,
-    );
-  } finally {
-    await f.local.dispose();
-  }
-});
-
-test("provider keys are write-only and no provider other than Gemini transcribes yet", async () => {
-  const f = await voiceFixture();
-  try {
-    const { token } = await f.account("voice-byok");
-    const apiKey = "sk-fictional-provider-key-0123456789abcdef";
-    expect(
-      await f.call(token, "PUT", "/v1/byok-keys/openai", { api_key: apiKey }),
-    ).toMatchObject({ status: 503, body: { error: "byok_unavailable" } });
-    f.withKms();
-    const saved = await f.call(token, "PUT", "/v1/byok-keys/openai", {
-      api_key: apiKey,
-    });
-    expect(saved).toMatchObject({
-      status: 201,
-      body: { provider: "openai", key_version: 1, last4: "cdef" },
-    });
-    const listed = await f.call(token, "GET", "/v1/byok-keys");
-    expect(listed.body.keys).toEqual([
-      {
-        provider: "openai",
-        key_version: 1,
-        last4: "cdef",
-        created_at: expect.any(String),
-      },
-    ]);
-    expect(JSON.stringify([saved, listed])).not.toContain(apiKey.slice(0, 20));
-    const [stored] = await f.local.db.query<{ text: string }>(
-      sql`SELECT row_to_json(k)::text AS text FROM voice_byok_keys k`,
-    );
-    expect(stored!.text).not.toContain(apiKey.slice(0, 20));
-    expect(
-      await f.call(token, "PATCH", "/v1/settings", {
-        byok_stt_provider: "openai",
-      }),
-    ).toMatchObject({
-      status: 422,
-      body: { error: "byok_provider_unsupported" },
-    });
-    expect(await f.call(token, "DELETE", "/v1/byok-keys/openai")).toMatchObject(
-      { status: 200, body: { revoked: true } },
-    );
-    expect((await f.call(token, "GET", "/v1/byok-keys")).body.keys).toEqual([]);
-    expect((await f.call(token, "DELETE", "/v1/byok-keys/openai")).status).toBe(
-      404,
     );
   } finally {
     await f.local.dispose();

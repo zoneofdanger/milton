@@ -1,9 +1,8 @@
 // Stand-ins for the voice services' outside calls: Cloud Storage, Cloud
-// Tasks, Cloud KMS, the transcription provider and the summarizer. No network
-// call and no paid call; fictional people and words only.
+// Tasks, the transcription provider and the summarizer. No network call and
+// no paid call; fictional people and words only.
 import { randomUUID } from "node:crypto";
 import { encodeFlacVerbatim } from "@milton/voice/flac-codec";
-import type { KmsClient } from "@milton/voice/crypto/byok";
 import type {
   TranscribeTrackInput,
   TranscriptionProvider,
@@ -206,18 +205,3 @@ export function fakeSummarizer(make: (input: SummarizeInput) => Summary) {
     },
   };
 }
-
-/** A stand-in for Cloud KMS: XOR with a fixed byte, bound to its AAD. */
-export const fakeKms: KmsClient = {
-  async encrypt(plaintext, aad) {
-    return new Uint8Array([
-      ...aad.slice(0, 4),
-      ...plaintext.map((b) => b ^ 0x5a),
-    ]);
-  },
-  async decrypt(ciphertext, aad) {
-    if (ciphertext.slice(0, 4).some((b, i) => b !== aad[i]))
-      throw new Error("aad mismatch");
-    return ciphertext.slice(4).map((b) => b ^ 0x5a);
-  },
-};

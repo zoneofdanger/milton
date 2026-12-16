@@ -358,7 +358,6 @@ test("each voice service refuses to start on a missing or malformed setting", ()
     { MCP_RESOURCE: "https://mcp.fictional.example/" },
     { VOICE_ORIGIN: "https://voice.fictional.example/app" },
     { VOICE_ORIGIN: "http://voice.fictional.example" },
-    { VOICE_KMS_KEY: "a-key" },
   ])
     expect(refused(() => voiceApiConfig({ ...api, ...bad }))).toBe(
       "configuration",

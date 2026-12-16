@@ -26,7 +26,6 @@ import {
   type SpeakerRole,
   type TrackRole,
 } from "@milton/voice/types";
-import type { SealedKey } from "@milton/voice/crypto/byok";
 import type { StoreDatabase, StoreSession } from "../store/database";
 import { StoreError } from "../store/errors";
 import { accountUnavailable } from "../store/accounts";
@@ -207,8 +206,6 @@ const audioGone = () =>
 type AccountRow = {
   last_sync_seq: number;
   default_audio_retention: AudioRetention;
-  byok_stt_provider: string | null;
-  byok_stt_model: string | null;
   mcp_transcripts_enabled: boolean;
   voice_test_enabled: boolean;
   deleting: boolean;
@@ -233,7 +230,7 @@ export async function lockVoiceAccount(
   );
   const account = (
     await tx.query<AccountRow>(
-      sql`SELECT last_sync_seq,default_audio_retention,byok_stt_provider,byok_stt_model,mcp_transcripts_enabled,voice_test_enabled,deleting FROM voice_accounts WHERE user_id=${userId} FOR UPDATE`,
+      sql`SELECT last_sync_seq,default_audio_retention,mcp_transcripts_enabled,voice_test_enabled,deleting FROM voice_accounts WHERE user_id=${userId} FOR UPDATE`,
     )
   )[0];
   if (!account || account.deleting) throw accountUnavailable();
@@ -509,17 +506,9 @@ export type SyncItem =
       duration_ms: number | null;
       markdown?: string;
     };
-export type ByokKeyInfo = {
-  provider: string;
-  key_version: number;
-  last4: string;
-  created_at: string;
-};
 export type Settings = {
   default_audio_retention: AudioRetention;
   mcp_transcripts_enabled: boolean;
-  byok_stt_provider: string | null;
-  byok_stt_model: string | null;
   quota: Quota;
 };
 
@@ -1034,18 +1023,14 @@ export function voiceStore(db: StoreDatabase, userId: string) {
           test: boolean;
           default_audio_retention: AudioRetention | null;
           mcp_transcripts_enabled: boolean | null;
-          byok_stt_provider: string | null;
-          byok_stt_model: string | null;
           voice_test_enabled: boolean | null;
-        }>(sql`SELECT u.test_account AS test,a.default_audio_retention,a.mcp_transcripts_enabled,a.byok_stt_provider,a.byok_stt_model,a.voice_test_enabled
+        }>(sql`SELECT u.test_account AS test,a.default_audio_retention,a.mcp_transcripts_enabled,a.voice_test_enabled
           FROM users u LEFT JOIN voice_accounts a ON a.user_id=u.id WHERE u.id=${userId} AND u.status='active'`)
       )[0];
       if (!row) throw accountUnavailable();
       return {
         default_audio_retention: row.default_audio_retention ?? "keep",
         mcp_transcripts_enabled: row.mcp_transcripts_enabled ?? true,
-        byok_stt_provider: row.byok_stt_provider,
-        byok_stt_model: row.byok_stt_model,
         quota: await readQuota(
           db,
           userId,
@@ -1058,8 +1043,6 @@ export function voiceStore(db: StoreDatabase, userId: string) {
     async updateSettings(change: {
       default_audio_retention?: AudioRetention;
       mcp_transcripts_enabled?: boolean;
-      byok_stt_provider?: string | null;
-      byok_stt_model?: string | null;
     }) {
       await db.transaction(async (tx) => {
         await lockVoiceAccount(tx, userId);
@@ -1072,88 +1055,11 @@ export function voiceStore(db: StoreDatabase, userId: string) {
           sets.push(
             sql`mcp_transcripts_enabled=${change.mcp_transcripts_enabled}`,
           );
-        if (change.byok_stt_provider !== undefined)
-          sets.push(sql`byok_stt_provider=${change.byok_stt_provider}`);
-        if (change.byok_stt_model !== undefined)
-          sets.push(sql`byok_stt_model=${change.byok_stt_model}`);
         await tx.query(
           sql`UPDATE voice_accounts SET ${sql.join(sets, sql`,`)} WHERE user_id=${userId}`,
         );
       });
       return store.settings();
-    },
-
-    /** The account's active provider keys: never a key or its ciphertext. */
-    async byokKeys(): Promise<ByokKeyInfo[]> {
-      return (
-        await db.query<{
-          provider: string;
-          key_version: number;
-          last4: string;
-          created_at: Date | string;
-        }>(
-          sql`SELECT provider,key_version,last4,created_at FROM voice_byok_keys WHERE user_id=${userId} AND revoked_at IS NULL ORDER BY provider,key_version`,
-        )
-      ).map((k) => ({
-        provider: k.provider,
-        key_version: Number(k.key_version),
-        last4: k.last4,
-        created_at: new Date(k.created_at).toISOString(),
-      }));
-    },
-
-    /** Stores a new version of the provider's key, sealed by `seal` for that
-     * version, and revokes the older ones. Only its last 4 come back. */
-    async saveByokKey(
-      provider: string,
-      seal: (keyVersion: number) => Promise<SealedKey>,
-    ): Promise<ByokKeyInfo> {
-      const current = (
-        await db.query<{ v: number | null }>(
-          sql`SELECT max(key_version) AS v FROM voice_byok_keys WHERE user_id=${userId} AND provider=${provider}`,
-        )
-      )[0];
-      const version = Number(current?.v ?? 0) + 1;
-      // Sealed before the lock is taken: Cloud KMS is a network call.
-      const sealed = await seal(version);
-      return db.transaction(async (tx) => {
-        await lockVoiceAccount(tx, userId);
-        const row = (
-          await tx.query<{
-            created_at: Date | string;
-          }>(sql`INSERT INTO voice_byok_keys(user_id,provider,key_version,wrapped_dek,ciphertext,nonce,last4)
-            VALUES(${userId},${provider},${version},${Buffer.from(sealed.wrappedDek)},${Buffer.from(sealed.ciphertext)},${Buffer.from(sealed.nonce)},${sealed.last4})
-            ON CONFLICT DO NOTHING RETURNING created_at`)
-        )[0];
-        if (!row)
-          throw conflict(
-            "key_changed",
-            "The key changed meanwhile. Try again.",
-          );
-        await tx.query(
-          sql`UPDATE voice_byok_keys SET revoked_at=now() WHERE user_id=${userId} AND provider=${provider} AND key_version<${version} AND revoked_at IS NULL`,
-        );
-        return {
-          provider,
-          key_version: version,
-          last4: sealed.last4,
-          created_at: new Date(row.created_at).toISOString(),
-        };
-      });
-    },
-
-    /** Revokes every version of the provider's key; true when one was active. */
-    async revokeByokKey(provider: string) {
-      return db.transaction(async (tx) => {
-        await lockVoiceAccount(tx, userId);
-        const revoked = await tx.query(
-          sql`UPDATE voice_byok_keys SET revoked_at=now() WHERE user_id=${userId} AND provider=${provider} AND revoked_at IS NULL RETURNING key_version`,
-        );
-        await tx.query(
-          sql`UPDATE voice_accounts SET byok_stt_provider=NULL,byok_stt_model=NULL,updated_at=now() WHERE user_id=${userId} AND byok_stt_provider=${provider}`,
-        );
-        return revoked.length > 0;
-      });
     },
   };
   return store;

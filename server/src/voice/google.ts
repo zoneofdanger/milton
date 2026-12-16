@@ -1,6 +1,6 @@
 // Google credentials from the Cloud Run metadata server, for the voice
-// services' calls to Cloud Storage, Cloud Tasks, Cloud KMS, Vertex AI and the
-// voice worker. Nothing here reads a key file: the service's own account signs
+// services' calls to Cloud Storage, Cloud Tasks, Vertex AI and the voice
+// worker. Nothing here reads a key file: the service's own account signs
 // in through the metadata server, as apps/auth/src/admission.ts does.
 export type Fetch = (input: string, init: RequestInit) => Promise<Response>;
 

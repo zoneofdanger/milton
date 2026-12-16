@@ -1,8 +1,8 @@
 // Milton Voice on real PostgreSQL 18 logins: the voice API and worker as
 // milton_voice_runtime, the transcript tools as milton_mcp_runtime, native's
 // real tokens and connection keys, two accounts kept apart, and account
-// deletion's storage purge around the erase. Cloud Storage, Cloud Tasks, KMS
-// and the models are in-process stand-ins (server/test/voice-fixtures.ts); no
+// deletion's storage purge around the erase. Cloud Storage, Cloud Tasks and
+// the models are in-process stand-ins (server/test/voice-fixtures.ts); no
 // request leaves the machine. Fictional people and words only.
 import assert from "node:assert/strict";
 import { randomUUID } from "node:crypto";
@@ -19,7 +19,6 @@ import { WORKER_SECRET_HEADER } from "../../src/voice/tasks";
 import { createVoiceWorker } from "../../src/voice/worker";
 import {
   fakeGcs,
-  fakeKms,
   fakeProvider,
   fakeSummarizer,
   fakeTasks,
@@ -62,7 +61,6 @@ function voiceServices(ctx: ServerIntegrationContext) {
   const api = createVoiceApi(config, {
     gcs: gcs.client,
     tasks: tasks.queue,
-    kms: fakeKms,
     verify: createAccessTokenVerifier(config, async (input, init) =>
       ctx.native.handler(new Request(input, init)),
     ),
@@ -227,18 +225,6 @@ export const voiceStages: readonly IntegrationStage<ServerIntegrationContext>[] 
             })
           ).status,
           200,
-        );
-        const keyed = await voice.call(
-          writeKey,
-          "PUT",
-          "/v1/byok-keys/openai",
-          { api_key: "sk-fictional-voice-integration-0000" },
-        );
-        assert.equal(keyed.status, 201);
-        assert.equal(
-          JSON.stringify(keyed.body).includes("sk-fictional"),
-          false,
-          "a stored key is never answered",
         );
 
         // The transcript tools on the MCP login, both connections.
@@ -429,15 +415,6 @@ export const voiceStages: readonly IntegrationStage<ServerIntegrationContext>[] 
           "SELECT id FROM voice_recordings",
           "the app reads no recording",
         );
-        assert.equal(
-          (
-            await owner.query<{ n: number }>(
-              "SELECT count(*)::int n FROM voice_byok_keys WHERE user_id=$1",
-              [userId],
-            )
-          ).rows[0]!.n,
-          1,
-        );
         // Voice's own refusals, as the voice login.
         const voiceLogin = new pg.Pool({
           host: "127.0.0.1",
@@ -474,9 +451,6 @@ export const voiceStages: readonly IntegrationStage<ServerIntegrationContext>[] 
         }
         await owner.query("DELETE FROM users WHERE id=$1", [otherUser]);
         await owner.query("DELETE FROM voice_recordings WHERE user_id=$1", [
-          userId,
-        ]);
-        await owner.query("DELETE FROM voice_byok_keys WHERE user_id=$1", [
           userId,
         ]);
         await owner.query(

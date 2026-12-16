@@ -1,19 +1,5 @@
 import { describe, expect, test } from "bun:test";
-import {
-  createCipheriv,
-  createDecipheriv,
-  createHash,
-  randomBytes,
-} from "node:crypto";
-import {
-  ByokError,
-  bindingAad,
-  createCloudKmsClient,
-  maskLast4,
-  openKey,
-  sealKey,
-  type KmsClient,
-} from "./src/crypto/byok.ts";
+import { createHash } from "node:crypto";
 import { FlacError, parseFlac } from "./src/flac.ts";
 import { decodeFlac, encodeFlacVerbatim } from "./src/flac-codec.ts";
 import {
@@ -41,7 +27,6 @@ import {
 } from "./src/stt/gemini-transcribe.ts";
 import {
   TranscriptionError,
-  TranscriptionProviderRegistry,
   type TranscribedUtterance,
   type TranscriptionProvider,
 } from "./src/stt/provider.ts";
@@ -718,36 +703,6 @@ describe("gemini-3.5-transcribe", () => {
   });
 });
 
-describe("provider registry", () => {
-  const fake = (id: string): TranscriptionProvider => ({
-    id,
-    transcribeTrack: async () => ({
-      provider: id,
-      model: "fictional",
-      utterances: [],
-      audioSeconds: 0,
-    }),
-  });
-  test("resolves ready providers and builds key-based ones; refuses unknown, duplicate or malformed ids", () => {
-    const registry = new TranscriptionProviderRegistry()
-      .register(fake("gemini"))
-      .registerFactory("deepgram", () => fake("deepgram"));
-    expect(registry.ids()).toEqual(["deepgram", "gemini"]);
-    expect(registry.resolve("gemini").id).toBe("gemini");
-    expect(
-      registry.resolve("deepgram", { apiKey: "fictional-key-123" }).id,
-    ).toBe("deepgram");
-    expect(() => registry.resolve("deepgram")).toThrow(TranscriptionError);
-    expect(() => registry.resolve("speechmatics")).toThrow(TranscriptionError);
-    expect(() => registry.register(fake("gemini"))).toThrow(
-      /already registered/,
-    );
-    expect(() => registry.register(fake("Bad Id"))).toThrow(
-      /invalid provider id/,
-    );
-  });
-});
-
 describe("gemini-4-hydrogen summaries", () => {
   const speakers = [
     { id: "a1", label: "Speaker 1", role: "self" as const },
@@ -896,119 +851,6 @@ describe("gemini-4-hydrogen summaries", () => {
       responseMimeType: "application/json",
       thinkingConfig: { thinkingLevel: "LOW" },
     });
-  });
-});
-
-describe("BYOK envelope encryption", () => {
-  // A stand-in for Cloud KMS: AES-256-GCM under one key-encryption key,
-  // binding the same additional authenticated data.
-  const kek = randomBytes(32);
-  const kms: KmsClient = {
-    async encrypt(plaintext, aad) {
-      const iv = randomBytes(12);
-      const c = createCipheriv("aes-256-gcm", kek, iv).setAAD(aad);
-      return Buffer.concat([
-        iv,
-        c.update(plaintext),
-        c.final(),
-        c.getAuthTag(),
-      ]);
-    },
-    async decrypt(ciphertext, aad) {
-      const d = createDecipheriv(
-        "aes-256-gcm",
-        kek,
-        ciphertext.subarray(0, 12),
-      );
-      d.setAAD(aad).setAuthTag(ciphertext.subarray(-16));
-      return Buffer.concat([d.update(ciphertext.subarray(12, -16)), d.final()]);
-    },
-  };
-  const alder = { userId: "m_alder", provider: "deepgram", keyVersion: 1 };
-  const key = "fictional_dg_key_0123456789abcd";
-
-  test("seals with a fresh data key and nonce, and opens only under the same binding", async () => {
-    const sealed = await sealKey(kms, alder, key);
-    expect(sealed.last4).toBe("abcd");
-    expect(sealed.nonce.length).toBe(12);
-    expect(Buffer.from(sealed.ciphertext).includes(Buffer.from(key))).toBe(
-      false,
-    );
-    expect(await openKey(kms, alder, sealed)).toBe(key);
-    const again = await sealKey(kms, alder, key);
-    expect(Buffer.from(again.nonce).equals(Buffer.from(sealed.nonce))).toBe(
-      false,
-    );
-    // Another account, provider or version: the row does not open.
-    for (const other of [
-      { ...alder, userId: "m_birch" },
-      { ...alder, provider: "openai" },
-      { ...alder, keyVersion: 2 },
-    ])
-      await expect(openKey(kms, other, sealed)).rejects.toMatchObject({
-        code: "open_failed",
-      });
-    // A tampered ciphertext or nonce does not open either.
-    const flipped = Buffer.from(sealed.ciphertext);
-    flipped[0]! ^= 1;
-    await expect(
-      openKey(kms, alder, { ...sealed, ciphertext: flipped }),
-    ).rejects.toBeInstanceOf(ByokError);
-    const nonce = Buffer.from(sealed.nonce);
-    nonce[0]! ^= 1;
-    await expect(
-      openKey(kms, alder, { ...sealed, nonce }),
-    ).rejects.toBeInstanceOf(ByokError);
-  });
-
-  test("refuses short or unprintable keys and bad bindings; shows only the last 4", async () => {
-    expect(maskLast4(key)).toBe("abcd");
-    expect(() => maskLast4("short-key")).toThrow(ByokError);
-    expect(() => maskLast4("fictional key with spaces")).toThrow(ByokError);
-    expect(() => bindingAad({ ...alder, provider: "Deep Gram" })).toThrow(
-      ByokError,
-    );
-    expect(() => bindingAad({ ...alder, keyVersion: 0 })).toThrow(ByokError);
-    expect(new TextDecoder().decode(bindingAad(alder))).toBe(
-      "milton-voice-byok-v1\u0000m_alder\u0000deepgram\u00001",
-    );
-  });
-
-  test("the Cloud KMS adapter sends base64 plaintext and AAD to cryptoKeys encrypt and decrypt", async () => {
-    const calls: { url: string; body: Record<string, string> }[] = [];
-    const client = createCloudKmsClient({
-      keyName: "projects/p/locations/us-east4/keyRings/voice/cryptoKeys/byok",
-      accessToken: async () => "fictional-token",
-      fetch: (async (url: string, init: RequestInit) => {
-        const body = JSON.parse(init.body as string);
-        calls.push({ url, body });
-        return Response.json(
-          url.endsWith(":encrypt")
-            ? { ciphertext: "c2VhbGVk" }
-            : { plaintext: "b3Blbg==" },
-        );
-      }) as unknown as typeof fetch,
-    });
-    const aad = new Uint8Array([1, 2]);
-    expect(
-      Buffer.from(await client.encrypt(new Uint8Array([9]), aad)).toString(),
-    ).toBe("sealed");
-    expect(
-      Buffer.from(await client.decrypt(new Uint8Array([7]), aad)).toString(),
-    ).toBe("open");
-    expect(calls).toEqual([
-      {
-        url: "https://cloudkms.googleapis.com/v1/projects/p/locations/us-east4/keyRings/voice/cryptoKeys/byok:encrypt",
-        body: { plaintext: "CQ==", additionalAuthenticatedData: "AQI=" },
-      },
-      {
-        url: "https://cloudkms.googleapis.com/v1/projects/p/locations/us-east4/keyRings/voice/cryptoKeys/byok:decrypt",
-        body: { ciphertext: "Bw==", additionalAuthenticatedData: "AQI=" },
-      },
-    ]);
-    expect(() =>
-      createCloudKmsClient({ keyName: "byok", accessToken: async () => "" }),
-    ).toThrow(/invalid Cloud KMS key name/);
   });
 });
 

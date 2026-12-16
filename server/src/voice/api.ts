@@ -8,14 +8,12 @@ import { Hono, type Context } from "hono";
 import { hostHeaderValidationResponse } from "@modelcontextprotocol/server";
 import { z } from "zod";
 import { FlacError, parseFlac } from "@milton/voice/flac";
-import { ByokError, sealKey, type KmsClient } from "@milton/voice/crypto/byok";
 import {
   AUDIO_RETENTIONS,
   BITS_PER_SAMPLE,
   CAPTURE_MODES,
   MAX_RECORDING_MS,
   MAX_TRACK_BYTES,
-  PROVIDER_ID_PATTERN,
   SAMPLE_RATE_HZ,
   TRACK_ROLES,
   type TrackRole,
@@ -59,14 +57,8 @@ import {
 export interface VoiceApiDeps {
   gcs: GcsClient;
   tasks: TaskQueue;
-  /** Cloud KMS (encrypt only); unset, provider keys cannot be added. */
-  kms?: KmsClient;
   verify?: AccessTokenVerifier;
 }
-
-/** Providers a person's own speech-to-text key may be used with. None in v0:
- * transcription runs on Gemini; keys can be stored ahead of a provider. */
-export const BYOK_STT_PROVIDERS: readonly string[] = [];
 
 /** How much of an upload finalize reads to check its FLAC header. */
 export const HEADER_BYTES = 65_536;
@@ -144,14 +136,7 @@ const renameInput = z.strictObject({
 const settingsInput = z.strictObject({
   default_audio_retention: z.enum(AUDIO_RETENTIONS).optional(),
   mcp_transcripts_enabled: z.boolean().optional(),
-  byok_stt_provider: z
-    .string()
-    .regex(PROVIDER_ID_PATTERN)
-    .nullable()
-    .optional(),
-  byok_stt_model: line(128).nullable().optional(),
 });
-const keyInput = z.strictObject({ api_key: z.string().min(1).max(4096) });
 
 const reply = (body: unknown, status = 200, headers: HeadersInit = {}) =>
   Response.json(body, {
@@ -607,74 +592,10 @@ export function createVoiceApi(config: VoiceApiConfig, deps: VoiceApiDeps) {
     "/v1/settings",
     route("write", async (c, access) => {
       const change = await body(c.req.raw, settingsInput);
-      if (
-        change.byok_stt_provider &&
-        !BYOK_STT_PROVIDERS.includes(change.byok_stt_provider)
-      )
-        throw refusal(
-          "byok_provider_unsupported",
-          "Transcription with that provider is not available yet.",
-          422,
-        );
       return settingsReply(
         access,
         await storeFor(access).updateSettings(change),
       );
-    }),
-  );
-
-  app.get(
-    "/v1/byok-keys",
-    route("read", async (_c, access) =>
-      reply({ keys: await storeFor(access).byokKeys() }),
-    ),
-  );
-  const providerParam = (c: Context) => {
-    const provider = c.req.param("provider") ?? "";
-    if (!PROVIDER_ID_PATTERN.test(provider)) throw invalidInput();
-    return provider;
-  };
-  app.put(
-    "/v1/byok-keys/:provider",
-    route("write", async (c, access) => {
-      const provider = providerParam(c);
-      const { api_key } = await body(c.req.raw, keyInput);
-      const kms = deps.kms;
-      if (!kms)
-        throw refusal(
-          "byok_unavailable",
-          "Provider keys can't be stored yet.",
-          503,
-        );
-      try {
-        const saved = await storeFor(access).saveByokKey(
-          provider,
-          (keyVersion) =>
-            sealKey(
-              kms,
-              { userId: access.userId, provider, keyVersion },
-              api_key,
-            ),
-        );
-        return reply(saved, 201);
-      } catch (error) {
-        if (error instanceof ByokError && error.code === "invalid_key")
-          throw refusal(
-            "invalid_key",
-            "That doesn't look like a provider key.",
-            422,
-          );
-        throw error;
-      }
-    }),
-  );
-  app.delete(
-    "/v1/byok-keys/:provider",
-    route("write", async (c, access) => {
-      const provider = providerParam(c);
-      const revoked = await storeFor(access).revokeByokKey(provider);
-      if (!revoked) throw refusal("not_found", "No such key.", 404);
-      return reply({ provider, revoked: true });
     }),
   );
 

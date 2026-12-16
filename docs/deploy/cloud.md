@@ -313,8 +313,8 @@ Live since 2026-12-16 ([voice](../voice.md); what serves now is in
   checks the token or key itself. 512 MiB, 1 CPU, concurrency 40, 60 s, 0 to 3 instances.
 - **`milton-voice-worker`** (`node server/dist/voice-worker.js`, as
   `milton-voice-worker@`) is private, with concurrency 1, 4 GiB of memory, 2 CPUs and a
-  900 s request timeout: one 4-hour track's samples and four transcription windows fit
-  in one instance ([voice](../voice.md#the-worker)). Its ingress is `all`, because Cloud
+  900 s request timeout: a 4-hour call's two tracks of samples and four transcription
+  windows fit in one instance ([voice](../voice.md#the-worker)). Its ingress is `all`, because Cloud
   Tasks, Cloud Scheduler and the other services call its `run.app` address; only
   `milton-voice-tasks@` (tasks and the reap job), `milton-app@` and `milton-admit@`
   (deletion's purge) hold `roles/run.invoker`.

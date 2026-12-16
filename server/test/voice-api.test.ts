@@ -55,7 +55,9 @@ const words = {
   ],
 };
 
-async function voiceFixture() {
+async function voiceFixture({
+  windowConcurrency,
+}: { windowConcurrency?: number } = {}) {
   const local = await localStore();
   await appSchema(local.pg);
   const fixture = await tokenFixture(local.pg);
@@ -102,6 +104,7 @@ async function voiceFixture() {
       tasks: tasks.queue,
       provider: provider.provider,
       summarizer: summarizer.summarizer,
+      ...(windowConcurrency ? { windowConcurrency } : {}),
     },
   );
   const account = async (subject: string) => {
@@ -893,7 +896,9 @@ test("bodies are bounded before sign-in; create refuses no allowance, too many w
 });
 
 test("each Gemini call counts as it returns, a deletion stops the next one, and a refused file fails at once", async () => {
-  const f = await voiceFixture();
+  // One window at a time, so "the next call" is one not yet started: with
+  // more, both tracks' windows start together.
+  const f = await voiceFixture({ windowConcurrency: 1 });
   const printed = spyOn(console, "log").mockImplementation(() => {});
   const failedLines = () =>
     printed.mock.calls

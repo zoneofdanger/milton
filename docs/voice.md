@@ -169,8 +169,9 @@ it (`VOICE_WORKER_SECRET_PREVIOUS`, optional, never the purge secret;
 32 to 512 characters, never equal to the worker secret) as its bearer, so neither
 caller can act as the other. Its request timeout is 900 s, the longest a task delivery
 waits; each stage stops itself at 840 s. It runs one request per instance with 4 GiB of
-memory ([cloud](deploy/cloud.md#voice-services)): a 4-hour track's samples
-(about 460 MB) and four windows in flight.
+memory ([cloud](deploy/cloud.md#voice-services)): a 4-hour call's two tracks of samples
+(about 460 MB each), one track's file beside them while it decodes, and four windows in
+flight (about 96 MB each), about 1.4 GB at the peak by arithmetic, not measured.
 
 - `POST /internal/voice/tasks/transcribe` and `…/summarize` take
   `{user_id, recording_id, stage_version}` (task names `<recording>-<stage>-<version>`,
@@ -181,11 +182,15 @@ memory ([cloud](deploy/cloud.md#voice-services)): a 4-hour track's samples
   that does not parse answers 200 (it never would on a retry) and prints one fixed line,
   `{"severity":"ERROR","message":"voice_task_invalid","stage":…}`, never its payload.
 - Transcribe reads each track and checks it is the file finalize recorded (its size
-  and STREAMINFO duration) before decoding, dropping the file before the windows are
-  cut so its bytes and samples are never both held. It skips a track without speech,
+  and STREAMINFO duration) before decoding, letting the file go once decoded and before
+  the next track is read, so a file is held beside samples only while it decodes. It
+  skips a track without speech,
   sends a track of at most 25 minutes whole (as its `gs://` object) and a longer one as
-  verbatim FLAC windows under `stt-raw/` (deleted once sent), four windows at once so a
-  4-hour dual-track call finishes well inside 840 s, and stitches each track's speakers.
+  verbatim FLAC windows under `stt-raw/` (deleted once sent). Both tracks' windows go
+  through one pool, four at a time (`WINDOW_CONCURRENCY`): a 4-hour dual-track call is
+  20 to 40 windows, 5 to 10 rounds of provider calls; whether that fits in 840 s has not
+  been measured, as no call that long has been run. Then it stitches each track's
+  speakers.
   Once every track is stitched it splits their utterances into turns, then tags mic
   bleed on each turn (`stt/energy-gate`), orders all turns by start time, and publishes
   speakers, segments and chunks in one transaction. Before every track

@@ -48,6 +48,8 @@ export interface VoiceWorkerDeps {
     model: string;
     summarize(input: SummarizeInput): Promise<Summary>;
   };
+  /** Windows transcribed at once; WINDOW_CONCURRENCY unless set. */
+  windowConcurrency?: number;
 }
 export type VoiceWorkerSecrets = {
   workerSecret: string;
@@ -272,6 +274,9 @@ export function createVoiceWorker(
           verifyActive: () => store.leaseActive(lease),
           onProviderUsage: (seconds) =>
             store.recordProviderUsage(lease, seconds),
+          ...(deps.windowConcurrency
+            ? { concurrency: deps.windowConcurrency }
+            : {}),
         },
         {
           userId: lease.userId,

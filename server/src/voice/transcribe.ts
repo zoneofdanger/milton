@@ -1,9 +1,9 @@
 // One recording's transcription (docs/voice.md): each track is checked against
 // what finalize recorded, decoded, gated for speech (a silent track is never
-// sent), cut into windows of at most 25 minutes, transcribed a few windows at
-// a time, and its speakers stitched across windows. Then every track's
-// utterances are split into turns at word-time silences (where another track
-// spoke, or a long pause). The mic is always the person who recorded; on a
+// sent) and cut into windows of at most 25 minutes; both tracks' windows are
+// transcribed a few at a time in one pool, and each track's speakers stitched
+// across its windows. Then every track's utterances are split into turns at
+// word-time silences (where another track spoke, or a long pause). The mic is always the person who recorded; on a
 // dual-track call, mic turns the system track overlapped are tagged as bleed.
 import { FlacError, parseFlac } from "@milton/voice/flac";
 import { decodeFlac, encodeFlacVerbatim } from "@milton/voice/flac-codec";
@@ -14,18 +14,29 @@ import {
   splitTurns,
   stitchSpeakers,
   tagBleed,
+  type TranscribeWindow,
 } from "@milton/voice/stt/energy-gate";
 import type {
   TranscribedUtterance,
   TranscriptionProvider,
 } from "@milton/voice/stt/provider";
-import { SAMPLE_RATE_HZ, type CaptureMode } from "@milton/voice/types";
+import {
+  SAMPLE_RATE_HZ,
+  type CaptureMode,
+  type TimeRange,
+} from "@milton/voice/types";
 import { sttRawObject, type GcsClient } from "./gcs";
 import type { AudioTrack, TranscriptResult } from "./store";
 
 const SAMPLES_PER_MS = SAMPLE_RATE_HZ / 1000;
-/** Windows transcribed at once: a 4-hour dual-track call (20 windows) then
- * needs 5 rounds of provider calls, well inside the stage's 840 s. */
+/** Windows transcribed at once, both tracks' windows in one pool. A 4-hour
+ * track is about 10 windows when its cuts fall near the 25-minute bound, and
+ * up to about 20 when every cut comes at the first pause past half a window,
+ * so a 4-hour dual-track call is 20 to 40 windows: 5 to 10 rounds of provider
+ * calls. Whether that finishes inside the stage's 840 s has not been
+ * measured: no call that long has been run. Four keeps memory bounded (each
+ * window in flight holds about 96 MB, below) and Vertex AI's per-minute
+ * request rate low. */
 export const WINDOW_CONCURRENCY = 4;
 
 /** The stage's lease stopped holding (the recording was deleted, the account
@@ -67,22 +78,36 @@ export async function transcribeRecording(
     if (deps.verifyActive && !(await deps.verifyActive()))
       throw new LeaseLostError();
   };
-  // The system track first: its bleed tags are kept, its samples dropped,
-  // before the mic is decoded, so at most one track's samples are held.
+  // Each track is read, checked and decoded in turn, the system track first
+  // (its bleed tags come from its samples), and then every window of both
+  // tracks goes through one pool. Memory, against the worker's 4 GiB: a
+  // 4-hour track is 230.4 million 16-bit samples, about 460 MB, and both
+  // tracks' samples are held while the pool runs (about 920 MB). A track's
+  // file (at most about 484 MB) is held beside its samples only while it
+  // decodes, and its read may hold the bytes twice for a moment as the body
+  // is joined; so the peak is reading and decoding the second track beside
+  // the first's samples, about 1.4 GB. Each window in flight holds its
+  // verbatim FLAC (25 minutes, about 48 MB) and the copy its upload sends,
+  // about 96 MB, so four add about 400 MB to the 920. Arithmetic from the
+  // formats, not a measurement.
   const order = [...recording.tracks].sort((a, b) =>
     a.role === b.role ? 0 : a.role === "system" ? -1 : 1,
   );
   let bleedTags: boolean[] | undefined;
-  const heardByTrack: {
+  const planned: {
     role: AudioTrack["role"];
-    utterances: TranscribedUtterance[];
+    object: string;
+    pcm: Int16Array;
+    durationMs: number;
+    regions: TimeRange[];
+    windows: TranscribeWindow[];
+    seconds: number;
   }[] = [];
   for (const track of order) {
     // A recording deleted meanwhile has no audio left to read.
     await ensureActive();
-    // The bytes finalize verified, or nothing: checked before decoding, and
-    // the FLAC released before the windows are cut, so the file and its
-    // samples are never both held.
+    // The bytes finalize verified, or nothing: checked before decoding. The
+    // file is let go once decoded, before the next track is read.
     let flac: Uint8Array | undefined = await deps.gcs.read(track.object, {
       signal: deps.signal,
     });
@@ -95,70 +120,88 @@ export async function transcribeRecording(
     if (track.role === "system" && recording.captureMode === "dual_track")
       bleedTags = overlapTags(pcm);
     const gate = detectSpeech(pcm);
+    // A silent track is never sent; its samples are let go here.
     if (!gate.hasSpeech) continue;
-    const windows = planWindows(durationMs, gate.regions);
-    let trackSeconds = 0;
-    const one = async (
-      n: number,
-      signal: AbortSignal,
-    ): Promise<TranscribedUtterance[]> => {
-      const w = windows[n]!;
-      if (!w.hasSpeech) return [];
-      // A whole track in one window is sent as uploaded; a window of a
-      // longer one is written as its own file for the provider to read.
-      const whole = w.startMs === 0 && w.endMs >= durationMs;
-      const object = whole
-        ? track.object
-        : sttRawObject(recording.userId, recording.recordingId, track.role, n);
-      try {
-        if (!whole) {
-          await ensureActive();
-          await deps.gcs.write(
-            object,
-            encodeFlacVerbatim(
-              pcm.subarray(
-                w.startMs * SAMPLES_PER_MS,
-                w.endMs * SAMPLES_PER_MS,
-              ),
-            ),
-            { signal },
-          );
-        }
+    planned.push({
+      role: track.role,
+      object: track.object,
+      pcm,
+      durationMs,
+      regions: gate.regions,
+      windows: planWindows(durationMs, gate.regions),
+      seconds: 0,
+    });
+  }
+  const jobs = planned.flatMap((p, t) =>
+    p.windows.flatMap((w, n) => (w.hasSpeech ? [{ t, n }] : [])),
+  );
+  const one = async (
+    j: number,
+    signal: AbortSignal,
+  ): Promise<TranscribedUtterance[]> => {
+    const { t, n } = jobs[j]!;
+    const track = planned[t]!;
+    const w = track.windows[n]!;
+    // A whole track in one window is sent as uploaded; a window of a
+    // longer one is written as its own file for the provider to read.
+    const whole = w.startMs === 0 && w.endMs >= track.durationMs;
+    const object = whole
+      ? track.object
+      : sttRawObject(recording.userId, recording.recordingId, track.role, n);
+    try {
+      if (!whole) {
         await ensureActive();
-        const transcript = await deps.provider.transcribeTrack({
-          audio: { kind: "gcs", uri: deps.gcs.uri(object) },
-          mimeType: "audio/flac",
-          trackRole: track.role,
-          durationMs: w.endMs - w.startMs,
-          offsetMs: w.startMs,
-          speechRegions: gate.regions,
-          signal,
-        });
-        trackSeconds += transcript.audioSeconds;
-        await deps.onProviderUsage?.(transcript.audioSeconds);
-        return transcript.utterances;
-      } finally {
-        if (!whole) await deps.gcs.deleteObject(object).catch(() => {});
+        await deps.gcs.write(
+          object,
+          encodeFlacVerbatim(
+            track.pcm.subarray(
+              w.startMs * SAMPLES_PER_MS,
+              w.endMs * SAMPLES_PER_MS,
+            ),
+          ),
+          { signal },
+        );
       }
-    };
-    const heard = await inPool(
-      windows.length,
-      deps.concurrency ?? WINDOW_CONCURRENCY,
-      one,
-      deps.signal,
-    );
-    result.gemini_seconds += trackSeconds;
-    result.billed_seconds = Math.max(result.billed_seconds, trackSeconds);
-    heardByTrack.push({
+      await ensureActive();
+      const transcript = await deps.provider.transcribeTrack({
+        audio: { kind: "gcs", uri: deps.gcs.uri(object) },
+        mimeType: "audio/flac",
+        trackRole: track.role,
+        durationMs: w.endMs - w.startMs,
+        offsetMs: w.startMs,
+        speechRegions: track.regions,
+        signal,
+      });
+      track.seconds += transcript.audioSeconds;
+      await deps.onProviderUsage?.(transcript.audioSeconds);
+      return transcript.utterances;
+    } finally {
+      if (!whole) await deps.gcs.deleteObject(object).catch(() => {});
+    }
+  };
+  const heard = await inPool(
+    jobs.length,
+    deps.concurrency ?? WINDOW_CONCURRENCY,
+    one,
+    deps.signal,
+  );
+  const byWindow = planned.map((p) =>
+    p.windows.map((): TranscribedUtterance[] => []),
+  );
+  jobs.forEach(({ t, n }, j) => (byWindow[t]![n] = heard[j]!));
+  const heardByTrack = planned.map((track, t) => {
+    result.gemini_seconds += track.seconds;
+    result.billed_seconds = Math.max(result.billed_seconds, track.seconds);
+    return {
       role: track.role,
       utterances: stitchSpeakers(
-        heard.map((utterances, n) => ({
-          window: windows[n]!,
+        byWindow[t]!.map((utterances, n) => ({
+          window: track.windows[n]!,
           utterances,
         })),
       ).filter((u) => u.text.trim()),
-    });
-  }
+    };
+  });
   // Turns are split once every track is stitched, since a split on one track
   // depends on when the others spoke. Bleed is tagged after, on each piece:
   // tagging asks whether half a range lies under system audio, and a 52 s

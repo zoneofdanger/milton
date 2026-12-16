@@ -96,8 +96,9 @@ are in [server/README.md](../server/README.md).
   production) or `VOICE_WORKER_SECRET` (32 to 512 characters); the API also needs
   `AUTH_ISSUER` and `VOICE_ORIGIN` (also its token audience), and the worker
   `VOICE_VERTEX_PROJECT` and `VOICE_PURGE_SECRET` (32 to 512 characters, not the worker
-  secret); the worker's optional `VOICE_WORKER_SECRET_PREVIOUS`, set only during a
-  rotation ([cloud](deploy/cloud.md)), is held to the same rules. Both reach Google APIs
+  secret); the worker's optional `VOICE_WORKER_SECRET_PREVIOUS` and
+  `VOICE_PURGE_SECRET_PREVIOUS`, set only during a rotation ([cloud](deploy/cloud.md)),
+  are held to the same rules: no purge secret equals a worker secret. Both reach Google APIs
   with the metadata server's token.
 - Startup decrypts a dotenvx payload file (`MILTON_ENCRYPTED_ENV_FILE`, or
   `AUTH_ENCRYPTED_ENV_FILE` on auth) through the shared `@milton/runtime` package with a

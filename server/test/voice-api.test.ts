@@ -846,7 +846,8 @@ test("the worker admits only its secret and ends malformed tasks", async () => {
         storeDatabase: f.local.db,
         workerSecret: "fictional-rotated-worker-secret-abcdefghij",
         previousWorkerSecret: WORKER_SECRET,
-        purgeSecret: PURGE_SECRET,
+        purgeSecret: "fictional-rotated-purge-secret-abcdefghijk",
+        previousPurgeSecret: PURGE_SECRET,
       },
       {
         gcs: f.gcs.client,
@@ -875,6 +876,27 @@ test("the worker admits only its secret and ends malformed tasks", async () => {
         ].map(stage),
       ),
     ).toEqual([200, 200, 401, 401]);
+    // So does a purge, with its own two (400: admitted, then refused for
+    // its empty body); a worker secret opens no purge.
+    const purgeStatus = async (secret: string) =>
+      (
+        await rotated(
+          new Request("http://worker.example/internal/voice/purge-user", {
+            method: "POST",
+            headers: { Authorization: `Bearer ${secret}` },
+            body: "{}",
+          }),
+        )
+      ).status;
+    expect(
+      await Promise.all(
+        [
+          "fictional-rotated-purge-secret-abcdefghijk",
+          PURGE_SECRET,
+          WORKER_SECRET,
+        ].map(purgeStatus),
+      ),
+    ).toEqual([400, 400, 401]);
   } finally {
     printed.mockRestore();
     await f.local.dispose();

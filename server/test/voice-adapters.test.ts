@@ -377,6 +377,8 @@ test("each voice service refuses to start on a missing or malformed setting", ()
     { VOICE_PURGE_SECRET: "w".repeat(40) },
     { VOICE_WORKER_SECRET_PREVIOUS: "short" },
     { VOICE_WORKER_SECRET_PREVIOUS: "p".repeat(40) },
+    { VOICE_PURGE_SECRET_PREVIOUS: "short" },
+    { VOICE_PURGE_SECRET_PREVIOUS: "w".repeat(40) },
     { VOICE_VERTEX_PROJECT: "Fictional" },
   ])
     expect(refused(() => voiceWorkerConfig({ ...worker, ...bad }))).toBe(

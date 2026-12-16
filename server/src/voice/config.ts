@@ -31,6 +31,10 @@ export interface VoiceWorkerConfig extends StoreBindings {
    * rotation, still accepted from stages and the reaper so tasks queued
    * under it are not refused (docs/deploy/cloud.md). Never sent. */
   previousWorkerSecret?: string;
+  /** VOICE_PURGE_SECRET_PREVIOUS, optional: the purge secret before a
+   * rotation, still accepted until every caller sends the new one
+   * (docs/deploy/cloud.md). Never sent. */
+  previousPurgeSecret?: string;
   invoker: string;
   /** The GCP project whose Vertex AI the worker calls. */
   vertexProject: string;
@@ -106,21 +110,28 @@ export function voiceWorkerConfig(env: NodeJS.ProcessEnv): VoiceWorkerConfig {
   const base = shared(env);
   const purgeSecret = env.VOICE_PURGE_SECRET ?? "";
   const previous = env.VOICE_WORKER_SECRET_PREVIOUS;
+  const previousPurge = env.VOICE_PURGE_SECRET_PREVIOUS;
+  const given = (secrets: (string | undefined)[]) =>
+    secrets.filter((secret): secret is string => secret !== undefined);
+  const workerSecrets = given([base.workerSecret, previous]);
+  const purgeSecrets = given([purgeSecret, previousPurge]);
   if (
     !PROJECT.test(env.VOICE_VERTEX_PROJECT ?? "") ||
-    purgeSecret.length < 32 ||
-    purgeSecret.length > 512 ||
-    purgeSecret === base.workerSecret ||
-    (previous !== undefined &&
-      (previous.length < 32 ||
-        previous.length > 512 ||
-        previous === purgeSecret))
+    // The same bounds as the worker secret's (shared).
+    [...workerSecrets, ...purgeSecrets].some(
+      (secret) => secret.length < 32 || secret.length > 512,
+    ) ||
+    // Neither caller may act as the other, mid-rotation too.
+    purgeSecrets.some((secret) => workerSecrets.includes(secret))
   )
     throw refuse();
   return {
     ...base,
     purgeSecret,
     ...(previous !== undefined ? { previousWorkerSecret: previous } : {}),
+    ...(previousPurge !== undefined
+      ? { previousPurgeSecret: previousPurge }
+      : {}),
     vertexProject: env.VOICE_VERTEX_PROJECT!,
   };
 }

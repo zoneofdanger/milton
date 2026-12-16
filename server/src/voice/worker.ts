@@ -66,6 +66,9 @@ export type VoiceWorkerSecrets = {
   /** The worker secret before a rotation, still admitted for stages and the
    * reaper until the tasks queued under it are gone. */
   previousWorkerSecret?: string;
+  /** The purge secret before a rotation, still admitted for purges until
+   * every caller sends the new one. */
+  previousPurgeSecret?: string;
 };
 
 /** A stage's own deadline, from when it takes its lease. Cloud Run ends a
@@ -241,23 +244,29 @@ export function createVoiceWorker(
   deps: VoiceWorkerDeps,
 ) {
   const store = voiceWorkerStore(database(config));
-  const workerSecrets = [config.workerSecret, config.previousWorkerSecret]
-    .filter((secret): secret is string => secret !== undefined)
-    .map((secret) => Buffer.from(secret));
-  const purgeSecret = Buffer.from(config.purgeSecret);
-  /** Stages and the reaper: the worker secret only (or, during a rotation,
-   * the one before it). Both are compared, so the time taken does not say
-   * which matched. */
-  const workerAdmitted = (request: Request) => {
-    const presented =
-      request.headers.get(WORKER_SECRET_HEADER) ?? bearer(request);
-    return workerSecrets
-      .map((secret) => matches(presented, secret))
-      .some(Boolean);
-  };
-  /** Purges: the purge secret only, in Authorization. */
+  const secrets = (...given: (string | undefined)[]) =>
+    given
+      .filter((secret): secret is string => secret !== undefined)
+      .map((secret) => Buffer.from(secret));
+  const workerSecrets = secrets(
+    config.workerSecret,
+    config.previousWorkerSecret,
+  );
+  const purgeSecrets = secrets(config.purgeSecret, config.previousPurgeSecret);
+  /** Whether the presented secret is one of these (the current one or,
+   * during a rotation, the one before it). Each is compared, so the time
+   * taken does not say which matched. */
+  const admits = (presented: string | null, accepted: Buffer[]) =>
+    accepted.map((secret) => matches(presented, secret)).some(Boolean);
+  /** Stages and the reaper: the worker secret only. */
+  const workerAdmitted = (request: Request) =>
+    admits(
+      request.headers.get(WORKER_SECRET_HEADER) ?? bearer(request),
+      workerSecrets,
+    );
+  /** Purges: the purge secret, only in Authorization. */
   const purgeAdmitted = (request: Request) =>
-    matches(bearer(request), purgeSecret);
+    admits(bearer(request), purgeSecrets);
   const read = async <T>(request: Request, schema: z.ZodType<T>) => {
     const bounded = await boundRequest(request, 4096);
     if (bounded instanceof Response) return undefined;

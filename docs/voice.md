@@ -200,9 +200,10 @@ secret (`VOICE_WORKER_SECRET`): Cloud Tasks puts its own OIDC token in
 `Authorization`, so tasks and the Cloud Scheduler reap job carry it in
 `X-Voice-Worker-Secret`; during a rotation the worker also admits the secret before
 it (`VOICE_WORKER_SECRET_PREVIOUS`, optional, never the purge secret;
-[cloud](deploy/cloud.md#voice-services)). The purge takes only the purge secret (`VOICE_PURGE_SECRET`,
-32 to 512 characters, never equal to the worker secret) as its bearer, so neither
-caller can act as the other. Its request timeout is 900 s, the longest a task delivery
+[cloud](deploy/cloud.md#voice-services)). The purge
+takes only the purge secret (`VOICE_PURGE_SECRET`, 32 to 512 characters, never equal
+to a worker secret; during a rotation also `VOICE_PURGE_SECRET_PREVIOUS`) as its
+bearer, so neither caller can act as the other. Its request timeout is 900 s, the longest a task delivery
 waits; each stage stops itself 690 s after taking its lease (`STAGE_TIMEOUT_MS`), leaving
 30 s for taking it, 60 s for the publish or release (a budget: each statement is
 bounded at 30 s, the transaction is not), and 80 s for the cleanup after a publish: the

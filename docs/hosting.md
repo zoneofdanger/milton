@@ -86,7 +86,7 @@ are in [server/README.md](../server/README.md).
   `X-Serverless-Authorization`, and the admission bearer stays the second check. It
   reads only `AUTH_ISSUER`, `DATABASE_URL`, `AUTH_ADMISSION_SECRET`,
   `MILTON_TRIAL_FINGERPRINT_KEY`, the Stripe settings and the voice worker's
-  `VOICE_WORKER_URL` and `VOICE_WORKER_SECRET` (for deletions `milton-finish` advances).
+  `VOICE_WORKER_URL` and `VOICE_PURGE_SECRET` (for deletions `milton-finish` advances).
 - The same image also carries `voice-api.js` and `voice-worker.js`, the voice services'
   entrypoints, run by command rather than `MILTON_SERVICE` ([voice](voice.md)). They
   listen as the others do, with 60 s and 900 s request timeouts, and refuse startup on a
@@ -94,7 +94,8 @@ are in [server/README.md](../server/README.md).
   `VOICE_TASKS_INVOKER`, `VOICE_WORKER_URL` (a `run.app` origin, or loopback outside
   production) or `VOICE_WORKER_SECRET` (32 to 512 characters); the API also needs
   `AUTH_ISSUER`, `MCP_RESOURCE` and `VOICE_ORIGIN`, and the worker
-  `VOICE_VERTEX_PROJECT`. Both reach Google APIs with the metadata server's token.
+  `VOICE_VERTEX_PROJECT` and `VOICE_PURGE_SECRET` (32 to 512 characters, not the worker
+  secret). Both reach Google APIs with the metadata server's token.
 - Startup decrypts a dotenvx payload file (`MILTON_ENCRYPTED_ENV_FILE`, or
   `AUTH_ENCRYPTED_ENV_FILE` on auth) through the shared `@milton/runtime` package with a
   separate platform-held `DOTENV_PRIVATE_KEY`; missing or invalid decryption fails

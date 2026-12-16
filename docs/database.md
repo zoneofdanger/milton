@@ -100,16 +100,20 @@ updated_at)`). Neither runtime can update a memo's words (a replace deletes the 
     `mcp_transcripts_enabled`; recordings' id, title, space, time, duration, status and
     tombstone; people; speakers without suggestions; segments; chunks; summaries'
     Markdown), and nothing on keys, usage, reservations, jobs or operational columns.
-    The app gets nothing on the voice tables: account erasure cascades to them as
-    their owner. The rehearsal's `voice-api-real-roles` stage runs the voice API and
+    The app gets only `SELECT(user_id)` on `voice_accounts`, so deletion knows which
+    accounts touched voice; account erasure cascades to the voice tables as their
+    owner. The rehearsal's `voice-api-real-roles` stage runs the voice API and
     worker on this login and the transcript tools on MCP's, and checks each refusal
     in fact, not only by privilege ([voice](voice.md#checks)).
   - `019-voice-purge.up.sql` (as `milton_app_owner`, after 018): creates
     `milton_app.voice_purge` (operation, account, pre-erase and storage-purge times),
     which cascades from `milton_app.lifecycle` and has no foreign key to `users`, so it
     outlives the account for the post-erase sweep. The app may read it, insert it and
-    set its two times; no other runtime reaches it. `lifecycle.progress` keeps its five
-    states.
+    set its two times. The voice login gets USAGE on `milton_app` and, revoking first,
+    only SELECT on `lifecycle`'s operation, account, kind and progress and on
+    `voice_purge`'s operation, account and two times, so the worker can check that a
+    purge names a real deletion; it can write neither. `lifecycle.progress` keeps its
+    five states.
 - `trial_accounts.stripe_revision` (Drizzle `0011`) needs no grant file: app's
   table-wide grant on `trial_accounts` (005) covers it, and MCP's column list leaves it
   out.
@@ -137,9 +141,12 @@ updated_at)`). Neither runtime can update a memo's words (a replace deletes the 
   batch of segments or chunks). Owner, delegate and legacy roles get none. A setting
   reaches only sessions that start after it; `check-runtime-role.ts` requires the app,
   MCP and voice settings, and with `MILTON_SERVICE=voice` also that the voice login can
-  read no memo or lifecycle row; for MCP, that it reaches no stored voice key.
+  read no memo, reads only those lifecycle and purge columns (never the requester) and
+  writes neither table; for the app, that it reads only `voice_accounts.user_id` and
+  nothing of recordings; for MCP, that it reaches no stored voice key.
 - Runtime queries borrow bounded direct PostgreSQL TLS connections from one process pool
-  per URL (at most 40, waiting at most 5 s for one). A connection idle over 30 s by the
+  per URL and statement timeout (at most 40, waiting at most 5 s for one). The pools
+  pass 20 s, or 30 s for the voice services, matching their logins. A connection idle over 30 s by the
   wall clock, whose last command, BEGIN, COMMIT or ROLLBACK failed, or with a query or
   transaction unfinished when its operation ends, is closed instead of reused, and that
   operation's later calls refuse. Transactions keep one connection. App, MCP, admit and
@@ -205,7 +212,10 @@ updated_at)`). Neither runtime can update a memo's words (a replace deletes the 
   come in pairs; times, counters and seconds are non-negative; a provider name is
   `^[a-z0-9_-]{2,32}$`; a stored key's nonce is 12 bytes. `voice_chunks.tsv` is a
   generated `simple` search vector with GIN indexes on it and on speaker names, and at
-  most one summary per recording is current. `0019` also widened `usage_calls_tool` to
+  most one summary per recording is current. Recordings carry `finalized_at` and
+  `storage_cleared_at`, with four partial indexes for the reaper's scans, and
+  `store_config.voice_enabled` (default false) is the voice purge's activation switch.
+  `0019` also widened `usage_calls_tool` to
   the three transcript tools and revoked the legacy group's default grants on every
   voice table and sequence.
 - `connection_keys` (`0004`) cascades from users and from its (issuer, subject)

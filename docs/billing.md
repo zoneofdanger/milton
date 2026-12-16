@@ -71,6 +71,9 @@ covers:
   the portal answer 409, account creation, the backfill and the returning-identity
   cancellation never give it a row or status, the webhook never writes its row and no
   trial notice is offered. So no path creates a Stripe customer for one.
+- Milton Voice's recording allowance reads these same statuses: a trial (`trialing`,
+  card on file or not) has 1 hour for its lifetime and the paid 5 hours start at
+  `active` ([voice](voice.md#quota)).
 
 ## Starting a trial
 
@@ -233,7 +236,8 @@ covers:
 
 ## Store configuration
 
-- The `store_config` singleton row holds only `singleton` and `trials_enabled` (the
+- The `store_config` singleton row holds only `singleton`, `trials_enabled` and
+  `voice_enabled` (the voice purge's activation switch, [voice](voice.md#deletion); the
   retired `limits_json` column was dropped by `0018`, and no memo bound reads
   `store_config`, [memos](memos.md)). If the singleton row is missing, the trial gate and new-account
   admission fail closed with `configuration`, refusing `get_report` and non-replayed

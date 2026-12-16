@@ -299,6 +299,29 @@ point ([alerts](alerts.md)). A new `milton-admit-env` or `milton-admit-key` vers
 the job with `gcloud run jobs update milton-finish --set-secrets=…` (the same flag as above)
 in the step that moves the service.
 
+## Voice services (planned)
+
+Not deployed yet ([voice](../voice.md)). When they are, they need:
+
+- `milton-voice` behind Google's external Application Load Balancer, with ingress
+  internal-and-cloud-load-balancing like app and MCP, so every public request carries
+  the `X-Forwarded-For` pair the connection-key attempt limit keys on (its second-to-last
+  entry); without it every caller shares one limit.
+- `milton-voice-worker` private, with concurrency 1, 4 GiB of memory and a 900 s request
+  timeout: one 4-hour track's samples and four transcription windows fit in one
+  instance ([voice](../voice.md#the-worker)).
+- A Cloud Scheduler job that POSTs `/internal/voice/reap` with an OIDC token for the
+  worker and the worker secret in `X-Voice-Worker-Secret`.
+- `roles/storage.objectViewer` on the voice bucket for the Vertex AI Service Agent, so
+  Gemini can read a track sent as its `gs://` object.
+- Two secrets, `VOICE_WORKER_SECRET` (Cloud Tasks and the reap job) and
+  `VOICE_PURGE_SECRET` (app and admission, for deletion's purge), never equal; the worker
+  holds both, the app and admission only the purge secret.
+- `store_config.voice_enabled` set by the owner when the services first serve, and never
+  cleared while any account may hold voice storage: it keeps deletion failing closed if
+  a later app or admission revision loses its purge settings
+  ([voice](../voice.md#deletion)).
+
 ## Secrets
 
 Use separate dotenvx keypairs for each service. Store encrypted payloads in private,

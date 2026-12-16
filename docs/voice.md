@@ -332,7 +332,9 @@ spend without bound.
     marked `deleting` and every recording's stage version moves on, so no request
     writes and no stage publishes from then on; every open upload session is ended
     (any failure fails the call, the sessions kept for its retry), its `staging/`,
-    `audio/` and `stt-raw/` objects deleted, and only then are the sessions forgotten.
+    `audio/` and `stt-raw/` objects deleted (16 at once, `DELETE_CONCURRENCY`, up to
+    10,000 a prefix a call; the first failed delete fails the call), and only then
+    are the sessions forgotten.
     The erase refuses to run until this is on record.
   - post-erase, once the rows are gone: up to 5 sweeps of those prefixes, answering
     what remains; the deletion goes on only when nothing does.
@@ -364,6 +366,8 @@ spend without bound.
   worker behind its purge: pre-erase while the account exists, post-erase after, both on
   record, a purge outage that erases nothing until a retry finishes, and deletion failing
   closed without the purge configured, on a failed upload abort, or for a forged purge.
+- `server/test/voice-adapters.test.ts` drives the real Cloud Storage adapter against a
+  stand-in `fetch`: a prefix clear deletes 16 at once and fails on any refused delete.
 - `server/test/voice-mcp.test.ts` calls the transcript tools through the MCP server: the
   tool lists, paging by cursor, search by speaker, pages under their byte limits that
   move past an oversized line, a first page whose summary leaves no room for a segment,

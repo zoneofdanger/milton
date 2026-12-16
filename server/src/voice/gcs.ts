@@ -6,6 +6,7 @@
 // windows and the transcript each returned).
 import type { TrackRole } from "@milton/voice/types";
 import { GoogleError, type Fetch } from "./google";
+import { inPool } from "./pool";
 
 const ACCOUNT_ID = /^[A-Za-z0-9_-]{1,128}$/;
 const RECORDING_ID =
@@ -156,6 +157,13 @@ const deadline = (signal: AbortSignal | undefined, ms: number) =>
   signal
     ? AbortSignal.any([signal, AbortSignal.timeout(ms)])
     : AbortSignal.timeout(ms);
+
+/** Deletes one prefix clear runs at once. One at a time, at roughly 50 ms a
+ * delete (typical, not measured here), 10,000 objects take over 8 minutes,
+ * past the purge's 120 s deadline; 16 at once take about 30 s. Cloud Storage
+ * advises ramping past about 1,000 writes a second per bucket gradually, and
+ * 16 in flight stays well under that. */
+export const DELETE_CONCURRENCY = 16;
 
 const API = "https://storage.googleapis.com";
 /** Upload sessions may only be resumed at Cloud Storage itself. */
@@ -363,11 +371,13 @@ export function cloudStorage(options: {
       let page: string | undefined;
       do {
         const { items, next } = await listPage(prefix, { pageToken: page });
-        for (const { name } of items) {
-          if (deleted >= limit) break;
-          await client.deleteObject(name);
-          deleted++;
-        }
+        const batch = items.slice(0, limit - deleted);
+        // The first failed delete stops the rest and is thrown, so a caller
+        // never counts a prefix cleared unless every delete succeeded.
+        await inPool(batch.length, DELETE_CONCURRENCY, (n, signal) =>
+          client.deleteObject(batch[n]!.name, { signal }),
+        );
+        deleted += batch.length;
         page = next;
       } while (page && deleted < limit);
       // Empty only when a listing followed to its end finds nothing: a page

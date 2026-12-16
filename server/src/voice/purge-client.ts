@@ -18,8 +18,11 @@ export type VoicePurge = (
   phase: PurgePhase,
 ) => Promise<{ remaining: number }>;
 
-/** Purge calls wait at most this long: the worker aborts tracked uploads and
- * deletes up to 10,000 objects a prefix within it. */
+/** Purge calls wait at most this long. The worker ends tracked uploads, then
+ * deletes up to 10,000 objects a prefix, 16 at once (DELETE_CONCURRENCY):
+ * about 30 s a full prefix at a typical 50 ms a delete, by arithmetic, not
+ * measured. A larger account can outrun it; the deletes done stand, and the
+ * retry (the person's or milton-finish's) continues from what is left. */
 export const PURGE_TIMEOUT_MS = 120_000;
 
 const unavailable = () =>

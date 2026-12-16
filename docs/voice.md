@@ -147,7 +147,9 @@ above its login's 30 s statement timeout (its pool sets the same 30 s).
   (`milton:read`, `read` keys) receive 403 `transcripts_off` on `/v1/sync` and
   `/v1/recordings/{id}` when `mcp_transcripts_enabled` is false; write connections (such
   as the Mac app) keep syncing.
-- `GET /v1/recordings/{id}` gives the speakers, current summary and segments.
+- `GET /v1/recordings/{id}` gives the speakers, current summary and segments, leaving
+  out mic echoes of the system track (`bleed_suppressed`, which the Mac app hides; the
+  field stays, always false). The 4-hour cap bounds the rest.
   `PATCH /v1/recordings/{id}/speakers/{speaker}` names a speaker and rebuilds the
   recording's search chunks in the same transaction. `POST …/resummarize` queues a new
   summary (202) of a `ready` or `summary_failed` recording, at most 3 requests a

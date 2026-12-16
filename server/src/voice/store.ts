@@ -1010,14 +1010,21 @@ export function voiceStore(db: StoreDatabase, userId: string) {
               markdown: inertMarkdown(content.summary.markdown),
             }
           : null,
-        segments: content.segments.map((s) => ({
-          seq: s.seq,
-          speaker_id: s.speaker_id,
-          start_ms: s.start_ms,
-          end_ms: s.end_ms,
-          text: s.text,
-          bleed_suppressed: s.bleed_suppressed,
-        })),
+        // Mic echoes of the system track are left out: the Mac app hides
+        // them, and they only add size. What is left is bounded by the
+        // 4-hour recording cap (MAX_RECORDING_MS): even a turn every 2 s is
+        // 7,200 segments, about 1 to 2 MB, by arithmetic. The field stays,
+        // always false, for clients that read it.
+        segments: content.segments
+          .filter((s) => !s.bleed_suppressed)
+          .map((s) => ({
+            seq: s.seq,
+            speaker_id: s.speaker_id,
+            start_ms: s.start_ms,
+            end_ms: s.end_ms,
+            text: s.text,
+            bleed_suppressed: false,
+          })),
       };
     },
 

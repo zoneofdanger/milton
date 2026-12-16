@@ -321,7 +321,19 @@ test("a recording goes from upload to a summarized transcript, syncs, renames, a
     expect(item.markdown).toContain("Fictional mic words about lunch.");
     expect(item.markdown).toContain("Ridgeway budget");
 
+    // A mic echo of the system track is stored but not sent in detail.
+    await f.local.db.query(
+      sql`INSERT INTO voice_segments(user_id,recording_id,speaker_id,seq,start_ms,end_ms,text,bleed_suppressed)
+        SELECT user_id,recording_id,speaker_id,1000,start_ms,end_ms,'Fictional echo',true
+        FROM voice_segments WHERE user_id=${userId} AND recording_id=${id} ORDER BY seq LIMIT 1`,
+    );
     const detail = await f.call(token, "GET", `/v1/recordings/${id}`);
+    expect(detail.body.segments.length).toBeGreaterThan(0);
+    expect(
+      detail.body.segments.filter(
+        (s: any) => s.bleed_suppressed || s.text === "Fictional echo",
+      ),
+    ).toEqual([]);
     const remote = detail.body.speakers.find((s: any) => s.role === "remote");
     expect(remote).toMatchObject({
       suggested_name: "Dana Ortiz",

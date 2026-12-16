@@ -9,7 +9,11 @@ import {
   lookupIdentityAccount,
   resolveIdentityAccount,
 } from "../src/store";
-import { createVoiceApi, type VoiceApiDeps } from "../src/voice/api";
+import {
+  createVoiceApi,
+  createVoiceApp,
+  type VoiceApiDeps,
+} from "../src/voice/api";
 import {
   createVoiceWorker,
   invalidTaskLine,
@@ -741,6 +745,55 @@ test("only a Milton Voice token gets in: no connection key, no AI's token, and t
     expect((await f.call(a.token, "GET", `/v1/recordings/${id}`)).status).toBe(
       200,
     );
+
+    // Each other write B might aim at A's recording answers exactly as for
+    // an id that does not exist, and changes nothing of A's.
+    await f.runTask(0);
+    await f.runTask(1);
+    const before = await f.call(a.token, "GET", `/v1/recordings/${id}`);
+    expect(before.body.status).toBe("ready");
+    const speaker = before.body.speakers[0].id;
+    const writes: [string, (target: string) => string, unknown?][] = [
+      ["POST", (r) => `/v1/recordings/${r}/finalize`],
+      ["POST", (r) => `/v1/recordings/${r}/cancel`],
+      ["POST", (r) => `/v1/recordings/${r}/retry`],
+      ["POST", (r) => `/v1/recordings/${r}/resummarize`],
+      [
+        "PATCH",
+        (r) => `/v1/recordings/${r}/speakers/${speaker}`,
+        { display_name: "Fictional Intruder" },
+      ],
+    ];
+    const queued = f.tasks.queued.length;
+    for (const [method, path, body] of writes) {
+      const absent = await f.call(
+        b.token,
+        method,
+        path(crypto.randomUUID()),
+        body,
+      );
+      expect(absent.status).toBe(404);
+      expect(await f.call(b.token, method, path(id), body)).toEqual(absent);
+    }
+    expect(f.tasks.queued).toHaveLength(queued);
+    expect(await f.call(a.token, "GET", `/v1/recordings/${id}`)).toEqual(
+      before,
+    );
+
+    // The service itself answers only for the voice host.
+    const app = createVoiceApp(f.config, {
+      gcs: f.gcs.client,
+      tasks: f.tasks.queue,
+      verify: f.fixture.verify,
+    });
+    const at = (host: string) =>
+      app(
+        new Request("https://voice.example/v1/sync", {
+          headers: { Host: host, Authorization: `Bearer ${a.token}` },
+        }),
+      );
+    expect((await at("voice.example")).status).toBe(200);
+    expect((await at("mcp.example")).status).toBe(403);
   } finally {
     await f.local.dispose();
   }
@@ -786,8 +839,8 @@ test("the worker admits only its secret and ends malformed tasks", async () => {
       new Request("http://worker.example/internal/voice/reap"),
     );
     expect(get.status).toBe(405);
-    // Mid-rotation the worker admits the new secret and the one before it,
-    // and the purge secret still opens no stage.
+    // Mid-rotation a stage admits the new secret and the one before it; a
+    // wrong one and the purge secret still open nothing.
     const rotated = createVoiceWorker(
       {
         storeDatabase: f.local.db,
@@ -802,12 +855,13 @@ test("the worker admits only its secret and ends malformed tasks", async () => {
         summarizer: f.summarizer.summarizer,
       },
     );
-    const reap = async (secret: string) =>
+    const stage = async (secret: string) =>
       (
         await rotated(
-          new Request("http://worker.example/internal/voice/reap", {
+          new Request("http://worker.example/internal/voice/tasks/summarize", {
             method: "POST",
             headers: { [WORKER_SECRET_HEADER]: secret },
+            body: "{}",
           }),
         )
       ).status;
@@ -816,10 +870,11 @@ test("the worker admits only its secret and ends malformed tasks", async () => {
         [
           "fictional-rotated-worker-secret-abcdefghij",
           WORKER_SECRET,
+          "fictional-wrong-worker-secret-abcdefghijk",
           PURGE_SECRET,
-        ].map(reap),
+        ].map(stage),
       ),
-    ).toEqual([200, 200, 401]);
+    ).toEqual([200, 200, 401, 401]);
   } finally {
     printed.mockRestore();
     await f.local.dispose();
@@ -913,6 +968,17 @@ test("pre-erase stops publishing, ends uploads and empties storage; post-erase c
     const started = performance.now();
     expect(await purge("post-erase")).toEqual({ remaining: 0 });
     expect(performance.now() - started).toBeGreaterThanOrEqual(400);
+    // Objects that will not go: it gives up after its sweeps and says what
+    // is left, so the deletion is not finished (auth-lifecycle.ts).
+    const stuck = spyOn(f.gcs.client, "deletePrefix").mockResolvedValue({
+      deleted: 0,
+      remaining: 1,
+    });
+    try {
+      expect((await purge("post-erase")).remaining).toBeGreaterThan(0);
+    } finally {
+      stuck.mockRestore();
+    }
   } finally {
     await f.local.dispose();
   }

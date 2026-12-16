@@ -1037,19 +1037,39 @@ export const loopbackHttpStages: readonly IntegrationStage<ServerIntegrationCont
               confirm.html,
             )![1]!;
           const operation = field("operation");
-          const deleted = await deleting.follow(
-            PRODUCTION.app + "/account/delete",
-            {
-              csrf: field("csrf"),
-              operation,
-              confirm: "delete my account",
+          // The account holds voice rows, so its deletion requires the voice
+          // purge: a stand-in worker that reports nothing left
+          // (voice-deletion-purge runs the real one).
+          const phases: string[] = [];
+          lb.appConfig.voicePurge = {
+            url: "http://127.0.0.1:9",
+            secret: "fictional-voice-purge-secret-0123456789",
+            fetch: async (_input, init) => {
+              phases.push(
+                (JSON.parse(String(init.body)) as { phase: string }).phase,
+              );
+              return Response.json({ remaining: 0 });
             },
-          );
-          assert(
-            deleted.status === 200 && deleted.html.includes("Account deleted"),
-            "the app's deletion completes",
-          );
-          await backgroundSettled();
+          };
+          try {
+            const deleted = await deleting.follow(
+              PRODUCTION.app + "/account/delete",
+              {
+                csrf: field("csrf"),
+                operation,
+                confirm: "delete my account",
+              },
+            );
+            assert(
+              deleted.status === 200 &&
+                deleted.html.includes("Account deleted"),
+              "the app's deletion completes",
+            );
+            await backgroundSettled();
+          } finally {
+            delete lb.appConfig.voicePurge;
+          }
+          assert.deepEqual(phases, ["pre-erase", "post-erase"]);
           assert.equal(
             (
               await owner.query(
@@ -1135,6 +1155,9 @@ export const loopbackHttpStages: readonly IntegrationStage<ServerIntegrationCont
               // The original deletion operation, kept so a retry stays safe.
               "milton_app.lifecycle.subject": { subject: 1 },
               "milton_app.lifecycle.user_id": { account: 1 },
+              // Its voice purge record, kept with the operation for the
+              // post-erase sweep.
+              "milton_app.voice_purge.user_id": { account: 1 },
               // The trial-eligibility fingerprint's first claimant.
               "milton_app.trial_fingerprint.first_user_id": { account: 1 },
               // Sent mail jobs, their payloads already cleared; owner maintenance

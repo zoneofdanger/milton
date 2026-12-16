@@ -266,7 +266,10 @@ too, so retries never spend without bound.
   keys refusing cross-account rows even for the owner, and each login refused what its
   grants leave out) and `voice-deletion-purge` (a deletion stopped by a purge outage
   erases nothing; then pre-erase, a stage leased before it refused its publish, the erase,
-  post-erase, and another account's rows, audio and upload untouched).
+  post-erase, and another account's rows, audio and upload untouched). Two deletion
+  stages elsewhere in the rehearsal delete accounts holding voice rows, so they run a
+  stand-in purge; `stripe-delete-retry-cleanup` first checks the deletion fails closed
+  without it.
 
 ## The voice package
 

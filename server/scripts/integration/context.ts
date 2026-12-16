@@ -94,6 +94,8 @@ export interface LoopbackServers {
   clearRates: () => Promise<unknown>;
   outbound: string[];
   getAdmittedOverLoopback: () => number;
+  /** The loopback app's own configuration (a copy of `config`). */
+  appConfig: RuntimeConfig;
 }
 
 export interface ServerIntegrationContext {
@@ -1342,6 +1344,7 @@ export async function createServerIntegrationContext(): Promise<ServerIntegratio
           clearRates,
           outbound,
           getAdmittedOverLoopback: () => admittedOverLoopback,
+          appConfig: loopConfig,
         };
         return ctx.loopbackServers;
       },

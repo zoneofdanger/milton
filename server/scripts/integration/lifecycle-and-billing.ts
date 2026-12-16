@@ -744,20 +744,59 @@ export const lifecycleAndBillingStages: readonly IntegrationStage<ServerIntegrat
           "refused",
         );
         stripe.deleteDown = false;
-        const completedDeletion = await request(
+        // The account used voice (voice-api-real-roles): with no purge
+        // configured its deletion fails closed, before Stripe, erasing nothing.
+        const unpurged = await request(
           app,
           config.appOrigin + "/account/delete",
           appCookies,
           deleteForm(operation),
           true,
         );
-        assert.equal(completedDeletion.status, 200);
-        assert((await completedDeletion.text()).includes("Account deleted"));
-        const { operation: finished } = await deletions.run(
-          "delete",
-          deletion.operation_id,
+        assert.equal(unpurged.status, 503);
+        await unpurged.body?.cancel();
+        assert.equal(
+          (
+            await appPool.query(
+              "SELECT progress FROM milton_app.lifecycle WHERE operation_id=$1",
+              [deletion.operation_id],
+            )
+          ).rows[0].progress,
+          "refused",
+          "a required purge that is not configured erases nothing",
         );
+        // A stand-in worker; the voice-deletion-purge stage runs the real one.
+        const phases: string[] = [];
+        config.voicePurge = {
+          url: "http://127.0.0.1:9",
+          secret: "fictional-voice-purge-secret-0123456789",
+          fetch: async (_input, init) => {
+            phases.push(
+              (JSON.parse(String(init.body)) as { phase: string }).phase,
+            );
+            return Response.json({ remaining: 0 });
+          },
+        };
+        let finished;
+        try {
+          const completedDeletion = await request(
+            app,
+            config.appOrigin + "/account/delete",
+            appCookies,
+            deleteForm(operation),
+            true,
+          );
+          assert.equal(completedDeletion.status, 200);
+          assert((await completedDeletion.text()).includes("Account deleted"));
+          ({ operation: finished } = await deletions.run(
+            "delete",
+            deletion.operation_id,
+          ));
+        } finally {
+          delete config.voicePurge;
+        }
         assert.equal(finished.progress, "complete");
+        assert.deepEqual(phases, ["pre-erase", "post-erase"]);
         assert.equal(await appActive(config, row), false);
         assert.equal(
           (

@@ -597,7 +597,7 @@ export const voiceStages: readonly IntegrationStage<ServerIntegrationContext>[] 
           let stalePublish: unknown = "not tried";
           config.voicePurge = {
             url: "http://127.0.0.1:9",
-            secret: WORKER_SECRET,
+            secret: PURGE_SECRET,
             fetch: async (input, init) => {
               if (state.down) throw new TypeError("fictional network failure");
               const { user_id, phase } = JSON.parse(String(init.body)) as {

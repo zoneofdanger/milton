@@ -558,7 +558,7 @@ export function createVoiceWorker(
    * one failure never ends the pass:
    * - takes up overdue stages: one whose worker died (lease expired) gets
    *   its next try from the schedule, or fails once it is used up; one with
-   *   no lease is enqueued again;
+   *   no lease gets the same try under a new stage version, enqueued;
    * - tombstones uploads abandoned over a day;
    * - clears tombstones' storage (sessions ended, objects deleted, checked
    *   empty) before marking it cleared;

@@ -111,19 +111,20 @@ export const PAUSED_AUDIO_DAYS = 60;
 /** A stage's lease: Cloud Run's 900 s request timeout plus a margin, so a
  * lease outlives the request holding it. */
 export const LEASE_SECONDS = 960;
-/** A stage due this long ago with no live lease is enqueued again by the
+/** A stage due this long ago with no live lease is given a new try by the
  * reaper: every enqueue runs right after its commit and gives up after 10 s
  * (tasks.ts), and Cloud Tasks dispatches at the due time, so two minutes
- * leaves margin for a slow request. The task keeps its name (recording,
- * stage, version), so Cloud Tasks refuses it as a duplicate (409) while it
- * still holds the first, as when the stage only waits its turn in a backlog;
- * only a lost enqueue or a task Cloud Tasks gave up on is queued anew. */
+ * leaves margin for a slow request. The new try takes a new stage version,
+ * so its task has a name of its own and never depends on Cloud Tasks
+ * reusing a name (it refuses one for about an hour after it gave up on the
+ * task); the older task, if it still arrives, is stale and does nothing. */
 export const REAP_MARGIN_SECONDS = 120;
 /** A stage still overdue this long is stuck, and the reaper says so
- * (voice_stage_overdue, which pages): a paused queue, a worker that cannot
- * answer, a backlog the 2-dispatch cap cannot clear (8 full-length stages of
- * 15 minutes ahead of it), or a task Cloud Tasks gave up on, whose name it
- * refuses for about an hour. */
+ * (voice_stage_overdue, which pages). A lost or abandoned task is replaced
+ * within minutes, so only something that stops every new task too stays
+ * overdue an hour: a paused queue, a worker that answers the reaper but
+ * cannot run a stage, or a backlog the 2-dispatch cap cannot clear (8
+ * full-length stages of 15 minutes ahead of it). */
 export const OVERDUE_LINE_SECONDS = 3600;
 /** Each stt-raw/ write a stage makes (a window's audio, its kept
  * transcript) gets this long, counted from before the lease check that
@@ -1601,10 +1602,11 @@ export function voiceWorkerStore(db: StoreDatabase) {
     /** One overdue stage, rechecked under the row lock. A lease that expired
      * (its worker died mid-try) is a failed try: the next is scheduled as
      * release schedules one (code stalled), or the stage fails once every
-     * slot is used. With no lease, the task is enqueued again under the same
-     * name (Cloud Tasks refuses a duplicate of one it still holds), with how
-     * long it has been due; its updated_at moves to now, so other overdue
-     * stages get their turn. Null when it left the row alone. */
+     * slot is used. With no lease (its enqueue lost, or a task Cloud Tasks
+     * gave up on), the same try is given a new stage version, using no slot,
+     * and returned to enqueue with how long it has been due: it keeps its
+     * due time, so that stays measured, and its updated_at moves to now, so
+     * other overdue stages get their turn. Null when it left the row alone. */
     async reap(row: { user_id: string; id: string; stage_version: number }) {
       return db.transaction(
         async (
@@ -1640,15 +1642,16 @@ export function voiceWorkerStore(db: StoreDatabase) {
             await failStage(tx, stage, row.user_id, row.id, "stalled");
             return { failed: stage, reason: "stalled" };
           }
+          const version = recording.stage_version + 1;
           await tx.query(
-            sql`UPDATE voice_recordings SET updated_at=now() WHERE user_id=${row.user_id} AND id=${row.id}`,
+            sql`UPDATE voice_recordings SET stage_version=${version},updated_at=now() WHERE user_id=${row.user_id} AND id=${row.id}`,
           );
           return {
             stage,
             task: {
               user_id: row.user_id,
               recording_id: row.id,
-              stage_version: recording.stage_version,
+              stage_version: version,
             },
             waitSeconds: 0,
             overdueSeconds: Number(current.overdue),

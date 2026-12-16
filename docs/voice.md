@@ -312,17 +312,24 @@ again for its halves, checked against the hash it was planned from.
     gives up after 10 s) with no live lease, oldest due first, each rechecked under the
     row lock. One whose lease expired (its worker died) uses a slot of the schedule
     (`stalled`): its next try is recorded under a new version and enqueued, or it fails
-    once the schedule is used. One with no lease is enqueued again under the same name,
-    which Cloud Tasks refuses as a duplicate while it still holds the task (a backlog
-    makes no second run) and creates when the enqueue was lost; it keeps its due time
-    (so how overdue it is stays measured) and goes to the back of the reaper's order
-    (`updated_at`), so other overdue stages get their turn. A
-    stage scheduled for later or running is left alone. Worst-case recovery, with the
-    reaper every 5 minutes: a lost enqueue, about 7 minutes (2 + 5); a worker that died,
-    its lease (960 s) plus 5 minutes, about 21 minutes, before its next try is
-    scheduled; a task Cloud Tasks gave up on (5 deliveries the worker never answered,
-    about 8 minutes) is refused as a duplicate for about an hour after, so about 75
-    minutes (Cloud Tasks' documented name reuse, not observed here);
+    once the schedule is used. One with no lease (its enqueue lost, or its task given
+    up on by Cloud Tasks after 5 deliveries the worker never answered) gets the same try
+    under a new stage version, using no slot, and that is enqueued: a task name of its
+    own, so it never waits for Cloud Tasks to free a name (about an hour after it gave
+    up on one), and the older task, if it arrives, is stale and does nothing. It keeps
+    its due time (so how overdue it is stays measured) and goes to the back of the
+    reaper's order (`updated_at`), so other overdue stages get their turn. A stage that
+    only waits its turn behind a backlog over 2 minutes long is given a new version too,
+    once a pass: its older task, when dispatched, answers 200 after one transaction, and
+    its new one is queued behind tasks made since. A stage scheduled for later or
+    running is left alone. Worst-case recovery, with the reaper every 5 minutes: a lost
+    enqueue or an abandoned task, about 7 minutes after it was due (2 + 5); a worker
+    that died, its lease (960 s) plus 5 minutes, about 21 minutes, before its next try
+    is scheduled. A stage still overdue an hour after it was due prints
+    `{"severity":"WARNING","message":"voice_stage_overdue","stage":…}` on each pass
+    (`OVERDUE_LINE_SECONDS`), which pages ([alerts](deploy/alerts.md)): only what
+    stops every new task too lasts that long (a paused queue, a worker that answers the
+    reaper but cannot run a stage, or a backlog of 8 full-length stages);
   - tombstones up to 50 uploads left in `uploading` over 24 hours;
   - clears up to 50 tombstones' storage (sessions ended, prefixes deleted, a listing
     empty) and sets `storage_cleared_at`, only for tombstones deleted at least 10

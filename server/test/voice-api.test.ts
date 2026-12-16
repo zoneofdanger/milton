@@ -1770,7 +1770,7 @@ test("one retry schedule: each retryable failure answers 200 and waits its slot 
   }
 });
 
-test("the reaper enqueues an overdue stage again under its own name, saying so after an hour, and leaves one scheduled, running or just due; a pass whose enqueue fails finishes the others and answers 503", async () => {
+test("the reaper enqueues an overdue stage again under a new version, the old task stale, saying so after an hour, and leaves one scheduled, running or just due; a pass whose enqueue fails finishes the others and answers 503", async () => {
   const f = await voiceFixture();
   const quiet = spyOn(console, "error").mockImplementation(() => {});
   const printed = spyOn(console, "log").mockImplementation(() => {});
@@ -1824,11 +1824,15 @@ test("the reaper enqueues an overdue stage again under its own name, saying so a
     expect(requeued).toHaveLength(2);
     for (const { task } of requeued) {
       expect(overdue).toContain(task.recording_id);
-      // The same name as the first enqueue: a duplicate Cloud Tasks refuses.
-      const first = f.tasks.queued.find(
+      // A new version, so a name of its own: never a name Cloud Tasks may
+      // still refuse. The first task, if it arrives, is stale.
+      const first = f.tasks.queued.findIndex(
         (q) => q.task.recording_id === task.recording_id,
-      )!;
-      expect(task).toEqual(first.task);
+      );
+      expect(task.stage_version).toBe(
+        f.tasks.queued[first]!.task.stage_version + 1,
+      );
+      expect((await f.runTask(first)).body).toEqual({ status: "stale" });
     }
     f.tasks.queue.enqueue = enqueue;
     // A stage stays overdue until a try runs, so the next pass enqueues all

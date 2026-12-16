@@ -1,6 +1,6 @@
 {
   "name": "milton-voice-stage-waiting",
-  "description": "milton-voice-worker stages whose round's 3 tries were used on an error that may pass, now waiting for a slow round: one JSON line each, {\"severity\":\"WARNING\",\"message\":\"voice_stage_waiting\",\"stage\":\"transcribe\"|\"summarize\",\"reason\":<code>} (server/src/voice/worker.ts). Read by milton-voice-worker.",
+  "description": "milton-voice-worker stages entering a wait of 15 minutes or more for their next try (a third failed try in a row on an error that may pass, or a worker that died mid-try): one JSON line each, {\"severity\":\"WARNING\",\"message\":\"voice_stage_waiting\",\"stage\":\"transcribe\"|\"summarize\",\"reason\":<code>} (server/src/voice/worker.ts). Read by milton-voice-worker.",
   "filter": "resource.type=\"cloud_run_revision\" AND resource.labels.service_name=\"milton-voice-worker\" AND jsonPayload.message=\"voice_stage_waiting\"",
   "metricDescriptor": {
     "metricKind": "DELTA",

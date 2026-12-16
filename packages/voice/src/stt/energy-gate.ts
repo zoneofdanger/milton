@@ -6,15 +6,18 @@
 //   request, so longer tracks are cut at silence into overlapping windows;
 // - the speaker stitcher: labels restart in every window, so each window's
 //   labels are matched to the track's through the words both heard;
+// - the turn splitter: a provider's utterance can hold one speaker's whole run,
+//   so it is broken at word-time silences, chiefly where another track spoke;
 // - the bleed tagger: the mic picks up the call's own audio, so mic speech the
 //   system track overlapped is tagged.
-// Thresholds are the ones Phase 0 measured (docs/voice.md).
+// Thresholds are the ones Phase 0 measured (docs/voice.md), except the turn
+// splitter's, which are chosen and not yet measured; reasons are beside each.
 import {
   GEMINI_CHUNK_MAX_MS,
   SAMPLE_RATE_HZ,
   type TimeRange,
 } from "../types.ts";
-import type { TranscribedUtterance } from "./provider.ts";
+import type { TranscribedUtterance, TranscribedWord } from "./provider.ts";
 
 /** Gate: 30 ms frames; speech when 10 or more frames in a row (300 ms) are
  * above -40 dBFS. */
@@ -266,10 +269,18 @@ export function stitchSpeakers(
  * them; undefined when none pass. */
 function suffix(
   u: TranscribedUtterance,
-  keep: (word: TranscribedUtterance["words"][number]) => boolean,
+  keep: (word: TranscribedWord) => boolean,
 ): TranscribedUtterance | undefined {
   const words = u.words.filter(keep);
-  if (!words.length) return undefined;
+  return words.length ? withWords(u, words) : undefined;
+}
+
+/** The utterance holding only these words (at least one), its text and times
+ * rebuilt from them. */
+function withWords(
+  u: TranscribedUtterance,
+  words: TranscribedWord[],
+): TranscribedUtterance {
   return {
     ...u,
     words,
@@ -277,6 +288,75 @@ function suffix(
     startMs: words[0]!.startMs,
     endMs: words.at(-1)!.endMs,
   };
+}
+
+/** No turn break in a silence shorter than this, even when another track
+ * spoke in it: gaps between words of one fluent phrase are mostly under
+ * 300 ms, so a shorter gap is cross-talk or a back-channel ("mm-hmm") over
+ * the middle of a phrase, and breaking there would shred the sentence. */
+export const TURN_MIN_GAP_MS = 300;
+/** A silence this long between two words is a new turn even when no other
+ * track spoke in it: a breath or a hesitation inside a sentence rarely
+ * lasts a second, so 2 s marks a new thought, and a monologue or a
+ * one-track recording still reads as paragraphs, not one block. */
+export const TURN_PAUSE_MS = 2_000;
+
+/** Breaks each track's utterances into turns at their word timestamps. A
+ * provider may return one utterance per diarized speaker run, and a track
+ * with one speaker is one run even across the other party's turns, so a
+ * call would read as two blocks. An utterance is split between two
+ * consecutive words when the silence between them is at least pauseMs, or
+ * at least minGapMs and a word of another track (another utterance list
+ * here) starts inside it. An utterance that is not split is returned as it
+ * was; each piece of one that is keeps its speaker, its text is rebuilt
+ * from its words as a cut is, and its times are its first and last word's.
+ * An utterance without words is left whole. The pieces' words, in order,
+ * are exactly the original's. Tracks come back in the order given. */
+export function splitTurns(
+  tracks: readonly (readonly TranscribedUtterance[])[],
+  { minGapMs = TURN_MIN_GAP_MS, pauseMs = TURN_PAUSE_MS } = {},
+): TranscribedUtterance[][] {
+  const starts = tracks.map((track) =>
+    track.flatMap((u) => u.words.map((word) => word.startMs)),
+  );
+  return tracks.map((track, t) => {
+    const others = starts
+      .filter((_, k) => k !== t)
+      .flat()
+      .sort((a, b) => a - b);
+    // Whether another track has a word starting in (fromMs, toMs).
+    const spokeIn = (fromMs: number, toMs: number) => {
+      let lo = 0;
+      let hi = others.length;
+      while (lo < hi) {
+        const mid = (lo + hi) >> 1;
+        if (others[mid]! <= fromMs) lo = mid + 1;
+        else hi = mid;
+      }
+      return lo < others.length && others[lo]! < toMs;
+    };
+    return track.flatMap((u) => {
+      const pieces: TranscribedWord[][] = [];
+      let run: TranscribedWord[] = [];
+      for (const word of u.words) {
+        const prev = run.at(-1);
+        if (prev) {
+          const gap = word.startMs - prev.endMs;
+          if (
+            gap >= pauseMs ||
+            (gap >= minGapMs && spokeIn(prev.endMs, word.startMs))
+          ) {
+            pieces.push(run);
+            run = [];
+          }
+        }
+        run.push(word);
+      }
+      if (!pieces.length) return [u];
+      pieces.push(run);
+      return pieces.map((words) => withWords(u, words));
+    });
+  });
 }
 
 /** Per 20 ms frame of the system track, whether mic audio in that frame may

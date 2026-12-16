@@ -29,6 +29,7 @@ import {
   detectSpeech,
   overlapTags,
   planWindows,
+  splitTurns,
   stitchSpeakers,
   tagBleed,
 } from "./src/stt/energy-gate.ts";
@@ -299,6 +300,177 @@ describe("energy gate", () => {
     ).toEqual([true, false, false]);
     // Quiet system noise below -50 dBFS tags nothing.
     expect(overlapTags(tone(1_000, -55)).some(Boolean)).toBe(false);
+  });
+
+  describe("turns", () => {
+    /** One provider part: words of 300 ms, 100 ms apart, from each line's
+     * start, all lines under one label. */
+    const run = (
+      label: string,
+      lines: [number, string][],
+    ): TranscribedUtterance => {
+      const words = lines.flatMap(([at, line]) =>
+        line.split(" ").map((text, i) => ({
+          text,
+          startMs: at + i * 400,
+          endMs: at + i * 400 + 300,
+        })),
+      );
+      return {
+        speakerLabel: label,
+        startMs: words[0]!.startMs,
+        endMs: words.at(-1)!.endMs,
+        text: lines.map(([, line]) => line).join(" "),
+        words,
+      };
+    };
+    const byStart = (tracks: TranscribedUtterance[][]) =>
+      tracks
+        .flatMap((track, k) => track.map((u) => ({ ...u, track: k })))
+        .sort((a, b) => a.startMs - b.startMs);
+
+    test("a call returned as one part per track comes out as alternating turns", () => {
+      // The 2026-12-16 shape: each track one part holding all of its
+      // speaker's lines. Each reply starts 300 ms after the line before it
+      // ends, so most gaps are under the 2 s pause and only the other
+      // track's words mark the turn.
+      const lines = [
+        "Hi Dana thanks for making time",
+        "Happy to how is the order",
+        "Sure the Ridgeway order shipped Monday",
+        "Good to hear",
+        "Can we move the review to Thursday",
+        "Thursday works",
+        "Great I'll send the notes tonight",
+        "Thanks",
+        "Talk soon then",
+        "Bye",
+        "Bye now",
+      ];
+      const timed: [number, string][] = [];
+      let at = 0;
+      for (const line of lines) {
+        timed.push([at, line]);
+        at += line.split(" ").length * 400 - 100 + 300;
+      }
+      const mic = run(
+        "spk:0",
+        timed.filter((_, i) => i % 2 === 0),
+      );
+      const system = run(
+        "spk:0",
+        timed.filter((_, i) => i % 2 === 1),
+      );
+      // Alone, only the one pause over 2 s splits the mic.
+      expect(splitTurns([[mic]])[0]!.length).toBe(2);
+      const turns = splitTurns([[system], [mic]]);
+      expect(turns.map((t) => t.length)).toEqual([5, 6]);
+      const order = byStart(turns);
+      expect(order.map((u) => u.track)).toEqual([
+        1, 0, 1, 0, 1, 0, 1, 0, 1, 0, 1,
+      ]);
+      expect(order.map((u) => u.text)).toEqual(lines);
+      // Each piece keeps its speaker and takes its times from its words;
+      // no word is lost, doubled or reordered.
+      for (const [k, original] of [system, mic].entries()) {
+        expect(turns[k]!.flatMap((u) => u.words)).toEqual(original.words);
+        for (const u of turns[k]!) {
+          expect(u.speakerLabel).toBe("spk:0");
+          expect([u.startMs, u.endMs]).toEqual([
+            u.words[0]!.startMs,
+            u.words.at(-1)!.endMs,
+          ]);
+        }
+      }
+    });
+
+    test("a long pause splits a lone track; a short one, or an utterance without words, is left whole", () => {
+      const monologue = run("spk:0", [
+        [0, "First the budget"],
+        [3_000, "then the hiring plan"], // 1,800 ms after "budget"
+        [8_000, "and last the offsite"], // 3,500 ms after "plan"
+      ]);
+      const unspoken: TranscribedUtterance = {
+        speakerLabel: "spk:1",
+        startMs: 9_000,
+        endMs: 30_000,
+        text: "Words without timestamps",
+        words: [],
+      };
+      const [pieces] = splitTurns([[monologue, unspoken]]);
+      expect(pieces!.map((u) => u.text)).toEqual([
+        "First the budget then the hiring plan",
+        "and last the offsite",
+        "Words without timestamps",
+      ]);
+      expect(pieces![2]).toBe(unspoken);
+      // Unsplit, an utterance is returned as it was, its text untouched.
+      const said = { ...run("spk:0", [[0, "Okay"]]), text: "Okay." };
+      expect(splitTurns([[said]])[0]![0]).toBe(said);
+    });
+
+    test("another track's word splits a gap of 300 ms or more, not a shorter one", () => {
+      // Words end at 300 and 1,100; the next start at 500 (a 200 ms gap)
+      // and 1,500 (a 400 ms gap).
+      const mine: TranscribedUtterance = {
+        speakerLabel: "spk:0",
+        startMs: 0,
+        endMs: 1_800,
+        text: "we should ship it",
+        words: [
+          { text: "we", startMs: 0, endMs: 300 },
+          { text: "should", startMs: 500, endMs: 1_100 },
+          { text: "ship", startMs: 1_500, endMs: 1_600 },
+          { text: "it", startMs: 1_650, endMs: 1_800 },
+        ],
+      };
+      const backChannel = (startMs: number): TranscribedUtterance => ({
+        speakerLabel: "spk:0",
+        startMs,
+        endMs: startMs + 50,
+        text: "mm",
+        words: [{ text: "mm", startMs, endMs: startMs + 50 }],
+      });
+      const texts = (other: TranscribedUtterance) =>
+        splitTurns([[mine], [other]])[0]!.map((u) => u.text);
+      expect(texts(backChannel(400))).toEqual(["we should ship it"]);
+      expect(texts(backChannel(1_300))).toEqual(["we should", "ship it"]);
+      // A word starting exactly at either edge is not inside the gap.
+      expect(texts(backChannel(1_100))).toEqual(["we should ship it"]);
+      expect(texts(backChannel(1_500))).toEqual(["we should ship it"]);
+    });
+
+    test("a track over 25 minutes is stitched across windows, then split into turns", () => {
+      const [first, second] = planWindows(40 * MIN, [
+        { startMs: 0, endMs: 20 * MIN },
+        { startMs: 21 * MIN, endMs: 40 * MIN },
+      ]);
+      const cut = second!.ownedStartMs;
+      // One run crossing the cut, heard by both windows under their own
+      // labels; the other track speaks in its pause just before the cut.
+      const across = run("spk:0", [
+        [cut - 3_900, "before the cut we agreed"],
+        [cut - 800, "after the cut we shipped"],
+      ]);
+      const mic = stitchSpeakers([
+        { window: first!, utterances: [across] },
+        { window: second!, utterances: [{ ...across, speakerLabel: "spk:4" }] },
+      ]);
+      expect(mic.map((u) => u.text)).toEqual([
+        "before the cut we agreed after the",
+        "cut we shipped",
+      ]);
+      const [pieces] = splitTurns([
+        mic,
+        [run("spk:0", [[cut - 1_500, "right"]])],
+      ]);
+      expect(pieces!.map((u) => [u.speakerLabel, u.text])).toEqual([
+        ["speaker_1", "before the cut we agreed"],
+        ["speaker_1", "after the"],
+        ["speaker_1", "cut we shipped"],
+      ]);
+      expect(pieces!.flatMap((u) => u.words)).toEqual(across.words);
+    });
   });
 });
 

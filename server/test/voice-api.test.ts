@@ -11,11 +11,16 @@ import {
 } from "../src/store";
 import { createVoiceApi, type VoiceApiDeps } from "../src/voice/api";
 import { createVoiceWorker } from "../src/voice/worker";
+import { transcribeRecording } from "../src/voice/transcribe";
 import { WORKER_SECRET_HEADER } from "../src/voice/tasks";
 import type { VoiceApiConfig } from "../src/voice/config";
 import { localStore } from "./local-store";
 import { appSchema } from "./auth-fixtures";
 import { issuer, origin, resource, tokenFixture } from "./mcp-fixtures";
+import type {
+  TranscribedUtterance,
+  TranscriptionProvider,
+} from "@milton/voice/stt/provider";
 import {
   fakeGcs,
   fakeKms,
@@ -889,4 +894,116 @@ test("a transient finalize failure never deletes a concurrent retry's audio, whi
     quiet.mockRestore();
     await f.local.dispose();
   }
+});
+
+test("a call returned as one part per track is stored as alternating turns, bleed tagged per turn", async () => {
+  // One part per track, as gemini-3.5-transcribe returned on 2026-12-16;
+  // the mic also heard the remote's "Great news" (an echo).
+  const part = (lines: [number, string][]): TranscribedUtterance => {
+    const words = lines.flatMap(([at, line]) =>
+      line.split(" ").map((text, i) => ({
+        text,
+        startMs: at + i * 400,
+        endMs: at + i * 400 + 300,
+      })),
+    );
+    return {
+      speakerLabel: "spk:0",
+      startMs: words[0]!.startMs,
+      endMs: words.at(-1)!.endMs,
+      text: lines.map(([, line]) => line).join(" "),
+      words,
+    };
+  };
+  const heard = {
+    mic: part([
+      [0, "Morning Sam quick update"],
+      [3_400, "The Ridgeway order shipped Monday"],
+      [5_850, "Great news"],
+      [9_000, "Next is the review"],
+    ]),
+    system: part([
+      [1_800, "Morning go ahead"],
+      [5_800, "Great news"],
+      [11_000, "Thanks Sam"],
+    ]),
+  };
+  const gcs = fakeGcs();
+  const tracks = (
+    [
+      [
+        "mic",
+        [
+          [0, 1_500],
+          [3_400, 5_300],
+          [5_850, 6_550],
+          [9_000, 10_500],
+        ],
+      ],
+      [
+        "system",
+        [
+          [1_800, 2_900],
+          [5_800, 6_500],
+          [11_000, 11_700],
+        ],
+      ],
+    ] as const
+  ).map(([role, spans]) => {
+    const bytes = toneFlac(
+      12_000,
+      spans.map(([a, b]) => [a, b]),
+    );
+    gcs.put(`audio/${role}.flac`, bytes);
+    return {
+      role,
+      object: `audio/${role}.flac`,
+      bytes: bytes.byteLength,
+      duration_ms: 12_000,
+    };
+  });
+  const provider: TranscriptionProvider = {
+    id: "gemini",
+    async transcribeTrack(input) {
+      return {
+        provider: "gemini",
+        model: "fixture-transcribe",
+        audioSeconds: input.durationMs / 1000,
+        utterances: [heard[input.trackRole]],
+      };
+    },
+  };
+  const result = await transcribeRecording(
+    { gcs: gcs.client, provider },
+    {
+      userId: "fixture-user",
+      recordingId: "3f2b8c1e-7a4d-4e2f-9b6a-0c1d2e3f4a5b",
+      captureMode: "dual_track",
+      tracks,
+    },
+  );
+  expect(
+    result.segments.map((s) => [
+      s.speaker,
+      s.start_ms,
+      s.text,
+      s.bleed_suppressed,
+    ]),
+  ).toEqual([
+    ["mic", 0, "Morning Sam quick update", false],
+    ["system:speaker_1", 1_800, "Morning go ahead", false],
+    ["mic", 3_400, "The Ridgeway order shipped Monday", false],
+    ["system:speaker_1", 5_800, "Great news", false],
+    // Tagged on its own: the whole mic run, mostly the person's speech,
+    // would not have been.
+    ["mic", 5_850, "Great news", true],
+    ["mic", 9_000, "Next is the review", false],
+    ["system:speaker_1", 11_000, "Thanks Sam", false],
+  ]);
+  expect(result.speakers.map((s) => s.key)).toEqual([
+    "system:speaker_1",
+    "mic",
+  ]);
+  // Splitting changes no billing: one 12 s track billed, two sent.
+  expect([result.billed_seconds, result.gemini_seconds]).toEqual([12, 24]);
 });

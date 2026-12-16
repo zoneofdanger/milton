@@ -37,7 +37,8 @@ final class JournalTests: TempDirTestCase {
     }
 
     /// The library has no cap: past 500 recordings every one is listed, a page at a time, and
-    /// search and the status filter run in SQLite over all of them.
+    /// search and the status filter run in SQLite over all of them, read newest first from
+    /// an index rather than sorted on every page.
     func testLibraryListsEveryRecordingAPageAtATime() throws {
         let j = try RecoveryJournal(directory: tmp)
         try j.activateAccount("account-a")
@@ -57,6 +58,10 @@ final class JournalTests: TempDirTestCase {
         XCTAssertEqual(try j.library(titleContains: "%_").map(\.id), ["r0007"], "LIKE wildcards are searched for as text")
         XCTAssertEqual(try j.libraryCount(statuses: ["quota_paused"]), 300)
         XCTAssertEqual(try j.libraryCount(statuses: []), 0)
+        for plan in [try j.libraryQueryPlan(), try j.libraryQueryPlan(titleContains: "call", statuses: ["ready"])] {
+            XCTAssertTrue(plan.contains { $0.contains("library_items_newest") }, "\(plan)")
+            XCTAssertFalse(plan.contains { $0.contains("TEMP B-TREE") }, "no sort: \(plan)")
+        }
     }
 
     /// A FLAC is journaled before it is made, and Discard sweeps the recording's whole folder,

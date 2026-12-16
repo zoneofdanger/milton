@@ -182,12 +182,12 @@ public actor TranscriptSyncEngine {
                         guard try stillValid() else { return report }
                         do {
                             try apply(item, into: &report, scope: scope)
-                            if !(try journal.ifSyncScope(scope) { try journal.clearSyncFailure(item.id, in: scope) }) { return report }
+                            if !(try bookkeep(scope) { try journal.clearSyncFailure(item.id, in: scope) }) { return report }
                         } catch VoiceError.accountChanged {
                             return report
                         } catch {
                             if isSystemicStorageError(error) { throw error }
-                            guard try journal.ifSyncScope(scope, {
+                            guard try bookkeep(scope, {
                                 try journal.noteSyncFailure(item.id, syncSeq: item.syncSeq, error: "\(error)", in: scope)
                             }) else { return report }
                             report.skipped.append(item.id)
@@ -209,7 +209,7 @@ public actor TranscriptSyncEngine {
                 guard try stillValid() else { return report }
                 do {
                     try apply(item, into: &report, scope: scope)
-                    if !(try journal.ifSyncScope(scope) { try journal.clearSyncFailure(item.id, in: scope) }) { return report }
+                    if !(try bookkeep(scope) { try journal.clearSyncFailure(item.id, in: scope) }) { return report }
                 } catch VoiceError.accountChanged {
                     return report
                 } catch {
@@ -221,7 +221,7 @@ public actor TranscriptSyncEngine {
                         break
                     }
                     var n = 0
-                    guard try journal.ifSyncScope(scope, {
+                    guard try bookkeep(scope, {
                         n = try journal.noteSyncFailure(item.id, syncSeq: item.syncSeq, error: "\(error)", in: scope)
                     }) else { return report }
                     if n >= Self.maxItemAttempts {
@@ -234,6 +234,7 @@ public actor TranscriptSyncEngine {
                 }
             }
             guard try stillValid() else { return report }
+            // The page's one full commit: it makes the page's bookkeeping durable with it.
             let committed = try journal.ifSyncScope(scope) {
                 let saved = try journal.lastSyncSeq(in: scope)
                 let target = min(page.nextSeq, hold ?? .max)
@@ -245,6 +246,15 @@ public actor TranscriptSyncEngine {
             if !page.hasMore || page.items.isEmpty || hold != nil { break }
         }
         return report
+    }
+
+    /// A sync pass's bookkeeping for one item (library row, manifest, failure count), in
+    /// `scope` only, committed without a disk barrier of its own: the page's cursor commit
+    /// makes it durable, and a page cut short by a crash is replayed from the cursor, which
+    /// rebuilds it. A first sync of hundreds of transcripts then waits on one barrier per page
+    /// instead of several per transcript.
+    private func bookkeep(_ scope: RecoveryJournal.SyncScope, _ body: () throws -> Void) throws -> Bool {
+        try journal.withoutCommitBarrier { try journal.ifSyncScope(scope, body) }
     }
 
     /// Applies one change (public so tests and recovery can drive it without the network).
@@ -264,7 +274,7 @@ public actor TranscriptSyncEngine {
                                              title: item.title, recordedAt: item.recordedAt, durationMs: item.durationMs, deleted: item.deleted)
         if let scope {
             guard !isInvalidated, !Task.isCancelled else { throw VoiceError.accountChanged }
-            let ok = try journal.ifSyncScope(scope) {
+            let ok = try bookkeep(scope) {
                 if item.syncSeq > (try journal.librarySyncSeq(item.id, account: scope.account) ?? 0) {
                     try journal.upsertLibrary(row, account: scope.account)
                 }
@@ -325,7 +335,7 @@ public actor TranscriptSyncEngine {
             }
         }
         if let scope {
-            let ok = try journal.ifSyncScope(scope) {
+            let ok = try bookkeep(scope) {
                 try journal.upsertManifest(manifest, in: scope)
             }
             guard ok else { throw VoiceError.accountChanged }
@@ -381,7 +391,11 @@ public actor TranscriptSyncEngine {
             guard let base = raw.baseAddress else { return true }
             do { try Durable.writeFully(fd, base, raw.count); return true } catch { writeErrno = errno; return false }
         }
-        let synced = written && (fcntl(fd, F_FULLFSYNC) == 0 || fsync(fd) == 0)
+        // fsync, not F_FULLFSYNC: a transcript is a copy of Milton's, which a later sync can
+        // write again, and a drive-cache flush per file (tens of milliseconds) is what made a
+        // first sync of hundreds of transcripts crawl. Recordings and the journal keep
+        // F_FULLFSYNC.
+        let synced = written && fsync(fd) == 0
         if !synced && writeErrno == 0 { writeErrno = errno }
         close(fd)
         guard written, synced else { throw ioOrPOSIX("temp write failed", code: writeErrno) }
@@ -443,7 +457,7 @@ public actor TranscriptSyncEngine {
         }
         m.tombstoned = true
         if let scope {
-            let ok = try journal.ifSyncScope(scope) {
+            let ok = try bookkeep(scope) {
                 try journal.upsertManifest(m, in: scope)
             }
             guard ok else { throw VoiceError.accountChanged }

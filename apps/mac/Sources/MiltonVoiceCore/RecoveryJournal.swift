@@ -210,6 +210,7 @@ public final class RecoveryJournal: @unchecked Sendable {
       account TEXT NOT NULL, recording_id TEXT NOT NULL, sync_seq INTEGER NOT NULL, status TEXT,
       title TEXT, recorded_at TEXT, duration_ms INTEGER, deleted INTEGER NOT NULL DEFAULT 0,
       PRIMARY KEY(account, recording_id));
+    CREATE INDEX library_items_newest ON library_items(account, deleted, recorded_at DESC, recording_id);
     """
 
     deinit { sqlite3_close_v2(db) }
@@ -778,13 +779,43 @@ public final class RecoveryJournal: @unchecked Sendable {
     public func library(includeDeleted: Bool = false, titleContains: String? = nil, statuses: [String]? = nil,
                         limit: Int? = nil, offset: Int = 0) throws -> [LibraryRow] {
         let (filter, args) = try libraryFilter(includeDeleted: includeDeleted, titleContains: titleContains, statuses: statuses)
-        return try query("""
-          SELECT recording_id, sync_seq, status, title, recorded_at, duration_ms, deleted FROM library_items
-          WHERE \(filter) ORDER BY recorded_at DESC, recording_id LIMIT ? OFFSET ?
-          """, args + [.int(Int64(limit ?? -1)), .int(Int64(offset))]).map {
+        return try query(Self.librarySQL(filter), args + [.int(Int64(limit ?? -1)), .int(Int64(offset))]).map {
             LibraryRow(id: $0[0].text!, syncSeq: $0[1].int!, status: $0[2].text, title: $0[3].text, recordedAt: $0[4].text,
                        durationMs: $0[5].int, deleted: $0[6].int == 1)
         }
+    }
+
+    /// Listed newest first straight from `library_items_newest`, with no sort of its own.
+    private static func librarySQL(_ filter: String) -> String {
+        """
+        SELECT recording_id, sync_seq, status, title, recorded_at, duration_ms, deleted FROM library_items
+        WHERE \(filter) ORDER BY recorded_at DESC, recording_id LIMIT ? OFFSET ?
+        """
+    }
+
+    /// How SQLite runs `library` with these filters, one line per step (for tests).
+    func libraryQueryPlan(titleContains: String? = nil, statuses: [String]? = nil) throws -> [String] {
+        let (filter, args) = try libraryFilter(includeDeleted: false, titleContains: titleContains, statuses: statuses)
+        return try query("EXPLAIN QUERY PLAN " + Self.librarySQL(filter), args + [.int(200), .int(0)]).compactMap { $0[3].text }
+    }
+
+    /// Runs `body`'s statements, each committed atomically but without a disk barrier of its
+    /// own (`synchronous=NORMAL`, which in WAL mode skips the sync on commit): they become
+    /// durable at the next full commit, which syncs the log through them. Only for
+    /// bookkeeping a replay rebuilds, and never around file I/O: the lock is held throughout,
+    /// so every other commit (capture, upload) keeps `synchronous=FULL`. Inside an open
+    /// transaction it simply joins it, as SQLite does not change the level there.
+    public func withoutCommitBarrier<T>(_ body: () throws -> T) throws -> T {
+        lock.lock(); defer { lock.unlock() }
+        guard sqlite3_get_autocommit(db) != 0 else { return try body() }
+        try exec("PRAGMA synchronous=NORMAL")
+        let result: T
+        do { result = try body() } catch {
+            try exec("PRAGMA synchronous=FULL")
+            throw error
+        }
+        try exec("PRAGMA synchronous=FULL")
+        return result
     }
 
     /// How many recordings `library` would list with the same filters and no limit.

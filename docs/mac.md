@@ -56,8 +56,9 @@ signed for distribution yet; the voice API it calls has been live since 2026-12-
   the elapsed time, mic and system levels, the capture mode and Stop; during the silence
   warning it adds a countdown bar and Keep.
 - The library window lists every recording of the signed-in account, newest first, 200 at a
-  time with Show more for older ones; search by title and the status filter query the
-  journal, so they cover all of them. It shows one recording:
+  time with Show more for older ones, read in order from an index on
+  `library_items(account, deleted, recorded_at DESC, recording_id)`; search by title and
+  the status filter query the journal, so they cover all of them. It shows one recording:
   TL;DR, summary, speakers with rename and Accept for a suggested name (with the quoted
   evidence), the verbatim `[HH:MM:SS]` transcript as Milton sends it, Copy Markdown, Reveal
   in Finder, Re-summarize, Retry and Delete (confirmed). Retry acts on the audio this Mac
@@ -291,6 +292,11 @@ signed for distribution yet; the voice API it calls has been live since 2026-12-
   briefly locked) and few enough that one bad item never stalls the rest for long. A systemic storage error (unwritable folder,
   read-only volume, out of space, or SQLite failure) stops the page immediately and never
   skips items.
+- Each item's bookkeeping (library row, manifest, failed tries) is committed without a disk
+  barrier of its own (`synchronous=NORMAL` for that commit only); the page's cursor commit,
+  at `synchronous=FULL`, makes the whole page durable with one barrier, and a page cut
+  short by a crash is applied again from the cursor. Capture and upload commits are always
+  `FULL`.
 - The cursor, manifest and failed items belong to one account and transcripts folder, and
   the cached library to one account; switching never clears another's. Choosing another
   folder or switching accounts invalidates and cancels any running sync, so a stale page
@@ -299,7 +305,11 @@ signed for distribution yet; the voice API it calls has been live since 2026-12-
   on Milton meanwhile still has its unmodified file moved to `.trash`.
 - Each recording has one file, `YYYY/MM/YYYY-MM-DD-HHmm-<first 8 of its id>.md` in the
   Mac's time zone when first written, so a retitle keeps it. Writes go to a temp file
-  beside it and `rename()`.
+  beside it, `fsync` (not `F_FULLFSYNC`: a transcript is a copy Milton can send again,
+  and a drive-cache flush per file is what made a first sync of hundreds crawl) and
+  `rename()`. So a power cut just after a write can leave that transcript damaged; the
+  next sync then treats it as edited by the person, leaves it, and writes Milton's text
+  beside it as a conflict file.
 - A file is replaced only while its SHA-256 is the one Milton last wrote. If the person
   edited it, their file stays and the server's version is written to
   `<stem>.conflict-YYYYMMDD-HHmmss.md`, with `-2`, `-3`… so no conflict file is

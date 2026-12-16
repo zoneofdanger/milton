@@ -17,8 +17,9 @@ person's AIs search the transcripts. Written memos and `get_report` do not chang
 spoken words reach a report. This file describes what is built: the voice API
 (`milton-voice`) and its worker (`milton-voice-worker`), both in `server/src/voice/`, the
 `@milton/voice` package they share, and the three read-only transcript tools AIs call
-through MCP ([mcp](mcp.md#the-transcript-tools)). The Mac app comes later, and neither service is
-deployed yet.
+through MCP ([mcp](mcp.md#the-transcript-tools)). The Mac app ([mac](mac.md)) is their
+client. Both services serve in production; which revisions serve is in
+[serving](deploy/serving.md).
 
 ## Tables
 

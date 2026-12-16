@@ -74,6 +74,36 @@ final class JournalTests: TempDirTestCase {
         XCTAssertFalse(FileManager.default.fileExists(atPath: s.directory.path))
         XCTAssertEqual(try j.localAudioFiles(s.id), [])
     }
+
+    /// A Discard whose files cannot all be removed is never forgotten: the recording stays
+    /// listed as discarding with the reason, never uploads, and a later pass deletes it once
+    /// the files can go.
+    func testADiscardThatCannotDeleteStaysListedAndIsRetried() async throws {
+        let j = try RecoveryJournal(directory: tmp.appendingPathComponent("j"))
+        let s = try makeSealedRecording(j, seconds: 1)
+        let backend = FakeVoiceBackend()
+        let manager = UploadManager(journal: j, api: VoiceAPIClient(baseURL: URL(string: "https://voice.test")!, transport: backend, auth: StaticAuth()),
+                                    storage: backend, pause: { _ in })
+        try FileManager.default.setAttributes([.posixPermissions: 0o500], ofItemAtPath: s.directory.path)
+        defer { try? FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: s.directory.path) }
+        do { try await manager.discard(s.id, reason: "discarded"); XCTFail("the files could not have gone") } catch {}
+        let rec = try XCTUnwrap(j.recording(s.id))
+        XCTAssertEqual(rec.state, .discarding)
+        XCTAssertNotNil(rec.lastError, "the reason is kept for the person")
+        XCTAssertEqual(try j.recordings(in: [.discarding]).map(\.id), [s.id], "still listed")
+        XCTAssertFalse(try j.localAudioFiles(s.id).isEmpty)
+        let pending = await manager.processPending(accountKey: "key:a")
+        XCTAssertEqual(pending, [:], "never uploaded")
+        let stuck = await manager.finishPendingDiscards()
+        XCTAssertEqual(Array(stuck.keys), [s.id], "tried again, and still reported")
+        try FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: s.directory.path)
+        let done = await manager.finishPendingDiscards()
+        XCTAssertEqual(done, [:])
+        XCTAssertEqual(try j.recording(s.id)?.state, .discarded)
+        XCTAssertEqual(try j.recording(s.id)?.sealedReason, "discarded")
+        XCTAssertFalse(FileManager.default.fileExists(atPath: s.directory.path))
+        XCTAssertEqual(backend.requestCount, 0)
+    }
 }
 
 final class CrashRecoveryTests: TempDirTestCase {

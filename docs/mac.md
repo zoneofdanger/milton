@@ -41,7 +41,10 @@ signed for distribution yet; the voice API it calls has been live since 2026-12-
   Milton) shows what it waits for and offers Retry (Upload anyway when damaged,
   Upload again when deleted on Milton), Reveal Audio and Discard, which asks first because
   the audio is the only copy and then deletes the recording's whole folder (segments,
-  FLACs and anything an interrupted step left). Another account's recordings are listed,
+  FLACs and anything an interrupted step left). Discard and Delete everywhere journal the
+  intent first: if a file cannot be removed, the recording stays listed as not yet deleted
+  from this Mac, with the reason, Delete again and Reveal Audio, nothing about it uploads,
+  and every pass tries the deletion again. Another account's recordings are listed,
   never uploaded. One made while signed out offers Add to this account instead of Retry.
 - After each sign-in, once Milton has confirmed the account, the menu asks once whether to
   add the recordings made on this Mac while signed out to that account; Not now leaves

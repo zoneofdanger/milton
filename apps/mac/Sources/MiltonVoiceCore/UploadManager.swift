@@ -100,12 +100,22 @@ public actor UploadManager {
     /// cancelled and waited for, then the recording is marked discarded and its local files
     /// deleted (`RecoveryJournal.discard`). Returns false when there was nothing to discard.
     @discardableResult
-    public func discard(_ id: String, reason: String) async throws -> Bool {
+    public func discard(_ id: String, reason: String?) async throws -> Bool {
         if let task = running[id] {
             task.cancel()
             _ = await task.value
         }
         return try journal.discard(id, reason: reason)
+    }
+
+    /// Tries again to delete the files of every recording whose discard could not finish
+    /// (`discarding`). Returns those that still could not be removed, with why.
+    public func finishPendingDiscards() async -> [String: String] {
+        var failed: [String: String] = [:]
+        for r in (try? journal.recordings(in: [.discarding])) ?? [] {
+            do { try await discard(r.id, reason: nil) } catch { failed[r.id] = error.localizedDescription }
+        }
+        return failed
     }
 
     /// Drives one recording as far as it can go now, pinned to its owning account throughout
@@ -152,7 +162,7 @@ public actor UploadManager {
                     return try await finalize(rec, accountKey: owner)
                 case .finalized:
                     return .finalizedAndDeleted(status: rec.serverStatus ?? "")
-                case .recording, .discarded, .damaged, .needsAttention, .deletedOnServer:
+                case .recording, .discarded, .discarding, .damaged, .needsAttention, .deletedOnServer:
                     return .preserved(rec.state.rawValue)
                 }
             } catch VoiceError.accountChanged {

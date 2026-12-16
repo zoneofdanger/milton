@@ -62,7 +62,7 @@ struct MenuBarView: View {
                 .frame(maxWidth: .infinity, alignment: .leading)
                 .background(Theme.sheetBar)
             }
-            ForEach(model.attention + model.unowned, id: \.id) { r in
+            ForEach(model.cleanup + model.attention + model.unowned, id: \.id) { r in
                 HeldRecordingRow(model: model, recording: r)
             }
             if !model.otherAccount.isEmpty {

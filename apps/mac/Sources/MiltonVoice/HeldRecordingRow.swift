@@ -4,7 +4,8 @@ import SwiftUI
 /// One recording held on this Mac for the person (paused over quota, upload stopped, damaged
 /// by a crash, or deleted on Milton), with what it waits for and what they can do: Retry (or
 /// Upload anyway / Upload again), Reveal Audio, and Discard after a confirmation. A recording
-/// made while signed out offers "Add to this account" instead of Retry.
+/// made while signed out offers "Add to this account" instead of Retry. One whose discard
+/// could not delete every file says why and offers Delete again.
 struct HeldRecordingRow: View {
     @Bindable var model: AppModel
     let recording: RecoveryJournal.Recording
@@ -12,9 +13,28 @@ struct HeldRecordingRow: View {
     var otherAccount = false
     /// Made while signed out: it uploads only once the person adds it to an account.
     var unowned: Bool { recording.accountKey == nil }
+    /// Discarded or deleted, with files left that could not be removed yet.
+    var pendingCleanup: Bool { recording.state == .discarding }
     @State private var confirmDiscard = false
 
     var body: some View {
+        if pendingCleanup { cleanupRow } else { heldRow }
+    }
+
+    private var cleanupRow: some View {
+        VStack(alignment: .leading, spacing: 4) {
+            Text(recording.title ?? "Recording").lineLimit(1)
+            Text(AppModel.status(recording)).font(.caption).foregroundStyle(Theme.stampRed).lineLimit(3)
+            HStack(spacing: 10) {
+                Button("Delete again") { model.discard(recording.id) }
+                Button("Reveal Audio") { model.revealAudio(recording.id) }
+            }
+            .font(.caption.weight(.semibold))
+            .controlSize(.small)
+        }
+    }
+
+    private var heldRow: some View {
         VStack(alignment: .leading, spacing: 4) {
             HStack {
                 Text(recording.title ?? "Recording").lineLimit(1)

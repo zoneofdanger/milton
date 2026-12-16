@@ -60,6 +60,9 @@ final class AppModel {
     var attention: [RecoveryJournal.Recording] = []
     /// Recordings that belong to another account: kept, never uploaded here.
     var otherAccount: [RecoveryJournal.Recording] = []
+    /// Recordings the person discarded or deleted whose files could not all be removed yet:
+    /// listed (whatever their account) until they are, and tried again on every pass.
+    var cleanup: [RecoveryJournal.Recording] = []
     /// Recordings made while signed out: kept on this Mac until the person adds them to an
     /// account (asked once per sign-in, `askToAddUnowned`) or discards them.
     var unowned: [RecoveryJournal.Recording] = []
@@ -141,6 +144,7 @@ final class AppModel {
         attention = needing.filter { $0.accountKey != nil && (accountKey == nil || $0.accountKey == accountKey) }
         otherAccount = accountKey == nil ? [] : (needing + pending).filter { $0.accountKey != nil && $0.accountKey != accountKey }
         askToAddUnowned = accountKey != nil && !unowned.isEmpty && (try? journal.meta(Self.unownedAskedKey)) != accountKey
+        cleanup = (try? journal.recordings(in: [.discarding])) ?? []
         micPermission = CapturePermissions.microphone
     }
 
@@ -296,6 +300,14 @@ final class AppModel {
             }
             _ = try? CrashRecovery.recoverAll(journal)
         }
+        if let uploads {
+            // Discards whose files would not go: try again, and say so while any remain.
+            let stuck = await uploads.finishPendingDiscards()
+            if let why = stuck.values.first {
+                lastError = "\(stuck.count) discarded recording(s) could not be deleted from this Mac (\(why)). "
+                    + "Milton Voice keeps trying; Reveal Audio shows the files."
+            }
+        }
         refreshLocal()
         // A credential Milton has not confirmed yet (offline at sign-in, or a relaunch) is
         // checked again first.
@@ -375,7 +387,8 @@ final class AppModel {
         guard let uploads else { return }
         Task {
             do { try await uploads.discard(localID, reason: "discarded") } catch {
-                lastError = "Could not discard: \(Self.describe(error))"
+                lastError = "Could not delete this recording from this Mac: \(Self.describe(error)). It stays listed, and "
+                    + "Milton Voice keeps trying."
             }
             refreshLocal()
         }
@@ -389,6 +402,7 @@ final class AppModel {
             : r.sealedReason == "packaging" ? "Audio missing or changed" : "Damaged by a crash") + (r.lastError.map { ": \($0)" } ?? "")
         case .needsAttention: "Upload stopped" + (r.lastError.map { ": \($0)" } ?? "")
         case .deletedOnServer: "Deleted on Milton; the audio is still on this Mac"
+        case .discarding: "Could not be deleted from this Mac yet" + (r.lastError.map { ": \($0)" } ?? "")
         default: "Waiting to upload" + (r.lastError.map { " (\($0))" } ?? "")
         }
     }
@@ -538,7 +552,8 @@ final class AppModel {
     func delete(_ id: String) async {
         if let journal, let uploads, let rec = try? journal.recording(serverID: id) {
             do { try await uploads.discard(rec.id, reason: "deleted") } catch {
-                lastError = "Could not delete this recording's audio from this Mac: \(Self.describe(error))"
+                lastError = "Could not delete this recording's audio from this Mac: \(Self.describe(error)). It stays "
+                    + "listed on this Mac, and Milton Voice keeps trying."
             }
         }
         do { _ = try await api.delete(id) } catch { await failed(error) }

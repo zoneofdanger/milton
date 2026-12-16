@@ -24,6 +24,10 @@ public enum RecordingState: String, Sendable, CaseIterable {
     case quotaPaused = "quota_paused"
     /// Removed by the person on this Mac: no further upload, sync never re-uploads it.
     case discarded
+    /// The person discarded or deleted it, but some of its files could not be removed yet:
+    /// never uploaded, shown to the person until every file is gone, and the deletion tried
+    /// again on every pass.
+    case discarding
     /// Crash recovery found a missing or changed segment, or fewer frames than the journal
     /// had made durable: the files are left exactly as found and nothing uploads or deletes
     /// them until the person chooses.
@@ -155,7 +159,7 @@ public final class RecoveryJournal: @unchecked Sendable {
       server_id TEXT NOT NULL UNIQUE,
       created_at REAL NOT NULL, updated_at REAL NOT NULL,
       state TEXT NOT NULL CHECK (state IN ('recording','sealed','encoded','uploading','uploaded','finalized','quota_paused','discarded',
-                                           'damaged','needs_attention','deleted_on_server')),
+                                           'discarding','damaged','needs_attention','deleted_on_server')),
       capture_mode TEXT NOT NULL CHECK (capture_mode IN ('dual_track','mic_only')),
       recorded_at TEXT NOT NULL, start_host_seconds REAL NOT NULL,
       title TEXT, space TEXT, audio_retention TEXT,
@@ -548,17 +552,26 @@ public final class RecoveryJournal: @unchecked Sendable {
     static func placeholders(_ n: Int) -> String { Array(repeating: "?", count: n).joined(separator: ",") }
 
     /// The states the person can discard a recording from: anything whose audio is still on
-    /// this Mac. A crash-left `recording` row counts too (a start that failed is discarded).
+    /// this Mac, including one whose earlier discard is still pending. A crash-left
+    /// `recording` row counts too (a start that failed is discarded).
     public static let discardable: [RecordingState] = [.recording, .sealed, .encoded, .uploading, .uploaded, .quotaPaused,
-                                                       .damaged, .needsAttention, .deletedOnServer]
+                                                       .damaged, .needsAttention, .deletedOnServer, .discarding]
 
-    /// The person's Discard, or Delete everywhere: marked discarded first, so any step of an
-    /// upload still finishing finds it changed and stops, then every local file deleted.
-    /// Returns false when there was nothing to discard (already finalized or discarded).
+    /// The person's Discard, or Delete everywhere. The intent is journaled first
+    /// (`discarding`), so any step of an upload still finishing finds it changed and stops,
+    /// and a crash or a file that will not go leaves it listed and retried rather than
+    /// forgotten. Then every local file is deleted, and only then is it `discarded`. A file
+    /// that cannot be removed throws, with the reason kept on the recording. Returns false
+    /// when there was nothing to discard (already finalized or discarded). `reason` nil
+    /// keeps the one recorded when it was first discarded.
     @discardableResult
-    public func discard(_ id: String, reason: String) throws -> Bool {
-        do { try setState(id, .discarded, from: Self.discardable, reason: reason) } catch VoiceError.stateChanged { return false }
-        try deleteLocalAudio(id)
+    public func discard(_ id: String, reason: String?) throws -> Bool {
+        do { try setState(id, .discarding, from: Self.discardable, reason: reason) } catch VoiceError.stateChanged { return false }
+        do { try deleteLocalAudio(id) } catch {
+            try? setError(id, "\(error.localizedDescription)")
+            throw error
+        }
+        try setState(id, .discarded, from: [.discarding])
         return true
     }
 

@@ -21,7 +21,9 @@ import os
 ///   if finalize was asked it is kept as `deleted_on_server` for the person to review.
 /// - Concurrent `syncNow()` calls share one run, so pages never interleave; an item older
 ///   than what was applied for its recording, or with a malformed id, is skipped; one item
-///   that keeps failing is retried a few times and then skipped, so it never wedges the rest.
+///   that keeps failing is retried a few times and then parked, so it never wedges the rest.
+///   A parked item stays in the journal: the person's Sync Now (`retryParked`) fetches it
+///   again and applies it once whatever blocked it is fixed.
 /// - The cursor, manifest and failures belong to one account and transcripts folder
 ///   (`RecoveryJournal.SyncScope`): a folder never synced starts over, and switching account
 ///   or folder and back carries on where that pair left off.
@@ -52,7 +54,8 @@ public actor TranscriptSyncEngine {
     private var beforeReplace: (@Sendable (URL) -> Void)?
 
     func setBeforeReplaceForTesting(_ f: (@Sendable (URL) -> Void)?) { beforeReplace = f }
-    /// Attempts at one item before it is skipped.
+    /// Attempts at one item before it is parked: enough to ride out a passing error (a file
+    /// briefly locked), few enough that one bad item never holds the cursor for long.
     public static let maxItemAttempts = 5
 
     public static func defaultRoot() -> URL {
@@ -97,14 +100,20 @@ public actor TranscriptSyncEngine {
     }
 
     /// Pages through every change since the saved cursor. The saved cursor advances only past
-    /// items fully applied (or given up on); applying an item twice changes nothing. A call
-    /// made while a sync runs joins it.
+    /// items fully applied (or parked); applying an item twice changes nothing. A call made
+    /// while a sync runs joins it. `retryParked` (the person's Sync Now) first fetches the
+    /// parked items again from just before the oldest, without moving the saved cursor back,
+    /// so a transcript that failed for good earlier is written once the problem is fixed.
     @discardableResult
-    public func syncNow(pageSize: Int = 50) async throws -> Report {
+    public func syncNow(pageSize: Int = 50, retryParked: Bool = false) async throws -> Report {
         if let running, !running.isCancelled {
-            do { return try await running.value } catch is CancellationError where isInvalidated || running.isCancelled { return Report() }
+            if retryParked {
+                _ = try? await running.value // then a run of its own that retries
+            } else {
+                do { return try await running.value } catch is CancellationError where isInvalidated || running.isCancelled { return Report() }
+            }
         }
-        let task = Task { try await self.run(pageSize: pageSize) }
+        let task = Task { try await self.run(pageSize: pageSize, retryParked: retryParked) }
         running = task
         defer { if running == task { running = nil } }
         do {
@@ -127,7 +136,7 @@ public actor TranscriptSyncEngine {
         return false
     }
 
-    private func run(pageSize: Int) async throws -> Report {
+    private func run(pageSize: Int, retryParked: Bool) async throws -> Report {
         guard let api else { throw VoiceError.auth("not signed in") }
         guard !isInvalidated, !Task.isCancelled else { return Report() }
         let syncRoot = root.standardizedFileURL.path
@@ -146,20 +155,52 @@ public actor TranscriptSyncEngine {
         }
         guard try stillValid() else { return Report() }
         var report = Report()
+        /// One page after `seq`, or nil when the pass must stop quietly (account or folder
+        /// changed, or cancelled).
+        func fetch(after seq: Int64) async throws -> SyncPage? {
+            do {
+                let page = try await api.sync(afterSeq: seq, limit: pageSize, accountKey: activeAccount)
+                return try stillValid() ? page : nil
+            } catch VoiceError.accountChanged {
+                return nil
+            } catch is CancellationError {
+                return nil
+            } catch let e as URLError where e.code == .cancelled && (isInvalidated || Task.isCancelled) {
+                return nil
+            }
+        }
         var cursor = try journal.lastSyncSeq(in: scope)
+        if retryParked {
+            let parked = try journal.parkedSyncItems(minAttempts: Self.maxItemAttempts, in: scope)
+            if let oldest = parked.values.min() {
+                // Replays up to the saved cursor; the pass below takes what comes after it.
+                var replay = oldest - 1
+                while replay < cursor {
+                    guard let page = try await fetch(after: replay) else { return report }
+                    report.pages += 1
+                    for item in page.items where item.syncSeq <= cursor && parked[item.id] != nil {
+                        guard try stillValid() else { return report }
+                        do {
+                            try apply(item, into: &report, scope: scope)
+                            if !(try journal.ifSyncScope(scope) { try journal.clearSyncFailure(item.id, in: scope) }) { return report }
+                        } catch VoiceError.accountChanged {
+                            return report
+                        } catch {
+                            if isSystemicStorageError(error) { throw error }
+                            guard try journal.ifSyncScope(scope, {
+                                try journal.noteSyncFailure(item.id, syncSeq: item.syncSeq, error: "\(error)", in: scope)
+                            }) else { return report }
+                            report.skipped.append(item.id)
+                        }
+                    }
+                    guard page.hasMore, page.nextSeq > replay else { break }
+                    replay = page.nextSeq
+                }
+            }
+        }
         while true {
             guard try stillValid() else { return report }
-            let page: SyncPage
-            do {
-                page = try await api.sync(afterSeq: cursor, limit: pageSize, accountKey: activeAccount)
-            } catch VoiceError.accountChanged {
-                return report
-            } catch is CancellationError {
-                return report
-            } catch let e as URLError where e.code == .cancelled && (isInvalidated || Task.isCancelled) {
-                return report
-            }
-            guard try stillValid() else { return report }
+            guard let page = try await fetch(after: cursor) else { return report }
             report.pages += 1
             // Held back to just before the first item that failed and may still succeed.
             var hold: Int64?
@@ -184,7 +225,7 @@ public actor TranscriptSyncEngine {
                         n = try journal.noteSyncFailure(item.id, syncSeq: item.syncSeq, error: "\(error)", in: scope)
                     }) else { return report }
                     if n >= Self.maxItemAttempts {
-                        try journal.ifSyncScope(scope) { try journal.clearSyncFailure(item.id, in: scope) }
+                        // Parked: kept in the journal for Sync Now, and the rest moves on.
                         report.skipped.append(item.id)
                     } else {
                         report.failed.append(item.id)

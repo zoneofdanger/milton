@@ -294,12 +294,18 @@ final class AppModel {
         await syncNow()
     }
 
-    func syncNow() async {
+    /// `retryParked`: the person chose Sync Now, so transcripts that failed for good are
+    /// tried again too.
+    func syncNow(retryParked: Bool = false) async {
         guard signedIn != nil, let sync else { return }
         do {
-            let r = try await sync.syncNow()
-            if !r.skipped.isEmpty {
-                lastError = "Skipped \(r.skipped.count) transcript(s) that could not be saved."
+            let r = try await sync.syncNow(retryParked: retryParked)
+            let parked = (try? journal.map {
+                try $0.parkedSyncItems(minAttempts: TranscriptSyncEngine.maxItemAttempts, in: $0.activeSyncScope()).count
+            }) ?? 0
+            if parked > 0 {
+                lastError = "\(parked) transcript(s) could not be saved in the transcripts folder. Fix the problem, then "
+                    + "choose Sync Now in Settings to try them again."
             } else if !r.failed.isEmpty {
                 lastError = "Could not save \(r.failed.count) transcript(s); will retry."
             } else if !r.conflicts.isEmpty {

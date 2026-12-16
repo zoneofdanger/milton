@@ -219,7 +219,8 @@ final class TranscriptSyncTests: TempDirTestCase {
     }
 
     /// A malformed id is skipped, a stale item never goes back, and an item that keeps
-    /// failing holds the cursor only for a few tries, never the items after it.
+    /// failing holds the cursor only for a few tries, never the items after it; it is parked,
+    /// and the person's Sync Now writes it once the cause is fixed.
     func testBadStaleAndFailingItemsNeverWedgeTheRest() async throws {
         let j = try RecoveryJournal(directory: tmp.appendingPathComponent("j"))
         let e = engine(j)
@@ -238,7 +239,10 @@ final class TranscriptSyncTests: TempDirTestCase {
             ["id": poison, "sync_seq": 7, "deleted": false, "status": "ready", "recorded_at": "2025-06-01T12:00:00.000Z", "markdown": "p\n"],
             ["id": good, "sync_seq": 8, "deleted": false, "status": "ready", "recorded_at": recordedAt, "markdown": "g\n"],
         ]]
-        let t = ScriptedTransport(Array(repeating: (200, [:], json(page)), count: TranscriptSyncEngine.maxItemAttempts))
+        let caughtUp: [String: Any] = ["next_seq": 8, "has_more": false, "items": [Any]()]
+        // Five passes, then two Sync Nows of a replay and a caught-up page each.
+        let t = ScriptedTransport(Array(repeating: (200, [:], json(page)), count: TranscriptSyncEngine.maxItemAttempts)
+            + Array(repeating: [(200, [:], json(page)), (200, [:], json(caughtUp))], count: 2).flatMap { $0 })
         let synced = engine(j, api: VoiceAPIClient(baseURL: URL(string: "https://voice.test")!, transport: t, auth: StaticAuth()))
         let first = try await synced.syncNow()
         XCTAssertEqual(first.failed, [poison])
@@ -247,7 +251,18 @@ final class TranscriptSyncTests: TempDirTestCase {
         for _ in 2..<TranscriptSyncEngine.maxItemAttempts { _ = try await synced.syncNow() }
         let last = try await synced.syncNow()
         XCTAssertEqual(last.skipped, [poison])
-        XCTAssertEqual(try j.lastSyncSeq(), 8, "given up on, the cursor moves past it")
+        XCTAssertEqual(try j.lastSyncSeq(), 8, "parked, the cursor moves past it")
+
+        // Parked, not forgotten: once the folder is fixed, the person's Sync Now writes it.
+        let stillBlocked = try await synced.syncNow(retryParked: true)
+        XCTAssertEqual(stillBlocked.skipped, [poison], "still blocked: still parked")
+        try FileManager.default.removeItem(at: root.appendingPathComponent("2025"))
+        let fixed = try await synced.syncNow(retryParked: true)
+        XCTAssertEqual(fixed.written, 1)
+        XCTAssertEqual(try read(root.appendingPathComponent("2025/06/2025-06-01-0800-0badf00d.md")), "p\n")
+        XCTAssertEqual(try j.lastSyncSeq(), 8, "the saved cursor never went back")
+        XCTAssertEqual(try j.parkedSyncItems(minAttempts: 1, in: j.activeSyncScope()), [:])
+        XCTAssertEqual(t.requests.suffix(2).map { $0.url!.query! }, ["after_seq=6&limit=50", "after_seq=8&limit=50"])
     }
 
     /// An account switch or folder change during an in-flight sync stops the old pass from

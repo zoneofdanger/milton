@@ -26,7 +26,7 @@ struct SettingsView: View {
                 HStack {
                     Button("Choose…", action: chooseFolder)
                     Button("Open") { model.openTranscriptsFolder() }
-                    Button("Sync Now") { Task { await model.syncNow() } }.disabled(model.signedIn == nil)
+                    Button("Sync Now") { Task { await model.syncNow(retryParked: true) } }.disabled(model.signedIn == nil)
                 }
                 Text("Your edits are never overwritten: an update to a file you changed is saved beside it as .conflict-….md.")
                     .font(.caption).foregroundStyle(Theme.muted)

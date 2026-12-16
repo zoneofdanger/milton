@@ -744,6 +744,17 @@ public final class RecoveryJournal: @unchecked Sendable {
         }
     }
 
+    /// Items that failed at least `minAttempts` times in `scope` (parked): recording id to the
+    /// `sync_seq` of the item that failed.
+    public func parkedSyncItems(minAttempts: Int, in scope: SyncScope) throws -> [String: Int64] {
+        var out: [String: Int64] = [:]
+        for row in try query("SELECT recording_id, sync_seq FROM sync_failures WHERE account=? AND root=? AND attempts >= ?",
+                             [.text(scope.account), .text(scope.root), .int(Int64(minAttempts))]) {
+            out[row[0].text!] = row[1].int!
+        }
+        return out
+    }
+
     /// Forgets `recordingID`'s failures in `scope` once an item for it applied.
     public func clearSyncFailure(_ recordingID: String, in scope: SyncScope) throws {
         try run("DELETE FROM sync_failures WHERE account=? AND root=? AND recording_id=?",

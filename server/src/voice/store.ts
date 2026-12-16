@@ -185,7 +185,7 @@ const sameTracks = (a: UploadSession[] | null, b: UploadSession[]) => {
 };
 /** What a tombstone keeps: its id, sync sequence and what storage it still
  * owes (upload_sessions, audio_tracks) until storage_cleared_at is set. */
-const TOMBSTONE = sql`deleted_at=now(),storage_cleared_at=NULL,title=NULL,title_source=NULL,space=NULL,time_anchors=NULL,lease_id=NULL,lease_expires_at=NULL,stage_version=stage_version+1,enqueued_at=NULL,retry_at=NULL`;
+const TOMBSTONE = sql`deleted_at=now(),storage_cleared_at=NULL,title=NULL,title_source=NULL,space=NULL,lease_id=NULL,lease_expires_at=NULL,stage_version=stage_version+1,enqueued_at=NULL,retry_at=NULL`;
 
 export const notFound = () =>
   new StoreError("not_found", "No such recording.", 404);
@@ -490,7 +490,6 @@ export interface NewRecording {
   title?: string;
   space?: string;
   audio_retention?: AudioRetention;
-  time_anchors?: unknown;
   tracks: UploadSession[];
 }
 export type SyncItem =
@@ -644,10 +643,10 @@ export function voiceStore(db: StoreDatabase, userId: string) {
           );
         const seq = await nextSyncSeq(tx, userId);
         const inserted =
-          await tx.query(sql`INSERT INTO voice_recordings(id,user_id,sync_seq,title,title_source,capture_mode,space,audio_retention,status,recorded_at,time_anchors,upload_sessions)
+          await tx.query(sql`INSERT INTO voice_recordings(id,user_id,sync_seq,title,title_source,capture_mode,space,audio_retention,status,recorded_at,upload_sessions)
           VALUES(${input.id},${userId},${seq},${input.title ?? null},${input.title ? "user" : null},${input.capture_mode},${input.space ?? null},
             ${input.audio_retention ?? account.default_audio_retention},'uploading',${input.recorded_at.toISOString()},
-            ${input.time_anchors === undefined ? null : JSON.stringify(input.time_anchors)}::jsonb,${JSON.stringify(input.tracks)}::jsonb)
+            ${JSON.stringify(input.tracks)}::jsonb)
           ON CONFLICT (id) DO NOTHING RETURNING id`);
         // Another account holds this id: the same answer as a used one.
         if (!inserted.length) throw recordingExists();

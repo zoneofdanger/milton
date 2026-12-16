@@ -93,7 +93,7 @@ above its login's 30 s statement timeout (its pool sets the same 30 s).
   needs `milton:write` (a `read_write` key), or it answers 403 `insufficient_scope`.
   Errors are JSON: `{error, message, …}`.
 - `POST /v1/recordings` takes the Mac app's recording id, capture mode, recording time,
-  optional title, space, retention and time anchors, and each track's size (and
+  optional title, space and retention, and each track's size (and
   optional CRC32C), each at most about 484 MB (1.05 times 4 hours of 16 kHz 16-bit
   PCM). `dual_track` sends `mic` and `system`, `mic_only` sends `mic`. It answers 201
   with one Cloud Storage resumable upload URL per track (made outside any transaction)

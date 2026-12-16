@@ -97,15 +97,6 @@ const createInput = z
     title: line(200).optional(),
     space: line(100).optional(),
     audio_retention: z.enum(AUDIO_RETENTIONS).optional(),
-    time_anchors: z
-      .array(
-        z.strictObject({
-          track_ms: z.int().min(0).max(MAX_RECORDING_MS),
-          wall_time: z.iso.datetime({ offset: true }),
-        }),
-      )
-      .max(2_000)
-      .optional(),
     tracks: z
       .array(
         z.strictObject({
@@ -274,7 +265,6 @@ export function createVoiceApi(config: VoiceApiConfig, deps: VoiceApiDeps) {
         title: input.title,
         space: input.space,
         audio_retention: input.audio_retention,
-        time_anchors: input.time_anchors,
         tracks: declared,
       });
       // A retry reuses the sessions made before; otherwise one per track,

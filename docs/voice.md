@@ -188,8 +188,8 @@ statement timeout (its pool sets the same 30 s).
   `voice_disabled`), as a summary is a paid call.
 - `GET` and `PATCH /v1/settings`: the account (`account_id`, the Milton user id, `m_`
   and a UUID), then default retention, whether AIs may read transcripts and the
-  quota. Transcription always runs on Gemini: there is no own
-  provider key, setting or route.
+  quota; like every route, 403 `account_unavailable` once the account is being deleted.
+  Transcription always runs on Gemini: there is no own provider key, setting or route.
 
 ## The worker
 

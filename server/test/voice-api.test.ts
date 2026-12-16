@@ -966,7 +966,8 @@ test("pre-erase stops publishing, ends uploads and empties storage; post-erase c
     expect(f.gcs.objects.size).toBe(0);
     // A stage leased before the purge cannot publish after it.
     expect((await f.runTask(0)).body.status).not.toBe("transcript_ready");
-    // And the account takes no new writes.
+    // And the account takes no new writes, and answers no reads.
+    expect((await f.call(token, "GET", "/v1/settings")).status).toBe(403);
     expect(
       await f.call(token, "POST", "/v1/recordings", {
         recording_id: crypto.randomUUID(),

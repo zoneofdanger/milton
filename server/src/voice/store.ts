@@ -1103,7 +1103,8 @@ export function voiceStore(db: StoreDatabase, userId: string) {
           mcp_transcripts_enabled: boolean | null;
           voice_test_enabled: boolean | null;
         }>(sql`SELECT u.test_account AS test,a.default_audio_retention,a.mcp_transcripts_enabled,a.voice_test_enabled
-          FROM users u LEFT JOIN voice_accounts a ON a.user_id=u.id WHERE u.id=${userId} AND u.status='active'`)
+          FROM users u LEFT JOIN voice_accounts a ON a.user_id=u.id
+          WHERE u.id=${userId} AND u.status='active' AND NOT coalesce(a.deleting,false)`)
       )[0];
       if (!row) throw accountUnavailable();
       return {

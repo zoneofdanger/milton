@@ -262,4 +262,43 @@ final class AuthTests: XCTestCase {
         let rotatedSecret = fictionalConnectionKey.replacingOccurrences(of: "00000000001", with: "00000000002")
         XCTAssertEqual(Credential.connectionKey(rotatedSecret).accountKey, k, "the secret plays no part")
     }
+
+    /// A spent grant (invalid_grant) on a pinned account still reports sign-in expiry rather
+    /// than accountChanged, for both bearer() and refreshAfterUnauthorized().
+    func testSpentGrantOnPinnedAccountReportsExpiryNotAccountChanged() async throws {
+        let jwt = fakeJWT(["iss": "https://auth.test/api/auth", "sub": "user-fictional-exp"])
+        let spent = OAuthTokens(accessToken: jwt, refreshToken: "rt-spent",
+                                expiresAt: Date().addingTimeInterval(-10),
+                                scope: "openid milton:read milton:write", clientID: "client-fictional-1",
+                                tokenEndpoint: "https://auth.test/api/auth/oauth2/token")
+        let server = FakeAuthServer()
+        // Spend rt-1 once so FakeAuthServer has a non-matching/spent token and returns invalid_grant for rt-spent.
+        let kc1 = InMemoryKeychainStore()
+        let s1 = AuthStore(keychain: kc1, oauth: OAuthClient(config: FakeAuthServer.config, transport: server))
+        try await s1.signIn(tokens: spent)
+        let fetched1 = await s1.activeAccountKey()
+        let key1 = try XCTUnwrap(fetched1)
+        do {
+            _ = try await s1.bearer(forAccount: key1)
+            XCTFail("expected sign-in expired")
+        } catch VoiceError.auth(let msg) {
+            XCTAssertTrue(msg.contains("expired"), msg)
+        }
+
+        let live = OAuthTokens(accessToken: jwt, refreshToken: "rt-spent",
+                               expiresAt: Date().addingTimeInterval(3600),
+                               scope: "openid milton:read milton:write", clientID: "client-fictional-1",
+                               tokenEndpoint: "https://auth.test/api/auth/oauth2/token")
+        let kc2 = InMemoryKeychainStore()
+        let s2 = AuthStore(keychain: kc2, oauth: OAuthClient(config: FakeAuthServer.config, transport: server))
+        try await s2.signIn(tokens: live)
+        let fetched2 = await s2.activeAccountKey()
+        let key2 = try XCTUnwrap(fetched2)
+        do {
+            _ = try await s2.refreshAfterUnauthorized(rejected: jwt, forAccount: key2)
+            XCTFail("expected sign-in expired")
+        } catch VoiceError.auth(let msg) {
+            XCTAssertTrue(msg.contains("expired"), msg)
+        }
+    }
 }

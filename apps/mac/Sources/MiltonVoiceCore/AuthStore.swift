@@ -555,6 +555,10 @@ public actor AuthStore: AuthProviding {
         let fresh: OAuthTokens
         do {
             fresh = try await refreshed(from: t)
+        } catch let e as VoiceError {
+            if case .auth(let m) = e, m.contains("expired") { throw e }
+            if let expectedAccountKey, (try? credential())?.accountKey != expectedAccountKey { throw VoiceError.accountChanged }
+            throw e
         } catch {
             if let expectedAccountKey, (try? credential())?.accountKey != expectedAccountKey { throw VoiceError.accountChanged }
             throw error
@@ -575,6 +579,10 @@ public actor AuthStore: AuthProviding {
         let fresh: OAuthTokens
         do {
             fresh = try await refreshed(from: t)
+        } catch let e as VoiceError {
+            if case .auth(let m) = e, m.contains("expired") { throw e }
+            if let expectedAccountKey, (try? credential())?.accountKey != expectedAccountKey { throw VoiceError.accountChanged }
+            throw e
         } catch {
             if let expectedAccountKey, (try? credential())?.accountKey != expectedAccountKey { throw VoiceError.accountChanged }
             throw error
@@ -601,8 +609,10 @@ public actor AuthStore: AuthProviding {
                 return fresh
             } catch OAuthClient.TokenError.invalidGrant {
                 // The grant is gone: the person must sign in again. Network errors keep it.
-                await self?.expireGrant(generation: generation)
-                throw VoiceError.auth("Your Milton sign-in expired. Sign in again.")
+                if await self?.expireGrant(generation: generation) == true {
+                    throw VoiceError.auth("Your Milton sign-in expired. Sign in again.")
+                }
+                throw VoiceError.auth("Your Milton sign-in changed. Try again.")
             }
         }
         refreshTask = task
@@ -620,13 +630,14 @@ public actor AuthStore: AuthProviding {
         return true
     }
 
-    private func expireGrant(generation: UInt64) {
-        guard generation == authGeneration else { return }
+    private func expireGrant(generation: UInt64) -> Bool {
+        guard generation == authGeneration else { return false }
         authGeneration &+= 1
         current = nil
         loaded = true
         unsavedCredential = false
         try? keychain.delete(account: Self.account)
+        return true
     }
 
     // MARK: Browser sign-in

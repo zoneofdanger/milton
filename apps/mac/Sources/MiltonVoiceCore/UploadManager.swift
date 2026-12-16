@@ -348,6 +348,9 @@ public actor UploadManager {
         } catch VoiceError.accountChanged {
             if !askedBefore { _ = try? journal.run("UPDATE recordings SET finalize_attempted=0 WHERE id=?", [.text(rec.id)]) }
             throw VoiceError.accountChanged
+        } catch let e as VoiceError {
+            if case .auth = e, !askedBefore { _ = try? journal.run("UPDATE recordings SET finalize_attempted=0 WHERE id=?", [.text(rec.id)]) }
+            throw e
         } catch let e as VoiceAPIError {
             switch (e.status, e.code) {
             case (409, "upload_incomplete"):

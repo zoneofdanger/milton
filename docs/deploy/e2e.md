@@ -156,9 +156,10 @@ body), each request bounded at 15 s:
    sent, so another account's key supplied by mistake is never authenticated or marked
    used. It reports `key_days_left` and, under 30, `warning: key_expires_within_30_days` at
    severity `WARNING` without failing.
-4. `mcp_connect`: initialize with the key; `tools/list` must list exactly `create_memo`
-   and `get_report`, so a check on this image stops against an MCP still listing
-   `get_cover_sheet`.
+4. `mcp_connect`: initialize with the key; `tools/list` must list exactly `create_memo`,
+   `get_report`, `get_transcript`, `list_transcripts` and `search_transcripts`, so a check
+   on this image stops against an MCP still listing `get_cover_sheet`, or one released
+   before the transcript tools.
    `safety_gate`, before any write: `get_report`'s `memos`, the account's total memo count,
    must be a non-negative integer and at most five (a missing or malformed count stops the
    run with `memo_count_unreadable`), and must equal both the number of examples the report

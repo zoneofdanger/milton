@@ -245,7 +245,7 @@ All under `server/scripts/`.
   because Node's fetch always says `Sec-Fetch-Mode: cors`, only to the app and auth
   origins, sending each cookie only under its `Path` and refusing a `__Host-` or
   `__Secure-` cookie a browser would reject) that must show the account and list the key's public id before the key is
-  sent anywhere; an MCP connection with that key listing exactly the two tools; then a
+  sent anywhere; an MCP connection with that key listing exactly the five tools; then a
   gate before any write (the report's memo count at most 5 and equal to the examples it
   serves, every one this check's own: kind `e2e check`, your words); forgetting those
   leftovers; an empty baseline; a marked fictional final-only memo saved (tier `own`,

@@ -15,8 +15,9 @@ covers:
 Milton Voice records a call on the Mac, transcribes it and summarizes it, and lets the
 person's AIs search the transcripts. Written memos and `get_report` do not change: no
 spoken words reach a report. This file describes what is built: the voice API
-(`milton-voice`) and its worker (`milton-voice-worker`), both in `server/src/voice/`, and
-the `@milton/voice` package they share. The Mac app comes later, and neither service is
+(`milton-voice`) and its worker (`milton-voice-worker`), both in `server/src/voice/`, the
+`@milton/voice` package they share, and the three read-only transcript tools AIs call
+through MCP ([mcp](mcp.md#the-transcript-tools)). The Mac app comes later, and neither service is
 deployed yet.
 
 ## Tables

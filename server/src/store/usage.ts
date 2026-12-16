@@ -3,7 +3,12 @@ import { inBackground, type StoreDatabase } from "./database";
 import { logUnexpected } from "../error-log";
 import type { TrialStatus } from "./trials";
 
-export type ToolName = "get_report" | "create_memo";
+export type ToolName =
+  | "get_report"
+  | "create_memo"
+  | "list_transcripts"
+  | "search_transcripts"
+  | "get_transcript";
 /** One tool call's per-call state: its tool, the trial status observed when
  * this call passed its trial gate (undefined when skipped, e.g. on a replayed
  * save), and once admitted, its usage row's append. */

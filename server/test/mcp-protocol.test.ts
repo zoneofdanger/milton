@@ -43,6 +43,13 @@ import {
   tokenFixture,
 } from "./mcp-fixtures";
 
+// The transcript tools every connection lists, sorted (docs/voice.md).
+const transcriptNames = [
+  "get_transcript",
+  "list_transcripts",
+  "search_transcripts",
+];
+
 test("standalone MCP needs no browser secret and refuses noncanonical hosts", async () => {
   const config = mcpRuntimeConfig({
     APP_ORIGIN: "https://app.example",
@@ -123,7 +130,7 @@ test("an SDK client receives instructions, discovers the two tools, and reads th
   try {
     await server.connect(serverTransport);
     await client.connect(clientTransport);
-    expect(await checkMcp(client)).toContain("exactly two");
+    expect(await checkMcp(client)).toContain("exactly five");
     expect(calls).toEqual(["get_report"]);
     // For clients that drop instructions: a short description in server info
     // that still says to read before writing.
@@ -286,7 +293,11 @@ test("a stale client's get_cover_sheet, and each removed create_memo field in ev
       await client.connect(clientTransport);
       expect(
         (await client.listTools()).tools.map((t) => t.name).sort(),
-      ).toEqual(readOnly ? ["get_report"] : ["create_memo", "get_report"]);
+      ).toEqual(
+        readOnly
+          ? ["get_report", ...transcriptNames]
+          : ["create_memo", "get_report", ...transcriptNames],
+      );
       const call = async (name: string, args: Record<string, unknown>) => {
         const reply = await client.callTool({ name, arguments: args });
         return { isError: reply.isError, value: read(reply as never) };

@@ -39,6 +39,24 @@ import {
   tokenFixture,
 } from "./mcp-fixtures";
 
+// The three transcript tools, on every connection after the memo tools: read
+// only, and the same answer for the same call (docs/voice.md).
+const transcriptTools = [
+  ["list_transcripts", "List transcripts"],
+  ["search_transcripts", "Search transcripts"],
+  ["get_transcript", "Get transcript"],
+].map(([name, title]) => ({
+  name,
+  title,
+  annotations: {
+    title,
+    readOnlyHint: true,
+    destructiveHint: false,
+    idempotentHint: true,
+    openWorldHint: false,
+  },
+}));
+
 afterEach(() => {
   setSystemTime();
 });
@@ -176,6 +194,7 @@ test("two authenticated clients isolate tenants and save once", async () => {
           openWorldHint: false,
         },
       },
+      ...transcriptTools,
     ]);
     const check = {
       intent: {
@@ -373,6 +392,7 @@ test("scopes control discovery and direct calls; original binding revocation sur
           openWorldHint: false,
         },
       },
+      ...transcriptTools,
     ]);
     const cover = JSON.parse(
       (
@@ -392,7 +412,7 @@ test("scopes control discovery and direct calls; original binding revocation sur
       reader.callTool({ name: "create_memo", arguments: {} }),
     ).rejects.toBeDefined();
     const writer = await connect(await fixture.token("alpha", "writer"));
-    expect((await writer.listTools()).tools).toHaveLength(2);
+    expect((await writer.listTools()).tools).toHaveLength(5);
     // A read-only connection reads the same report, served changes included.
     await writer.callTool({
       name: "create_memo",
@@ -643,6 +663,7 @@ test("connection keys get exactly their scope's tools; revoked, expired, malform
     expect(read.getInstructions()).toBe(readOnlyInstructions);
     expect((await read.listTools()).tools.map((t) => t.name)).toEqual([
       "get_report",
+      ...transcriptTools.map((t) => t.name),
     ]);
     await read.callTool({
       name: "get_report",
@@ -650,7 +671,7 @@ test("connection keys get exactly their scope's tools; revoked, expired, malform
     });
     const write = await connect(writer.key);
     expect(write.getInstructions()).toBe(storeInstructions);
-    expect((await write.listTools()).tools).toHaveLength(2);
+    expect((await write.listTools()).tools).toHaveLength(5);
     const save = {
       jsonrpc: "2.0",
       id: 1,

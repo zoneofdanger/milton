@@ -42,6 +42,7 @@ import {
 } from "./compiled";
 import type { ReportIntent, ReportRead } from "./memos";
 import { tpsStore } from "./tps";
+import { voiceTranscripts, type VoiceTranscripts } from "./voice-mcp";
 import { recordToolUsage, type CallUsage } from "./usage";
 import {
   authenticateConnectionKey,
@@ -399,6 +400,8 @@ export interface TenantStore {
   /** Whether a save receipt exists under this request id, for a
    * rollout-boundary refusal's words (docs/saves.md); never its contents. */
   requestReceipt(requestId: string): Promise<boolean>;
+  /** The account's call transcripts, read only (docs/voice.md). */
+  transcripts?: VoiceTranscripts;
 }
 
 /** The store for an `auth` this request just looked up, which required an
@@ -419,7 +422,7 @@ export function tenantStore(
 ): TenantStore {
   const userId = auth.userId;
   const db = database(bindings);
-  const compiled = compiledMemos(db, userId, assistant, (call) => {
+  const admit = (call?: CallUsage) => {
     if (!call || call.recorded) return;
     try {
       call.recorded = recordToolUsage(
@@ -431,7 +434,8 @@ export function tenantStore(
     } catch {
       /* Usage never fails a call. */
     }
-  });
+  };
+  const compiled = compiledMemos(db, userId, assistant, admit);
   return {
     appOrigin: bindings.appOrigin,
     trialNotice: async (gated?: TrialStatus) => {
@@ -449,6 +453,7 @@ export function tenantStore(
     readReport: compiled.readReport,
     saveMemo: compiled.saveMemo,
     requestReceipt: compiled.requestReceipt,
+    transcripts: voiceTranscripts(db, userId, admit),
   };
 }
 

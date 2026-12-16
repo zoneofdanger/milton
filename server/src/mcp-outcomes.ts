@@ -1,6 +1,13 @@
 import { z } from "zod";
 
-const toolNames = ["get_cover_sheet", "get_report", "create_memo"] as const;
+const toolNames = [
+  "get_cover_sheet",
+  "get_report",
+  "create_memo",
+  "list_transcripts",
+  "search_transcripts",
+  "get_transcript",
+] as const;
 export type ToolCall = {
   tool: (typeof toolNames)[number] | "unknown";
   outcome: "read" | "saved" | "unchanged" | "conflict" | "refused" | "failed";
@@ -57,6 +64,8 @@ export const loggedErrorCodes = new Set([
   "connection_key_limit",
   "server_busy",
   "billing_unavailable",
+  "transcripts_off",
+  "transcript_not_found",
 ]);
 const refusals = new Set([
   "tool_replaced",
@@ -71,6 +80,8 @@ const refusals = new Set([
   "invalid_token",
   "insufficient_scope",
   "session_required",
+  "transcripts_off",
+  "transcript_not_found",
 ]);
 
 /** What an assistant does after an error result, from a closed set:
@@ -174,7 +185,7 @@ export const nextSteps: Record<string, NextStep> = {
   check_violation: fixArguments,
   unknown_tool: step(
     "fix_input",
-    "Call one of the tools Milton lists: get_report or create_memo.",
+    "Call one of the tools Milton lists, such as get_report.",
   ),
   tool_replaced: step(
     "reread",
@@ -237,6 +248,15 @@ export const nextSteps: Record<string, NextStep> = {
   connection_key_limit: step(
     "tell_user",
     "Tell the person to revoke an unused connection key in Milton first; don't retry.",
+  ),
+  // Call transcripts (docs/voice.md).
+  transcripts_off: step(
+    "tell_user",
+    "Tell the person AI access to their call transcripts is off in Milton Voice; they can turn it on. Don't retry.",
+  ),
+  transcript_not_found: step(
+    "reread",
+    "Call list_transcripts or search_transcripts for a current recording_id, then try again.",
   ),
   // Billing's own refusal, met only in checkout.
   billing_unavailable: retryOnce,

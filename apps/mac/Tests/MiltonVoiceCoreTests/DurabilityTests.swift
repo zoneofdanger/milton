@@ -1,0 +1,92 @@
+@preconcurrency import AVFoundation
+import XCTest
+@testable import MiltonVoiceCore
+
+final class JournalTests: TempDirTestCase {
+    func testWALFullSyncAndTimeMachineExclusion() throws {
+        let j = try RecoveryJournal(directory: tmp.appendingPathComponent("MiltonVoice"))
+        XCTAssertEqual(try j.pragma("journal_mode"), "wal")
+        XCTAssertEqual(try j.pragma("synchronous"), "2", "FULL")
+        XCTAssertEqual(try j.pragma("fullfsync"), "1")
+        XCTAssertEqual(try j.pragma("checkpoint_fullfsync"), "1")
+        XCTAssertTrue(try j.isExcludedFromBackup())
+        XCTAssertEqual(j.url.lastPathComponent, "journal.db")
+        XCTAssertEqual(try RecoveryJournal.defaultDirectory().pathComponents.suffix(3), ["Library", "Application Support", "MiltonVoice"])
+    }
+
+    func testSchemaHoldsSyncManifestAndNoCredentialColumns() throws {
+        let j = try RecoveryJournal(directory: tmp)
+        let columns = try j.query("SELECT name FROM pragma_table_info('sync_manifest')").compactMap { $0.first?.text }
+        XCTAssertEqual(columns, ["recording_id", "relative_path", "last_synced_sha256", "sync_seq", "tombstoned", "tombstoned_local_edit", "updated_at"])
+        let all = try j.query("SELECT sql FROM sqlite_master WHERE type='table'").compactMap { $0.first?.text }.joined()
+        for word in ["token", "secret", "password", "api_key"] { XCTAssertFalse(all.lowercased().contains(word), word) }
+        try j.setLastSyncSeq(42)
+        XCTAssertEqual(try RecoveryJournal(directory: tmp).lastSyncSeq(), 42)
+    }
+}
+
+final class CrashRecoveryTests: TempDirTestCase {
+    var writer: URL {
+        Bundle(for: Self.self).bundleURL.deletingLastPathComponent().appendingPathComponent("MiltonVoiceCrashWriter")
+    }
+
+    /// A real child process writing both tracks is SIGKILLed mid-segment; recovery keeps every
+    /// whole frame (at least the journal's durable mark), seals the torn segment, and the
+    /// recording encodes to FLAC that decodes to exactly the signal written.
+    func testSIGKILLedWriterRecoversLosslesslyIntoValidFLAC() throws {
+        XCTAssertTrue(FileManager.default.isExecutableFile(atPath: writer.path), writer.path)
+        for run in 1...2 {
+            let dir = tmp.appendingPathComponent("run-\(run)")
+            let id = UUID().uuidString.lowercased()
+            let child = Process()
+            child.executableURL = writer
+            child.arguments = [dir.path, id]
+            child.standardOutput = Pipe()
+            try child.run()
+            // Wait for at least 2 sealed segments per track, then kill at a varying offset.
+            let deadline = Date().addingTimeInterval(30)
+            var sealed = 0
+            while Date() < deadline {
+                usleep(20_000)
+                guard FileManager.default.fileExists(atPath: dir.appendingPathComponent("journal.db").path),
+                      let reader = try? RecoveryJournal(directory: dir) else { continue }
+                sealed = (try? reader.query("SELECT MIN(c) FROM (SELECT track, COUNT(*) c FROM segments WHERE recording_id=? AND state='sealed' GROUP BY track)",
+                                            [.text(id)]).first?.first?.int).flatMap { $0 }.map(Int.init) ?? 0
+                if sealed >= 2 { break }
+            }
+            XCTAssertGreaterThanOrEqual(sealed, 2)
+            usleep(UInt32(7_000 + run * 23_000))
+            kill(child.processIdentifier, SIGKILL)
+            child.waitUntilExit()
+            XCTAssertEqual(child.terminationReason, .uncaughtSignal)
+
+            let j = try RecoveryJournal(directory: dir)
+            let durable = Dictionary(uniqueKeysWithValues: try j.query("SELECT track, SUM(frames_durable) FROM segments WHERE recording_id=? GROUP BY track", [.text(id)])
+                .map { ($0[0].text!, $0[1].int ?? 0) })
+            let reports = try CrashRecovery.recoverAll(j)
+            XCTAssertEqual(reports.map(\.recordingID), [id])
+            XCTAssertEqual(reports[0].sealedChecksumFailures, 0)
+            XCTAssertEqual(reports[0].lostBelowDurableMark, 0)
+            XCTAssertEqual(try j.recording(id)?.state, .sealed)
+            XCTAssertEqual(try j.recording(id)?.sealedReason, "crash_recovery")
+            for t in ["mic", "system"] {
+                var all: [Int16] = []
+                for s in try j.segments(id) where s.track == t {
+                    let samples = try CAFSegment.readSamples(URL(fileURLWithPath: s.path))
+                    XCTAssertEqual(Int64(samples.count), s.framesFinal)
+                    XCTAssertEqual(try AVAudioFile(forReading: URL(fileURLWithPath: s.path)).length, Int64(samples.count))
+                    all += samples
+                }
+                XCTAssertTrue(TestSignal.matches(track: t, all), "\(t) samples match what was written")
+                XCTAssertGreaterThanOrEqual(Int64(all.count), durable[t] ?? 0)
+            }
+            let encoded = try Packager.encode(j, id)
+            for r in encoded {
+                let row = try XCTUnwrap(j.uploads(id).first { $0.track == r.track })
+                let decoded = try FLACCodec.decode(URL(fileURLWithPath: row.flacPath))
+                XCTAssertTrue(TestSignal.matches(track: r.track, decoded))
+                XCTAssertEqual(try FLACCodec.parseStreamInfo(URL(fileURLWithPath: row.flacPath))?.totalSamples, Int64(decoded.count))
+            }
+        }
+    }
+}

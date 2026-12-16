@@ -1,0 +1,201 @@
+import Foundation
+import XCTest
+@testable import MiltonVoiceCore
+
+/// A fresh temporary directory per test, removed afterwards.
+class TempDirTestCase: XCTestCase {
+    var tmp: URL!
+    override func setUpWithError() throws {
+        tmp = FileManager.default.temporaryDirectory.appendingPathComponent("milton-voice-\(UUID().uuidString)")
+        try FileManager.default.createDirectory(at: tmp, withIntermediateDirectories: true)
+    }
+    override func tearDownWithError() throws { try? FileManager.default.removeItem(at: tmp) }
+}
+
+/// A fixed bearer, for tests that are not about auth.
+struct StaticAuth: AuthProviding {
+    var token = "mk_fictionaltestkey0001"
+    func bearer() async throws -> String { token }
+    func refreshAfterUnauthorized(rejected: String) async throws -> String? { nil }
+}
+
+func http(_ url: URL?, _ status: Int, _ headers: [String: String] = [:]) -> HTTPURLResponse {
+    HTTPURLResponse(url: url ?? URL(string: "https://voice.test")!, statusCode: status, httpVersion: "HTTP/1.1", headerFields: headers)!
+}
+
+func json(_ o: Any) -> Data { try! JSONSerialization.data(withJSONObject: o, options: [.sortedKeys]) }
+
+/// Answers scripted responses in order and keeps every request, for exact wire checks.
+final class ScriptedTransport: HTTPTransport, @unchecked Sendable {
+    private let lock = NSLock()
+    private var script: [(Int, [String: String], Data)]
+    private(set) var requests: [URLRequest] = []
+    init(_ script: [(Int, [String: String], Data)]) { self.script = script }
+    func send(_ request: URLRequest) async throws -> (Data, HTTPURLResponse) { try lock.withLock { try next(request) } }
+    private func next(_ request: URLRequest) throws -> (Data, HTTPURLResponse) {
+        requests.append(request)
+        guard !script.isEmpty else { throw URLError(.cannotConnectToHost) }
+        let (s, h, d) = script.removeFirst()
+        return (d, http(request.url, s, h))
+    }
+    var bodies: [[String: Any]] {
+        lock.lock(); defer { lock.unlock() }
+        return requests.map { ($0.httpBody.flatMap { try? JSONSerialization.jsonObject(with: $0) } as? [String: Any]) ?? [:] }
+    }
+}
+
+/// In-process stand-in for the voice API and Cloud Storage's resumable upload protocol,
+/// checking what finalize checks (object present, size, CRC32C, 16 kHz mono 16-bit FLAC).
+/// No sockets: `swift test` never reaches a real server.
+final class FakeVoiceBackend: HTTPTransport, @unchecked Sendable {
+    enum FinalizeMode { case status(String), error(Int, String, [String: String]) }
+
+    struct Session { var object: String; var total: Int64; var crc32c: String?; var data = Data(); var finished = false }
+
+    private let lock = NSLock()
+    private(set) var sessions: [String: Session] = [:]
+    private(set) var objects: [String: Data] = [:]
+    private(set) var created: [[String: Any]] = []
+    private(set) var log: [String] = []
+    private(set) var requestCount = 0
+    private(set) var chunkPuts = 0
+    private(set) var statusProbes = 0
+    private(set) var injectedDisconnects = 0
+    var finalizeMode: FinalizeMode = .status("transcribing")
+    /// Cut the Nth chunk PUT (1-based) after this many bytes; the server keeps whole 256 KiB units.
+    var disconnectOnChunkPut: Int?
+    var disconnectAfterBytes = 3 * 1024 * 1024 + 1000
+    var createError: (Int, String)?
+
+    private func note(_ s: String) { log.append(s) }
+
+    func send(_ request: URLRequest) async throws -> (Data, HTTPURLResponse) { try lock.withLock { try handle(request) } }
+    private func handle(_ request: URLRequest) throws -> (Data, HTTPURLResponse) {
+        requestCount += 1
+        let url = request.url!
+        let method = request.httpMethod ?? "GET"
+        if url.host == "storage.test" { return try storage(request, url, method) }
+        guard request.value(forHTTPHeaderField: "Authorization")?.hasPrefix("Bearer ") == true else {
+            return (json(["error": "invalid_token", "message": "Sign in to Milton again."]), http(url, 401))
+        }
+        let path = url.path
+        if method == "POST", path == "/v1/recordings" {
+            let body = (try JSONSerialization.jsonObject(with: request.httpBody ?? Data())) as! [String: Any]
+            created.append(body)
+            if let (s, code) = createError { return (json(["error": code, "message": "refused"]), http(url, s)) }
+            let id = body["recording_id"] as! String
+            let tracks = body["tracks"] as! [[String: Any]]
+            var out: [[String: Any]] = []
+            for t in tracks {
+                let role = t["role"] as! String, bytes = (t["bytes"] as! NSNumber).int64Value
+                let sid = "\(id)-\(role)"
+                if sessions[sid] == nil { sessions[sid] = Session(object: "staging/\(id)/\(role).flac", total: bytes, crc32c: t["crc32c"] as? String) }
+                out.append(["role": role, "upload_url": "https://storage.test/upload?upload_id=\(sid)", "bytes": bytes])
+            }
+            note("create \(id) -> 201")
+            return (json(["recording_id": id, "upload_sessions": out, "remaining_seconds": 3600]), http(url, 201))
+        }
+        if method == "POST", path.hasPrefix("/v1/recordings/"), path.hasSuffix("/finalize") {
+            let id = String(path.dropFirst("/v1/recordings/".count).dropLast("/finalize".count))
+            if case .error(let s, let code, let extra) = finalizeMode {
+                note("finalize -> \(s) \(code)")
+                var b: [String: Any] = ["error": code, "message": "refused"]
+                for (k, v) in extra { b[k] = v }
+                return (json(b), http(url, s))
+            }
+            for (_, s) in sessions where s.object.hasPrefix("staging/\(id)/") {
+                guard let data = objects[s.object] else {
+                    note("finalize -> 409 upload_incomplete")
+                    return (json(["error": "upload_incomplete", "message": "The upload is not complete."]), http(url, 409))
+                }
+                guard let si = FLACCodec.parseStreamInfo(data), si.isVoiceFormat else {
+                    note("finalize -> 422 invalid_flac")
+                    return (json(["error": "invalid_flac", "message": "The upload is not 16 kHz mono 16-bit FLAC.", "track": "mic", "reason": "not_flac"]), http(url, 422))
+                }
+            }
+            guard case .status(let status) = finalizeMode else { fatalError() }
+            note("finalize -> 200 \(status)")
+            return (json(["recording_id": id, "status": status, "remaining_seconds": 3000]), http(url, 200))
+        }
+        return (json(["error": "not_found", "message": "Not found."]), http(url, 404))
+    }
+
+    private func range(_ v: String?) -> (first: Int64?, last: Int64?, total: Int64?)? {
+        guard let v, v.hasPrefix("bytes ") else { return nil }
+        let halves = v.dropFirst(6).split(separator: "/", maxSplits: 1)
+        guard halves.count == 2 else { return nil }
+        let total = Int64(halves[1])
+        if halves[0] == "*" { return (nil, nil, total) }
+        let fl = halves[0].split(separator: "-")
+        return (Int64(fl[0]), Int64(fl[1]), total)
+    }
+
+    private func storage(_ request: URLRequest, _ url: URL, _ method: String) throws -> (Data, HTTPURLResponse) {
+        XCTAssertNil(request.value(forHTTPHeaderField: "Authorization"), "never send the bearer to Cloud Storage")
+        guard method == "PUT", let sid = URLComponents(url: url, resolvingAgainstBaseURL: false)?.queryItems?.first(where: { $0.name == "upload_id" })?.value,
+              var s = sessions[sid] else { return (Data(), http(url, 404)) }
+        let body = request.httpBody ?? Data()
+        let cr = range(request.value(forHTTPHeaderField: "Content-Range"))
+        let have = s.data.isEmpty ? [:] : ["Range": "bytes=0-\(s.data.count - 1)"]
+        if body.isEmpty {
+            statusProbes += 1
+            note("probe -> \(s.finished ? 200 : 308)")
+            return s.finished ? (objectJSON(s), http(url, 200)) : (Data(), http(url, 308, have))
+        }
+        chunkPuts += 1
+        guard let first = cr?.first, let last = cr?.last, last - first + 1 == Int64(body.count), first <= Int64(s.data.count) else {
+            return (Data(), http(url, 400))
+        }
+        if let n = disconnectOnChunkPut, chunkPuts == n {
+            let keep = (min(disconnectAfterBytes, body.count - 1) / (256 * 1024)) * (256 * 1024)
+            if first == Int64(s.data.count) { s.data.append(body.prefix(keep)) }
+            sessions[sid] = s
+            injectedDisconnects += 1
+            note("PUT \(first)-\(last) -> DISCONNECT")
+            throw URLError(.networkConnectionLost)
+        }
+        s.data.append(body.dropFirst(Int(Int64(s.data.count) - first)))
+        if cr?.total == nil {
+            guard body.count % (256 * 1024) == 0 else { return (Data(), http(url, 400)) }
+            sessions[sid] = s
+            note("PUT \(first)-\(last) -> 308")
+            return (Data(), http(url, 308, ["Range": "bytes=0-\(s.data.count - 1)"]))
+        }
+        guard Int64(s.data.count) == s.total else { sessions[sid] = s; return (Data(), http(url, 400)) }
+        let actual = CRC32C.base64(CRC32C.checksum(s.data))
+        let sent = request.value(forHTTPHeaderField: "x-goog-hash")
+        if sent != "crc32c=\(actual)" || (s.crc32c != nil && s.crc32c != actual) {
+            sessions[sid] = nil
+            note("PUT final -> 400 crc32c mismatch")
+            return (Data(), http(url, 400))
+        }
+        s.finished = true
+        sessions[sid] = s
+        objects[s.object] = s.data
+        note("PUT \(first)-\(last) -> 200")
+        return (objectJSON(s), http(url, 200))
+    }
+
+    private func objectJSON(_ s: Session) -> Data {
+        json(["name": s.object, "size": String(s.data.count), "crc32c": CRC32C.base64(CRC32C.checksum(s.data))])
+    }
+
+    func corrupt(_ object: String) {
+        lock.lock(); defer { lock.unlock() }
+        if var d = objects[object] { d[0] = 0; objects[object] = d }
+    }
+}
+
+/// Records a sealed recording of the test signal: `seconds` of each track.
+func makeSealedRecording(_ j: RecoveryJournal, seconds: Double, mode: CaptureMode = .micOnly, segmentSeconds: Double = 30) throws -> RecordingSession {
+    let s = try RecordingSession(journal: j, captureMode: mode, segmentSeconds: segmentSeconds)
+    var i: Int64 = 0
+    let total = Int64(seconds * PCM.sampleRate)
+    while i < total {
+        let n = Int(min(16_000, total - i))
+        for t in s.tracks { try s.append(track: t, samples: TestSignal.block(track: t, from: i, count: n)) }
+        i += Int64(n)
+    }
+    try s.sealAll(reason: "user_stop")
+    return s
+}

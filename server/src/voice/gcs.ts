@@ -372,10 +372,11 @@ export function cloudStorage(options: {
       do {
         const { items, next } = await listPage(prefix, { pageToken: page });
         const batch = items.slice(0, limit - deleted);
-        // The first failed delete stops the rest and is thrown, so a caller
-        // never counts a prefix cleared unless every delete succeeded.
-        await inPool(batch.length, DELETE_CONCURRENCY, (n, signal) =>
-          client.deleteObject(batch[n]!.name, { signal }),
+        // The first failed delete starts no more and is thrown once those
+        // in flight finish, so a caller never counts a prefix cleared unless
+        // every delete succeeded.
+        await inPool(batch.length, DELETE_CONCURRENCY, (n) =>
+          client.deleteObject(batch[n]!.name),
         );
         deleted += batch.length;
         page = next;

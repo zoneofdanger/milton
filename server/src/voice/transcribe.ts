@@ -69,7 +69,11 @@ type KeptWindow = z.infer<typeof keptWindow>;
 /** A window's kept transcript, or undefined when there is none or it cannot
  * be read (gone to the bucket's one-day rule meanwhile, or damaged): then the
  * window is transcribed again. Its text is never logged. */
-async function readKept(gcs: GcsClient, object: string, signal: AbortSignal) {
+async function readKept(
+  gcs: GcsClient,
+  object: string,
+  signal: AbortSignal | undefined,
+) {
   try {
     if (!(await gcs.head(object, { signal }))) return undefined;
     const bytes = await gcs.read(object, { signal });
@@ -189,10 +193,11 @@ export async function transcribeRecording(
   const jobs = planned.flatMap((p, t) =>
     p.windows.flatMap((w, n) => (w.hasSpeech ? [{ t, n }] : [])),
   );
-  const one = async (
-    j: number,
-    signal: AbortSignal,
-  ): Promise<TranscribedUtterance[]> => {
+  // Every call takes the stage's own signal: a failed sibling window stops
+  // new windows from starting (inPool) but never aborts one in flight, so a
+  // call already paid for finishes and is kept.
+  const signal = deps.signal;
+  const one = async (j: number): Promise<TranscribedUtterance[]> => {
     const { t, n } = jobs[j]!;
     const track = planned[t]!;
     const w = track.windows[n]!;
@@ -265,12 +270,9 @@ export async function transcribeRecording(
       if (!whole) await deps.gcs.deleteObject(object).catch(() => {});
     }
   };
-  const heard = await inPool(
-    jobs.length,
-    deps.concurrency ?? WINDOW_CONCURRENCY,
-    one,
-    deps.signal,
-  );
+  const heard = (
+    await inPool(jobs.length, deps.concurrency ?? WINDOW_CONCURRENCY, one)
+  ).out as TranscribedUtterance[][];
   const byWindow = planned.map((p) =>
     p.windows.map((): TranscribedUtterance[] => []),
   );

@@ -211,7 +211,9 @@ flight (about 96 MB each), about 1.4 GB at the peak by arithmetic, not measured.
   once sent). Both tracks' windows go through one pool, four at a time
   (`WINDOW_CONCURRENCY`): a 4-hour dual-track call is 20 to 40 windows, 5 to 10 rounds
   of provider calls; whether that fits in 840 s has not been measured, as no call that
-  long has been run. Then it stitches each track's speakers.
+  long has been run. When one window fails the pool starts no new window but lets the
+  ones already running finish and be kept; it aborts nothing itself. Then it stitches
+  each track's speakers.
   Each window's transcript is kept as it returns, under `stt-raw/` as JSON named by a
   hash of the track's bytes, the provider and the window's bounds, so a retry of the
   same audio and window (after another window's failure, a failed publish, a later try

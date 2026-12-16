@@ -1024,6 +1024,36 @@ test("a window transcribed once is kept until published: a retry re-uses it with
   }
 });
 
+test("a window that fails stops no sibling already in flight: its paid call finishes and is kept for the retry", async () => {
+  const f = await voiceFixture();
+  const quiet = spyOn(console, "error").mockImplementation(() => {});
+  try {
+    const { userId, token } = await f.account("voice-pool-siblings");
+    const transcribe = f.provider.provider.transcribeTrack;
+    let micFailed!: () => void;
+    const failedFirst = new Promise<void>((done) => (micFailed = done));
+    // The system window is still running when the mic's fails.
+    f.provider.provider.transcribeTrack = async (input) => {
+      if (input.trackRole === "mic") {
+        micFailed();
+        throw new TranscriptionError("http_error", true, 503);
+      }
+      await failedFirst;
+      input.signal?.throwIfAborted();
+      return transcribe(input);
+    };
+    const { id } = await f.upload(token, { mic, system });
+    await f.call(token, "POST", `/v1/recordings/${id}/finalize`);
+    expect((await f.runTask(0)).body).toEqual({ status: "retry" });
+    expect(f.gcs.under(`stt-raw/${userId}/${id}/`)).toEqual([
+      expect.stringMatching(/\/system-0-[0-9a-f]{32}\.json$/),
+    ]);
+  } finally {
+    quiet.mockRestore();
+    await f.local.dispose();
+  }
+});
+
 test("a usage write that keeps failing loses no transcript: its seconds are counted when the transcript is stored", async () => {
   const f = await voiceFixture();
   const quiet = spyOn(console, "error").mockImplementation(() => {});

@@ -96,12 +96,28 @@ final class UploadTests: TempDirTestCase {
         XCTAssertEqual(try j.recording(s.id)?.state, state, file: file, line: line)
     }
 
-    func testFinalize500KeepsLocalAudio() async throws {
+    /// A 5xx is transient: the audio stays and the recording waits (backing off) instead of
+    /// being retried on every pass.
+    func testFinalize500KeepsLocalAudioAndBacksOff() async throws {
         try await assertPreserved(.error(500, "server_unavailable", [:]), expect: "server_unavailable")
+        let j = try RecoveryJournal(directory: tmp.appendingPathComponent("backoff"))
+        let backend = FakeVoiceBackend()
+        backend.finalizeMode = .error(503, "server_unavailable", [:])
+        let manager = makeManager(j, backend)
+        let s = try makeSealedRecording(j, seconds: 1)
+        let first = await manager.processPending(accountKey: "key:a")
+        XCTAssertEqual(first, [s.id: .preserved("server_unavailable")])
+        let rec = try XCTUnwrap(j.recording(s.id))
+        XCTAssertEqual(rec.attempts, 1)
+        XCTAssertGreaterThan(rec.nextAttemptAt ?? 0, Date().timeIntervalSince1970 + 30)
+        let second = await manager.processPending(accountKey: "key:a")
+        XCTAssertEqual(second, [:], "waits out its backoff")
     }
 
+    /// A refusal retrying cannot fix is held for the person, not retried every 5 minutes.
     func testFinalize422InvalidFLACKeepsLocalAudio() async throws {
-        try await assertPreserved(.error(422, "invalid_flac", ["track": "mic", "reason": "not_flac"]), expect: "invalid_flac (mic)")
+        try await assertPreserved(.error(422, "invalid_flac", ["track": "mic", "reason": "not_flac"]), expect: "invalid_flac (mic)",
+                                  state: .needsAttention)
     }
 
     func testFinalizeQuotaPausedKeepsLocalAudioThenRetryDeletes() async throws {
@@ -114,16 +130,118 @@ final class UploadTests: TempDirTestCase {
         XCTAssertEqual(o1, .preserved("quota_paused"))
         XCTAssertEqual(try j.recording(s.id)?.state, .quotaPaused)
         XCTAssertEqual(try j.localAudioFiles(s.id).count, 2)
-        let o2 = await manager.processPending()
+        let o2 = await manager.processPending(accountKey: "key:a")
         XCTAssertEqual(o2, [:], "paused recordings wait for Retry")
         backend.finalizeMode = .status("transcribing")
-        let o3 = await manager.retryQuotaPaused(s.id)
+        let o3 = await manager.retry(s.id, accountKey: "key:a")
         XCTAssertEqual(o3, .finalizedAndDeleted(status: "transcribing"))
         XCTAssertEqual(try j.localAudioFiles(s.id), [])
     }
 
     func testUnacceptedFinalizeStatusKeepsLocalAudio() async throws {
-        try await assertPreserved(.status("failed"), expect: "finalize status failed")
+        try await assertPreserved(.status("failed"), expect: "finalize status failed", state: .needsAttention)
+        try await assertPreserved(.status("byok_key_error"), expect: "finalize status byok_key_error", state: .needsAttention)
+    }
+
+    /// Local audio is deleted only when finalize answers for this recording's own id.
+    func testFinalizeAnsweringForAnotherRecordingKeepsLocalAudio() async throws {
+        let j = try RecoveryJournal(directory: tmp)
+        let backend = FakeVoiceBackend()
+        backend.finalizeAnswersFor = "00000000-0000-4000-8000-000000000000"
+        let s = try makeSealedRecording(j, seconds: 1)
+        let outcome = await makeManager(j, backend).process(s.id)
+        XCTAssertEqual(outcome, .preserved("finalize answered for another recording"))
+        XCTAssertEqual(try j.localAudioFiles(s.id).count, 2)
+        XCTAssertEqual(try j.recording(s.id)?.state, .needsAttention)
+    }
+
+    /// Only Cloud Storage's resumable upload prefix may receive audio, checked when the
+    /// voice API hands out a session and again before every PUT; the voice API's address must
+    /// be HTTPS on meetmilton.com; and no redirect is ever followed.
+    func testUploadURLsArePinnedAndRedirectsRefused() async throws {
+        let j = try RecoveryJournal(directory: tmp)
+        let backend = FakeVoiceBackend()
+        backend.uploadURLPrefix = "https://storage.evil.test/upload/storage/v1/b/x/o?uploadType=resumable"
+        let s = try makeSealedRecording(j, seconds: 1)
+        let outcome = await makeManager(j, backend).process(s.id)
+        guard case .preserved(let why) = outcome else { return XCTFail("\(outcome)") }
+        XCTAssertTrue(why.contains("not Cloud Storage"), why)
+        XCTAssertEqual(backend.chunkPuts + backend.statusProbes, 0, "no audio left the Mac")
+        // A journaled URL is checked again before it is used.
+        try j.resumeFromAttention(s.id)
+        try j.run("UPDATE uploads SET upload_url='https://storage.googleapis.com.evil.test/upload/storage/v1/b/x', confirmed_offset=1, state='in_progress' WHERE recording_id=?", [.text(s.id)])
+        try j.setState(s.id, .uploading)
+        _ = await makeManager(j, backend).process(s.id)
+        XCTAssertEqual(backend.chunkPuts + backend.statusProbes, 0)
+        XCTAssertTrue(VoiceEndpoints.isAllowedUploadURL(URL(string: FakeVoiceBackend.storagePrefix)!))
+        XCTAssertFalse(VoiceEndpoints.isAllowedUploadURL(URL(string: "http://127.0.0.1:9000/upload")!))
+        XCTAssertTrue(VoiceEndpoints.isAllowedUploadURL(URL(string: "http://127.0.0.1:9000/upload")!, allowLoopback: true))
+
+        let def = VoiceEndpoints.defaultBaseURL
+        XCTAssertEqual(VoiceEndpoints.baseURL(configured: "https://voice-staging.meetmilton.com", allowLoopback: false).host, "voice-staging.meetmilton.com")
+        for bad in ["http://voice.meetmilton.com", "https://meetmilton.com.evil.test", "https://evil.test", "https://u:p@voice.meetmilton.com",
+                    "http://127.0.0.1:8787", "not a url"] {
+            XCTAssertEqual(VoiceEndpoints.baseURL(configured: bad, allowLoopback: false), def, bad)
+        }
+        XCTAssertEqual(VoiceEndpoints.baseURL(configured: "http://127.0.0.1:8787", allowLoopback: true).port, 8787)
+
+        final class Box: @unchecked Sendable { var request: URLRequest?? }
+        let box = Box()
+        let task = URLSession.shared.dataTask(with: URL(string: "https://voice.meetmilton.com/v1/settings")!)
+        NoRedirectDelegate().urlSession(URLSession.shared, task: task, willPerformHTTPRedirection: http(nil, 302, ["Location": "https://evil.test"]),
+                                        newRequest: URLRequest(url: URL(string: "https://evil.test")!)) { box.request = $0 }
+        XCTAssertEqual(box.request, .some(nil), "the redirect is refused")
+    }
+
+    /// 499 (like 404 and 410) means the session is gone: upload again under a new id. A
+    /// session that keeps answering 308 without moving stops instead of looping.
+    func testStorage499StartsOverAndStalled308Stops() async throws {
+        let j = try RecoveryJournal(directory: tmp)
+        let backend = FakeVoiceBackend()
+        backend.chunkStatuses = [499]
+        let manager = makeManager(j, backend)
+        let s = try makeSealedRecording(j, seconds: 1)
+        let outcome = await manager.process(s.id)
+        XCTAssertEqual(outcome, .finalizedAndDeleted(status: "transcribing"))
+        XCTAssertEqual(backend.created.count, 2, "registered again under a new id")
+        XCTAssertNotEqual(try j.recording(s.id)?.serverID, s.id)
+
+        let stalled = FakeVoiceBackend()
+        stalled.stallChunks = true
+        let s2 = try makeSealedRecording(j, seconds: 1)
+        let o2 = await makeManager(j, stalled).process(s2.id)
+        XCTAssertEqual(o2, .preserved("http: upload made no progress"))
+        XCTAssertEqual(stalled.chunkPuts, 4, "three stalled answers allowed, then it stops")
+        XCTAssertEqual(try j.localAudioFiles(s2.id).count, 2)
+    }
+
+    /// Each account uploads only its own recordings: another account's pending audio stays
+    /// on this Mac untouched, and switching accounts starts the library and sync over.
+    func testRecordingsUploadOnlyToTheAccountThatMadeThem() async throws {
+        let j = try RecoveryJournal(directory: tmp)
+        let backend = FakeVoiceBackend()
+        let manager = makeManager(j, backend)
+        XCTAssertTrue(try j.activateAccount("key:a"))
+        let a = try RecordingSession(journal: j, captureMode: .micOnly, accountKey: "key:a")
+        try a.append(track: "mic", samples: TestSignal.block(track: "mic", from: 0, count: 16_000))
+        try a.sealAll(reason: "user_stop")
+        try j.setLastSyncSeq(9)
+        try j.upsertLibrary(.init(id: a.id, syncSeq: 9, status: "ready", title: "A's call", recordedAt: nil, durationMs: nil, deleted: false))
+        try j.upsertManifest(.init(recordingID: a.id, relativePath: "2026/12/a.md", lastSyncedSHA256: nil, syncSeq: 9, tombstoned: false, tombstonedLocalEdit: false))
+
+        XCTAssertTrue(try j.activateAccount("key:b"), "a different account")
+        XCTAssertEqual(try j.lastSyncSeq(), 0)
+        XCTAssertEqual(try j.library(), [])
+        XCTAssertNil(try j.manifest(a.id))
+        let b = try makeSealedRecording(j, seconds: 1) // made while signed out: claimed by B
+        let out = await manager.processPending(accountKey: "key:b")
+        XCTAssertEqual(out, [b.id: .finalizedAndDeleted(status: "transcribing")])
+        XCTAssertEqual(backend.created.map { $0["recording_id"] as? String }, [b.id], "A's audio never reached B")
+        XCTAssertEqual(try j.recording(a.id)?.state, .sealed)
+        XCTAssertEqual(try j.localAudioFiles(a.id).count, 1)
+        let refused = await manager.retry(a.id, accountKey: "key:b")
+        XCTAssertEqual(refused, .preserved("belongs to another account"))
+        XCTAssertFalse(try j.activateAccount("key:b"), "the same account changes nothing")
     }
 
     func testCRCMismatchIsRefusedAndLocalAudioKept() async throws {
@@ -139,17 +257,29 @@ final class UploadTests: TempDirTestCase {
         XCTAssertNotEqual(try j.recording(s.id)?.state, .finalized)
     }
 
-    func testLocalFLACChangedAfterEncodeIsNotUploaded() async throws {
+    /// A FLAC changed after encode is never uploaded: with intact segments it is encoded
+    /// again from them; without, the recording is held for the person.
+    func testLocalFLACChangedAfterEncodeIsReencodedFromIntactSegments() async throws {
         let j = try RecoveryJournal(directory: tmp)
         let backend = FakeVoiceBackend()
         let s = try makeSealedRecording(j, seconds: 2)
-        try Packager.encode(j, s.id)
+        let encoded = try Packager.encode(j, s.id)
         let flac = try XCTUnwrap(j.uploads(s.id).first?.flacPath)
         let fh = try FileHandle(forWritingTo: URL(fileURLWithPath: flac))
         try fh.seekToEnd(); try fh.write(contentsOf: Data([1])); try fh.close()
         let outcome = await makeManager(j, backend).process(s.id)
-        XCTAssertEqual(outcome, .preserved("verification: local FLAC changed since encode"))
-        XCTAssertEqual(backend.chunkPuts, 0)
+        XCTAssertEqual(outcome, .finalizedAndDeleted(status: "transcribing"))
+        let object = try XCTUnwrap(backend.objects.values.first)
+        XCTAssertEqual(CRC32C.base64(CRC32C.checksum(object)), encoded[0].crc32c, "the re-encoded FLAC, not the changed one")
+        XCTAssertEqual(FLACCodec.parseStreamInfo(object)?.totalSamples, 32_000)
+
+        let s2 = try makeSealedRecording(j, seconds: 1)
+        try Packager.encode(j, s2.id)
+        try Data("changed".utf8).write(to: URL(fileURLWithPath: try XCTUnwrap(j.uploads(s2.id).first?.flacPath)))
+        try Data("changed".utf8).write(to: URL(fileURLWithPath: try XCTUnwrap(j.segments(s2.id).first?.path)))
+        let o2 = await makeManager(j, backend).process(s2.id)
+        XCTAssertEqual(o2, .preserved("verification: local FLAC changed since encode"))
+        XCTAssertEqual(try j.recording(s2.id)?.state, .needsAttention)
     }
 
     func testReapedUploadIsReuploadedUnderANewIDKeepingAudio() async throws {
@@ -166,5 +296,26 @@ final class UploadTests: TempDirTestCase {
         let o4 = await manager.process(s.id)
         XCTAssertEqual(o4, .finalizedAndDeleted(status: "transcribing"))
         XCTAssertEqual(backend.created.last?["recording_id"] as? String, try j.recording(s.id)?.serverID)
+    }
+
+    /// Once finalize has been asked, a missing server copy may have been accepted and then
+    /// deleted elsewhere: the audio is kept as deleted_on_server, never re-uploaded on its own.
+    func testCopyGoneAfterFinalizeWasAskedIsNeverReuploadedOnItsOwn() async throws {
+        let j = try RecoveryJournal(directory: tmp)
+        let backend = FakeVoiceBackend()
+        backend.finalizeMode = .status("quota_paused")
+        let manager = makeManager(j, backend)
+        let s = try makeSealedRecording(j, seconds: 1)
+        _ = await manager.process(s.id)
+        XCTAssertEqual(try j.recording(s.id)?.finalizeAttempted, true)
+        backend.finalizeMode = .error(404, "not_found", [:])
+        let o = await manager.retry(s.id, accountKey: "key:a")
+        XCTAssertEqual(o, .preserved("deleted_on_server"))
+        XCTAssertEqual(try j.recording(s.id)?.state, .deletedOnServer)
+        XCTAssertEqual(try j.recording(s.id)?.serverID, s.id)
+        XCTAssertEqual(backend.created.count, 1, "not uploaded again")
+        XCTAssertEqual(try j.localAudioFiles(s.id).count, 2)
+        let pending = await manager.processPending(accountKey: "key:a")
+        XCTAssertEqual(pending, [:])
     }
 }

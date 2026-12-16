@@ -14,10 +14,14 @@ import Foundation
 ///   `<stem>.conflict-YYYYMMDD-HHmmss.md` (with `-2`, `-3`… so no earlier conflict file is
 ///   ever overwritten).
 /// - A deletion (tombstone): an unmodified file moves to `~/Transcripts/.trash/`; an edited one
-///   stays and the manifest flags `tombstoned_local_edit`. If the journal still holds audio
-///   the server never accepted under that id (the Mac was offline over a day and the server
-///   reaped the stale upload), that audio is never deleted: it is set to upload again under
-///   a new recording id.
+///   stays and the manifest flags `tombstoned_local_edit`. Local audio the server never
+///   accepted under that id is never deleted: if finalize was never asked (the Mac was offline
+///   over a day and the server reaped the stale upload) it uploads again under a new id;
+///   if finalize was asked it is kept as `deleted_on_server` for the person to review.
+/// - Concurrent `syncNow()` calls share one run, so pages never interleave; an item older
+///   than what was applied for its recording, or with a malformed id, is skipped; one item
+///   that keeps failing is retried a few times and then skipped, so it never wedges the rest.
+/// - The cursor and manifest belong to the transcripts folder: a new folder starts over.
 public actor TranscriptSyncEngine {
     public struct Report: Sendable, Equatable {
         public var written = 0
@@ -26,6 +30,9 @@ public actor TranscriptSyncEngine {
         public var trashed: [String] = []
         public var keptLocalEdits: [String] = []
         public var reuploads: [String] = []
+        public var heldDeletedOnServer: [String] = []
+        public var skipped: [String] = []
+        public var failed: [String] = []
         public var pages = 0
         public init() {}
     }
@@ -35,6 +42,13 @@ public actor TranscriptSyncEngine {
     public let root: URL
     private let timeZone: TimeZone
     private let now: @Sendable () -> Date
+    private var running: Task<Report, Error>?
+    /// Tests only: runs just before the last check of an update in place.
+    private var beforeReplace: (@Sendable (URL) -> Void)?
+
+    func setBeforeReplaceForTesting(_ f: (@Sendable (URL) -> Void)?) { beforeReplace = f }
+    /// Attempts at one item before it is skipped.
+    public static let maxItemAttempts = 5
 
     public static func defaultRoot() -> URL {
         FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Transcripts", isDirectory: true)
@@ -59,21 +73,64 @@ public actor TranscriptSyncEngine {
         return "\(y)/\(m)/\(y)-\(m)-\(d)-\(hm)-\(recordingID.prefix(8).lowercased()).md"
     }
 
-    /// Pages through every change since the saved cursor. The cursor advances only after a
-    /// page is fully applied; applying an item twice changes nothing.
+    /// Pages through every change since the saved cursor. The saved cursor advances only past
+    /// items fully applied (or given up on); applying an item twice changes nothing. A call
+    /// made while a sync runs joins it.
     @discardableResult
     public func syncNow(pageSize: Int = 50) async throws -> Report {
+        if let running { return try await running.value }
+        let task = Task { try await self.run(pageSize: pageSize) }
+        running = task
+        defer { running = nil }
+        return try await task.value
+    }
+
+    private func run(pageSize: Int) async throws -> Report {
         guard let api else { throw VoiceError.auth("not signed in") }
+        try journal.activateSyncRoot(root.standardizedFileURL.path)
         var report = Report()
         var cursor = try journal.lastSyncSeq()
+        var failures = try loadFailures()
         while true {
             let page = try await api.sync(afterSeq: cursor, limit: pageSize)
             report.pages += 1
-            for item in page.items { try apply(item, into: &report) }
-            if page.nextSeq > cursor { cursor = page.nextSeq; try journal.setLastSyncSeq(cursor) }
-            if !page.hasMore || page.items.isEmpty { break }
+            // Held back to just before the first item that failed and may still succeed.
+            var hold: Int64?
+            for item in page.items {
+                let key = "\(item.id)@\(item.syncSeq)"
+                do {
+                    try apply(item, into: &report)
+                    failures[key] = nil
+                } catch {
+                    let n = (failures[key] ?? 0) + 1
+                    if n >= Self.maxItemAttempts {
+                        failures[key] = nil
+                        report.skipped.append(item.id)
+                    } else {
+                        failures[key] = n
+                        report.failed.append(item.id)
+                        hold = min(hold ?? .max, item.syncSeq - 1)
+                    }
+                }
+            }
+            let saved = try journal.lastSyncSeq()
+            let target = min(page.nextSeq, hold ?? .max)
+            if target > saved { try journal.setLastSyncSeq(target) }
+            if hold != nil { try saveFailures(failures) }
+            if page.nextSeq > cursor { cursor = page.nextSeq } else { break }
+            if !page.hasMore || page.items.isEmpty || hold != nil { break }
         }
+        try saveFailures(failures)
         return report
+    }
+
+    private func loadFailures() throws -> [String: Int] {
+        guard let s = try journal.meta("sync_failures"), let d = s.data(using: .utf8) else { return [:] }
+        return (try? JSONDecoder().decode([String: Int].self, from: d)) ?? [:]
+    }
+
+    private func saveFailures(_ f: [String: Int]) throws {
+        try journal.setMeta("sync_failures", String(decoding: try JSONEncoder().encode(f), as: UTF8.self))
     }
 
     /// Applies one change (public so tests and recovery can drive it without the network).
@@ -84,8 +141,14 @@ public actor TranscriptSyncEngine {
     }
 
     private func apply(_ item: SyncItem, into report: inout Report) throws {
-        try journal.upsertLibrary(.init(id: item.id, syncSeq: item.syncSeq, status: item.deleted ? "deleted" : item.status,
-                                        title: item.title, recordedAt: item.recordedAt, durationMs: item.durationMs, deleted: item.deleted))
+        // The id names a file path and a journal row: only a lowercase UUID is accepted.
+        guard VoiceAPIClient.isRecordingID(item.id) else { report.skipped.append(item.id); return }
+        // Never go back: an item no newer than what was applied for this recording is stale.
+        if let m = try journal.manifest(item.id), item.syncSeq <= m.syncSeq { report.unchanged += 1; return }
+        if item.syncSeq > (try journal.librarySyncSeq(item.id) ?? 0) {
+            try journal.upsertLibrary(.init(id: item.id, syncSeq: item.syncSeq, status: item.deleted ? "deleted" : item.status,
+                                            title: item.title, recordedAt: item.recordedAt, durationMs: item.durationMs, deleted: item.deleted))
+        }
         if item.deleted { return try tombstone(item, into: &report) }
         guard let markdown = item.markdown else { return }
         try write(markdown, item, into: &report)
@@ -121,9 +184,15 @@ public actor TranscriptSyncEngine {
                 manifest.lastSyncedSHA256 = newSHA
                 report.unchanged += 1
             } else if let last = existing?.lastSyncedSHA256, disk == last {
-                try Self.atomicWrite(data, to: url, exclusive: false, expectedSHA256: last)
-                manifest.lastSyncedSHA256 = newSHA
-                report.written += 1
+                do {
+                    try Self.atomicWrite(data, to: url, exclusive: false, expectedSHA256: last, beforeCheck: beforeReplace)
+                    manifest.lastSyncedSHA256 = newSHA
+                    report.written += 1
+                } catch VoiceError.io(let m) where m == "changed during sync" {
+                    // The person saved the file just now: theirs stays, Milton's goes beside it.
+                    let conflict = try writeConflict(data, beside: url)
+                    report.conflicts.append(Self.relative(conflict, to: root))
+                }
             } else {
                 // Edited by the person (or a file Milton never wrote): theirs stays as it is.
                 let conflict = try writeConflict(data, beside: url)
@@ -133,6 +202,8 @@ public actor TranscriptSyncEngine {
         try journal.upsertManifest(manifest)
     }
 
+    /// Writes the server's version beside the person's file, unless a conflict file beside it
+    /// already holds exactly this text (a replayed item never piles up copies).
     private func writeConflict(_ data: Data, beside url: URL) throws -> URL {
         let f = DateFormatter()
         f.locale = Locale(identifier: "en_US_POSIX")
@@ -140,6 +211,12 @@ public actor TranscriptSyncEngine {
         f.dateFormat = "yyyyMMdd-HHmmss"
         let stem = url.deletingPathExtension().lastPathComponent
         let dir = url.deletingLastPathComponent()
+        let sha = FileDigest.sha256Hex(data)
+        let siblings = (try? FileManager.default.contentsOfDirectory(atPath: dir.path)) ?? []
+        for name in siblings.sorted() where name.hasPrefix("\(stem).conflict-") && name.hasSuffix(".md") {
+            let candidate = dir.appendingPathComponent(name)
+            if (try? FileDigest.sha256Hex(candidate)) == sha { return candidate }
+        }
         let base = "\(stem).conflict-\(f.string(from: now()))"
         for n in 1...10_000 {
             let candidate = dir.appendingPathComponent(n == 1 ? "\(base).md" : "\(base)-\(n).md")
@@ -154,23 +231,28 @@ public actor TranscriptSyncEngine {
     /// Writes `data` beside `url` and renames it into place. `exclusive` refuses to replace an
     /// existing file (throws `.io("exists")`); otherwise the file is replaced only if its
     /// SHA-256 is still `expectedSHA256` just before the rename.
-    static func atomicWrite(_ data: Data, to url: URL, exclusive: Bool, expectedSHA256: String? = nil) throws {
+    static func atomicWrite(_ data: Data, to url: URL, exclusive: Bool, expectedSHA256: String? = nil,
+                            beforeCheck: (@Sendable (URL) -> Void)? = nil) throws {
         let dir = url.deletingLastPathComponent()
         let tmp = dir.appendingPathComponent(".\(url.lastPathComponent).milton-\(UUID().uuidString.prefix(8)).tmp")
         let fd = open(tmp.path, O_CREAT | O_EXCL | O_WRONLY | O_CLOEXEC, 0o644)
         guard fd >= 0 else { throw VoiceError.io("temp file: \(String(cString: strerror(errno)))") }
         var ok = false
         defer { if !ok { unlink(tmp.path) } }
-        let written = data.withUnsafeBytes { Darwin.write(fd, $0.baseAddress, $0.count) }
-        let synced = fsync(fd) == 0
+        let written: Bool = data.withUnsafeBytes { raw in
+            guard let base = raw.baseAddress else { return true }
+            return (try? Durable.writeFully(fd, base, raw.count)) != nil
+        }
+        let synced = fcntl(fd, F_FULLFSYNC) == 0 || fsync(fd) == 0
         close(fd)
-        guard written == data.count, synced else { throw VoiceError.io("temp write failed") }
+        guard written, synced else { throw VoiceError.io("temp write failed") }
         if exclusive {
             if renamex_np(tmp.path, url.path, UInt32(RENAME_EXCL)) != 0 {
                 if errno == EEXIST { throw VoiceError.io("exists") }
                 throw VoiceError.io("rename: \(String(cString: strerror(errno)))")
             }
         } else {
+            beforeCheck?(url)
             if let expectedSHA256, try FileDigest.sha256Hex(url) != expectedSHA256 { throw VoiceError.io("changed during sync") }
             guard rename(tmp.path, url.path) == 0 else { throw VoiceError.io("rename: \(String(cString: strerror(errno)))") }
         }
@@ -185,11 +267,19 @@ public actor TranscriptSyncEngine {
     // MARK: Tombstones
 
     private func tombstone(_ item: SyncItem, into report: inout Report) throws {
-        // Audio the server never accepted is the only copy: upload it again, never delete it.
-        if let rec = try journal.recording(serverID: item.id), RecordingState.holdingUnacceptedAudio.contains(rec.state),
+        // Audio the server never accepted is the only copy: never delete it. Upload it again
+        // only if finalize was never asked; otherwise the person may have deleted it
+        // elsewhere, so it waits for them as deleted_on_server.
+        if let rec = try journal.recording(serverID: item.id),
+           (RecordingState.holdingUnacceptedAudio + [.quotaPaused, .needsAttention]).contains(rec.state),
            !(try journal.localAudioFiles(rec.id)).isEmpty {
-            try journal.reassignForReupload(rec.id)
-            report.reuploads.append(rec.id)
+            if rec.finalizeAttempted {
+                try journal.setState(rec.id, .deletedOnServer, error: "deleted on the server")
+                report.heldDeletedOnServer.append(rec.id)
+            } else if rec.state != .recording {
+                try journal.reassignForReupload(rec.id)
+                report.reuploads.append(rec.id)
+            }
         }
         guard var m = try journal.manifest(item.id) else { return }
         m.syncSeq = item.syncSeq

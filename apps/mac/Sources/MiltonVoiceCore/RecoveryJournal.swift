@@ -24,8 +24,23 @@ public enum RecordingState: String, Sendable, CaseIterable {
     case quotaPaused = "quota_paused"
     /// Removed by the person on this Mac: no further upload, sync never re-uploads it.
     case discarded
+    /// Crash recovery found a missing or changed segment, or fewer frames than the journal
+    /// had made durable: the files are left exactly as found and nothing uploads or deletes
+    /// them until the person chooses.
+    case damaged
+    /// A refusal retrying cannot fix (a 4xx, `failed`, a verification error): no automatic
+    /// retry; the person can Retry, reveal the audio or discard it.
+    case needsAttention = "needs_attention"
+    /// Finalize had been asked and the server's copy is gone (deleted elsewhere, or a lost
+    /// finalize answer followed by a delete): kept for the person to review, never re-uploaded
+    /// on its own.
+    case deletedOnServer = "deleted_on_server"
     /// States whose audio has not been accepted by finalize yet: the audio is the only copy.
     public static let holdingUnacceptedAudio: [RecordingState] = [.recording, .sealed, .encoded, .uploading, .uploaded]
+    /// Waiting on the uploader (subject to backoff).
+    public static let pendingUpload: [RecordingState] = [.sealed, .encoded, .uploading, .uploaded]
+    /// Held on this Mac for the person to look at (the menu and library list them).
+    public static let needingPerson: [RecordingState] = [.quotaPaused, .damaged, .needsAttention, .deletedOnServer]
 }
 
 public enum CaptureMode: String, Sendable, Codable, CaseIterable {
@@ -37,12 +52,35 @@ public enum AudioRetention: String, Sendable, Codable, CaseIterable {
     case keep, thirtyDays = "30d", deleteAfterSTT = "delete_after_stt"
 }
 
+/// One running copy of the app per user: an exclusive `flock` on `app.lock` in the journal's
+/// folder, held for the life of the process (the kernel releases it on exit or crash), so a
+/// second copy can never run crash recovery on the first copy's live recording.
+public final class InstanceLock: @unchecked Sendable {
+    private let fd: Int32
+    private init(fd: Int32) { self.fd = fd }
+    deinit { close(fd) }
+
+    /// The lock, or nil when another copy holds it.
+    public static func acquire(directory: URL) throws -> InstanceLock? {
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
+        let fd = open(directory.appendingPathComponent("app.lock").path, O_CREAT | O_RDWR | O_CLOEXEC, 0o600)
+        guard fd >= 0 else { throw VoiceError.io("app.lock: \(String(cString: strerror(errno)))") }
+        if flock(fd, LOCK_EX | LOCK_NB) != 0 {
+            let e = errno
+            close(fd)
+            if e == EWOULDBLOCK { return nil }
+            throw VoiceError.io("app.lock: \(String(cString: strerror(e)))")
+        }
+        return InstanceLock(fd: fd)
+    }
+}
+
 /// Durable local journal: SQLite in WAL mode with synchronous=FULL and F_FULLFSYNC, in a
 /// Time Machine-excluded directory. Every state change recovery depends on is committed here
 /// before the action it describes counts as done. It holds no token or key: those live only
 /// in the Keychain (AuthStore).
 public final class RecoveryJournal: @unchecked Sendable {
-    public static let schemaVersion = 1
+    public static let schemaVersion = 2
     public let directory: URL
     public let url: URL
     private var db: OpaquePointer?
@@ -85,12 +123,16 @@ public final class RecoveryJournal: @unchecked Sendable {
       id TEXT PRIMARY KEY,
       server_id TEXT NOT NULL UNIQUE,
       created_at REAL NOT NULL, updated_at REAL NOT NULL,
-      state TEXT NOT NULL CHECK (state IN ('recording','sealed','encoded','uploading','uploaded','finalized','quota_paused','discarded')),
+      state TEXT NOT NULL CHECK (state IN ('recording','sealed','encoded','uploading','uploaded','finalized','quota_paused','discarded',
+                                           'damaged','needs_attention','deleted_on_server')),
       capture_mode TEXT NOT NULL CHECK (capture_mode IN ('dual_track','mic_only')),
       recorded_at TEXT NOT NULL, start_host_seconds REAL NOT NULL,
       title TEXT, space TEXT, audio_retention TEXT,
       trim_at REAL, sealed_reason TEXT, last_error TEXT, server_status TEXT,
-      previous_server_ids TEXT NOT NULL DEFAULT '');
+      previous_server_ids TEXT NOT NULL DEFAULT '',
+      account_key TEXT,
+      finalize_attempted INTEGER NOT NULL DEFAULT 0,
+      attempts INTEGER NOT NULL DEFAULT 0, next_attempt_at REAL, resume_state TEXT);
     CREATE TABLE IF NOT EXISTS segments(
       id INTEGER PRIMARY KEY AUTOINCREMENT,
       recording_id TEXT NOT NULL REFERENCES recordings(id),
@@ -230,6 +272,42 @@ public final class RecoveryJournal: @unchecked Sendable {
     public func lastSyncSeq() throws -> Int64 { Int64(try meta("last_sync_seq") ?? "0") ?? 0 }
     public func setLastSyncSeq(_ v: Int64) throws { try setMeta("last_sync_seq", String(v)) }
 
+    /// The account the cached library, sync manifest and cursor belong to.
+    public func activeAccountKey() throws -> String? { try meta("active_account_key") }
+
+    /// Makes `key` the active account. On a switch the cursor goes back to 0 and the cached
+    /// library and manifest are cleared (transcript files on disk stay); recordings stay
+    /// with the account that made them. Returns true on a switch.
+    @discardableResult
+    public func activateAccount(_ key: String) throws -> Bool {
+        try transaction {
+            guard try activeAccountKey() != key else { return false }
+            try setMeta("active_account_key", key)
+            try resetSyncState()
+            try run("DELETE FROM library")
+            return true
+        }
+    }
+
+    /// Ties the cursor and manifest to the transcripts folder: a new folder starts the sync
+    /// over so every transcript is written into it. Returns true when it changed.
+    @discardableResult
+    public func activateSyncRoot(_ path: String) throws -> Bool {
+        try transaction {
+            let old = try meta("sync_root")
+            guard old != path else { return false }
+            try setMeta("sync_root", path)
+            if old != nil { try resetSyncState() }
+            return old != nil
+        }
+    }
+
+    private func resetSyncState() throws {
+        try setLastSyncSeq(0)
+        try run("DELETE FROM sync_manifest")
+        try run("DELETE FROM meta WHERE key='sync_failures'")
+    }
+
     // MARK: Recordings
 
     public struct Recording: Sendable, Equatable {
@@ -248,9 +326,13 @@ public final class RecoveryJournal: @unchecked Sendable {
         public var serverStatus: String?
         public var createdAt: Double
         public var directory: URL
+        public var accountKey: String?
+        public var finalizeAttempted: Bool
+        public var attempts: Int
+        public var nextAttemptAt: Double?
     }
 
-    static let recordingColumns = "id, server_id, state, capture_mode, recorded_at, start_host_seconds, title, space, audio_retention, trim_at, sealed_reason, last_error, server_status, created_at"
+    static let recordingColumns = "id, server_id, state, capture_mode, recorded_at, start_host_seconds, title, space, audio_retention, trim_at, sealed_reason, last_error, server_status, created_at, account_key, finalize_attempted, attempts, next_attempt_at"
 
     private func recording(_ r: [SQLValue]) -> Recording {
         Recording(id: r[0].text!, serverID: r[1].text!, state: RecordingState(rawValue: r[2].text!) ?? .sealed,
@@ -258,21 +340,25 @@ public final class RecoveryJournal: @unchecked Sendable {
                   startHostSeconds: r[5].real ?? 0, title: r[6].text, space: r[7].text,
                   audioRetention: r[8].text.flatMap(AudioRetention.init(rawValue:)), trimAt: r[9].real,
                   sealedReason: r[10].text, lastError: r[11].text, serverStatus: r[12].text, createdAt: r[13].real ?? 0,
-                  directory: recordingDirectory(r[0].text!))
+                  directory: recordingDirectory(r[0].text!), accountKey: r[14].text, finalizeAttempted: r[15].int == 1,
+                  attempts: Int(r[16].int ?? 0), nextAttemptAt: r[17].real)
     }
 
     public func recordingDirectory(_ id: String) -> URL {
         directory.appendingPathComponent("recordings/\(id)", isDirectory: true)
     }
 
+    /// `accountKey` is the account signed in when recording started; nil (signed out) lets
+    /// the next account that uploads claim it.
     public func insertRecording(id: String, captureMode: CaptureMode, recordedAt: Date, startHostSeconds: Double,
-                                title: String? = nil, space: String? = nil, retention: AudioRetention? = nil) throws {
+                                title: String? = nil, space: String? = nil, retention: AudioRetention? = nil,
+                                accountKey: String? = nil) throws {
         let now = Date().timeIntervalSince1970
         try run("""
-          INSERT INTO recordings(id, server_id, created_at, updated_at, state, capture_mode, recorded_at, start_host_seconds, title, space, audio_retention)
-          VALUES(?,?,?,?, 'recording', ?,?,?,?,?,?)
+          INSERT INTO recordings(id, server_id, created_at, updated_at, state, capture_mode, recorded_at, start_host_seconds, title, space, audio_retention, account_key)
+          VALUES(?,?,?,?, 'recording', ?,?,?,?,?,?,?)
           """, [.text(id), .text(id), .real(now), .real(now), .text(captureMode.rawValue), .text(ISO8601.string(recordedAt)),
-                .real(startHostSeconds), .opt(title), .opt(space), .opt(retention?.rawValue)])
+                .real(startHostSeconds), .opt(title), .opt(space), .opt(retention?.rawValue), .opt(accountKey)])
     }
 
     public func recording(_ id: String) throws -> Recording? {
@@ -287,6 +373,72 @@ public final class RecoveryJournal: @unchecked Sendable {
         let qs = states.map { _ in "?" }.joined(separator: ",")
         return try query("SELECT \(Self.recordingColumns) FROM recordings WHERE state IN (\(qs)) ORDER BY created_at",
                          states.map { .text($0.rawValue) }).map(recording)
+    }
+
+    /// Recordings of one account in `states` (strictly `account_key = accountKey`), skipping
+    /// those backing off until after `dueBy`.
+    public func recordings(in states: [RecordingState], accountKey: String, dueBy: Double? = nil) throws -> [Recording] {
+        let qs = states.map { _ in "?" }.joined(separator: ",")
+        var args: [SQLValue] = states.map { .text($0.rawValue) } + [.text(accountKey)]
+        var due = ""
+        if let dueBy { due = " AND (next_attempt_at IS NULL OR next_attempt_at <= ?)"; args.append(.real(dueBy)) }
+        return try query("SELECT \(Self.recordingColumns) FROM recordings WHERE state IN (\(qs)) AND account_key = ?\(due) ORDER BY created_at",
+                         args).map(recording)
+    }
+
+    /// Gives recordings made while signed out to `accountKey`.
+    public func claimUnowned(accountKey: String) throws {
+        try run("UPDATE recordings SET account_key=? WHERE account_key IS NULL", [.text(accountKey)])
+    }
+
+    /// Set just before `POST …/finalize`: from then on a missing server copy may have been
+    /// accepted and deleted elsewhere, so it is never re-uploaded on its own.
+    public func markFinalizeAttempted(_ id: String) throws {
+        try run("UPDATE recordings SET finalize_attempted=1, updated_at=? WHERE id=?", [.real(Date().timeIntervalSince1970), .text(id)])
+    }
+
+    /// A transient failure: try again after an exponential wait (1 min doubling, at most 1 h).
+    public func backOff(_ id: String, error: String, now: Double = Date().timeIntervalSince1970) throws {
+        let attempts = Int(try query("SELECT attempts FROM recordings WHERE id=?", [.text(id)]).first?.first?.int ?? 0) + 1
+        let wait = min(60 * pow(2, Double(min(attempts - 1, 10))), 3600)
+        try run("UPDATE recordings SET attempts=?, next_attempt_at=?, last_error=?, updated_at=? WHERE id=?",
+                [.int(Int64(attempts)), .real(now + wait), .text(error), .real(now), .text(id)])
+    }
+
+    /// A refusal retrying cannot fix: held for the person, remembering where to resume.
+    public func holdForAttention(_ id: String, error: String) throws {
+        try run("""
+          UPDATE recordings SET resume_state=CASE WHEN state='quota_paused' THEN 'uploaded' ELSE state END,
+            state='needs_attention', last_error=?, updated_at=?
+          WHERE id=? AND state IN ('sealed','encoded','uploading','uploaded','quota_paused')
+          """, [.text(error), .real(Date().timeIntervalSince1970), .text(id)])
+    }
+
+    /// The person's Retry on a held recording: back where it stopped, with no wait.
+    public func resumeFromAttention(_ id: String) throws {
+        try run("""
+          UPDATE recordings SET state=COALESCE(resume_state, 'sealed'), resume_state=NULL, attempts=0, next_attempt_at=NULL,
+            last_error=NULL, updated_at=? WHERE id=? AND state='needs_attention'
+          """, [.real(Date().timeIntervalSince1970), .text(id)])
+    }
+
+    /// Clears the backoff after progress.
+    public func clearBackoff(_ id: String) throws {
+        try run("UPDATE recordings SET attempts=0, next_attempt_at=NULL WHERE id=?", [.text(id)])
+    }
+
+    /// The FLAC on disk no longer matches what was encoded but the segments are intact: drop
+    /// the FLAC and its upload rows and encode again, under a fresh server id.
+    public func resetForReencode(_ id: String) throws {
+        let flacs = try uploads(id).map(\.flacPath)
+        try transaction {
+            try run("""
+              UPDATE recordings SET previous_server_ids = previous_server_ids || server_id || ' ', server_id=?, state='sealed',
+                finalize_attempted=0, server_status=NULL, last_error=NULL, updated_at=? WHERE id=?
+              """, [.text(UUID().uuidString.lowercased()), .real(Date().timeIntervalSince1970), .text(id)])
+            try run("DELETE FROM uploads WHERE recording_id=?", [.text(id)])
+        }
+        for f in flacs { try? FileManager.default.removeItem(atPath: f) }
     }
 
     public func setState(_ id: String, _ state: RecordingState, reason: String? = nil, error: String? = nil,
@@ -314,7 +466,10 @@ public final class RecoveryJournal: @unchecked Sendable {
         try transaction {
             try run("""
               UPDATE recordings SET previous_server_ids = previous_server_ids || server_id || ' ', server_id=?,
-                state = CASE WHEN state IN ('uploading','uploaded') THEN 'encoded' ELSE state END,
+                state = CASE WHEN state IN ('uploading','uploaded','quota_paused','deleted_on_server') THEN 'encoded'
+                             WHEN state='needs_attention' AND resume_state IN ('uploading','uploaded') THEN 'encoded'
+                             WHEN state='needs_attention' THEN COALESCE(resume_state, 'sealed') ELSE state END,
+                finalize_attempted=0, attempts=0, next_attempt_at=NULL, resume_state=NULL,
                 server_status=NULL, last_error=NULL, updated_at=? WHERE id=?
               """, [.text(newID), .real(Date().timeIntervalSince1970), .text(id)])
             try run("UPDATE uploads SET upload_url=NULL, confirmed_offset=0, state='pending' WHERE recording_id=? AND state<>'deleted'", [.text(id)])
@@ -429,6 +584,10 @@ public final class RecoveryJournal: @unchecked Sendable {
             recorded_at=COALESCE(excluded.recorded_at, recorded_at), duration_ms=excluded.duration_ms, deleted=excluded.deleted
           """, [.text(r.id), .int(r.syncSeq), .opt(r.status), .opt(r.title), .opt(r.recordedAt),
                 r.durationMs.map { .int($0) } ?? .null, .int(r.deleted ? 1 : 0)])
+    }
+
+    public func librarySyncSeq(_ id: String) throws -> Int64? {
+        try query("SELECT sync_seq FROM library WHERE recording_id=?", [.text(id)]).first?.first?.int
     }
 
     public func library(includeDeleted: Bool = false, limit: Int = 500) throws -> [LibraryRow] {

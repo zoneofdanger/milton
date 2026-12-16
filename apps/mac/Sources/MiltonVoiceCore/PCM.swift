@@ -1,0 +1,193 @@
+import Accelerate
+@preconcurrency import AVFoundation
+import CryptoKit
+import Foundation
+
+/// Errors raised by the core. Messages never carry tokens or transcript text.
+public enum VoiceError: Error, CustomStringConvertible, Equatable {
+    case audio(String), io(String), sqlite(String), http(String), verification(String), auth(String)
+    public var description: String {
+        switch self {
+        case .audio(let s): "audio: \(s)"
+        case .io(let s): "io: \(s)"
+        case .sqlite(let s): "sqlite: \(s)"
+        case .http(let s): "http: \(s)"
+        case .verification(let s): "verification: \(s)"
+        case .auth(let s): "auth: \(s)"
+        }
+    }
+}
+
+/// 16 kHz mono 16-bit PCM: the format every track is kept and uploaded in (as FLAC).
+public enum PCM {
+    public static let sampleRate: Double = 16_000
+    public static let bytesPerSample = 2
+
+    public static func rms(_ x: UnsafeBufferPointer<Float>) -> Double {
+        guard let base = x.baseAddress, !x.isEmpty else { return 0 }
+        var ms: Float = 0
+        vDSP_measqv(base, 1, &ms, vDSP_Length(x.count))
+        return sqrt(Double(ms))
+    }
+
+    public static func rms(_ x: [Float]) -> Double { x.withUnsafeBufferPointer { rms($0) } }
+
+    public static func peak(_ x: [Float]) -> Float {
+        guard !x.isEmpty else { return 0 }
+        var m: Float = 0
+        x.withUnsafeBufferPointer { vDSP_maxmgv($0.baseAddress!, 1, &m, vDSP_Length(x.count)) }
+        return m
+    }
+
+    public static func dbfs(rms: Double) -> Double { 20 * log10(max(rms, 1e-10)) }
+
+    public static func toInt16(_ x: [Float]) -> [Int16] {
+        x.map { Int16(max(-32768, min(32767, ($0 * 32767).rounded()))) }
+    }
+
+    public static func fromInt16(_ x: [Int16]) -> [Float] { x.map { Float($0) / 32767 } }
+
+    /// Little-endian bytes of 16-bit samples, as CAF segments and FLAC input hold them.
+    public static func littleEndianBytes(_ samples: ArraySlice<Int16>) -> Data {
+        var d = Data(count: samples.count * 2)
+        d.withUnsafeMutableBytes { raw in
+            let out = raw.bindMemory(to: UInt16.self)
+            for (i, s) in samples.enumerated() { out[i] = UInt16(bitPattern: s).littleEndian }
+        }
+        return d
+    }
+
+    public static func samples(fromLittleEndian d: Data) -> [Int16] {
+        let n = d.count / 2
+        return d.withUnsafeBytes { raw in
+            let b = raw.bindMemory(to: UInt8.self)
+            return (0..<n).map { i in Int16(bitPattern: UInt16(b[2 * i]) | (UInt16(b[2 * i + 1]) << 8)) }
+        }
+    }
+}
+
+/// Native capture format -> AVAudioConverter -> 16 kHz mono Float32, streaming. The live
+/// engine and the tests share it, so the conversion that ships is the one that is tested.
+public final class TrackConverter: @unchecked Sendable {
+    public let inputFormat: AVAudioFormat
+    public let outputFormat: AVAudioFormat
+    private let converter: AVAudioConverter
+
+    public init(inputFormat: AVAudioFormat) throws {
+        self.inputFormat = inputFormat
+        outputFormat = AVAudioFormat(commonFormat: .pcmFormatFloat32, sampleRate: PCM.sampleRate, channels: 1, interleaved: false)!
+        guard let c = AVAudioConverter(from: inputFormat, to: outputFormat) else {
+            throw VoiceError.audio("AVAudioConverter cannot convert \(inputFormat) to 16 kHz mono")
+        }
+        c.downmix = true
+        c.sampleRateConverterQuality = AVAudioQuality.high.rawValue
+        converter = c
+    }
+
+    /// Converts one buffer, keeping the converter's state between calls.
+    public func convert(_ buffer: AVAudioPCMBuffer) throws -> [Float] {
+        let ratio = outputFormat.sampleRate / inputFormat.sampleRate
+        let capacity = AVAudioFrameCount(Double(buffer.frameLength) * ratio) + 64
+        guard let out = AVAudioPCMBuffer(pcmFormat: outputFormat, frameCapacity: capacity) else { return [] }
+        final class Feed: @unchecked Sendable { var given = false }
+        let feed = Feed()
+        var err: NSError?
+        let status = converter.convert(to: out, error: &err) { _, inputStatus in
+            if feed.given { inputStatus.pointee = .noDataNow; return nil }
+            feed.given = true
+            inputStatus.pointee = .haveData
+            return buffer
+        }
+        if status == .error { throw VoiceError.audio("convert failed: \(err?.localizedDescription ?? "?")") }
+        return Array(UnsafeBufferPointer(start: out.floatChannelData![0], count: Int(out.frameLength)))
+    }
+
+    /// End of stream: drains the samples the sample-rate converter still holds (its filter
+    /// latency, about 17 ms at 48 to 16 kHz). Without it every track loses its tail at stop.
+    public func flush() throws -> [Float] {
+        var all: [Float] = []
+        while true {
+            guard let out = AVAudioPCMBuffer(pcmFormat: outputFormat, frameCapacity: 4096) else { break }
+            var err: NSError?
+            let status = converter.convert(to: out, error: &err) { _, inputStatus in
+                inputStatus.pointee = .endOfStream
+                return nil
+            }
+            if status == .error { throw VoiceError.audio("flush failed: \(err?.localizedDescription ?? "?")") }
+            all += Array(UnsafeBufferPointer(start: out.floatChannelData![0], count: Int(out.frameLength)))
+            if status == .endOfStream || out.frameLength == 0 { break }
+        }
+        return all
+    }
+}
+
+/// CRC32C (Castagnoli), slicing-by-8. Cloud Storage reports it as base64 of the big-endian
+/// 4 bytes, which is what `x-goog-hash: crc32c=` and the voice API's `crc32c` carry.
+public struct CRC32C: Sendable {
+    private static let tables: [[UInt32]] = {
+        var t = [[UInt32]](repeating: [UInt32](repeating: 0, count: 256), count: 8)
+        for i in 0..<256 {
+            var c = UInt32(i)
+            for _ in 0..<8 { c = (c & 1) != 0 ? (c >> 1) ^ 0x82F6_3B78 : c >> 1 }
+            t[0][i] = c
+        }
+        for i in 0..<256 { for k in 1..<8 { t[k][i] = (t[k - 1][i] >> 8) ^ t[0][Int(t[k - 1][i] & 0xFF)] } }
+        return t.map { $0 }
+    }()
+    private static let flat: [UInt32] = tables.flatMap { $0 }
+
+    public private(set) var value: UInt32 = 0
+    private var crc: UInt32 = 0xFFFF_FFFF
+    public init() {}
+
+    public mutating func update(_ data: Data) {
+        data.withUnsafeBytes { update(UnsafeRawBufferPointer($0)) }
+    }
+
+    public mutating func update(_ raw: UnsafeRawBufferPointer) {
+        var c = crc
+        let n = raw.count
+        Self.flat.withUnsafeBufferPointer { t in
+            var i = 0
+            while i + 8 <= n {
+                let lo = UInt32(raw[i]) | UInt32(raw[i + 1]) << 8 | UInt32(raw[i + 2]) << 16 | UInt32(raw[i + 3]) << 24
+                let x = c ^ lo
+                c = t[7 * 256 + Int(x & 0xFF)] ^ t[6 * 256 + Int((x >> 8) & 0xFF)]
+                    ^ t[5 * 256 + Int((x >> 16) & 0xFF)] ^ t[4 * 256 + Int(x >> 24)]
+                    ^ t[3 * 256 + Int(raw[i + 4])] ^ t[2 * 256 + Int(raw[i + 5])]
+                    ^ t[1 * 256 + Int(raw[i + 6])] ^ t[Int(raw[i + 7])]
+                i += 8
+            }
+            while i < n { c = (c >> 8) ^ t[Int((c ^ UInt32(raw[i])) & 0xFF)]; i += 1 }
+        }
+        crc = c
+        value = ~c
+    }
+
+    public static func checksum(_ data: Data) -> UInt32 { var c = CRC32C(); c.update(data); return c.value }
+    public static func base64(_ v: UInt32) -> String { withUnsafeBytes(of: v.bigEndian) { Data($0) }.base64EncodedString() }
+}
+
+/// SHA-256 and CRC32C of files, read in 1 MiB pieces so a 4-hour track never sits in memory.
+public enum FileDigest {
+    public static func hex(_ d: some Sequence<UInt8>) -> String { d.map { String(format: "%02x", $0) }.joined() }
+    public static func sha256Hex(_ d: Data) -> String { hex(SHA256.hash(data: d)) }
+
+    public static func sha256Hex(_ url: URL) throws -> String { try fileDigests(url).sha256 }
+
+    public static func fileDigests(_ url: URL) throws -> (sha256: String, crc32c: String, bytes: Int64) {
+        let fh = try FileHandle(forReadingFrom: url)
+        defer { try? fh.close() }
+        var sha = SHA256()
+        var crc = CRC32C()
+        var bytes: Int64 = 0
+        while let chunk = try fh.read(upToCount: 1 << 20), !chunk.isEmpty {
+            sha.update(data: chunk)
+            crc.update(chunk)
+            bytes += Int64(chunk.count)
+        }
+        return (hex(sha.finalize()), CRC32C.base64(crc.value), bytes)
+    }
+}
+
+public func monotonicSeconds() -> Double { Double(DispatchTime.now().uptimeNanoseconds) / 1e9 }

@@ -9,6 +9,8 @@ node_modules
 dist
 .vercel
 *.tsbuildinfo
+apps/mac/.build/
+apps/mac/.swiftpm/
 
 # Local agent state
 .agents/

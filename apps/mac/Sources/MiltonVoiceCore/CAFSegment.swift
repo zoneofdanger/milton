@@ -1,0 +1,163 @@
+import Darwin
+import Foundation
+
+/// Rolling `.caf` segment writer for 16 kHz mono Int16 little-endian LPCM.
+///
+/// Written by hand (not ExtAudioFile) so the on-disk layout is known exactly: the data chunk
+/// is created with size -1 ("extends to end of file", legal for the last chunk per the CAF
+/// spec), so a file cut off by SIGKILL or power loss is still a valid CAF up to its last whole
+/// frame. `seal()` patches the real size and F_FULLFSYNCs.
+public final class CAFSegmentWriter {
+    public static let headerBytes: Int64 = 68
+    public static let dataSizeOffset: off_t = 56
+    public static let bytesPerFrame = 2
+
+    public let url: URL
+    private var fd: Int32
+    public private(set) var framesWritten: Int64 = 0
+    public private(set) var sealed = false
+    /// Splits each append into write() calls of this many bytes (crash tests use an odd number
+    /// so a SIGKILL can leave a torn trailing frame). 0 means one write per append.
+    public var writeGranularity = 0
+    /// Crash tests only: a pause between granular writes so a SIGKILL can land mid-frame.
+    public var interWriteDelayMicros: UInt32 = 0
+    public private(set) var fullFsyncCount = 0
+
+    public init(url: URL) throws {
+        self.url = url
+        fd = open(url.path, O_CREAT | O_TRUNC | O_WRONLY | O_CLOEXEC, 0o600)
+        guard fd >= 0 else { throw VoiceError.io("open \(url.lastPathComponent): \(String(cString: strerror(errno)))") }
+        try writeAll(Data(Self.header(dataChunkSize: -1)))
+    }
+
+    public static func header(dataChunkSize: Int64) -> [UInt8] {
+        var h = [UInt8]()
+        func u16(_ v: UInt16) { h += [UInt8(v >> 8), UInt8(v & 0xFF)] }
+        func u32(_ v: UInt32) { for s in stride(from: 24, through: 0, by: -8) { h.append(UInt8((v >> UInt32(s)) & 0xFF)) } }
+        func u64(_ v: UInt64) { for s in stride(from: 56, through: 0, by: -8) { h.append(UInt8((v >> UInt64(s)) & 0xFF)) } }
+        func fourcc(_ s: String) { h += Array(s.utf8) }
+        fourcc("caff"); u16(1); u16(0)
+        fourcc("desc"); u64(32)
+        u64(PCM.sampleRate.bitPattern)
+        fourcc("lpcm")
+        u32(2) // kCAFLinearPCMFormatFlagIsLittleEndian (signed integer)
+        u32(2); u32(1); u32(1); u32(16) // bytes/packet, frames/packet, channels, bits
+        fourcc("data"); u64(UInt64(bitPattern: dataChunkSize))
+        u32(0) // mEditCount
+        precondition(Int64(h.count) == headerBytes)
+        return h
+    }
+
+    private func writeAll(_ bytes: Data) throws {
+        try bytes.withUnsafeBytes { raw in
+            var off = 0
+            let step = writeGranularity > 0 ? writeGranularity : raw.count
+            while off < raw.count {
+                let n = min(step, raw.count - off)
+                let w = write(fd, raw.baseAddress! + off, n)
+                guard w == n else { throw VoiceError.io("short write \(w) of \(n): \(String(cString: strerror(errno)))") }
+                off += n
+                if interWriteDelayMicros > 0 && off < raw.count { usleep(interWriteDelayMicros) }
+            }
+        }
+    }
+
+    public func append(_ samples: ArraySlice<Int16>) throws {
+        precondition(!sealed, "append after seal")
+        try writeAll(PCM.littleEndianBytes(samples))
+        framesWritten += Int64(samples.count)
+    }
+
+    public func append(_ samples: [Int16]) throws { try append(samples[...]) }
+
+    /// Durable flush. macOS fsync() does not flush the drive cache; F_FULLFSYNC does.
+    public func flushDurably() throws {
+        if fcntl(fd, F_FULLFSYNC) != 0 {
+            guard fsync(fd) == 0 else { throw VoiceError.io("fsync failed") }
+        }
+        fullFsyncCount += 1
+    }
+
+    /// Patches the data chunk size, flushes to stable storage and closes. Idempotent.
+    public func seal() throws {
+        if sealed { return }
+        try Self.patchDataSize(fd: fd, frames: framesWritten)
+        try flushDurably()
+        close(fd)
+        fd = -1
+        sealed = true
+    }
+
+    static func patchDataSize(fd: Int32, frames: Int64) throws {
+        var be = (4 + frames * Int64(bytesPerFrame)).bigEndian
+        let w = withUnsafeBytes(of: &be) { pwrite(fd, $0.baseAddress!, 8, dataSizeOffset) }
+        guard w == 8 else { throw VoiceError.io("pwrite data size failed") }
+    }
+
+    deinit { if fd >= 0 { close(fd) } }
+}
+
+public struct CAFRecoveryResult: Sendable, Equatable {
+    public var frames: Int64
+    public var tornBytesDropped: Int64
+    public var wasUnsealed: Bool
+    public var headerValid: Bool
+}
+
+public enum CAFSegment {
+    /// Makes a possibly torn segment a valid sealed CAF holding every whole frame that reached
+    /// the file: drops a partial trailing frame, patches the data size, F_FULLFSYNCs.
+    public static func recover(_ url: URL) throws -> CAFRecoveryResult {
+        let fd = open(url.path, O_RDWR | O_CLOEXEC)
+        guard fd >= 0 else { throw VoiceError.io("open \(url.lastPathComponent)") }
+        defer { close(fd) }
+        var st = stat()
+        guard fstat(fd, &st) == 0 else { throw VoiceError.io("fstat") }
+        let len = Int64(st.st_size)
+        var head = [UInt8](repeating: 0, count: Int(CAFSegmentWriter.headerBytes))
+        let r = read(fd, &head, head.count)
+        let expected = CAFSegmentWriter.header(dataChunkSize: -1)
+        // Everything but the data size field (bytes 56..<64) must match.
+        let headerValid = r == head.count && head[0..<56] == expected[0..<56] && head[64..<68] == expected[64..<68]
+        guard headerValid else {
+            return CAFRecoveryResult(frames: 0, tornBytesDropped: max(len, 0), wasUnsealed: true, headerValid: false)
+        }
+        let size = head[56..<64].reduce(Int64(0)) { ($0 << 8) | Int64($1) }
+        let payload = len - CAFSegmentWriter.headerBytes
+        let frames = payload / Int64(CAFSegmentWriter.bytesPerFrame)
+        let torn = payload - frames * Int64(CAFSegmentWriter.bytesPerFrame)
+        let unsealed = size == -1 || size != 4 + payload
+        if torn > 0 {
+            guard ftruncate(fd, CAFSegmentWriter.headerBytes + frames * 2) == 0 else { throw VoiceError.io("ftruncate") }
+        }
+        if unsealed || torn > 0 {
+            try CAFSegmentWriter.patchDataSize(fd: fd, frames: frames)
+            if fcntl(fd, F_FULLFSYNC) != 0 { fsync(fd) }
+        }
+        return CAFRecoveryResult(frames: frames, tornBytesDropped: torn, wasUnsealed: unsealed, headerValid: true)
+    }
+
+    /// Streams the PCM frames of a segment in pieces of at most `chunkFrames`, stopping after
+    /// `maxFrames` when given (trim before encode).
+    public static func forEachChunk(_ url: URL, chunkFrames: Int = 65_536, maxFrames: Int64? = nil,
+                                    _ body: ([Int16]) throws -> Void) throws {
+        let fh = try FileHandle(forReadingFrom: url)
+        defer { try? fh.close() }
+        try fh.seek(toOffset: UInt64(CAFSegmentWriter.headerBytes))
+        var remaining = maxFrames ?? Int64.max
+        while remaining > 0 {
+            let want = Int(min(Int64(chunkFrames), remaining)) * 2
+            guard let d = try fh.read(upToCount: want), d.count >= 2 else { break }
+            let s = PCM.samples(fromLittleEndian: d)
+            remaining -= Int64(s.count)
+            try body(s)
+        }
+    }
+
+    /// Reads every PCM frame of a segment written by `CAFSegmentWriter`.
+    public static func readSamples(_ url: URL) throws -> [Int16] {
+        var all: [Int16] = []
+        try forEachChunk(url) { all += $0 }
+        return all
+    }
+}

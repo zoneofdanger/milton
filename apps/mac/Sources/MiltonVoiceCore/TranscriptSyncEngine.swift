@@ -411,16 +411,22 @@ public actor TranscriptSyncEngine {
         // Audio the server never accepted is the only copy: never delete it. Upload it again
         // only if finalize was never asked; otherwise the person may have deleted it
         // elsewhere, so it waits for them as deleted_on_server.
-        if let rec = try journal.recording(serverID: item.id),
-           (RecordingState.holdingUnacceptedAudio + [.quotaPaused, .needsAttention]).contains(rec.state),
-           !(try journal.localAudioFiles(rec.id)).isEmpty {
-            if rec.finalizeAttempted {
-                try journal.setState(rec.id, .deletedOnServer, error: "deleted on the server")
-                report.heldDeletedOnServer.append(rec.id)
-            } else if rec.state != .recording {
-                try journal.reassignForReupload(rec.id)
-                report.reuploads.append(rec.id)
-            }
+        // The uploader may move the recording between the read and the write: each write
+        // names the state it read, and a recording moved meanwhile is read again.
+        for _ in 0..<3 {
+            guard let rec = try journal.recording(serverID: item.id),
+                  (RecordingState.holdingUnacceptedAudio + [.quotaPaused, .needsAttention]).contains(rec.state),
+                  !(try journal.localAudioFiles(rec.id)).isEmpty else { break }
+            do {
+                if rec.finalizeAttempted {
+                    try journal.setState(rec.id, .deletedOnServer, from: [rec.state], error: "deleted on the server")
+                    report.heldDeletedOnServer.append(rec.id)
+                } else if rec.state != .recording {
+                    try journal.reassignForReupload(rec.id)
+                    report.reuploads.append(rec.id)
+                }
+                break
+            } catch VoiceError.stateChanged { continue }
         }
         guard var m = try journal.manifest(item.id, in: scope) else { return }
         m.syncSeq = item.syncSeq

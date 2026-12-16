@@ -143,7 +143,7 @@ public final class RecordingSession: @unchecked Sendable {
         }
         try journal.transaction {
             if let trimAt { try journal.setTrim(id, at: trimAt) }
-            try journal.setState(id, .sealed, reason: reason)
+            try journal.setState(id, .sealed, from: [.recording], reason: reason)
         }
         _sealed = true
         return SealReport(seconds: monotonicSeconds() - t0, segmentsSealed: n, fullFsyncs: fs, framesPerTrack: totals)
@@ -207,7 +207,7 @@ public enum CrashRecovery {
             }
         }
         if r.damaged && !acceptDamage {
-            try journal.setState(id, .damaged, reason: "crash_recovery", error: problems.joined(separator: "; "))
+            try journal.setState(id, .damaged, from: [.recording], reason: "crash_recovery", error: problems.joined(separator: "; "))
             return r
         }
         for s in segs {
@@ -229,7 +229,7 @@ public enum CrashRecovery {
             r.segmentsRecovered += 1
             r.framesPerTrack[s.track, default: 0] += frames
         }
-        try journal.setState(id, .sealed, reason: acceptDamage && r.damaged ? "damage_accepted" : "crash_recovery")
+        try journal.setState(id, .sealed, from: [.recording, .damaged], reason: acceptDamage && r.damaged ? "damage_accepted" : "crash_recovery")
         return r
     }
 }
@@ -304,7 +304,7 @@ public enum Packager {
         let frameCounts = Dictionary(grouping: segs, by: \.track).mapValues { $0.reduce(Int64(0)) { $0 + ($1.framesFinal ?? 0) } }
         if frameCounts.values.reduce(0, +) == 0 {
             // Nothing was captured on any track: no audio to keep, so the recording closes.
-            try journal.setState(id, .discarded, reason: "no_audio")
+            try journal.discard(id, reason: "no_audio")
             throw VoiceError.verification("no audio recorded")
         }
         if rec.captureMode == .dualTrack, (frameCounts["system"] ?? 0) == 0 {
@@ -330,7 +330,7 @@ public enum Packager {
         }
         if !problems.isEmpty && rec.sealedReason != "damage_accepted" {
             let why = problems.joined(separator: "; ")
-            try journal.setState(id, .damaged, reason: "packaging", error: why)
+            try journal.setState(id, .damaged, from: [.sealed], reason: "packaging", error: why)
             throw VoiceError.verification("segments missing or changed: \(why)")
         }
         var alignment: (reference: AnchorTimeline, system: AnchorTimeline)?
@@ -359,7 +359,7 @@ public enum Packager {
               """, [.int(result.bytes), .text(result.sha256), .text(result.crc32c), .text(id), .text(track)])
             results.append(result)
         }
-        try journal.setState(id, .encoded)
+        try journal.setState(id, .encoded, from: [.sealed])
         return results
 
         func encodeTrack(_ track: String, to flac: URL) throws -> TrackResult {

@@ -94,7 +94,7 @@ final class TranscriptSyncTests: TempDirTestCase {
         let s = try makeSealedRecording(j, seconds: 1)
         try Packager.encode(j, s.id)
         try j.run("UPDATE uploads SET upload_url='https://storage.test/upload?upload_id=old', confirmed_offset=262144, state='in_progress' WHERE recording_id=?", [.text(s.id)])
-        try j.setState(s.id, .uploading)
+        try j.setState(s.id, .uploading, from: [.encoded])
         let r = try await engine(j).apply(SyncItem(id: s.id, syncSeq: 3, deleted: true))
         XCTAssertEqual(r.reuploads, [s.id])
         let rec = try XCTUnwrap(j.recording(s.id))
@@ -106,7 +106,7 @@ final class TranscriptSyncTests: TempDirTestCase {
         // Once finalize was asked (here: paused over quota, then deleted elsewhere), the
         // tombstone never re-uploads it: the audio waits as deleted_on_server.
         try j.markFinalizeAttempted(s.id)
-        try j.setState(s.id, .quotaPaused)
+        try j.setState(s.id, .quotaPaused, from: [.encoded])
         let r2 = try await engine(j).apply(SyncItem(id: rec.serverID, syncSeq: 4, deleted: true))
         XCTAssertEqual(r2.reuploads, [])
         XCTAssertEqual(r2.heldDeletedOnServer, [s.id])
@@ -114,7 +114,7 @@ final class TranscriptSyncTests: TempDirTestCase {
         XCTAssertEqual(try j.recording(s.id)?.serverID, rec.serverID)
         XCTAssertEqual(try j.localAudioFiles(s.id).count, 2)
         // A finalized recording's tombstone (deleted elsewhere) changes nothing locally.
-        try j.setState(s.id, .finalized)
+        try j.setState(s.id, .finalized, from: [.deletedOnServer])
         let r3 = try await engine(j).apply(SyncItem(id: rec.serverID, syncSeq: 5, deleted: true))
         XCTAssertEqual(r3.reuploads, [])
         XCTAssertEqual(r3.heldDeletedOnServer, [])

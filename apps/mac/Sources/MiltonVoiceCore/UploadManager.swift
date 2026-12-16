@@ -29,7 +29,9 @@ public actor UploadManager {
     public var maxStalledResponses = 3
     private let pause: @Sendable (Int) async -> Void
     private let now: @Sendable () -> Double
-    private var inFlight: Set<String> = []
+    /// The one drive of each recording in flight. Discard cancels it and waits for it, so
+    /// nothing a finishing upload does can follow the person's Discard.
+    private var running: [String: Task<Outcome, Never>] = [:]
     public private(set) var resumes = 0
 
     /// `storage` sends the Cloud Storage PUTs (no Authorization: the session URL is the
@@ -81,15 +83,10 @@ public actor UploadManager {
         guard let rec = try? journal.recording(id) else { return .preserved("unknown recording") }
         guard rec.accountKey != nil else { return .preserved("recorded while signed out") }
         guard rec.accountKey == accountKey else { return .preserved("belongs to another account") }
+        guard running[id] == nil else { return .preserved("already uploading") }
         do {
             switch rec.state {
-            case .quotaPaused:
-                do { return try await finalize(rec, accountKey: accountKey) } catch VoiceError.accountChanged {
-                    return .preserved("account changed")
-                } catch {
-                    try? journal.setError(id, Self.describe(error))
-                    return .preserved(Self.describe(error))
-                }
+            case .quotaPaused: return await process(id, expectedAccountKey: accountKey, finalizePaused: true)
             case .needsAttention: try journal.resumeFromAttention(id)
             case .deletedOnServer: try journal.reassignForReupload(id)
             case .damaged: _ = try CrashRecovery.recover(journal, id, acceptDamage: true)
@@ -99,15 +96,37 @@ public actor UploadManager {
         return await process(id, expectedAccountKey: accountKey)
     }
 
+    /// The person's Discard, or Delete everywhere: an upload of the recording in flight is
+    /// cancelled and waited for, then the recording is marked discarded and its local files
+    /// deleted (`RecoveryJournal.discard`). Returns false when there was nothing to discard.
+    @discardableResult
+    public func discard(_ id: String, reason: String) async throws -> Bool {
+        if let task = running[id] {
+            task.cancel()
+            _ = await task.value
+        }
+        return try journal.discard(id, reason: reason)
+    }
+
     /// Drives one recording as far as it can go now, pinned to its owning account throughout
     /// so an account switch mid-upload never sends one person's audio to another's account.
-    public func process(_ id: String, expectedAccountKey: String? = nil) async -> Outcome {
-        guard !inFlight.contains(id) else { return .preserved("already uploading") }
-        inFlight.insert(id)
-        defer { inFlight.remove(id) }
+    /// `finalizePaused`: the person's Retry on a recording paused over quota asks finalize
+    /// again. One drive per recording runs at a time.
+    public func process(_ id: String, expectedAccountKey: String? = nil, finalizePaused: Bool = false) async -> Outcome {
+        guard running[id] == nil else { return .preserved("already uploading") }
+        let task = Task { await self.drive(id, expectedAccountKey: expectedAccountKey, finalizePaused: finalizePaused) }
+        running[id] = task
+        let outcome = await task.value
+        running[id] = nil
+        return outcome
+    }
+
+    private func drive(_ id: String, expectedAccountKey: String?, finalizePaused: Bool) async -> Outcome {
         var reassigned = false
         var reencoded = false
         for _ in 0..<10 {
+            // Discard cancelled this drive: whatever it was doing, it stops here.
+            if Task.isCancelled { return .preserved("cancelled") }
             guard let rec = try? journal.recording(id) else { return .preserved("unknown recording") }
             let owner = expectedAccountKey ?? rec.accountKey
             if let expectedAccountKey, let recOwner = rec.accountKey, recOwner != expectedAccountKey {
@@ -123,12 +142,14 @@ public actor UploadManager {
                 case .uploading:
                     for row in try journal.uploads(id) where row.state != "uploaded" {
                         try await upload(rec, row, accountKey: owner)
+                        if Task.isCancelled { return .preserved("cancelled") }
                     }
-                    try journal.setState(id, .uploaded)
+                    try journal.setState(id, .uploaded, from: [.uploading])
                 case .uploaded:
                     return try await finalize(rec, accountKey: owner)
                 case .quotaPaused:
-                    return .preserved("quota_paused")
+                    guard finalizePaused else { return .preserved("quota_paused") }
+                    return try await finalize(rec, accountKey: owner)
                 case .finalized:
                     return .finalizedAndDeleted(status: rec.serverStatus ?? "")
                 case .recording, .discarded, .damaged, .needsAttention, .deletedOnServer:
@@ -136,6 +157,9 @@ public actor UploadManager {
                 }
             } catch VoiceError.accountChanged {
                 return .preserved("account changed")
+            } catch VoiceError.stateChanged {
+                // Discard, Delete or a sync moved it meanwhile: that change stands.
+                return .preserved("changed meanwhile")
             } catch let e as VoiceError where e.isSignIn {
                 // Signed out (refused or expired): the recording waits as it is, with no backoff,
                 // for the next sign-in to that account.
@@ -170,6 +194,7 @@ public actor UploadManager {
                 }
                 reassigned = true
             } catch {
+                if Task.isCancelled { return .preserved("cancelled") }
                 let why = Self.describe(error)
                 if Self.isPermanent(error) { try? journal.holdForAttention(id, error: why) } else { try? journal.backOff(id, error: why, now: now()) }
                 return .preserved(why)
@@ -217,16 +242,14 @@ public actor UploadManager {
             space: rec.space, audioRetention: rec.audioRetention?.rawValue,
             tracks: rows.map { TrackDeclaration(role: $0.track, bytes: $0.flacBytes, crc32c: $0.crc32c) })
         let response = try await api.createRecording(request, accountKey: accountKey)
-        try journal.transaction {
-            for row in rows {
-                guard let s = response.uploadSessions.first(where: { $0.role == row.track }), s.bytes == row.flacBytes,
-                      let url = URL(string: s.uploadUrl), VoiceEndpoints.isAllowedUploadURL(url, allowLoopback: allowLoopbackUploads)
-                else { throw VoiceError.verification("upload session for \(row.track) missing, mismatched or not Cloud Storage") }
-                try journal.run("UPDATE uploads SET upload_url=?, confirmed_offset=0, state='in_progress' WHERE recording_id=? AND track=?",
-                                [.text(s.uploadUrl), .text(rec.id), .text(row.track)])
-            }
-            try journal.setState(rec.id, .uploading)
+        var sessions: [(track: String, url: String)] = []
+        for row in rows {
+            guard let s = response.uploadSessions.first(where: { $0.role == row.track }), s.bytes == row.flacBytes,
+                  let url = URL(string: s.uploadUrl), VoiceEndpoints.isAllowedUploadURL(url, allowLoopback: allowLoopbackUploads)
+            else { throw VoiceError.verification("upload session for \(row.track) missing, mismatched or not Cloud Storage") }
+            sessions.append((row.track, s.uploadUrl))
         }
+        try journal.startUpload(rec.id, sessions: sessions)
     }
 
     private func readRange(_ path: String, _ range: Range<Int64>) throws -> Data {
@@ -242,7 +265,7 @@ public actor UploadManager {
     }
 
     private func setOffset(_ id: String, _ track: String, _ offset: Int64) throws {
-        try journal.run("UPDATE uploads SET confirmed_offset=? WHERE recording_id=? AND track=?", [.int(offset), .text(id), .text(track)])
+        try journal.confirmUpload(id, track: track, offset: offset)
     }
 
     /// The session URL, checked again before every request: a journaled URL is trusted no
@@ -333,7 +356,7 @@ public actor UploadManager {
     }
 
     private func finish(_ id: String, _ track: String, _ total: Int64) throws {
-        try journal.run("UPDATE uploads SET state='uploaded', confirmed_offset=? WHERE recording_id=? AND track=?", [.int(total), .text(id), .text(track)])
+        try journal.confirmUpload(id, track: track, offset: total, done: true)
     }
 
     private func finalize(_ rec: RecoveryJournal.Recording, accountKey: String?) async throws -> Outcome {
@@ -354,13 +377,12 @@ public actor UploadManager {
             switch (e.status, e.code) {
             case (409, "upload_incomplete"):
                 // Probe again next time: the session knows what it holds.
-                try journal.setState(rec.id, .uploading, error: e.code)
-                try journal.run("UPDATE uploads SET state='in_progress' WHERE recording_id=? AND state='uploaded'", [.text(rec.id)])
+                try journal.reopenUpload(rec.id, error: e.code)
                 try journal.backOff(rec.id, error: e.code, now: now())
                 return .preserved(Self.describe(e))
             case (404, _) where askedBefore:
                 // Never re-uploaded on its own: the person may have deleted it elsewhere.
-                try journal.setState(rec.id, .deletedOnServer, error: "deleted on the server")
+                try journal.setState(rec.id, .deletedOnServer, from: [.uploaded, .quotaPaused], error: "deleted on the server")
                 return .preserved(RecordingState.deletedOnServer.rawValue)
             case (404, _):
                 // A stale upload the server reaped before finalize ever reached it.
@@ -374,13 +396,18 @@ public actor UploadManager {
             return .preserved("finalize answered for another recording")
         }
         if response.audioAccepted {
+            // Nothing else runs on this actor until the state is set, and Discard waits for
+            // this drive; a sync tombstone that moved it meanwhile leaves its audio alone.
+            guard let current = try journal.recording(rec.id), [.uploaded, .quotaPaused].contains(current.state) else {
+                throw VoiceError.stateChanged(rec.id)
+            }
             try journal.deleteLocalAudio(rec.id)
-            try journal.setState(rec.id, .finalized, serverStatus: response.status)
+            try journal.setState(rec.id, .finalized, from: [.uploaded, .quotaPaused], serverStatus: response.status)
             try journal.clearBackoff(rec.id)
             return .finalizedAndDeleted(status: response.status)
         }
         if response.status == "quota_paused" {
-            try journal.setState(rec.id, .quotaPaused, serverStatus: response.status)
+            try journal.setState(rec.id, .quotaPaused, from: [.uploaded, .quotaPaused], serverStatus: response.status)
             return .preserved("quota_paused")
         }
         try journal.holdForAttention(rec.id, error: "finalize status \(response.status)")

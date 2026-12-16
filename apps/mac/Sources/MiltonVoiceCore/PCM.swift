@@ -11,6 +11,9 @@ public enum VoiceError: Error, CustomStringConvertible, Equatable {
     case signedOut(String)
     /// The journal at this path has a schema another build wrote: it was left untouched.
     case journalFromAnotherBuild(String)
+    /// This recording was no longer in a state the change expected (Discard, Delete or
+    /// another step moved it meanwhile), so nothing was changed.
+    case stateChanged(String)
     public var description: String {
         switch self {
         case .audio(let s): "audio: \(s)"
@@ -21,6 +24,7 @@ public enum VoiceError: Error, CustomStringConvertible, Equatable {
         case .auth(let s): "auth: \(s)"
         case .accountChanged: "account changed"
         case .signedOut(let s): s
+        case .stateChanged(let id): "recording \(id) changed meanwhile"
         case .journalFromAnotherBuild(let path):
             "The recording journal at \(path) was written by a different build of Milton Voice. It was left exactly as it is; "
                 + "move its folder aside to start a new one."

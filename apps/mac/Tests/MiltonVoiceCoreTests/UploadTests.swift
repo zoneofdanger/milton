@@ -167,7 +167,7 @@ final class UploadTests: TempDirTestCase {
         // A journaled URL is checked again before it is used.
         try j.resumeFromAttention(s.id)
         try j.run("UPDATE uploads SET upload_url='https://storage.googleapis.com.evil.test/upload/storage/v1/b/x', confirmed_offset=1, state='in_progress' WHERE recording_id=?", [.text(s.id)])
-        try j.setState(s.id, .uploading)
+        try j.setState(s.id, .uploading, from: [.encoded])
         _ = await makeManager(j, backend).process(s.id)
         XCTAssertEqual(backend.chunkPuts + backend.statusProbes, 0)
         XCTAssertTrue(VoiceEndpoints.isAllowedUploadURL(URL(string: FakeVoiceBackend.storagePrefix)!))
@@ -325,6 +325,43 @@ final class UploadTests: TempDirTestCase {
         XCTAssertEqual(pending, [:])
     }
 
+    /// A Discard while the last PUT is in flight wins. Made straight in the journal (as a
+    /// sync or the app could), the finishing upload cannot overwrite it; made through the
+    /// uploader, it cancels the drive and waits for it. Either way nothing is marked uploaded
+    /// or finalized, and the audio is gone from this Mac.
+    func testDiscardDuringTheLastPutIsNeverOverwritten() async throws {
+        let j = try RecoveryJournal(directory: tmp)
+        let backend = FakeVoiceBackend()
+        let manager = makeManager(j, backend)
+        let s1 = try makeSealedRecording(j, seconds: 1)
+        backend.whileChunkPutInFlight = { [backend] in
+            backend.whileChunkPutInFlight = nil
+            _ = try? j.discard(s1.id, reason: "discarded")
+        }
+        let o1 = await manager.process(s1.id)
+        XCTAssertEqual(o1, .preserved("changed meanwhile"))
+        XCTAssertEqual(try j.recording(s1.id)?.state, .discarded)
+        XCTAssertEqual(try j.uploads(s1.id).map(\.state), ["deleted"])
+
+        final class Pending: @unchecked Sendable { var discard: Task<Bool, Error>? }
+        let pending = Pending()
+        let s2 = try makeSealedRecording(j, seconds: 1)
+        backend.whileChunkPutInFlight = { [backend] in
+            backend.whileChunkPutInFlight = nil
+            pending.discard = Task { try await manager.discard(s2.id, reason: "discarded") }
+            // Cut short when the Discard reaches the uploader and cancels this drive.
+            try? await Task.sleep(nanoseconds: 2_000_000_000)
+        }
+        let o2 = await manager.process(s2.id)
+        XCTAssertEqual(o2, .preserved("cancelled"))
+        let discarded = try await XCTUnwrap(pending.discard).value
+        XCTAssertTrue(discarded)
+        XCTAssertEqual(try j.recording(s2.id)?.state, .discarded)
+        XCTAssertEqual(try j.localAudioFiles(s2.id), [])
+        XCTAssertEqual(backend.chunkPuts, 2)
+        XCTAssertFalse(backend.log.contains { $0.hasPrefix("finalize") }, "never finalized")
+    }
+
     /// Switching accounts while an upload is in flight stops before finalize or re-upload:
     /// account A's recording is never finalized under account B and keeps its local audio.
     func testAccountSwitchMidUploadNeverFinalizesOrReuploadsUnderNewAccount() async throws {
@@ -417,7 +454,7 @@ final class UploadTests: TempDirTestCase {
         let manager = UploadManager(journal: j, api: api, storage: backend, pause: { _ in })
         let s = try makeSealedRecording(j, seconds: 1, accountKey: accountA)
         try Packager.encode(j, s.id)
-        try j.setState(s.id, .uploaded)
+        try j.setState(s.id, .uploaded, from: [.encoded])
 
         let outcome = await manager.process(s.id, expectedAccountKey: accountA)
         XCTAssertEqual(outcome, .preserved("account changed"))

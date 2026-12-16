@@ -194,10 +194,11 @@ final class AppModel {
                 session = nil
                 // Start failed before the recording began: close it so it is never uploaded,
                 // and leave none of its files behind.
-                if let s = created {
+                if let s = created, let uploads {
                     _ = try? s.sealAll(reason: "start_failed")
-                    try? journal.deleteLocalAudio(s.id)
-                    try? journal.setState(s.id, .discarded, reason: "start_failed")
+                    do { try await uploads.discard(s.id, reason: "start_failed") } catch {
+                        lastError = "Recording could not start, and its files could not be removed: \(Self.describe(error))"
+                    }
                 }
             }
         }
@@ -368,14 +369,16 @@ final class AppModel {
         }
     }
 
-    /// Deletes a held recording's audio from this Mac (the person confirmed it).
+    /// Deletes a held recording's audio from this Mac (the person confirmed it), after any
+    /// upload of it in flight has stopped (`UploadManager.discard`).
     func discard(_ localID: String) {
-        guard let journal else { return }
-        do {
-            try journal.deleteLocalAudio(localID)
-            try journal.setState(localID, .discarded, reason: "discarded")
-        } catch { lastError = "Could not discard: \(Self.describe(error))" }
-        refreshLocal()
+        guard let uploads else { return }
+        Task {
+            do { try await uploads.discard(localID, reason: "discarded") } catch {
+                lastError = "Could not discard: \(Self.describe(error))"
+            }
+            refreshLocal()
+        }
     }
 
     /// What a held recording is waiting for, in words.
@@ -533,9 +536,10 @@ final class AppModel {
     /// Deletes everywhere. Local audio of a recording not yet accepted is discarded first, so
     /// the tombstone the next sync brings never re-uploads it.
     func delete(_ id: String) async {
-        if let journal, let rec = try? journal.recording(serverID: id) {
-            try? journal.deleteLocalAudio(rec.id)
-            try? journal.setState(rec.id, .discarded)
+        if let journal, let uploads, let rec = try? journal.recording(serverID: id) {
+            do { try await uploads.discard(rec.id, reason: "deleted") } catch {
+                lastError = "Could not delete this recording's audio from this Mac: \(Self.describe(error))"
+            }
         }
         do { _ = try await api.delete(id) } catch { await failed(error) }
         await syncNow()

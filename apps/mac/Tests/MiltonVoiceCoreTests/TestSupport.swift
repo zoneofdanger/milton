@@ -79,6 +79,8 @@ final class FakeVoiceBackend: HTTPTransport, @unchecked Sendable {
     var refusedBearers: [String: Int] = [:]
     /// Runs while a `GET /v1/settings` is in flight, before it is answered.
     var whileSettingsInFlight: (@Sendable () async -> Void)?
+    /// Runs while a chunk PUT is in flight, before Cloud Storage answers it.
+    var whileChunkPutInFlight: (@Sendable () async -> Void)?
     /// Cut the Nth chunk PUT (1-based) after this many bytes; the server keeps whole 256 KiB units.
     var disconnectOnChunkPut: Int?
     var disconnectAfterBytes = 3 * 1024 * 1024 + 1000
@@ -98,6 +100,8 @@ final class FakeVoiceBackend: HTTPTransport, @unchecked Sendable {
 
     func send(_ request: URLRequest) async throws -> (Data, HTTPURLResponse) {
         if request.url?.path == "/v1/settings", let hook = lock.withLock({ whileSettingsInFlight }) { await hook() }
+        if request.url?.host == "storage.googleapis.com", request.httpBody?.isEmpty == false,
+           let hook = lock.withLock({ whileChunkPutInFlight }) { await hook() }
         return try lock.withLock { try handle(request) }
     }
     private func handle(_ request: URLRequest) throws -> (Data, HTTPURLResponse) {

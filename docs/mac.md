@@ -176,6 +176,11 @@ signed for distribution yet; the voice API it calls has been live since 2026-12-
   the recording as it is; a refusal retrying cannot fix (another 4xx, such as
   `invalid_flac` or a CRC mismatch, `failed`, or a failed check) is held
   as needing attention for Retry; `200 quota_paused` waits for Retry.
+- Every change of a recording's state names the states it expects, in the journal's own
+  `UPDATE … WHERE state IN (…)`, so a step that finishes after a network call never
+  overwrites what a Discard, a Delete or a sync did meanwhile; that step stops instead.
+  Discard and Delete everywhere go through the uploader, which first cancels any upload of
+  that recording in flight and waits for it to stop.
 - An expired session (404, 410 or 499), a taken id, or a recording the server reaped before
   finalize was ever asked starts the upload again under a new recording id from the FLAC
   on disk, backing off exponentially if it fails again. Once finalize has been asked, a

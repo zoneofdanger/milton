@@ -234,8 +234,13 @@ public final class RecoveryJournal: @unchecked Sendable {
         return sqlite3_last_insert_rowid(db)
     }
 
-    /// Rows changed by the last statement on this connection.
-    public var changes: Int { lock.lock(); defer { lock.unlock() }; return Int(sqlite3_changes(db)) }
+    /// Runs one statement and returns how many rows it changed, read under the same lock.
+    @discardableResult
+    public func change(_ sql: String, _ args: [SQLValue] = []) throws -> Int {
+        lock.lock(); defer { lock.unlock() }
+        try run(sql, args)
+        return Int(sqlite3_changes(db))
+    }
 
     public func query(_ sql: String, _ args: [SQLValue] = []) throws -> [[SQLValue]] {
         lock.lock(); defer { lock.unlock() }
@@ -486,20 +491,23 @@ public final class RecoveryJournal: @unchecked Sendable {
     }
 
     /// A refusal retrying cannot fix: held for the person, remembering where to resume.
+    /// Throws `stateChanged` unless the recording was still on its way to the server.
     public func holdForAttention(_ id: String, error: String) throws {
-        try run("""
+        let n = try change("""
           UPDATE recordings SET resume_state=CASE WHEN state='quota_paused' THEN 'uploaded' ELSE state END,
             state='needs_attention', last_error=?, updated_at=?
           WHERE id=? AND state IN ('sealed','encoded','uploading','uploaded','quota_paused')
           """, [.text(error), .real(Date().timeIntervalSince1970), .text(id)])
+        guard n == 1 else { throw VoiceError.stateChanged(id) }
     }
 
     /// The person's Retry on a held recording: back where it stopped, with no wait.
     public func resumeFromAttention(_ id: String) throws {
-        try run("""
+        let n = try change("""
           UPDATE recordings SET state=COALESCE(resume_state, 'sealed'), resume_state=NULL, attempts=0, next_attempt_at=NULL,
             last_error=NULL, updated_at=? WHERE id=? AND state='needs_attention'
           """, [.real(Date().timeIntervalSince1970), .text(id)])
+        guard n == 1 else { throw VoiceError.stateChanged(id) }
     }
 
     /// Clears the backoff after progress.
@@ -512,21 +520,46 @@ public final class RecoveryJournal: @unchecked Sendable {
     public func resetForReencode(_ id: String) throws {
         let flacs = try uploads(id).map(\.flacPath)
         try transaction {
-            try run("""
+            let n = try change("""
               UPDATE recordings SET previous_server_ids = previous_server_ids || server_id || ' ', server_id=?, state='sealed',
-                finalize_attempted=0, server_status=NULL, last_error=NULL, updated_at=? WHERE id=?
+                finalize_attempted=0, server_status=NULL, last_error=NULL, updated_at=?
+              WHERE id=? AND state IN ('encoded','uploading','uploaded')
               """, [.text(UUID().uuidString.lowercased()), .real(Date().timeIntervalSince1970), .text(id)])
+            guard n == 1 else { throw VoiceError.stateChanged(id) }
             try run("DELETE FROM uploads WHERE recording_id=?", [.text(id)])
         }
         for f in flacs { try? FileManager.default.removeItem(atPath: f) }
     }
 
-    public func setState(_ id: String, _ state: RecordingState, reason: String? = nil, error: String? = nil,
-                         serverStatus: String? = nil) throws {
-        try run("""
+    /// Moves `id` to `state`, only from one of the states in `from`. Every state change names
+    /// what it expects, so one made after an `await` never overwrites what Discard, Delete or
+    /// another step did meanwhile: if the recording is in none of them, nothing changes and
+    /// this throws `VoiceError.stateChanged`.
+    public func setState(_ id: String, _ state: RecordingState, from: [RecordingState], reason: String? = nil,
+                         error: String? = nil, serverStatus: String? = nil) throws {
+        let n = try change("""
           UPDATE recordings SET state=?, sealed_reason=COALESCE(?, sealed_reason), last_error=?,
-            server_status=COALESCE(?, server_status), updated_at=? WHERE id=?
-          """, [.text(state.rawValue), .opt(reason), .opt(error), .opt(serverStatus), .real(Date().timeIntervalSince1970), .text(id)])
+            server_status=COALESCE(?, server_status), updated_at=? WHERE id=? AND state IN (\(Self.placeholders(from.count)))
+          """, [.text(state.rawValue), .opt(reason), .opt(error), .opt(serverStatus), .real(Date().timeIntervalSince1970), .text(id)]
+            + from.map { .text($0.rawValue) })
+        guard n == 1 else { throw VoiceError.stateChanged(id) }
+    }
+
+    static func placeholders(_ n: Int) -> String { Array(repeating: "?", count: n).joined(separator: ",") }
+
+    /// The states the person can discard a recording from: anything whose audio is still on
+    /// this Mac. A crash-left `recording` row counts too (a start that failed is discarded).
+    public static let discardable: [RecordingState] = [.recording, .sealed, .encoded, .uploading, .uploaded, .quotaPaused,
+                                                       .damaged, .needsAttention, .deletedOnServer]
+
+    /// The person's Discard, or Delete everywhere: marked discarded first, so any step of an
+    /// upload still finishing finds it changed and stops, then every local file deleted.
+    /// Returns false when there was nothing to discard (already finalized or discarded).
+    @discardableResult
+    public func discard(_ id: String, reason: String) throws -> Bool {
+        do { try setState(id, .discarded, from: Self.discardable, reason: reason) } catch VoiceError.stateChanged { return false }
+        try deleteLocalAudio(id)
+        return true
     }
 
     public func setError(_ id: String, _ error: String?) throws {
@@ -545,14 +578,16 @@ public final class RecoveryJournal: @unchecked Sendable {
         let newID = UUID().uuidString.lowercased()
         try transaction {
             let backoffClause = resetBackoff ? "attempts=0, next_attempt_at=NULL," : ""
-            try run("""
+            let n = try change("""
               UPDATE recordings SET previous_server_ids = previous_server_ids || server_id || ' ', server_id=?,
                 state = CASE WHEN state IN ('uploading','uploaded','quota_paused','deleted_on_server') THEN 'encoded'
                              WHEN state='needs_attention' AND resume_state IN ('uploading','uploaded') THEN 'encoded'
                              WHEN state='needs_attention' THEN COALESCE(resume_state, 'sealed') ELSE state END,
                 finalize_attempted=0, \(backoffClause) resume_state=NULL,
-                server_status=NULL, last_error=NULL, updated_at=? WHERE id=?
+                server_status=NULL, last_error=NULL, updated_at=?
+              WHERE id=? AND state IN ('sealed','encoded','uploading','uploaded','quota_paused','deleted_on_server','needs_attention')
               """, [.text(newID), .real(Date().timeIntervalSince1970), .text(id)])
+            guard n == 1 else { throw VoiceError.stateChanged(id) }
             try run("UPDATE uploads SET upload_url=NULL, confirmed_offset=0, state='pending' WHERE recording_id=? AND state<>'deleted'", [.text(id)])
         }
         return newID
@@ -599,6 +634,36 @@ public final class RecoveryJournal: @unchecked Sendable {
                   [.text(recordingID)]).map {
             UploadRow(track: $0[0].text!, flacPath: $0[1].text!, flacBytes: $0[2].int!, sha256: $0[3].text!, crc32c: $0[4].text!,
                       uploadURL: $0[5].text, confirmedOffset: $0[6].int!, state: $0[7].text!)
+        }
+    }
+
+    /// Upload sessions from `POST /v1/recordings`: each track's row starts uploading and the
+    /// recording moves from `encoded` to `uploading`, together or not at all.
+    public func startUpload(_ id: String, sessions: [(track: String, url: String)]) throws {
+        try transaction {
+            for s in sessions {
+                try run("UPDATE uploads SET upload_url=?, confirmed_offset=0, state='in_progress' WHERE recording_id=? AND track=?",
+                        [.text(s.url), .text(id), .text(s.track)])
+            }
+            try setState(id, .uploading, from: [.encoded])
+        }
+    }
+
+    /// Cloud Storage confirmed `offset` bytes of a track (`done`: the whole file). Kept only
+    /// while the recording is still uploading; otherwise throws `stateChanged`.
+    public func confirmUpload(_ id: String, track: String, offset: Int64, done: Bool = false) throws {
+        let n = try change("""
+          UPDATE uploads SET confirmed_offset=?, state=? WHERE recording_id=? AND track=? AND state='in_progress'
+            AND (SELECT state FROM recordings WHERE id=?)='uploading'
+          """, [.int(offset), .text(done ? "uploaded" : "in_progress"), .text(id), .text(track), .text(id)])
+        guard n == 1 else { throw VoiceError.stateChanged(id) }
+    }
+
+    /// Finalize said the upload is incomplete: back to `uploading`, each track probed again.
+    public func reopenUpload(_ id: String, error: String) throws {
+        try transaction {
+            try setState(id, .uploading, from: [.uploaded], error: error)
+            try run("UPDATE uploads SET state='in_progress' WHERE recording_id=? AND state='uploaded'", [.text(id)])
         }
     }
 

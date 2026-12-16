@@ -820,3 +820,48 @@ public enum AccountVerification {
         throw VoiceError.auth(why)
     }
 }
+
+/// The one path from the auth store to an active account, run by the app and driven as is by
+/// the tests: a browser sign-in is checked with Milton straight away, and what the app shows
+/// as signed in and active is read from the auth store, never from a flag the UI keeps.
+public struct AccountSession: Sendable {
+    public let auth: AuthStore
+    public let api: VoiceAPIClient
+    public let journal: RecoveryJournal?
+    /// The journal note naming the account last asked about the recordings made while signed
+    /// out; a new sign-in clears it, so that question is asked again.
+    public static let unownedAskedKey = "unowned_asked_account"
+
+    public init(auth: AuthStore, api: VoiceAPIClient, journal: RecoveryJournal?) {
+        self.auth = auth
+        self.api = api
+        self.journal = journal
+    }
+
+    public struct State: Sendable, Equatable {
+        /// A credential is held (confirmed or not).
+        public var signedIn: Bool
+        /// The account Milton confirmed for it, which recordings upload to; nil until then.
+        public var accountKey: String?
+    }
+
+    public func state() async -> State {
+        guard (try? await auth.credential()) != nil else { return State(signedIn: false, accountKey: nil) }
+        return State(signedIn: true, accountKey: await auth.verifiedAccountID())
+    }
+
+    /// Signs in through the browser, then asks Milton which account it is, so a fresh sign-in
+    /// becomes the active account at once. Throws as `AccountVerification.verify` does.
+    public func signInWithBrowser(open: @Sendable (URL) -> Void) async throws -> AccountVerification.Outcome {
+        try await auth.signInWithBrowser(open: open)
+        try journal?.setMeta(Self.unownedAskedKey, "")
+        return try await confirm() ?? .superseded
+    }
+
+    /// Asks Milton about the credential the auth store holds (offline at sign-in, or a
+    /// relaunch, leaves it unconfirmed until a pass succeeds); nil when signed out.
+    public func confirm() async throws -> AccountVerification.Outcome? {
+        guard try await auth.credential() != nil else { return nil }
+        return try await AccountVerification.verify(auth: auth, api: api, journal: journal)
+    }
+}

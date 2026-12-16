@@ -236,7 +236,10 @@ signed for distribution yet; the voice API it calls has been live since 2026-12-
 - One browser sign-in runs at a time: starting another or signing out closes the older one's listener, and an older one whose code arrives anyway keeps none
   of its tokens, so an abandoned browser tab never replaces the account signed in since.
 - A credential becomes the active account only once `GET /v1/settings` names its
-  `account_id`, checked after every sign-in and on every upload pass: a refusal (below)
+  `account_id`, checked as soon as a browser sign-in returns and again on every upload
+  pass (`AccountSession`, the path the tests drive too). What the app
+  shows as signed in and active is read from the auth store each time, never kept as a
+  separate flag. A refusal (below)
   signs out again with the reason; an answer without `account_id`, or a network error, keeps it
   signed in but not yet confirmed, with nothing uploading until a later check succeeds (an
   account confirmed before stays active). Every voice credential may write, so nothing

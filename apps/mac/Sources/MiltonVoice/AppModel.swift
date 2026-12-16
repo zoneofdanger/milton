@@ -15,6 +15,8 @@ final class AppModel {
     private(set) var api: VoiceAPIClient
     private(set) var uploads: UploadManager?
     private(set) var sync: TranscriptSyncEngine?
+    /// Sign-in and Milton's account check, as `AccountSession` runs them.
+    private var account: AccountSession { AccountSession(auth: auth, api: api, journal: journal) }
     @ObservationIgnored private var sleepController: SleepSealController?
     @ObservationIgnored private var capture: CaptureEngine?
     @ObservationIgnored private var session: RecordingSession?
@@ -45,10 +47,11 @@ final class AppModel {
     var micPermission: AVAuthorizationStatus = CapturePermissions.microphone
     var systemAudio: SystemAudioPermissionDetector.Verdict = .pending
     /// The signed-in credential's summary (shown even before Milton confirms its account).
-    var signedIn: String?
+    /// Set only from the auth store (`showAuthState`).
+    private(set) var signedIn: String?
     /// The verified Milton account id recordings upload to; nil until `GET /v1/settings`
-    /// has named it (`AccountVerification`).
-    var accountKey: String?
+    /// has named it (`AccountVerification`). Set only from the auth store (`showAuthState`).
+    private(set) var accountKey: String?
     var statusLine = "Idle"
     var lastError: String?
     /// The five newest recordings for the menu; the library window pages through the journal.
@@ -118,13 +121,12 @@ final class AppModel {
     /// At launch: restore the sign-in, recover anything a crash left open, then upload, sync
     /// and refresh.
     private func launch() async {
-        if let c = try? await auth.credential() {
-            signedIn = c.summary
-            if let id = await auth.verifiedAccountID() {
-                _ = try? journal?.activateAccount(id)
-                accountKey = id
+        if let id = await account.state().accountKey {
+            do { _ = try journal?.activateAccount(id) } catch {
+                lastError = "Could not switch to this account: \(Self.describe(error))"
             }
         }
+        await showAuthState()
         await recoverAndUpload()
         background = Task { [weak self] in
             while !Task.isCancelled {
@@ -143,7 +145,7 @@ final class AppModel {
         unowned = (needing + pending).filter { $0.accountKey == nil }
         attention = needing.filter { $0.accountKey != nil && (accountKey == nil || $0.accountKey == accountKey) }
         otherAccount = accountKey == nil ? [] : (needing + pending).filter { $0.accountKey != nil && $0.accountKey != accountKey }
-        askToAddUnowned = accountKey != nil && !unowned.isEmpty && (try? journal.meta(Self.unownedAskedKey)) != accountKey
+        askToAddUnowned = accountKey != nil && !unowned.isEmpty && (try? journal.meta(AccountSession.unownedAskedKey)) != accountKey
         cleanup = (try? journal.recordings(in: [.discarding])) ?? []
         micPermission = CapturePermissions.microphone
     }
@@ -151,11 +153,23 @@ final class AppModel {
     /// The credential can vanish under us (an expired grant, or one the voice API refused):
     /// reflect it, and say why when Milton ended it. Local recordings are untouched.
     private func refreshAuthState() async {
-        if (try? await auth.credential()) == nil {
-            if signedIn != nil, let why = await auth.signedOutReason { lastError = why }
-            signedIn = nil
-            accountKey = nil
+        let wasSignedIn = signedIn != nil
+        await showAuthState()
+        if signedIn == nil {
+            if wasSignedIn, let why = await auth.signedOutReason { lastError = why }
             settings = nil
+        }
+    }
+
+    /// Shows what the auth store holds: signed in or not, and the account Milton confirmed. A
+    /// new account's library and transcript sync are switched to here.
+    private func showAuthState() async {
+        let state = await account.state()
+        signedIn = state.signedIn ? "Signed in with Milton" : nil
+        if state.accountKey != accountKey {
+            accountKey = state.accountKey
+            if accountKey != nil { rebuildSync() } // that account's own sync state
+            refreshLocal() // that account's own library
         }
     }
 
@@ -289,7 +303,8 @@ final class AppModel {
 
     // MARK: Upload and sync
 
-    func recoverAndUpload() async {
+    /// `confirmed`: the caller has just had Milton check the account.
+    func recoverAndUpload(confirmed: Bool = false) async {
         if let journal, !isRecording, !isStarting {
             // A failed capture is never sealed as whole by crash recovery.
             for id in failedCaptures {
@@ -309,9 +324,9 @@ final class AppModel {
             }
         }
         refreshLocal()
-        // A credential Milton has not confirmed yet (offline at sign-in, or a relaunch) is
-        // checked again first.
-        if signedIn != nil { await verifyAccount() }
+        // The held credential (one Milton has not confirmed yet, offline at sign-in, or a
+        // relaunch) is checked first; uploads go only to the account Milton confirmed.
+        if !confirmed { await verifyAccount() }
         guard signedIn != nil, let accountKey, let uploads else { return }
         statusLine = "Uploading…"
         let results = await uploads.processPending(accountKey: accountKey)
@@ -365,8 +380,6 @@ final class AppModel {
         }
     }
 
-    /// The journal note that this sign-in's account was asked about unowned recordings.
-    private static let unownedAskedKey = "unowned_asked_account"
 
     /// The person's answer to the once-per-sign-in question, or "Add to this account" on one
     /// row (`only`). Only an account Milton confirmed (`AccountVerification`) can take them; a "no" leaves them unowned, and the question is not asked again until the next
@@ -375,7 +388,7 @@ final class AppModel {
         guard let journal, let accountKey else { lastError = "Sign in to add recordings to your account."; return }
         do {
             if add { try journal.claimUnowned(accountKey: accountKey, only: id) }
-            if id == nil { try journal.setMeta(Self.unownedAskedKey, accountKey) }
+            if id == nil { try journal.setMeta(AccountSession.unownedAskedKey, accountKey) }
         } catch { lastError = "Could not add the recordings: \(Self.describe(error))" }
         refreshLocal()
         if add { Task { await recoverAndUpload() } }
@@ -437,21 +450,15 @@ final class AppModel {
 
     // MARK: Auth
 
+    /// Signs in through the browser; Milton confirms the account straight away
+    /// (`AccountSession`), and only then does anything upload to it.
     func signInWithBrowser() {
         Task {
-            do {
-                try await auth.signInWithBrowser { url in Task { @MainActor in NSWorkspace.shared.open(url) } }
-                await completeSignIn()
-            } catch is CancellationError {
-                // A newer sign-in took its place.
-            } catch { lastError = Self.describe(error) }
+            await verifyAccount {
+                try await $0.signInWithBrowser { url in Task { @MainActor in NSWorkspace.shared.open(url) } }
+            }
+            await recoverAndUpload(confirmed: true)
         }
-    }
-
-    /// After a sign-in: Milton confirms the account before anything uploads to it.
-    private func completeSignIn() async {
-        try? journal?.setMeta(Self.unownedAskedKey, "") // a new sign-in asks again
-        await recoverAndUpload()
     }
 
     /// Asks Milton which account the signed-in credential is and makes it the active account
@@ -459,49 +466,46 @@ final class AppModel {
     /// credential move to it, and on a switch the transcript sync starts on that account's
     /// own state. A refused credential is signed out with the reason; one Milton could not
     /// confirm stays signed in but inactive, checked again on the next pass.
-    private func verifyAccount() async {
+    /// `check` defaults to asking Milton about the credential already held.
+    private func verifyAccount(_ check: (AccountSession) async throws -> AccountVerification.Outcome? = { try await $0.confirm() }) async {
         do {
-            switch try await AccountVerification.verify(auth: auth, api: api, journal: journal) {
-            case .active(let id, let summary, let s, let switched):
-                let changed = switched || accountKey != id
-                accountKey = id
-                if changed {
+            switch try await check(account) {
+            case nil:
+                break // signed out
+            case .active(let id, _, let s, let switched):
+                if switched && id == accountKey {
+                    // The journal moved to the account already shown: its own sync state and library.
                     rebuildSync()
-                    refreshLocal() // that account's own library
+                    refreshLocal()
                 }
-                signedIn = summary
                 settings = s
             case .superseded:
-                // A newer sign-in, a sign-out, or Milton ending this grant: show which.
-                await refreshAuthState()
+                break // a newer sign-in, a sign-out, or Milton ending this grant: shown below
             case .unconfirmed(let why):
-                signedIn = (try? await auth.credential())?.summary
-                accountKey = await auth.verifiedAccountID()
                 // An account confirmed before (a relaunch while offline) carries on as it was.
-                if accountKey == nil {
+                if await account.state().accountKey == nil {
                     lastError = "Signed in, but Milton could not confirm the account yet (\(why)). Recordings wait on this Mac."
                 }
             }
+        } catch is CancellationError {
+            // A newer sign-in took its place.
         } catch VoiceError.auth(let why) {
-            signedIn = nil
-            accountKey = nil
-            settings = nil
             lastError = "Sign-in failed: \(why)"
         } catch {
             lastError = "Could not switch to this account: \(Self.describe(error))"
         }
+        await refreshAuthState()
     }
 
     func signOut() {
         sync?.invalidate()
         Task {
             await sync?.cancel()
-            try? await auth.signOut()
-            signedIn = nil
-            accountKey = nil
+            do { try await auth.signOut() } catch { lastError = "Could not sign out: \(Self.describe(error))" }
+            await showAuthState()
             settings = nil
             if let journal {
-                try? journal.setMeta(Self.unownedAskedKey, "")
+                try? journal.setMeta(AccountSession.unownedAskedKey, "")
                 _ = try? journal.activateSyncRoot(transcriptsFolder.standardizedFileURL.path)
                 sync = TranscriptSyncEngine(journal: journal, api: api, root: transcriptsFolder, activateRootOnStart: false)
             }

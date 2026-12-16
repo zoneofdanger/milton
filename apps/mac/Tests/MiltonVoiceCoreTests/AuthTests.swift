@@ -258,13 +258,14 @@ final class AuthTests: XCTestCase {
         Task.detached { _ = try? await URLSession(configuration: .ephemeral).data(from: target) }
     }
 
-    /// The path the app runs after every browser sign-in (`AccountVerification`, then
-    /// uploads), against settings answers shaped like the server's. A sign-in whose answer
-    /// names no account stays unconfirmed: nothing is bound, claimed or uploaded. One the
-    /// voice API refuses (here 403 `insufficient_scope`) is signed out with the reason, with
-    /// nothing claimed. Of two overlapping sign-ins, the older one's check
-    /// finishes last and changes nothing: the newer account is the one bound and active, and
-    /// only its own recordings upload.
+    /// The path the app runs for every browser sign-in (`AccountSession`: sign in, have
+    /// Milton confirm the account at once, then upload), against settings answers shaped like
+    /// the server's. A fresh sign-in Milton confirms is active straight away, with no other
+    /// pass. One whose answer names no account stays signed in but unconfirmed: nothing is
+    /// bound, claimed or uploaded. One the voice API refuses (here 403 `insufficient_scope`)
+    /// is signed out with the reason, with nothing claimed. Of two overlapping sign-ins, the
+    /// older one's check finishes last and changes nothing: the newer account is the one bound
+    /// and active, and only its own recordings upload.
     func testOnlyAConfirmedSignInBecomesTheActiveAccount() async throws {
         let tmp = FileManager.default.temporaryDirectory.appendingPathComponent("milton-voice-\(UUID().uuidString)")
         defer { try? FileManager.default.removeItem(at: tmp) }
@@ -274,50 +275,55 @@ final class AuthTests: XCTestCase {
         let ofB = try makeSealedRecording(j, seconds: 1, accountKey: accountB)
         let backend = FakeVoiceBackend()
         // The fake auth service issues at-2, at-3, … in turn, one per sign-in.
-        backend.bearersWithoutAccount = ["at-2"]
-        backend.refusedBearers = ["at-3": 403]
-        backend.settingsByBearer = ["at-4": accountA, "at-5": accountB]
+        backend.settingsByBearer = ["at-2": accountA, "at-5": accountA, "at-6": accountB]
+        backend.bearersWithoutAccount = ["at-3"]
+        backend.refusedBearers = ["at-4": 403]
         let keychain = InMemoryKeychainStore()
         let auth = AuthStore(keychain: keychain, oauth: OAuthClient(config: FakeAuthServer.config, transport: FakeAuthServer()))
         let api = VoiceAPIClient(baseURL: URL(string: "https://voice.test")!, transport: backend, auth: auth)
+        let session = AccountSession(auth: auth, api: api, journal: j)
         let uploads = UploadManager(journal: j, api: api, storage: backend, pause: { _ in })
 
+        // A fresh sign-in is confirmed and active at once.
+        guard case .active(accountA, _, _, true) = try await session.signInWithBrowser(open: Self.allowInBrowser) else {
+            return XCTFail("a fresh sign-in did not become active")
+        }
+        let fresh = await session.state()
+        XCTAssertEqual(fresh, AccountSession.State(signedIn: true, accountKey: accountA))
+        XCTAssertEqual(try j.activeAccountKey(), accountA)
+
         // Milton answers without naming the account.
-        try await auth.signInWithBrowser(open: Self.allowInBrowser)
-        guard case .unconfirmed = try await AccountVerification.verify(auth: auth, api: api, journal: j) else {
+        guard case .unconfirmed = try await session.signInWithBrowser(open: Self.allowInBrowser) else {
             return XCTFail("an account Milton did not name became active")
         }
-        let unbound = await auth.verifiedAccountID()
-        XCTAssertNil(unbound)
-        XCTAssertNotNil(try stored(keychain), "kept, to be checked again")
-        XCTAssertNil(try j.activeAccountKey())
+        let unconfirmed = await session.state()
+        XCTAssertEqual(unconfirmed, AccountSession.State(signedIn: true, accountKey: nil), "kept, to be checked again")
         _ = await uploads.processPending(accountKey: accountB)
         XCTAssertTrue(backend.created.isEmpty, "nothing uploads")
 
         // The voice API refuses the credential.
-        try await auth.signInWithBrowser(open: Self.allowInBrowser)
         do {
-            _ = try await AccountVerification.verify(auth: auth, api: api, journal: j)
+            _ = try await session.signInWithBrowser(open: Self.allowInBrowser)
             XCTFail("a refused sign-in became active")
         } catch VoiceError.auth(let why) { XCTAssertEqual(why, AuthStore.rejectedReason) }
+        let refused = await session.state()
+        XCTAssertEqual(refused, AccountSession.State(signedIn: false, accountKey: nil))
         XCTAssertNil(try stored(keychain), "signed out")
-        XCTAssertNil(try j.activeAccountKey())
         XCTAssertNil(try j.recording(unowned.id)?.accountKey, "nothing claimed")
 
         // A is checked; while that check is in flight the person signs in again, as B.
-        try await auth.signInWithBrowser(open: Self.allowInBrowser)
         backend.whileSettingsInFlight = { [backend] in
             backend.whileSettingsInFlight = nil
             try? await auth.signInWithBrowser(open: Self.allowInBrowser)
         }
-        let older = try await AccountVerification.verify(auth: auth, api: api, journal: j)
+        let older = try await session.signInWithBrowser(open: Self.allowInBrowser)
         XCTAssertEqual(older, .superseded)
-        XCTAssertNil(try j.activeAccountKey(), "the older check bound nothing")
-        guard case .active(accountB, _, _, true) = try await AccountVerification.verify(auth: auth, api: api, journal: j) else {
+        XCTAssertEqual(try j.activeAccountKey(), accountA, "the older check bound nothing")
+        guard case .active(accountB, _, _, true) = try await session.confirm() else {
             return XCTFail("B is not active")
         }
-        let bound = await auth.verifiedAccountID()
-        XCTAssertEqual(bound, accountB)
+        let bound = await session.state()
+        XCTAssertEqual(bound, AccountSession.State(signedIn: true, accountKey: accountB))
         XCTAssertEqual(try j.activeAccountKey(), accountB)
         let out = await uploads.processPending(accountKey: accountB)
         XCTAssertEqual(out, [ofB.id: .finalizedAndDeleted(status: "transcribing")])

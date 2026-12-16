@@ -422,10 +422,19 @@ export function createVoiceApi(config: VoiceApiConfig, deps: VoiceApiDeps) {
       try {
         result = await store.finalize(id, tracks);
       } catch (error) {
-        // Not finalized: the copies are deleted, unless the finalize did
-        // commit (an answer lost) or cannot be told, when they are kept.
-        const now = await store.recording(id).catch(() => null);
-        if (now !== null && (!now || now.deleted_at || !now.audio_tracks))
+        // Delete copied audio/ only when the recording or account is
+        // permanently gone or deleted: never on a transient error while still
+        // uploading, when a concurrent finalize retry may have committed
+        // against the same object. Stale uploads and orphans are reaped.
+        const gone =
+          (error instanceof StoreError &&
+            (error.code === "account_unavailable" ||
+              error.code === "not_found")) ||
+          (await store
+            .recording(id)
+            .then((now) => !now || now.deleted_at !== null)
+            .catch(() => false));
+        if (gone)
           for (const object of copied)
             await deps.gcs.deleteObject(object).catch(() => {});
         throw error;
@@ -499,14 +508,22 @@ export function createVoiceApi(config: VoiceApiConfig, deps: VoiceApiDeps) {
         throw invalidInput();
       const n = Number(limit);
       if (n < 1 || n > 50) throw invalidInput("limit is 1 to 50.");
-      return reply(await storeFor(access).sync(Number(after), n));
+      return reply(
+        await storeFor(access).sync(Number(after), n, {
+          readOnly: !access.write,
+        }),
+      );
     }),
   );
 
   app.get(
     "/v1/recordings/:id",
     route("read", async (c, access) =>
-      reply(await storeFor(access).detail(recordingId(c))),
+      reply(
+        await storeFor(access).detail(recordingId(c), {
+          readOnly: !access.write,
+        }),
+      ),
     ),
   );
 

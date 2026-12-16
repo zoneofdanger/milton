@@ -472,6 +472,22 @@ test("a read key reads but cannot write, and one account never sees another's re
         })
       ).body.mcp_transcripts_enabled,
     ).toBe(false);
+    // Turning AI access off blocks read-only tokens and keys on /v1/sync and
+    // /v1/recordings/:id too; write connections (the Mac app) keep reading.
+    expect(await f.call(readToken, "GET", "/v1/sync")).toMatchObject({
+      status: 403,
+      body: { error: "transcripts_off" },
+    });
+    expect(
+      await f.call(reader.key, "GET", `/v1/recordings/${id}`),
+    ).toMatchObject({
+      status: 403,
+      body: { error: "transcripts_off" },
+    });
+    expect((await f.call(writer.key, "GET", "/v1/sync")).status).toBe(200);
+    expect(
+      (await f.call(writer.key, "GET", `/v1/recordings/${id}`)).status,
+    ).toBe(200);
     expect((await f.call("mk_not-a-key", "GET", "/v1/sync")).status).toBe(401);
     expect((await f.call("not-a-token", "GET", "/v1/sync")).status).toBe(401);
 
@@ -822,6 +838,53 @@ test("a removal stands when storage can't be cleared, and the reaper finishes it
     expect(f.gcs.under(`audio/${userId}/${paused.id}/`)).toHaveLength(1);
     expect(f.gcs.objects.has(orphan)).toBe(false);
     expect(f.gcs.objects.has(fresh)).toBe(true);
+  } finally {
+    quiet.mockRestore();
+    await f.local.dispose();
+  }
+});
+
+test("a transient finalize failure never deletes a concurrent retry's audio, while a deleted recording cleans up", async () => {
+  const f = await voiceFixture();
+  const quiet = spyOn(console, "error").mockImplementation(() => {});
+  try {
+    const { userId, token } = await f.account("voice-finalize-race");
+    const { id } = await f.upload(token, { mic });
+    const realTx = f.local.db.transaction.bind(f.local.db);
+    let injected = false;
+    f.local.db.transaction = async (work) => {
+      if (!injected) {
+        injected = true;
+        throw new Error("transient lock timeout");
+      }
+      return realTx(work);
+    };
+    const first = await f.call(token, "POST", `/v1/recordings/${id}/finalize`);
+    expect(first.status).toBe(503);
+    // Transient failure on a live recording leaves copied audio/ intact so a
+    // concurrent retry can never lose its finalized object.
+    expect(f.gcs.under(`audio/${userId}/${id}/`)).toHaveLength(1);
+    const retry = await f.call(token, "POST", `/v1/recordings/${id}/finalize`);
+    expect(retry).toMatchObject({
+      status: 200,
+      body: { status: "transcribing" },
+    });
+    expect(f.gcs.under(`audio/${userId}/${id}/`)).toHaveLength(1);
+    expect((await f.runTask(0)).body).toEqual({ status: "transcript_ready" });
+
+    // Contrast: if the recording is deleted during copy, finalize deletes its copy.
+    const racing = await f.upload(token, { mic });
+    const realCopy = f.gcs.client.copy;
+    f.gcs.client.copy = async (from, to, opts) => {
+      await realCopy(from, to, opts);
+      f.gcs.client.copy = realCopy;
+      await f.call(token, "DELETE", `/v1/recordings/${racing.id}`);
+    };
+    expect(
+      (await f.call(token, "POST", `/v1/recordings/${racing.id}/finalize`))
+        .status,
+    ).toBe(404);
+    expect(f.gcs.under(`audio/${userId}/${racing.id}/`)).toEqual([]);
   } finally {
     quiet.mockRestore();
     await f.local.dispose();

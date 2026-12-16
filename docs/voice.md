@@ -109,8 +109,10 @@ above its login's 30 s statement timeout (its pool sets the same 30 s).
   through a leftover session is never what is kept. Then it reserves the longest
   track's seconds, sets `finalized_at` and queues transcription; over the allowance, or
   once the period's Gemini seconds reach the fair-use cap, the audio waits in
-  `quota_paused`. If the finalize does not commit, the copies are deleted. A repeat
-  answers the status it has.
+  `quota_paused`. If the finalize fails because the account or recording is gone or
+  deleted, the copies are deleted; on a transient failure while still live, the copies
+  stay so a concurrent finalize retry cannot lose its audio, and stale uploads and
+  orphans are reaped. A repeat answers the status it has.
 - `POST /v1/recordings/{id}/cancel` (before transcription) and `DELETE
 /v1/recordings/{id}` tombstone the recording: its words, speakers, summaries, chunks
   and jobs go at once, and unused reserved seconds go back. The tombstone keeps its
@@ -121,7 +123,10 @@ above its login's 30 s statement timeout (its pool sets the same 30 s).
 - `GET /v1/sync?after_seq=&limit=` (1 to 50, default 20, at most 8 MiB) answers changes
   in order: each recording as it is, with its Markdown once readable, or
   `{id, sync_seq, deleted: true}`, then `next_seq` and `has_more`. Every change a
-  person or stage makes takes the account's next `sync_seq`.
+  person or stage makes takes the account's next `sync_seq`. Read-only connections
+  (`milton:read`, `read` keys) receive 403 `transcripts_off` on `/v1/sync` and
+  `/v1/recordings/{id}` when `mcp_transcripts_enabled` is false; write connections (such
+  as the Mac app) keep syncing.
 - `GET /v1/recordings/{id}` gives the speakers, current summary and segments.
   `PATCH /v1/recordings/{id}/speakers/{speaker}` names a speaker and rebuilds the
   recording's search chunks in the same transaction. `POST …/resummarize` queues a new

@@ -240,6 +240,24 @@ const audioGone = () =>
     "This recording's audio is no longer stored, so it cannot be retried.",
   );
 
+/** The refusal of a paid request from an account with no allowance: a test
+ * account without voice, or no plan that gives voice seconds. */
+const noAllowance = (
+  testAccount: boolean,
+  account: { voice_test_enabled: boolean },
+) =>
+  testAccount && !account.voice_test_enabled
+    ? new StoreError(
+        "voice_disabled",
+        "Voice is not available on this account.",
+        403,
+      )
+    : new StoreError(
+        "subscription_required",
+        "Subscribe to Milton to transcribe recordings.",
+        402,
+      );
+
 type AccountRow = {
   last_sync_seq: number;
   default_audio_retention: AudioRetention;
@@ -661,17 +679,7 @@ export function voiceStore(db: StoreDatabase, userId: string) {
           return { recording: existing, created: false, quota };
         }
         if (quota.allowed_seconds === 0)
-          throw testAccount && !account.voice_test_enabled
-            ? new StoreError(
-                "voice_disabled",
-                "Voice is not available on this account.",
-                403,
-              )
-            : new StoreError(
-                "subscription_required",
-                "Subscribe to Milton to transcribe recordings.",
-                402,
-              );
+          throw noAllowance(testAccount, account);
         const pending = (
           await tx.query<{ uploading: number; paused: number }>(
             sql`SELECT count(*) FILTER (WHERE status='uploading')::int AS uploading,count(*) FILTER (WHERE status='quota_paused')::int AS paused
@@ -898,11 +906,20 @@ export function voiceStore(db: StoreDatabase, userId: string) {
 
     /** Queues another summary at the person's request, within
      * MAX_RESUMMARIZE_REQUESTS per recording; its automatic tries start
-     * afresh. */
+     * afresh. A summary is a paid model call, so an account with no
+     * allowance is refused as create refuses it. */
     async resummarize(id: string) {
       return db.transaction(async (tx) => {
-        await lockVoiceAccount(tx, userId);
+        const { account, testAccount } = await lockVoiceAccount(tx, userId);
         const row = await live(tx, id, true);
+        const quota = await readQuota(
+          tx,
+          userId,
+          testAccount,
+          account.voice_test_enabled,
+        );
+        if (quota.allowed_seconds === 0)
+          throw noAllowance(testAccount, account);
         if (row.status !== "ready" && row.status !== "summary_failed")
           throw conflict(
             "not_ready",

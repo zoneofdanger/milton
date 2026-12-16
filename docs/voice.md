@@ -175,7 +175,9 @@ statement timeout (its pool sets the same 30 s).
   `PATCH /v1/recordings/{id}/speakers/{speaker}` names a speaker and rebuilds the
   recording's search chunks in the same transaction. `POST …/resummarize` queues a new
   summary (202) of a `ready` or `summary_failed` recording, at most 3 requests a
-  recording (429 `summarize_limit`), counted (`resummarize_requests`) apart from the
+  recording (429 `summarize_limit`), and like create refuses an account with no
+  allowance (402 `subscription_required`, 403 `voice_disabled`), as a summary is a paid
+  call; counted (`resummarize_requests`) apart from the
   summary's automatic tries, so an outage never uses up the person's.
 - `GET` and `PATCH /v1/settings`: the account (`account_id`, the Milton user id, `m_`
   and a UUID), then default retention, whether AIs may read transcripts and the

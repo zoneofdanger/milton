@@ -612,6 +612,18 @@ test("the person's Retry starts a failed recording again or rechecks a paused on
       status: 429,
       body: { error: "summarize_limit" },
     });
+    // A summary is a paid call: an account whose plan ended gets none.
+    await f.local.db.query(
+      sql`UPDATE voice_recordings SET resummarize_requests=0 WHERE id=${id}`,
+    );
+    await f.local.db.query(
+      sql`UPDATE trial_accounts SET subscription_status='canceled' WHERE user_id=${userId}`,
+    );
+    expect(await resummarize()).toMatchObject({
+      status: 402,
+      body: { error: "subscription_required" },
+    });
+    expect(await column(id, "resummarize_requests")).toBe(0);
   } finally {
     await f.local.dispose();
   }

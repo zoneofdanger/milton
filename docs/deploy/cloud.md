@@ -111,7 +111,7 @@ and `milton-mcp`. The HTTPS forwarding rule is `milton-mcp-https`. The certifica
 exact-host entries for app and MCP. Keep each current certificate until its replacement is
 ACTIVE and verified. DNS authorization resources are named `milton-app` and `milton-mcp`;
 their CNAME records must remain for renewals. Use
-[https-routing.yaml](../../server/deploy/https-routing.yaml) for the two hostname backends.
+[https-routing.yaml](../../server/deploy/https-routing.yaml) for the app, MCP and voice backends.
 Auth has a URL-map host rule `auth.meetmilton.com` → backend and serverless NEG
 `milton-auth`; certificate `milton-auth` (DNS authorization `milton-auth`) in cert map
 `milton-mcp`; and DNS `auth` A and `_acme-challenge.auth` CNAME in Cloudflare. Log exclusion
@@ -134,12 +134,13 @@ After propagation, verify TLS 1.0/1.1 refusal and trusted TLS 1.2/1.3 connection
 `milton-mcp-http` provides only a method-preserving 308 HTTPS redirect using
 [http-redirect.yaml](../../server/deploy/http-redirect.yaml): `app.meetmilton.com` and
 `auth.meetmilton.com` each go to their own host over HTTPS, and every other host to
-`mcp.meetmilton.com`, keeping the path and query. Until 2026-12-09 the file had no auth
+`mcp.meetmilton.com`, keeping the path and query (`voice.meetmilton.com` to its own
+host since 2026-12-16 13:30Z). Until 2026-12-09 the file had no auth
 rule, so `http://auth.meetmilton.com/reset-password?token=…` went to the MCP host, which
 sent it on to the app host, which has no such page; the auth rule has been live since the
 file was imported on 2026-12-10 02:27Z
 (`gcloud compute url-maps import milton-mcp-http --global --source=…`, Peter's go).
-Preserve the certificate DNS authorization CNAMEs for app, MCP and auth. Apex, www and
+Preserve the certificate DNS authorization CNAMEs for app, MCP, auth and voice. Apex, www and
 mail records stay unchanged. Validate URL maps with
 `gcloud compute url-maps validate --global --load-balancing-scheme=EXTERNAL_MANAGED --source=<file>`
 before importing them; adding a `tests:` list (host, path, `expectedOutputUrl`,
@@ -299,28 +300,62 @@ point ([alerts](alerts.md)). A new `milton-admit-env` or `milton-admit-key` vers
 the job with `gcloud run jobs update milton-finish --set-secrets=…` (the same flag as above)
 in the step that moves the service.
 
-## Voice services (planned)
+## Voice services
 
-Not deployed yet ([voice](../voice.md)). When they are, they need:
+Live since 2026-12-16 ([voice](../voice.md); what serves now is in
+[serving](serving.md)). Both services run the server image.
 
-- `milton-voice` behind Google's external Application Load Balancer, with ingress
+- **`milton-voice`** (`node server/dist/voice-api.js`, as `milton-voice@`) sits behind
+  Google's external Application Load Balancer as `voice.meetmilton.com`, with ingress
   internal-and-cloud-load-balancing like app and MCP, so every public request carries
   the `X-Forwarded-For` pair the connection-key attempt limit keys on (its second-to-last
-  entry); without it every caller shares one limit.
-- `milton-voice-worker` private, with concurrency 1, 4 GiB of memory and a 900 s request
-  timeout: one 4-hour track's samples and four transcription windows fit in one
-  instance ([voice](../voice.md#the-worker)).
-- A Cloud Scheduler job that POSTs `/internal/voice/reap` with an OIDC token for the
-  worker and the worker secret in `X-Voice-Worker-Secret`.
-- `roles/storage.objectViewer` on the voice bucket for the Vertex AI Service Agent, so
-  Gemini can read a track sent as its `gs://` object.
-- Two secrets, `VOICE_WORKER_SECRET` (Cloud Tasks and the reap job) and
-  `VOICE_PURGE_SECRET` (app and admission, for deletion's purge), never equal; the worker
-  holds both, the app and admission only the purge secret.
-- `store_config.voice_enabled` set by the owner when the services first serve, and never
-  cleared while any account may hold voice storage: it keeps deletion failing closed if
-  a later app or admission revision loses its purge settings
-  ([voice](../voice.md#deletion)).
+  entry); without it every caller shares one limit. `allUsers` may invoke it; the API
+  checks the token or key itself. 512 MiB, 1 CPU, concurrency 40, 60 s, 0 to 3 instances.
+- **`milton-voice-worker`** (`node server/dist/voice-worker.js`, as
+  `milton-voice-worker@`) is private, with concurrency 1, 4 GiB of memory, 2 CPUs and a
+  900 s request timeout: one 4-hour track's samples and four transcription windows fit
+  in one instance ([voice](../voice.md#the-worker)). Its ingress is `all`, because Cloud
+  Tasks, Cloud Scheduler and the other services call its `run.app` address; only
+  `milton-voice-tasks@` (tasks and the reap job), `milton-app@` and `milton-admit@`
+  (deletion's purge) hold `roles/run.invoker`.
+- **Scale to zero (Peter, 2026-12-16):** neither voice service keeps a warm instance, so
+  the first request after idle waits for a start.
+- **Bucket `milton-voice-app`** (`us-east4`, uniform access, public access prevention
+  enforced, no soft delete): `audio/` holds finalized tracks until their recording or
+  account is deleted, with no lifecycle rule in v0 (Peter, 2026-12-16); objects under
+  `staging/` and `stt-raw/` are deleted after one day. Both voice service accounts hold
+  `roles/storage.objectAdmin` on it, and the Vertex AI Service Agent
+  (`service-419545871671@gcp-sa-aiplatform.iam.gserviceaccount.com`)
+  `roles/storage.objectViewer`, so Gemini can read a track sent as its `gs://` object.
+- **Queue `milton-voice`** (Cloud Tasks, `us-east4`): at most 2 dispatches at once, 5
+  attempts, 30 s to 300 s backoff. Both voice service accounts may enqueue
+  (`roles/cloudtasks.enqueuer` on the queue) and act as `milton-voice-tasks@`
+  (`roles/iam.serviceAccountUser`), whose OIDC token each task carries.
+- **Vertex AI:** `milton-voice-worker@` holds `roles/aiplatform.user` on the project.
+- **Scheduler `milton-voice-reap`** (`*/5 * * * *` UTC, 300 s deadline) POSTs
+  `/internal/voice/reap` with an OIDC token for the worker as `milton-voice-tasks@` and
+  the worker secret in `X-Voice-Worker-Secret`. A paused job cannot be run by hand:
+  resume it first.
+- **Secrets:** `milton-voice-env` / `milton-voice-key` and `milton-voice-worker-env` /
+  `milton-voice-worker-key`, each readable only by its own service account. Two shared
+  values never equal each other: `VOICE_WORKER_SECRET` (Cloud Tasks and the reap job)
+  and `VOICE_PURGE_SECRET` (app, admission and `milton-finish`, for deletion's purge);
+  the worker holds both, the others only the purge secret with `VOICE_WORKER_URL`.
+  `VOICE_KMS_KEY` is unset in v0 (Peter, 2026-12-16), so own-provider keys answer 503
+  `byok_unavailable`.
+- **Edge:** serverless NEG and backend `milton-voice` (with the HSTS header), URL-map
+  host rule `voice.meetmilton.com` in `milton-mcp` and its redirect in
+  `milton-mcp-http`, certificate and DNS authorization `milton-voice`, cert-map entry
+  `voice-meetmilton-com`, and Cloudflare records `voice` A (DNS-only) and
+  `_acme-challenge.voice` CNAME, which must remain for renewals. The address took about
+  3 minutes to answer after the URL-map import.
+- **`store_config.voice_enabled`** was set by the owner on 2026-12-16 13:23:33Z, after
+  app, admission and `milton-finish` held the purge settings, and is never cleared while
+  any account may hold voice storage: it keeps deletion failing closed if a later app or
+  admission revision loses its purge settings ([voice](../voice.md#deletion)). Set the
+  purge settings before the switch on any new environment, in that order.
+- **Not there yet:** alert policies and uptime checks for the two services
+  ([alerts](alerts.md)).
 
 ## Secrets
 
@@ -376,7 +411,11 @@ what exists and how it is used.
 
 - The services connect as separate NOINHERIT logins, `milton_auth_runtime`,
   `milton_app_runtime` (app and admission) and `milton_mcp_runtime`, never granted the
-  shared `milton_runtime` group (since the 2026-11-07 cutover).
+  shared `milton_runtime` group (since the 2026-11-07 cutover). The voice API and worker
+  share `milton_voice_runtime`, a member of no role, with a 30 s statement and 10 s lock
+  limit; owner file 018 creates it NOLOGIN, and the owner gave it LOGIN and a password
+  on 2026-12-16 (`ALTER ROLE … LOGIN PASSWORD`, the value generated in the shell and
+  stored only in the two voice payloads).
 - The baseline's `milton_runtime` is a NOLOGIN group role. The legacy `milton_app` login, a
   member of `milton_runtime`, is retained, unused.
 - The owner delegate `milton_auth_delegate` is kept for maintenance and native migrations

@@ -4,6 +4,11 @@ hostRules:
   - hosts:
       - app.meetmilton.com
     pathMatcher: browser-app
+  - hosts:
+      - voice.meetmilton.com
+    pathMatcher: voice
 pathMatchers:
+  - name: voice
+    defaultService: https://www.googleapis.com/compute/v1/projects/milton-510506/global/backendServices/milton-voice
   - name: browser-app
     defaultService: https://www.googleapis.com/compute/v1/projects/milton-510506/global/backendServices/milton-app

@@ -10,32 +10,32 @@ covers:
 
 Rewritten in place by the session running each release, never appended to; the
 release's record goes in [history](../history.md). How to release and roll back:
-[releases](releases.md). As of 2026-12-16 12:38Z (after the voice schema and the
-server release of main `143303d8`, #294 and #295: `milton-app-voice-143303d`,
-`milton-mcp-voice-143303d` and `milton-admit-00040-shx`; auth unchanged on
-`milton-auth-pg19-20261215`. No voice service is deployed yet).
+[releases](releases.md). As of 2026-12-16 13:40Z (after voice went live on main
+`143303d8`, #294 and #295: `milton-voice-voice-143303d` and
+`milton-voice-worker-voice-143303d` serve, `milton-app-purge-143303d` and
+`milton-admit-00041-dj9` carry the purge settings, and `store_config.voice_enabled` is
+true; MCP unchanged on `milton-mcp-voice-143303d`, auth on `milton-auth-pg19-20261215`).
 
 ## Services
 
-- **App, MCP, admission, daily check, finish job:** `milton-app-voice-143303d`,
-  `milton-mcp-voice-143303d`, `milton-admit-00040-shx` and jobs `milton-e2e-daily` and
+- **App, MCP, admission, daily check, finish job:** `milton-app-purge-143303d`,
+  `milton-mcp-voice-143303d`, `milton-admit-00041-dj9` and jobs `milton-e2e-daily` and
   `milton-finish`, all on image
   `sha256:147fb87a9b725e22d1d7591c9b779c26938df0a74e65eee619c434a6de3cabd2` (main at
   `143303d8`, #294 and #295, tagged `runtime:server-voice-143303d`: MCP lists five tools,
-  the three read-only transcript tools beside `get_report` and `create_memo`, and the
-  image carries `voice-api.js` and `voice-worker.js`, which no service runs yet; secret
-  versions unchanged, `milton-app-env:5`, `milton-mcp-env:5` and `milton-admit-env:3`;
+  the three read-only transcript tools beside `get_report` and `create_memo`; app on
+  `milton-app-env:6`, admission and `milton-finish` on `milton-admit-env:4`, which add
+  `VOICE_WORKER_URL` and `VOICE_PURGE_SECRET`; MCP unchanged on `milton-mcp-env:5`;
   amd64 manifest, which Cloud Run shows, `sha256:d5fa7b58…`; Node v26.14.0).
-  **Rollback:** app and MCP to `milton-app-pg19-20261215` and `milton-mcp-pg19-20261215`,
-  admit to `milton-admit-00039-p8g`, and both jobs to image
-  `sha256:ef156f69c9ba0f235387bb68a6ae316b80d08114392106101671f33354d1f0e0` (main at
-  `7483a444`, #290, tagged `runtime:server-version-7483a44`; amd64 `sha256:30b70373…`),
-  in the tools-change order, with no schema step: the voice schema is additive and that
-  code never touches it. It takes the three transcript tools away, so AIs holding them
-  get "tool not found" until they reconnect. This target ends when
-  `store_config.voice_enabled` is set ([voice](../voice.md#deletion)): code before
-  `143303d8` does not know the switch and would erase an account without purging its
-  audio. Below that, do not
+  **Rollback:** none below this for app, admission and `milton-finish`
+  ([the floor](#the-floor)): fix forward. `milton-app-voice-143303d` and
+  `milton-admit-00040-shx` are the same image without the purge settings, so with
+  `voice_enabled` true they refuse every account deletion (503) and are no target
+  either. MCP alone may go to `milton-mcp-pg19-20261215` (image
+  `sha256:ef156f69c9ba0f235387bb68a6ae316b80d08114392106101671f33354d1f0e0`, main at
+  `7483a444`, #290; amd64 `sha256:30b70373…`), with no schema step; it takes the three
+  transcript tools away, so AIs holding them get "tool not found" until they reconnect.
+  Historical targets follow; app, admission and `milton-finish` no longer use them. Do not
   route traffic back to pre-2026-12-15 revisions (`milton-*-version-7483a44` and earlier),
   which still pin the PG 18 secret versions (`env:4`/`env:2`) pointing at the frozen PG 18
   project; to roll back code while staying on PG 19, deploy the target image with the PG 19
@@ -212,6 +212,15 @@ server release of main `143303d8`, #294 and #295: `milton-app-voice-143303d`,
   `sha256:35ffb003f6a5918ced32bffd039fad9ff9315e108aa98b84c243d601efe2afbd` (#121), with no
   schema step. Below that, `milton-auth-00021-2gc` and image
   `sha256:d394050c2687a6872655b6075d1e3de9f4c2defe4a05353721dd0ea31ec0a832` (#102).
+- **Voice API and worker:** `milton-voice-voice-143303d` (`voice.meetmilton.com`, as
+  `milton-voice@`, `node server/dist/voice-api.js`, 512 MiB, concurrency 40, 60 s, 0 to 3
+  instances) and `milton-voice-worker-voice-143303d` (private, as
+  `milton-voice-worker@`, `node server/dist/voice-worker.js`, 4 GiB, 2 CPU, concurrency
+  1, 900 s, 0 to 3 instances), both on the server image above, since 2026-12-16;
+  the public address has answered since 13:30Z ([cloud](cloud.md#voice-services)).
+  `VOICE_KMS_KEY` is unset, so own-provider keys answer 503 `byok_unavailable`.
+  **Rollback:** none; these are the first revisions. Fix forward, and never delete the
+  worker while `voice_enabled` is true: deletion's purge calls it.
 - **Site:** Vercel production deployment of main (latest site changes: `6fb77268`
   replaced `SETUP_PROMPT` and removed `AGENTS_PROMPT`, added `/agents.md` step 5 for the
   standing line on second/read-only AIs, hid the homepage slip's onboarding row, and
@@ -222,10 +231,12 @@ server release of main `143303d8`, #294 and #295: `milton-app-voice-143303d`,
   approved Turnstile and DNS check paragraph on `/privacy`).
   Rollback: Vercel's previous production deployment, which stops automatic publishing until
   undone ([releases](releases.md#rollback)).
-- **Secrets:** app `milton-app-env` 5 / `milton-app-key` 2, MCP `milton-mcp-env` 5 /
+- **Secrets:** app `milton-app-env` 6 / `milton-app-key` 2 (5 preserved, without the
+  purge settings), voice API `milton-voice-env` 1 / `milton-voice-key` 1, worker
+  `milton-voice-worker-env` 1 / `milton-voice-worker-key` 1, MCP `milton-mcp-env` 5 /
   `milton-mcp-key` 2 and auth `milton-auth-env` 4 / `milton-auth-key` 1 (previous PG 18
   versions `app-env` 4, `mcp-env` 4, `auth-env` 3/2 preserved enabled for historical
-  revisions). Admission `milton-admit-env` 3 / `milton-admit-key` 2
+  revisions). Admission `milton-admit-env` 4 / `milton-admit-key` 2
   (`admit.service.json`), and `milton-finish` reads the same two at the same versions, as
   `milton-admit@`; `milton-e2e-daily` `milton-e2e-account` 1; `milton-auth-maint`
   `milton-auth-owner-url` 2.
@@ -234,7 +245,9 @@ server release of main `143303d8`, #294 and #295: `milton-app-voice-143303d`,
   `milton-auth-maint`
   task timeout 600 s since 2026-12-05 ([cloud](cloud.md)); Turnstile **on**
   (`auth.meetmilton.com`, managed widget, sitekey `0x4AAAAAAGmsO0HoM70p2OwY`); every
-  service keeps one warm instance.
+  of auth, app, MCP and admission keeps one warm instance, and the two voice services
+  scale to zero (Peter, 2026-12-16); `milton-voice-reap` at `*/5 * * * *` UTC;
+  `store_config.voice_enabled` **true** since 2026-12-16 13:23:33Z, one-way.
 
 ## The floor
 
@@ -249,6 +262,15 @@ server release of main `143303d8`, #294 and #295: `milton-app-voice-143303d`,
   `snap-rapid-mountain-b878mygj` (`before-0018-drop-retired-writing-pr251`,
   2026-12-08 04:40:37Z), which loses every write since. (Prior floor `#76` / `0013` and its
   restore point `snap-holy-cloud-b8jmn8q3` remain recorded below for historical recovery.)
+- **App, admission and `milton-finish` never roll back below `143303d8` and never lose
+  their purge settings** (`milton-app-purge-143303d` on `milton-app-env:6`,
+  `milton-admit-00041-dj9` and the job on `milton-admit-env:4`), since
+  `store_config.voice_enabled` was set on 2026-12-16 13:23:33Z: older code does not know
+  the switch and would erase an account without purging its call audio, and this code
+  without `VOICE_WORKER_URL` and `VOICE_PURGE_SECRET` refuses every deletion
+  ([voice](../voice.md#deletion)). The worker stays deployed and reachable by
+  `milton-app@` and `milton-admit@` for the same reason. This sits above the `#249`
+  floor, which still binds MCP and `milton-e2e-daily`.
 - **Auth never rolls back below `milton-auth-00018-heq`** (#63): older auth calls the app's
   admission routes, which no revision at or above the app's floor serves.
 
@@ -270,10 +292,11 @@ server release of main `143303d8`, #294 and #295: `milton-app-voice-143303d`,
   changed). Additive and backward-compatible with `0ad7def`; its pre-migration snapshot is
   below.
 - Owner files: `000-app-owner.sql` through `019-voice-purge.up.sql`, all applied (`018`
-  and `019` on 2026-12-16 12:21Z: `milton_voice_runtime`, created NOLOGIN with no
-  password yet, the voice grants, and `milton_app.voice_purge`; `017` on 2026-12-08
+  and `019` on 2026-12-16 12:21Z: `milton_voice_runtime`, created NOLOGIN, the voice grants, and `milton_app.voice_purge`; `017` on 2026-12-08
   04:41Z, restating exact table and column grants on the 4 surviving memo tables). `005-app-roles.sql`, `014-memos-roles.sql` and `016-memo-evidence-roles.sql`
-  name dropped tables and are never rerun.
+  name dropped tables and are never rerun. Outside the files, the owner gave
+  `milton_voice_runtime` LOGIN and a password on 2026-12-16 13:17Z
+  ([cloud](cloud.md#database-logins-as-operated)).
 
 ## Snapshots to keep
 
@@ -355,9 +378,14 @@ server release of main `143303d8`, #294 and #295: `milton-app-voice-143303d`,
   and listed both tools. After #290 the first account's sign-in check was run again and
   Muse's listing reads "Milton 1.0.0". No `get_report` or `create_memo` call from Muse
   has been seen, and its review of the listing has not happened.
-- The transcript tools on a real client (#294): the daily check lists five tools and a
-  hand `tools/list` with the test account's key named them; no AI has called one, and
-  no account has a recording, so every call would answer an empty list.
-- Voice end to end: no voice service, bucket, queue or public address exists, the voice
-  login has no password, and `store_config.voice_enabled` is false
-  ([cloud](cloud.md#voice-services-planned)).
+- The transcript tools on a real client (#294): the daily check lists five tools, and
+  hand calls with a fictional account's key returned its one recording from all three;
+  no AI has called one.
+- Voice with the Mac app (#295): production has only seen a script upload two 53 s
+  synthetic tracks. Not seen: the app's sign-in, a real call, a long call's latency (a
+  4-hour track, the 25-minute windows), the monthly cap being reached, a failed
+  transcription's retry, the reap job doing real work, and `~/Transcripts` sync.
+- Turn order in a transcript: in the live check each track came back as one utterance
+  spanning the whole call, so the transcript read as two blocks, not alternating turns.
+- Alerts for the voice services: no policy, uptime check or release-gate filter names
+  `milton-voice` or `milton-voice-worker` yet ([alerts](alerts.md)).

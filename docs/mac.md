@@ -12,7 +12,8 @@ Milton Voice for macOS (`apps/mac`) records a call on the Mac, keeps every sampl
 on disk, uploads the audio to the voice API, and writes each transcript into
 `~/Transcripts` as Markdown. It is a SwiftPM package (Swift 6, macOS 14.2 or later) using
 Apple's frameworks and `sqlite3` only, with no third-party package. It is not released or
-signed for distribution yet, and the voice API it calls is not deployed.
+signed for distribution yet; the voice API it calls has been live since 2026-12-16
+([serving](deploy/serving.md)), and the app has not been run against it.
 
 ## Targets and checks
 
@@ -238,6 +239,7 @@ Checked only by hand or not at all, because tests cannot reach the hardware or s
 - the sign-in against the live auth service (dynamic registration of a loopback redirect,
   a later sign-in reusing that client with another port, and that its access tokens are
   JWTs carrying `iss` and `sub`) and the real Keychain;
-- the voice API itself, which is not deployed: its address (`voice.meetmilton.com`, set
-  by the `voiceAPIBaseURL` default) and real Cloud Storage session URLs;
+- the app against the live voice API (`voice.meetmilton.com`, the `voiceAPIBaseURL`
+  default) and its real Cloud Storage session URLs: a script has uploaded through them,
+  the app has not;
 - notarization, Developer ID signing and the app's look on screen.

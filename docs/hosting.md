@@ -49,7 +49,8 @@ are in [server/README.md](../server/README.md).
 | `mcp.meetmilton.com`                   | Hono MCP, Cloud Run `milton-mcp`, Google external HTTPS balancer |
 | `auth.meetmilton.com`                  | Self-hosted Better Auth (`apps/auth`), Cloud Run `milton-auth`   |
 | none (`run.app`, invoker-only)         | Auth's admission calls, Cloud Run `milton-admit`, no balancer    |
-| not deployed yet                       | Voice API `milton-voice` and worker `milton-voice-worker`        |
+| `voice.meetmilton.com`                 | Voice API, Cloud Run `milton-voice`, same balancer               |
+| none (`run.app`, invoker-only)         | Voice worker, Cloud Run `milton-voice-worker`, no balancer       |
 
 - Bun installs, builds and tests; Node 26 LTS runs deployed server code, with both
   `server/Dockerfile` and `apps/auth/Dockerfile` pinned to the same Node 26.14.0 runtime

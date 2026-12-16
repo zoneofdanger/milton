@@ -150,7 +150,7 @@ secret (`VOICE_WORKER_SECRET`): Cloud Tasks puts its own OIDC token in
 32 to 512 characters, never equal to the worker secret) as its bearer, so neither
 caller can act as the other. Its request timeout is 900 s, the longest a task delivery
 waits; each stage stops itself at 840 s. It runs one request per instance with 4 GiB of
-memory ([cloud](deploy/cloud.md#voice-services-planned)): a 4-hour track's samples
+memory ([cloud](deploy/cloud.md#voice-services)): a 4-hour track's samples
 (about 460 MB) and four windows in flight.
 
 - `POST /internal/voice/tasks/transcribe` and `…/summarize` take

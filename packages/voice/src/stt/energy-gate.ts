@@ -111,10 +111,24 @@ export interface TranscribeWindow extends TimeRange {
   hasSpeech: boolean;
 }
 
+/** How far into a pause a cut falls after the speech before it (or the
+ * pause's middle, when that is sooner). The next window's shared audio is the
+ * overlap before the cut, and labels are matched on the words both windows
+ * heard there, so the cut must sit just after speech: in the middle of a
+ * pause of a minute or more, the shared audio would be silent, no label would
+ * be matched, and every speaker after the pause would read as new. A second
+ * keeps a word whose quiet end falls under the gate's threshold, or whose
+ * timestamp runs late (the stitcher allows 250 ms), before the cut; a word
+ * across the cut is split there by word start, so nothing is lost either
+ * way. */
+export const CUT_AFTER_SPEECH_MS = 1_000;
+
 /** Cuts a track into windows of at most maxWindowMs (overlap included), each
- * cut in the middle of the latest silence that keeps the window within
- * bounds, or at the bound when speech never pauses. A window with no speech
- * region is marked, so it is never sent. */
+ * cut just after the speech before the latest pause that keeps the window
+ * within bounds (CUT_AFTER_SPEECH_MS), or at the bound when speech never
+ * pauses. A window with no speech region in the time it owns is marked, so
+ * it is never sent: speech in its shared audio belongs to the window
+ * before. */
 export function planWindows(
   durationMs: number,
   regions: readonly TimeRange[],
@@ -124,14 +138,14 @@ export function planWindows(
     throw new Error("overlap must be under half the window");
   const sorted = [...regions].sort((a, b) => a.startMs - b.startMs);
   const gaps: number[] = [];
+  const cutIn = (from: number, to: number) =>
+    Math.min(Math.floor((from + to) / 2), from + CUT_AFTER_SPEECH_MS);
   let speechEnd = 0;
   for (const r of sorted) {
-    if (r.startMs > speechEnd)
-      gaps.push(Math.floor((speechEnd + r.startMs) / 2));
+    if (r.startMs > speechEnd) gaps.push(cutIn(speechEnd, r.startMs));
     speechEnd = Math.max(speechEnd, r.endMs);
   }
-  if (durationMs > speechEnd)
-    gaps.push(Math.floor((speechEnd + durationMs) / 2));
+  if (durationMs > speechEnd) gaps.push(cutIn(speechEnd, durationMs));
   const windows: TranscribeWindow[] = [];
   let owned = 0;
   while (true) {
@@ -161,7 +175,11 @@ function window(
     endMs,
     ownedStartMs,
     ownedEndMs,
-    hasSpeech: overlapsSpeech({ startMs, endMs }, regions, 0),
+    hasSpeech: overlapsSpeech(
+      { startMs: ownedStartMs, endMs: ownedEndMs },
+      regions,
+      0,
+    ),
   };
 }
 

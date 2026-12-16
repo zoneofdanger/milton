@@ -387,8 +387,11 @@ and a stand-in for Cloud KMS, so they make no network or paid call.
     never sent to a provider.
   - Tracks over 25 minutes are planned as windows of at most 25 minutes with
     30 seconds of overlap, cut at the latest pause after half a window, or at the
-    bound when speech never pauses. Each window owns the time up to the middle of its
-    overlap with the next.
+    bound when speech never pauses. A cut falls 1 second after the speech before the
+    pause (`CUT_AFTER_SPEECH_MS`, or the pause's middle when sooner), so the next
+    window's 30 seconds of shared audio hold that speech even after a pause of a
+    minute or more. Each window owns the time from its start's cut to its end; one
+    whose own time holds no speech is not sent.
   - Speaker labels, which restart in each window, are matched one to one across
     windows by the words both windows heard (two or more agreeing), then renamed
     `speaker_1`, `speaker_2` and so on in order of first speech. An utterance that

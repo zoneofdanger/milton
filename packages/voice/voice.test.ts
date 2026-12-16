@@ -181,11 +181,16 @@ describe("energy gate", () => {
     const windows = planWindows(70 * MIN, regions);
     for (const w of windows)
       expect(w.endMs - w.startMs).toBeLessThanOrEqual(GEMINI_CHUNK_MAX_MS);
-    expect(windows[0]).toMatchObject({ startMs: 0, ownedEndMs: 18.5 * MIN });
+    // Each cut falls a second after the speech before a pause, so the next
+    // window's 30 s of shared audio holds that speech.
+    expect(windows[0]).toMatchObject({
+      startMs: 0,
+      ownedEndMs: 18 * MIN + 1_000,
+    });
     expect(windows[1]).toMatchObject({
-      startMs: 18 * MIN,
-      ownedStartMs: 18.5 * MIN,
-      ownedEndMs: 40.5 * MIN,
+      startMs: 17.5 * MIN + 1_000,
+      ownedStartMs: 18 * MIN + 1_000,
+      ownedEndMs: 40 * MIN + 1_000,
     });
     expect(windows.at(-1)!.ownedEndMs).toBe(70 * MIN);
     for (let k = 1; k < windows.length; k++)
@@ -196,6 +201,16 @@ describe("energy gate", () => {
       [0, 25 * MIN],
       [24.5 * MIN, 49.5 * MIN],
       [49 * MIN, 60 * MIN],
+    ]);
+    // A window whose own time is silent is not sent, though its shared
+    // audio holds the speech before the cut.
+    const trailing = planWindows(50 * MIN, [{ startMs: 0, endMs: 20 * MIN }]);
+    expect(
+      trailing.map((w) => [w.startMs, w.ownedStartMs, w.hasSpeech]),
+    ).toEqual([
+      [0, 0, true],
+      [19.5 * MIN + 1_000, 20 * MIN + 1_000, false],
+      [44 * MIN + 1_000, 44.5 * MIN + 1_000, false],
     ]);
     // A short track is one window; a silent one is never sent.
     expect(planWindows(10 * MIN, [])).toEqual([
@@ -209,7 +224,7 @@ describe("energy gate", () => {
     ]);
   });
 
-  test("stitching keeps each speaker's label across windows from the words both heard", () => {
+  test("stitching keeps each speaker's label across a minute's pause, from the words both heard before it", () => {
     const say = (
       label: string,
       startMs: number,
@@ -228,11 +243,14 @@ describe("energy gate", () => {
         words,
       };
     };
+    // A minute's pause after 20 minutes: the shared words are real speech
+    // before it, which the second window's overlap must cover.
     const [first, second] = planWindows(40 * MIN, [
       { startMs: 0, endMs: 20 * MIN },
       { startMs: 21 * MIN, endMs: 40 * MIN },
     ]);
-    const shared = second!.startMs + 5_000;
+    const shared = 19 * MIN + 35_000;
+    expect(second!.startMs).toBeLessThan(shared);
     const stitched = stitchSpeakers([
       {
         window: first!,
@@ -248,12 +266,8 @@ describe("energy gate", () => {
           // The provider's labels restart and here come out swapped.
           say("spk:0", shared + 30, "The vendor contract renews in March"),
           say("spk:1", shared + 10_020, "Then we review pricing first"),
-          say(
-            "spk:1",
-            second!.ownedStartMs + 1_000,
-            "Agreed I'll send the draft",
-          ),
-          say("spk:2", second!.ownedStartMs + 9_000, "Hi sorry I'm late"),
+          say("spk:1", 21 * MIN + 1_000, "Agreed I'll send the draft"),
+          say("spk:2", 21 * MIN + 9_000, "Hi sorry I'm late"),
         ],
       },
     ]);

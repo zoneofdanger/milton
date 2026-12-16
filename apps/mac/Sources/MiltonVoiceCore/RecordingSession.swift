@@ -279,8 +279,9 @@ final class TrackReader {
 /// track, trimmed to the recording's trim time and never past 4 hours, into 16 kHz mono FLAC with Core Audio, proves the decode
 /// sample-identical (by PCM SHA-256, streamed), makes the FLAC durable (F_FULLFSYNC) and only
 /// then records the upload row with the file's size, SHA-256 and CRC32C. A dual-track
-/// recording with clock anchors on both tracks has its system track mapped onto the mic
-/// track's timeline (start offset and drift, `AnchorTimeline`).
+/// recording with clock anchors on both tracks has both tracks laid on one common timeline
+/// (`ClockLayout`): the mic's, with silence where the mic was restarted after a route change,
+/// and the system track mapped onto it (start offset, drift and its own gaps as silence).
 public enum Packager {
     public struct TrackResult: Sendable, Equatable {
         public var track: String
@@ -294,9 +295,8 @@ public enum Packager {
     public static func encode(_ journal: RecoveryJournal, _ id: String) throws -> [TrackResult] {
         guard let rec = try journal.recording(id) else { throw VoiceError.verification("unknown recording") }
         let segs = try journal.segments(id)
-        // Every track stops at 4 hours, the server's limit, trim or not.
-        let maxFrames = min(rec.trimAt.map { Int64(($0 * PCM.sampleRate).rounded()) } ?? RecordingLimits.maxTrackFrames,
-                            RecordingLimits.maxTrackFrames)
+        // The trim time counts mic samples.
+        let trimFrames = rec.trimAt.map { Int64(($0 * PCM.sampleRate).rounded()) }
         var results: [TrackResult] = []
         var tracks = rec.captureMode.tracks
         // A system track that never delivered a sample (the tap failed to start) uploads as
@@ -333,14 +333,18 @@ public enum Packager {
             try journal.setState(id, .damaged, from: [.sealed], reason: "packaging", error: why)
             throw VoiceError.verification("segments missing or changed: \(why)")
         }
-        var alignment: (reference: AnchorTimeline, system: AnchorTimeline)?
+        var alignment: (reference: ClockLayout, system: [ClockPiece])?
         if tracks == ["mic", "system"] {
             let mic = try journal.anchors(id, track: "mic"), sys = try journal.anchors(id, track: "system")
             if !mic.isEmpty && !sys.isEmpty {
-                alignment = (AnchorTimeline(mic, discontinuities: try journal.discontinuities(id, track: "mic")),
-                             AnchorTimeline(sys, discontinuities: try journal.discontinuities(id, track: "system")))
+                alignment = (ClockLayout(ClockPiece.pieces(AnchorTimeline(mic, discontinuities: try journal.discontinuities(id, track: "mic")))),
+                             ClockPiece.pieces(AnchorTimeline(sys, discontinuities: try journal.discontinuities(id, track: "system"))))
             }
         }
+        // Every track stops at 4 hours of the timeline it is sent on, the server's limit, trim
+        // or not; a trim names a mic sample, which the common timeline may have moved later.
+        let trimmed = trimFrames.map { alignment?.reference.outputIndex(ofSample: $0) ?? $0 }
+        let maxFrames = min(trimmed ?? RecordingLimits.maxTrackFrames, RecordingLimits.maxTrackFrames)
         for track in tracks {
             let flac = rec.directory.appendingPathComponent("\(track).flac")
             // Journaled before the file exists, so Reveal and Discard know it even if encoding
@@ -373,6 +377,8 @@ public enum Packager {
             }
             if track == "system", let alignment {
                 try align(reader, reference: alignment.reference, track: alignment.system, maxFrames: maxFrames, emit)
+            } else if let alignment {
+                try layOut(reader, alignment.reference, maxFrames: maxFrames, emit)
             } else {
                 var remaining = maxFrames
                 while remaining > 0 {
@@ -401,49 +407,186 @@ public enum Packager {
         }
     }
 
-    /// Streams `reader` (the system track) resampled onto the reference (mic) timeline: output
-    /// sample k is the track's sample whose host time matches reference sample k, mapped per
-    /// 1 s block and filled by nearest index (a dropped or repeated sample where the clocks
-    /// drift). Before the track started it is silence; it ends where the track's audio does.
-    static func align(_ reader: TrackReader, reference: AnchorTimeline, track: AnchorTimeline, maxFrames: Int64,
+    /// Streams `reader` (the mic track) onto the common timeline: each stretch on one device
+    /// clock where `layout` places it, and silence for the time the mic was not capturing
+    /// between them (a device restart after a route change).
+    static func layOut(_ reader: TrackReader, _ layout: ClockLayout, maxFrames: Int64, _ emit: ([Int16]) throws -> Void) throws {
+        var t: Int64 = 0
+        for (j, piece) in layout.pieces.enumerated() {
+            var want = min(piece.end.map { $0 - piece.start } ?? .max, maxFrames - t)
+            while want > 0 {
+                let chunk = try reader.read(Int(min(65_536, want)))
+                if chunk.isEmpty { return } // the end of the track
+                try emit(chunk)
+                want -= Int64(chunk.count)
+                t += Int64(chunk.count)
+            }
+            guard j + 1 < layout.pieces.count else { return }
+            var gap = min(layout.outputStart[j + 1] - t, maxFrames - t)
+            while gap > 0 {
+                let n = min(gap, 65_536)
+                try emit([Int16](repeating: 0, count: Int(n)))
+                gap -= n
+                t += n
+            }
+            if t >= maxFrames { return }
+        }
+    }
+
+    /// Streams `reader` (the system track) onto the common timeline: output sample k is the
+    /// track's sample heard at the host time of timeline sample k, within the stretch on one
+    /// device clock that covers that time (a dropped or repeated sample where the clocks
+    /// drift). Before the track started, and while its device was restarting, it is silence;
+    /// it ends where the track's audio does. A mapping never resamples across two stretches
+    /// and never steps back: a 1 s block takes the fast linear path only when it lies in one
+    /// stretch of both tracks, and otherwise maps sample by sample.
+    static func align(_ reader: TrackReader, reference: ClockLayout, track: [ClockPiece], maxFrames: Int64,
                       block: Int64 = 16_000, _ emit: ([Int16]) throws -> Void) throws {
-        func source(_ k: Int64) -> Int64 { Int64(track.sample(atHost: reference.hostSeconds(at: Double(k))).rounded()) }
         var buffer: [Int16] = []
         var bufStart: Int64 = 0
         var exhausted = false
+        var last: Int64 = 0
+        /// Sample `idx` of the track, reading forward only; nil past its end.
+        func fetch(_ wanted: Int64) throws -> Int16? {
+            let idx = max(wanted, last)
+            last = idx
+            if idx - bufStart > 131_072 { // drop what lies behind, in large steps
+                let drop = Int(min(idx - bufStart, Int64(buffer.count)))
+                buffer.removeFirst(drop)
+                bufStart += Int64(drop)
+            }
+            while bufStart + Int64(buffer.count) <= idx && !exhausted {
+                if buffer.isEmpty && bufStart < idx {
+                    let skipped = try reader.read(Int(min(idx - bufStart, 65_536)))
+                    if skipped.isEmpty { exhausted = true } else { bufStart += Int64(skipped.count) }
+                } else {
+                    let more = try reader.read(65_536)
+                    if more.isEmpty { exhausted = true } else { buffer += more }
+                }
+            }
+            return idx < bufStart + Int64(buffer.count) ? buffer[Int(idx - bufStart)] : nil
+        }
+        /// The stretch of the track heard at host time `h`, if any.
+        func piece(at h: Double) -> Int? {
+            guard let i = track.lastIndex(where: { $0.startHost <= h }) else { return nil }
+            return track[i].endHost.map { h < $0 } ?? true ? i : nil
+        }
         var k: Int64 = 0
-        var s0 = source(0)
         while k < maxFrames {
             let k1 = min(k + block, maxFrames)
-            let s1 = max(source(k1), s0)
-            // Drop what lies before this block, reading past any gap.
-            let lo = max(s0, 0)
-            let drop = Int(min(max(lo - bufStart, 0), Int64(buffer.count)))
-            buffer.removeFirst(drop)
-            bufStart += Int64(drop)
-            while bufStart < lo && !exhausted {
-                let skipped = try reader.read(Int(min(lo - bufStart, 65_536)))
-                if skipped.isEmpty { exhausted = true } else { bufStart += Int64(skipped.count) }
-            }
-            while bufStart + Int64(buffer.count) < s1 && !exhausted {
-                let more = try reader.read(65_536)
-                if more.isEmpty { exhausted = true } else { buffer += more }
-            }
             let len = Int(k1 - k)
             var out: [Int16] = []
             out.reserveCapacity(len)
-            let available = bufStart + Int64(buffer.count)
-            for i in 0..<len {
-                let idx = s0 + Int64(i) * (s1 - s0) / Int64(len)
-                if idx < 0 { out.append(0); continue }
-                guard idx >= bufStart, idx < available else { break }
-                out.append(buffer[Int(idx - bufStart)])
+            let h0 = reference.host(at: k), hLast = reference.host(at: k1 - 1)
+            if reference.region(of: k) == reference.region(of: k1 - 1), let p = piece(at: h0), piece(at: hLast) == p {
+                let s0 = track[p].index(atHost: h0), sLast = track[p].index(atHost: hLast)
+                for i in 0..<len {
+                    let idx = len == 1 ? s0 : s0 + Int64(i) * (sLast - s0) / Int64(len - 1)
+                    guard let v = try fetch(idx) else { break }
+                    out.append(v)
+                }
+            } else {
+                for i in 0..<len {
+                    let h = reference.host(at: k + Int64(i))
+                    if let p = piece(at: h) {
+                        guard let v = try fetch(track[p].index(atHost: h)) else { break }
+                        out.append(v)
+                    } else {
+                        out.append(0) // before the track started, or while its device restarted
+                    }
+                }
             }
             if !out.isEmpty { try emit(out) }
             if out.count < len { return }
             k = k1
-            s0 = s1
         }
+    }
+}
+
+/// One stretch of a track on one device clock: samples `start..<end` (`end` nil: to the end of
+/// the track), mapped to host time by that clock's anchors and moved by `shift` seconds so it
+/// starts exactly where the previous stretch ended unless it truly started later.
+struct ClockPiece {
+    var start: Int64
+    var end: Int64?
+    var line: AnchorTimeline
+    var shift: Double = 0
+
+    /// A stretch that starts at least this much later than the previous one ended is a real
+    /// gap (the device was restarting), filled with silence; anything less is the two clocks'
+    /// disagreement, closed. Anchors are buffer timestamps (well under 1 ms) and a device's
+    /// drift over a 10 s anchor interval stays near 1 ms (100 ppm), while restarting a device
+    /// takes tens of milliseconds or more.
+    static let gapTolerance = 0.010
+
+    func host(at sample: Double) -> Double { line.hostSeconds(at: sample) + shift }
+    var startHost: Double { host(at: Double(start)) }
+    var endHost: Double? { end.map { host(at: Double($0)) } }
+    /// The sample heard at host time `h`, kept within this stretch.
+    func index(atHost h: Double) -> Int64 {
+        let s = Int64(line.sample(atHost: h - shift).rounded())
+        return Swift.min(Swift.max(s, start), (end ?? .max) - 1)
+    }
+
+    /// A track's stretches, split where a route change gave it a new clock (each new clock's
+    /// first anchor starts one), in host order, none starting before the previous one ended.
+    static func pieces(_ timeline: AnchorTimeline) -> [ClockPiece] {
+        let spans = timeline.spans
+        var out: [ClockPiece] = []
+        for (i, span) in spans.enumerated() {
+            var p = ClockPiece(start: i == 0 ? 0 : span[0].sampleIndex,
+                               end: i + 1 < spans.count ? spans[i + 1][0].sampleIndex : nil,
+                               line: AnchorTimeline(span))
+            if let prevEnd = out.last?.endHost, p.startHost - prevEnd < gapTolerance {
+                p.shift = prevEnd - p.startHost
+            }
+            out.append(p)
+        }
+        return out
+    }
+}
+
+/// The common timeline of a dual-track recording: the reference (mic) track's stretches in
+/// order, each followed by silence for the time until the next one started.
+struct ClockLayout {
+    let pieces: [ClockPiece]
+    /// The timeline sample where each stretch starts.
+    let outputStart: [Int64]
+
+    init(_ pieces: [ClockPiece]) {
+        self.pieces = pieces
+        var starts: [Int64] = []
+        var t: Int64 = 0
+        for (j, p) in pieces.enumerated() {
+            starts.append(t)
+            guard let end = p.end else { break }
+            let gap = j + 1 < pieces.count ? pieces[j + 1].startHost - p.host(at: Double(end)) : 0
+            t += end - p.start + Swift.max(0, Int64((gap * PCM.sampleRate).rounded()))
+        }
+        outputStart = starts
+    }
+
+    /// The stretch timeline sample `t` falls in (or follows), and whether it is in the
+    /// silence after that stretch.
+    func region(of t: Int64) -> (piece: Int, silence: Bool) {
+        let j = outputStart.lastIndex { $0 <= t } ?? 0
+        let p = pieces[j]
+        return (j, p.end.map { t - outputStart[j] >= $0 - p.start } ?? false)
+    }
+
+    /// The host time of timeline sample `t`: the reference's own clock within a stretch, and
+    /// the nominal rate through the silence after it.
+    func host(at t: Int64) -> Double {
+        let (j, silence) = region(of: t)
+        let p = pieces[j], local = t - outputStart[j]
+        guard silence, let end = p.end else { return p.host(at: Double(p.start + local)) }
+        return p.host(at: Double(end)) + Double(local - (end - p.start)) / PCM.sampleRate
+    }
+
+    /// Where the reference's own sample `s` lands on the timeline.
+    func outputIndex(ofSample s: Int64) -> Int64 {
+        let j = pieces.lastIndex { $0.start <= s } ?? 0
+        return outputStart[j] + (s - pieces[j].start)
     }
 }
 

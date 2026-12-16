@@ -197,6 +197,33 @@ final class AudioCoreTests: TempDirTestCase {
         XCTAssertEqual(Double(sys.count), (160_000 / 1.001 / 16_000 + 0.5) * 16_000, accuracy: 2, "ends with its audio")
     }
 
+    /// Route changes restarted each device once: the mic stopped for 0.5 s after 5 s, the
+    /// system tap for 0.25 s after 3 s. Both tracks go on one timeline that keeps those gaps
+    /// as silence: the mic's 0.5 s of silence is inserted, and the system track is silent for
+    /// its own 0.25 s and otherwise the sample heard at each moment, never squeezed or
+    /// stretched across a gap and never stepping back.
+    func testPackagerKeepsRestartGapsAsSilenceOnOneTimeline() throws {
+        let j = try RecoveryJournal(directory: tmp.appendingPathComponent("j"))
+        let s = try makeSealedRecording(j, seconds: 10, mode: .dualTrack, segmentSeconds: 4)
+        let sec = { (x: Double) in HostClock.ticks(seconds: x) }
+        try s.addAnchor(track: "mic", sampleIndex: 0, hostTime: sec(100))
+        try s.addAnchor(track: "mic", sampleIndex: 80_000, hostTime: sec(105.5))
+        try s.addAnchor(track: "system", sampleIndex: 0, hostTime: sec(100))
+        try s.addAnchor(track: "system", sampleIndex: 48_000, hostTime: sec(103.25))
+        for (host, mic, sys) in [(105.0, 80_000, 48_000), (103.0, 48_000, 48_000)] as [(Double, Int64, Int64)] {
+            try j.run("INSERT INTO route_changes(recording_id, host_time, mic_sample, system_sample, kind, detail) VALUES(?,?,?,?,'test','')",
+                      [.text(s.id), .int(Int64(sec(host))), .int(mic), .int(sys)])
+        }
+        try Packager.encode(j, s.id)
+        func decoded(_ track: String) throws -> [Int16] {
+            try FLACCodec.decode(URL(fileURLWithPath: try XCTUnwrap(j.uploads(s.id).first { $0.track == track }?.flacPath)))
+        }
+        let signal = { (track: String, from: Int64, count: Int) in TestSignal.block(track: track, from: from, count: count) }
+        let silence = { (n: Int) in [Int16](repeating: 0, count: n) }
+        XCTAssertEqual(try decoded("mic"), signal("mic", 0, 80_000) + silence(8_000) + signal("mic", 80_000, 80_000))
+        XCTAssertEqual(try decoded("system"), signal("system", 0, 48_000) + silence(4_000) + signal("system", 48_000, 112_000))
+    }
+
     /// The sleep seal on the real capture engine (no device): inputs stop, the capture queue
     /// drains what it holds, the converters' tails are written and every track is sealed
     /// with F_FULLFSYNC, quickly and with no network.

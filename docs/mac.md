@@ -107,9 +107,15 @@ signed for distribution yet; the voice API it calls has been live since 2026-12-
   permission is off, and the UI says so.
 - Each track gets a clock anchor (sample index, buffer host time) every 10 s; a default
   device change is journaled as a discontinuity that no alignment interpolates across.
-  When packaging a dual-track recording with anchors on both tracks, the system track is
-  mapped onto the mic track's timeline (its start offset as silence or trimmed samples,
-  and clock drift as a dropped or repeated sample per second where needed). Anchors stay
+  When packaging a dual-track recording with anchors on both tracks, both tracks go on one
+  common timeline. Each track is a run of stretches, one per device clock; a stretch that
+  started at least 10 ms after the previous one ended (a device restarting after a route
+  change) leaves a gap of silence, and a smaller difference is the clocks disagreeing and
+  is closed. The timeline is the mic's, with silence inserted for its gaps, so the mic
+  FLAC can be longer than the mic samples captured. The system track is mapped onto it
+  (its start offset as silence or trimmed samples, clock drift as a dropped or repeated
+  sample where needed, its own gaps as silence), never resampled across two stretches and
+  never stepping back. A trim time counts mic samples and moves with them. Anchors stay
   on this Mac: they serve only that mapping and are never sent.
 - Silence auto-stop is shared by both tracks: a 20 ms frame counts when it is 9 dB above
   that track's adaptive noise floor and above −70 dBFS, three times within 300 ms. After

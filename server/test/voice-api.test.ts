@@ -648,13 +648,15 @@ test("the worker admits only its secret and ends malformed tasks", async () => {
         summarizer: f.summarizer.summarizer,
       },
     );
-    const reap = (secret: string) =>
-      rotated(
-        new Request("http://worker.example/internal/voice/reap", {
-          method: "POST",
-          headers: { [WORKER_SECRET_HEADER]: secret },
-        }),
-      ).then((r) => r.status);
+    const reap = async (secret: string) =>
+      (
+        await rotated(
+          new Request("http://worker.example/internal/voice/reap", {
+            method: "POST",
+            headers: { [WORKER_SECRET_HEADER]: secret },
+          }),
+        )
+      ).status;
     expect(
       await Promise.all(
         [

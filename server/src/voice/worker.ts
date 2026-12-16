@@ -14,7 +14,10 @@ import {
   TranscriptionError,
   type TranscriptionProvider,
 } from "@milton/voice/stt/provider";
-import { SummarizeError } from "@milton/voice/summarize/gemini-summarize";
+import {
+  SummarizeError,
+  type SummarizeInput,
+} from "@milton/voice/summarize/gemini-summarize";
 import type { Summary } from "@milton/voice/types";
 import { bodyJson, boundRequest, loggedFront, rebuildRequest } from "../http";
 import { database, StoreError, type StoreBindings } from "../store";

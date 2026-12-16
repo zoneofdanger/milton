@@ -110,11 +110,44 @@ public enum Credential: Codable, Equatable, Sendable {
         }
     }
 
-    /// A connection key as Milton issues it: `mk_` then URL-safe characters.
-    public static func validConnectionKey(_ s: String) -> Bool {
-        s.hasPrefix("mk_") && s.count >= 12 && s.count <= 512
-            && s.unicodeScalars.allSatisfy { CharacterSet.alphanumerics.contains($0) || "_-".unicodeScalars.contains($0) }
-            && s.allSatisfy(\.isASCII)
+    /// A connection key exactly as Milton issues it (`server/src/store/connection-keys.ts`):
+    /// `mk_<22-character public id>_<43-character secret>`, URL-safe base64 characters.
+    public static func validConnectionKey(_ s: String) -> Bool { connectionKeyID(s) != nil }
+
+    /// The key's public part, `mk_<id>`: never the secret.
+    static func connectionKeyID(_ s: String) -> String? {
+        let u = Array(s.unicodeScalars)
+        func urlSafe(_ c: Unicode.Scalar) -> Bool {
+            (c.value >= 0x41 && c.value <= 0x5A) || (c.value >= 0x61 && c.value <= 0x7A) || (c.value >= 0x30 && c.value <= 0x39)
+                || c == "_" || c == "-"
+        }
+        guard u.count == 69, s.hasPrefix("mk_"), u[25] == "_", u[3..<25].allSatisfy(urlSafe), u[26...].allSatisfy(urlSafe) else { return nil }
+        return String(String.UnicodeScalarView(u[0..<25]))
+    }
+
+    /// Which Milton account this credential is, as a stable opaque key the journal can hold:
+    /// `oauth:<sha256(iss NUL sub)>` from the access token's claims, or
+    /// `key:<sha256(mk_<id>)>` from a connection key's public id. Nil when it cannot be told.
+    public var accountKey: String? {
+        switch self {
+        case .oauth(let t):
+            guard let c = Self.jwtClaims(t.accessToken), let iss = c["iss"] as? String, let sub = c["sub"] as? String,
+                  !iss.isEmpty, !sub.isEmpty else { return nil }
+            return "oauth:" + FileDigest.sha256Hex(Data((iss + "\u{0}" + sub).utf8))
+        case .connectionKey(let k):
+            return Self.connectionKeyID(k).map { "key:" + FileDigest.sha256Hex(Data($0.utf8)) }
+        }
+    }
+
+    /// The payload of a compact JWS, unverified: the server verifies it on every call, and the
+    /// app trusts the claims only after `GET /v1/settings` accepted the token.
+    static func jwtClaims(_ token: String) -> [String: Any]? {
+        let parts = token.split(separator: ".", omittingEmptySubsequences: false)
+        guard parts.count == 3 else { return nil }
+        var b64 = parts[1].replacingOccurrences(of: "-", with: "+").replacingOccurrences(of: "_", with: "/")
+        while b64.count % 4 != 0 { b64 += "=" }
+        guard let d = Data(base64Encoded: b64) else { return nil }
+        return (try? JSONSerialization.jsonObject(with: d)) as? [String: Any]
     }
 }
 
@@ -122,14 +155,24 @@ public enum Credential: Codable, Equatable, Sendable {
 
 public struct OAuthConfig: Sendable {
     public var metadataURL: URL
+    /// The issuer discovery must name; every endpoint must share its origin.
+    public var issuer: String
     public var resource: String
     public var scopes: String
     public var clientName: String
+    /// Tests only: lets endpoints be loopback HTTP.
+    public var allowLoopback: Bool
+
+    public init(metadataURL: URL, issuer: String, resource: String, scopes: String, clientName: String, allowLoopback: Bool = false) {
+        self.metadataURL = metadataURL; self.issuer = issuer; self.resource = resource; self.scopes = scopes
+        self.clientName = clientName; self.allowLoopback = allowLoopback
+    }
 
     /// Milton's auth service (issuer `https://auth.meetmilton.com/api/auth`), the MCP resource
     /// and the scopes the voice API needs to read and write.
     public static let milton = OAuthConfig(
         metadataURL: URL(string: "https://auth.meetmilton.com/.well-known/oauth-authorization-server/api/auth")!,
+        issuer: "https://auth.meetmilton.com/api/auth",
         resource: "https://mcp.meetmilton.com/mcp",
         scopes: "openid milton:read milton:write",
         clientName: "Milton Voice for Mac")
@@ -159,6 +202,7 @@ public struct PKCE: Sendable, Equatable {
 }
 
 public struct OAuthMetadata: Codable, Sendable {
+    public var issuer: String?
     public var authorizationEndpoint: String
     public var tokenEndpoint: String
     public var registrationEndpoint: String?
@@ -186,7 +230,24 @@ public struct OAuthClient: Sendable {
         req.setValue("application/json", forHTTPHeaderField: "Accept")
         let (data, resp) = try await transport.send(req)
         guard resp.statusCode == 200 else { throw VoiceError.auth("discovery HTTP \(resp.statusCode)") }
-        return try Self.decoder.decode(OAuthMetadata.self, from: data)
+        let m = try Self.decoder.decode(OAuthMetadata.self, from: data)
+        try validate(m)
+        return m
+    }
+
+    /// RFC 8414 §3.3: the metadata's issuer is the one configured, and each endpoint is on the
+    /// issuer's own origin over HTTPS, so a tampered document cannot send the code, the PKCE
+    /// verifier or a refresh token anywhere else.
+    func validate(_ m: OAuthMetadata) throws {
+        guard m.issuer == config.issuer, let issuer = URL(string: config.issuer) else { throw VoiceError.auth("discovery issuer mismatch") }
+        func origin(_ u: URL) -> String { "\(u.scheme ?? "")://\(u.host?.lowercased() ?? ""):\(u.port ?? (u.scheme == "https" ? 443 : 80))" }
+        let secure = issuer.scheme == "https" || (config.allowLoopback && VoiceEndpoints.isLoopbackHTTP(issuer))
+        guard secure, issuer.user == nil else { throw VoiceError.auth("discovery issuer is not HTTPS") }
+        for e in [m.authorizationEndpoint, m.tokenEndpoint] + (m.registrationEndpoint.map { [$0] } ?? []) {
+            guard let u = URL(string: e), u.user == nil, u.password == nil, origin(u) == origin(issuer) else {
+                throw VoiceError.auth("discovery endpoint off the issuer's origin")
+            }
+        }
     }
 
     public func register(redirectURI: String, metadata: OAuthMetadata) async throws -> String {
@@ -276,7 +337,7 @@ public struct OAuthClient: Sendable {
 // MARK: - Loopback redirect
 
 /// Receives the authorization redirect on `http://127.0.0.1:<port>/callback` (RFC 8252 §7.3).
-/// Listens on the loopback interface only, answers one request and stops.
+/// Listens on the loopback interface only and stops after the callback with the expected state.
 public final class LoopbackRedirectServer: @unchecked Sendable {
     public struct Callback: Sendable, Equatable { public var code: String?; public var state: String?; public var error: String? }
 
@@ -285,10 +346,14 @@ public final class LoopbackRedirectServer: @unchecked Sendable {
     private let lock = NSLock()
     private var continuation: CheckedContinuation<Callback, Error>?
     private var result: Result<Callback, Error>?
+    /// A callback whose `state` differs is answered 400 and ignored, so a stray request
+    /// cannot end the sign-in.
+    private let expectedState: String?
     public private(set) var port: UInt16 = 0
     public var redirectURI: String { "http://127.0.0.1:\(port)/callback" }
 
-    public init() throws {
+    public init(expectedState: String? = nil) throws {
+        self.expectedState = expectedState
         let params = NWParameters.tcp
         params.requiredLocalEndpoint = .hostPort(host: "127.0.0.1", port: .any)
         listener = try NWListener(using: params)
@@ -330,6 +395,10 @@ public final class LoopbackRedirectServer: @unchecked Sendable {
             }
             let item = { (n: String) in comps?.queryItems?.first { $0.name == n }?.value }
             let cb = Callback(code: item("code"), state: item("state"), error: item("error"))
+            if let expected = self.expectedState, cb.state != expected {
+                self.respond(conn, status: "400 Bad Request", body: "This sign-in link is not the one Milton Voice is waiting for.")
+                return
+            }
             self.respond(conn, status: "200 OK", body: cb.code != nil
                 ? "Milton Voice is signed in. You can close this tab."
                 : "Sign-in did not finish. Return to Milton Voice and try again.")
@@ -382,6 +451,10 @@ public protocol AuthProviding: Sendable {
 /// written to the Keychain. Refreshing is single-flight: however many requests see an expired
 /// token or a 401 at once, one refresh request spends the single-use refresh token, and its
 /// rotated successor is written to the Keychain (one atomic item) before any caller uses it.
+///
+/// `authGeneration` rises on every sign-in, sign-out and expiry. A refresh remembers the
+/// generation it started in and changes nothing once that has passed, so a refresh that
+/// finishes late can never overwrite a newer sign-in or clear a fresh grant.
 public actor AuthStore: AuthProviding {
     public static let account = "credential"
     private let keychain: KeychainStore
@@ -390,6 +463,7 @@ public actor AuthStore: AuthProviding {
     private var loaded = false
     private var current: Credential?
     private var refreshTask: Task<OAuthTokens, Error>?
+    public private(set) var authGeneration: UInt64 = 0
     public private(set) var refreshCount = 0
     /// Set when a refreshed credential could not be saved: it is kept in memory and saved again
     /// on the next change, so a rotated refresh token is never dropped.
@@ -409,6 +483,9 @@ public actor AuthStore: AuthProviding {
         return current
     }
 
+    /// The signed-in account's key (`Credential.accountKey`), or nil.
+    public func accountKey() throws -> String? { try credential()?.accountKey }
+
     private func save(_ c: Credential) throws {
         current = c
         loaded = true
@@ -425,25 +502,29 @@ public actor AuthStore: AuthProviding {
         throw lastError ?? VoiceError.auth("keychain write failed")
     }
 
+    private func newGeneration() {
+        authGeneration &+= 1
+        refreshTask?.cancel()
+        refreshTask = nil
+    }
+
     public func signIn(connectionKey: String) throws {
         let key = connectionKey.trimmingCharacters(in: .whitespacesAndNewlines)
         guard Credential.validConnectionKey(key) else { throw VoiceError.auth("That is not a Milton connection key (mk_…).") }
-        refreshTask?.cancel()
-        refreshTask = nil
+        newGeneration()
         try save(.connectionKey(key))
     }
 
     public func signIn(tokens: OAuthTokens) throws {
-        refreshTask?.cancel()
-        refreshTask = nil
+        newGeneration()
         try save(.oauth(tokens))
     }
 
     public func signOut() throws {
-        refreshTask?.cancel()
-        refreshTask = nil
+        newGeneration()
         current = nil
         loaded = true
+        unsavedCredential = false
         try keychain.delete(account: Self.account)
     }
 
@@ -464,19 +545,23 @@ public actor AuthStore: AuthProviding {
 
     /// The single flight: joins a refresh in progress, or starts one. The rotated tokens are
     /// saved inside the shared task, so every caller (first or joining) receives them only
-    /// after the Keychain holds them.
+    /// after the Keychain holds them. A refresh overtaken by a sign-in or sign-out changes
+    /// nothing and fails its callers.
     private func refreshed(from tokens: OAuthTokens) async throws -> OAuthTokens {
         if let task = refreshTask { return try await task.value }
         let client = oauth
         let clock = now
+        let generation = authGeneration
         let task = Task { [weak self] () throws -> OAuthTokens in
             do {
                 let fresh = try await client.refresh(tokens, now: clock())
-                await self?.adopt(fresh)
+                guard await self?.adopt(fresh, generation: generation) == true else {
+                    throw VoiceError.auth("Your Milton sign-in changed. Try again.")
+                }
                 return fresh
             } catch OAuthClient.TokenError.invalidGrant {
                 // The grant is gone: the person must sign in again. Network errors keep it.
-                await self?.expireGrant()
+                await self?.expireGrant(generation: generation)
                 throw VoiceError.auth("Your Milton sign-in expired. Sign in again.")
             }
         }
@@ -487,27 +572,49 @@ public actor AuthStore: AuthProviding {
 
     /// Keeps rotated tokens: in memory at once, then in the Keychain. If the Keychain refuses,
     /// they stay in memory (`unsavedCredential`) and are saved on the next `bearer()`, so the
-    /// spent refresh token's successor is never dropped.
-    private func adopt(_ fresh: OAuthTokens) {
+    /// spent refresh token's successor is never dropped. False when the refresh is obsolete.
+    private func adopt(_ fresh: OAuthTokens, generation: UInt64) -> Bool {
+        guard generation == authGeneration else { return false }
         refreshCount += 1
         do { try save(.oauth(fresh)) } catch { unsavedCredential = true }
+        return true
     }
 
-    private func expireGrant() {
+    private func expireGrant(generation: UInt64) {
+        guard generation == authGeneration else { return }
+        authGeneration &+= 1
         current = nil
         loaded = true
+        unsavedCredential = false
         try? keychain.delete(account: Self.account)
     }
 
-    /// The whole browser sign-in: loopback listener, discovery, dynamic registration, the
-    /// authorize page in the browser (`open`), the code exchange, then the Keychain.
+    // MARK: Browser sign-in
+
+    /// The dynamically registered client for an issuer is kept (it is public, not a secret)
+    /// and reused, so signing in again does not register another client. The auth service
+    /// matches a loopback redirect ignoring its port (RFC 8252 §7.3).
+    static func clientAccount(_ issuer: String) -> String { "oauth-client:" + issuer }
+
+    private func cachedClientID() -> String? {
+        (try? keychain.read(account: Self.clientAccount(oauth.config.issuer))).flatMap { $0 }.map { String(decoding: $0, as: UTF8.self) }
+    }
+
+    /// The whole browser sign-in: loopback listener, discovery, dynamic registration (once per
+    /// issuer), the authorize page in the browser (`open`), the code exchange, then the
+    /// Keychain.
     public func signInWithBrowser(open: @Sendable (URL) -> Void) async throws {
-        let server = try LoopbackRedirectServer()
-        try await server.start()
         let pkce = PKCE.generate()
+        let server = try LoopbackRedirectServer(expectedState: pkce.state)
+        try await server.start()
+        let cached = cachedClientID()
         do {
             let metadata = try await oauth.discover()
-            let clientID = try await oauth.register(redirectURI: server.redirectURI, metadata: metadata)
+            let clientID: String
+            if let cached { clientID = cached } else {
+                clientID = try await oauth.register(redirectURI: server.redirectURI, metadata: metadata)
+                try? keychain.write(Data(clientID.utf8), account: Self.clientAccount(oauth.config.issuer))
+            }
             guard let url = oauth.authorizeURL(metadata: metadata, clientID: clientID, redirectURI: server.redirectURI, pkce: pkce) else {
                 throw VoiceError.auth("bad authorization endpoint")
             }
@@ -519,6 +626,9 @@ public actor AuthStore: AuthProviding {
             try signIn(tokens: tokens)
         } catch {
             server.cancel()
+            // A kept client the service no longer knows would fail every sign-in: forget it,
+            // so the next attempt registers afresh.
+            if cached != nil { try? keychain.delete(account: Self.clientAccount(oauth.config.issuer)) }
             throw error
         }
     }

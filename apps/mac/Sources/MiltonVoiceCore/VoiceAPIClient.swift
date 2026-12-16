@@ -46,8 +46,9 @@ public struct FinalizeResponse: Decodable, Sendable, Equatable {
     public var remainingSeconds: Int?
 
     /// Finalize statuses that mean the server holds the audio and is processing it: only
-    /// these let the Mac delete its local copy.
-    public static let accepted: Set<String> = ["transcribing", "transcript_ready", "summarizing", "ready"]
+    /// these let the Mac delete its local copy. `summary_failed` still holds the transcript
+    /// and audio; `failed`, `byok_key_error` and `quota_paused` keep the local audio.
+    public static let accepted: Set<String> = ["transcribing", "transcript_ready", "summarizing", "ready", "summary_failed"]
     public var audioAccepted: Bool { Self.accepted.contains(status) }
 }
 
@@ -196,8 +197,9 @@ public struct VoiceAPIError: Error, Equatable, Sendable, CustomStringConvertible
 /// once for a newer token (single-flight refresh) and retries; it never logs a token or any
 /// transcript text.
 public struct VoiceAPIClient: Sendable {
-    /// Where the voice API is served. Not deployed yet: unverified (docs/mac.md).
-    public static let defaultBaseURL = URL(string: "https://voice.meetmilton.com")!
+    /// Where the voice API is served. Not deployed yet: unverified (docs/mac.md). The app
+    /// takes its base URL through `VoiceEndpoints.baseURL(configured:)`, never as typed.
+    public static let defaultBaseURL = VoiceEndpoints.defaultBaseURL
     public let baseURL: URL
     public let transport: HTTPTransport
     public let auth: AuthProviding
@@ -230,7 +232,10 @@ public struct VoiceAPIClient: Sendable {
 
     /// PROVIDER_ID_PATTERN: `^[a-z0-9_-]{2,32}$`.
     public static func isProviderID(_ p: String) -> Bool {
-        (2...32).contains(p.count) && p.allSatisfy { ("a"..."z").contains($0) || ("0"..."9").contains($0) || $0 == "_" || $0 == "-" }
+        let scalars = p.unicodeScalars
+        return (2...32).contains(scalars.count) && scalars.allSatisfy {
+            ($0.value >= 0x61 && $0.value <= 0x7A) || ($0.value >= 0x30 && $0.value <= 0x39) || $0 == "_" || $0 == "-"
+        }
     }
 
     static func checkID(_ id: String) throws -> String {

@@ -41,7 +41,7 @@ final class VoiceAPIClientTests: XCTestCase {
         let c = client(t)
         let f = try await c.finalize(id)
         XCTAssertFalse(f.audioAccepted)
-        XCTAssertEqual(FinalizeResponse.accepted, ["transcribing", "transcript_ready", "summarizing", "ready"])
+        XCTAssertEqual(FinalizeResponse.accepted, ["transcribing", "transcript_ready", "summarizing", "ready", "summary_failed"])
         _ = try await c.cancel(id)
         let d = try await c.delete(id)
         XCTAssertTrue(d.deleted)
@@ -117,6 +117,11 @@ final class VoiceAPIClientTests: XCTestCase {
         _ = try await c.saveByokKey(provider: "deepgram", apiKey: "fictional-provider-key-0001")
         let revoked = try await c.revokeByokKey(provider: "deepgram")
         XCTAssertTrue(revoked.revoked)
+        // PROVIDER_ID_PATTERN is ASCII: a letter with a combining accent or a fullwidth digit is not.
+        XCTAssertTrue(VoiceAPIClient.isProviderID("open_ai-2"))
+        for bad in ["a\u{301}b", "ab\u{FF11}", "x", String(repeating: "a", count: 33), "Deepgram"] {
+            XCTAssertFalse(VoiceAPIClient.isProviderID(bad), bad)
+        }
         XCTAssertEqual(t.requests.map { "\($0.httpMethod!) \($0.url!.path) \(body($0))" }, [
             "GET /v1/settings ", #"PATCH /v1/settings {"mcp_transcripts_enabled":false}"#, "GET /v1/byok-keys ",
             #"PUT /v1/byok-keys/deepgram {"api_key":"fictional-provider-key-0001"}"#, "DELETE /v1/byok-keys/deepgram ",

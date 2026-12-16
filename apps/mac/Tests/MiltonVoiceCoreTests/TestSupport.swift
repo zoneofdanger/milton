@@ -66,6 +66,16 @@ final class FakeVoiceBackend: HTTPTransport, @unchecked Sendable {
     var disconnectOnChunkPut: Int?
     var disconnectAfterBytes = 3 * 1024 * 1024 + 1000
     var createError: (Int, String)?
+    /// Hands out session URLs on this prefix instead of Cloud Storage's.
+    var uploadURLPrefix = FakeVoiceBackend.storagePrefix
+    /// Finalize answers for this id instead of the one asked.
+    var finalizeAnswersFor: String?
+    /// The next chunk PUTs answer this status (e.g. 499) instead of storing anything.
+    var chunkStatuses: [Int] = []
+    /// Every chunk PUT answers 308 with no progress.
+    var stallChunks = false
+
+    static let storagePrefix = "https://storage.googleapis.com/upload/storage/v1/b/milton-voice-test/o?uploadType=resumable"
 
     private func note(_ s: String) { log.append(s) }
 
@@ -74,7 +84,7 @@ final class FakeVoiceBackend: HTTPTransport, @unchecked Sendable {
         requestCount += 1
         let url = request.url!
         let method = request.httpMethod ?? "GET"
-        if url.host == "storage.test" { return try storage(request, url, method) }
+        if url.host == "storage.googleapis.com" { return try storage(request, url, method) }
         guard request.value(forHTTPHeaderField: "Authorization")?.hasPrefix("Bearer ") == true else {
             return (json(["error": "invalid_token", "message": "Sign in to Milton again."]), http(url, 401))
         }
@@ -90,7 +100,7 @@ final class FakeVoiceBackend: HTTPTransport, @unchecked Sendable {
                 let role = t["role"] as! String, bytes = (t["bytes"] as! NSNumber).int64Value
                 let sid = "\(id)-\(role)"
                 if sessions[sid] == nil { sessions[sid] = Session(object: "staging/\(id)/\(role).flac", total: bytes, crc32c: t["crc32c"] as? String) }
-                out.append(["role": role, "upload_url": "https://storage.test/upload?upload_id=\(sid)", "bytes": bytes])
+                out.append(["role": role, "upload_url": "\(uploadURLPrefix)&upload_id=\(sid)", "bytes": bytes])
             }
             note("create \(id) -> 201")
             return (json(["recording_id": id, "upload_sessions": out, "remaining_seconds": 3600]), http(url, 201))
@@ -115,7 +125,7 @@ final class FakeVoiceBackend: HTTPTransport, @unchecked Sendable {
             }
             guard case .status(let status) = finalizeMode else { fatalError() }
             note("finalize -> 200 \(status)")
-            return (json(["recording_id": id, "status": status, "remaining_seconds": 3000]), http(url, 200))
+            return (json(["recording_id": finalizeAnswersFor ?? id, "status": status, "remaining_seconds": 3000]), http(url, 200))
         }
         return (json(["error": "not_found", "message": "Not found."]), http(url, 404))
     }
@@ -143,6 +153,15 @@ final class FakeVoiceBackend: HTTPTransport, @unchecked Sendable {
             return s.finished ? (objectJSON(s), http(url, 200)) : (Data(), http(url, 308, have))
         }
         chunkPuts += 1
+        if !chunkStatuses.isEmpty {
+            let status = chunkStatuses.removeFirst()
+            note("PUT -> \(status)")
+            return (Data(), http(url, status))
+        }
+        if stallChunks {
+            note("PUT -> 308 stalled")
+            return (Data(), http(url, 308, have))
+        }
         guard let first = cr?.first, let last = cr?.last, last - first + 1 == Int64(body.count), first <= Int64(s.data.count) else {
             return (Data(), http(url, 400))
         }
@@ -198,4 +217,13 @@ func makeSealedRecording(_ j: RecoveryJournal, seconds: Double, mode: CaptureMod
     }
     try s.sealAll(reason: "user_stop")
     return s
+}
+
+/// A connection key in Milton's exact format (`mk_<22>_<43>`), fictional.
+let fictionalConnectionKey = "mk_fictionalReadWrite0001_fictionalSecretValueForTestsOnly00000000001"
+
+/// An unsigned compact JWS carrying `claims`, as the auth service's access tokens look.
+func fakeJWT(_ claims: [String: Any]) -> String {
+    func b64(_ d: Data) -> String { PKCE.base64url(d) }
+    return "\(b64(Data(#"{"alg":"none"}"#.utf8))).\(b64(json(claims))).sig"
 }

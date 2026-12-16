@@ -362,8 +362,8 @@ public final class RecoveryJournal: @unchecked Sendable {
         directory.appendingPathComponent("recordings/\(id)", isDirectory: true)
     }
 
-    /// `accountKey` is the account signed in when recording started; nil (signed out) lets
-    /// the next account that uploads claim it.
+    /// `accountKey` is the account signed in when recording started; nil (signed out) keeps
+    /// it on this Mac until the person adds it to an account.
     public func insertRecording(id: String, captureMode: CaptureMode, recordedAt: Date, startHostSeconds: Double,
                                 title: String? = nil, space: String? = nil, retention: AudioRetention? = nil,
                                 accountKey: String? = nil) throws {
@@ -411,9 +411,14 @@ public final class RecoveryJournal: @unchecked Sendable {
         }
     }
 
-    /// Gives recordings made while signed out to `accountKey`.
-    public func claimUnowned(accountKey: String) throws {
-        try run("UPDATE recordings SET account_key=? WHERE account_key IS NULL", [.text(accountKey)])
+    /// Gives recordings made while signed out to `accountKey`: all of them, or only `id`. Only
+    /// on the person's say-so (the app asks once per sign-in, and each held row offers it).
+    public func claimUnowned(accountKey: String, only id: String? = nil) throws {
+        if let id {
+            try run("UPDATE recordings SET account_key=? WHERE account_key IS NULL AND id=?", [.text(accountKey), .text(id)])
+        } else {
+            try run("UPDATE recordings SET account_key=? WHERE account_key IS NULL", [.text(accountKey)])
+        }
     }
 
     /// Set just before `POST …/finalize`: from then on a missing server copy may have been

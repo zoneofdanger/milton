@@ -32,9 +32,9 @@ struct LibraryWindowView: View {
     var body: some View {
         NavigationSplitView {
             List(selection: $selection) {
-                if !model.attention.isEmpty || !model.otherAccount.isEmpty {
+                if !model.attention.isEmpty || !model.unowned.isEmpty || !model.otherAccount.isEmpty {
                     Section("On this Mac") {
-                        ForEach(model.attention, id: \.id) { HeldRecordingRow(model: model, recording: $0) }
+                        ForEach(model.attention + model.unowned, id: \.id) { HeldRecordingRow(model: model, recording: $0) }
                         ForEach(model.otherAccount, id: \.id) { HeldRecordingRow(model: model, recording: $0, otherAccount: true) }
                     }
                 }

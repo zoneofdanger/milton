@@ -111,7 +111,7 @@ final class CrashRecoveryTests: TempDirTestCase {
     /// and nothing uploads it until the person chooses Upload anyway.
     func testDamagedRecordingIsHeldWithItsFilesUntouched() async throws {
         let j = try RecoveryJournal(directory: tmp)
-        let s = try RecordingSession(journal: j, captureMode: .micOnly, segmentSeconds: 1)
+        let s = try RecordingSession(journal: j, captureMode: .micOnly, segmentSeconds: 1, accountKey: "key:a")
         try s.append(track: "mic", samples: TestSignal.block(track: "mic", from: 0, count: 24_000))
         try s.checkpoint() // one sealed segment, one open at 8,000 durable frames
         let segs = try j.segments(s.id)

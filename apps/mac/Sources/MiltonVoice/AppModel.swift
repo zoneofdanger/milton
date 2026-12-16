@@ -57,6 +57,11 @@ final class AppModel {
     var attention: [RecoveryJournal.Recording] = []
     /// Recordings that belong to another account: kept, never uploaded here.
     var otherAccount: [RecoveryJournal.Recording] = []
+    /// Recordings made while signed out: kept on this Mac until the person adds them to an
+    /// account (asked once per sign-in, `askToAddUnowned`) or discards them.
+    var unowned: [RecoveryJournal.Recording] = []
+    /// The once-per-sign-in question: add the recordings made while signed out to this account?
+    var askToAddUnowned = false
     var settings: VoiceSettings?
     var transcriptsFolder: URL {
         didSet { UserDefaults.standard.set(transcriptsFolder.path, forKey: "transcriptsFolder"); rebuildSync() }
@@ -128,11 +133,10 @@ final class AppModel {
         library = (try? journal.library()) ?? []
         let needing = (try? journal.recordings(in: RecordingState.needingPerson)) ?? []
         let pending = (try? journal.recordings(in: RecordingState.pendingUpload)) ?? []
-        let mine = { (r: RecoveryJournal.Recording) in
-            self.accountKey == nil || r.accountKey == nil || r.accountKey == self.accountKey
-        }
-        attention = needing.filter(mine)
-        otherAccount = accountKey == nil ? [] : (needing + pending).filter { !mine($0) }
+        unowned = (needing + pending).filter { $0.accountKey == nil }
+        attention = needing.filter { $0.accountKey != nil && (accountKey == nil || $0.accountKey == accountKey) }
+        otherAccount = accountKey == nil ? [] : (needing + pending).filter { $0.accountKey != nil && $0.accountKey != accountKey }
+        askToAddUnowned = accountKey != nil && !unowned.isEmpty && (try? journal.meta(Self.unownedAskedKey)) != accountKey
         micPermission = CapturePermissions.microphone
     }
 
@@ -159,12 +163,10 @@ final class AppModel {
             var created: RecordingSession?
             do {
                 _ = try CrashRecovery.recoverAll(journal)
-                let s = try RecordingSession(journal: journal, captureMode: captureMode, accountKey: signedIn == nil ? nil : accountKey)
+                // Unowned when no account is confirmed: it waits for the person to add it.
+                let s = try RecordingSession(journal: journal, captureMode: captureMode, accountKey: accountKey)
                 created = s
-                let id = s.id
-                let engine = CaptureEngine(session: s) { [weak self] event in
-                    Task { @MainActor in self?.handle(event, recording: id) }
-                }
+                let engine = CaptureEngine(session: s, onEvent: eventSink(for: s.id))
                 session = s // before start, so its first events are this recording's
                 try engine.start()
                 capture = engine
@@ -186,6 +188,11 @@ final class AppModel {
                 }
             }
         }
+    }
+
+    /// Delivers one capture's events to `handle`, tagged with its recording.
+    private func eventSink(for id: String) -> @Sendable (CaptureEngine.Event) -> Void {
+        { [weak self] event in Task { @MainActor in self?.handle(event, recording: id) } }
     }
 
     func stop(reason: String, trimAt: Double? = nil) {
@@ -314,6 +321,23 @@ final class AppModel {
         }
     }
 
+    /// The journal note that this sign-in's account was asked about unowned recordings.
+    private static let unownedAskedKey = "unowned_asked_account"
+
+    /// The person's answer to the once-per-sign-in question, or "Add to this account" on one
+    /// row (`only`). Only a confirmed account that can write (`AccountVerification`) can take
+    /// them; a "no" leaves them unowned, and the question is not asked again until the next
+    /// sign-in.
+    func answerUnowned(add: Bool, only id: String? = nil) {
+        guard let journal, let accountKey else { lastError = "Sign in to add recordings to your account."; return }
+        do {
+            if add { try journal.claimUnowned(accountKey: accountKey, only: id) }
+            if id == nil { try journal.setMeta(Self.unownedAskedKey, accountKey) }
+        } catch { lastError = "Could not add the recordings: \(Self.describe(error))" }
+        refreshLocal()
+        if add { Task { await recoverAndUpload() } }
+    }
+
     /// Shows a held recording's audio files in Finder.
     func revealAudio(_ localID: String) {
         guard let journal else { return }
@@ -385,6 +409,7 @@ final class AppModel {
 
     /// After a sign-in: Milton confirms the account before anything uploads to it.
     private func completeSignIn() async {
+        try? journal?.setMeta(Self.unownedAskedKey, "") // a new sign-in asks again
         await recoverAndUpload()
     }
 
@@ -433,6 +458,7 @@ final class AppModel {
             accountKey = nil
             settings = nil
             if let journal {
+                try? journal.setMeta(Self.unownedAskedKey, "")
                 _ = try? journal.activateSyncRoot(transcriptsFolder.standardizedFileURL.path)
                 sync = TranscriptSyncEngine(journal: journal, api: api, root: transcriptsFolder, activateRootOnStart: false)
             }

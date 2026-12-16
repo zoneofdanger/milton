@@ -42,7 +42,11 @@ signed for distribution yet; the voice API it calls has been live since 2026-12-
   Upload again when deleted on Milton), Reveal Audio and Discard, which asks first because
   the audio is the only copy and then deletes the recording's whole folder (segments,
   FLACs and anything an interrupted step left). Another account's recordings are listed,
-  never uploaded.
+  never uploaded. One made while signed out offers Add to this account instead of Retry.
+- After each sign-in, once Milton has confirmed the account, the menu asks once whether to
+  add the recordings made on this Mac while signed out to that account; Not now leaves
+  them unowned and on this Mac (each still offers Add to this account), and the question
+  returns only at the next sign-in.
 - While recording, a dark frosted pill (a 268 × 42 non-activating panel on every Space,
   never taking focus, remembering where it was dragged) shows a pulsing stamp-red light,
   the elapsed time, mic and system levels, the capture mode and Stop; during the silence
@@ -166,8 +170,9 @@ signed for distribution yet; the voice API it calls has been live since 2026-12-
   missing server copy (a 404 from finalize, or a deletion from sync) may have been
   accepted and deleted elsewhere: the audio is kept as deleted on Milton for the person
   to upload again or discard, never re-uploaded on its own.
-- Recordings belong to the account signed in when they were made (one made signed out is
-  claimed by the next account that uploads). Only the signed-in account's recordings
+- Recordings belong to the account confirmed when they were made; one made signed out (or
+  before Milton confirmed the sign-in) uploads only after the person adds it to an
+  account. Only the signed-in account's recordings
   upload, and every in-flight register, chunk upload, finalize and sync call verifies the
   active credential still belongs to that account; switching accounts mid-flight stops
   immediately without uploading or finalizing under the new account or overwriting the

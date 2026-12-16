@@ -225,9 +225,10 @@ final class FakeVoiceBackend: HTTPTransport, @unchecked Sendable {
     }
 }
 
-/// Records a sealed recording of the test signal: `seconds` of each track.
+/// Records a sealed recording of the test signal: `seconds` of each track, made by the tests'
+/// default account (`StaticAuth`'s "key:a"); nil makes it while signed out.
 func makeSealedRecording(_ j: RecoveryJournal, seconds: Double, mode: CaptureMode = .micOnly, segmentSeconds: Double = 30,
-                         accountKey: String? = nil) throws -> RecordingSession {
+                         accountKey: String? = "key:a") throws -> RecordingSession {
     let s = try RecordingSession(journal: j, captureMode: mode, segmentSeconds: segmentSeconds, accountKey: accountKey)
     var i: Int64 = 0
     let total = Int64(seconds * PCM.sampleRate)

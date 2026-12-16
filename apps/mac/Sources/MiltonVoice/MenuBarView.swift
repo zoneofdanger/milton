@@ -48,7 +48,21 @@ struct MenuBarView: View {
                     Text("\(q.remainingSeconds / 60) min left").font(Theme.mono(11)).foregroundStyle(Theme.muted)
                 }
             }
-            ForEach(model.attention, id: \.id) { r in
+            if model.askToAddUnowned {
+                VStack(alignment: .leading, spacing: 4) {
+                    Text("\(model.unowned.count) recording(s) were made on this Mac while signed out. Add them to this account to upload them?")
+                        .font(.caption)
+                    HStack {
+                        Button("Add to this account") { model.answerUnowned(add: true) }
+                            .font(.caption.weight(.semibold)).foregroundStyle(Theme.stampRed)
+                        Button("Not now") { model.answerUnowned(add: false) }.font(.caption)
+                    }
+                }
+                .padding(8)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .background(Theme.sheetBar)
+            }
+            ForEach(model.attention + model.unowned, id: \.id) { r in
                 HeldRecordingRow(model: model, recording: r)
             }
             if !model.otherAccount.isEmpty {

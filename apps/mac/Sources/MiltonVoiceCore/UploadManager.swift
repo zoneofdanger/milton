@@ -60,12 +60,11 @@ public actor UploadManager {
     }
 
     /// Every recording of `accountKey` that still owes an upload and is not backing off,
-    /// oldest first. Recordings made while signed out are claimed by this account first;
-    /// another account's recordings are never touched. Paused and held ones wait for Retry.
+    /// oldest first. Recordings made while signed out wait until the person adds them to an
+    /// account, and another account's are never touched. Paused and held ones wait for Retry.
     @discardableResult
     public func processPending(accountKey: String) async -> [String: Outcome] {
         guard await api.isActiveAccount(accountKey) else { return [:] }
-        try? journal.claimUnowned(accountKey: accountKey)
         var out: [String: Outcome] = [:]
         let pending = (try? journal.recordings(in: RecordingState.pendingUpload, accountKey: accountKey, dueBy: now())) ?? []
         for r in pending {
@@ -80,9 +79,9 @@ public actor UploadManager {
     public func retry(_ id: String, accountKey: String) async -> Outcome {
         guard await api.isActiveAccount(accountKey) else { return .preserved("account changed") }
         guard let rec = try? journal.recording(id) else { return .preserved("unknown recording") }
-        guard rec.accountKey == nil || rec.accountKey == accountKey else { return .preserved("belongs to another account") }
+        guard rec.accountKey != nil else { return .preserved("recorded while signed out") }
+        guard rec.accountKey == accountKey else { return .preserved("belongs to another account") }
         do {
-            if rec.accountKey == nil { try journal.claimUnowned(accountKey: accountKey) }
             switch rec.state {
             case .quotaPaused:
                 do { return try await finalize(rec, accountKey: accountKey) } catch VoiceError.accountChanged {

@@ -213,7 +213,8 @@ final class UploadTests: TempDirTestCase {
     }
 
     /// Each account uploads only its own recordings: another account's pending audio stays
-    /// on this Mac untouched, and switching accounts starts the library and sync over.
+    /// on this Mac untouched, one made while signed out uploads only once the person adds it,
+    /// and switching accounts starts the library and sync over.
     func testRecordingsUploadOnlyToTheAccountThatMadeThem() async throws {
         let j = try RecoveryJournal(directory: tmp)
         let backend = FakeVoiceBackend()
@@ -230,7 +231,15 @@ final class UploadTests: TempDirTestCase {
         XCTAssertEqual(try j.library(), [])
         XCTAssertNil(try j.manifest(a.id))
         let managerB = makeManager(j, backend, accountKey: "key:b")
-        let b = try makeSealedRecording(j, seconds: 1) // made while signed out: claimed by B
+        // Made while signed out: it waits until the person adds it to B.
+        let b = try makeSealedRecording(j, seconds: 1, accountKey: nil)
+        let waiting = await managerB.processPending(accountKey: "key:b")
+        XCTAssertEqual(waiting, [:])
+        let notYours = await managerB.retry(b.id, accountKey: "key:b")
+        XCTAssertEqual(notYours, .preserved("recorded while signed out"))
+        XCTAssertNil(try j.recording(b.id)?.accountKey)
+        XCTAssertEqual(backend.requestCount, 0)
+        try j.claimUnowned(accountKey: "key:b", only: b.id)
         let out = await managerB.processPending(accountKey: "key:b")
         XCTAssertEqual(out, [b.id: .finalizedAndDeleted(status: "transcribing")])
         XCTAssertEqual(backend.created.map { $0["recording_id"] as? String }, [b.id], "A's audio never reached B")
@@ -360,8 +369,7 @@ final class UploadTests: TempDirTestCase {
         let spy = SwitchOnChunk(inner: backend, auth: auth, keyB: keyB)
         let api = VoiceAPIClient(baseURL: URL(string: "https://voice.meetmilton.com")!, transport: spy, auth: auth)
         let manager = UploadManager(journal: j, api: api, storage: spy, pause: { _ in })
-        let s = try makeSealedRecording(j, seconds: 1)
-        try j.claimUnowned(accountKey: accountA)
+        let s = try makeSealedRecording(j, seconds: 1, accountKey: accountA)
 
         let outcome = await manager.process(s.id, expectedAccountKey: accountA)
         XCTAssertEqual(outcome, .preserved("account changed"))
@@ -408,8 +416,7 @@ final class UploadTests: TempDirTestCase {
         let backend = FakeVoiceBackend()
         let api = VoiceAPIClient(baseURL: URL(string: "https://voice.meetmilton.com")!, transport: backend, auth: auth)
         let manager = UploadManager(journal: j, api: api, storage: backend, pause: { _ in })
-        let s = try makeSealedRecording(j, seconds: 1)
-        try j.claimUnowned(accountKey: accountA)
+        let s = try makeSealedRecording(j, seconds: 1, accountKey: accountA)
         try Packager.encode(j, s.id)
         try j.setState(s.id, .uploaded)
 
@@ -435,7 +442,6 @@ final class UploadTests: TempDirTestCase {
                                api: VoiceAPIClient(baseURL: URL(string: "https://voice.meetmilton.com")!, transport: b1, auth: StaticAuth()),
                                storage: b1, pause: { _ in }, now: { t0 })
         let s1 = try makeSealedRecording(j1, seconds: 1)
-        try j1.claimUnowned(accountKey: "key:a")
         let o1 = await m1.process(s1.id, expectedAccountKey: "key:a")
         XCTAssertEqual(o1, .preserved("reupload"))
         let r1 = try XCTUnwrap(j1.recording(s1.id))
@@ -452,7 +458,6 @@ final class UploadTests: TempDirTestCase {
                                api: VoiceAPIClient(baseURL: URL(string: "https://voice.meetmilton.com")!, transport: b2, auth: StaticAuth()),
                                storage: b2, pause: { _ in }, now: { t0 })
         let s2 = try makeSealedRecording(j2, seconds: 1)
-        try j2.claimUnowned(accountKey: "key:a")
         let o2 = await m2.process(s2.id, expectedAccountKey: "key:a")
         XCTAssertEqual(o2, .preserved("reupload"))
         let r2 = try XCTUnwrap(j2.recording(s2.id))
@@ -467,7 +472,6 @@ final class UploadTests: TempDirTestCase {
                                api: VoiceAPIClient(baseURL: URL(string: "https://voice.meetmilton.com")!, transport: b3, auth: StaticAuth()),
                                storage: b3, pause: { _ in }, now: { t0 })
         let s3 = try makeSealedRecording(j3, seconds: 1)
-        try j3.claimUnowned(accountKey: "key:a")
         let o3 = await m3.process(s3.id, expectedAccountKey: "key:a")
         XCTAssertEqual(o3, .preserved("reupload"))
         let r3 = try XCTUnwrap(j3.recording(s3.id))
@@ -482,7 +486,6 @@ final class UploadTests: TempDirTestCase {
                                api: VoiceAPIClient(baseURL: URL(string: "https://voice.meetmilton.com")!, transport: b4, auth: StaticAuth()),
                                storage: b4, pause: { _ in }, now: { t0 })
         let s4 = try makeSealedRecording(j4, seconds: 1)
-        try j4.claimUnowned(accountKey: "key:a")
         let o4 = await m4.process(s4.id, expectedAccountKey: "key:a")
         XCTAssertEqual(o4, .preserved("upload_incomplete"))
         let r4 = try XCTUnwrap(j4.recording(s4.id))

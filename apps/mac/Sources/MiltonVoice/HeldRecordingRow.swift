@@ -3,12 +3,15 @@ import SwiftUI
 
 /// One recording held on this Mac for the person (paused over quota, upload stopped, damaged
 /// by a crash, or deleted on Milton), with what it waits for and what they can do: Retry (or
-/// Upload anyway / Upload again), Reveal Audio, and Discard after a confirmation.
+/// Upload anyway / Upload again), Reveal Audio, and Discard after a confirmation. A recording
+/// made while signed out offers "Add to this account" instead of Retry.
 struct HeldRecordingRow: View {
     @Bindable var model: AppModel
     let recording: RecoveryJournal.Recording
     /// Another account's recording: shown, never uploaded here.
     var otherAccount = false
+    /// Made while signed out: it uploads only once the person adds it to an account.
+    var unowned: Bool { recording.accountKey == nil }
     @State private var confirmDiscard = false
 
     var body: some View {
@@ -19,10 +22,16 @@ struct HeldRecordingRow: View {
                 Text(ISO8601.date(recording.recordedAt)?.formatted(date: .abbreviated, time: .shortened) ?? "")
                     .font(Theme.mono(10)).foregroundStyle(Theme.muted)
             }
-            Text(otherAccount ? "Recorded under another Milton account: sign in to it to upload." : AppModel.status(recording))
-                .font(.caption).foregroundStyle(otherAccount ? Theme.muted : Theme.stampRed).lineLimit(3)
+            Text(otherAccount ? "Recorded under another Milton account: sign in to it to upload."
+                : unowned ? "Recorded while signed out: add it to your account to upload it." : AppModel.status(recording))
+                .font(.caption).foregroundStyle(otherAccount || unowned ? Theme.muted : Theme.stampRed).lineLimit(3)
             HStack(spacing: 10) {
-                if !otherAccount { Button(AppModel.retryLabel(recording)) { model.retry(recording.id) } }
+                if unowned {
+                    Button("Add to this account") { model.answerUnowned(add: true, only: recording.id) }
+                        .disabled(model.accountKey == nil)
+                } else if !otherAccount {
+                    Button(AppModel.retryLabel(recording)) { model.retry(recording.id) }
+                }
                 Button("Reveal Audio") { model.revealAudio(recording.id) }
                 Spacer()
                 Button("Discard…", role: .destructive) { confirmDiscard = true }

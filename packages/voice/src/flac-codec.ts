@@ -246,14 +246,28 @@ export function decodeFlac(bytes: Uint8Array): Int16Array {
 }
 
 const BLOCK = 4096;
+/** Bytes of a frame number coded as UTF-8 (at most 4 here: a 4-hour track
+ * has 56,250 frames of 4,096 samples). */
+const frameNumberBytes = (f: number) =>
+  f < 0x80 ? 1 : f < 0x800 ? 2 : f < 0x10000 ? 3 : 4;
 
 /** A FLAC file holding `pcm` uncompressed (verbatim subframes), 16 kHz mono
- * 16-bit, for sending one window of a long track to a provider. */
+ * 16-bit, for sending one window of a long track to a provider. The buffer is
+ * sized exactly, so it is returned as allocated: a 25-minute window is about
+ * 48 MB, and a trimming copy would hold two of them at once. */
 export function encodeFlacVerbatim(pcm: Int16Array): Uint8Array {
   if (pcm.length === 0) throw new FlacError("no_samples");
   const frames = Math.ceil(pcm.length / BLOCK);
-  // Header (at most 2 + 2 + 6 + 2 + 1), subframe header, samples, CRC-16.
-  const out = new Uint8Array(42 + frames * (14 + 1 + 2 + BLOCK * 2));
+  // The 42-byte marker and STREAMINFO, then per frame: sync, block size and
+  // rate, channels and depth (4 bytes), the frame number, an explicit size
+  // for the short last frame (2), CRC-8 (1), the subframe header (1), the
+  // samples, CRC-16 (2).
+  let size = 42;
+  for (let f = 0; f < frames; f++) {
+    const n = Math.min(BLOCK, pcm.length - f * BLOCK);
+    size += 4 + frameNumberBytes(f) + (n === BLOCK ? 0 : 2) + 2 + n * 2 + 2;
+  }
+  const out = new Uint8Array(size);
   out.set([0x66, 0x4c, 0x61, 0x43, 0x80, 0, 0, 34], 0);
   const minBlock = Math.max(16, Math.min(BLOCK, pcm.length));
   const info = new Uint8Array(34);
@@ -304,5 +318,6 @@ export function encodeFlacVerbatim(pcm: Int16Array): Uint8Array {
     out[at++] = c >> 8;
     out[at++] = c & 0xff;
   }
-  return out.slice(0, at);
+  if (at !== out.length) throw new Error("verbatim FLAC size mismatch");
+  return out;
 }

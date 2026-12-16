@@ -376,7 +376,8 @@ and a stand-in for Cloud KMS, so they make no network or paid call.
   more than 4 hours of samples is refused before any buffer is allocated, and a frame
   past STREAMINFO's count or bytes after the last frame are refused, never cut),
   for the worker's energy gate, windows and bleed tagging, and writes a window of a long
-  track as an uncompressed (verbatim) FLAC for the provider. Its test decodes a file
+  track as an uncompressed (verbatim) FLAC for the provider, into a buffer sized exactly
+  so it is never copied (a 25-minute window is about 48 MB). Its test decodes a file
   another encoder (ffmpeg) made, to the samples that encoder decodes.
 - `stt/provider`: the `TranscriptionProvider` interface (one track in, timed diarized
   utterances and billed audio seconds out) and a registry of providers by id, so a

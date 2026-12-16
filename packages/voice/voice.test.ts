@@ -928,7 +928,7 @@ describe("Markdown and search chunks", () => {
       speakers,
       segments,
       summary: {
-        tldr: "Agreed on the plan.",
+        tldr: "Agreed on the plan at https://plan.example, www.plan.example or sam@plan.example.",
         markdown:
           "## Decisions\n- Ship it ![](https://track.example/p.png) [docs](https://x.example) <img src=x> <https://y.example> www.z.example sam@z.example \\[kept]",
       },
@@ -948,12 +948,13 @@ describe("Markdown and search chunks", () => {
         "",
         '# Q3 "launch" review',
         "",
-        "> Agreed on the plan.",
+        // No bare URL, www host or email links: a word joiner sits inside.
+        "> Agreed on the plan at https:\u2060//plan.example, www\u2060.plan.example or sam\u2060@plan.example.",
         "",
         "## Summary",
         "",
         // Speech cannot make the summary link, load or run anything.
-        "## Decisions\n- Ship it !\\[\\](https\\://track.example/p.png) \\[docs\\](https\\://x.example) \\<img src=x> \\<https\\://y.example> www\\.z.example sam\\@z.example \\[kept\\]",
+        "## Decisions\n- Ship it !\\[\\](https:\u2060//track.example/p.png) \\[docs\\](https:\u2060//x.example) \\<img src=x> \\<https:\u2060//y.example> www\u2060.z.example sam\u2060@z.example \\[kept\\]",
         "",
         "## Transcript",
         "",
@@ -964,7 +965,7 @@ describe("Markdown and search chunks", () => {
       ].join("\n"),
     );
     // Inert twice is inert once: a summary stored inert renders the same.
-    const inert = inertMarkdown("[a](http://b) \\[c] <d>");
+    const inert = inertMarkdown("[a](http://b) \\[c] <d> e@f.example www.g");
     expect(inertMarkdown(inert)).toBe(inert);
     expect(yamlString("a\u2029b")).toBe('"a\\u2029b"');
     expect(escapeInline("# heading | cell `x`")).toBe(

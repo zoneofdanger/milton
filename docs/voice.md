@@ -576,14 +576,22 @@ fetches, so they make no network or paid call.
   quotes). The transcript is sent as fenced data the model is told not to follow, and
   every field is checked against the 0019 bounds and cleared of NUL and lone surrogates
   before it is kept. The Markdown summary is made inert before it is kept (`inertMarkdown`):
-  headings, lists, emphasis and code stay, but every `[`, `]`, `<`, `@`, the `:` of
-  `://` and the `.` of `www.` not already escaped gets a backslash, so speech can make no
-  link, image, autolink or raw HTML in a file another app opens. A blocked or truncated
+  headings, lists, emphasis and code stay, but every `[`, `]` and `<` not already
+  escaped gets a backslash, and a word joiner (U+2060, invisible) goes inside each
+  `://`, between a word-initial `www` and its `.` and before each `@` (`unlinkable`), so
+  speech can make no link, image, autolink or raw HTML in a file another app opens. A
+  backslash alone does not stop a bare URL, `www.` host or email: renderers that find
+  them after parsing (remark-gfm's kind) see the escaped character again; checked on
+  2026-12-16 with `satteri` 0.11.7, the GitHub-flavored renderer the site's Astro
+  already installs, which links all three through a backslash and none through a joiner. A blocked or truncated
   reply is refused; a malformed or empty one is retried.
 - `markdown`: the file a recording syncs to, `YYYY/MM/YYYY-MM-DD-HHmm-<id>.md` in the
   person's time zone, where `<id>` is the first 8 characters of the recording id, so a
   retitled recording keeps its file: YAML frontmatter, the title, the TL;DR and
   summary (made inert again, which changes nothing in one stored inert and covers any
   stored before; `GET /v1/recordings/{id}` does the same), then one
-  `[HH:MM:SS] **Name:** text` line per turn, escaped as plain text. It also packs transcript lines and summary paragraphs into the bounded
+  `[HH:MM:SS] **Name:** text` line per turn. The title, TL;DR, names and turns are
+  escaped as plain text (`escapeInline`), with no bare link either (`unlinkable`, as
+  above): the title and TL;DR come from a model reading the call, and a caller can
+  dictate an address. It also packs transcript lines and summary paragraphs into the bounded
   `voice_chunks` rows, cleared of NUL and lone surrogates after every cut.

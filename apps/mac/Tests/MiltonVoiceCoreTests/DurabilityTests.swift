@@ -15,13 +15,15 @@ final class JournalTests: TempDirTestCase {
     }
 
     /// A version 2 journal (one cursor, manifest and library) opens migrated in place: its
-    /// sync state becomes its active account's and folder's, and its recordings are untouched.
+    /// sync state becomes its active account's and folder's, and its recordings are kept. One
+    /// a connection key owned (`key:`) becomes unowned, for the person to add to an account.
     /// No table holds a credential.
     func testAVersion2JournalMigratesInPlace() throws {
-        let s: RecordingSession
+        let s: RecordingSession, ofOAuth: RecordingSession
         do {
             let j = try RecoveryJournal(directory: tmp)
-            s = try makeSealedRecording(j, seconds: 1)
+            s = try makeSealedRecording(j, seconds: 1, accountKey: "key:0f3a")
+            ofOAuth = try makeSealedRecording(j, seconds: 1, accountKey: "oauth:7c1e")
             // Back to the shape version 2 wrote.
             try j.exec("""
               DROP TABLE sync_cursors; DROP TABLE sync_files; DROP TABLE sync_failures; DROP TABLE library_items;
@@ -44,6 +46,8 @@ final class JournalTests: TempDirTestCase {
         XCTAssertEqual(try j.manifest("r1", in: .init(account: "key:a", root: "/Users/x/Transcripts"))?.syncSeq, 42)
         XCTAssertEqual(try j.library().map(\.title), ["Vendor sync"])
         XCTAssertEqual(try j.recording(s.id)?.state, .sealed)
+        XCTAssertNil(try j.recording(s.id)?.accountKey, "a key's recording waits for the person")
+        XCTAssertEqual(try j.recording(ofOAuth.id)?.accountKey, "oauth:7c1e", "moved only when that sign-in is confirmed")
         XCTAssertEqual(try j.segments(s.id).count, 1)
         XCTAssertNil(try j.meta("last_sync_seq"))
         let all = try j.query("SELECT sql FROM sqlite_master WHERE type='table'").compactMap { $0.first?.text }.joined()

@@ -131,8 +131,9 @@ signed for distribution yet; the voice API it calls has been live since 2026-12-
   their confirmed offsets, each FLAC's size, SHA-256 and CRC32C, and per account and
   transcripts folder the sync cursor, manifest and failed items. It holds no token or key.
   A journal an earlier version wrote is migrated in place when it opens (version 2's one
-  cursor and manifest become its active account's and folder's); recordings are never
-  dropped.
+  cursor and manifest become its active account's and folder's, and a recording an earlier
+  build tagged as made under a pasted connection key, `key:`, becomes one made while
+  signed out, since no key can sign in now); recordings are never dropped.
 - On sleep (`NSWorkspace.willSleepNotification`) the inputs stop first, the capture queue
   gets at most 25 ms to drain what it holds, the converters' tails are written and the
   open segments sealed locally, with no network call. At launch and on wake, crash

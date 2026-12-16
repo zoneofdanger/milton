@@ -82,7 +82,8 @@ public final class InstanceLock: @unchecked Sendable {
 public final class RecoveryJournal: @unchecked Sendable {
     /// 3: transcript sync state (cursor, manifest, failures) is kept per account and
     /// transcripts folder, and the library cache per account (version 2 kept one of each).
-    public static let schemaVersion = 3
+    /// 4: no recording is owned by a connection key (`key:`), which can no longer sign in.
+    public static let schemaVersion = 4
     public let directory: URL
     public let url: URL
     private var db: OpaquePointer?
@@ -120,7 +121,7 @@ public final class RecoveryJournal: @unchecked Sendable {
     }
 
     /// Brings a journal an earlier version wrote up to `schemaVersion` in place; a new one is
-    /// stamped with it. Recordings are never touched.
+    /// stamped with it. No recording or file is ever dropped.
     private func migrate() throws {
         try transaction {
             guard let found = try meta("schema_version").flatMap({ Int($0) }) else {
@@ -147,6 +148,13 @@ public final class RecoveryJournal: @unchecked Sendable {
                 try run("DROP TABLE library")
                 // Per-item retry counts start over; the cursor already held before those items.
                 try run("DELETE FROM meta WHERE key IN ('last_sync_seq', 'sync_failures')")
+            }
+            if found < 4 {
+                // An earlier build tagged recordings made under a pasted connection key with
+                // `key:` and a hash of its public id. Keys can no longer sign in, so no account
+                // could ever upload them: they become recordings made while signed out, which
+                // the person is asked to add to the account that signs in, or keeps or discards.
+                try run("UPDATE recordings SET account_key=NULL WHERE account_key LIKE 'key:%'")
             }
             try setMeta("schema_version", String(Self.schemaVersion))
         }

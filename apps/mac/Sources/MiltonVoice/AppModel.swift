@@ -516,6 +516,14 @@ final class AppModel {
         }
     }
 
+    /// Retry on a recording Milton holds as failed or paused (this Mac no longer has its
+    /// audio): the outcome in plain words, then a sync so the library shows the new status.
+    func retryOnServer(_ id: String) async -> String {
+        let outcome = await api.retryRecording(id)
+        await syncNow()
+        return outcome.message
+    }
+
     func resummarize(_ id: String) async {
         do { _ = try await api.resummarize(id) } catch { lastError = Self.describe(error) }
     }

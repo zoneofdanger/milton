@@ -116,6 +116,24 @@ final class VoiceAPIClientTests: XCTestCase {
         ])
     }
 
+    /// Retry on a recording the server holds posts with no body, and each outcome the
+    /// contract names is told apart (the error code read flat or nested).
+    func testServerRetryOutcomes() async throws {
+        let t = ScriptedTransport([
+            (200, [:], json(["status": "transcribing"])),
+            (200, [:], json(["status": "quota_paused"])),
+            (409, [:], json(["error": "not_retryable", "message": "Not now."])),
+            (409, [:], json(["error": ["code": "audio_gone"]])),
+            (429, [:], json(["error": "retry_limit", "message": "Too many."])),
+            (500, [:], json(["error": "server_unavailable", "message": "Try again shortly."])),
+        ])
+        let c = client(t)
+        var outcomes: [ServerRetryOutcome] = []
+        for _ in 0..<6 { outcomes.append(await c.retryRecording(id)) }
+        XCTAssertEqual(outcomes, [.transcribing, .stillQuotaPaused, .notRetryable, .audioGone, .retryLimit, .failed("Try again shortly.")])
+        XCTAssertEqual(Set(t.requests.map { "\($0.httpMethod!) \($0.url!.path) \(body($0))" }), ["POST /v1/recordings/\(id)/retry "])
+    }
+
     func testErrorBodiesCarryCodeTrackReasonAndRetryAfter() async throws {
         let t = ScriptedTransport([
             (422, [:], json(["error": "invalid_flac", "message": "The upload is not 16 kHz mono 16-bit FLAC.", "track": "system", "reason": "no_streaminfo"])),

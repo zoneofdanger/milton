@@ -142,6 +142,34 @@ public struct ResummarizeResponse: Decodable, Sendable, Equatable {
     public var status: String
 }
 
+/// What the person's Retry on a recording the server holds came to (`POST …/retry`).
+public enum ServerRetryOutcome: Sendable, Equatable {
+    /// Transcription started again.
+    case transcribing
+    /// Still over this period's hours: it waits, audio kept.
+    case stillQuotaPaused
+    /// 409 `not_retryable`: its status no longer allows a retry.
+    case notRetryable
+    /// 409 `audio_gone`: Milton no longer holds its audio.
+    case audioGone
+    /// 429 `retry_limit`: retried too many times.
+    case retryLimit
+    /// Anything else (offline, signed out, a server error), in words.
+    case failed(String)
+
+    /// The outcome in plain words for the person.
+    public var message: String {
+        switch self {
+        case .transcribing: "Transcribing again."
+        case .stillQuotaPaused: "Still over this period's hours. It will wait, with its audio kept, until there are hours left."
+        case .notRetryable: "This recording can't be retried now: it is no longer failed or paused."
+        case .audioGone: "Milton no longer has this recording's audio, so it can't be transcribed again."
+        case .retryLimit: "This recording has been retried too many times. Try again later."
+        case .failed(let why): "Retry failed: \(why)"
+        }
+    }
+}
+
 public struct Quota: Decodable, Sendable, Equatable {
     public var allowedSeconds: Int
     public var usedSeconds: Int
@@ -265,7 +293,10 @@ public struct VoiceAPIClient: Sendable {
 
     static func error(_ resp: HTTPURLResponse, _ data: Data) -> VoiceAPIError {
         let o = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any]
-        return VoiceAPIError(status: resp.statusCode, code: o?["error"] as? String ?? "http_\(resp.statusCode)",
+        // The voice API sends `{"error": "<code>", "message": …}`; a code nested as
+        // `{"error": {"code": …}}` (how the retry contract writes its examples) reads the same.
+        let code = o?["error"] as? String ?? (o?["error"] as? [String: Any])?["code"] as? String
+        return VoiceAPIError(status: resp.statusCode, code: code ?? "http_\(resp.statusCode)",
                              message: o?["message"] as? String ?? "HTTP \(resp.statusCode)",
                              track: o?["track"] as? String, reason: o?["reason"] as? String,
                              retryAfter: resp.value(forHTTPHeaderField: "Retry-After").flatMap { Int($0) })
@@ -302,6 +333,26 @@ public struct VoiceAPIClient: Sendable {
     public func renameSpeaker(recording id: String, speaker: String, _ change: SpeakerRename) async throws -> RenameResponse {
         try await call("PATCH", "v1/recordings/\(try Self.checkID(id))/speakers/\(try Self.checkID(speaker))",
                        body: try Self.encoder.encode(change))
+    }
+
+    /// The person's Retry on a recording the server holds as `failed` or `quota_paused`.
+    public func retryRecording(_ id: String) async -> ServerRetryOutcome {
+        struct Status: Decodable { var status: String }
+        do {
+            let s: Status = try await call("POST", "v1/recordings/\(try Self.checkID(id))/retry")
+            return s.status == "quota_paused" ? .stillQuotaPaused : .transcribing
+        } catch let e as VoiceAPIError {
+            switch (e.status, e.code) {
+            case (409, "not_retryable"): return .notRetryable
+            case (409, "audio_gone"): return .audioGone
+            case (429, "retry_limit"): return .retryLimit
+            default: return .failed(e.message)
+            }
+        } catch let e as VoiceError {
+            return .failed(e.description)
+        } catch {
+            return .failed(error.localizedDescription)
+        }
     }
 
     public func resummarize(_ id: String) async throws -> ResummarizeResponse {

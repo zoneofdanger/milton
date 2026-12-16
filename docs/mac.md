@@ -56,7 +56,11 @@ signed for distribution yet; the voice API it calls has been live since 2026-12-
   journal, so they cover all of them. It shows one recording:
   TL;DR, summary, speakers with rename and Accept for a suggested name (with the quoted
   evidence), the verbatim `[HH:MM:SS]` transcript without mic bleed, Copy Markdown, Reveal
-  in Finder, Re-summarize, Retry and Delete (confirmed). The summary's inline Markdown is
+  in Finder, Re-summarize, Retry and Delete (confirmed). Retry acts on the audio this Mac
+  still holds when it holds it; otherwise, for a recording Milton reports as `failed` or
+  `quota_paused`, it calls `POST /v1/recordings/:id/retry` and says what came of it:
+  transcribing again, still over this period's hours, no longer retryable, audio no longer
+  on Milton, or retried too many times. The summary's inline Markdown is
   rendered with every link removed, so model or transcript text never becomes a clickable
   URL.
 - Settings: sign in with Milton or paste a Read and write connection key, sign out; the
@@ -285,5 +289,7 @@ Checked only by hand or not at all, because tests cannot reach the hardware or s
   JWTs carrying `iss` and `sub`) and the real Keychain;
 - the app against the live voice API (`voice.meetmilton.com`, the `voiceAPIBaseURL`
   default) and its real Cloud Storage session URLs: a script has uploaded through them,
-  the app has not;
+  the app has not. Its account check (`account_id` and `can_write` in `GET /v1/settings`)
+  and Retry on Milton's copy (`POST /v1/recordings/:id/retry`) are built to the agreed
+  contract and tested only against fixtures;
 - notarization, Developer ID signing and the app's look on screen.

@@ -93,6 +93,8 @@ struct RecordingDetailView: View {
     @State private var names: [String: String] = [:]
     @State private var confirmDelete = false
     @State private var loading = true
+    /// What the last Retry on Milton's copy came to.
+    @State private var retryNote: String?
 
     var held: RecoveryJournal.Recording? { model.attention.first { $0.serverID == id } }
 
@@ -109,6 +111,7 @@ struct RecordingDetailView: View {
                     }
                     .font(Theme.mono(11)).foregroundStyle(Theme.muted)
                     actions(d)
+                    if let note = retryNote { Text(note).font(.caption).foregroundStyle(Theme.muted) }
                     if let tldr = d.summary?.tldr {
                         section("TL;DR") { Text(tldr) }
                     }
@@ -145,7 +148,11 @@ struct RecordingDetailView: View {
             Button("Reveal in Finder") { model.revealInFinder(id) }.disabled(model.fileURL(id) == nil)
             Button("Re-summarize") { Task { await model.resummarize(id); await load() } }
                 .disabled(!(d.status == "ready" || d.status == "summary_failed"))
-            if let h = held { Button(AppModel.retryLabel(h)) { model.retry(h.id) } }
+            if let h = held {
+                Button(AppModel.retryLabel(h)) { model.retry(h.id) }
+            } else if d.status == "failed" || d.status == "quota_paused" {
+                Button("Retry") { Task { retryNote = await model.retryOnServer(id); await load() } }
+            }
             Spacer()
             Button("Delete…", role: .destructive) { confirmDelete = true }
         }

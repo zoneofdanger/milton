@@ -113,6 +113,9 @@ public final class ProcessTapCapture: @unchecked Sendable {
     public private(set) var aggregateID = AudioObjectID(kAudioObjectUnknown)
     private var procID: AudioDeviceIOProcID?
     public private(set) var format: AVAudioFormat
+    /// The output device the aggregate is built on (its clock): the default system output
+    /// when the tap was made.
+    public let outputUID: String
     private let queue = DispatchQueue(label: "com.meetmilton.voice.tap-io", qos: .userInteractive)
     public var onBuffer: (@Sendable (AVAudioPCMBuffer, UInt64) -> Void)?
 
@@ -131,6 +134,7 @@ public final class ProcessTapCapture: @unchecked Sendable {
         desc.muteBehavior = muteWhenTapped ? .mutedWhenTapped : .unmuted
         var tap = AudioObjectID(kAudioObjectUnknown)
         var aggID = AudioObjectID(kAudioObjectUnknown)
+        var boundUID = ""
         func cleanUp() {
             if aggID != kAudioObjectUnknown { AudioHardwareDestroyAggregateDevice(aggID) }
             if tap != kAudioObjectUnknown { AudioHardwareDestroyProcessTap(tap) }
@@ -139,6 +143,7 @@ public final class ProcessTapCapture: @unchecked Sendable {
             try CA.check(AudioHardwareCreateProcessTap(desc, &tap), "AudioHardwareCreateProcessTap")
             let outputID = try CA.defaultDevice(kAudioHardwarePropertyDefaultSystemOutputDevice)
             guard let outputUID = CA.string(outputID, kAudioDevicePropertyDeviceUID) else { throw VoiceError.audio("no output device UID") }
+            boundUID = outputUID
         let agg: [String: Any] = [
             kAudioAggregateDeviceNameKey: "Milton Voice \(name)",
             kAudioAggregateDeviceUIDKey: UUID().uuidString,
@@ -159,6 +164,7 @@ public final class ProcessTapCapture: @unchecked Sendable {
         }
         tapID = tap
         aggregateID = aggID
+        outputUID = boundUID
     }
 
     public func start() throws {
@@ -201,7 +207,8 @@ public final class RouteChangeMonitor: @unchecked Sendable {
 
     public init(engine: AVAudioEngine?, handler: @escaping Handler) {
         for (sel, kind) in [(kAudioHardwarePropertyDefaultInputDevice, "default_input_changed"),
-                            (kAudioHardwarePropertyDefaultOutputDevice, "default_output_changed")] {
+                            (kAudioHardwarePropertyDefaultOutputDevice, "default_output_changed"),
+                            (kAudioHardwarePropertyDefaultSystemOutputDevice, "default_system_output_changed")] {
             var addr = CA.address(sel)
             let block: AudioObjectPropertyListenerBlock = { _, _ in
                 let id = (try? CA.defaultDevice(sel)) ?? 0
@@ -352,9 +359,9 @@ public final class CaptureEngine: @unchecked Sendable {
         let s = session
         routeMonitor = RouteChangeMonitor(engine: engine) { [weak self] kind, detail, host in
             try? s.addRouteChange(hostTime: host, kind: kind, detail: detail)
-            self?.onEvent(.routeChange(kind))
-            guard let self, kind == "engine_configuration_change" else { return }
-            self.lifecycle.async { self.rebuildMicLocked() }
+            guard let self else { return }
+            self.onEvent(.routeChange(kind))
+            self.lifecycle.async { self.respondLocked(to: kind) }
         }
         let input = engine.inputNode
         try input.setVoiceProcessingEnabled(false) // voice processing explicitly off
@@ -454,6 +461,58 @@ public final class CaptureEngine: @unchecked Sendable {
         }
         probeTap?.stop()
         probeTap = nil
+    }
+
+    /// What a route change asks of capture.
+    enum RouteResponse: Equatable { case none, rebuildMic, rebuildSystem }
+
+    /// An engine configuration change rebuilds the mic. A default-output change rebuilds the
+    /// system tap when it records system audio and the output its aggregate device is built
+    /// on is no longer the default system output (headphones plugged in or removed), since
+    /// the aggregate stays bound to the device it was made with.
+    static func response(to kind: String, capturesSystem: Bool, tapOutputUID: String?, currentOutputUID: String?) -> RouteResponse {
+        switch kind {
+        case "engine_configuration_change": return .rebuildMic
+        case "default_output_changed", "default_system_output_changed":
+            guard capturesSystem, let tapOutputUID, currentOutputUID != tapOutputUID else { return .none }
+            return .rebuildSystem
+        default: return .none
+        }
+    }
+
+    private func respondLocked(to kind: String) {
+        let current = (try? CA.defaultDevice(kAudioHardwarePropertyDefaultSystemOutputDevice))
+            .flatMap { CA.string($0, kAudioDevicePropertyDeviceUID) }
+        switch Self.response(to: kind, capturesSystem: systemTap != nil, tapOutputUID: systemTap?.outputUID, currentOutputUID: current) {
+        case .none: break
+        case .rebuildMic: rebuildMicLocked()
+        case .rebuildSystem: rebuildSystemLocked()
+        }
+    }
+
+    /// The default output changed under the system tap: the old tap and its aggregate go
+    /// (AudioDeviceStop returns once its IOProc has finished), the old converter's tail is
+    /// written, and a tap on the new output with a converter for its format comes in, its
+    /// first buffer anchoring the new clock. If that fails, capture fails visibly.
+    private func rebuildSystemLocked() {
+        guard !stopped, !session.sealed, failure.withLock({ $0 }) == nil, let old = systemTap else { return }
+        old.stop()
+        systemTap = nil
+        do {
+            let me = CA.processObject(for: getpid())
+            let tap = try ProcessTapCapture(mode: .globalExcluding(me.map { [$0] } ?? []), name: "system")
+            let sc = try TrackConverter(inputFormat: tap.format)
+            work.sync {
+                drainConverter("system")
+                sysConverter = sc
+                systemAnchors.anchorNext()
+            }
+            tap.onBuffer = { [weak self] buf, host in self?.enqueue(track: "system", buf, hostTime: host) }
+            try tap.start()
+            systemTap = tap
+        } catch {
+            failCapture("system audio: rebuilding after an output change failed: \(error)")
+        }
     }
 
     /// `AVAudioEngineConfigurationChange` (a new input device or format): the route change is

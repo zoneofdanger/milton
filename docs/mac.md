@@ -79,6 +79,12 @@ signed for distribution yet; the voice API it calls has been live since 2026-12-
 - An engine configuration change (a new input device or format) is journaled, the old tap
   and converter are replaced by ones for the new format (the old tail written), the next
   buffer anchors the new clock, and the engine restarts.
+- The system tap's aggregate device stays bound to the output it was made on, so when the
+  default output changes (headphones plugged in or removed) and the default system output
+  is no longer that device, the change is journaled the same way and the system tap is
+  rebuilt: the old tap stops, its converter's tail is written, a tap on the new output
+  with a converter for its format comes in, and its first buffer anchors the new clock. A
+  rebuild that fails is a capture failure.
 - System-audio permission fails silently (the tap delivers zeros), so a private, muted
   tap of the app's own process listens for the first 3 seconds (at most 5) while the app
   plays a quiet tone. The tap starts before the tone and the tone stops first, so the tone
@@ -242,8 +248,9 @@ and `Support/MiltonVoice.entitlements` (audio input). No key is in the repositor
 Checked only by hand or not at all, because tests cannot reach the hardware or services:
 
 - live capture on real devices: the process tap, the permission probe (that the tone is
-  never heard) and its prompts, AirPods and Bluetooth route changes mid-call and the
-  engine restart after a configuration change, and drift on real clocks;
+  never heard) and its prompts, AirPods and Bluetooth route changes mid-call, the engine
+  restart after a configuration change, the system tap rebuild after an output change
+  (only the decision to rebuild is tested), and drift on real clocks;
 - the sleep seal's timing on a real sleep with live devices, and resuming after real
   sleep and network loss;
 - the sign-in against the live auth service (dynamic registration of a loopback redirect,

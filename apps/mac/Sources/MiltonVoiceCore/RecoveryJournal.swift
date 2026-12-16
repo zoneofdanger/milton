@@ -289,6 +289,9 @@ public final class RecoveryJournal: @unchecked Sendable {
         }
     }
 
+    /// The transcripts folder the cursor and manifest currently belong to.
+    public func syncRoot() throws -> String? { try meta("sync_root") }
+
     /// Ties the cursor and manifest to the transcripts folder: a new folder starts the sync
     /// over so every transcript is written into it. Returns true when it changed.
     @discardableResult
@@ -306,6 +309,17 @@ public final class RecoveryJournal: @unchecked Sendable {
         try setLastSyncSeq(0)
         try run("DELETE FROM sync_manifest")
         try run("DELETE FROM meta WHERE key='sync_failures'")
+    }
+
+    /// Runs `body` inside a transaction only while `active_account_key` and `sync_root` still
+    /// match what the sync pass started with, returning false if the account or folder changed.
+    @discardableResult
+    public func ifSyncContext(account: String?, root: String, _ body: () throws -> Void) throws -> Bool {
+        try transaction {
+            guard try activeAccountKey() == account && syncRoot() == root else { return false }
+            try body()
+            return true
+        }
     }
 
     // MARK: Recordings
@@ -461,15 +475,16 @@ public final class RecoveryJournal: @unchecked Sendable {
     /// upload session that expired) a new server id, and starts its upload again from the
     /// FLAC on disk. Its local audio is never touched. Returns the new id.
     @discardableResult
-    public func reassignForReupload(_ id: String) throws -> String {
+    public func reassignForReupload(_ id: String, resetBackoff: Bool = true) throws -> String {
         let newID = UUID().uuidString.lowercased()
         try transaction {
+            let backoffClause = resetBackoff ? "attempts=0, next_attempt_at=NULL," : ""
             try run("""
               UPDATE recordings SET previous_server_ids = previous_server_ids || server_id || ' ', server_id=?,
                 state = CASE WHEN state IN ('uploading','uploaded','quota_paused','deleted_on_server') THEN 'encoded'
                              WHEN state='needs_attention' AND resume_state IN ('uploading','uploaded') THEN 'encoded'
                              WHEN state='needs_attention' THEN COALESCE(resume_state, 'sealed') ELSE state END,
-                finalize_attempted=0, attempts=0, next_attempt_at=NULL, resume_state=NULL,
+                finalize_attempted=0, \(backoffClause) resume_state=NULL,
                 server_status=NULL, last_error=NULL, updated_at=? WHERE id=?
               """, [.text(newID), .real(Date().timeIntervalSince1970), .text(id)])
             try run("UPDATE uploads SET upload_url=NULL, confirmed_offset=0, state='pending' WHERE recording_id=? AND state<>'deleted'", [.text(id)])

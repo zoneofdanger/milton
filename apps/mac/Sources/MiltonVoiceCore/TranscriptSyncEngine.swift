@@ -1,6 +1,7 @@
 import CryptoKit
 import Darwin
 import Foundation
+import os
 
 /// Pulls `GET /v1/sync` and keeps `~/Transcripts` in step without ever losing the person's
 /// own edits:
@@ -43,6 +44,7 @@ public actor TranscriptSyncEngine {
     private let timeZone: TimeZone
     private let now: @Sendable () -> Date
     private var running: Task<Report, Error>?
+    private let invalidated = OSAllocatedUnfairLock(initialState: false)
     /// Tests only: runs just before the last check of an update in place.
     private var beforeReplace: (@Sendable (URL) -> Void)?
 
@@ -73,35 +75,96 @@ public actor TranscriptSyncEngine {
         return "\(y)/\(m)/\(y)-\(m)-\(d)-\(hm)-\(recordingID.prefix(8).lowercased()).md"
     }
 
+    /// Marks this engine obsolete synchronously (used on folder change or account switch) so
+    /// an in-flight pass cannot touch the journal or disk even before cancellation runs.
+    nonisolated public func invalidate() {
+        invalidated.withLock { $0 = true }
+    }
+
+    private nonisolated var isInvalidated: Bool {
+        invalidated.withLock { $0 }
+    }
+
+    /// Cancels an in-flight sync pass (used on account switch or folder change).
+    public func cancel() {
+        running?.cancel()
+        running = nil
+    }
+
     /// Pages through every change since the saved cursor. The saved cursor advances only past
     /// items fully applied (or given up on); applying an item twice changes nothing. A call
     /// made while a sync runs joins it.
     @discardableResult
     public func syncNow(pageSize: Int = 50) async throws -> Report {
-        if let running { return try await running.value }
+        if let running, !running.isCancelled { return try await running.value }
         let task = Task { try await self.run(pageSize: pageSize) }
         running = task
-        defer { running = nil }
+        defer { if running == task { running = nil } }
         return try await task.value
+    }
+
+    static let systemicErrnos: Set<Int32> = [EACCES, EPERM, EROFS, ENOSPC, EDQUOT, EIO, ENXIO, ENODEV]
+
+    private func isSystemicStorageError(_ error: Error) -> Bool {
+        if case VoiceError.sqlite = error { return true }
+        if !FileManager.default.isWritableFile(atPath: root.path) { return true }
+        if let e = error as? POSIXError, Self.systemicErrnos.contains(e.code.rawValue) { return true }
+        if let e = error as? CocoaError,
+           [.fileWriteNoPermission, .fileWriteVolumeReadOnly, .fileWriteOutOfSpace].contains(e.code) {
+            return true
+        }
+        return false
     }
 
     private func run(pageSize: Int) async throws -> Report {
         guard let api else { throw VoiceError.auth("not signed in") }
-        try journal.activateSyncRoot(root.standardizedFileURL.path)
+        guard !isInvalidated, !Task.isCancelled else { return Report() }
+        let syncRoot = root.standardizedFileURL.path
+        // Verify the transcripts folder is writable before touching the cursor or fetching.
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        guard FileManager.default.isWritableFile(atPath: root.path) else {
+            throw VoiceError.io("Transcripts folder is not writable")
+        }
+        guard !isInvalidated, !Task.isCancelled else { return Report() }
+        try journal.activateSyncRoot(syncRoot)
+        let activeAccount = try journal.activeAccountKey()
+        let context = (account: activeAccount, root: syncRoot)
+        func stillValid() throws -> Bool {
+            guard !isInvalidated, !Task.isCancelled else { return false }
+            return try journal.activeAccountKey() == activeAccount && journal.syncRoot() == syncRoot
+        }
         var report = Report()
         var cursor = try journal.lastSyncSeq()
         var failures = try loadFailures()
         while true {
-            let page = try await api.sync(afterSeq: cursor, limit: pageSize)
+            guard try stillValid() else { return report }
+            let page: SyncPage
+            do {
+                page = try await api.sync(afterSeq: cursor, limit: pageSize, accountKey: activeAccount)
+            } catch VoiceError.accountChanged {
+                return report
+            }
+            guard try stillValid() else { return report }
             report.pages += 1
             // Held back to just before the first item that failed and may still succeed.
             var hold: Int64?
+            var systemic: Error?
             for item in page.items {
+                guard try stillValid() else { return report }
                 let key = "\(item.id)@\(item.syncSeq)"
                 do {
-                    try apply(item, into: &report)
+                    try apply(item, into: &report, context: context)
                     failures[key] = nil
+                } catch VoiceError.accountChanged {
+                    return report
                 } catch {
+                    if isSystemicStorageError(error) {
+                        // Never skip transcripts because the folder is unwritable or unmounted.
+                        report.failed.append(item.id)
+                        hold = min(hold ?? .max, item.syncSeq - 1)
+                        systemic = error
+                        break
+                    }
                     let n = (failures[key] ?? 0) + 1
                     if n >= Self.maxItemAttempts {
                         failures[key] = nil
@@ -113,14 +176,22 @@ public actor TranscriptSyncEngine {
                     }
                 }
             }
-            let saved = try journal.lastSyncSeq()
-            let target = min(page.nextSeq, hold ?? .max)
-            if target > saved { try journal.setLastSyncSeq(target) }
-            if hold != nil { try saveFailures(failures) }
+            guard try stillValid() else { return report }
+            let committed = try journal.ifSyncContext(account: activeAccount, root: syncRoot) {
+                let saved = try journal.lastSyncSeq()
+                let target = min(page.nextSeq, hold ?? .max)
+                if target > saved { try journal.setLastSyncSeq(target) }
+                if hold != nil { try saveFailures(failures) }
+            }
+            guard committed else { return report }
+            if let systemic { throw systemic }
             if page.nextSeq > cursor { cursor = page.nextSeq } else { break }
             if !page.hasMore || page.items.isEmpty || hold != nil { break }
         }
-        try saveFailures(failures)
+        guard try stillValid() else { return report }
+        try journal.ifSyncContext(account: activeAccount, root: syncRoot) {
+            try saveFailures(failures)
+        }
         return report
     }
 
@@ -136,27 +207,36 @@ public actor TranscriptSyncEngine {
     /// Applies one change (public so tests and recovery can drive it without the network).
     public func apply(_ item: SyncItem) throws -> Report {
         var r = Report()
-        try apply(item, into: &r)
+        try apply(item, into: &r, context: nil)
         return r
     }
 
-    private func apply(_ item: SyncItem, into report: inout Report) throws {
+    private func apply(_ item: SyncItem, into report: inout Report,
+                       context: (account: String?, root: String)?) throws {
         // The id names a file path and a journal row: only a lowercase UUID is accepted.
         guard VoiceAPIClient.isRecordingID(item.id) else { report.skipped.append(item.id); return }
         // Never go back: an item no newer than what was applied for this recording is stale.
         if let m = try journal.manifest(item.id), item.syncSeq <= m.syncSeq { report.unchanged += 1; return }
-        if item.syncSeq > (try journal.librarySyncSeq(item.id) ?? 0) {
-            try journal.upsertLibrary(.init(id: item.id, syncSeq: item.syncSeq, status: item.deleted ? "deleted" : item.status,
-                                            title: item.title, recordedAt: item.recordedAt, durationMs: item.durationMs, deleted: item.deleted))
+        let row = RecoveryJournal.LibraryRow(id: item.id, syncSeq: item.syncSeq, status: item.deleted ? "deleted" : item.status,
+                                             title: item.title, recordedAt: item.recordedAt, durationMs: item.durationMs, deleted: item.deleted)
+        if let context {
+            guard !isInvalidated, !Task.isCancelled else { throw VoiceError.accountChanged }
+            let ok = try journal.ifSyncContext(account: context.account, root: context.root) {
+                if item.syncSeq > (try journal.librarySyncSeq(item.id) ?? 0) { try journal.upsertLibrary(row) }
+            }
+            guard ok else { throw VoiceError.accountChanged }
+        } else if item.syncSeq > (try journal.librarySyncSeq(item.id) ?? 0) {
+            try journal.upsertLibrary(row)
         }
-        if item.deleted { return try tombstone(item, into: &report) }
+        if item.deleted { return try tombstone(item, into: &report, context: context) }
         guard let markdown = item.markdown else { return }
-        try write(markdown, item, into: &report)
+        try write(markdown, item, into: &report, context: context)
     }
 
     // MARK: Writes
 
-    private func write(_ markdown: String, _ item: SyncItem, into report: inout Report) throws {
+    private func write(_ markdown: String, _ item: SyncItem, into report: inout Report,
+                       context: (account: String?, root: String)?) throws {
         let existing = try journal.manifest(item.id)
         let rel = existing?.relativePath ?? Self.relativePath(recordedAt: item.recordedAt.flatMap(ISO8601.date) ?? now(),
                                                              recordingID: item.id, timeZone: timeZone)
@@ -199,7 +279,14 @@ public actor TranscriptSyncEngine {
                 report.conflicts.append(Self.relative(conflict, to: root))
             }
         }
-        try journal.upsertManifest(manifest)
+        if let context {
+            let ok = try journal.ifSyncContext(account: context.account, root: context.root) {
+                try journal.upsertManifest(manifest)
+            }
+            guard ok else { throw VoiceError.accountChanged }
+        } else {
+            try journal.upsertManifest(manifest)
+        }
     }
 
     /// Writes the server's version beside the person's file, unless a conflict file beside it
@@ -228,6 +315,11 @@ public actor TranscriptSyncEngine {
         throw VoiceError.io("no free conflict file name")
     }
 
+    private static func ioOrPOSIX(_ label: String, code: Int32) -> Error {
+        if systemicErrnos.contains(code), let p = POSIXErrorCode(rawValue: code) { return POSIXError(p) }
+        return VoiceError.io("\(label): \(String(cString: strerror(code)))")
+    }
+
     /// Writes `data` beside `url` and renames it into place. `exclusive` refuses to replace an
     /// existing file (throws `.io("exists")`); otherwise the file is replaced only if its
     /// SHA-256 is still `expectedSHA256` just before the rename.
@@ -236,25 +328,28 @@ public actor TranscriptSyncEngine {
         let dir = url.deletingLastPathComponent()
         let tmp = dir.appendingPathComponent(".\(url.lastPathComponent).milton-\(UUID().uuidString.prefix(8)).tmp")
         let fd = open(tmp.path, O_CREAT | O_EXCL | O_WRONLY | O_CLOEXEC, 0o644)
-        guard fd >= 0 else { throw VoiceError.io("temp file: \(String(cString: strerror(errno)))") }
+        guard fd >= 0 else { throw ioOrPOSIX("temp file", code: errno) }
         var ok = false
         defer { if !ok { unlink(tmp.path) } }
+        var writeErrno: Int32 = 0
         let written: Bool = data.withUnsafeBytes { raw in
             guard let base = raw.baseAddress else { return true }
-            return (try? Durable.writeFully(fd, base, raw.count)) != nil
+            do { try Durable.writeFully(fd, base, raw.count); return true } catch { writeErrno = errno; return false }
         }
-        let synced = fcntl(fd, F_FULLFSYNC) == 0 || fsync(fd) == 0
+        let synced = written && (fcntl(fd, F_FULLFSYNC) == 0 || fsync(fd) == 0)
+        if !synced && writeErrno == 0 { writeErrno = errno }
         close(fd)
-        guard written, synced else { throw VoiceError.io("temp write failed") }
+        guard written, synced else { throw ioOrPOSIX("temp write failed", code: writeErrno) }
         if exclusive {
             if renamex_np(tmp.path, url.path, UInt32(RENAME_EXCL)) != 0 {
-                if errno == EEXIST { throw VoiceError.io("exists") }
-                throw VoiceError.io("rename: \(String(cString: strerror(errno)))")
+                let code = errno
+                if code == EEXIST { throw VoiceError.io("exists") }
+                throw ioOrPOSIX("rename", code: code)
             }
         } else {
             beforeCheck?(url)
             if let expectedSHA256, try FileDigest.sha256Hex(url) != expectedSHA256 { throw VoiceError.io("changed during sync") }
-            guard rename(tmp.path, url.path) == 0 else { throw VoiceError.io("rename: \(String(cString: strerror(errno)))") }
+            guard rename(tmp.path, url.path) == 0 else { throw ioOrPOSIX("rename", code: errno) }
         }
         ok = true
     }
@@ -266,7 +361,8 @@ public actor TranscriptSyncEngine {
 
     // MARK: Tombstones
 
-    private func tombstone(_ item: SyncItem, into report: inout Report) throws {
+    private func tombstone(_ item: SyncItem, into report: inout Report,
+                           context: (account: String?, root: String)?) throws {
         // Audio the server never accepted is the only copy: never delete it. Upload it again
         // only if finalize was never asked; otherwise the person may have deleted it
         // elsewhere, so it waits for them as deleted_on_server.
@@ -295,7 +391,14 @@ public actor TranscriptSyncEngine {
             }
         }
         m.tombstoned = true
-        try journal.upsertManifest(m)
+        if let context {
+            let ok = try journal.ifSyncContext(account: context.account, root: context.root) {
+                try journal.upsertManifest(m)
+            }
+            guard ok else { throw VoiceError.accountChanged }
+        } else {
+            try journal.upsertManifest(m)
+        }
     }
 
     private func moveToTrash(_ url: URL) throws -> URL {
@@ -305,7 +408,8 @@ public actor TranscriptSyncEngine {
         for n in 1...10_000 {
             let dest = trash.appendingPathComponent(n == 1 ? url.lastPathComponent : "\(stem)-\(n).md")
             if renamex_np(url.path, dest.path, UInt32(RENAME_EXCL)) == 0 { return dest }
-            guard errno == EEXIST else { throw VoiceError.io("trash: \(String(cString: strerror(errno)))") }
+            let code = errno
+            guard code == EEXIST else { throw Self.ioOrPOSIX("trash", code: code) }
         }
         throw VoiceError.io("no free trash name")
     }

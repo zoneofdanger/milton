@@ -88,6 +88,11 @@ final class AppModel {
 
     private func rebuildSync() {
         guard let journal else { return }
+        if let previous = sync {
+            previous.invalidate()
+            Task { await previous.cancel() }
+        }
+        _ = try? journal.activateSyncRoot(transcriptsFolder.standardizedFileURL.path)
         sync = TranscriptSyncEngine(journal: journal, api: api, root: transcriptsFolder)
     }
 
@@ -117,9 +122,11 @@ final class AppModel {
         library = (try? journal.library()) ?? []
         let needing = (try? journal.recordings(in: RecordingState.needingPerson)) ?? []
         let pending = (try? journal.recordings(in: RecordingState.pendingUpload)) ?? []
-        let mine = { (r: RecoveryJournal.Recording) in r.accountKey == nil || r.accountKey == self.accountKey }
+        let mine = { (r: RecoveryJournal.Recording) in
+            self.accountKey == nil || r.accountKey == nil || r.accountKey == self.accountKey
+        }
         attention = needing.filter(mine)
-        otherAccount = (needing + pending).filter { !mine($0) }
+        otherAccount = accountKey == nil ? [] : (needing + pending).filter { !mine($0) }
         micPermission = CapturePermissions.microphone
     }
 
@@ -253,7 +260,13 @@ final class AppModel {
         guard signedIn != nil, let sync else { return }
         do {
             let r = try await sync.syncNow()
-            if !r.conflicts.isEmpty { lastError = "Kept your edits; Milton's update saved beside them (\(r.conflicts.count))." }
+            if !r.conflicts.isEmpty {
+                lastError = "Kept your edits; Milton's update saved beside them (\(r.conflicts.count))."
+            } else if !r.skipped.isEmpty {
+                lastError = "Skipped \(r.skipped.count) transcript(s) that could not be saved."
+            } else if !r.failed.isEmpty {
+                lastError = "Could not save \(r.failed.count) transcript(s); will retry."
+            }
         } catch { lastError = "Sync failed: \(Self.describe(error))" }
         await refreshAuthState()
         refreshLocal()
@@ -350,7 +363,10 @@ final class AppModel {
             } catch {
                 lastError = "Signed in, but Milton Voice could not be reached yet: \(Self.describe(error))"
             }
+            sync?.invalidate()
+            await sync?.cancel()
             if try journal?.activateAccount(key) == true { library = [] }
+            if let journal { sync = TranscriptSyncEngine(journal: journal, api: api, root: transcriptsFolder) }
             accountKey = key
             signedIn = c.summary
             await recoverAndUpload()
@@ -365,12 +381,15 @@ final class AppModel {
     }
 
     func signOut() {
+        sync?.invalidate()
         Task {
+            await sync?.cancel()
             try? await auth.signOut()
             signedIn = nil
             accountKey = nil
             settings = nil
             byokKeys = []
+            if let journal { sync = TranscriptSyncEngine(journal: journal, api: api, root: transcriptsFolder) }
             refreshLocal()
         }
     }

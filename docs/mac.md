@@ -144,15 +144,18 @@ signed for distribution yet, and the voice API it calls is not deployed.
   as needing attention for Retry; `200 quota_paused` waits for Retry.
 - An expired session (404, 410 or 499), a taken id, or a recording the server reaped before
   finalize was ever asked starts the upload again under a new recording id from the FLAC
-  on disk. Once finalize has been asked, a missing server copy (a 404 from finalize, or a
-  deletion from sync) may have been accepted and deleted elsewhere: the audio is kept as
-  deleted on Milton for the person to upload again or discard, never re-uploaded on its
-  own.
+  on disk, backing off exponentially if it fails again. Once finalize has been asked, a
+  missing server copy (a 404 from finalize, or a deletion from sync) may have been
+  accepted and deleted elsewhere: the audio is kept as deleted on Milton for the person
+  to upload again or discard, never re-uploaded on its own.
 - Recordings belong to the account signed in when they were made (one made signed out is
   claimed by the next account that uploads). Only the signed-in account's recordings
-  upload; another account's stay on this Mac untouched until that account signs in again,
-  so a recording is never uploaded to another account. A connection key and a browser
-  sign-in, or two keys, count as different accounts.
+  upload, and every in-flight register, chunk upload, finalize and sync call verifies the
+  active credential still belongs to that account; switching accounts mid-flight stops
+  immediately without uploading or finalizing under the new account or overwriting the
+  new account's sync cursor. Another account's recordings stay on this Mac untouched
+  until that account signs in again. A connection key and a browser sign-in, or two keys,
+  count as different accounts.
 
 ## Sign-in
 

@@ -257,12 +257,19 @@ public struct VoiceAPIClient: Sendable {
         return r
     }
 
+    public func isActiveAccount(_ key: String) async -> Bool {
+        await auth.activeAccountKey() == key
+    }
+
     /// One call: sends, retries once after a 401 with a refreshed token, decodes the answer or
-    /// throws `VoiceAPIError`.
-    func call<T: Decodable>(_ method: String, _ path: String, query: [URLQueryItem] = [], body: Data? = nil) async throws -> T {
-        var bearer = try await auth.bearer()
+    /// throws `VoiceAPIError`. When `accountKey` is given, the bearer is verified to belong to
+    /// that account before sending and before any retry, so an account switch mid-flight never
+    /// sends one account's request under another's token.
+    func call<T: Decodable>(_ method: String, _ path: String, query: [URLQueryItem] = [], body: Data? = nil,
+                            accountKey: String? = nil) async throws -> T {
+        var bearer = try await auth.bearer(forAccount: accountKey)
         var (data, resp) = try await transport.send(request(method, path, query: query, body: body, bearer: bearer))
-        if resp.statusCode == 401, let newer = try await auth.refreshAfterUnauthorized(rejected: bearer) {
+        if resp.statusCode == 401, let newer = try await auth.refreshAfterUnauthorized(rejected: bearer, forAccount: accountKey) {
             bearer = newer
             (data, resp) = try await transport.send(request(method, path, query: query, body: body, bearer: bearer))
         }
@@ -280,25 +287,26 @@ public struct VoiceAPIClient: Sendable {
 
     // MARK: Recordings
 
-    public func createRecording(_ r: CreateRecordingRequest) async throws -> CreateRecordingResponse {
-        try await call("POST", "v1/recordings", body: try Self.encoder.encode(r))
+    public func createRecording(_ r: CreateRecordingRequest, accountKey: String? = nil) async throws -> CreateRecordingResponse {
+        try await call("POST", "v1/recordings", body: try Self.encoder.encode(r), accountKey: accountKey)
     }
 
-    public func finalize(_ id: String) async throws -> FinalizeResponse {
-        try await call("POST", "v1/recordings/\(try Self.checkID(id))/finalize")
+    public func finalize(_ id: String, accountKey: String? = nil) async throws -> FinalizeResponse {
+        try await call("POST", "v1/recordings/\(try Self.checkID(id))/finalize", accountKey: accountKey)
     }
 
-    public func cancel(_ id: String) async throws -> DeletedResponse {
-        try await call("POST", "v1/recordings/\(try Self.checkID(id))/cancel")
+    public func cancel(_ id: String, accountKey: String? = nil) async throws -> DeletedResponse {
+        try await call("POST", "v1/recordings/\(try Self.checkID(id))/cancel", accountKey: accountKey)
     }
 
-    public func delete(_ id: String) async throws -> DeletedResponse {
-        try await call("DELETE", "v1/recordings/\(try Self.checkID(id))")
+    public func delete(_ id: String, accountKey: String? = nil) async throws -> DeletedResponse {
+        try await call("DELETE", "v1/recordings/\(try Self.checkID(id))", accountKey: accountKey)
     }
 
-    public func sync(afterSeq: Int64, limit: Int = 20) async throws -> SyncPage {
+    public func sync(afterSeq: Int64, limit: Int = 20, accountKey: String? = nil) async throws -> SyncPage {
         try await call("GET", "v1/sync", query: [URLQueryItem(name: "after_seq", value: String(afterSeq)),
-                                                 URLQueryItem(name: "limit", value: String(min(max(limit, 1), 50)))])
+                                                 URLQueryItem(name: "limit", value: String(min(max(limit, 1), 50)))],
+                       accountKey: accountKey)
     }
 
     public func recording(_ id: String) async throws -> RecordingDetail {

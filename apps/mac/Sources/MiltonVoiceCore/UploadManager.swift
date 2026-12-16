@@ -64,23 +64,30 @@ public actor UploadManager {
     /// another account's recordings are never touched. Paused and held ones wait for Retry.
     @discardableResult
     public func processPending(accountKey: String) async -> [String: Outcome] {
+        guard await api.isActiveAccount(accountKey) else { return [:] }
         try? journal.claimUnowned(accountKey: accountKey)
         var out: [String: Outcome] = [:]
         let pending = (try? journal.recordings(in: RecordingState.pendingUpload, accountKey: accountKey, dueBy: now())) ?? []
-        for r in pending { out[r.id] = await process(r.id) }
+        for r in pending {
+            guard await api.isActiveAccount(accountKey) else { break }
+            out[r.id] = await process(r.id, expectedAccountKey: accountKey)
+        }
         return out
     }
 
     /// The person's Retry on a recording held for them (paused over quota, needing
     /// attention, damaged, or deleted on the server), if it belongs to `accountKey`.
     public func retry(_ id: String, accountKey: String) async -> Outcome {
+        guard await api.isActiveAccount(accountKey) else { return .preserved("account changed") }
         guard let rec = try? journal.recording(id) else { return .preserved("unknown recording") }
         guard rec.accountKey == nil || rec.accountKey == accountKey else { return .preserved("belongs to another account") }
         do {
             if rec.accountKey == nil { try journal.claimUnowned(accountKey: accountKey) }
             switch rec.state {
             case .quotaPaused:
-                do { return try await finalize(rec) } catch {
+                do { return try await finalize(rec, accountKey: accountKey) } catch VoiceError.accountChanged {
+                    return .preserved("account changed")
+                } catch {
                     try? journal.setError(id, Self.describe(error))
                     return .preserved(Self.describe(error))
                 }
@@ -90,11 +97,12 @@ public actor UploadManager {
             default: try journal.clearBackoff(id)
             }
         } catch { return .preserved(Self.describe(error)) }
-        return await process(id)
+        return await process(id, expectedAccountKey: accountKey)
     }
 
-    /// Drives one recording as far as it can go now.
-    public func process(_ id: String) async -> Outcome {
+    /// Drives one recording as far as it can go now, pinned to its owning account throughout
+    /// so an account switch mid-upload never sends one person's audio to another's account.
+    public func process(_ id: String, expectedAccountKey: String? = nil) async -> Outcome {
         guard !inFlight.contains(id) else { return .preserved("already uploading") }
         inFlight.insert(id)
         defer { inFlight.remove(id) }
@@ -102,17 +110,24 @@ public actor UploadManager {
         var reencoded = false
         for _ in 0..<10 {
             guard let rec = try? journal.recording(id) else { return .preserved("unknown recording") }
+            let owner = expectedAccountKey ?? rec.accountKey
+            if let expectedAccountKey, let recOwner = rec.accountKey, recOwner != expectedAccountKey {
+                return .preserved("belongs to another account")
+            }
             do {
+                if let owner, !(await api.isActiveAccount(owner)) { throw VoiceError.accountChanged }
                 switch rec.state {
                 case .sealed:
                     try Packager.encode(journal, id)
                 case .encoded:
-                    try await register(rec)
+                    try await register(rec, accountKey: owner)
                 case .uploading:
-                    for row in try journal.uploads(id) where row.state != "uploaded" { try await upload(rec, row) }
+                    for row in try journal.uploads(id) where row.state != "uploaded" {
+                        try await upload(rec, row, accountKey: owner)
+                    }
                     try journal.setState(id, .uploaded)
                 case .uploaded:
-                    return try await finalize(rec)
+                    return try await finalize(rec, accountKey: owner)
                 case .quotaPaused:
                     return .preserved("quota_paused")
                 case .finalized:
@@ -120,12 +135,17 @@ public actor UploadManager {
                 case .recording, .discarded, .damaged, .needsAttention, .deletedOnServer:
                     return .preserved(rec.state.rawValue)
                 }
+            } catch VoiceError.accountChanged {
+                return .preserved("account changed")
             } catch is SessionGone {
                 // The upload session expired or the server reaped an upload never finalized:
                 // start over under a new recording id from the FLAC on disk, keeping the audio.
-                // At most once per pass, so a server that keeps refusing never loops.
-                guard (try? journal.reassignForReupload(id)) != nil else { return .preserved("reassign failed") }
-                if reassigned { return .preserved("reupload") }
+                // At most once per pass, backing off if it fails again so a broken server never loops.
+                guard (try? journal.reassignForReupload(id, resetBackoff: false)) != nil else { return .preserved("reassign failed") }
+                if reassigned {
+                    try? journal.backOff(id, error: "upload session expired", now: now())
+                    return .preserved("reupload")
+                }
                 reassigned = true
             } catch is FLACChanged {
                 // The FLAC is not what was encoded. With intact segments, encode it again;
@@ -140,8 +160,11 @@ public actor UploadManager {
                 return .preserved(why)
             } catch let e as VoiceAPIError where e.status == 409 && e.code == "recording_exists" {
                 // The id is taken with other tracks (a re-encode changed them): a new id.
-                guard (try? journal.reassignForReupload(id)) != nil else { return .preserved("reassign failed") }
-                if reassigned { return .preserved("reupload") }
+                guard (try? journal.reassignForReupload(id, resetBackoff: false)) != nil else { return .preserved("reassign failed") }
+                if reassigned {
+                    try? journal.backOff(id, error: "recording_exists", now: now())
+                    return .preserved("reupload")
+                }
                 reassigned = true
             } catch {
                 let why = Self.describe(error)
@@ -181,7 +204,7 @@ public actor UploadManager {
 
     // MARK: Steps
 
-    private func register(_ rec: RecoveryJournal.Recording) async throws {
+    private func register(_ rec: RecoveryJournal.Recording, accountKey: String?) async throws {
         let rows = try journal.uploads(rec.id).filter { $0.state != "deleted" }
         guard !rows.isEmpty else { throw VoiceError.verification("nothing to upload") }
         let mode = try journal.recording(rec.id)?.captureMode ?? rec.captureMode
@@ -194,7 +217,7 @@ public actor UploadManager {
             space: rec.space, audioRetention: rec.audioRetention?.rawValue,
             tracks: rows.map { TrackDeclaration(role: $0.track, bytes: $0.flacBytes, crc32c: $0.crc32c) })
             .fitted(timeAnchors: timeAnchors, keep: keep)
-        let response = try await api.createRecording(request)
+        let response = try await api.createRecording(request, accountKey: accountKey)
         try journal.transaction {
             for row in rows {
                 guard let s = response.uploadSessions.first(where: { $0.role == row.track }), s.bytes == row.flacBytes,
@@ -248,7 +271,7 @@ public actor UploadManager {
         }
     }
 
-    private func upload(_ rec: RecoveryJournal.Recording, _ row: RecoveryJournal.UploadRow) async throws {
+    private func upload(_ rec: RecoveryJournal.Recording, _ row: RecoveryJournal.UploadRow, accountKey: String?) async throws {
         _ = try pinned(row.uploadURL)
         // The file must be the one encoded: same size and SHA-256.
         guard FileManager.default.fileExists(atPath: row.flacPath) else { throw FLACChanged() }
@@ -257,6 +280,7 @@ public actor UploadManager {
         let total = row.flacBytes
         var offset = row.confirmedOffset
         if offset > 0 {
+            if let accountKey, !(await api.isActiveAccount(accountKey)) { throw VoiceError.accountChanged }
             guard let next = try await probe(row.uploadURL, total: total) else { return try finish(rec.id, row.track, total) }
             offset = next
             try setOffset(rec.id, row.track, offset)
@@ -264,6 +288,7 @@ public actor UploadManager {
         var failures = 0
         var stalls = 0
         while offset < total {
+            if let accountKey, !(await api.isActiveAccount(accountKey)) { throw VoiceError.accountChanged }
             let end = min(offset + Int64(chunkSize), total)
             let isFinal = end == total
             var req = URLRequest(url: try pinned(row.uploadURL))
@@ -299,6 +324,7 @@ public actor UploadManager {
                 guard failures <= maxNetworkRetries else { throw e }
                 resumes += 1
                 await pause(failures)
+                if let accountKey, !(await api.isActiveAccount(accountKey)) { throw VoiceError.accountChanged }
                 guard let next = try await probe(row.uploadURL, total: total) else { offset = total; break }
                 offset = next
                 try setOffset(rec.id, row.track, offset)
@@ -311,13 +337,17 @@ public actor UploadManager {
         try journal.run("UPDATE uploads SET state='uploaded', confirmed_offset=? WHERE recording_id=? AND track=?", [.int(total), .text(id), .text(track)])
     }
 
-    private func finalize(_ rec: RecoveryJournal.Recording) async throws -> Outcome {
+    private func finalize(_ rec: RecoveryJournal.Recording, accountKey: String?) async throws -> Outcome {
+        if let accountKey, !(await api.isActiveAccount(accountKey)) { throw VoiceError.accountChanged }
         // Asked before: a missing server copy may have been accepted and deleted since.
         let askedBefore = rec.finalizeAttempted
         try journal.markFinalizeAttempted(rec.id)
         let response: FinalizeResponse
         do {
-            response = try await api.finalize(rec.serverID)
+            response = try await api.finalize(rec.serverID, accountKey: accountKey)
+        } catch VoiceError.accountChanged {
+            if !askedBefore { _ = try? journal.run("UPDATE recordings SET finalize_attempted=0 WHERE id=?", [.text(rec.id)]) }
+            throw VoiceError.accountChanged
         } catch let e as VoiceAPIError {
             switch (e.status, e.code) {
             case (409, "upload_incomplete"):

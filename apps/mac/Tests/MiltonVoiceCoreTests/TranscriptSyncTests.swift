@@ -220,4 +220,100 @@ final class TranscriptSyncTests: TempDirTestCase {
         XCTAssertEqual(last.skipped, [poison])
         XCTAssertEqual(try j.lastSyncSeq(), 8, "given up on, the cursor moves past it")
     }
+
+    /// An account switch or folder change during an in-flight sync stops the old pass from
+    /// writing its stale cursor or files into the new account or folder.
+    func testAccountSwitchDuringInFlightSyncDoesNotWriteStaleCursor() async throws {
+        let j = try RecoveryJournal(directory: tmp)
+        try j.activateAccount("key:a")
+        let page: [String: Any] = ["next_seq": 42, "has_more": false, "items": [
+            ["id": "11111111-2222-4333-8444-555555555555", "sync_seq": 42, "deleted": false, "status": "ready",
+             "recorded_at": recordedAt, "markdown": "account A secret\n"],
+        ]]
+        final class SwitchDuringFetch: HTTPTransport, @unchecked Sendable {
+            let j: RecoveryJournal
+            let body: Data
+            init(j: RecoveryJournal, body: Data) { self.j = j; self.body = body }
+            func send(_ request: URLRequest) async throws -> (Data, HTTPURLResponse) {
+                _ = try j.activateAccount("key:b")
+                return (body, http(request.url, 200))
+            }
+        }
+        let api = VoiceAPIClient(baseURL: URL(string: "https://voice.meetmilton.com")!,
+                                 transport: SwitchDuringFetch(j: j, body: json(page)), auth: StaticAuth())
+        let synced = engine(j, api: api)
+        let r = try await synced.syncNow()
+        XCTAssertEqual(r.written, 0)
+        XCTAssertEqual(try j.lastSyncSeq(), 0, "account B's reset cursor stays at 0")
+        XCTAssertEqual(try j.library(), [], "account A's item never enters account B's library")
+
+        // Changing transcriptsFolder mid-flight also drops the stale page without advancing cursor.
+        let j2 = try RecoveryJournal(directory: tmp.appendingPathComponent("j2"))
+        try j2.activateAccount("key:a")
+        let otherFolder = tmp.appendingPathComponent("OtherTranscripts")
+        final class SwitchFolderDuringFetch: HTTPTransport, @unchecked Sendable {
+            let j: RecoveryJournal
+            let other: URL
+            let body: Data
+            init(j: RecoveryJournal, other: URL, body: Data) { self.j = j; self.other = other; self.body = body }
+            func send(_ request: URLRequest) async throws -> (Data, HTTPURLResponse) {
+                _ = try j.activateSyncRoot(other.standardizedFileURL.path)
+                return (body, http(request.url, 200))
+            }
+        }
+        let api2 = VoiceAPIClient(baseURL: URL(string: "https://voice.meetmilton.com")!,
+                                  transport: SwitchFolderDuringFetch(j: j2, other: otherFolder, body: json(page)),
+                                  auth: StaticAuth())
+        let synced2 = engine(j2, api: api2)
+        let r2 = try await synced2.syncNow()
+        XCTAssertEqual(r2.written, 0)
+        XCTAssertEqual(try j2.lastSyncSeq(), 0, "new folder's reset cursor stays at 0")
+    }
+
+    /// An unwritable transcripts folder (or read-only month subfolder) fails the pass cleanly
+    /// instead of counting the error as a poison item and skipping transcripts.
+    func testUnwritableTranscriptsFolderFailsWithoutSkippingItems() async throws {
+        let j = try RecoveryJournal(directory: tmp)
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        try FileManager.default.setAttributes([.posixPermissions: 0o555], ofItemAtPath: root.path)
+        defer { try? FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: root.path) }
+        let page: [String: Any] = ["next_seq": 3, "has_more": false, "items": [
+            ["id": "22222222-3333-4444-8555-666666666666", "sync_seq": 3, "deleted": false, "status": "ready",
+             "recorded_at": recordedAt, "markdown": "hello\n"],
+        ]]
+        let api = VoiceAPIClient(baseURL: URL(string: "https://voice.meetmilton.com")!,
+                                 transport: ScriptedTransport([(200, [:], json(page))]), auth: StaticAuth())
+        let synced = engine(j, api: api)
+        do {
+            _ = try await synced.syncNow()
+            XCTFail("expected unwritable folder to throw")
+        } catch VoiceError.io {
+            XCTAssertEqual(try j.lastSyncSeq(), 0)
+        }
+
+        // Read-only month subdirectory while root is writable: fails as systemic POSIXError
+        // across repeated tries and never skips the item or advances the cursor.
+        try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: root.path)
+        let month = root.appendingPathComponent("2026/12", isDirectory: true)
+        try FileManager.default.createDirectory(at: month, withIntermediateDirectories: true)
+        try FileManager.default.setAttributes([.posixPermissions: 0o555], ofItemAtPath: month.path)
+        defer { try? FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: month.path) }
+        let t2 = ScriptedTransport(Array(repeating: (200, [:], json(page)), count: TranscriptSyncEngine.maxItemAttempts + 2))
+        let synced2 = engine(j, api: VoiceAPIClient(baseURL: URL(string: "https://voice.meetmilton.com")!,
+                                                    transport: t2, auth: StaticAuth()))
+        for _ in 0..<(TranscriptSyncEngine.maxItemAttempts + 1) {
+            do {
+                _ = try await synced2.syncNow()
+                XCTFail("expected read-only subdir to throw")
+            } catch is POSIXError {
+                XCTAssertLessThan(try j.lastSyncSeq(), 3, "cursor stays before the unwritable item")
+            }
+        }
+        // Restoring write permissions lets the same item sync cleanly without having been skipped.
+        try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: month.path)
+        let recovered = try await synced2.syncNow()
+        XCTAssertEqual(recovered.written, 1)
+        XCTAssertEqual(recovered.skipped, [])
+        XCTAssertEqual(try j.lastSyncSeq(), 3)
+    }
 }

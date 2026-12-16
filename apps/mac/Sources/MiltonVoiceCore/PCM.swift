@@ -5,7 +5,7 @@ import Foundation
 
 /// Errors raised by the core. Messages never carry tokens or transcript text.
 public enum VoiceError: Error, CustomStringConvertible, Equatable {
-    case audio(String), io(String), sqlite(String), http(String), verification(String), auth(String)
+    case audio(String), io(String), sqlite(String), http(String), verification(String), auth(String), accountChanged
     public var description: String {
         switch self {
         case .audio(let s): "audio: \(s)"
@@ -14,6 +14,7 @@ public enum VoiceError: Error, CustomStringConvertible, Equatable {
         case .http(let s): "http: \(s)"
         case .verification(let s): "verification: \(s)"
         case .auth(let s): "auth: \(s)"
+        case .accountChanged: "account changed"
         }
     }
 }

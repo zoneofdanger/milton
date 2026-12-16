@@ -441,10 +441,21 @@ public final class LoopbackRedirectServer: @unchecked Sendable {
 
 /// What the API client needs from auth.
 public protocol AuthProviding: Sendable {
+    /// The signed-in account's key, or nil when signed out.
+    func activeAccountKey() async -> String?
     /// The bearer for the next request, refreshed first when it expires within a minute.
-    func bearer() async throws -> String
+    /// When `expectedAccountKey` is non-nil, throws `VoiceError.accountChanged` unless the
+    /// credential issuing the bearer belongs to that account.
+    func bearer(forAccount expectedAccountKey: String?) async throws -> String
     /// After a 401 for `rejected`: a newer bearer to retry with, or nil to stop.
-    func refreshAfterUnauthorized(rejected: String) async throws -> String?
+    func refreshAfterUnauthorized(rejected: String, forAccount expectedAccountKey: String?) async throws -> String?
+}
+
+public extension AuthProviding {
+    func bearer() async throws -> String { try await bearer(forAccount: nil) }
+    func refreshAfterUnauthorized(rejected: String) async throws -> String? {
+        try await refreshAfterUnauthorized(rejected: rejected, forAccount: nil)
+    }
 }
 
 /// Holds the person's credential: an OAuth grant or a pasted connection key, read from and
@@ -528,19 +539,36 @@ public actor AuthStore: AuthProviding {
         try keychain.delete(account: Self.account)
     }
 
-    public func bearer() async throws -> String {
-        if unsavedCredential, let c = current { try? save(c) }
-        guard let c = try credential() else { throw VoiceError.auth("Sign in to Milton Voice.") }
-        guard case .oauth(let t) = c else { return c.bearer }
-        if t.expiresAt.timeIntervalSince(now()) > 60 { return t.accessToken }
-        return try await refreshed(from: t).accessToken
+    public func activeAccountKey() -> String? {
+        (try? credential())?.accountKey
     }
 
-    public func refreshAfterUnauthorized(rejected: String) async throws -> String? {
-        guard let c = try credential(), case .oauth(let t) = c else { return nil }
+    public func bearer(forAccount expectedAccountKey: String? = nil) async throws -> String {
+        if unsavedCredential, let c = current { try? save(c) }
+        guard let c = try credential() else {
+            if expectedAccountKey != nil { throw VoiceError.accountChanged }
+            throw VoiceError.auth("Sign in to Milton Voice.")
+        }
+        if let expectedAccountKey, c.accountKey != expectedAccountKey { throw VoiceError.accountChanged }
+        guard case .oauth(let t) = c else { return c.bearer }
+        if t.expiresAt.timeIntervalSince(now()) > 60 { return t.accessToken }
+        let fresh = try await refreshed(from: t)
+        if let expectedAccountKey, (try? credential())?.accountKey != expectedAccountKey { throw VoiceError.accountChanged }
+        return fresh.accessToken
+    }
+
+    public func refreshAfterUnauthorized(rejected: String, forAccount expectedAccountKey: String? = nil) async throws -> String? {
+        guard let c = try credential() else {
+            if expectedAccountKey != nil { throw VoiceError.accountChanged }
+            return nil
+        }
+        if let expectedAccountKey, c.accountKey != expectedAccountKey { throw VoiceError.accountChanged }
+        guard case .oauth(let t) = c else { return nil }
         // Another request already refreshed past the rejected token: use the new one.
         if t.accessToken != rejected { return t.accessToken }
-        return try await refreshed(from: t).accessToken
+        let fresh = try await refreshed(from: t)
+        if let expectedAccountKey, (try? credential())?.accountKey != expectedAccountKey { throw VoiceError.accountChanged }
+        return fresh.accessToken
     }
 
     /// The single flight: joins a refresh in progress, or starts one. The rotated tokens are

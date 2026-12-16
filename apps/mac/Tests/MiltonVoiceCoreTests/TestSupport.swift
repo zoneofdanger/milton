@@ -15,8 +15,13 @@ class TempDirTestCase: XCTestCase {
 /// A fixed bearer, for tests that are not about auth.
 struct StaticAuth: AuthProviding {
     var token = "mk_fictionaltestkey0001"
-    func bearer() async throws -> String { token }
-    func refreshAfterUnauthorized(rejected: String) async throws -> String? { nil }
+    var accountKey: String?
+    func activeAccountKey() async -> String? { accountKey ?? "key:a" }
+    func bearer(forAccount expectedAccountKey: String?) async throws -> String {
+        if let accountKey, let expectedAccountKey, accountKey != expectedAccountKey { throw VoiceError.accountChanged }
+        return token
+    }
+    func refreshAfterUnauthorized(rejected: String, forAccount expectedAccountKey: String?) async throws -> String? { nil }
 }
 
 func http(_ url: URL?, _ status: Int, _ headers: [String: String] = [:]) -> HTTPURLResponse {

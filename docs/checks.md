@@ -36,7 +36,7 @@ What to run before handing work back is in [agents/working](agents/working.md).
   one shared stage runner, `scripts/integration-runner.mts`, which is test-only: neither
   image's build context names `scripts/`, so it ships in neither image. The
   server integration suite (`server/scripts/integration/context.ts`) and the deletion
-  inventory test share the 8-phase fresh-schema bootstrap manifest in
+  inventory test share the 10-phase fresh-schema bootstrap manifest in
   `server/test/fresh-schema.ts` ([database](database.md#migrations)).
 - Each action it uses is pinned to a full commit SHA, with its release tag in a
   trailing comment, so a moved tag cannot change what CI runs.

@@ -442,6 +442,12 @@ export async function createServerIntegrationContext(): Promise<ServerIntegratio
       const runner = file === "019-voice-purge.up.sql" ? appOwner : owner;
       for (let n = 0; n < 2; n++) await runner.query(sqlText);
     }
+    // 0021 drops what 018 names, so 018 to 020 ran first; 018 is never rerun after.
+    for (const tag of manifest.postVoiceDropDrizzleTags) await writing(tag);
+    for (const file of manifest.postVoiceDropOwnerFiles) {
+      const sqlText = readFileSync(join(manifest.migrationsDir, file), "utf8");
+      for (let n = 0; n < 2; n++) await owner.query(sqlText);
+    }
     // Native auth from 012 onward needs the voice login 018 checked.
     for (const file of manifest.postVoiceAuthMigrationFiles)
       await authOwner.query(

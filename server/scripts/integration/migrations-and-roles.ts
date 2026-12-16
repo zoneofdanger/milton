@@ -871,8 +871,8 @@ export const migrationsAndRolesStages: readonly IntegrationStage<ServerIntegrati
           "the voice login fails another service's audit",
         );
         // 018 and 019: voice reads no writing, and of app storage only the
-        // deletion a purge names (read only); MCP reads transcripts but no key
-        // or operational column; the app reads only which accounts touched
+        // deletion a purge names (read only); MCP reads transcripts but no
+        // operational column; the app reads only which accounts touched
         // voice and records the purge in milton_app.voice_purge; and no
         // runtime sets the owner's voice_test_enabled switch.
         assert.deepEqual(
@@ -891,7 +891,6 @@ export const migrationsAndRolesStages: readonly IntegrationStage<ServerIntegrati
                 has_column_privilege('milton_voice_runtime','public.voice_recordings','storage_cleared_at','UPDATE') voice_storage_cleared,
                 has_column_privilege('milton_voice_runtime','public.voice_accounts','voice_test_enabled','UPDATE') voice_test_switch,
                 has_column_privilege('milton_voice_runtime','public.users','test_account','UPDATE') voice_test_account,
-                has_any_column_privilege('milton_mcp_runtime','public.voice_byok_keys','SELECT') mcp_keys,
                 has_column_privilege('milton_mcp_runtime','public.voice_recordings','upload_sessions','SELECT') mcp_uploads,
                 has_column_privilege('milton_mcp_runtime','public.voice_segments','text','SELECT') mcp_segments,
                 has_any_column_privilege('milton_mcp_runtime','public.voice_recordings','UPDATE') mcp_writes,
@@ -921,7 +920,6 @@ export const migrationsAndRolesStages: readonly IntegrationStage<ServerIntegrati
             voice_storage_cleared: true,
             voice_test_switch: false,
             voice_test_account: false,
-            mcp_keys: false,
             mcp_uploads: false,
             mcp_segments: true,
             mcp_writes: false,
@@ -958,6 +956,19 @@ export const migrationsAndRolesStages: readonly IntegrationStage<ServerIntegrati
           ).rows,
           [],
           "0018 dropped all six retired columns",
+        );
+        // 0021 dropped the voice objects nothing used, after 018 to 020.
+        assert.deepEqual(
+          (
+            await owner.query(
+              `SELECT relname FROM pg_class WHERE relnamespace='public'::regnamespace
+               AND relname IN ('voice_byok_keys','voice_people','voice_stt_jobs','voice_chunks_speaker_names')
+               UNION ALL SELECT table_name||'.'||column_name FROM information_schema.columns
+               WHERE table_schema='public' AND table_name||'.'||column_name IN ('voice_accounts.byok_stt_provider','voice_accounts.byok_stt_model','voice_recordings.requested_template_id','voice_recordings.language_mode','voice_recordings.used_byok','voice_recordings.time_anchors','voice_speakers.person_id','voice_summaries.template_id','voice_usage_periods.byok_seconds')`,
+            )
+          ).rows,
+          [],
+          "0021 dropped three tables, nine columns and one index",
         );
         // Memos (017-memo-roles.sql after 0018): exactly the privileges 017
         // grants on the four surviving memo tables, and no runtime can change

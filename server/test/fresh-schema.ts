@@ -21,6 +21,14 @@ export const DROP_RETIRED_WRITING_TAG = "0018_drop_retired_writing";
 /** Last owner migration in server/migrations/ applied before 0018_drop_retired_writing. */
 export const LAST_PRE_RETIRED_DROP_OWNER_FILE = "016-memo-evidence-roles.sql";
 
+/** Drizzle migration that drops the voice tables and columns nothing used, which
+ * 018-voice-roles.sql names; 018 to 020 run before it, and 018 is never rerun
+ * after it. */
+export const DROP_VOICE_UNUSED_TAG = "0021_voice_drop_unused";
+
+/** Last owner migration in server/migrations/ applied before 0021_voice_drop_unused. */
+export const LAST_PRE_VOICE_DROP_OWNER_FILE = "020-voice-retries-roles.sql";
+
 export const AUTH_PREREQUISITES_FILE = "000-owner-prerequisites.sql";
 
 /** First native auth migration that grants to milton_voice_runtime, which owner file
@@ -55,6 +63,8 @@ export interface BootstrapManifest {
   readonly preRetiredDropOwnerFiles: readonly string[];
   readonly postRetiredDropDrizzleTags: readonly string[];
   readonly postRetiredDropOwnerFiles: readonly string[];
+  readonly postVoiceDropDrizzleTags: readonly string[];
+  readonly postVoiceDropOwnerFiles: readonly string[];
   readonly postVoiceAuthMigrationFiles: readonly string[];
 }
 
@@ -78,15 +88,17 @@ export function assertJournalMatchesSqlFiles(
   );
 }
 
-/** Loads and verifies the 8-phase fresh-schema bootstrap manifest from `repoRoot`:
+/** Loads and verifies the 10-phase fresh-schema bootstrap manifest from `repoRoot`:
  * 1. Drizzle through 0012 (`preDropDrizzleTags`)
  * 2. Native auth through 011 (`authPrerequisitesFile` + `authMigrationFiles`)
  * 3. Owner files through 015 (`preDropOwnerFiles`)
  * 4. Drizzle 0013 through 0017 (`preRetiredDropDrizzleTags`)
  * 5. Owner file 016 (`preRetiredDropOwnerFiles`)
- * 6. Drizzle from 0018 onward (`postRetiredDropDrizzleTags`)
- * 7. Owner files after 016 (`postRetiredDropOwnerFiles`)
- * 8. Native auth from 012 onward (`postVoiceAuthMigrationFiles`), which needs the
+ * 6. Drizzle 0018 through 0020 (`postRetiredDropDrizzleTags`)
+ * 7. Owner files 017 through 020 (`postRetiredDropOwnerFiles`)
+ * 8. Drizzle from 0021 onward (`postVoiceDropDrizzleTags`)
+ * 9. Owner files after 020 (`postVoiceDropOwnerFiles`)
+ * 10. Native auth from 012 onward (`postVoiceAuthMigrationFiles`), which needs the
  *    voice login owner file 018 creates
  *
  * Pure filesystem read on call — no bun:test imports, no top-level side effects,
@@ -115,6 +127,14 @@ export function loadBootstrapManifest(repoRoot: URL): BootstrapManifest {
     "the journal lists the retired writing tables' drop after 0013",
   );
 
+  const voiceDropAt = journal.entries.findIndex(
+    (entry) => entry.tag === DROP_VOICE_UNUSED_TAG,
+  );
+  assert.ok(
+    voiceDropAt > retiredDropAt,
+    "the journal lists the unused voice objects' drop after 0018",
+  );
+
   const ownerFiles = listSqlFiles(migrationsDir);
   const lastPreDropAt = ownerFiles.indexOf(LAST_PRE_DROP_OWNER_FILE);
   assert.ok(
@@ -128,6 +148,12 @@ export function loadBootstrapManifest(repoRoot: URL): BootstrapManifest {
   assert.ok(
     lastPreRetiredDropAt > lastPreDropAt,
     `server/migrations/ lists ${LAST_PRE_RETIRED_DROP_OWNER_FILE} after ${LAST_PRE_DROP_OWNER_FILE}`,
+  );
+
+  const lastPreVoiceDropAt = ownerFiles.indexOf(LAST_PRE_VOICE_DROP_OWNER_FILE);
+  assert.ok(
+    lastPreVoiceDropAt > lastPreRetiredDropAt,
+    `server/migrations/ lists ${LAST_PRE_VOICE_DROP_OWNER_FILE} after ${LAST_PRE_RETIRED_DROP_OWNER_FILE}`,
   );
 
   const voiceAuthAt = AUTH_MIGRATIONS.indexOf(FIRST_VOICE_AUTH_MIGRATION);
@@ -156,9 +182,16 @@ export function loadBootstrapManifest(repoRoot: URL): BootstrapManifest {
       lastPreRetiredDropAt + 1,
     ),
     postRetiredDropDrizzleTags: journal.entries
-      .slice(retiredDropAt)
+      .slice(retiredDropAt, voiceDropAt)
       .map((entry) => entry.tag),
-    postRetiredDropOwnerFiles: ownerFiles.slice(lastPreRetiredDropAt + 1),
+    postRetiredDropOwnerFiles: ownerFiles.slice(
+      lastPreRetiredDropAt + 1,
+      lastPreVoiceDropAt + 1,
+    ),
+    postVoiceDropDrizzleTags: journal.entries
+      .slice(voiceDropAt)
+      .map((entry) => entry.tag),
+    postVoiceDropOwnerFiles: ownerFiles.slice(lastPreVoiceDropAt + 1),
     postVoiceAuthMigrationFiles:
       AUTH_MIGRATIONS.slice(voiceAuthAt).map(authFile),
   };

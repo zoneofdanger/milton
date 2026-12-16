@@ -11,9 +11,11 @@ import {
   assertJournalMatchesSqlFiles,
   DROP_OLD_WRITING_TAG,
   DROP_RETIRED_WRITING_TAG,
+  DROP_VOICE_UNUSED_TAG,
   FIRST_VOICE_AUTH_MIGRATION,
   LAST_PRE_DROP_OWNER_FILE,
   LAST_PRE_RETIRED_DROP_OWNER_FILE,
+  LAST_PRE_VOICE_DROP_OWNER_FILE,
   loadBootstrapManifest,
 } from "./fresh-schema";
 import { AUTH_MIGRATIONS } from "../../apps/auth/scripts/migrations";
@@ -23,10 +25,11 @@ const CLASSES = ["deleted", "hidden", "retained", "not-personal"];
 const root = new URL("../../", import.meta.url);
 const read = (path: string) => readFileSync(new URL(path, root), "utf8");
 
-/** A fresh schema from all three tracks, applied in the shared 8-phase order
+/** A fresh schema from all three tracks, applied in the shared 10-phase order
  * from fresh-schema.ts: Drizzle through 0012, native auth through 011, owner
- * files through 015, Drizzle 0013..0017, owner file 016, Drizzle 0018+, owner
- * files from 017 onward, then native auth from 012 onward (docs/database.md). */
+ * files through 015, Drizzle 0013..0017, owner file 016, Drizzle 0018..0020,
+ * owner files 017..020, Drizzle 0021+, owner files after 020, then native auth
+ * from 012 onward (docs/database.md). */
 async function freshSchema() {
   const manifest = loadBootstrapManifest(root);
   const pg = new PGlite();
@@ -66,18 +69,28 @@ async function freshSchema() {
         manifest.preRetiredDropDrizzleTags.length,
     );
     await migrate(drizzle(pg), { migrationsFolder: scratch });
+    // Phase 5: Owner file 016.
+    for (const file of manifest.preRetiredDropOwnerFiles)
+      await pg.exec(readFileSync(join(manifest.migrationsDir, file), "utf8"));
+    // Phase 6: Drizzle 0018 through 0020 (before 0021 drops what 018 names).
+    await writeJournalThrough(
+      manifest.preDropDrizzleTags.length +
+        manifest.preRetiredDropDrizzleTags.length +
+        manifest.postRetiredDropDrizzleTags.length,
+    );
+    await migrate(drizzle(pg), { migrationsFolder: scratch });
   } finally {
     await rm(scratch, { recursive: true, force: true });
   }
-  // Phase 5: Owner file 016.
-  for (const file of manifest.preRetiredDropOwnerFiles)
-    await pg.exec(readFileSync(join(manifest.migrationsDir, file), "utf8"));
-  // Phase 6: Drizzle from 0018 onward.
-  await migrate(drizzle(pg), { migrationsFolder: manifest.drizzleDir });
-  // Phase 7: Owner files from 017 onward.
+  // Phase 7: Owner files 017 through 020.
   for (const file of manifest.postRetiredDropOwnerFiles)
     await pg.exec(readFileSync(join(manifest.migrationsDir, file), "utf8"));
-  // Phase 8: Native auth from 012 onward (after 018 creates the voice login).
+  // Phase 8: Drizzle from 0021 onward.
+  await migrate(drizzle(pg), { migrationsFolder: manifest.drizzleDir });
+  // Phase 9: Owner files after 020.
+  for (const file of manifest.postVoiceDropOwnerFiles)
+    await pg.exec(readFileSync(join(manifest.migrationsDir, file), "utf8"));
+  // Phase 10: Native auth from 012 onward (after 018 creates the voice login).
   for (const file of manifest.postVoiceAuthMigrationFiles)
     await pg.exec(readFileSync(join(manifest.authMigrationsDir, file), "utf8"));
   return pg;
@@ -272,6 +285,10 @@ test("fresh-schema manifest stays CLI-safe, handles percent-encoded paths, ignor
       real.postRetiredDropDrizzleTags,
     );
     expect(loaded.postRetiredDropDrizzleTags[0]).toBe(DROP_RETIRED_WRITING_TAG);
+    expect(loaded.postVoiceDropDrizzleTags).toEqual(
+      real.postVoiceDropDrizzleTags,
+    );
+    expect(loaded.postVoiceDropDrizzleTags[0]).toBe(DROP_VOICE_UNUSED_TAG);
     expect(loaded.preDropOwnerFiles).toEqual(real.preDropOwnerFiles);
     expect(loaded.preDropOwnerFiles.at(-1)).toBe(LAST_PRE_DROP_OWNER_FILE);
     expect(loaded.preRetiredDropOwnerFiles).toEqual(
@@ -282,6 +299,12 @@ test("fresh-schema manifest stays CLI-safe, handles percent-encoded paths, ignor
     );
     expect(loaded.postRetiredDropOwnerFiles).toEqual(
       real.postRetiredDropOwnerFiles,
+    );
+    expect(loaded.postRetiredDropOwnerFiles.at(-1)).toBe(
+      LAST_PRE_VOICE_DROP_OWNER_FILE,
+    );
+    expect(loaded.postVoiceDropOwnerFiles).toEqual(
+      real.postVoiceDropOwnerFiles,
     );
     expect(loaded.postVoiceAuthMigrationFiles[0]).toBe(
       `${FIRST_VOICE_AUTH_MIGRATION}.up.sql`,

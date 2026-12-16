@@ -23,41 +23,46 @@ client. Both services serve in production; which revisions serve is in
 
 ## Tables
 
-- Drizzle `0019` adds eleven tables, all empty until the voice service writes them,
-  each with `user_id NOT NULL` and cascading from `users` directly or through composite
+- Drizzle `0019` added the voice tables and `0021` dropped those nothing used (below);
+  each has `user_id NOT NULL` and cascades from `users` directly or through composite
   `(user_id, …)` foreign keys ([database](database.md#what-the-schema-enforces)):
   - `voice_accounts`: one row per account using voice: the sync counter
     (`last_sync_seq`), default audio retention (`keep`, `30d` or `delete_after_stt`),
-    an optional own speech-to-text provider and model, whether AIs may read transcripts
-    (`mcp_transcripts_enabled`, on by default), `voice_test_enabled` (set only by the
-    owner, for test accounts) and `deleting`, which the purge sets first.
-  - `voice_byok_keys`: a person's own provider key, envelope-encrypted (wrapped data
-    key, ciphertext, 12-byte nonce) per (account, provider, key version), with only its
-    last characters in the clear. A new key is a new version; revoking sets
-    `revoked_at`.
+    whether AIs may read transcripts (`mcp_transcripts_enabled`, on by default),
+    `voice_test_enabled` (set only by the owner, for test accounts) and `deleting`,
+    which the purge sets first.
   - `voice_usage_periods` and `voice_usage_reservations`: recorded seconds per billing
-    period, split by who transcribed them, and the seconds held against a period while
-    a recording transcribes, settled on the provider's reported duration.
+    period and the Gemini audio seconds spent in it, and the seconds held against a
+    period while a recording transcribes, settled on the provider's reported duration.
   - `voice_recordings`: one recording, its id chosen by the Mac app, with its capture
     mode (`dual_track` or `mic_only`), retention, status (`uploading`, `quota_paused`,
-    `byok_key_error`, `transcribing`, `transcript_ready`, `summarizing`, `ready`,
-    `summary_failed`, `failed`), stage version and lease, upload and track details,
+    `transcribing`, `transcript_ready`, `summarizing`, `ready`, `summary_failed`,
+    `failed`), stage version and lease, its stage's tries, upload and track details,
     `sync_seq` (unique per account), a `deleted_at` tombstone, `finalized_at` (when
     finalize accepted the audio: the `30d` clock) and `storage_cleared_at` (when every
     object and upload session was confirmed gone; a tombstone without it still owes
     storage). Four partial indexes serve the reaper's scans (stalled stages, pending
     clears, retention due, stale uploads), so none reads the whole table.
-  - `voice_stt_jobs`: one speech-to-text job per recording track (`mic` or `system`).
-  - `voice_people`, `voice_speakers`, `voice_segments`: named people, each recording's
-    diarized speakers (`self`, `remote` or `unknown`; deleting a person clears only the
-    speaker's `person_id`) and the verbatim transcript, one row per turn, with
+  - `voice_speakers`, `voice_segments`: each recording's diarized speakers (`self`,
+    `remote` or `unknown`) and the verbatim transcript, one row per turn, with
     `bleed_suppressed` for mic speech the system track overlapped.
   - `voice_chunks`: bounded transcript and summary chunks (at most 8,000 characters)
-    with speaker names, searched through a generated `simple` text-search vector.
+    with speaker names, searched through a generated `simple` text-search vector. The
+    speaker filter compares each name in lower case on the account's chunks the query
+    already matched, so it has no index of its own.
   - `voice_summaries`: summary versions, at most one current per recording.
   - `voice_reaper` (`0020`): one row (`singleton = 1`) holding where the orphan sweep
     stopped (`orphan_cursor`, an `audio/` object name or NULL). It names no account and
     holds nothing a person wrote.
+- `0021` dropped what no code used, once the code had stopped
+  ([migrations](deploy/migrations.md#the-voice-cleanup)): own-provider keys
+  (`voice_byok_keys`, the `byok_stt_provider` and `byok_stt_model` settings, `used_byok`,
+  `byok_seconds` and the `byok_key_error` status), named people (`voice_people` and
+  `voice_speakers.person_id`; nothing could create one), per-track jobs
+  (`voice_stt_jobs`; a stage's tries are counted on the recording), the never-read
+  `time_anchors`, `language_mode` and `requested_template_id` of recordings and
+  `template_id` of summaries, and the GIN index on chunks' speaker names, which the
+  speaker filter could not use.
 - `usage_calls` accepts `list_transcripts`, `search_transcripts` and `get_transcript`
   beside the existing tools.
 - `store_config.voice_enabled` (default false) is the owner's activation switch: set it
@@ -71,8 +76,8 @@ client. Both services serve in production; which revisions serve is in
   owner file `018-voice-roles.sql`; its exact grants and the MCP's read-only,
   column-scoped ones are in [database](database.md#runtime-roles). It reads no memo
   and no app storage, and may run only the two native status checks (native `012`).
-- MCP may read transcripts, people, speakers, summaries and chunks, and whether the
-  account lets AIs read them; never a stored key, usage, a job or an operational column.
+- MCP may read transcripts, speakers, summaries and chunks, and whether the account
+  lets AIs read them; never usage or an operational column.
 - The app reads only `voice_accounts.user_id` (which accounts touched voice, so deletion
   can fail closed) and records the purge in `milton_app.voice_purge`.
 - The voice login reads, never writes, the deletion a purge names: `kind`, `user_id`

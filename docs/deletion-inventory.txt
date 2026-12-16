@@ -26,18 +26,15 @@ public.save_requests | deleted | input_hash request_id result_json user_id | Cas
 public.trial_accounts | deleted | stripe_customer_id stripe_subscription_id subscription_status user_id | Cascades from users, after Stripe cancellation.
 public.usage_calls | deleted | tool user_id | Cascades from users.
 public.connection_keys | deleted | generation id incarnation issuer name scope secret_hash subject user_id | Cascades from users.
-public.voice_accounts | deleted | byok_stt_model byok_stt_provider default_audio_retention user_id | Cascades from users; the voice worker's pre-erase sets deleting first, so no new upload starts.
-public.voice_byok_keys | deleted | ciphertext last4 nonce provider user_id wrapped_dek | Cascades from users. The key is KMS envelope-encrypted; last4 is its last characters.
+public.voice_accounts | deleted | default_audio_retention user_id | Cascades from users; the voice worker's pre-erase sets deleting first, so no new upload starts.
 public.voice_usage_periods | deleted | period_key user_id | Cascades from users.
 public.voice_usage_reservations | deleted | period_key user_id | Cascades from voice_recordings and users.
-public.voice_recordings | deleted | audio_retention audio_tracks capture_mode error_code language_mode requested_template_id space status time_anchors title title_source upload_sessions user_id | Cascades from users; deleting one recording keeps a tombstone row (no transcript) for sync until the reaper removes it. Its audio objects and upload sessions are purged by the voice worker before and after erasure (milton_app.voice_purge).
-public.voice_stt_jobs | deleted | error_code external_job_id provider raw_output_gcs_uri status track_role user_id | Cascades from voice_recordings and users; the raw output it names is under stt-raw/<user>/, which the voice worker's purge deletes.
-public.voice_people | deleted | aliases canonical_name user_id | Cascades from users.
+public.voice_recordings | deleted | audio_retention audio_tracks capture_mode error_code space status title title_source upload_sessions user_id | Cascades from users; deleting one recording keeps a tombstone row (no transcript) for sync until the reaper removes it. Its audio objects and upload sessions are purged by the voice worker before and after erasure (milton_app.voice_purge).
 public.voice_speakers | deleted | display_name raw_label role suggested_name suggestion_evidence user_id | Cascades from voice_recordings and users.
 public.voice_segments | deleted | text user_id | Cascades from voice_speakers, voice_recordings and users.
 public.voice_chunks | deleted | content kind speaker_names tsv user_id | Cascades from voice_recordings and users.
 public.voice_reaper | hidden | orphan_cursor | Where the voice reaper's orphan sweep resumes: the last audio/ object name a pass examined, which names an account and recording. Not tied to any account; each pass (every 5 minutes) moves it on, and a walk that reaches the end clears it, so an erased account's name stays at most until the sweep passes it.
-public.voice_summaries | deleted | markdown model structured_json template_id user_id | Cascades from voice_recordings and users.
+public.voice_summaries | deleted | markdown model structured_json user_id | Cascades from voice_recordings and users.
 public.stripe_events | not-personal | id payload_sha256 type | Event ID, type and body hash, never the payload.
 milton_app.session | deleted | binding email generation incarnation issuer sid subject token_hash | Deleted with the writing (server/src/auth-lifecycle.ts).
 milton_app.account_fingerprint | deleted | fingerprint user_id | Cascades from users.

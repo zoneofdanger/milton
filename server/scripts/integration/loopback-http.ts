@@ -632,21 +632,12 @@ export const loopbackHttpStages: readonly IntegrationStage<ServerIntegrationCont
           // and the marker in its words, so erasure must cascade through each
           // composite foreign key.
           const recording = randomUUID(),
-            person = randomUUID(),
             speaker = randomUUID();
           for (const [statement, params] of [
             ["INSERT INTO voice_accounts(user_id) VALUES($1)", []],
             [
-              "INSERT INTO voice_byok_keys(user_id,provider,key_version,wrapped_dek,ciphertext,nonce,last4) VALUES($1,'deepgram',1,'\\x01','\\x02',decode(repeat('00',12),'hex'),'wxyz')",
-              [],
-            ],
-            [
               "INSERT INTO voice_usage_periods(user_id,period_key,billed_seconds) VALUES($1,'trial',60)",
               [],
-            ],
-            [
-              "INSERT INTO voice_people(id,user_id,canonical_name) VALUES($2,$1,'Fictional Teammate')",
-              [person],
             ],
             [
               "INSERT INTO voice_recordings(id,user_id,sync_seq,title,capture_mode,audio_retention,status,recorded_at) VALUES($2,$1,1,'Fictional standup','dual_track','keep','ready',now())",
@@ -657,12 +648,8 @@ export const loopbackHttpStages: readonly IntegrationStage<ServerIntegrationCont
               [recording],
             ],
             [
-              "INSERT INTO voice_stt_jobs(user_id,recording_id,track_role,provider,status) VALUES($1,$2,'system','gemini','completed')",
-              [recording],
-            ],
-            [
-              "INSERT INTO voice_speakers(id,user_id,recording_id,raw_label,role,person_id) VALUES($3,$1,$2,'A','remote',$4)",
-              [recording, speaker, person],
+              "INSERT INTO voice_speakers(id,user_id,recording_id,raw_label,role) VALUES($3,$1,$2,'A','remote')",
+              [recording, speaker],
             ],
             [
               "INSERT INTO voice_segments(user_id,recording_id,speaker_id,seq,start_ms,end_ms,text) VALUES($1,$2,$3,0,0,1000,$4)",

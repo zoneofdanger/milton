@@ -392,11 +392,6 @@ export const voiceStages: readonly IntegrationStage<ServerIntegrationContext>[] 
         );
         await denied(
           mcpPool,
-          "SELECT ciphertext FROM voice_byok_keys",
-          "MCP reads no stored key",
-        );
-        await denied(
-          mcpPool,
           "SELECT suggested_name FROM voice_speakers",
           "MCP reads no unconfirmed name",
         );

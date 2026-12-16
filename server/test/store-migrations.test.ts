@@ -309,17 +309,6 @@ test("schema declarations generate the same surviving tables, constraints and in
     await generated.exec(statements.join("\n"));
     const actual = await schemaCatalog(local.pg),
       expected = await schemaCatalog(generated);
-    // Drizzle cannot declare SET NULL for one column of a composite key; 0019
-    // adds "(person_id)" by hand, so deleting a person never nulls user_id.
-    for (const c of expected.constraints as {
-      conname: string;
-      definition: string;
-    }[])
-      if (c.conname === "voice_speakers_person_fk")
-        c.definition = c.definition.replace(
-          / ON DELETE SET NULL$/,
-          " ON DELETE SET NULL (person_id)",
-        );
     for (const key of ["tables", "columns", "constraints", "indexes"] as const)
       expect(actual[key]).toEqual(expected[key]);
   } finally {
@@ -394,14 +383,11 @@ test("the runtime has only current grants, its guards hold, and later tables inh
       users: "DELETE,INSERT,SELECT,UPDATE",
       // 0019 revokes the legacy group's default grants on every voice table.
       voice_accounts: "",
-      voice_byok_keys: "",
       voice_chunks: "",
-      voice_people: "",
       voice_reaper: "",
       voice_recordings: "",
       voice_segments: "",
       voice_speakers: "",
-      voice_stt_jobs: "",
       voice_summaries: "",
       voice_usage_periods: "",
       voice_usage_reservations: "",

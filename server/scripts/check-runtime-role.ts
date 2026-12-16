@@ -84,7 +84,6 @@ export async function checkProductRuntimeRole(
         AND NOT has_any_column_privilege('public.voice_accounts','INSERT,UPDATE,REFERENCES')
         AND NOT has_table_privilege('public.voice_accounts','DELETE')
         AND NOT has_any_column_privilege('public.voice_recordings','SELECT,INSERT,UPDATE,REFERENCES')))
-      AND coalesce(${service}<>'mcp' OR NOT has_any_column_privilege((SELECT c.oid FROM pg_class c JOIN pg_namespace n ON n.oid=c.relnamespace WHERE n.nspname='public' AND c.relname='voice_byok_keys'),'SELECT,INSERT,UPDATE,REFERENCES'),true)
       AS scoped,
       EXISTS(SELECT 1 FROM pg_db_role_setting s JOIN pg_database d ON d.oid=s.setdatabase
         WHERE d.datname=current_database() AND s.setrole=r.oid

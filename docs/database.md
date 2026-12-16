@@ -119,7 +119,10 @@ updated_at)`). Neither runtime can update a memo's words (a replace deletes the 
     `0020` columns of `voice_recordings` (the automatic try counter and slow retry
     rounds, when Cloud Tasks last took the stage, the person's Retry and re-summarize
     counts) and on `voice_usage_reservations.period_key`, which a person's Retry
-    reserves against the period current then. MCP and the app get nothing new.
+    reserves against the period current then, and SELECT plus `UPDATE` of
+    `orphan_cursor` and `updated_at` on the one-row `voice_reaper` (no INSERT or
+    DELETE: `0020` inserts its row and revokes the legacy login). MCP and the app get
+    nothing new.
 - `trial_accounts.stripe_revision` (Drizzle `0011`) needs no grant file: app's
   table-wide grant on `trial_accounts` (005) covers it, and MCP's column list leaves it
   out.
@@ -309,7 +312,9 @@ updated_at)`). Neither runtime can update a memo's words (a replace deletes the 
   retry rounds used and the next one's time), `enqueued_at` (when Cloud Tasks last took
   the current stage version), `person_retries` and `resummarize_requests` (the person's
   own requests), a check that the four counters are non-negative, the two retention
-  indexes above and the open-reservations index. Then owner file `020`, then the code
+  indexes above and the open-reservations index, and creates the one-row
+  `voice_reaper` table (where the orphan sweep stopped; it holds no account). Then
+  owner file `020`, then the code
   ([voice](voice.md)).
 - The unread `deleted_identities` table (`0005`), the legacy mapping table
   `milton_app.legacy_mapping` (owner file `008`), the generated `payload_bytes` columns (`0006`), the daily allowance's

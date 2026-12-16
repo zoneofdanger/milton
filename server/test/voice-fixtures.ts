@@ -93,9 +93,15 @@ export function fakeGcs() {
     async deleteObject(object) {
       objects.delete(object);
     },
-    async listObjects(prefix, { maxResults = 1000, pageToken } = {}) {
+    async listObjects(
+      prefix,
+      { maxResults = 1000, pageToken, startOffset } = {},
+    ) {
       const names = [...objects.keys()]
-        .filter((name) => name.startsWith(prefix))
+        .filter(
+          (name) =>
+            name.startsWith(prefix) && (!startOffset || name >= startOffset),
+        )
         .sort();
       const start = pageToken ? Number(pageToken) : 0;
       const slice = names.slice(start, start + maxResults);

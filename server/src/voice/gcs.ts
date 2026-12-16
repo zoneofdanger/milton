@@ -136,10 +136,15 @@ export interface GcsClient {
     prefix: string,
     limit?: number,
   ): Promise<{ deleted: number; remaining: number }>;
-  /** One page of objects under `prefix`, with when each last changed. */
+  /** One page of objects under `prefix`, in name order, with when each last
+   * changed; from `startOffset` (that name or any after it) when given. */
   listObjects(
     prefix: string,
-    options?: CallOptions & { maxResults?: number; pageToken?: string },
+    options?: CallOptions & {
+      maxResults?: number;
+      pageToken?: string;
+      startOffset?: string;
+    },
   ): Promise<{ items: { name: string; updated?: string }[]; next?: string }>;
 }
 
@@ -192,14 +197,21 @@ export function cloudStorage(options: {
     {
       maxResults = 1000,
       pageToken,
+      startOffset,
       signal,
-    }: { maxResults?: number; pageToken?: string; signal?: AbortSignal } = {},
+    }: {
+      maxResults?: number;
+      pageToken?: string;
+      startOffset?: string;
+      signal?: AbortSignal;
+    } = {},
   ) => {
     const query = new URLSearchParams({
       prefix,
       maxResults: String(maxResults),
       fields: "items(name,updated),nextPageToken",
       ...(pageToken ? { pageToken } : {}),
+      ...(startOffset ? { startOffset } : {}),
     });
     const body = (await (
       await call(`${API}/storage/v1/b/${bucket}/o?${query}`, { signal })

@@ -13,6 +13,7 @@ import { createVoiceApi, type VoiceApiDeps } from "../src/voice/api";
 import {
   createVoiceWorker,
   invalidTaskLine,
+  ORPHAN_DELETE_CAP,
   stageFailedLine,
   stageWaitingLine,
 } from "../src/voice/worker";
@@ -1263,6 +1264,53 @@ test("a removal stands when storage can't be cleared, and the reaper finishes it
     expect(f.gcs.objects.has(fresh)).toBe(true);
   } finally {
     quiet.mockRestore();
+    await f.local.dispose();
+  }
+});
+
+test("the orphan sweep resumes where the last pass stopped and starts again at the top after the end", async () => {
+  const f = await voiceFixture();
+  try {
+    const { userId } = await f.account("voice-orphan-walk");
+    const reap = async () => {
+      const res = await f.worker(
+        new Request("http://worker.example/internal/voice/reap", {
+          method: "POST",
+          headers: { [WORKER_SECRET_HEADER]: WORKER_SECRET },
+        }),
+      );
+      expect(res.status).toBe(200);
+      return ((await res.json()) as { orphans: number }).orphans;
+    };
+    const cursor = async () =>
+      (
+        await f.local.db.query<{ c: string | null }>(
+          sql`SELECT orphan_cursor AS c FROM voice_reaper`,
+        )
+      )[0]!.c;
+    const orphan = (n: number) => {
+      const name = `audio/${userId}/${`1${String(n).padStart(7, "0")}`}-0000-4000-8000-000000000000/mic.flac`;
+      f.gcs.put(name, mic);
+      f.gcs.age(name, 11 * 60 * 1000);
+      return name;
+    };
+    // One more than a pass may delete: the pass stops at the cap.
+    const names = Array.from({ length: ORPHAN_DELETE_CAP + 1 }, (_, n) =>
+      orphan(n),
+    );
+    expect(await reap()).toBe(ORPHAN_DELETE_CAP);
+    expect(await cursor()).toBe(names[ORPHAN_DELETE_CAP - 1]!);
+    // An orphan sorting before where it stopped waits for the next walk.
+    const early = `audio/${userId}/00000000-0000-4000-8000-000000000000/mic.flac`;
+    f.gcs.put(early, mic);
+    f.gcs.age(early, 11 * 60 * 1000);
+    expect(await reap()).toBe(1);
+    expect(f.gcs.objects.has(names[ORPHAN_DELETE_CAP]!)).toBe(false);
+    expect(f.gcs.objects.has(early)).toBe(true);
+    expect(await cursor()).toBeNull();
+    expect(await reap()).toBe(1);
+    expect(f.gcs.objects.has(early)).toBe(false);
+  } finally {
     await f.local.dispose();
   }
 });

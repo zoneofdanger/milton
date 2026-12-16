@@ -1745,6 +1745,23 @@ export function voiceWorkerStore(db: StoreDatabase) {
       });
     },
 
+    /** Where the orphan sweep resumes: the last audio/ object name a pass
+     * examined, or null to start at the top (voice_reaper's one row). */
+    async orphanCursor() {
+      return (
+        (
+          await db.query<{ cursor: string | null }>(
+            sql`SELECT orphan_cursor AS cursor FROM voice_reaper WHERE singleton=1`,
+          )
+        )[0]?.cursor ?? null
+      );
+    },
+    async saveOrphanCursor(cursor: string | null) {
+      await db.query(
+        sql`UPDATE voice_reaper SET orphan_cursor=${cursor},updated_at=now() WHERE singleton=1`,
+      );
+    },
+
     /** Of the given recordings, the ones still live on an active account
      * not being deleted: their audio/ objects are not orphans. */
     async liveRecordings(pairs: { user_id: string; id: string }[]) {

@@ -67,9 +67,12 @@ export const POST_ERASE_SWEEPS = 5;
 /** Recordings one reap pass looks at, of each kind. */
 export const REAP_BATCH = 50;
 /** audio/ objects one list page checks, pages walked, and orphans deleted in
- * one reap pass. */
+ * one reap pass. Each pass resumes where the last stopped (voice_reaper), so
+ * 10 pages of 1,000 a pass, every 5 minutes, walk 2.88 million objects a
+ * day: the whole bucket within a day up to that size, at most 10 list calls
+ * and 10 queries a pass. */
 export const ORPHAN_PAGE_SIZE = 1_000;
-export const ORPHAN_MAX_PAGES = 50;
+export const ORPHAN_MAX_PAGES = 10;
 export const ORPHAN_DELETE_CAP = 200;
 export const ORPHAN_BUDGET_MS = 60_000;
 /** A provider call's usage write is tried this many times, 0.5 s and then
@@ -549,55 +552,83 @@ export function createVoiceWorker(
     );
   }
 
-  /** Walks audio/{account}/{recording}/ pages (up to ORPHAN_MAX_PAGES pages,
-   * ORPHAN_DELETE_CAP deletes, or ORPHAN_BUDGET_MS) and deletes objects older
-   * than the grace whose recording is not live on an active account (erased,
-   * tombstoned or never recorded). */
+  /** Walks audio/{account}/{recording}/ pages from where the last pass
+   * stopped (up to ORPHAN_MAX_PAGES pages, ORPHAN_DELETE_CAP deletes, or
+   * ORPHAN_BUDGET_MS) and deletes objects older than the grace whose
+   * recording is not live on an active account (erased, tombstoned or never
+   * recorded). Where it stopped is kept for the next pass; a walk that
+   * reaches the end starts again at the top. */
   async function sweepOrphans() {
     const started = Date.now();
     const cutoff = started - ORPHAN_GRACE_MS;
     let deleted = 0;
+    // The last object name examined: the listing resumes at it (startOffset
+    // includes it, so it is skipped), or at the top when null.
+    let cursor = await store.orphanCursor();
+    // Every page of one listing repeats its startOffset beside the page
+    // token, as Cloud Storage expects the same query on each page.
+    const from = cursor;
     let pageToken: string | undefined;
-    for (let page = 0; page < ORPHAN_MAX_PAGES; page++) {
-      if (
-        deleted >= ORPHAN_DELETE_CAP ||
-        Date.now() - started >= ORPHAN_BUDGET_MS
-      )
-        break;
-      const { items, next } = await deps.gcs.listObjects("audio/", {
-        maxResults: ORPHAN_PAGE_SIZE,
-        ...(pageToken ? { pageToken } : {}),
-      });
-      const found: { name: string; user_id: string; id: string }[] = [];
-      for (const item of items) {
-        const updated = item.updated ? Date.parse(item.updated) : NaN;
-        if (!(updated < cutoff)) continue;
-        const [, userId, recordingId] = item.name.split("/");
+    let stopped = false;
+    try {
+      for (let page = 0; page < ORPHAN_MAX_PAGES && !stopped; page++) {
         if (
-          !userId ||
-          !recordingId ||
-          !ACCOUNT_ID.test(userId) ||
-          !UUID.test(recordingId)
+          deleted >= ORPHAN_DELETE_CAP ||
+          Date.now() - started >= ORPHAN_BUDGET_MS
         )
-          continue;
-        found.push({ name: item.name, user_id: userId, id: recordingId });
-      }
-      if (found.length) {
-        const live = await store.liveRecordings(
-          [
-            ...new Map(found.map((f) => [`${f.user_id}/${f.id}`, f])).values(),
-          ].map(({ user_id, id }) => ({ user_id, id })),
-        );
-        for (const f of found) {
-          if (deleted >= ORPHAN_DELETE_CAP) break;
-          if (!live.has(`${f.user_id}/${f.id}`)) {
-            await deps.gcs.deleteObject(f.name);
+          break;
+        const { items, next } = await deps.gcs.listObjects("audio/", {
+          maxResults: ORPHAN_PAGE_SIZE,
+          ...(from ? { startOffset: from } : {}),
+          ...(pageToken ? { pageToken } : {}),
+        });
+        const parsed = items
+          .filter((item) => item.name !== from)
+          .map((item) => {
+            const updated = item.updated ? Date.parse(item.updated) : NaN;
+            const [, userId, recordingId] = item.name.split("/");
+            const candidate =
+              updated < cutoff &&
+              !!userId &&
+              !!recordingId &&
+              ACCOUNT_ID.test(userId) &&
+              UUID.test(recordingId);
+            return { name: item.name, userId, recordingId, candidate };
+          });
+        const found = parsed.filter((p) => p.candidate);
+        const live = found.length
+          ? await store.liveRecordings([
+              ...new Map(
+                found.map((f) => [
+                  `${f.userId}/${f.recordingId}`,
+                  { user_id: f.userId!, id: f.recordingId! },
+                ]),
+              ).values(),
+            ])
+          : new Set<string>();
+        for (const p of parsed) {
+          if (p.candidate && !live.has(`${p.userId}/${p.recordingId}`)) {
+            if (deleted >= ORPHAN_DELETE_CAP) {
+              stopped = true;
+              break;
+            }
+            await deps.gcs.deleteObject(p.name);
             deleted++;
           }
+          cursor = p.name;
         }
+        if (stopped) break;
+        if (!next) {
+          // The end: the next pass starts at the top.
+          cursor = null;
+          break;
+        }
+        pageToken = next;
       }
-      if (!next) break;
-      pageToken = next;
+    } finally {
+      // Kept even when a call threw, so the next pass resumes after what
+      // this one examined.
+      await store.saveOrphanCursor(cursor);
     }
     return deleted;
   }

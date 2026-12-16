@@ -55,6 +55,9 @@ client. Both services serve in production; which revisions serve is in
   - `voice_chunks`: bounded transcript and summary chunks (at most 8,000 characters)
     with speaker names, searched through a generated `simple` text-search vector.
   - `voice_summaries`: summary versions, at most one current per recording.
+  - `voice_reaper` (`0020`): one row (`singleton = 1`) holding where the orphan sweep
+    stopped (`orphan_cursor`, an `audio/` object name or NULL). It names no account and
+    holds nothing a person wrote.
 - `usage_calls` accepts `list_transcripts`, `search_transcripts` and `get_transcript`
   beside the existing tools.
 - `store_config.voice_enabled` (default false) is the owner's activation switch: set it
@@ -269,9 +272,14 @@ flight (about 96 MB each), about 1.4 GB at the peak by arithmetic, not measured.
     `finalized_at` (`PAUSED_AUDIO_DAYS`: past the next monthly period with margin), then
     ends each `failed` with `quota_expired`, which a sync shows; meanwhile finalize and
     Retry answer 409 `audio_gone` for it;
-  - walks `audio/` pages (up to 50 pages of 1,000 objects, 200 deletes or 60 s per pass)
-    and deletes objects older than 10 minutes (a finalize may still be committing) whose
-    recording is not live on an active account.
+  - walks `audio/` pages from where the last pass stopped (up to 10 pages of 1,000
+    objects, 200 deletes or 60 s per pass) and deletes objects older than 10 minutes (a
+    finalize may still be committing) whose recording is not live on an active account.
+    The last object name it examined is kept in `voice_reaper.orphan_cursor`, saved even
+    when the pass threw, and the next pass lists from it; a walk that reaches the end
+    clears it, so the next starts at the top. At one pass every 5 minutes that walks
+    2.88 million objects a day, so the whole bucket is checked within a day up to that
+    size.
   - if any step or item threw (a lost enqueue, a storage or database error), finishes
     the rest but answers 503 with its counts, so a reap that keeps failing stops the
     200s that page when missing ([alerts](deploy/alerts.md)). Cloud Scheduler does not

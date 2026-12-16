@@ -397,6 +397,7 @@ test("the runtime has only current grants, its guards hold, and later tables inh
       voice_byok_keys: "",
       voice_chunks: "",
       voice_people: "",
+      voice_reaper: "",
       voice_recordings: "",
       voice_segments: "",
       voice_speakers: "",

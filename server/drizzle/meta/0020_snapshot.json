@@ -1,5 +1,5 @@
 {
-  "id": "a503b1bc-dbe4-49b7-8821-c37d1ce38f81",
+  "id": "58193e47-a6be-40cf-979b-60430088b8e7",
   "prevId": "ab747359-55bf-42ea-8c99-205b3a09d2a9",
   "version": "7",
   "dialect": "postgresql",
@@ -1671,6 +1671,44 @@
         "voice_people_name": {
           "name": "voice_people_name",
           "value": "char_length(\"voice_people\".\"canonical_name\") BETWEEN 1 AND 100 AND \"voice_people\".\"canonical_name\" = btrim(\"voice_people\".\"canonical_name\") AND \"voice_people\".\"canonical_name\" !~ '[[:cntrl:]]'"
+        }
+      },
+      "isRLSEnabled": false
+    },
+    "public.voice_reaper": {
+      "name": "voice_reaper",
+      "schema": "",
+      "columns": {
+        "singleton": {
+          "name": "singleton",
+          "type": "integer",
+          "primaryKey": true,
+          "notNull": true,
+          "default": 1
+        },
+        "orphan_cursor": {
+          "name": "orphan_cursor",
+          "type": "text",
+          "primaryKey": false,
+          "notNull": false
+        },
+        "updated_at": {
+          "name": "updated_at",
+          "type": "timestamp with time zone",
+          "primaryKey": false,
+          "notNull": true,
+          "default": "now()"
+        }
+      },
+      "indexes": {},
+      "foreignKeys": {},
+      "compositePrimaryKeys": {},
+      "uniqueConstraints": {},
+      "policies": {},
+      "checkConstraints": {
+        "voice_reaper_singleton": {
+          "name": "voice_reaper_singleton",
+          "value": "\"voice_reaper\".\"singleton\" = 1"
         }
       },
       "isRLSEnabled": false

@@ -1,0 +1,243 @@
+---
+name: mac
+description: The Milton Voice Mac app: capture, the durable journal, FLAC, sign-in, upload, ~/Transcripts sync, the menu bar UI, bundling and what is unverified
+type: behaviour
+covers:
+  - apps/mac/**
+---
+
+# Mac app
+
+Milton Voice for macOS (`apps/mac`) records a call on the Mac, keeps every sample durable
+on disk, uploads the audio to the voice API, and writes each transcript into
+`~/Transcripts` as Markdown. It is a SwiftPM package (Swift 6, macOS 14.2 or later) using
+Apple's frameworks and `sqlite3` only, with no third-party package. It is not released or
+signed for distribution yet, and the voice API it calls is not deployed.
+
+## Targets and checks
+
+- `MiltonVoiceCore` (library): capture, journal, FLAC, auth, the API client, upload and
+  sync. Everything but the live audio devices runs headlessly.
+- `MiltonVoice` (executable): the SwiftUI and AppKit menu bar app.
+- `MiltonVoiceCrashWriter` (executable): a test helper the crash test starts and kills;
+  never bundled.
+- `MiltonVoiceCoreTests`: XCTest, run with `cd apps/mac && swift test`. It reaches no real
+  server (the voice API, Cloud Storage and the auth service are in-process fakes; only the
+  sign-in test opens a listener on `127.0.0.1`), writes no real Keychain item and asks for
+  no microphone permission.
+- `swift build`, `swift build -c release` and `swift test` are run by hand; CI does not
+  build the app yet. `.build/` and `.swiftpm/` are ignored, and no image or site upload
+  reads `apps/mac` ([checks](checks.md)).
+
+## The UI
+
+- A menu bar item (`LSUIElement`, no Dock icon) opens a dropdown: Start or Stop, Dual
+  track or Mic only, a permission banner with Open System Settings, upload and quota
+  status, the recordings held on this Mac, five recent recordings, Open Library (⌘L),
+  Open `~/Transcripts`, Settings (⌘,) and Quit.
+- A recording held on this Mac (paused over quota, upload stopped, damaged by a crash, or
+  deleted on Milton) shows what it waits for and offers Retry (Upload anyway when damaged,
+  Upload again when deleted on Milton), Reveal Audio and Discard, which asks first because
+  the audio is the only copy. Another account's recordings are listed, never uploaded.
+- While recording, a dark frosted pill (a 268 × 42 non-activating panel on every Space,
+  never taking focus, remembering where it was dragged) shows a pulsing stamp-red light,
+  the elapsed time, mic and system levels, the capture mode and Stop; during the silence
+  warning it adds a countdown bar and Keep.
+- The library window lists recordings (search by title, filter by status) and shows one:
+  TL;DR, summary, speakers with rename and Accept for a suggested name (with the quoted
+  evidence), the verbatim `[HH:MM:SS]` transcript without mic bleed, Copy Markdown, Reveal
+  in Finder, Re-summarize, Retry and Delete (confirmed). The summary's inline Markdown is
+  rendered with every link removed, so model or transcript text never becomes a clickable
+  URL.
+- Settings: sign in with Milton or paste a Read and write connection key, sign out; the
+  transcripts folder and Sync Now; default audio retention (`keep`, `30d`,
+  `delete_after_stt`); whether AIs may read transcripts (`mcp_transcripts_enabled`); the
+  period's quota; provider keys (stored and revoked; v0 transcribes on Gemini).
+- Colors come from the Carbon Copy theme (`packages/theme/base.css`), light and dark;
+  timers and metadata are monospaced.
+
+## Capture
+
+- Mic: `AVAudioEngine` input with voice processing off. System audio (Dual track): a
+  private Core Audio process tap of everything but this app, in a private aggregate device
+  with drift compensation (a tap or device that fails to set up is destroyed again). Both
+  are converted to 16 kHz mono 16-bit PCM, and the converter is flushed at stop so no
+  track loses its tail.
+- Every device and engine change (start, stop, the sleep seal, a configuration change,
+  ending the probe) runs on one serial queue; samples are copied out of the device buffer
+  inside its callback and converted and written on a second serial queue.
+- An engine configuration change (a new input device or format) is journaled, the old tap
+  and converter are replaced by ones for the new format (the old tail written), the next
+  buffer anchors the new clock, and the engine restarts.
+- System-audio permission fails silently (the tap delivers zeros), so a private, muted
+  tap of the app's own process listens for the first 3 seconds (at most 5) while the app
+  plays a quiet tone. The tap starts before the tone and the tone stops first, so the tone
+  is never heard; if the tap cannot start, no tone plays. Zeros on both mean the
+  permission is off, and the UI says so.
+- Each track gets a clock anchor (sample index, buffer host time) every 10 s; a default
+  device change is journaled as a discontinuity that no alignment interpolates across.
+  When packaging a dual-track recording with anchors on both tracks, the system track is
+  mapped onto the mic track's timeline (its start offset as silence or trimmed samples,
+  and clock drift as a dropped or repeated sample per second where needed).
+- Mic anchors are sent as `time_anchors`, thinned evenly (keeping the first, the last and
+  those either side of a route change) until there are at most 2,000 and the whole
+  `POST /v1/recordings` body is at most 56 KiB, under the server's 65,536-byte limit; four
+  hours of anchors every 10 s would not fit unthinned.
+- Silence auto-stop is shared by both tracks: a 20 ms frame counts when it is 9 dB above
+  that track's adaptive noise floor and above −70 dBFS, three times within 300 ms. After
+  14 minutes without activity the pill warns; at 15 minutes recording stops and both
+  tracks are trimmed at the last activity plus 2 s. The silence buffers hold at most 30 s
+  per track, and a track stalled for 2 s counts as silence.
+- Recordings stop at 4 hours, the server's limit: by the detector, by a once-a-second
+  check of elapsed time and samples (so a stalled track cannot defeat it), and in the
+  packager, which never encodes more than 230,400,000 samples per track.
+
+## Durability
+
+- Audio goes into rolling 30 s CAF segments written by hand: the data chunk is open-ended,
+  so a file cut short by a crash is still valid up to its last whole frame. A short or
+  interrupted `write` is continued, so samples never shift. Sealing patches the size and
+  calls `F_FULLFSYNC`.
+- One copy of the app runs per user: `LSMultipleInstancesProhibited`, and an exclusive
+  `flock` on `app.lock` beside the journal taken before crash recovery, so a second copy
+  never seals the first copy's live recording.
+- The journal is SQLite (`~/Library/Application Support/MiltonVoice/journal.db`, WAL,
+  `synchronous=FULL`, `fullfsync` and `checkpoint_fullfsync` on), in a folder excluded from
+  Time Machine. It holds recordings, segments, anchors, route changes, upload sessions with
+  their confirmed offsets, each FLAC's size, SHA-256 and CRC32C, the sync manifest and the
+  sync cursor. It holds no token or key.
+- On sleep (`NSWorkspace.willSleepNotification`) the inputs stop first, the capture queue
+  gets at most 25 ms to drain what it holds, the converters' tails are written and the
+  open segments sealed locally, with no network call. At launch and on wake, crash
+  recovery seals whatever a crash left open (dropping a torn trailing frame), then each
+  recording is trimmed and encoded, its encode proved lossless, and its upload resumed.
+- Crash recovery first checks every segment without changing a file. A missing segment,
+  a sealed segment whose SHA-256 changed, or an open one holding fewer frames than the
+  journal had made durable marks the recording `damaged`: its files stay exactly as found
+  and nothing uploads or deletes it until the person chooses Upload anyway or Discard.
+
+## Upload
+
+- FLAC is encoded with Core Audio's own encoder (16 kHz, mono, 16-bit), streamed so a
+  4-hour track never sits in memory, and checked: the decoded samples' SHA-256 equals the
+  source's and STREAMINFO is the format the server accepts. Each FLAC is `F_FULLFSYNC`ed
+  before the journal records it. A dual-track recording whose system track captured
+  nothing uploads as mic only.
+- `POST /v1/recordings` declares each track's size and CRC32C. Each track then goes to its
+  Cloud Storage resumable session in 8 MiB `PUT`s (`Content-Range`), the last carrying
+  `x-goog-hash: crc32c=`; a dropped connection is resumed from a `bytes */N` probe (308).
+  More than three 308s in a row that do not move the offset stop the upload. The Mac
+  never sends its sign-in to Cloud Storage.
+- Audio goes only to a session URL starting
+  `https://storage.googleapis.com/upload/storage/v1/b/`, checked when the voice API hands
+  it out and again before every `PUT` and probe. The voice API's address is
+  `https://voice.meetmilton.com` unless `voiceAPIBaseURL` names HTTPS on `meetmilton.com`
+  or a subdomain (loopback HTTP only in a debug build). No HTTP redirect is ever followed.
+- The Mac re-checks the FLAC's size and SHA-256 before uploading. If it changed and the
+  segments are intact, the recording is encoded again from them (under a new recording
+  id); otherwise it is held for the person.
+- Local audio is deleted only when `POST …/finalize` answers 200 for this recording's own
+  id with `transcribing`, `transcript_ready`, `summarizing`, `ready` or `summary_failed`.
+  Anything else keeps it. A network error, a 5xx or a 429 waits and retries with backoff
+  (1 minute doubling to 1 hour); a refusal retrying cannot fix (another 4xx, such as
+  `invalid_flac` or a CRC mismatch, `failed`, `byok_key_error`, or a failed check) is held
+  as needing attention for Retry; `200 quota_paused` waits for Retry.
+- An expired session (404, 410 or 499), a taken id, or a recording the server reaped before
+  finalize was ever asked starts the upload again under a new recording id from the FLAC
+  on disk, backing off exponentially if it fails again. Once finalize has been asked, a
+  missing server copy (a 404 from finalize, or a deletion from sync) may have been
+  accepted and deleted elsewhere: the audio is kept as deleted on Milton for the person
+  to upload again or discard, never re-uploaded on its own.
+- Recordings belong to the account signed in when they were made (one made signed out is
+  claimed by the next account that uploads). Only the signed-in account's recordings
+  upload, and every in-flight register, chunk upload, finalize and sync call verifies the
+  active credential still belongs to that account; switching accounts mid-flight stops
+  immediately without uploading or finalizing under the new account or overwriting the
+  new account's sync cursor. Another account's recordings stay on this Mac untouched
+  until that account signs in again. A connection key and a browser sign-in, or two keys,
+  count as different accounts.
+
+## Sign-in
+
+- OAuth 2.0 with PKCE (S256) against `auth.meetmilton.com`: discovery, dynamic
+  registration as a native public client, the authorize page in the browser with
+  `resource=https://mcp.meetmilton.com/mcp` and scopes `openid milton:read milton:write`,
+  and a listener on `http://127.0.0.1:<port>/callback` that answers a callback with
+  another `state` 400 and keeps waiting. Discovery must name the issuer
+  `https://auth.meetmilton.com/api/auth`, and every endpoint must be HTTPS on its origin.
+  The registered client id is kept per issuer and reused, so signing in again registers
+  no new client; it is forgotten when a sign-in with it fails. Or a pasted connection key
+  in Milton's exact format (`mk_`, a 22-character id, `_`, a 43-character secret), which
+  must be Read and write.
+- A new sign-in shows as signed in only after `GET /v1/settings` accepts it: a 401 or 403
+  signs out again with the reason (a network error keeps it and says so). Its account is
+  `oauth:` and the SHA-256 of the access token's issuer and subject, or `key:` and the
+  SHA-256 of the key's public `mk_<id>` part; the secret is never stored outside the
+  Keychain. Switching account resets the sync cursor and clears the cached library and
+  manifest (transcript files stay).
+- Credentials live only in the Keychain, as one item, so the access and refresh tokens
+  always change together. The item asks for
+  `kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly`, but in the file-based login keychain
+  the app uses, macOS does not enforce that attribute: the item is protected by the login
+  keychain's lock and the item's access control instead.
+- Refresh is single-flight: however many requests find the token expired or get a 401,
+  one refresh spends the single-use refresh token and every caller waits for its
+  successor, which is kept in the Keychain first (or, if the Keychain refuses, in memory
+  until the next request saves it). A refused grant signs out, and the app shows it
+  signed out; a network error does not. Each sign-in, sign-out and expiry starts a new
+  generation, and a refresh from an older one changes nothing, so a late refresh never
+  overwrites a newer sign-in or clears a fresh grant.
+
+## Transcript sync
+
+- `GET /v1/sync` is paged from a saved cursor, which moves only past items applied. Calls
+  made while a sync runs join it, so pages never interleave. Before fetching, the engine
+  verifies the transcripts folder is writable. An item whose id is not a lowercase UUID is
+  skipped, and one no newer than what was applied for its recording is stale and ignored.
+  A per-item error holds the cursor just before it while the rest of the page still applies;
+  after five failed tries it is skipped. A systemic storage error (unwritable folder,
+  read-only volume, out of space, or SQLite failure) stops the page immediately and never
+  skips items.
+- The cursor and manifest belong to the transcripts folder and active account: choosing
+  another folder or switching accounts invalidates and cancels any running sync, starts the
+  sync over, and prevents stale pages from updating the reset state.
+- Each recording has one file, `YYYY/MM/YYYY-MM-DD-HHmm-<first 8 of its id>.md` in the
+  Mac's time zone when first written, so a retitle keeps it. Writes go to a temp file
+  beside it and `rename()`.
+- A file is replaced only while its SHA-256 is the one Milton last wrote. If the person
+  edited it, their file stays and the server's version is written to
+  `<stem>.conflict-YYYYMMDD-HHmmss.md`, with `-2`, `-3`… so no conflict file is
+  overwritten; the same text already in a conflict file beside it is not written again.
+  The SHA-256 is checked once more just before the rename, so a save by the person in
+  between also keeps their file and puts the update beside it. A file the person deleted
+  is written again only when the server's text changes.
+- On a deletion, an unmodified file moves to `~/Transcripts/.trash/` and an edited one stays,
+  flagged `tombstoned_local_edit`. Audio the journal still holds under that id is never
+  deleted: uploaded again under a new id if finalize was never asked (the Mac was offline
+  over a day and the server reaped the stale upload), otherwise kept as deleted on Milton
+  (see Upload). Deleting from the app discards the local audio first, so its own deletion
+  is never re-uploaded.
+
+## Bundle
+
+`apps/mac/scripts/bundle-app.sh` builds release and assembles `.build/MiltonVoice.app`
+with `Support/Info.plist` (`com.meetmilton.voice`, `LSUIElement`,
+`LSMultipleInstancesProhibited`, and only the microphone and system-audio usage strings). It signs ad hoc unless
+`MILTON_VOICE_SIGN_IDENTITY` names a Developer ID identity, which adds the hardened runtime
+and `Support/MiltonVoice.entitlements` (audio input). No key is in the repository.
+
+## Unverified
+
+Checked only by hand or not at all, because tests cannot reach the hardware or services:
+
+- live capture on real devices: the process tap, the permission probe (that the tone is
+  never heard) and its prompts, AirPods and Bluetooth route changes mid-call and the
+  engine restart after a configuration change, and drift on real clocks;
+- the sleep seal's timing on a real sleep with live devices, and resuming after real
+  sleep and network loss;
+- the sign-in against the live auth service (dynamic registration of a loopback redirect,
+  a later sign-in reusing that client with another port, and that its access tokens are
+  JWTs carrying `iss` and `sub`) and the real Keychain;
+- the voice API itself, which is not deployed: its address (`voice.meetmilton.com`, set
+  by the `voiceAPIBaseURL` default) and real Cloud Storage session URLs;
+- notarization, Developer ID signing and the app's look on screen.

@@ -1,0 +1,304 @@
+import XCTest
+@testable import MiltonVoiceCore
+
+/// A fake Milton auth service: discovery, registration and a token endpoint that rotates its
+/// single-use refresh tokens and refuses a spent one (invalid_grant).
+final class FakeAuthServer: HTTPTransport, @unchecked Sendable {
+    private let lock = NSLock()
+    private(set) var tokenCalls = 0
+    private(set) var registrations = 0
+    private(set) var forms: [[String: String]] = []
+    private var generation = 1
+    private var spent: Set<String> = []
+    var delayNanos: UInt64 = 50_000_000
+
+    static let config = OAuthConfig(metadataURL: URL(string: "https://auth.test/.well-known/oauth-authorization-server/api/auth")!,
+                                    issuer: "https://auth.test/api/auth",
+                                    resource: "https://mcp.meetmilton.com/mcp", scopes: "openid milton:read milton:write",
+                                    clientName: "Milton Voice for Mac")
+    var metadata: [String: Any] = ["issuer": "https://auth.test/api/auth",
+                                   "authorization_endpoint": "https://auth.test/api/auth/oauth2/authorize",
+                                   "token_endpoint": "https://auth.test/api/auth/oauth2/token",
+                                   "registration_endpoint": "https://auth.test/api/auth/oauth2/register"]
+
+    func send(_ request: URLRequest) async throws -> (Data, HTTPURLResponse) {
+        let url = request.url!
+        switch url.path {
+        case "/.well-known/oauth-authorization-server/api/auth":
+            return (json(lock.withLock { metadata }), http(url, 200))
+        case "/api/auth/oauth2/register":
+            lock.withLock { registrations += 1 }
+            return (json(["client_id": "client-fictional-1"]), http(url, 201))
+        case "/api/auth/oauth2/token":
+            // Let concurrent callers pile up; like a real server, it answers even if the
+            // caller has given up.
+            try? await Task.sleep(nanoseconds: delayNanos)
+            return lock.withLock { token(url, request) }
+        default:
+            return (Data(), http(url, 404))
+        }
+    }
+
+    private func token(_ url: URL, _ request: URLRequest) -> (Data, HTTPURLResponse) {
+            let form = Dictionary(uniqueKeysWithValues: String(decoding: request.httpBody ?? Data(), as: UTF8.self)
+                .split(separator: "&").map { kv -> (String, String) in
+                    let p = kv.split(separator: "=", maxSplits: 1)
+                    return (String(p[0]), String(p.count > 1 ? p[1] : "").removingPercentEncoding ?? "")
+                })
+            tokenCalls += 1
+            forms.append(form)
+            if form["grant_type"] == "refresh_token" {
+                let rt = form["refresh_token"] ?? ""
+                guard rt == "rt-\(generation)", !spent.contains(rt) else { return (json(["error": "invalid_grant"]), http(url, 400)) }
+                spent.insert(rt)
+            } else if form["code"] != "code-fictional" { return (json(["error": "invalid_grant"]), http(url, 400)) }
+            generation += 1
+            return (json(["access_token": "at-\(generation)", "refresh_token": "rt-\(generation)", "expires_in": 3600,
+                          "token_type": "Bearer", "scope": "openid milton:read milton:write"]), http(url, 200))
+    }
+}
+
+final class AuthTests: XCTestCase {
+    func expired(at gen: Int = 1) -> OAuthTokens {
+        OAuthTokens(accessToken: "at-\(gen)", refreshToken: "rt-\(gen)", expiresAt: Date(timeIntervalSinceNow: -10),
+                    scope: nil, clientID: "client-fictional-1", tokenEndpoint: "https://auth.test/api/auth/oauth2/token")
+    }
+
+    func stored(_ k: InMemoryKeychainStore) throws -> Credential? {
+        try k.read(account: AuthStore.account).map { try JSONDecoder().decode(Credential.self, from: $0) }
+    }
+
+    func testPKCEMatchesRFC7636AndAuthorizeURLAsksForTheMCPResource() throws {
+        XCTAssertEqual(PKCE.challenge(for: "dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjXk"), "E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM")
+        let p = PKCE.generate()
+        XCTAssertEqual(p.verifier.count, 43)
+        XCTAssertEqual(PKCE.challenge(for: p.verifier), p.challenge)
+        let meta = OAuthMetadata(issuer: nil, authorizationEndpoint: "https://auth.meetmilton.com/api/auth/oauth2/authorize", tokenEndpoint: "t", registrationEndpoint: nil)
+        let url = try XCTUnwrap(OAuthClient(transport: FakeAuthServer()).authorizeURL(metadata: meta, clientID: "c", redirectURI: "http://127.0.0.1:5555/callback", pkce: p))
+        let q = Dictionary(uniqueKeysWithValues: URLComponents(url: url, resolvingAgainstBaseURL: false)!.queryItems!.map { ($0.name, $0.value!) })
+        XCTAssertEqual(q["resource"], "https://mcp.meetmilton.com/mcp")
+        XCTAssertEqual(q["scope"], "openid milton:read milton:write")
+        XCTAssertEqual(q["code_challenge_method"], "S256")
+        XCTAssertEqual(q["redirect_uri"], "http://127.0.0.1:5555/callback")
+        XCTAssertEqual(OAuthConfig.milton.metadataURL.host, "auth.meetmilton.com")
+    }
+
+    /// Twenty requests find the token expired at once: exactly one refresh spends the
+    /// single-use refresh token, every caller gets its successor, and the Keychain holds it.
+    func testConcurrentExpiryRefreshesOnceAndSavesRotatedToken() async throws {
+        let server = FakeAuthServer()
+        let keychain = InMemoryKeychainStore()
+        let store = AuthStore(keychain: keychain, oauth: OAuthClient(config: FakeAuthServer.config, transport: server))
+        try await store.signIn(tokens: expired())
+        let bearers = try await withThrowingTaskGroup(of: String.self) { g in
+            for _ in 0..<20 { g.addTask { try await store.bearer() } }
+            return try await g.reduce(into: [String]()) { $0.append($1) }
+        }
+        XCTAssertEqual(Set(bearers), ["at-2"])
+        XCTAssertEqual(server.tokenCalls, 1)
+        XCTAssertEqual(server.forms.first?["grant_type"], "refresh_token")
+        XCTAssertEqual(server.forms.first?["resource"], "https://mcp.meetmilton.com/mcp")
+        guard case .oauth(let t) = try stored(keychain) else { return XCTFail("no oauth credential saved") }
+        XCTAssertEqual(t.refreshToken, "rt-2")
+        let refreshes = await store.refreshCount
+        XCTAssertEqual(refreshes, 1)
+    }
+
+    /// Many 401s for the same token refresh once; a 401 for an older token just retries with
+    /// the current one.
+    func testConcurrentUnauthorizedRefreshesOnce() async throws {
+        let server = FakeAuthServer()
+        let store = AuthStore(keychain: InMemoryKeychainStore(), oauth: OAuthClient(config: FakeAuthServer.config, transport: server))
+        var live = expired()
+        live.expiresAt = Date(timeIntervalSinceNow: 3600)
+        try await store.signIn(tokens: live)
+        let retried = try await withThrowingTaskGroup(of: String?.self) { g in
+            for _ in 0..<10 { g.addTask { try await store.refreshAfterUnauthorized(rejected: "at-1") } }
+            return try await g.reduce(into: [String?]()) { $0.append($1) }
+        }
+        XCTAssertEqual(Set(retried), ["at-2"])
+        XCTAssertEqual(server.tokenCalls, 1)
+        let stale = try await store.refreshAfterUnauthorized(rejected: "at-1")
+        XCTAssertEqual(stale, "at-2")
+        XCTAssertEqual(server.tokenCalls, 1, "a 401 for a superseded token does not refresh again")
+    }
+
+    /// If the Keychain refuses the rotated tokens, they stay in memory and are saved on the
+    /// next request: the spent refresh token's successor is never lost.
+    func testKeychainFailureNeverLosesTheRotatedRefreshToken() async throws {
+        let server = FakeAuthServer()
+        let keychain = InMemoryKeychainStore()
+        let store = AuthStore(keychain: keychain, oauth: OAuthClient(config: FakeAuthServer.config, transport: server))
+        try await store.signIn(tokens: expired())
+        keychain.failNextWrites = 3
+        let b = try await store.bearer()
+        XCTAssertEqual(b, "at-2")
+        let unsaved = await store.unsavedCredential
+        XCTAssertTrue(unsaved)
+        guard case .oauth(let old) = try stored(keychain) else { return XCTFail() }
+        XCTAssertEqual(old.refreshToken, "rt-1", "the Keychain still holds the old pair, whole")
+        _ = try await store.bearer()
+        guard case .oauth(let now) = try stored(keychain) else { return XCTFail() }
+        XCTAssertEqual(now.refreshToken, "rt-2")
+        XCTAssertEqual(now.accessToken, "at-2", "access and refresh tokens are written together")
+        XCTAssertEqual(server.tokenCalls, 1)
+    }
+
+    func testSpentGrantSignsOutButNetworkErrorsDoNot() async throws {
+        let server = FakeAuthServer()
+        let keychain = InMemoryKeychainStore()
+        let store = AuthStore(keychain: keychain, oauth: OAuthClient(config: FakeAuthServer.config, transport: server))
+        try await store.signIn(tokens: expired(at: 7)) // a refresh token the server never issued
+        do { _ = try await store.bearer(); XCTFail("expected sign-in error") } catch {}
+        XCTAssertNil(try stored(keychain))
+        let offline = AuthStore(keychain: keychain, oauth: OAuthClient(config: FakeAuthServer.config, transport: ScriptedTransport([])))
+        try await offline.signIn(tokens: expired())
+        do { _ = try await offline.bearer(); XCTFail("expected network error") } catch {}
+        XCTAssertNotNil(try stored(keychain), "a network failure keeps the grant")
+    }
+
+    func testConnectionKeyIsValidatedAndNeverRefreshed() async throws {
+        let keychain = InMemoryKeychainStore()
+        let store = AuthStore(keychain: keychain, oauth: OAuthClient(config: FakeAuthServer.config, transport: FakeAuthServer()))
+        for bad in ["sk-not-milton", "mk_fictionalReadWrite0001", fictionalConnectionKey + "x",
+                    fictionalConnectionKey.replacingOccurrences(of: "0001_", with: "0001.")] {
+            do { try await store.signIn(connectionKey: bad); XCTFail(bad) } catch {}
+        }
+        try await store.signIn(connectionKey: "  \(fictionalConnectionKey)\n")
+        let b = try await store.bearer()
+        XCTAssertEqual(b, fictionalConnectionKey)
+        let r = try await store.refreshAfterUnauthorized(rejected: b)
+        XCTAssertNil(r)
+        XCTAssertEqual(try stored(keychain)?.summary, "Connection key …0001")
+        try await store.signOut()
+        XCTAssertNil(try stored(keychain))
+    }
+
+    /// The whole browser flow against the fake auth service, with the real loopback listener
+    /// on 127.0.0.1 receiving the redirect. A stray callback with another state is refused
+    /// and the sign-in still finishes; a second sign-in reuses the registered client.
+    func testBrowserSignInThroughLoopbackRedirect() async throws {
+        let server = FakeAuthServer()
+        let keychain = InMemoryKeychainStore()
+        let store = AuthStore(keychain: keychain, oauth: OAuthClient(config: FakeAuthServer.config, transport: server))
+        final class Statuses: @unchecked Sendable { var codes: [Int] = [] }
+        let statuses = Statuses()
+        let open: @Sendable (URL) -> Void = { url in
+            let q = Dictionary(uniqueKeysWithValues: URLComponents(url: url, resolvingAgainstBaseURL: false)!.queryItems!.map { ($0.name, $0.value!) })
+            var redirect = URLComponents(string: q["redirect_uri"]!)!
+            redirect.queryItems = [URLQueryItem(name: "code", value: "code-stray"), URLQueryItem(name: "state", value: "not-the-state")]
+            let stray = redirect.url!
+            redirect.queryItems = [URLQueryItem(name: "code", value: "code-fictional"), URLQueryItem(name: "state", value: q["state"])]
+            let target = redirect.url!
+            Task.detached {
+                let session = URLSession(configuration: .ephemeral)
+                if let (_, r) = try? await session.data(from: stray) { statuses.codes.append((r as? HTTPURLResponse)?.statusCode ?? 0) }
+                _ = try? await session.data(from: target)
+            }
+        }
+        try await store.signInWithBrowser(open: open)
+        guard case .oauth(let t) = try stored(keychain) else { return XCTFail("not signed in") }
+        XCTAssertEqual(statuses.codes, [400], "the stray callback was refused, not taken")
+        XCTAssertEqual(t.accessToken, "at-2")
+        XCTAssertEqual(t.clientID, "client-fictional-1")
+        let exchange = try XCTUnwrap(server.forms.first)
+        XCTAssertEqual(exchange["grant_type"], "authorization_code")
+        XCTAssertEqual(exchange["code"], "code-fictional")
+        XCTAssertTrue(exchange["redirect_uri"]?.hasPrefix("http://127.0.0.1:") == true)
+        XCTAssertEqual(exchange["code_verifier"]?.count, 43)
+        try await store.signInWithBrowser(open: open)
+        XCTAssertEqual(server.registrations, 1, "the registered client is reused")
+    }
+
+    /// Discovery must name the configured issuer, and every endpoint must be HTTPS on the
+    /// issuer's origin, so a tampered document cannot redirect the code or tokens.
+    func testDiscoveryRejectsAnotherIssuerOrAnEndpointOffItsOrigin() async throws {
+        let server = FakeAuthServer()
+        let client = OAuthClient(config: FakeAuthServer.config, transport: server)
+        _ = try await client.discover()
+        for (key, value) in [("issuer", "https://evil.test/api/auth"), ("token_endpoint", "https://evil.test/token"),
+                             ("authorization_endpoint", "http://auth.test/api/auth/oauth2/authorize"),
+                             ("registration_endpoint", "https://auth.test:8443/register")] {
+            let tampered = FakeAuthServer()
+            tampered.metadata[key] = value
+            do { _ = try await OAuthClient(config: FakeAuthServer.config, transport: tampered).discover(); XCTFail(key) } catch {}
+        }
+    }
+
+    /// A refresh that finishes after a new sign-in changes nothing: its tokens are not
+    /// adopted and its invalid_grant does not clear the new credential.
+    func testRefreshOvertakenByANewSignInNeverOverwritesIt() async throws {
+        let server = FakeAuthServer()
+        server.delayNanos = 200_000_000
+        let keychain = InMemoryKeychainStore()
+        let store = AuthStore(keychain: keychain, oauth: OAuthClient(config: FakeAuthServer.config, transport: server))
+        for stale in [expired(), expired(at: 7)] { // one the server refreshes, one it refuses (invalid_grant)
+            try await store.signIn(tokens: stale)
+            let refreshing = Task { try await store.bearer() }
+            try await Task.sleep(nanoseconds: 50_000_000)
+            try await store.signIn(connectionKey: fictionalConnectionKey)
+            _ = try? await refreshing.value
+            try await Task.sleep(nanoseconds: 200_000_000)
+            XCTAssertEqual(try stored(keychain), .connectionKey(fictionalConnectionKey))
+            let b = try await store.bearer()
+            XCTAssertEqual(b, fictionalConnectionKey)
+        }
+    }
+
+    /// The account key comes from the access token's issuer and subject, or a connection
+    /// key's public id: stable across refreshes and never derived from the secret.
+    func testAccountKeyFromTokenSubjectOrKeyIDNeverTheSecret() {
+        func oauth(_ claims: [String: Any]) -> Credential {
+            .oauth(OAuthTokens(accessToken: fakeJWT(claims), refreshToken: nil, expiresAt: Date(), scope: nil, clientID: "c", tokenEndpoint: "t"))
+        }
+        let a = oauth(["iss": "https://auth.meetmilton.com/api/auth", "sub": "user-fictional-1", "exp": 1])
+        XCTAssertEqual(a.accountKey, oauth(["iss": "https://auth.meetmilton.com/api/auth", "sub": "user-fictional-1", "exp": 2]).accountKey)
+        XCTAssertNotEqual(a.accountKey, oauth(["iss": "https://auth.meetmilton.com/api/auth", "sub": "user-fictional-2"]).accountKey)
+        XCTAssertTrue(a.accountKey?.hasPrefix("oauth:") == true)
+        XCTAssertNil(oauth(["iss": "https://auth.meetmilton.com/api/auth"]).accountKey)
+        XCTAssertNil(Credential.oauth(OAuthTokens(accessToken: "opaque", refreshToken: nil, expiresAt: Date(), scope: nil, clientID: "c", tokenEndpoint: "t")).accountKey)
+        let k = Credential.connectionKey(fictionalConnectionKey).accountKey
+        XCTAssertEqual(k, "key:" + FileDigest.sha256Hex(Data("mk_fictionalReadWrite0001".utf8)))
+        let rotatedSecret = fictionalConnectionKey.replacingOccurrences(of: "00000000001", with: "00000000002")
+        XCTAssertEqual(Credential.connectionKey(rotatedSecret).accountKey, k, "the secret plays no part")
+    }
+
+    /// A spent grant (invalid_grant) on a pinned account still reports sign-in expiry rather
+    /// than accountChanged, for both bearer() and refreshAfterUnauthorized().
+    func testSpentGrantOnPinnedAccountReportsExpiryNotAccountChanged() async throws {
+        let jwt = fakeJWT(["iss": "https://auth.test/api/auth", "sub": "user-fictional-exp"])
+        let spent = OAuthTokens(accessToken: jwt, refreshToken: "rt-spent",
+                                expiresAt: Date().addingTimeInterval(-10),
+                                scope: "openid milton:read milton:write", clientID: "client-fictional-1",
+                                tokenEndpoint: "https://auth.test/api/auth/oauth2/token")
+        let server = FakeAuthServer()
+        // Spend rt-1 once so FakeAuthServer has a non-matching/spent token and returns invalid_grant for rt-spent.
+        let kc1 = InMemoryKeychainStore()
+        let s1 = AuthStore(keychain: kc1, oauth: OAuthClient(config: FakeAuthServer.config, transport: server))
+        try await s1.signIn(tokens: spent)
+        let fetched1 = await s1.activeAccountKey()
+        let key1 = try XCTUnwrap(fetched1)
+        do {
+            _ = try await s1.bearer(forAccount: key1)
+            XCTFail("expected sign-in expired")
+        } catch VoiceError.auth(let msg) {
+            XCTAssertTrue(msg.contains("expired"), msg)
+        }
+
+        let live = OAuthTokens(accessToken: jwt, refreshToken: "rt-spent",
+                               expiresAt: Date().addingTimeInterval(3600),
+                               scope: "openid milton:read milton:write", clientID: "client-fictional-1",
+                               tokenEndpoint: "https://auth.test/api/auth/oauth2/token")
+        let kc2 = InMemoryKeychainStore()
+        let s2 = AuthStore(keychain: kc2, oauth: OAuthClient(config: FakeAuthServer.config, transport: server))
+        try await s2.signIn(tokens: live)
+        let fetched2 = await s2.activeAccountKey()
+        let key2 = try XCTUnwrap(fetched2)
+        do {
+            _ = try await s2.refreshAfterUnauthorized(rejected: jwt, forAccount: key2)
+            XCTFail("expected sign-in expired")
+        } catch VoiceError.auth(let msg) {
+            XCTAssertTrue(msg.contains("expired"), msg)
+        }
+    }
+}

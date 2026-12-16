@@ -1,0 +1,110 @@
+import AppKit
+import MiltonVoiceCore
+import SwiftUI
+
+/// The menu bar dropdown: start or stop, capture mode, permission health, upload and quota
+/// status, recordings held on this Mac with their actions, five recent recordings, and the ways out (library, folder, settings, quit).
+struct MenuBarView: View {
+    @Bindable var model: AppModel
+    @Environment(\.openWindow) private var openWindow
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            Button(action: model.toggleRecording) {
+                HStack {
+                    Circle().fill(model.isRecording ? Theme.stampRed : Theme.muted).frame(width: 8, height: 8)
+                    Text(model.isRecording ? "Stop recording" : "Start recording").fontWeight(.medium)
+                    Spacer()
+                    if let start = model.recordingStartedAt, model.isRecording {
+                        TimelineView(.periodic(from: .now, by: 1)) { ctx in
+                            Text(clock(ctx.date.timeIntervalSince(start))).font(Theme.mono(11)).foregroundStyle(Theme.muted)
+                        }
+                    }
+                }
+            }
+            .buttonStyle(.plain)
+            .keyboardShortcut("r")
+
+            Picker("Capture", selection: $model.captureMode) {
+                Text("Dual track").tag(CaptureMode.dualTrack)
+                Text("Mic only").tag(CaptureMode.micOnly)
+            }
+            .pickerStyle(.segmented)
+            .disabled(model.isRecording)
+            .labelsHidden()
+
+            if let problem = model.permissionProblem {
+                banner(problem, action: "Open System Settings", model.openPrivacySettings)
+            }
+            if model.signedIn == nil {
+                banner("Sign in to upload and sync transcripts.", action: "Settings…") { openSettings() }
+            }
+
+            HStack {
+                Text(model.statusLine).font(Theme.mono(11)).foregroundStyle(Theme.muted)
+                Spacer()
+                if let q = model.settings?.quota {
+                    Text("\(q.remainingSeconds / 60) min left").font(Theme.mono(11)).foregroundStyle(Theme.muted)
+                }
+            }
+            ForEach(model.attention, id: \.id) { r in
+                HeldRecordingRow(model: model, recording: r)
+            }
+            if !model.otherAccount.isEmpty {
+                Text("\(model.otherAccount.count) recording(s) from another account wait on this Mac.")
+                    .font(.caption).foregroundStyle(Theme.muted)
+            }
+            if let e = model.lastError {
+                Text(e).font(.caption).foregroundStyle(Theme.stampRed).lineLimit(3)
+            }
+
+            Divider()
+            Text("Recent").font(.caption).foregroundStyle(Theme.muted)
+            if model.library.isEmpty {
+                Text("No recordings yet").font(.caption).foregroundStyle(Theme.muted)
+            }
+            ForEach(model.library.prefix(5)) { r in
+                Button { openWindow(id: "library"); NSApp.activate(ignoringOtherApps: true) } label: {
+                    HStack {
+                        Text(r.title ?? "Untitled recording").lineLimit(1)
+                        Spacer()
+                        Text(r.status ?? "").font(Theme.mono(10)).foregroundStyle(Theme.muted)
+                    }
+                }
+                .buttonStyle(.plain)
+            }
+
+            Divider()
+            Button("Open Library") { openWindow(id: "library"); NSApp.activate(ignoringOtherApps: true) }
+                .keyboardShortcut("l")
+            Button("Open ~/Transcripts") { model.openTranscriptsFolder() }
+            SettingsLink { Text("Settings…") }.keyboardShortcut(",")
+            Button("Quit Milton Voice") {
+                if model.isRecording { model.stop(reason: "quit") }
+                NSApp.terminate(nil)
+            }
+            .keyboardShortcut("q")
+        }
+        .buttonStyle(.plain)
+        .padding(14)
+        .frame(width: 300)
+        .background(Theme.surface)
+        .foregroundStyle(Theme.ink)
+        .onAppear { model.refreshLocal() }
+    }
+
+    private func openSettings() {
+        NSApp.activate(ignoringOtherApps: true)
+        NSApp.sendAction(Selector(("showSettingsWindow:")), to: nil, from: nil)
+    }
+
+    private func banner(_ text: String, action: String, _ run: @escaping () -> Void) -> some View {
+        VStack(alignment: .leading, spacing: 4) {
+            Text(text).font(.caption)
+            Button(action, action: run).font(.caption.weight(.semibold)).foregroundStyle(Theme.stampRed)
+        }
+        .padding(8)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(Theme.sheetBar)
+    }
+}

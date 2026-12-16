@@ -144,12 +144,21 @@ final class AppModel {
         micPermission = CapturePermissions.microphone
     }
 
-    /// The credential can vanish under us (an expired grant): reflect it.
+    /// The credential can vanish under us (an expired grant, or one the voice API refused):
+    /// reflect it, and say why when Milton ended it. Local recordings are untouched.
     private func refreshAuthState() async {
         if (try? await auth.credential()) == nil {
+            if signedIn != nil, let why = await auth.signedOutReason { lastError = why }
             signedIn = nil
             accountKey = nil
+            settings = nil
         }
+    }
+
+    /// An API call failed: say why, and if that call signed the credential out, show it.
+    private func failed(_ error: Error) async {
+        lastError = Self.describe(error)
+        await refreshAuthState()
     }
 
     // MARK: Recording
@@ -293,6 +302,7 @@ final class AppModel {
         guard signedIn != nil, let accountKey, let uploads else { return }
         statusLine = "Uploading…"
         let results = await uploads.processPending(accountKey: accountKey)
+        await refreshAuthState()
         let kept = results.values.filter { if case .preserved = $0 { true } else { false } }.count
         statusLine = kept == 0 ? "Up to date" : "\(kept) waiting to upload"
         await syncNow()
@@ -315,6 +325,8 @@ final class AppModel {
             } else if !r.conflicts.isEmpty {
                 lastError = "Kept your edits; Milton's update saved beside them (\(r.conflicts.count))."
             }
+        } catch VoiceError.signedOut(let why) {
+            lastError = why
         } catch { lastError = "Sync failed: \(Self.describe(error))" }
         await refreshAuthState()
         refreshLocal()
@@ -431,7 +443,8 @@ final class AppModel {
                 signedIn = summary
                 settings = s
             case .superseded:
-                break
+                // A newer sign-in, a sign-out, or Milton ending this grant: show which.
+                await refreshAuthState()
             case .unconfirmed(let why):
                 signedIn = (try? await auth.credential())?.summary
                 accountKey = await auth.verifiedAccountID()
@@ -473,13 +486,12 @@ final class AppModel {
         guard signedIn != nil else { return }
         do {
             settings = try await api.settings()
-        } catch { lastError = Self.describe(error) }
-        await refreshAuthState()
+        } catch { await failed(error) }
     }
 
     func update(_ change: SettingsChange) {
         Task {
-            do { settings = try await api.updateSettings(change) } catch { lastError = Self.describe(error) }
+            do { settings = try await api.updateSettings(change) } catch { await failed(error) }
         }
     }
 
@@ -495,14 +507,14 @@ final class AppModel {
 
     func detail(_ id: String) async -> RecordingDetail? {
         do { return try await api.recording(id) } catch {
-            lastError = Self.describe(error)
+            await failed(error)
             return nil
         }
     }
 
     func rename(recording: String, speaker: String, to name: String?) async {
         do { _ = try await api.renameSpeaker(recording: recording, speaker: speaker, SpeakerRename(displayName: name)) } catch {
-            lastError = Self.describe(error)
+            await failed(error)
         }
     }
 
@@ -515,7 +527,7 @@ final class AppModel {
     }
 
     func resummarize(_ id: String) async {
-        do { _ = try await api.resummarize(id) } catch { lastError = Self.describe(error) }
+        do { _ = try await api.resummarize(id) } catch { await failed(error) }
     }
 
     /// Deletes everywhere. Local audio of a recording not yet accepted is discarded first, so
@@ -525,7 +537,7 @@ final class AppModel {
             try? journal.deleteLocalAudio(rec.id)
             try? journal.setState(rec.id, .discarded)
         }
-        do { _ = try await api.delete(id) } catch { lastError = Self.describe(error) }
+        do { _ = try await api.delete(id) } catch { await failed(error) }
         await syncNow()
     }
 

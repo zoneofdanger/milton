@@ -171,7 +171,8 @@ signed for distribution yet; the voice API it calls has been live since 2026-12-
 - Local audio is deleted only when `POST …/finalize` answers 200 for this recording's own
   id with `transcribing`, `transcript_ready`, `summarizing`, `ready` or `summary_failed`.
   Anything else keeps it. A network error, a 5xx or a 429 waits and retries with backoff
-  (1 minute doubling to 1 hour); a refusal retrying cannot fix (another 4xx, such as
+  (1 minute doubling to 1 hour); a refused credential signs out (see Sign-in) and keeps
+  the recording as it is; a refusal retrying cannot fix (another 4xx, such as
   `invalid_flac` or a CRC mismatch, `failed`, or a failed check) is held
   as needing attention for Retry; `200 quota_paused` waits for Retry.
 - An expired session (404, 410 or 499), a taken id, or a recording the server reaped before
@@ -214,8 +215,8 @@ signed for distribution yet; the voice API it calls has been live since 2026-12-
 - One browser sign-in runs at a time: starting another or signing out closes the older one's listener, and an older one whose code arrives anyway keeps none
   of its tokens, so an abandoned browser tab never replaces the account signed in since.
 - A credential becomes the active account only once `GET /v1/settings` names its
-  `account_id`, checked after every sign-in and on every upload pass: a 401 or 403 signs
-  out again with the reason; an answer without `account_id`, or a network error, keeps it
+  `account_id`, checked after every sign-in and on every upload pass: a refusal (below)
+  signs out again with the reason; an answer without `account_id`, or a network error, keeps it
   signed in but not yet confirmed, with nothing uploading until a later check succeeds (an
   account confirmed before stays active). Every voice credential may write, so nothing
   else is asked of the answer. The account id is kept with the credential in its Keychain item, and a check
@@ -231,8 +232,15 @@ signed for distribution yet; the voice API it calls has been live since 2026-12-
 - Refresh is single-flight: however many requests find the token expired or get a 401,
   one refresh spends the single-use refresh token and every caller waits for its
   successor, which is kept in the Keychain first (or, if the Keychain refuses, in memory
-  until the next request saves it). A refused grant signs out, and the app shows it
-  signed out; a network error does not. Each sign-in, sign-out and expiry starts a new
+  until the next request saves it). A network error keeps the grant.
+- The voice API accepts only voice credentials, so after sign-in a 401 that one refresh
+  does not cure, or any 403 but `voice_disabled` (an account without voice, not a
+  credential problem), means the credential was revoked or is not a voice credential. So
+  does a refresh the auth service refuses for good (`invalid_grant`, `invalid_target` for
+  a grant not for the voice resource, `invalid_client`, `unauthorized_client`,
+  `invalid_scope`). Either way the app signs out and says why in plain words, and every
+  local recording stays exactly as it was (no backoff, not held for attention) until a
+  sign-in to its account uploads it. Each sign-in, sign-out and expiry starts a new
   generation, and a refresh from an older one changes nothing, so a late refresh never
   overwrites a newer sign-in or clears a fresh grant.
 
@@ -298,7 +306,10 @@ Checked only by hand or not at all, because tests cannot reach the hardware or s
   `offline_access milton:voice` and shows the "Sign in to Milton Voice" screen, that the
   code exchange and refresh return voice tokens the voice API accepts, a later sign-in
   reusing that client with another port, that voice access tokens are JWTs carrying `iss`
-  and `sub` (needed only to move rows an earlier build tagged), and the real Keychain;
+  and `sub` (needed only to move rows an earlier build tagged), what the real services
+  answer a refused credential (the voice API's 401 or 403, and the error code the auth
+  service gives when an earlier build's MCP grant is refreshed for the voice resource,
+  assumed to be one of those listed under Sign-in), and the real Keychain;
 - the app against the live voice API (`voice.meetmilton.com`, the `voiceAPIBaseURL`
   default) and its real Cloud Storage session URLs: a script has uploaded through them,
   the app has not. Its account check (`account_id` in `GET /v1/settings`) and Retry on

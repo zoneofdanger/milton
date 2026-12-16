@@ -272,10 +272,18 @@ public struct OAuthClient: Sendable {
     }
 
     public enum TokenError: Error, Equatable {
-        /// The grant is gone (used, revoked, expired): sign in again.
+        /// The grant cannot be used again (used, revoked, expired, or not for the voice
+        /// resource): sign in again.
         case invalidGrant
         case http(Int)
     }
+
+    /// Token-endpoint errors (RFC 6749 §5.2, RFC 8707 §2) after which this grant can never
+    /// succeed, so the app signs out rather than retry: `invalid_grant` (spent or revoked),
+    /// `invalid_client` and `unauthorized_client` (the client is gone or not allowed),
+    /// `invalid_scope`, and `invalid_target` (the grant is not for the voice resource, as an
+    /// earlier build's MCP grant is not).
+    static let grantRefusals: Set<String> = ["invalid_grant", "invalid_client", "unauthorized_client", "invalid_scope", "invalid_target"]
 
     private func token(_ items: [(String, String)], clientID: String, endpoint: String, now: Date) async throws -> OAuthTokens {
         guard let url = URL(string: endpoint) else { throw VoiceError.auth("bad token endpoint") }
@@ -287,7 +295,7 @@ public struct OAuthClient: Sendable {
         let (data, resp) = try await transport.send(req)
         guard resp.statusCode == 200 else {
             let code = (try? JSONSerialization.jsonObject(with: data) as? [String: Any])?["error"] as? String
-            throw code == "invalid_grant" ? TokenError.invalidGrant : TokenError.http(resp.statusCode)
+            throw code.map(Self.grantRefusals.contains) == true ? TokenError.invalidGrant : TokenError.http(resp.statusCode)
         }
         let t = try Self.decoder.decode(TokenResponse.self, from: data)
         return OAuthTokens(accessToken: t.accessToken, refreshToken: t.refreshToken,
@@ -434,6 +442,10 @@ public protocol AuthProviding: Sendable {
     func bearer(forAccount expectedAccountKey: String?) async throws -> String
     /// After a 401 for `rejected`: a newer bearer to retry with, or nil to stop.
     func refreshAfterUnauthorized(rejected: String, forAccount expectedAccountKey: String?) async throws -> String?
+    /// The voice API refused `bearer` for good (401 after any refresh, or a credential 403):
+    /// signs out, keeping every local recording, if the credential signed in still issues it.
+    /// True when it signed out; false when a newer sign-in or sign-out came first.
+    func credentialRejected(bearer: String) async -> Bool
 }
 
 public extension AuthProviding {
@@ -474,6 +486,9 @@ public actor AuthStore: AuthProviding {
     /// Set when a refreshed credential could not be saved: it is kept in memory and saved again
     /// on the next change, so a rotated refresh token is never dropped.
     public private(set) var unsavedCredential = false
+    /// Why Milton, not the person, ended the last sign-in (a refused grant or credential), for
+    /// the app to say; cleared by the next sign-in or sign-out.
+    public private(set) var signedOutReason: String?
 
     public init(keychain: KeychainStore, oauth: OAuthClient, now: @escaping @Sendable () -> Date = { Date() }) {
         self.keychain = keychain
@@ -548,11 +563,13 @@ public actor AuthStore: AuthProviding {
 
     public func signIn(tokens: OAuthTokens) throws {
         newGeneration()
+        signedOutReason = nil
         try save(.oauth(tokens))
     }
 
     public func signOut() throws {
         newGeneration()
+        signedOutReason = nil
         current = nil
         loaded = true
         unsavedCredential = false
@@ -568,6 +585,16 @@ public actor AuthStore: AuthProviding {
     }
 
     public func activeAccountKey() -> String? { verifiedAccountID() }
+
+    public static let rejectedReason = "Milton no longer accepts this sign-in: it was revoked, or is not a Milton Voice "
+        + "sign-in. Your recordings stay on this Mac; sign in again to upload them."
+
+    public func credentialRejected(bearer: String) -> Bool {
+        guard let c = try? credential(), c.bearer == bearer else { return false }
+        try? signOut() // the Keychain item may outlive a failed delete; memory is signed out either way
+        signedOutReason = Self.rejectedReason
+        return true
+    }
 
     public func bearer(forAccount expectedAccountKey: String? = nil) async throws -> String {
         if unsavedCredential, let c = current { try? save(c) }
@@ -659,6 +686,7 @@ public actor AuthStore: AuthProviding {
     private func expireGrant(generation: UInt64) -> Bool {
         guard generation == authGeneration else { return false }
         authGeneration &+= 1
+        signedOutReason = "Your Milton sign-in expired. Sign in again; your recordings stay on this Mac."
         accountID = nil
         current = nil
         loaded = true
@@ -759,7 +787,11 @@ public enum AccountVerification {
         let settings: VoiceSettings
         do {
             settings = try await api.settings()
+        } catch VoiceError.signedOut(let why) {
+            // The voice API refused this credential and the client signed it out.
+            throw VoiceError.auth(why)
         } catch let e as VoiceAPIError where e.status == 401 || e.status == 403 {
+            // Refused after a newer sign-in or sign-out: only one still current is signed out.
             return try await refuse(auth, generation, "Milton refused this sign-in (\(e.code)). Sign in again.")
         } catch let e as VoiceError {
             if await auth.authGeneration != generation { return .superseded }

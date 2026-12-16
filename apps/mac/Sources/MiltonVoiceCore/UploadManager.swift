@@ -136,6 +136,10 @@ public actor UploadManager {
                 }
             } catch VoiceError.accountChanged {
                 return .preserved("account changed")
+            } catch let e as VoiceError where e.isSignIn {
+                // Signed out (refused or expired): the recording waits as it is, with no backoff,
+                // for the next sign-in to that account.
+                return .preserved(e.description)
             } catch is SessionGone {
                 // The upload session expired or the server reaped an upload never finalized:
                 // start over under a new recording id from the FLAC on disk, keeping the audio.
@@ -187,6 +191,7 @@ public actor UploadManager {
     static func isPermanent(_ e: Error) -> Bool {
         switch e {
         case let e as VoiceAPIError: (400..<500).contains(e.status) && ![401, 408, 409, 425, 429].contains(e.status)
+            && !VoiceAPIClient.refusesCredential(e)
         case let e as StorageStatus: (400..<500).contains(e.status) && ![401, 408, 429].contains(e.status)
         case VoiceError.verification: true
         default: false
@@ -343,7 +348,7 @@ public actor UploadManager {
             if !askedBefore { _ = try? journal.run("UPDATE recordings SET finalize_attempted=0 WHERE id=?", [.text(rec.id)]) }
             throw VoiceError.accountChanged
         } catch let e as VoiceError {
-            if case .auth = e, !askedBefore { _ = try? journal.run("UPDATE recordings SET finalize_attempted=0 WHERE id=?", [.text(rec.id)]) }
+            if e.isSignIn, !askedBefore { _ = try? journal.run("UPDATE recordings SET finalize_attempted=0 WHERE id=?", [.text(rec.id)]) }
             throw e
         } catch let e as VoiceAPIError {
             switch (e.status, e.code) {

@@ -284,8 +284,20 @@ public struct VoiceAPIClient: Sendable {
             bearer = newer
             (data, resp) = try await transport.send(request(method, path, query: query, body: body, bearer: bearer))
         }
-        guard (200..<300).contains(resp.statusCode) else { throw Self.error(resp, data) }
+        guard (200..<300).contains(resp.statusCode) else {
+            let e = Self.error(resp, data)
+            if Self.refusesCredential(e), await auth.credentialRejected(bearer: bearer) { throw VoiceError.signedOut(AuthStore.rejectedReason) }
+            throw e
+        }
         return try Self.decoder.decode(T.self, from: data)
+    }
+
+    /// A refusal of the credential itself rather than of the request: a 401 (already past
+    /// one refresh), or a 403 other than `voice_disabled`, which refuses an account without
+    /// voice and says nothing about the credential. The voice API accepts only voice
+    /// credentials, so this means the credential was revoked or is not one.
+    static func refusesCredential(_ e: VoiceAPIError) -> Bool {
+        e.status == 401 || (e.status == 403 && e.code != "voice_disabled")
     }
 
     static func error(_ resp: HTTPURLResponse, _ data: Data) -> VoiceAPIError {

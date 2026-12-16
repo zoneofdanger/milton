@@ -12,6 +12,8 @@ final class FakeAuthServer: HTTPTransport, @unchecked Sendable {
     private var generation = 1
     private var spent: Set<String> = []
     var delayNanos: UInt64 = 50_000_000
+    /// When set, every refresh is refused with this error code.
+    var refreshRefusal: String?
 
     /// The app's own configuration (`OAuthConfig.milton`: the voice resource and scopes), on
     /// this fake's address.
@@ -54,6 +56,7 @@ final class FakeAuthServer: HTTPTransport, @unchecked Sendable {
             tokenCalls += 1
             forms.append(form)
             if form["grant_type"] == "refresh_token" {
+                if let refreshRefusal { return (json(["error": refreshRefusal]), http(url, 400)) }
                 let rt = form["refresh_token"] ?? ""
                 guard rt == "rt-\(generation)", !spent.contains(rt) else { return (json(["error": "invalid_grant"]), http(url, 400)) }
                 spent.insert(rt)
@@ -225,8 +228,8 @@ final class AuthTests: XCTestCase {
     /// The path the app runs after every browser sign-in (`AccountVerification`, then
     /// uploads), against settings answers shaped like the server's. A sign-in whose answer
     /// names no account stays unconfirmed: nothing is bound, claimed or uploaded. One the
-    /// voice API refuses (here 403, as for a token without `milton:voice`) is signed out with
-    /// the reason, with nothing claimed. Of two overlapping sign-ins, the older one's check
+    /// voice API refuses (here 403 `insufficient_scope`) is signed out with the reason, with
+    /// nothing claimed. Of two overlapping sign-ins, the older one's check
     /// finishes last and changes nothing: the newer account is the one bound and active, and
     /// only its own recordings upload.
     func testOnlyAConfirmedSignInBecomesTheActiveAccount() async throws {
@@ -263,7 +266,7 @@ final class AuthTests: XCTestCase {
         do {
             _ = try await AccountVerification.verify(auth: auth, api: api, journal: j)
             XCTFail("a refused sign-in became active")
-        } catch VoiceError.auth(let why) { XCTAssertTrue(why.contains("Sign in again"), why) }
+        } catch VoiceError.auth(let why) { XCTAssertEqual(why, AuthStore.rejectedReason) }
         XCTAssertNil(try stored(keychain), "signed out")
         XCTAssertNil(try j.activeAccountKey())
         XCTAssertNil(try j.recording(unowned.id)?.accountKey, "nothing claimed")
@@ -396,6 +399,55 @@ final class AuthTests: XCTestCase {
         let manager = UploadManager(journal: j, api: api, storage: backend, pause: { _ in })
         let out = await manager.processPending(accountKey: account)
         XCTAssertEqual(out, [s.id: .finalizedAndDeleted(status: "transcribing")], "its own recording uploads")
+    }
+
+    /// A credential the voice API refuses after sign-in signs out with a plain reason, and the
+    /// recording waits on this Mac as it was (no backoff, not held, nothing sent): one still
+    /// refused after a refresh (revoked, or not a voice credential), and an earlier build's
+    /// grant the auth service will not refresh for the voice resource (`invalid_target`).
+    func testRefusedCredentialSignsOutAndKeepsTheRecording() async throws {
+        let tmp = FileManager.default.temporaryDirectory.appendingPathComponent("milton-voice-\(UUID().uuidString)")
+        defer { try? FileManager.default.removeItem(at: tmp) }
+        let j = try RecoveryJournal(directory: tmp)
+        let server = FakeAuthServer()
+        let keychain = InMemoryKeychainStore()
+        let auth = AuthStore(keychain: keychain, oauth: OAuthClient(config: FakeAuthServer.config, transport: server))
+        let backend = FakeVoiceBackend()
+        backend.refusedBearers = ["at-1": 401, "at-2": 401]
+        let api = VoiceAPIClient(baseURL: URL(string: "https://voice.test")!, transport: backend, auth: auth)
+        let uploads = UploadManager(journal: j, api: api, storage: backend, pause: { _ in })
+        let account = "0b6c9e44-2f1d-4c8a-9e57-3a1b2c3d4e5f"
+        let s = try makeSealedRecording(j, seconds: 1, accountKey: account)
+        func untouched(_ why: String) throws {
+            let rec = try XCTUnwrap(j.recording(s.id))
+            XCTAssertEqual(rec.state, .encoded, why)
+            XCTAssertEqual(rec.accountKey, account, why)
+            XCTAssertEqual(rec.attempts, 0, why)
+            XCTAssertNil(rec.nextAttemptAt, why)
+            XCTAssertEqual(try j.localAudioFiles(s.id).count, 2, why)
+            XCTAssertTrue(backend.created.isEmpty, why)
+        }
+
+        var live = expired()
+        live.expiresAt = Date(timeIntervalSinceNow: 3600)
+        try await auth.signIn(tokens: live)
+        try await auth.bindAccount(account, generation: await auth.authGeneration)
+        let refused = await uploads.processPending(accountKey: account)
+        XCTAssertEqual(refused, [s.id: .preserved(AuthStore.rejectedReason)])
+        XCTAssertEqual(server.tokenCalls, 1, "refreshed once before giving up")
+        XCTAssertNil(try stored(keychain), "signed out")
+        let reason = await auth.signedOutReason
+        XCTAssertEqual(reason, AuthStore.rejectedReason)
+        try untouched("refused after a refresh")
+
+        server.refreshRefusal = "invalid_target"
+        try await auth.signIn(tokens: expired(at: 2))
+        try await auth.bindAccount(account, generation: await auth.authGeneration)
+        _ = await uploads.processPending(accountKey: account)
+        XCTAssertNil(try stored(keychain), "signed out")
+        let expiry = await auth.signedOutReason
+        XCTAssertTrue(expiry?.contains("Sign in again") == true, expiry ?? "")
+        try untouched("refresh refused")
     }
 
     /// A spent grant (invalid_grant) on a pinned account still reports sign-in expiry rather

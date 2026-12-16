@@ -6,6 +6,9 @@ import Foundation
 /// Errors raised by the core. Messages never carry tokens or transcript text.
 public enum VoiceError: Error, CustomStringConvertible, Equatable {
     case audio(String), io(String), sqlite(String), http(String), verification(String), auth(String), accountChanged
+    /// The voice API refused the signed-in credential (revoked, or not a voice credential),
+    /// and the app signed it out: the plain reason, for the person.
+    case signedOut(String)
     public var description: String {
         switch self {
         case .audio(let s): "audio: \(s)"
@@ -15,6 +18,16 @@ public enum VoiceError: Error, CustomStringConvertible, Equatable {
         case .verification(let s): "verification: \(s)"
         case .auth(let s): "auth: \(s)"
         case .accountChanged: "account changed"
+        case .signedOut(let s): s
+        }
+    }
+
+    /// No usable sign-in: none, expired, or refused by the voice API. Nothing was sent that
+    /// changed anything, and a later sign-in to the same account carries on.
+    public var isSignIn: Bool {
+        switch self {
+        case .auth, .signedOut: true
+        default: false
         }
     }
 }

@@ -22,6 +22,7 @@ struct StaticAuth: AuthProviding {
         return token
     }
     func refreshAfterUnauthorized(rejected: String, forAccount expectedAccountKey: String?) async throws -> String? { nil }
+    func credentialRejected(bearer: String) async -> Bool { false }
 }
 
 func http(_ url: URL?, _ status: Int, _ headers: [String: String] = [:]) -> HTTPURLResponse {

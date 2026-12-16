@@ -154,6 +154,7 @@ final class VoiceAPIClientTests: XCTestCase {
             func activeAccountKey() async -> String? { nil }
             func bearer(forAccount _: String?) async throws -> String { "at-1" }
             func refreshAfterUnauthorized(rejected: String, forAccount _: String?) async throws -> String? { rejected == "at-1" ? "at-2" : nil }
+            func credentialRejected(bearer _: String) async -> Bool { false }
         }
         let t = ScriptedTransport([(401, ["WWW-Authenticate": #"Bearer error="invalid_token""#], json(["error": "invalid_token", "message": "Sign in to Milton again."])),
                                    (200, [:], json(["recording_id": id, "status": "transcribing", "remaining_seconds": 10]))])

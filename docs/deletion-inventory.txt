@@ -37,7 +37,7 @@ public.voice_speakers | deleted | display_name raw_label role suggested_name sug
 public.voice_segments | deleted | text user_id | Cascades from voice_speakers, voice_recordings and users.
 public.voice_chunks | deleted | content kind speaker_names tsv user_id | Cascades from voice_recordings and users.
 public.voice_reaper | hidden | orphan_cursor | Where the voice reaper's orphan sweep resumes: the last object name (audio/, staging/ or stt-raw/) a pass examined, which names an account and recording. Not tied to any account; each pass (every 5 minutes) moves it on, and a walk that reaches the end clears it, so an erased account's name stays at most until the sweep passes it.
-public.voice_summaries | deleted | markdown model structured_json template_id user_id | Cascades from voice_recordings and users.
+public.voice_summaries | deleted | markdown model structured_json template_id user_id | Cascades from voice_recordings and users; publishing a new summary deletes the recording's older one in the same transaction, so at most one is kept.
 public.stripe_events | not-personal | id payload_sha256 type | Event ID, type and body hash, never the payload.
 milton_app.session | deleted | binding email generation incarnation issuer sid subject token_hash | Deleted with the writing (server/src/auth-lifecycle.ts).
 milton_app.account_fingerprint | deleted | fingerprint user_id | Cascades from users.

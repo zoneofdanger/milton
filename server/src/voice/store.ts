@@ -1402,8 +1402,10 @@ export function voiceWorkerStore(db: StoreDatabase) {
             sql`SELECT coalesce(max(version),0)+1 AS v FROM voice_summaries WHERE user_id=${lease.userId} AND recording_id=${lease.recordingId}`,
           )
         )[0]!;
+        // Older versions go with it: nothing reads them, and a summary
+        // the person replaced is not kept.
         await tx.query(
-          sql`UPDATE voice_summaries SET is_current=false WHERE user_id=${lease.userId} AND recording_id=${lease.recordingId} AND is_current`,
+          sql`DELETE FROM voice_summaries WHERE user_id=${lease.userId} AND recording_id=${lease.recordingId}`,
         );
         await tx.query(sql`INSERT INTO voice_summaries(user_id,recording_id,version,model,is_current,markdown,structured_json)
           VALUES(${lease.userId},${lease.recordingId},${Number(next.v)},${model},true,${summary.markdown},

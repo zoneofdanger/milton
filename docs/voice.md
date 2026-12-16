@@ -58,7 +58,8 @@ client. Both services serve in production; which revisions serve is in
     unindexed, so deleting a speaker no longer scans its recording's segments.
   - `voice_chunks`: bounded transcript and summary chunks (at most 8,000 characters)
     with speaker names, searched through a generated `simple` text-search vector.
-  - `voice_summaries`: summary versions, at most one current per recording.
+  - `voice_summaries`: a recording's summary, one row (`is_current`, its unique index
+    kept); publishing a new version deletes the older one in the same transaction.
   - `0020` adds to `voice_recordings` a stage's one retry schedule, `attempts` (failed
     tries without progress) and `next_attempt_at` (when its next try is due, served by
     `voice_recordings_due`), and the person's own counts, `person_retries` and

@@ -373,6 +373,19 @@ test("a recording goes from upload to a summarized transcript, syncs, renames, a
     expect(resynced.body.items).toHaveLength(1);
     expect(resynced.body.items[0].markdown).toContain("Dana Ortiz");
 
+    // A re-summary replaces the summary: the older version is deleted.
+    expect(
+      (await f.call(token, "POST", `/v1/recordings/${id}/resummarize`)).status,
+    ).toBe(202);
+    expect((await f.runTask(f.tasks.queued.length - 1)).body.status).toBe(
+      "ready",
+    );
+    expect(
+      await f.local.db.query(
+        sql`SELECT version FROM voice_summaries WHERE user_id=${userId} AND recording_id=${id}`,
+      ),
+    ).toEqual([{ version: 2 }]);
+
     const removed = await f.call(token, "DELETE", `/v1/recordings/${id}`);
     expect(removed).toEqual({
       status: 200,

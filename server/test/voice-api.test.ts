@@ -996,6 +996,19 @@ test("a retry prints no stage-failed line; the last try, used tries and the reap
       return { id, task: f.tasks.queued.length - 1 };
     };
     const transcribe = f.provider.provider.transcribeTrack;
+    // A dropped connection (undici's shape) may pass: a retry, not a failure.
+    f.provider.provider.transcribeTrack = async () => {
+      throw new TypeError("fetch failed", {
+        cause: Object.assign(new Error("socket hang up"), {
+          code: "ECONNRESET",
+        }),
+      });
+    };
+    const dropped = await finalized();
+    expect(await f.runTask(dropped.task)).toEqual({
+      status: 503,
+      body: { status: "retry" },
+    });
     // An outage: two retries print nothing, the third and last try fails.
     f.provider.provider.transcribeTrack = async () => {
       throw new TranscriptionError("http_error", true, 503);

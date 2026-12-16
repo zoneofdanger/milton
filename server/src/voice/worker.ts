@@ -14,12 +14,15 @@ import {
   TranscriptionError,
   type TranscriptionProvider,
 } from "@milton/voice/stt/provider";
-import type { SummarizeInput } from "@milton/voice/summarize/gemini-summarize";
+import {
+  SummarizeError,
+  type SummarizeInput,
+} from "@milton/voice/summarize/gemini-summarize";
 import type { Summary } from "@milton/voice/types";
 import { bodyJson, boundRequest, loggedFront, rebuildRequest } from "../http";
 import { database, StoreError, type StoreBindings } from "../store";
 import { logUnexpected } from "../error-log";
-import { GoogleError } from "./google";
+import { GoogleError, networkFailure } from "./google";
 import {
   accountPrefixes,
   clearRecordingStorage,
@@ -81,9 +84,11 @@ const purgeInput = z.strictObject({
 const reply = (body: unknown, status = 200) =>
   Response.json(body, { status, headers: { "Cache-Control": "no-store" } });
 
-/** Whether a stage error may pass on a later try (rate limits, outages):
- * never a refused file, a blocked or truncated reply, or a 4xx. */
+/** Whether a stage error may pass on a later try: a rate limit, an outage,
+ * a dropped connection, a deadline, or a reply that could not be read or
+ * parsed. Never a refused file, a blocked or truncated reply, or a 4xx. */
 const retryable = (error: unknown) =>
+  networkFailure(error) ||
   (error instanceof TranscriptionError && error.retryable) ||
   (error instanceof GoogleError && error.retryable) ||
   (error instanceof StoreError &&
@@ -95,13 +100,17 @@ const retryable = (error: unknown) =>
     error.retryable === true) ||
   (error instanceof Error && error.name === "TimeoutError");
 const errorCode = (error: unknown) =>
-  typeof error === "object" &&
-  error !== null &&
-  "code" in error &&
-  typeof error.code === "string" &&
-  /^[a-z0-9_]{1,40}$/.test(error.code)
-    ? error.code
-    : "stage_error";
+  networkFailure(error)
+    ? "network_error"
+    : error instanceof Error && error.name === "TimeoutError"
+      ? "timeout"
+      : typeof error === "object" &&
+          error !== null &&
+          "code" in error &&
+          typeof error.code === "string" &&
+          /^[a-z0-9_]{1,40}$/.test(error.code)
+        ? error.code
+        : "stage_error";
 
 /** The line the worker prints when a stage ends failed for good, through an
  * error, its tries used or the reaper; never on a retry, a discard or a
@@ -293,6 +302,10 @@ export function createVoiceWorker(
       summary = await deps.summarizer.summarize(input);
     } catch (error) {
       const again = retryable(error) && lease.attempts < MAX_SUMMARIZE_ATTEMPTS;
+      // As in transcribe: anything but the summarizer's own refusal is
+      // logged (its class and code only).
+      if (!(error instanceof SummarizeError))
+        logUnexpected("voice_summarize", error);
       const code = errorCode(error);
       if (
         (await store.release(

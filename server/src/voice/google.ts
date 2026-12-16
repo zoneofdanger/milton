@@ -23,6 +23,51 @@ export class GoogleError extends Error {
   }
 }
 
+/** Codes a connection that dropped, was refused or timed out below HTTP
+ * carries: Node's sockets and undici (ECONNRESET, UND_ERR_SOCKET, ...) and
+ * Bun's fetch (ConnectionRefused, ...). The same call may succeed later. */
+const NETWORK_CODES = new Set([
+  "ECONNRESET",
+  "ECONNREFUSED",
+  "ECONNABORTED",
+  "ETIMEDOUT",
+  "EPIPE",
+  "ENOTFOUND",
+  "EAI_AGAIN",
+  "ENETUNREACH",
+  "EHOSTUNREACH",
+  "UND_ERR_SOCKET",
+  "UND_ERR_CLOSED",
+  "UND_ERR_CONNECT_TIMEOUT",
+  "UND_ERR_HEADERS_TIMEOUT",
+  "UND_ERR_BODY_TIMEOUT",
+  "ConnectionRefused",
+  "ConnectionClosed",
+  "FailedToOpenSocket",
+]);
+
+/** Whether a call failed at the network, under any HTTP status: a dropped,
+ * reset or refused connection or a name lookup that failed, from Vertex AI,
+ * Cloud Storage, Cloud Tasks or the metadata server. undici throws
+ * `TypeError: fetch failed` (or `terminated` when a body stops streaming)
+ * with the socket's error as its cause, so a few causes are walked. An
+ * abort or deadline is not one: it keeps its own name. */
+export function networkFailure(error: unknown): boolean {
+  let at = error;
+  for (let depth = 0; depth < 4; depth++) {
+    if (typeof at !== "object" || at === null) return false;
+    const code = (at as { code?: unknown }).code;
+    if (typeof code === "string" && NETWORK_CODES.has(code)) return true;
+    if (
+      at instanceof TypeError &&
+      (at.message === "fetch failed" || at.message === "terminated")
+    )
+      return true;
+    at = (at as { cause?: unknown }).cause;
+  }
+  return false;
+}
+
 /** An OAuth access token for the service's account, cached until shortly
  * before it expires. */
 export function metadataAccessToken(fetch: Fetch, now = Date.now) {

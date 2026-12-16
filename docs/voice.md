@@ -182,10 +182,13 @@ memory ([cloud](deploy/cloud.md#voice-services)): a 4-hour track's samples
   recorded seconds, on what the provider counted and never more than reserved. With
   `delete_after_stt` the audio and windows are then deleted, and forgotten
   (`storage_cleared_at`) only once all deletes succeeded; otherwise the reaper retries.
-  Only errors that may pass later (rate limits, outages, timeouts, a malformed reply)
-  are retried, 3 times in all, with 503 so Cloud Tasks backs off; a refused file, a
-  blocked or truncated reply or another 4xx fails at once. A failed publish releases
-  the lease for a retry.
+  Only errors that may pass later are retried: rate limits and 5xx, a dropped, reset or
+  refused connection to Vertex AI, Cloud Storage, Cloud Tasks or the metadata server
+  (recorded as `network_error`), a deadline (`timeout`), and a reply that could not be
+  read or parsed. They are retried 3 times in all, with 503 so Cloud Tasks backs off; a
+  refused file, a blocked or truncated reply or another 4xx fails at once. Any error
+  other than the provider's or summarizer's own refusal or a refused file is logged by
+  class and code (`unexpected_error`). A failed publish releases the lease for a retry.
 - Summarize sends the transcript without bleed (none left: `summary_failed`), and
   publishes the title (unless the person set one), the TL;DR, the Markdown summary as
   the current version, suggested speaker names, and chunks, retried 3 times.

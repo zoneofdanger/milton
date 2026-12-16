@@ -118,7 +118,10 @@ The transcript tools ([voice](../voice.md)) are such a change, and they read the
 tables: release them only once production has Drizzle `0019`, owner files `018` and `019`
 and native `012` ([migrations](migrations.md)). Without those tables every transcript call
 fails as `store_unavailable`. The image also carries `voice-api.js` and `voice-worker.js`,
-which no Cloud Run service runs yet, so releasing it changes nothing else for voice.
+which `milton-voice` and `milton-voice-worker` run ([cloud](cloud.md#voice-services)):
+a server release that changes voice code moves the worker, then the API, to the new
+image with their own secret mounts, and app, admission and `milton-finish` keep their
+purge settings on every release ([serving](serving.md#the-floor)).
 
 **Never apply `app.service.json` or `mcp.service.json` with `services replace`.** They are
 not kept current: they still pin the pre-cutover release (app `milton-app-edit-00223ec` and

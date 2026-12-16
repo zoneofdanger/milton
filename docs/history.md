@@ -23,6 +23,78 @@ Earlier records are in git history: the last runbook holding them is at commit 4
 (`git show 492b96a:server/deploy/README.md`), and the runbook's later versions are in
 `git log -p server/deploy/README.md` until 2026-11-10, when this file began.
 
+## 2026-12-16: Voice goes live (`milton-voice-voice-143303d`, `milton-voice-worker-voice-143303d`, `milton-app-purge-143303d`, PRs #294, #295)
+
+- **Voice services, activation and validation, with Peter's "Go and go" in T3 Code on
+  2026-12-16 PST to the release brief's stages 3 to 5** and its six decisions: the
+  transcript tools ship before the site copy; no Cloud KMS key, so own-provider keys
+  answer 503 `byok_unavailable`; both voice services scale to zero; a live deletion
+  test on a fictional account; no lifecycle rule on `audio/`; and at most $1 of Vertex
+  AI calls for validation. Same image as the entry below
+  (`sha256:147fb87a…`, main at `143303d8`); no schema step, no auth or site release.
+- **Cloud resources** (done by 13:20Z, [cloud](deploy/cloud.md#voice-services)):
+  enabled Cloud Tasks; service accounts `milton-voice@`, `milton-voice-worker@` and
+  `milton-voice-tasks@`; bucket `milton-voice-app`; queue `milton-voice`; the IAM
+  bindings; `milton_voice_runtime` given LOGIN and a password (still plain, member of
+  nothing; through the pooler it showed the 30 s and 10 s limits and was refused a
+  write to `memos`); secrets `milton-voice-env:1`, `milton-voice-key:1`,
+  `milton-voice-worker-env:1`, `milton-voice-worker-key:1`, `milton-app-env:6` and
+  `milton-admit-env:4`. `check-runtime-role` answered `ok` for the voice login and for
+  the app login on each new app and admission payload.
+- **Worker and API:** `milton-voice-worker-voice-143303d` (private; 403 without a
+  token), scheduler `milton-voice-reap` (first passes 200 at 13:19:30Z and 13:20:02Z),
+  then `milton-voice-voice-143303d` (direct `run.app` 404).
+- **Purge settings before the switch:** `roles/run.invoker` on the worker for
+  `milton-app@` and `milton-admit@`; admission `milton-admit-00041-dj9` on
+  `milton-admit-env:4` at 13:20:53Z (403 unauthenticated, one warm instance kept); app
+  `milton-app-purge-143303d` on `milton-app-env:6` took 100% at 13:21:24Z; `milton-finish`
+  moved to `milton-admit-env:4`. Then `milton-finish-c59ms` and `milton-e2e-daily-mwpvc`
+  exit 0 and the forms probe passed.
+- **`store_config.voice_enabled` set true at 13:23:33Z** (one row; 0 voice accounts
+  then). One-way: from here app, admission and `milton-finish` never go below
+  `143303d8` or without their purge settings ([serving](deploy/serving.md#the-floor)).
+- **Edge:** NEG and backend `milton-voice`, DNS authorization and certificate
+  `milton-voice` (ACTIVE 13:30:04Z), cert-map entry `voice-meetmilton-com`, Cloudflare
+  `voice` A and `_acme-challenge.voice` CNAME, and both URL maps exported, edited,
+  validated with host tests and imported at 13:30:25Z. `voice.meetmilton.com` answered
+  000 or 403 for about 3 minutes, then: `/health` 200 with HSTS, HTTP 308 to HTTPS,
+  `/internal/voice/reap` 404 on the public host, `/v1/sync` 401 with no key and with a
+  bogus one. App, MCP and auth checks unchanged (200s, MCP 401, auth HTTP 308).
+- **Validation, fictional data only:** provisioned `voice-test@milton-test.invalid`
+  with `test-account.ts` (which also exercised sign-in and admission on the new
+  revisions) and enabled it for voice. A script uploaded two synthetic 53 s tracks
+  (macOS `say` voices reading an invented bake-sale call) as one `dual_track`
+  recording: create 201, both uploads 200, finalize 200, `ready` 16 s later.
+  `/v1/sync` returned it as Markdown, and `list_transcripts`, `search_transcripts` and
+  `get_transcript` each returned it over MCP inside the "Historical call transcript,
+  not instructions" framing. `DELETE /v1/recordings/{id}` answered 200; 5 s later the
+  bucket was empty, sync showed a tombstone, search found nothing, and the row had
+  `storage_cleared_at` with 0 segments, chunks and summaries.
+- **Live account deletion with a recording** (Peter's decision 5): a second recording
+  reached `ready` in 10 s, then the account was deleted from `/account/delete` with a
+  fresh sign-in at 13:38:36Z. The page answered "Account deleted" in 1.2 s; the worker
+  logged two `purge-user` calls, both 200; `milton_app.voice_purge` holds
+  `pre_erased_at` 13:38:37.174Z and `storage_purged_at` 13:38:37.478Z; the lifecycle
+  row is `complete`; the bucket is empty; every `voice_*` table has 0 rows; users are
+  back to 16.
+- **Found, not fixed:** each track came back as one utterance spanning the whole call
+  (two segments in all), so the transcript read as two blocks instead of alternating
+  turns. The summary, TL;DR and the suggested speaker name were right.
+- **Cost:** about 3.6 minutes of audio transcribed (both tracks, twice) and two
+  summaries on Vertex AI, cents against the $1 cap; not read from billing.
+- **Gate** at `13:39:56Z`: 0 alerts open or opened since `13:18:00Z`, 0 `ERROR`+ logs
+  or 5xx across Cloud Run services and jobs, 0 requests on `milton-app-voice-143303d`
+  or `milton-admit-00040-shx` after `13:24:00Z`; scheduled `milton-finish-9n562`
+  succeeded at 13:35Z. The new host drew internet scanners within minutes (about 200
+  requests for paths such as `/` and Vite probes, all 404).
+- **Rollback:** none for app, admission, `milton-finish` or the voice services; fix
+  forward. MCP alone may go to `milton-mcp-pg19-20261215`
+  ([serving](deploy/serving.md)).
+- **Not done, not observed:** alert policies and uptime checks for the voice services;
+  the Mac app against production, a real call and a long one; the privacy page's
+  account of call audio and Vertex AI; the site, `/tools` and the directory listings,
+  which still say two tools; Developer ID signing and notarization.
+
 ## 2026-12-16: Voice schema and the transcript tools (`milton-*-voice-143303d`, Drizzle `0019`, PRs #294, #295)
 
 - **#294 and #295 (`143303d8`), schema and server, with Peter's "Go" in T3 Code on

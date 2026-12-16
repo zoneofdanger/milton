@@ -12,7 +12,16 @@ hostRules:
   - hosts:
       - auth.meetmilton.com
     pathMatcher: auth
+  - hosts:
+      - voice.meetmilton.com
+    pathMatcher: voice
 pathMatchers:
+  - name: voice
+    defaultUrlRedirect:
+      hostRedirect: voice.meetmilton.com
+      httpsRedirect: true
+      redirectResponseCode: PERMANENT_REDIRECT
+      stripQuery: false
   - name: browser-app
     defaultUrlRedirect:
       hostRedirect: app.meetmilton.com

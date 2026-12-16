@@ -124,4 +124,24 @@ final class CrashRecoveryTests: TempDirTestCase {
         let o = await manager.retry(s.id, accountKey: "key:a")
         XCTAssertEqual(o, .finalizedAndDeleted(status: "transcribing"), "Upload anyway sends what is there")
     }
+
+    /// A sealed segment that vanished before packaging is never encoded around (a shorter FLAC
+    /// would still decode and round-trip): the recording is held as damaged with no FLAC. Once
+    /// the person chooses Upload anyway, the gap is silence and the track keeps its length.
+    func testPackagingRefusesAMissingSegmentUntilThePersonAcceptsIt() throws {
+        let j = try RecoveryJournal(directory: tmp)
+        let s = try makeSealedRecording(j, seconds: 3, segmentSeconds: 1)
+        try FileManager.default.removeItem(atPath: try j.segments(s.id)[1].path)
+        XCTAssertThrowsError(try Packager.encode(j, s.id))
+        XCTAssertEqual(try j.recording(s.id)?.state, .damaged)
+        XCTAssertTrue(try j.recording(s.id)?.lastError?.contains("missing") == true)
+        XCTAssertEqual(try j.uploads(s.id).filter { $0.flacBytes > 0 }, [], "no FLAC to upload")
+
+        _ = try CrashRecovery.recover(j, s.id, acceptDamage: true)
+        XCTAssertEqual(try Packager.encode(j, s.id).first?.samples, 48_000)
+        let decoded = try FLACCodec.decode(URL(fileURLWithPath: try XCTUnwrap(j.uploads(s.id).first).flacPath))
+        XCTAssertTrue(TestSignal.matches(track: "mic", Array(decoded[..<16_000])))
+        XCTAssertTrue(decoded[16_000..<32_000].allSatisfy { $0 == 0 }, "the missing second is silence")
+        XCTAssertTrue(TestSignal.matches(track: "mic", Array(decoded[32_000...]), from: 32_000), "later audio keeps its place")
+    }
 }

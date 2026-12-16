@@ -113,6 +113,10 @@ signed for distribution yet; the voice API it calls has been live since 2026-12-
   a sealed segment whose SHA-256 changed, or an open one holding fewer frames than the
   journal had made durable marks the recording `damaged`: its files stay exactly as found
   and nothing uploads or deletes it until the person chooses Upload anyway or Discard.
+- Packaging checks again: every sealed or recovered segment must be on disk with its
+  journaled SHA-256 before a track is encoded, or the recording is marked `damaged` and no
+  shorter FLAC is made. Upload anyway encodes what is there, with a missing segment as
+  silence so the tracks keep their timeline.
 
 ## Upload
 

@@ -215,34 +215,49 @@ public enum CrashRecovery {
     }
 }
 
-/// Reads one track's sealed or recovered segments in order as one stream of samples.
+/// Reads one track's segments in order as one stream of samples. A segment that starts past
+/// where the previous one ended (a missing segment, in a recording whose damage the person
+/// accepted) is preceded by silence, so the track keeps its timeline.
 final class TrackReader {
-    private var paths: [URL]
+    struct Source { var url: URL; var startSample: Int64 }
+    private var sources: [Source]
+    private var position: Int64 = 0
+    private var silence: Int64 = 0
     private var fh: FileHandle?
 
-    init(_ paths: [URL]) { self.paths = paths }
+    init(_ sources: [Source]) { self.sources = sources }
     deinit { try? fh?.close() }
 
     /// Up to `n` samples; empty at the end of the track.
     func read(_ n: Int) throws -> [Int16] {
         while true {
+            if silence > 0 {
+                let k = min(Int64(n), silence)
+                silence -= k
+                position += k
+                return [Int16](repeating: 0, count: Int(k))
+            }
             if fh == nil {
-                guard !paths.isEmpty else { return [] }
-                let url = paths.removeFirst()
-                guard FileManager.default.fileExists(atPath: url.path) else { continue }
-                let h = try FileHandle(forReadingFrom: url)
+                guard let next = sources.first else { return [] }
+                if next.startSample > position { silence = next.startSample - position; continue }
+                sources.removeFirst()
+                let h = try FileHandle(forReadingFrom: next.url)
                 try h.seek(toOffset: UInt64(CAFSegmentWriter.headerBytes))
                 fh = h
             }
-            if let d = try fh?.read(upToCount: n * 2), d.count >= 2 { return PCM.samples(fromLittleEndian: d) }
+            if let d = try fh?.read(upToCount: n * 2), d.count >= 2 {
+                let out = PCM.samples(fromLittleEndian: d)
+                position += Int64(out.count)
+                return out
+            }
             try? fh?.close()
             fh = nil
         }
     }
 }
 
-/// Encodes each track's sealed or recovered segments, trimmed to the recording's trim time
-/// and never past 4 hours, into 16 kHz mono FLAC with Core Audio, proves the decode
+/// Checks every sealed or recovered segment against its journaled SHA-256, then encodes each
+/// track, trimmed to the recording's trim time and never past 4 hours, into 16 kHz mono FLAC with Core Audio, proves the decode
 /// sample-identical (by PCM SHA-256, streamed), makes the FLAC durable (F_FULLFSYNC) and only
 /// then records the upload row with the file's size, SHA-256 and CRC32C. A dual-track
 /// recording with clock anchors on both tracks has its system track mapped onto the mic
@@ -277,6 +292,28 @@ public enum Packager {
             tracks = ["mic"]
             try journal.run("UPDATE recordings SET capture_mode='mic_only' WHERE id=?", [.text(id)])
         }
+        // Every source segment must be on disk with the SHA-256 the journal recorded: a missing
+        // or changed one would encode into a shorter FLAC that still decodes and round-trips.
+        // Only a recording whose damage the person accepted encodes what is there.
+        var problems: [String] = []
+        var present: [Int64: Bool] = [:]
+        for s in segs where s.state == "sealed" || s.state == "recovered" {
+            let url = URL(fileURLWithPath: s.path)
+            let exists = FileManager.default.fileExists(atPath: s.path)
+            present[s.id] = exists
+            // A recovered row whose file never appeared and held no durable frame lost nothing.
+            if !exists && (s.framesFinal ?? 0) == 0 && (s.sha256 ?? "").isEmpty { continue }
+            if !exists {
+                problems.append("\(url.lastPathComponent) missing")
+            } else if try FileDigest.sha256Hex(url) != s.sha256 {
+                problems.append("\(url.lastPathComponent) changed")
+            }
+        }
+        if !problems.isEmpty && rec.sealedReason != "damage_accepted" {
+            let why = problems.joined(separator: "; ")
+            try journal.setState(id, .damaged, reason: "packaging", error: why)
+            throw VoiceError.verification("segments missing or changed: \(why)")
+        }
         var alignment: (reference: AnchorTimeline, system: AnchorTimeline)?
         if tracks == ["mic", "system"] {
             let mic = try journal.anchors(id, track: "mic"), sys = try journal.anchors(id, track: "system")
@@ -289,8 +326,8 @@ public enum Packager {
             let flac = rec.directory.appendingPathComponent("\(track).flac")
             let encoder = try FLACCodec.Encoder(url: flac)
             var source = SHA256()
-            let reader = TrackReader(segs.filter { $0.track == track && ($0.state == "sealed" || $0.state == "recovered") }
-                .map { URL(fileURLWithPath: $0.path) })
+            let reader = TrackReader(segs.filter { $0.track == track && present[$0.id] == true }
+                .map { TrackReader.Source(url: URL(fileURLWithPath: $0.path), startSample: $0.startSample) })
             let emit: ([Int16]) throws -> Void = { chunk in
                 try encoder.write(chunk)
                 source.update(data: PCM.littleEndianBytes(chunk[...]))

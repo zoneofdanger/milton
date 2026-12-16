@@ -241,14 +241,18 @@ memory ([cloud](deploy/cloud.md#voice-services)): a 4-hour track's samples
   - tombstones up to 50 uploads left in `uploading` over 24 hours;
   - clears up to 50 tombstones' storage (sessions ended, prefixes deleted, a listing
     empty) and sets `storage_cleared_at`;
-  - deletes the audio of up to 50 recordings due under their retention: readable
-    `delete_after_stt` ones a transcribe could not clear, and readable or `failed` `30d`
-    ones 30 days after `finalized_at`;
+  - deletes the audio of up to 50 recordings due under their retention, one query per
+    mode: `delete_after_stt` ones readable (a transcribe could not clear them) or
+    `failed` 7 days ago (`FAILED_AUDIO_DAYS`, the person's window to Retry, which needs
+    the audio; a failed row's `updated_at` is when it failed), then readable or `failed`
+    `30d` ones 30 days after `finalized_at`;
+  - deletes the audio of up to 50 recordings paused over quota 60 days after
+    `finalized_at` (`PAUSED_AUDIO_DAYS`: past the next monthly period with margin), then
+    ends each `failed` with `quota_expired`, which a sync shows; meanwhile finalize and
+    Retry answer 409 `audio_gone` for it;
   - walks `audio/` pages (up to 50 pages of 1,000 objects, 200 deletes or 60 s per pass)
     and deletes objects older than 10 minutes (a finalize may still be committing) whose
     recording is not live on an active account.
-    It never deletes `quota_paused` audio: that waits for the person's next period or
-    their delete.
   - if any step or item threw (a lost enqueue, a storage or database error), finishes
     the rest but answers 503 with its counts, so a reap that keeps failing stops the
     200s that page when missing ([alerts](deploy/alerts.md)). Cloud Scheduler does not
@@ -266,9 +270,11 @@ trial row in the same transaction that locks the account. Finalize reserves a
 recording's seconds against the period, keyed by recording so a retry reserves once;
 transcription settles them on what the provider counted, and deleting an unsettled
 recording returns them. Over the allowance a recording waits in `quota_paused` with
-its audio kept, without a time limit. Gemini seconds count per provider call; at twice
-the period's allowance (`fairUseGeminiSeconds`) new recordings wait in `quota_paused`
-too, so retries never spend without bound.
+its audio kept for up to 60 days, until the person's Retry or a repeated finalize
+finds room; then the reaper deletes the audio and fails it (`quota_expired`). Gemini
+seconds count per provider call; at twice the period's allowance
+(`fairUseGeminiSeconds`) new recordings wait in `quota_paused` too, so retries never
+spend without bound.
 
 ## Deletion
 

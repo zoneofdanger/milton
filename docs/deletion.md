@@ -34,6 +34,10 @@ covers:
   ([memos](memos.md#legacy-data)); historical save receipts remain until account
   deletion.
 - Usage rows are pruned on the schedule in [billing](billing.md#usage).
+- Voice audio follows each recording's retention (`keep`, `30d` or `delete_after_stt`).
+  Audio of a recording that failed under `delete_after_stt` goes 7 days after the
+  failure, the window to Retry; audio paused over quota goes after 60 days, and the
+  recording then ends failed ([voice](voice.md#the-worker)).
 
 ## Forgetting and Delete all
 

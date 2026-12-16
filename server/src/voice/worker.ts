@@ -400,14 +400,14 @@ export function createVoiceWorker(
    * - tombstones uploads abandoned over a day;
    * - clears tombstones' storage (sessions ended, objects deleted, checked
    *   empty) before marking it cleared;
-   * - deletes audio due under its retention (delete_after_stt left over,
-   *   30d past finalize);
+   * - deletes audio due under its retention (delete_after_stt left over or
+   *   failed 7 days ago, 30d past finalize);
+   * - deletes audio paused over quota for 60 days, then ends the recording
+   *   failed (quota_expired);
    * - deletes audio/ objects no live recording owns.
-   * Audio paused over quota is never deleted here: it waits for the
-   * person's next period, or their delete. If any step or item threw, the
-   * pass still finishes but answers 503 with its counts, so a reap that
-   * keeps failing stops the passes milton-voice-reap-passes counts and
-   * pages (docs/deploy/alerts.md). */
+   * If any step or item threw, the pass still finishes but answers 503
+   * with its counts, so a reap that keeps failing stops the passes
+   * milton-voice-reap-passes counts and pages (docs/deploy/alerts.md). */
   async function reap() {
     let failed = false;
     /** Runs one step or item; a throw is logged and marks the pass failed. */
@@ -461,12 +461,25 @@ export function createVoiceWorker(
           if (await dropAudio(row.user_id, row.id)) retained++;
         });
     });
+    let expired = 0;
+    await attempt("voice_reap_paused", async () => {
+      for (const row of await store.pausedExpired(REAP_BATCH))
+        await attempt("voice_reap_paused", async () => {
+          // The audio first: a recording ended with its audio still stored
+          // would keep it. Until it is ended, a repeat pass finds it again.
+          if (
+            (await dropAudio(row.user_id, row.id)) &&
+            (await store.expirePaused(row))
+          )
+            expired++;
+        });
+    });
     let orphans = 0;
     await attempt("voice_reap_orphans", async () => {
       orphans = await sweepOrphans();
     });
     return reply(
-      { requeued, abandoned, cleared, retained, orphans },
+      { requeued, abandoned, cleared, retained, expired, orphans },
       failed ? 503 : 200,
     );
   }

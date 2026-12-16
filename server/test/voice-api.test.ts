@@ -1004,7 +1004,7 @@ test("a summary that fails for good prints one stage-failed line; a silent call 
   }
 });
 
-test("a removal stands when storage can't be cleared, and the reaper finishes it; it also ends stale uploads, 30d audio and orphans, never paused audio", async () => {
+test("a removal stands when storage can't be cleared, and the reaper finishes it; it also ends stale uploads, 30d audio, failed delete_after_stt audio after 7 days, paused audio after 60 days, and orphans", async () => {
   const f = await voiceFixture();
   const quiet = spyOn(console, "error").mockImplementation(() => {});
   try {
@@ -1040,6 +1040,21 @@ test("a removal stands when storage can't be cleared, and the reaper finishes it
     await f.local.db.query(
       sql`UPDATE voice_recordings SET status='failed',finalized_at=now()-interval '31 days' WHERE id=${oldFailed.id}`,
     );
+    // Failed under delete_after_stt: kept 7 days for the person's Retry.
+    const failedAt = async (days: number) => {
+      const { id } = await f.upload(
+        token,
+        { mic },
+        { audio_retention: "delete_after_stt" },
+      );
+      await f.call(token, "POST", `/v1/recordings/${id}/finalize`);
+      await f.local.db.query(
+        sql`UPDATE voice_recordings SET status='failed',updated_at=now()-make_interval(days=>${days}) WHERE id=${id}`,
+      );
+      return id;
+    };
+    const failedLong = await failedAt(8);
+    const failedLately = await failedAt(6);
     // Paused over quota for a month: kept for the next period.
     await f.local.db.query(sql`UPDATE store_config SET trials_enabled=true`);
     await f.local.db.query(
@@ -1052,6 +1067,12 @@ test("a removal stands when storage can't be cleared, and the reaper finishes it
     await f.call(token, "POST", `/v1/recordings/${paused.id}/finalize`);
     await f.local.db.query(
       sql`UPDATE voice_recordings SET updated_at=now()-interval '30 days' WHERE id=${paused.id}`,
+    );
+    // Paused for 61 days: its audio goes and it ends failed.
+    const expired = await f.upload(token, { mic });
+    await f.call(token, "POST", `/v1/recordings/${expired.id}/finalize`);
+    await f.local.db.query(
+      sql`UPDATE voice_recordings SET finalized_at=now()-interval '61 days' WHERE id=${expired.id}`,
     );
     // An upload left for over a day, and audio no recording owns.
     const stale = await f.upload(token, { mic });
@@ -1074,7 +1095,8 @@ test("a removal stands when storage can't be cleared, and the reaper finishes it
       requeued: 0,
       abandoned: 1,
       cleared: 2,
-      retained: 2,
+      retained: 3,
+      expired: 1,
       orphans: 1,
     });
     expect(await column(removed.id, "storage_cleared_at")).not.toBeNull();
@@ -1087,6 +1109,15 @@ test("a removal stands when storage can't be cleared, and the reaper finishes it
     expect(f.gcs.under(`audio/${userId}/${oldFailed.id}/`)).toEqual([]);
     expect(await column(paused.id, "status")).toBe("quota_paused");
     expect(f.gcs.under(`audio/${userId}/${paused.id}/`)).toHaveLength(1);
+    expect(await column(failedLong, "audio_tracks")).toBeNull();
+    expect(f.gcs.under(`audio/${userId}/${failedLong}/`)).toEqual([]);
+    expect(f.gcs.under(`audio/${userId}/${failedLately}/`)).toHaveLength(1);
+    expect(await column(expired.id, "status")).toBe("failed");
+    expect(await column(expired.id, "error_code")).toBe("quota_expired");
+    expect(f.gcs.under(`audio/${userId}/${expired.id}/`)).toEqual([]);
+    expect(
+      await f.call(token, "POST", `/v1/recordings/${expired.id}/retry`),
+    ).toMatchObject({ status: 409, body: { error: "audio_gone" } });
     expect(f.gcs.objects.has(orphan)).toBe(false);
     expect(f.gcs.objects.has(fresh)).toBe(true);
   } finally {
@@ -1267,6 +1298,7 @@ test("a reap pass whose requeue cannot be enqueued still finishes the others and
       abandoned: 0,
       cleared: 0,
       retained: 0,
+      expired: 0,
       orphans: 0,
     });
     expect(f.tasks.queued).toHaveLength(queued + 2);

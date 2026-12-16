@@ -221,7 +221,9 @@ updated_at)`). Neither runtime can update a memo's words (a replace deletes the 
   most one summary per recording is current. Recordings carry `finalized_at` and
   `storage_cleared_at`, with partial indexes for the reaper's scans (four in `0019`, two
   more in `0020`: paused audio by finalize time, and `delete_after_stt` audio not yet
-  cleared), and
+  cleared); `0020` also indexes an account's open reservations by period
+  (`voice_usage_reservations_open`, `settled_at IS NULL`), which the quota sums, since
+  settled rows are kept; and
   `store_config.voice_enabled` (default false) is the voice purge's activation switch.
   `0019` also widened `usage_calls_tool` to
   the three transcript tools and revoked the legacy group's default grants on every
@@ -306,8 +308,8 @@ updated_at)`). Neither runtime can update a memo's words (a replace deletes the 
   tries in its round, beside `summarize_attempts`), `retry_round` and `retry_at` (slow
   retry rounds used and the next one's time), `enqueued_at` (when Cloud Tasks last took
   the current stage version), `person_retries` and `resummarize_requests` (the person's
-  own requests), a check that the four counters are non-negative, and the two
-  retention indexes above. Then owner file `020`, then the code
+  own requests), a check that the four counters are non-negative, the two retention
+  indexes above and the open-reservations index. Then owner file `020`, then the code
   ([voice](voice.md)).
 - The unread `deleted_identities` table (`0005`), the legacy mapping table
   `milton_app.legacy_mapping` (owner file `008`), the generated `payload_bytes` columns (`0006`), the daily allowance's

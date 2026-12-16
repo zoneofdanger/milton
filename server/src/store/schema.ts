@@ -716,6 +716,12 @@ export const voiceUsageReservations = pgTable(
       "voice_usage_reservations_key",
       sql`${t.periodKey} ~ '^[A-Za-z0-9:._-]{1,64}$'`,
     ),
+    // The quota's held seconds: open reservations of one account's period
+    // (readQuota). Settled rows are kept, so without it every quota read
+    // scans the whole table.
+    index("voice_usage_reservations_open")
+      .on(t.userId, t.periodKey)
+      .where(sql`${t.settledAt} IS NULL`),
   ],
 );
 // One speech-to-text job per recording track.

@@ -1,5 +1,5 @@
 {
-  "id": "280b1d80-bd5f-4d20-84fc-51b5bea2cddc",
+  "id": "a503b1bc-dbe4-49b7-8821-c37d1ce38f81",
   "prevId": "ab747359-55bf-42ea-8c99-205b3a09d2a9",
   "version": "7",
   "dialect": "postgresql",
@@ -2701,7 +2701,30 @@
           "default": "now()"
         }
       },
-      "indexes": {},
+      "indexes": {
+        "voice_usage_reservations_open": {
+          "name": "voice_usage_reservations_open",
+          "columns": [
+            {
+              "expression": "user_id",
+              "isExpression": false,
+              "asc": true,
+              "nulls": "last"
+            },
+            {
+              "expression": "period_key",
+              "isExpression": false,
+              "asc": true,
+              "nulls": "last"
+            }
+          ],
+          "isUnique": false,
+          "where": "\"voice_usage_reservations\".\"settled_at\" IS NULL",
+          "concurrently": false,
+          "method": "btree",
+          "with": {}
+        }
+      },
       "foreignKeys": {
         "voice_usage_reservations_recording_fk": {
           "name": "voice_usage_reservations_recording_fk",

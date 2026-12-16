@@ -14,6 +14,7 @@ import {
   createVoiceWorker,
   invalidTaskLine,
   ORPHAN_DELETE_CAP,
+  ORPHAN_MAX_PAGES,
   PURGE_ROW_BATCH,
   STAGE_TIMEOUT_MS,
   stageFailedLine,
@@ -1598,6 +1599,22 @@ test("the orphan sweep resumes where the last pass stopped and starts again at t
     expect(await cursor()).toBeNull();
     expect(await reap()).toBe(1);
     expect(f.gcs.objects.has(early)).toBe(false);
+    // Pages that come back empty, more than a pass's page cap of them in a
+    // row, never hold the walk in place.
+    const late = orphan(ORPHAN_DELETE_CAP + 1);
+    const list = f.gcs.client.listObjects;
+    let empty = ORPHAN_MAX_PAGES + 2;
+    f.gcs.client.listObjects = async (prefix, options = {}) =>
+      empty-- > 0
+        ? { items: [], next: `empty-${empty}` }
+        : list(prefix, {
+            ...options,
+            ...(options.pageToken?.startsWith("empty-")
+              ? { pageToken: undefined }
+              : {}),
+          });
+    expect(await reap()).toBe(1);
+    expect(f.gcs.objects.has(late)).toBe(false);
   } finally {
     await f.local.dispose();
   }

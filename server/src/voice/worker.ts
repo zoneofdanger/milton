@@ -26,10 +26,12 @@ import { GoogleError, networkFailure } from "./google";
 import {
   accountPrefixes,
   clearRecordingStorage,
+  DELETE_CONCURRENCY,
   recordingPrefixes,
   sttRawPrefix,
   type GcsClient,
 } from "./gcs";
+import { inPool } from "./pool";
 import { WORKER_SECRET_HEADER, type TaskQueue } from "./tasks";
 import {
   OVERDUE_LINE_SECONDS,
@@ -99,11 +101,15 @@ export const PURGE_ROW_BATCH = 20;
 export const PURGE_ROW_BUDGET_MS = 45_000;
 /** Recordings one reap pass looks at, of each kind. */
 export const REAP_BATCH = 50;
-/** Objects one list page checks, pages walked, and orphans deleted in one
- * reap pass. Each pass resumes where the last stopped (voice_reaper), so
- * 10 pages of 1,000 a pass, every 5 minutes, walk 2.88 million objects a
- * day: the whole bucket within a day up to that size, at most 10 list calls
- * and 10 queries a pass. */
+/** Objects one list page checks (1,000, the most Cloud Storage returns),
+ * pages walked, orphans deleted and time spent in one reap pass. Each pass
+ * resumes where the last stopped (voice_reaper), so 10 pages of 1,000 a
+ * pass, every 5 minutes, walk 2.88 million objects a day: the whole bucket
+ * within a day up to that size, at most 10 queries a pass. 200 deletes
+ * bounds what one pass could remove if it judged live objects orphans,
+ * while DELETE_CONCURRENCY at a time clears them in seconds. 60 s of the
+ * reap job's 300 s Scheduler deadline, as the last of its steps, bounds
+ * every list and delete call of the sweep. */
 export const ORPHAN_PAGE_SIZE = 1_000;
 export const ORPHAN_MAX_PAGES = 10;
 export const ORPHAN_DELETE_CAP = 200;
@@ -637,7 +643,7 @@ export function createVoiceWorker(
     });
     let orphans = 0;
     await attempt("voice_reap_orphans", async () => {
-      orphans = await sweepOrphans();
+      await sweepOrphans(() => orphans++);
     });
     return reply(
       { requeued, abandoned, cleared, retained, expired, orphans },
@@ -647,14 +653,27 @@ export function createVoiceWorker(
 
   /** Walks the bucket's {prefix}/{account}/{recording}/ objects (audio/,
    * staging/ and stt-raw/: every object the voice services write) from
-   * where the last pass stopped (up to ORPHAN_MAX_PAGES pages, ORPHAN_DELETE_CAP deletes, or
-   * ORPHAN_BUDGET_MS) and deletes objects older than the grace whose
-   * recording is not live on an active account (erased, tombstoned or never
-   * recorded). Where it stopped is kept for the next pass; a walk that
-   * reaches the end starts again at the top. */
-  async function sweepOrphans() {
+   * where the last pass stopped and deletes objects older than the grace
+   * whose recording is not live on an active account (erased, tombstoned or
+   * never recorded), through the bounded pool (DELETE_CONCURRENCY). A pass
+   * stops at ORPHAN_MAX_PAGES pages with objects to examine, at
+   * ORPHAN_DELETE_CAP deletes, or at ORPHAN_BUDGET_MS, which every list and
+   * delete call is bounded by and is checked before each delete starts.
+   * Where it stopped is kept for the next pass, always ahead of where it
+   * began: a walk that reaches the end, or a pass that could not move past
+   * its start (its time spent on pages with nothing to examine), starts
+   * again at the top. `onDeleted` is told of each delete as it lands, so a
+   * pass that throws still counts what it deleted. */
+  async function sweepOrphans(onDeleted: () => void) {
     const started = Date.now();
     const cutoff = started - ORPHAN_GRACE_MS;
+    const budget = AbortSignal.timeout(ORPHAN_BUDGET_MS);
+    const inBudget = () => Date.now() - started < ORPHAN_BUDGET_MS;
+    /** The budget running out is the pass ending, not a failure. */
+    const outOfTime = (error: unknown) =>
+      budget.aborted &&
+      error instanceof Error &&
+      (error.name === "TimeoutError" || error.name === "AbortError");
     let deleted = 0;
     // The last object name examined: the listing resumes at it (startOffset
     // includes it, so it is skipped), or at the top when null.
@@ -663,16 +682,18 @@ export function createVoiceWorker(
     // token, as Cloud Storage expects the same query on each page.
     const from = cursor;
     let pageToken: string | undefined;
-    let stopped = false;
+    let pages = 0;
+    let atEnd = false;
+    let threw = false;
     try {
-      for (let page = 0; page < ORPHAN_MAX_PAGES && !stopped; page++) {
-        if (
-          deleted >= ORPHAN_DELETE_CAP ||
-          Date.now() - started >= ORPHAN_BUDGET_MS
-        )
-          break;
+      while (
+        pages < ORPHAN_MAX_PAGES &&
+        deleted < ORPHAN_DELETE_CAP &&
+        inBudget()
+      ) {
         const { items, next } = await deps.gcs.listObjects("", {
           maxResults: ORPHAN_PAGE_SIZE,
+          signal: budget,
           ...(from ? { startOffset: from } : {}),
           ...(pageToken ? { pageToken } : {}),
         });
@@ -689,6 +710,9 @@ export function createVoiceWorker(
               UUID.test(recordingId);
             return { name: item.name, userId, recordingId, candidate };
           });
+        // A page with nothing to examine is not counted: only the budget
+        // bounds a run of them, so such a run never holds the walk in place.
+        if (parsed.length) pages++;
         const found = parsed.filter((p) => p.candidate);
         const live = found.length
           ? await store.liveRecordings([
@@ -700,31 +724,67 @@ export function createVoiceWorker(
               ).values(),
             ])
           : new Set<string>();
-        for (const p of parsed) {
-          if (p.candidate && !live.has(`${p.userId}/${p.recordingId}`)) {
-            if (deleted >= ORPHAN_DELETE_CAP) {
-              stopped = true;
-              break;
-            }
-            await deps.gcs.deleteObject(p.name);
-            deleted++;
-          }
-          cursor = p.name;
+        const orphan = (p: (typeof parsed)[number]) =>
+          p.candidate && !live.has(`${p.userId}/${p.recordingId}`);
+        const targets = parsed.filter(orphan);
+        // Each target's delete: settled once it landed or failed for a
+        // reason of its own; one never started, or stopped by the budget,
+        // is not, and the cursor stays before it.
+        const settled = targets.map(() => false);
+        const before = deleted;
+        let failure: unknown;
+        try {
+          await inPool(
+            targets.length,
+            DELETE_CONCURRENCY,
+            async (n) => {
+              try {
+                await deps.gcs.deleteObject(targets[n]!.name, {
+                  signal: budget,
+                });
+                deleted++;
+                onDeleted();
+              } catch (error) {
+                if (!outOfTime(error)) settled[n] = true;
+                throw error;
+              }
+              settled[n] = true;
+            },
+            { canStart: (n) => before + n < ORPHAN_DELETE_CAP && inBudget() },
+          );
+        } catch (error) {
+          failure = error;
         }
-        if (stopped) break;
+        // The cursor moves over everything examined up to the first target
+        // not settled. A delete that failed is passed over: the pass answers
+        // 503 for it and the next walk finds it again.
+        const stop = settled.indexOf(false);
+        const upTo = stop < 0 ? parsed.length : parsed.indexOf(targets[stop]!);
+        if (upTo > 0) cursor = parsed[upTo - 1]!.name;
+        if (failure !== undefined) {
+          if (outOfTime(failure)) break;
+          throw failure;
+        }
+        if (stop >= 0) break;
         if (!next) {
-          // The end: the next pass starts at the top.
-          cursor = null;
+          atEnd = true;
           break;
         }
         pageToken = next;
       }
+    } catch (error) {
+      if (!outOfTime(error)) {
+        threw = true;
+        throw error;
+      }
     } finally {
       // Kept even when a call threw, so the next pass resumes after what
-      // this one examined.
-      await store.saveOrphanCursor(cursor);
+      // this one examined (a pass that threw tries the same place again);
+      // one that ran its course but ended where it began starts at the top.
+      await store.saveOrphanCursor(
+        atEnd || (!threw && cursor === from) ? null : cursor,
+      );
     }
-    return deleted;
   }
 
   const app = new Hono();

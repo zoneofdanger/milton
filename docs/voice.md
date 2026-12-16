@@ -342,10 +342,16 @@ again for its halves, checked against the hash it was planned from.
   - walks the bucket's pages (`audio/`, `staging/` and `stt-raw/`, in name order) from
     where the last pass stopped (up to 10 pages of 1,000 objects, 200 deletes or 60 s
     per pass) and deletes objects older than 10 minutes (a create or finalize may still
-    be committing) whose recording is not live on an active account.
+    be committing) whose recording is not live on an active account, 16 at a time
+    (`DELETE_CONCURRENCY`). The 60 s bounds every list and delete call and is checked
+    before each delete starts; a page that comes back empty does not count toward the
+    10, so only the 60 s bounds a run of them.
     The last object name it examined is kept in `voice_reaper.orphan_cursor`, saved even
-    when the pass threw, and the next pass lists from it; a walk that reaches the end
-    clears it, so the next starts at the top. At one pass every 5 minutes that walks
+    when the pass threw, and the next pass lists from it. It stops before the first
+    orphan not deleted for want of time or the cap, and passes over one whose delete
+    failed (the pass answers 503 and the next walk finds it again). A walk that reaches
+    the end clears it, and so does a pass that ran its course without getting past where
+    it began, so the next starts at the top. At one pass every 5 minutes that walks
     2.88 million objects a day, so the whole bucket is checked within a day up to that
     size.
   - if any step or item threw (a lost enqueue, a storage or database error), finishes

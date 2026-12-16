@@ -498,6 +498,21 @@ test("the fair-use cap allows twice the allowance with headroom, and stops any t
     await spent(0);
     expect((await retry()).body).toEqual({ status: "transcribing" });
     expect((await f.runTask(1)).body).toEqual({ status: "transcript_ready" });
+    // A try is checked against the period its seconds are charged to: one
+    // reserved in an earlier period at the cap starts nothing, though the
+    // current period has room.
+    const earlier = await f.upload(token, { mic });
+    await f.call(token, "POST", `/v1/recordings/${earlier.id}/finalize`);
+    await f.local.db.query(
+      sql`UPDATE voice_usage_reservations SET period_key='fixture-earlier' WHERE recording_id=${earlier.id}`,
+    );
+    await f.local.db.query(
+      sql`INSERT INTO voice_usage_periods(user_id,period_key,gemini_seconds) VALUES(${userId},'fixture-earlier',${3 * 18_000})`,
+    );
+    expect((await f.runTask(f.tasks.queued.length - 1)).body).toEqual({
+      status: "quota_paused",
+    });
+    expect(f.provider.calls).toHaveLength(1);
   } finally {
     await f.local.dispose();
   }

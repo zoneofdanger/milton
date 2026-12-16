@@ -349,15 +349,22 @@ export async function readQuota(
 }
 
 /** Whether no transcription may start now: the account has no allowance, or
- * the period's provider audio (retries and deleted recordings included) has
- * reached the fair-use cap. Asked at finalize, at the person's Retry and
- * before every transcription try, so retries never run past it. */
-async function atFairUseCap(tx: StoreSession, userId: string, quota: Quota) {
-  if (!quota.period_key) return true;
+ * the provider audio (retries and deleted recordings included) of the period
+ * a try is charged to has reached the fair-use cap of today's allowance. At
+ * finalize and the person's Retry that is the current period, where they
+ * reserve; before every transcription try it is the recording's
+ * reservation's period, so retries never run past it. */
+async function atFairUseCap(
+  tx: StoreSession,
+  userId: string,
+  quota: Quota,
+  periodKey = quota.period_key,
+) {
+  if (!quota.period_key || !periodKey) return true;
   const spent = Number(
     (
       await tx.query<{ s: number | string }>(
-        sql`SELECT coalesce((SELECT gemini_seconds FROM voice_usage_periods WHERE user_id=${userId} AND period_key=${quota.period_key}),0) AS s`,
+        sql`SELECT coalesce((SELECT gemini_seconds FROM voice_usage_periods WHERE user_id=${userId} AND period_key=${periodKey}),0) AS s`,
       )
     )[0]?.s ?? 0,
   );
@@ -1198,7 +1205,15 @@ export function voiceWorkerStore(db: StoreDatabase) {
             locked.testAccount,
             locked.account.voice_test_enabled,
           );
-          if (await atFairUseCap(tx, task.user_id, quota)) {
+          // The period this try's provider seconds are charged to: its
+          // reservation's (addGeminiSeconds), which may be an earlier one
+          // than now's.
+          const charged = (
+            await tx.query<{ period_key: string }>(
+              sql`SELECT period_key FROM voice_usage_reservations WHERE recording_id=${task.recording_id} AND user_id=${task.user_id}`,
+            )
+          )[0]?.period_key;
+          if (await atFairUseCap(tx, task.user_id, quota, charged)) {
             await tx.query(
               sql`UPDATE voice_usage_reservations SET reserved_seconds=0,settled_at=now() WHERE recording_id=${task.recording_id} AND user_id=${task.user_id} AND settled_at IS NULL`,
             );

@@ -366,7 +366,8 @@ three times the period's allowance (`fairUseGeminiSeconds`; a period of dual-tra
 calls legitimately costs twice, so the third share is headroom for retries), or with no
 allowance at all, no transcription starts: finalize and the person's Retry leave the
 recording in `quota_paused`, and every transcription try checks again before it
-spends, so a queued try, a Cloud Tasks retry or a scheduled try that finds the cap reached
+spends, against the period its seconds are charged to (its reservation's, which can be
+an earlier period than the current one), so a queued try, a Cloud Tasks retry or a scheduled try that finds the cap reached
 moves the recording to `quota_paused` too (its reserved seconds back, its 60 days from
 then), for the person's Retry or a repeated finalize to admit again. Retries never
 spend without bound.

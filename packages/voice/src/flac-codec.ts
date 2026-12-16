@@ -1,0 +1,293 @@
+// FLAC to PCM and back, only as far as the voice worker needs: it decodes a
+// track the Mac app uploaded (16 kHz mono 16-bit, the only format finalize
+// accepts) for the energy gate, the transcription windows and bleed tagging,
+// and writes a window of a long track as an uncompressed (verbatim) FLAC for
+// the provider. Every frame's CRC-8 and CRC-16 is checked; anything outside
+// the format is refused with FlacError, never guessed at.
+import { FlacError, parseFlac } from "./flac.ts";
+import { BITS_PER_SAMPLE, SAMPLE_RATE_HZ } from "./types.ts";
+
+const CRC8 = new Uint8Array(256);
+const CRC16 = new Uint16Array(256);
+for (let i = 0; i < 256; i++) {
+  let c8 = i;
+  let c16 = i << 8;
+  for (let b = 0; b < 8; b++) {
+    c8 = c8 & 0x80 ? ((c8 << 1) ^ 0x07) & 0xff : (c8 << 1) & 0xff;
+    c16 = c16 & 0x8000 ? ((c16 << 1) ^ 0x8005) & 0xffff : (c16 << 1) & 0xffff;
+  }
+  CRC8[i] = c8;
+  CRC16[i] = c16;
+}
+const crc8 = (b: Uint8Array, from: number, to: number) => {
+  let c = 0;
+  for (let i = from; i < to; i++) c = CRC8[c ^ b[i]!]!;
+  return c;
+};
+const crc16 = (b: Uint8Array, from: number, to: number) => {
+  let c = 0;
+  for (let i = from; i < to; i++)
+    c = ((c << 8) & 0xffff) ^ CRC16[(c >> 8) ^ b[i]!]!;
+  return c;
+};
+
+class BitReader {
+  pos = 0;
+  private readonly b: Uint8Array;
+  constructor(b: Uint8Array) {
+    this.b = b;
+  }
+  get bytePos() {
+    return this.pos >>> 3;
+  }
+  read(n: number): number {
+    let value = 0;
+    while (n > 0) {
+      const byte = this.b[this.pos >>> 3];
+      if (byte === undefined) throw new FlacError("truncated");
+      const avail = 8 - (this.pos & 7);
+      const take = avail < n ? avail : n;
+      value =
+        value * (1 << take) + ((byte >>> (avail - take)) & ((1 << take) - 1));
+      this.pos += take;
+      n -= take;
+    }
+    return value;
+  }
+  signed(n: number): number {
+    if (n === 0) return 0;
+    const v = this.read(n);
+    return v >= 2 ** (n - 1) ? v - 2 ** n : v;
+  }
+  /** Zero bits before the next one bit, which is consumed. */
+  unary(): number {
+    let count = 0;
+    for (;;) {
+      const byte = this.b[this.pos >>> 3];
+      if (byte === undefined) throw new FlacError("truncated");
+      const off = this.pos & 7;
+      const rest = (byte << off) & 0xff;
+      if (rest === 0) {
+        count += 8 - off;
+        this.pos += 8 - off;
+        continue;
+      }
+      const zeros = Math.clz32(rest) - 24;
+      this.pos += zeros + 1;
+      return count + zeros;
+    }
+  }
+  align() {
+    this.pos = (this.pos + 7) & ~7;
+  }
+}
+
+function blockSize(code: number): number | "8" | "16" {
+  if (code === 1) return 192;
+  if (code >= 2 && code <= 5) return 576 << (code - 2);
+  if (code === 6) return "8";
+  if (code === 7) return "16";
+  if (code >= 8) return 256 << (code - 8);
+  throw new FlacError("unsupported_format");
+}
+
+function residual(
+  bits: BitReader,
+  out: Int32Array,
+  order: number,
+  size: number,
+) {
+  const method = bits.read(2);
+  if (method > 1) throw new FlacError("unsupported_format");
+  const paramBits = method === 0 ? 4 : 5;
+  const escape = method === 0 ? 15 : 31;
+  const partitionOrder = bits.read(4);
+  const partitions = 1 << partitionOrder;
+  const perPartition = size >> partitionOrder;
+  if (perPartition << partitionOrder !== size || perPartition < order)
+    throw new FlacError("unsupported_format");
+  let at = order;
+  for (let p = 0; p < partitions; p++) {
+    const n = p === 0 ? perPartition - order : perPartition;
+    const k = bits.read(paramBits);
+    if (k === escape) {
+      const raw = bits.read(5);
+      for (let i = 0; i < n; i++) out[at++] = bits.signed(raw);
+    } else
+      for (let i = 0; i < n; i++) {
+        const u = bits.unary() * 2 ** k + bits.read(k);
+        out[at++] = u % 2 ? -(u + 1) / 2 : u / 2;
+      }
+  }
+}
+
+function subframe(bits: BitReader, size: number, depth: number): Int32Array {
+  if (bits.read(1) !== 0) throw new FlacError("unsupported_format");
+  const type = bits.read(6);
+  let wasted = 0;
+  if (bits.read(1)) wasted = bits.unary() + 1;
+  const bps = depth - wasted;
+  if (bps <= 0) throw new FlacError("unsupported_format");
+  const s = new Int32Array(size);
+  if (type === 0) {
+    s.fill(bits.signed(bps));
+  } else if (type === 1) {
+    for (let i = 0; i < size; i++) s[i] = bits.signed(bps);
+  } else if (type >= 8 && type <= 12) {
+    const order = type - 8;
+    if (order > size) throw new FlacError("unsupported_format");
+    for (let i = 0; i < order; i++) s[i] = bits.signed(bps);
+    residual(bits, s, order, size);
+    for (let i = order; i < size; i++) {
+      const r = s[i]!;
+      s[i] =
+        order === 0
+          ? r
+          : order === 1
+            ? r + s[i - 1]!
+            : order === 2
+              ? r + 2 * s[i - 1]! - s[i - 2]!
+              : order === 3
+                ? r + 3 * s[i - 1]! - 3 * s[i - 2]! + s[i - 3]!
+                : r + 4 * s[i - 1]! - 6 * s[i - 2]! + 4 * s[i - 3]! - s[i - 4]!;
+    }
+  } else if (type >= 32) {
+    const order = type - 31;
+    if (order > size) throw new FlacError("unsupported_format");
+    for (let i = 0; i < order; i++) s[i] = bits.signed(bps);
+    const precision = bits.read(4) + 1;
+    if (precision === 16) throw new FlacError("unsupported_format");
+    const shift = bits.signed(5);
+    if (shift < 0) throw new FlacError("unsupported_format");
+    const coefs: number[] = [];
+    for (let i = 0; i < order; i++) coefs.push(bits.signed(precision));
+    residual(bits, s, order, size);
+    const scale = 2 ** shift;
+    for (let i = order; i < size; i++) {
+      let sum = 0;
+      for (let j = 0; j < order; j++) sum += coefs[j]! * s[i - j - 1]!;
+      s[i] = s[i]! + Math.floor(sum / scale);
+    }
+  } else throw new FlacError("unsupported_format");
+  if (wasted) for (let i = 0; i < size; i++) s[i] = s[i]! * 2 ** wasted;
+  return s;
+}
+
+/** Decodes a whole FLAC file the Mac app recorded (16 kHz mono 16-bit, as
+ * parseFlac checks) to its samples. */
+export function decodeFlac(bytes: Uint8Array): Int16Array {
+  const info = parseFlac(bytes);
+  const pcm = new Int16Array(info.totalSamples);
+  const bits = new BitReader(bytes);
+  bits.pos = info.audioOffset * 8;
+  let written = 0;
+  while (written < info.totalSamples) {
+    const start = bits.bytePos;
+    if (start + 2 > bytes.length) throw new FlacError("truncated");
+    if (bits.read(14) !== 0x3ffe || bits.read(1) !== 0)
+      throw new FlacError("no_audio_frames");
+    bits.read(1); // blocking strategy: fixed or variable, read the same here
+    const sizeCode = bits.read(4);
+    const rateCode = bits.read(4);
+    const channelCode = bits.read(4);
+    const depthCode = bits.read(3);
+    if (bits.read(1) !== 0 || channelCode !== 0)
+      throw new FlacError("unsupported_format");
+    if (depthCode !== 0 && depthCode !== 4)
+      throw new FlacError("unsupported_format");
+    // The frame or sample number, UTF-8 coded; its value is not needed.
+    const first = bits.read(8);
+    let extra = 0;
+    for (let mask = 0x80; first & mask && mask > 1; mask >>= 1) extra++;
+    if (extra === 1 || extra > 7) throw new FlacError("no_audio_frames");
+    for (let i = 1; i < extra; i++) bits.read(8);
+    const coded = blockSize(sizeCode);
+    const size =
+      coded === "8"
+        ? bits.read(8) + 1
+        : coded === "16"
+          ? bits.read(16) + 1
+          : coded;
+    if (rateCode === 12) bits.read(8);
+    else if (rateCode === 13 || rateCode === 14) bits.read(16);
+    else if (rateCode === 15) throw new FlacError("unsupported_format");
+    const headerEnd = bits.bytePos;
+    if (bits.read(8) !== crc8(bytes, start, headerEnd))
+      throw new FlacError("no_audio_frames");
+    const samples = subframe(bits, size, BITS_PER_SAMPLE);
+    bits.align();
+    const footer = bits.bytePos;
+    if (bits.read(16) !== crc16(bytes, start, footer))
+      throw new FlacError("no_audio_frames");
+    const keep = Math.min(size, info.totalSamples - written);
+    for (let i = 0; i < keep; i++) {
+      const v = samples[i]!;
+      if (v < -32768 || v > 32767) throw new FlacError("unsupported_format");
+      pcm[written + i] = v;
+    }
+    written += keep;
+  }
+  return pcm;
+}
+
+const BLOCK = 4096;
+
+/** A FLAC file holding `pcm` uncompressed (verbatim subframes), 16 kHz mono
+ * 16-bit, for sending one window of a long track to a provider. */
+export function encodeFlacVerbatim(pcm: Int16Array): Uint8Array {
+  if (pcm.length === 0) throw new FlacError("no_samples");
+  const frames = Math.ceil(pcm.length / BLOCK);
+  // Header (at most 2 + 2 + 6 + 2 + 1), subframe header, samples, CRC-16.
+  const out = new Uint8Array(42 + frames * (14 + 1 + 2 + BLOCK * 2));
+  out.set([0x66, 0x4c, 0x61, 0x43, 0x80, 0, 0, 34], 0);
+  const minBlock = Math.max(16, Math.min(BLOCK, pcm.length));
+  const info = new Uint8Array(34);
+  info.set([minBlock >> 8, minBlock & 0xff, BLOCK >> 8, BLOCK & 0xff], 0);
+  const packed =
+    (BigInt(SAMPLE_RATE_HZ) << 44n) |
+    (0n << 41n) |
+    (BigInt(BITS_PER_SAMPLE - 1) << 36n) |
+    BigInt(pcm.length);
+  for (let i = 0; i < 8; i++)
+    info[10 + i] = Number((packed >> BigInt(56 - 8 * i)) & 0xffn);
+  out.set(info, 8);
+  let at = 42;
+  for (let f = 0; f < frames; f++) {
+    const start = at;
+    const n = Math.min(BLOCK, pcm.length - f * BLOCK);
+    out[at++] = 0xff;
+    out[at++] = 0xf8;
+    out[at++] = ((n === BLOCK ? 12 : 7) << 4) | 5; // 4096 or explicit; 16 kHz
+    out[at++] = (0 << 4) | (4 << 1); // mono, 16-bit
+    if (f < 0x80) out[at++] = f;
+    else if (f < 0x800) {
+      out[at++] = 0xc0 | (f >> 6);
+      out[at++] = 0x80 | (f & 0x3f);
+    } else if (f < 0x10000) {
+      out[at++] = 0xe0 | (f >> 12);
+      out[at++] = 0x80 | ((f >> 6) & 0x3f);
+      out[at++] = 0x80 | (f & 0x3f);
+    } else {
+      out[at++] = 0xf0 | (f >> 18);
+      out[at++] = 0x80 | ((f >> 12) & 0x3f);
+      out[at++] = 0x80 | ((f >> 6) & 0x3f);
+      out[at++] = 0x80 | (f & 0x3f);
+    }
+    if (n !== BLOCK) {
+      out[at++] = (n - 1) >> 8;
+      out[at++] = (n - 1) & 0xff;
+    }
+    out[at] = crc8(out, start, at);
+    at++;
+    out[at++] = 0x02; // padding bit, VERBATIM, no wasted bits
+    for (let i = 0; i < n; i++) {
+      const v = pcm[f * BLOCK + i]! & 0xffff;
+      out[at++] = v >> 8;
+      out[at++] = v & 0xff;
+    }
+    const c = crc16(out, start, at);
+    out[at++] = c >> 8;
+    out[at++] = c & 0xff;
+  }
+  return out.slice(0, at);
+}

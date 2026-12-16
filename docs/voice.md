@@ -94,6 +94,11 @@ and a stand-in for Cloud KMS, so they make no network or paid call.
   at least one sample, a frame after the metadata) and reads its exact duration from
   STREAMINFO; anything else is refused by code (`not_flac`, `truncated`,
   `no_streaminfo`, `unsupported_format`, `no_samples`, `no_audio_frames`).
+- `flac-codec`: decodes such a file to its 16-bit samples (constant, verbatim, fixed
+  and LPC subframes, every frame's CRC-8 and CRC-16 checked; anything else is refused),
+  for the worker's energy gate, windows and bleed tagging, and writes a window of a long
+  track as an uncompressed (verbatim) FLAC for the provider. Its test decodes a file
+  another encoder (ffmpeg) made, to the samples that encoder decodes.
 - `stt/provider`: the `TranscriptionProvider` interface (one track in, timed diarized
   utterances and billed audio seconds out) and a registry of providers by id, so a
   person's own provider can be added beside the default without changing callers.

@@ -1,5 +1,10 @@
 import { describe, expect, test } from "bun:test";
-import { createCipheriv, createDecipheriv, randomBytes } from "node:crypto";
+import {
+  createCipheriv,
+  createDecipheriv,
+  createHash,
+  randomBytes,
+} from "node:crypto";
 import {
   ByokError,
   bindingAad,
@@ -10,6 +15,7 @@ import {
   type KmsClient,
 } from "./src/crypto/byok.ts";
 import { FlacError, parseFlac } from "./src/flac.ts";
+import { decodeFlac, encodeFlacVerbatim } from "./src/flac-codec.ts";
 import {
   buildSearchChunks,
   escapeInline,
@@ -930,5 +936,81 @@ describe("allowance", () => {
     expect(
       voiceAllowance({ ...base, trialsEnabled: false, testAccount: true }),
     ).toEqual({ seconds: 0, periodKey: null });
+  });
+});
+
+// A real encoder's output: 0.32 s of fictional tone after silence, made with
+// ffmpeg's FLAC encoder (LPC, fixed and constant subframes; padding block
+// removed), and the SHA-256 of the samples ffmpeg decodes from it.
+const FFMPEG_FLAC = [
+  "ZkxhQ4AAACIQABAAAAHRAAZBA+gA8AAAFAA0ep3GCIwFA8SSXisDbz3m//jFCABvVgAAAAAA",
+  "AAAAAAAAAAAAAAAAAAAAAAAAAOYkwNKKAZQDAAOQBIAIf/5/6/+6DgfoyOH//+H////+H///",
+  "/+H////+H////+H////+H////+H////+H////+H////+H////+H////+H////+H////+H///",
+  "/+H////+H////+H////+H////+H////+H////+H////+H////+H////+H////+H////+H///",
+  "/+H////+H////+H////+H////+H////+H////+H////+H////+H////+H////+H////+H///",
+  "/+H////+H////+H////+H////+H////+H////+H////+H////+H////+H////+H////+H///",
+  "/+H////+H////+H////+H////+H////+H////+H////+H////+H////+8AAAbAAwwK0a6/nG",
+  "IXgjBdDMjpKUlJSSkJCKiIaBg4WLi4+PjY8hTu/kRDMYhmYjIiZEzMiNseTE76Upelqf24zm",
+  "OcUcUcQQ5nQV5SnHFHHFd3tzMxjEMxkIiZELIiIzZJoqqcpxTildbEMYQMGMwoxxiGVU/62v",
+  "aStq92Z7OQhSkExmbMmTMiNkZLPVcpRXFOVz2KpjCCjDDCinMVFX6VteSt6V7clmQhBGMYjE",
+  "RESMmREZNtOqmlK2rWv92IQxRBRRhhBTHZkb6WvIcUcorvOmYxDEIYjEzJs2bMh9lVET+pSt",
+  "q1pTsznOc4wowwohRCNqpSijijiilKvkIhCCMYhsREJMiZsjIibLXU5RTnOV1+ZhDYYUcQYU",
+  "5ysikpaklpK26nYqEchREIQjERtmSNiZs2RZ3K5xSimte7EcxjiijDDHEKRVbqVte9r0rJ7c",
+  "iGYxBEIQmJkRMyIjJklOd/1rWtbd/apCHEFGGGFEOUipvyKKOKOKKU/tjYxDGIQiM2JGzYmR",
+  "ETbX86nKKc536xmEGCAgICAhBgghG1UpRRxxxTnLfEZDEIQRCMTZE2TNmRMmnjuU5RTnK/6H",
+  "iGEFFGEHEOYiqu1tW0lrW/93HYRGEMQhCM2bbMmJmTbW0qiubVrWnbuuU5xRhhhRBCkdN6tb",
+  "3teQp3fyIhmMQzMRkRMiZmRG2PJid9KUvS1P7cZzHOKOKOIIczoK8pTjijjiu725mYxiGYyE",
+  "RMiFkREZsk0VVOU4pxSutiGMIGDGYUY4xDKqf9bXtJW1e7M9nIQpSCYzNmTJmRGyMlnquUor",
+  "inK57FUxhBRhhhRTmKir9K2vJW9K9uSzIQgjGMRiIiJGTIiMm2nVTSlbVrX+7EIYogoowwgp",
+  "jsyN9LXkOKOUV3nTMYhiEMRiZk2bNmQ+yqiJ/UpW1a0p2ZznOcYUYYUQohG1UpRRxRxRSlXy",
+  "EQhBGMQ2IiEmRM2RkRNlrqcopznK6/MwhsMKOIMKc5WRSUtSS0lbdTsVCOQoiEIRiI2zJGxM",
+  "2bIs7lc4pRTWvdiOYxxRRhhjiFIqt1K2ve16Vk9uRDMYgiEITEyImZERkySnO/61rWtu/tUh",
+  "DiCjDDCiHKRU35FFHFHFFKf2xsYhjEIRGbEjZsTIiJtr+dTlFOc79YzCDBAQEBAQgwQQjaqU",
+  "oo444pzlviMhiEIIhGJsibJmzImTTx3Kcopzlf9DxDCCijCDiHMRVXa2raS1rf+7jsIjCGIQ",
+  "hGbNtmTEzJtraVRXNq1rTt3XKc4owwwoghSOm9Wt72vIU7v5EQzGIZmIyImRMzIjbHkxO+lK",
+  "Xpan9uM5jnFHFHEEOZ0FeUpxxRxxXd7czMYxDMZCImRCyIiM2SaKqnKcU4pXWxDGEDBjMKMc",
+  "YhlVP+tr2kravdmezkIUpBMZmzJkzIjZGSz1XKUVxTlc9iqYwgowwwopzFRV+lbXkrele3JZ",
+  "kIQRjGIxEREjJkRGTbTqppStq1r/diEMUQUUYYQUx2ZG+lryHFHKK7zpmMQxCGIxMybNmzIf",
+  "ZVRE/qUrataU7M5znOMKMMKIUQjaqUoo4o4opSr5CIQgjGIbERCTImbIyImy11OUU5zldfmY",
+  "Q2GFHEGFOcrIpKWpJaStup2KhHIURCEIxEbZkjYmbNkWdyucUoprXuxHMY4oowwxxCkVW6lb",
+  "Xva9Kye3IhmMQRCEJiZETMiIyZJQmAD/+KUIAa1S32PkdepW8I32ofwmAMIENAZXByPlmtG/",
+  "tj/H53/skIO+/gGw/VsBpgABSBQoTM5hZTlCgRA5CIFJSYSIBAQCIULKZZEAiFCYQoQoFJk9",
+  "PnMnAIhJQ5CCBlCZKEQLJ0CCHChkhQCkMwiARPKRIaHAoUgRKBZOUCIYaBEOaSCAQEAIIZIS",
+  "gZKEpwiSJKESFDDJQoRAoUhZMOGYUkQ8yIEQmSSGSFAghmkiGhTDhQnDQoEQKZKFKGhQxDQs",
+  "wmGQpClCIBAQCCEoXCgWBQiAUmGUClA4UCkIkxChTKARDJDgFDPLIIETNhEChwlDCCB4UkoB",
+  "Zn/KcOTCgSgclCIEE0KZKBEKAQQCIQoUkoEEDkIgUM0poU5mQoYHAiTIhfCzMKSUCIYRDCIH",
+  "KBoEQ/IgRCIUkkmEwoFCIaFoEEIgRCIEQIkCoFDnJQIkNAiAQQIgUggVJwiBQKGEKSTKEQiB",
+  "EzkoESFDgQQKEQMoFCcPNCnhTJQKQKFCZnMLKcoUCIHIRApKTCRAICARChZTLIgEQoTCFCFA",
+  "pMnp85k4BEJKHIQQMoTJQiBZOgQQ4UMkKAUhmEQCJ5SJDQ4FCkCJQLJygRDDQIhzSQQCAgBA",
+  "GTY=",
+].join("");
+const FFMPEG_PCM_SHA256 =
+  "2a9c0c6499a773a85e9f573c3179d4752491abe861e211b25c69da13acf6bbf8";
+
+describe("flac codec", () => {
+  const file = new Uint8Array(Buffer.from(FFMPEG_FLAC, "base64"));
+  test("decodes another encoder's file exactly", () => {
+    const pcm = decodeFlac(file);
+    expect(pcm.length).toBe(5120);
+    expect(
+      createHash("sha256")
+        .update(new Uint8Array(pcm.buffer, pcm.byteOffset, pcm.byteLength))
+        .digest("hex"),
+    ).toBe(FFMPEG_PCM_SHA256);
+  });
+  test("a verbatim window decodes back to its samples", () => {
+    const pcm = decodeFlac(file).subarray(1000, 5100);
+    const window = encodeFlacVerbatim(pcm);
+    expect(parseFlac(window).totalSamples).toBe(pcm.length);
+    expect([...decodeFlac(window)]).toEqual([...pcm]);
+    expect(() => encodeFlacVerbatim(new Int16Array(0))).toThrow(FlacError);
+  });
+  test("a damaged frame is refused, not guessed at", () => {
+    const damaged = file.slice();
+    damaged[damaged.length - 40]! ^= 0x10;
+    expect(() => decodeFlac(damaged)).toThrow(FlacError);
+    expect(() => decodeFlac(file.slice(0, file.length - 30))).toThrow(
+      FlacError,
+    );
   });
 });

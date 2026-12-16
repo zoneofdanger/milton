@@ -6,6 +6,7 @@
   "exports": {
     "./types": "./src/types.ts",
     "./flac": "./src/flac.ts",
+    "./flac-codec": "./src/flac-codec.ts",
     "./markdown": "./src/markdown.ts",
     "./stt/provider": "./src/stt/provider.ts",
     "./stt/energy-gate": "./src/stt/energy-gate.ts",

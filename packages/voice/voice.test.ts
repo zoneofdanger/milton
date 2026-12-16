@@ -19,6 +19,7 @@ import { decodeFlac, encodeFlacVerbatim } from "./src/flac-codec.ts";
 import {
   buildSearchChunks,
   escapeInline,
+  inertMarkdown,
   recordingFilename,
   recordingPath,
   renderRecordingMarkdown,
@@ -1037,7 +1038,8 @@ describe("Markdown and search chunks", () => {
       segments,
       summary: {
         tldr: "Agreed on the plan.",
-        markdown: "## Decisions\n- Ship it",
+        markdown:
+          "## Decisions\n- Ship it ![](https://track.example/p.png) [docs](https://x.example) <img src=x> <https://y.example> www.z.example sam@z.example \\[kept]",
       },
     });
     expect(text).toBe(
@@ -1059,7 +1061,8 @@ describe("Markdown and search chunks", () => {
         "",
         "## Summary",
         "",
-        "## Decisions\n- Ship it",
+        // Speech cannot make the summary link, load or run anything.
+        "## Decisions\n- Ship it !\\[\\](https\\://track.example/p.png) \\[docs\\](https\\://x.example) \\<img src=x> \\<https\\://y.example> www\\.z.example sam\\@z.example \\[kept\\]",
         "",
         "## Transcript",
         "",
@@ -1069,6 +1072,9 @@ describe("Markdown and search chunks", () => {
         "",
       ].join("\n"),
     );
+    // Inert twice is inert once: a summary stored inert renders the same.
+    const inert = inertMarkdown("[a](http://b) \\[c] <d>");
+    expect(inertMarkdown(inert)).toBe(inert);
     expect(yamlString("a\u2029b")).toBe('"a\\u2029b"');
     expect(escapeInline("# heading | cell `x`")).toBe(
       "\\# heading \\| cell \\`x\\`",

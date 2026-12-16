@@ -13,6 +13,7 @@
 import { sql, type SQL } from "drizzle-orm";
 import {
   buildSearchChunks,
+  inertMarkdown,
   renderRecordingMarkdown,
 } from "@milton/voice/markdown";
 import {
@@ -822,7 +823,9 @@ export function voiceStore(db: StoreDatabase, userId: string) {
           ? {
               version: content.summary.version,
               tldr: content.summary.tldr,
-              markdown: content.summary.markdown,
+              // Stored inert by the summary's checks; one stored before
+              // that is made inert here (a second pass changes nothing).
+              markdown: inertMarkdown(content.summary.markdown),
             }
           : null,
         segments: content.segments.map((s) => ({

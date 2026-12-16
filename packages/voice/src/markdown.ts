@@ -29,6 +29,36 @@ export function escapeInline(value: string): string {
     .replace(/[\\`*_[\]<>#|]/g, (c) => `\\${c}`);
 }
 
+/** An AI-written summary made inert: its headings, lists, emphasis, quotes
+ * and code stay, but nothing in it can link, load or run once the file is
+ * opened in another app (speech can put `![](https://…)` in a summary). Each
+ * character that starts a link, image or reference definition (`[`, `]`),
+ * raw HTML or an `<autolink>` (`<`), an email autolink (`@`), or a bare-URL
+ * autolink (the `:` of `://`, the `.` of `www.`) is escaped with a
+ * backslash, which renders as that character. A backslash pair already there
+ * is kept as it is, so a second pass changes nothing: a summary stored inert
+ * renders the same. Inside code a backslash shows, which costs only looks. */
+export function inertMarkdown(value: string): string {
+  let out = "";
+  for (let i = 0; i < value.length; i++) {
+    const c = value[i]!;
+    if (c === "\\" && i + 1 < value.length) {
+      out += c + value[i + 1];
+      i++;
+      continue;
+    }
+    const opens =
+      c === "[" ||
+      c === "]" ||
+      c === "<" ||
+      c === "@" ||
+      (c === ":" && value.startsWith("//", i + 1)) ||
+      (c === "." && /www$/i.test(value.slice(Math.max(0, i - 3), i)));
+    out += opens ? `\\${c}` : c;
+  }
+  return out;
+}
+
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
 
 function dateParts(at: Date, timeZone: string) {
@@ -129,7 +159,7 @@ export function renderRecordingMarkdown(input: RenderInput): string {
     body.push(
       `> ${escapeInline(input.summary.tldr)}`,
       "## Summary",
-      input.summary.markdown.trim(),
+      inertMarkdown(input.summary.markdown.trim()),
     );
   }
   body.push(

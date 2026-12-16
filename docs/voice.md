@@ -376,8 +376,11 @@ and a stand-in for Cloud KMS, so they make no network or paid call.
   quoted evidence appears in the non-bleed transcript (ignoring case, spacing and curly
   quotes). The transcript is sent as fenced data the model is told not to follow, and
   every field is checked against the 0019 bounds and cleared of NUL and lone surrogates
-  before it is kept. A blocked or truncated reply is refused; a malformed or empty one
-  is retried.
+  before it is kept. The Markdown summary is made inert before it is kept (`inertMarkdown`):
+  headings, lists, emphasis and code stay, but every `[`, `]`, `<`, `@`, the `:` of
+  `://` and the `.` of `www.` not already escaped gets a backslash, so speech can make no
+  link, image, autolink or raw HTML in a file another app opens. A blocked or truncated
+  reply is refused; a malformed or empty one is retried.
 - `crypto/byok`: a person's own provider key is sealed with a fresh 256-bit data key
   (AES-256-GCM, 96-bit nonce) that Cloud KMS wraps; both layers bind the account,
   provider and key version as additional authenticated data, so a row copied to
@@ -387,6 +390,7 @@ and a stand-in for Cloud KMS, so they make no network or paid call.
 - `markdown`: the file a recording syncs to, `YYYY/MM/YYYY-MM-DD-HHmm-<id>.md` in the
   person's time zone, where `<id>` is the first 8 characters of the recording id, so a
   retitled recording keeps its file: YAML frontmatter, the title, the TL;DR and
-  summary, then one `[HH:MM:SS] **Name:** text` line per turn, escaped as plain
-  text. It also packs transcript lines and summary paragraphs into the bounded
+  summary (made inert again, which changes nothing in one stored inert and covers any
+  stored before; `GET /v1/recordings/{id}` does the same), then one
+  `[HH:MM:SS] **Name:** text` line per turn, escaped as plain text. It also packs transcript lines and summary paragraphs into the bounded
   `voice_chunks` rows, cleared of NUL and lone surrogates after every cut.

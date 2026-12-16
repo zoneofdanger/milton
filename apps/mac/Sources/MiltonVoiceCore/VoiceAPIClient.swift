@@ -1,0 +1,335 @@
+import Foundation
+
+// MARK: - Wire types (server/src/voice/api.ts and store.ts)
+
+/// `tracks[]` of `POST /v1/recordings`: role, FLAC size and its CRC32C (base64, 8 characters).
+public struct TrackDeclaration: Codable, Sendable, Equatable {
+    public var role: String
+    public var bytes: Int64
+    public var crc32c: String?
+    public init(role: String, bytes: Int64, crc32c: String?) { self.role = role; self.bytes = bytes; self.crc32c = crc32c }
+}
+
+/// `POST /v1/recordings` body. The server's schema is strict: optional fields are left out
+/// when nil, never sent as null.
+public struct CreateRecordingRequest: Encodable, Sendable, Equatable {
+    public var recordingId: String
+    public var captureMode: String
+    public var recordedAt: String
+    public var title: String?
+    public var space: String?
+    public var audioRetention: String?
+    public var timeAnchors: [TimeAnchor]?
+    public var tracks: [TrackDeclaration]
+    public init(recordingId: String, captureMode: String, recordedAt: String, title: String? = nil, space: String? = nil,
+                audioRetention: String? = nil, timeAnchors: [TimeAnchor]? = nil, tracks: [TrackDeclaration]) {
+        self.recordingId = recordingId; self.captureMode = captureMode; self.recordedAt = recordedAt; self.title = title
+        self.space = space; self.audioRetention = audioRetention; self.timeAnchors = timeAnchors; self.tracks = tracks
+    }
+}
+
+public struct UploadSessionInfo: Decodable, Sendable, Equatable {
+    public var role: String
+    public var uploadUrl: String
+    public var bytes: Int64
+}
+
+public struct CreateRecordingResponse: Decodable, Sendable, Equatable {
+    public var recordingId: String
+    public var uploadSessions: [UploadSessionInfo]
+    public var remainingSeconds: Int?
+}
+
+public struct FinalizeResponse: Decodable, Sendable, Equatable {
+    public var recordingId: String
+    public var status: String
+    public var remainingSeconds: Int?
+
+    /// Finalize statuses that mean the server holds the audio and is processing it: only
+    /// these let the Mac delete its local copy.
+    public static let accepted: Set<String> = ["transcribing", "transcript_ready", "summarizing", "ready"]
+    public var audioAccepted: Bool { Self.accepted.contains(status) }
+}
+
+public struct DeletedResponse: Decodable, Sendable, Equatable {
+    public var recordingId: String
+    public var deleted: Bool
+}
+
+public struct SyncItem: Decodable, Sendable, Equatable {
+    public var id: String
+    public var syncSeq: Int64
+    public var deleted: Bool
+    public var status: String?
+    public var title: String?
+    public var recordedAt: String?
+    public var durationMs: Int64?
+    public var markdown: String?
+    public init(id: String, syncSeq: Int64, deleted: Bool, status: String? = nil, title: String? = nil,
+                recordedAt: String? = nil, durationMs: Int64? = nil, markdown: String? = nil) {
+        self.id = id; self.syncSeq = syncSeq; self.deleted = deleted; self.status = status; self.title = title
+        self.recordedAt = recordedAt; self.durationMs = durationMs; self.markdown = markdown
+    }
+}
+
+public struct SyncPage: Decodable, Sendable, Equatable {
+    public var items: [SyncItem]
+    public var nextSeq: Int64
+    public var hasMore: Bool
+}
+
+public struct Speaker: Decodable, Sendable, Equatable, Identifiable {
+    public var id: String
+    public var name: String
+    public var displayName: String?
+    public var rawLabel: String?
+    public var role: String
+    public var personId: String?
+    public var suggestedName: String?
+    public var suggestionEvidence: String?
+}
+
+public struct SummaryInfo: Decodable, Sendable, Equatable {
+    public var version: Int
+    public var tldr: String?
+    public var markdown: String?
+}
+
+public struct Segment: Decodable, Sendable, Equatable {
+    public var seq: Int
+    public var speakerId: String?
+    public var startMs: Int64
+    public var endMs: Int64
+    public var text: String
+    public var bleedSuppressed: Bool
+}
+
+public struct RecordingDetail: Decodable, Sendable, Equatable {
+    public var id: String
+    public var syncSeq: Int64
+    public var status: String
+    public var title: String?
+    public var titleSource: String?
+    public var captureMode: String
+    public var space: String?
+    public var audioRetention: String
+    public var recordedAt: String
+    public var durationMs: Int64?
+    public var errorCode: String?
+    public var speakers: [Speaker]
+    public var summary: SummaryInfo?
+    public var segments: [Segment]
+}
+
+/// `PATCH /v1/recordings/{id}/speakers/{speaker}`: `display_name` is sent even when null
+/// (null clears the name); `person_id` only when set.
+public struct SpeakerRename: Encodable, Sendable, Equatable {
+    public var displayName: String?
+    public var personId: String??
+    public init(displayName: String?, personId: String?? = .none) { self.displayName = displayName; self.personId = personId }
+    enum CodingKeys: String, CodingKey { case displayName = "display_name", personId = "person_id" }
+    public func encode(to encoder: Encoder) throws {
+        var c = encoder.container(keyedBy: CodingKeys.self)
+        try c.encode(displayName, forKey: .displayName)
+        if case .some(let p) = personId { try c.encode(p, forKey: .personId) }
+    }
+}
+
+public struct RenameResponse: Decodable, Sendable, Equatable { public var syncSeq: Int64 }
+
+public struct ResummarizeResponse: Decodable, Sendable, Equatable {
+    public var recordingId: String
+    public var status: String
+}
+
+public struct Quota: Decodable, Sendable, Equatable {
+    public var allowedSeconds: Int
+    public var usedSeconds: Int
+    public var reservedSeconds: Int
+    public var remainingSeconds: Int
+    public var periodKey: String?
+}
+
+public struct VoiceSettings: Decodable, Sendable, Equatable {
+    public var defaultAudioRetention: String
+    public var mcpTranscriptsEnabled: Bool
+    public var byokSttProvider: String?
+    public var byokSttModel: String?
+    public var quota: Quota
+}
+
+/// `PATCH /v1/settings`: only the fields set are sent.
+public struct SettingsChange: Encodable, Sendable, Equatable {
+    public var defaultAudioRetention: String?
+    public var mcpTranscriptsEnabled: Bool?
+    public init(defaultAudioRetention: String? = nil, mcpTranscriptsEnabled: Bool? = nil) {
+        self.defaultAudioRetention = defaultAudioRetention
+        self.mcpTranscriptsEnabled = mcpTranscriptsEnabled
+    }
+}
+
+public struct ByokKeyInfo: Decodable, Sendable, Equatable, Identifiable {
+    public var provider: String
+    public var keyVersion: Int
+    public var last4: String
+    public var createdAt: String
+    public var id: String { "\(provider)-\(keyVersion)" }
+}
+
+public struct ByokKeyList: Decodable, Sendable, Equatable { public var keys: [ByokKeyInfo] }
+public struct RevokedKey: Decodable, Sendable, Equatable { public var provider: String; public var revoked: Bool }
+
+/// An error answer: `{error, message, …}` (with `track` and `reason` on finalize refusals).
+public struct VoiceAPIError: Error, Equatable, Sendable, CustomStringConvertible {
+    public var status: Int
+    public var code: String
+    public var message: String
+    public var track: String?
+    public var reason: String?
+    public var retryAfter: Int?
+    public var description: String { "\(status) \(code)" }
+}
+
+// MARK: - Client
+
+/// The voice API (`docs/voice.md`): every endpoint the Mac app calls. On a 401 it asks auth
+/// once for a newer token (single-flight refresh) and retries; it never logs a token or any
+/// transcript text.
+public struct VoiceAPIClient: Sendable {
+    /// Where the voice API is served. Not deployed yet: unverified (docs/mac.md).
+    public static let defaultBaseURL = URL(string: "https://voice.meetmilton.com")!
+    public let baseURL: URL
+    public let transport: HTTPTransport
+    public let auth: AuthProviding
+
+    public init(baseURL: URL = VoiceAPIClient.defaultBaseURL, transport: HTTPTransport, auth: AuthProviding) {
+        self.baseURL = baseURL
+        self.transport = transport
+        self.auth = auth
+    }
+
+    public static let encoder: JSONEncoder = {
+        let e = JSONEncoder()
+        e.keyEncodingStrategy = .convertToSnakeCase
+        e.outputFormatting = [.sortedKeys, .withoutEscapingSlashes]
+        return e
+    }()
+
+    public static let decoder: JSONDecoder = {
+        let d = JSONDecoder()
+        d.keyDecodingStrategy = .convertFromSnakeCase
+        return d
+    }()
+
+    /// A lowercase UUID, as the server's RECORDING_ID pattern requires.
+    public static func isRecordingID(_ id: String) -> Bool {
+        let hex = Set("0123456789abcdef")
+        let parts = id.split(separator: "-", omittingEmptySubsequences: false)
+        return parts.map(\.count) == [8, 4, 4, 4, 12] && parts.allSatisfy { $0.allSatisfy(hex.contains) }
+    }
+
+    /// PROVIDER_ID_PATTERN: `^[a-z0-9_-]{2,32}$`.
+    public static func isProviderID(_ p: String) -> Bool {
+        (2...32).contains(p.count) && p.allSatisfy { ("a"..."z").contains($0) || ("0"..."9").contains($0) || $0 == "_" || $0 == "-" }
+    }
+
+    static func checkID(_ id: String) throws -> String {
+        guard isRecordingID(id) else { throw VoiceAPIError(status: 404, code: "not_found", message: "No such recording.") }
+        return id
+    }
+
+    func request(_ method: String, _ path: String, query: [URLQueryItem] = [], body: Data? = nil, bearer: String) -> URLRequest {
+        var c = URLComponents(url: baseURL.appendingPathComponent(path), resolvingAgainstBaseURL: false)!
+        if !query.isEmpty { c.queryItems = query }
+        var r = URLRequest(url: c.url!)
+        r.httpMethod = method
+        r.setValue("Bearer \(bearer)", forHTTPHeaderField: "Authorization")
+        r.setValue("application/json", forHTTPHeaderField: "Accept")
+        if let body {
+            r.setValue("application/json", forHTTPHeaderField: "Content-Type")
+            r.httpBody = body
+        }
+        return r
+    }
+
+    /// One call: sends, retries once after a 401 with a refreshed token, decodes the answer or
+    /// throws `VoiceAPIError`.
+    func call<T: Decodable>(_ method: String, _ path: String, query: [URLQueryItem] = [], body: Data? = nil) async throws -> T {
+        var bearer = try await auth.bearer()
+        var (data, resp) = try await transport.send(request(method, path, query: query, body: body, bearer: bearer))
+        if resp.statusCode == 401, let newer = try await auth.refreshAfterUnauthorized(rejected: bearer) {
+            bearer = newer
+            (data, resp) = try await transport.send(request(method, path, query: query, body: body, bearer: bearer))
+        }
+        guard (200..<300).contains(resp.statusCode) else { throw Self.error(resp, data) }
+        return try Self.decoder.decode(T.self, from: data)
+    }
+
+    static func error(_ resp: HTTPURLResponse, _ data: Data) -> VoiceAPIError {
+        let o = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any]
+        return VoiceAPIError(status: resp.statusCode, code: o?["error"] as? String ?? "http_\(resp.statusCode)",
+                             message: o?["message"] as? String ?? "HTTP \(resp.statusCode)",
+                             track: o?["track"] as? String, reason: o?["reason"] as? String,
+                             retryAfter: resp.value(forHTTPHeaderField: "Retry-After").flatMap { Int($0) })
+    }
+
+    // MARK: Recordings
+
+    public func createRecording(_ r: CreateRecordingRequest) async throws -> CreateRecordingResponse {
+        try await call("POST", "v1/recordings", body: try Self.encoder.encode(r))
+    }
+
+    public func finalize(_ id: String) async throws -> FinalizeResponse {
+        try await call("POST", "v1/recordings/\(try Self.checkID(id))/finalize")
+    }
+
+    public func cancel(_ id: String) async throws -> DeletedResponse {
+        try await call("POST", "v1/recordings/\(try Self.checkID(id))/cancel")
+    }
+
+    public func delete(_ id: String) async throws -> DeletedResponse {
+        try await call("DELETE", "v1/recordings/\(try Self.checkID(id))")
+    }
+
+    public func sync(afterSeq: Int64, limit: Int = 20) async throws -> SyncPage {
+        try await call("GET", "v1/sync", query: [URLQueryItem(name: "after_seq", value: String(afterSeq)),
+                                                 URLQueryItem(name: "limit", value: String(min(max(limit, 1), 50)))])
+    }
+
+    public func recording(_ id: String) async throws -> RecordingDetail {
+        try await call("GET", "v1/recordings/\(try Self.checkID(id))")
+    }
+
+    public func renameSpeaker(recording id: String, speaker: String, _ change: SpeakerRename) async throws -> RenameResponse {
+        try await call("PATCH", "v1/recordings/\(try Self.checkID(id))/speakers/\(try Self.checkID(speaker))",
+                       body: try Self.encoder.encode(change))
+    }
+
+    public func resummarize(_ id: String) async throws -> ResummarizeResponse {
+        try await call("POST", "v1/recordings/\(try Self.checkID(id))/resummarize")
+    }
+
+    // MARK: Settings and provider keys
+
+    public func settings() async throws -> VoiceSettings { try await call("GET", "v1/settings") }
+
+    public func updateSettings(_ change: SettingsChange) async throws -> VoiceSettings {
+        try await call("PATCH", "v1/settings", body: try Self.encoder.encode(change))
+    }
+
+    public func byokKeys() async throws -> ByokKeyList { try await call("GET", "v1/byok-keys") }
+
+    static func checkProvider(_ p: String) throws -> String {
+        guard isProviderID(p) else { throw VoiceAPIError(status: 400, code: "invalid_input", message: "The request is malformed.") }
+        return p
+    }
+
+    public func saveByokKey(provider: String, apiKey: String) async throws -> ByokKeyInfo {
+        struct Body: Encodable { var apiKey: String }
+        return try await call("PUT", "v1/byok-keys/\(try Self.checkProvider(provider))", body: try Self.encoder.encode(Body(apiKey: apiKey)))
+    }
+
+    public func revokeByokKey(provider: String) async throws -> RevokedKey {
+        try await call("DELETE", "v1/byok-keys/\(try Self.checkProvider(provider))")
+    }
+}

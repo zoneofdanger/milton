@@ -13,7 +13,7 @@ struct MenuBarView: View {
             Button(action: model.toggleRecording) {
                 HStack {
                     Circle().fill(model.isRecording ? Theme.stampRed : Theme.muted).frame(width: 8, height: 8)
-                    Text(model.isRecording ? "Stop recording" : "Start recording").fontWeight(.medium)
+                    Text(model.isRecording ? "Stop recording" : model.isStarting ? "Starting…" : "Start recording").fontWeight(.medium)
                     Spacer()
                     if let start = model.recordingStartedAt, model.isRecording {
                         TimelineView(.periodic(from: .now, by: 1)) { ctx in
@@ -24,13 +24,14 @@ struct MenuBarView: View {
             }
             .buttonStyle(.plain)
             .keyboardShortcut("r")
+            .disabled(model.isStarting)
 
             Picker("Capture", selection: $model.captureMode) {
                 Text("Dual track").tag(CaptureMode.dualTrack)
                 Text("Mic only").tag(CaptureMode.micOnly)
             }
             .pickerStyle(.segmented)
-            .disabled(model.isRecording)
+            .disabled(model.isRecording || model.isStarting)
             .labelsHidden()
 
             if let problem = model.permissionProblem {

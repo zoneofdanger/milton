@@ -31,6 +31,10 @@ final class AppModel {
     // MARK: Published state
 
     var isRecording = false
+    /// From the click on Start until capture runs or fails to start, so a second click (say
+    /// while the microphone prompt is up) and crash recovery never touch the recording being
+    /// started.
+    var isStarting = false
     var recordingStartedAt: Date?
     var levels = CaptureEngine.Levels()
     var captureMode: CaptureMode {
@@ -145,8 +149,10 @@ final class AppModel {
     func toggleRecording() { isRecording ? stop(reason: "user_stop") : start() }
 
     func start() {
-        guard !isRecording, let journal else { return }
+        guard !isRecording, !isStarting, let journal else { return }
+        isStarting = true
         Task {
+            defer { isStarting = false }
             if CapturePermissions.microphone == .notDetermined { _ = await CapturePermissions.requestMicrophone() }
             micPermission = CapturePermissions.microphone
             guard micPermission == .authorized else { lastError = "Allow Microphone for Milton Voice in System Settings."; return }
@@ -159,8 +165,8 @@ final class AppModel {
                 let engine = CaptureEngine(session: s) { [weak self] event in
                     Task { @MainActor in self?.handle(event, recording: id) }
                 }
+                session = s // before start, so its first events are this recording's
                 try engine.start()
-                session = s
                 capture = engine
                 isRecording = true
                 recordingStartedAt = Date()
@@ -170,9 +176,12 @@ final class AppModel {
                 pill?.show()
             } catch {
                 lastError = "Recording could not start: \(error)"
-                // Nothing was captured: close the empty recording so it is never uploaded.
+                session = nil
+                // Start failed before the recording began: close it so it is never uploaded,
+                // and leave none of its files behind.
                 if let s = created {
                     _ = try? s.sealAll(reason: "start_failed")
+                    try? journal.deleteLocalAudio(s.id)
                     try? journal.setState(s.id, .discarded, reason: "start_failed")
                 }
             }
@@ -256,7 +265,7 @@ final class AppModel {
     // MARK: Upload and sync
 
     func recoverAndUpload() async {
-        if let journal, !isRecording {
+        if let journal, !isRecording, !isStarting {
             // A failed capture is never sealed as whole by crash recovery.
             for id in failedCaptures {
                 let marked = try? journal.run("""

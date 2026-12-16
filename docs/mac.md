@@ -32,8 +32,9 @@ signed for distribution yet; the voice API it calls has been live since 2026-12-
 
 ## The UI
 
-- A menu bar item (`LSUIElement`, no Dock icon) opens a dropdown: Start or Stop, Dual
-  track or Mic only, a permission banner with Open System Settings, upload and quota
+- A menu bar item (`LSUIElement`, no Dock icon) opens a dropdown: Start or Stop (Start
+  shows Starting… and takes no second click until capture runs or fails to start, and
+  crash recovery waits for it too; a failed start leaves no files), Dual track or Mic only, a permission banner with Open System Settings, upload and quota
   status, the recordings held on this Mac, five recent recordings, Open Library (⌘L),
   Open `~/Transcripts`, Settings (⌘,) and Quit.
 - A recording held on this Mac (paused over quota, upload stopped, damaged, or deleted on

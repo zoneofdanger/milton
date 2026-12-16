@@ -203,11 +203,10 @@ export function createVoiceApi(config: VoiceApiConfig, deps: VoiceApiDeps) {
     return { userId: auth.userId, write: scopes.includes("milton:write") };
   }
 
+  /** A route's JSON body. The front below already read it, bounded to
+   * BODY_BYTES, before authentication, so it is read once. */
   async function body<T>(request: Request, schema: z.ZodType<T>): Promise<T> {
-    const bounded = await boundRequest(request, BODY_BYTES);
-    if (bounded instanceof Response)
-      throw refusal("request_too_large", "The request is too large.", 413);
-    const parsed = schema.safeParse(bodyJson(await bounded.arrayBuffer()));
+    const parsed = schema.safeParse(bodyJson(await request.arrayBuffer()));
     if (!parsed.success) throw invalidInput();
     return parsed.data;
   }

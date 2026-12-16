@@ -231,7 +231,8 @@ flight (about 96 MB each), about 1.4 GB at the peak by arithmetic, not measured.
   for a slow round (`retry_round`, `retry_at`): 15 minutes, then 1, 4 and 12 hours
   (`SLOW_RETRY_SECONDS`, about 17 hours in all, so an outage or a spent daily quota
   can pass). The delivery answers 200 `waiting`, so Cloud Tasks drops it, and prints
-  `{"severity":"WARNING","message":"voice_stage_waiting","stage":…,"reason":…}`; the
+  `{"severity":"WARNING","message":"voice_stage_waiting","stage":…,"reason":…}` (2 in
+  2 hours page, [alerts](deploy/alerts.md)); the
   reaper requeues it when due with the round's tries counted afresh, and a delivery
   that arrives meanwhile is skipped. Only the last round's last try fails it. A refused
   file, a blocked or truncated reply or another 4xx fails at once. Any error other than

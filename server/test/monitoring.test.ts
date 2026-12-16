@@ -84,6 +84,10 @@ const MINIMUMS: [RegExp, { duration: number; window: number }][] = [
     /^milton-voice-worker: ≥ 1 failed stage in 1 h/,
     { duration: 0, window: 3600 },
   ],
+  [
+    /^milton-voice-worker: ≥ 2 waiting stages in 2 h/,
+    { duration: 0, window: 7200 },
+  ],
 ];
 
 test("page policies email only the ops channel, once per incident, and auto-close", () => {
@@ -356,8 +360,9 @@ test("the finish job's stalled line pages through its log metric, and its failed
   );
 });
 
-test("the voice services share the error, startup and gate signals, and the worker pages on a failed stage, a stuck queue or a missed reap", async () => {
-  const { stageFailedLine } = await import("../src/voice/worker.ts");
+test("the voice services share the error, startup and gate signals, and the worker pages on a failed stage, waiting stages, a stuck queue or a missed reap", async () => {
+  const { stageFailedLine, stageWaitingLine } =
+    await import("../src/voice/worker.ts");
   const defs = loadDefinitions();
   const metric = (name: string) =>
     defs.find((d) => d.kind === "metric" && d.key === name)!.body as {
@@ -404,6 +409,14 @@ test("the voice services share the error, startup and gate signals, and the work
     'resource.type="cloud_run_revision" AND resource.labels.service_name="milton-voice-worker"' +
       ` AND jsonPayload.message="${line.message}"`,
   );
+  const waitingLine = JSON.parse(
+    stageWaitingLine("transcribe", "rate_limited"),
+  ) as Record<string, string>;
+  expect(waitingLine.message).toBe("voice_stage_waiting");
+  expect(metric("milton-voice-stage-waiting").filter).toBe(
+    'resource.type="cloud_run_revision" AND resource.labels.service_name="milton-voice-worker"' +
+      ` AND jsonPayload.message="${waitingLine.message}"`,
+  );
   expect(metric("milton-voice-reap-passes").filter).toContain(
     'httpRequest.requestUrl:"/internal/voice/reap" AND httpRequest.status=200',
   );
@@ -445,6 +458,16 @@ test("the voice services share the error, startup and gate signals, and the work
     "COMPARISON_GT",
     0,
   ]);
+  // Two or more waiting lines summed over 2 hours.
+  const waiting = spec("milton-voice-worker: ≥ 2 waiting stages in 2 h");
+  expect(waiting.filter).toContain("user/milton-voice-stage-waiting");
+  expect([
+    waiting.aggregations[0]!.perSeriesAligner,
+    waiting.aggregations[0]!.alignmentPeriod,
+    waiting.comparison,
+    waiting.thresholdValue,
+    waiting.duration,
+  ]).toEqual(["ALIGN_DELTA", "7200s", "COMPARISON_GT", 1, "0s"]);
   // Fewer than 1 pass in every 5-minute window for 30 minutes, an empty
   // window counting as none, whether or not the log metric writes zeros.
   const reap = spec("milton-voice-worker: no reap pass for 30 min");

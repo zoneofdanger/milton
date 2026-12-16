@@ -338,64 +338,71 @@ export function createVoiceWorker(
    *   30d past finalize);
    * - deletes audio/ objects no live recording owns.
    * Audio paused over quota is never deleted here: it waits for the
-   * person's next period, or their delete. */
+   * person's next period, or their delete. If any step or item threw, the
+   * pass still finishes but answers 503 with its counts, so a reap that
+   * keeps failing stops the passes milton-voice-reap-passes counts and
+   * pages (docs/deploy/alerts.md). */
   async function reap() {
+    let failed = false;
+    /** Runs one step or item; a throw is logged and marks the pass failed. */
+    const attempt = async (where: string, run: () => Promise<void>) => {
+      try {
+        await run();
+      } catch (error) {
+        failed = true;
+        logUnexpected(where, error);
+      }
+    };
     let requeued = 0;
-    for (const row of await store.stalled(REAP_BATCH)) {
-      try {
-        const next = await store.reap(row);
-        if (!next) continue;
-        if (next.failed) {
-          logStageFailed(next.failed, next.reason);
-          continue;
-        }
-        await deps.tasks.enqueue(next.stage, next.task);
-        requeued++;
-      } catch (error) {
-        logUnexpected("voice_reap", error);
-      }
-    }
+    await attempt("voice_reap", async () => {
+      for (const row of await store.stalled(REAP_BATCH))
+        await attempt("voice_reap", async () => {
+          const next = await store.reap(row);
+          if (!next) return;
+          if (next.failed) return logStageFailed(next.failed, next.reason);
+          await deps.tasks.enqueue(next.stage, next.task);
+          requeued++;
+        });
+    });
     let abandoned = 0;
-    for (const row of await store.staleUploads(REAP_BATCH)) {
-      try {
-        if (await store.abandonUpload(row)) abandoned++;
-      } catch (error) {
-        logUnexpected("voice_reap_abandon", error);
-      }
-    }
+    await attempt("voice_reap_abandon", async () => {
+      for (const row of await store.staleUploads(REAP_BATCH))
+        await attempt("voice_reap_abandon", async () => {
+          if (await store.abandonUpload(row)) abandoned++;
+        });
+    });
     let cleared = 0;
-    for (const row of await store.pendingClears(REAP_BATCH)) {
-      try {
-        if (
-          await clearRecordingStorage(
-            deps.gcs,
-            row.user_id,
-            row.id,
-            row.sessions,
-          )
-        ) {
-          await store.markStorageCleared(row.user_id, row.id);
-          cleared++;
-        }
-      } catch (error) {
-        logUnexpected("voice_reap_clear", error);
-      }
-    }
+    await attempt("voice_reap_clear", async () => {
+      for (const row of await store.pendingClears(REAP_BATCH))
+        await attempt("voice_reap_clear", async () => {
+          if (
+            await clearRecordingStorage(
+              deps.gcs,
+              row.user_id,
+              row.id,
+              row.sessions,
+            )
+          ) {
+            await store.markStorageCleared(row.user_id, row.id);
+            cleared++;
+          }
+        });
+    });
     let retained = 0;
-    for (const row of await store.retentionDue(REAP_BATCH)) {
-      try {
-        if (await dropAudio(row.user_id, row.id)) retained++;
-      } catch (error) {
-        logUnexpected("voice_reap_retention", error);
-      }
-    }
+    await attempt("voice_reap_retention", async () => {
+      for (const row of await store.retentionDue(REAP_BATCH))
+        await attempt("voice_reap_retention", async () => {
+          if (await dropAudio(row.user_id, row.id)) retained++;
+        });
+    });
     let orphans = 0;
-    try {
+    await attempt("voice_reap_orphans", async () => {
       orphans = await sweepOrphans();
-    } catch (error) {
-      logUnexpected("voice_reap_orphans", error);
-    }
-    return reply({ requeued, abandoned, cleared, retained, orphans });
+    });
+    return reply(
+      { requeued, abandoned, cleared, retained, orphans },
+      failed ? 503 : 200,
+    );
   }
 
   /** Walks audio/{account}/{recording}/ pages (up to ORPHAN_MAX_PAGES pages,

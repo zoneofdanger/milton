@@ -182,8 +182,11 @@ memory ([cloud](deploy/cloud.md#voice-services)): a 4-hour track's samples
 - Summarize sends the transcript without bleed (none left: `summary_failed`), and
   publishes the title (unless the person set one), the TL;DR, the Markdown summary as
   the current version, suggested speaker names, and chunks, retried 3 times.
-- A stage that ends failed for good (an error that is not retried, its tries used at the
-  next delivery, or the reaper failing it as `stalled`) prints one line on stdout,
+- A stage that ends failed for good prints one line on stdout: an error that is never
+  retried, or a retryable one on the last try, fails on that delivery (through the
+  release); a stage whose tries were already used (say, by failed publishes) fails at the
+  next delivery (`transcribe_attempts`, `summary_attempts`); the reaper fails a stalled
+  one as `stalled`. The line is
   `{"severity":"ERROR","message":"voice_stage_failed","stage":"transcribe"|"summarize","reason":…}`,
   `reason` being the fixed code the recording stores: never an account, recording, text
   or provider message. A retry, a discard and a silent call (`no_speech`) print none. The
@@ -204,6 +207,12 @@ memory ([cloud](deploy/cloud.md#voice-services)): a 4-hour track's samples
     recording is not live on an active account.
     It never deletes `quota_paused` audio: that waits for the person's next period or
     their delete.
+  - if any step or item threw (a lost enqueue, a storage or database error), finishes
+    the rest but answers 503 with its counts, so a reap that keeps failing stops the
+    200s that page when missing ([alerts](deploy/alerts.md)). Cloud Scheduler does not
+    retry a failed run (its retry count is 0, seen 2026-12-16); the next comes 5
+    minutes later. A second pass would be harmless: each item commits on its own, and a
+    requeue rechecks its row under the row lock.
 - `POST /internal/voice/purge-user` `{operation_id, user_id, phase}`: deletion's
   storage purge, below.
 - Not built yet: any provider other than Gemini.

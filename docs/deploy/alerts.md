@@ -62,8 +62,8 @@ backtested: both voice services went live hours before they were written.
 | `milton-voice` (page)                            | as `milton-mcp` without instances: 5xx ≥ 10 in 15 min, held 5 min; p95 > 5 s, held 30 min; `milton-errors` ≥ 10 in 15 min, held 5 min                | Copied from `milton-mcp`, not backtested. Audio goes straight to Cloud Storage, so requests are short; a cold start lifts one 5-minute window, not thirty minutes of them. No instance condition: capped at 3 instances, "> 8" could never fire.                      |
 | `milton-voice-worker` (page)                     | 5xx ≥ 10 in a rolling 15 min, held 5 min                                                                                                             | A retryable stage error answers 503 so Cloud Tasks backs off (3 tries per stage, 5 task attempts): a few are normal in a provider blip; 10 in 15 min is a sustained Vertex AI, database or bucket outage, or a failing purge or reap. Chosen, not backtested.         |
 | same                                             | `milton-errors` ≥ 10 in a rolling 15 min, held 5 min                                                                                                 | Copied from the API services, not backtested. Each 5xx is also an ERROR request-log line, as is each `voice_stage_failed` line.                                                                                                                                       |
-| same                                             | queue `milton-voice` depth: its minimum over a rolling hour (`ALIGN_MIN`) ≥ 1, so never empty for 1 h; no data, no alert                             | A 4-hour call is transcribed well inside one stage's 840 s, and a failing stage ends after 3 tries (under 45 min even if each times out): an hour never empty means recordings are stuck. Chosen, not backtested: the queue is hours old.                             |
-| same                                             | no `milton-voice-reap-passes` (reap requests answered 200) for 30 min                                                                                | Six missed 5-minute runs: a broken Scheduler trigger or a worker that cannot start fails no request, and a failing reap's 503s (3 in 15 min) stay under the 5xx threshold. Chosen, not backtested.                                                                    |
+| same                                             | queue `milton-voice` depth: each 5-min window's minimum (`ALIGN_MIN`) ≥ 1, held 1 h, so never empty for an hour; no data, no alert                   | A 4-hour call is transcribed well inside one stage's 840 s, and a failing stage ends after 3 tries. A transcribe and then a summarize each using all 3 tries on timeouts can hold it an hour or more: a sustained provider failure, paged on purpose. Chosen.         |
+| same                                             | `milton-voice-reap-passes` (reap requests answered 200) < 1 in every 5-min window for 30 min; a window without data counts as none                   | Six missed runs: a broken trigger or a worker that cannot start fails no request, and a failing pass answers 503 (3 in 15 min, under the 5xx threshold). A threshold, not absence, so it holds whether the log metric writes zeros or not. Chosen.                    |
 | same                                             | `milton-voice-stage-failed` ≥ 1 in 1 h                                                                                                               | At v0 volume one call that failed for good (never transcribed or summarized, and nothing retries it) is the signal, like the end-to-end check. A silent call prints no line. Chosen, not backtested.                                                                  |
 | `milton-release-gate` (gate)                     | per service or job, rolling 5 min: any 5xx; any ERROR entry; any failed `milton-auth-*` or `milton-finish` execution; any startup failure; ≥ 10 429s | Fast and loud by design; emails no one. 429 needs 10: MCP had a 48-request 429 burst on 11-07 10:55Z. The voice worker opens it outside releases by design: a stage retry answers 503, and a failed stage prints an ERROR line.                                       |
 
@@ -87,21 +87,28 @@ needs Peter's go and a review. `milton-voice` and `milton-voice-worker` are in
 an uptime check, `voice.meetmilton.com/health`. The worker has no uptime check (it is
 private) and no latency condition (a stage runs for minutes by design, up to 840 s). The
 reap metric reads the worker's request log (`httpRequest.requestUrl:"/internal/voice/reap"`,
-status 200), checked on 2026-12-16 against 57 passes since 13:19Z; Scheduler sends one
-every 5 minutes, so the absence condition gets its first data point within minutes of
-being applied. The uptime probes reach the API about every 100 seconds, so it seldom sits
+status 200), checked on 2026-12-16 against 57 passes since 13:19Z. A reap pass in which
+any step or item threw still finishes but answers 503, so a reap that keeps failing stops
+the 200s and pages after 30 minutes, while one transient failure is one 5xx; Scheduler does
+not retry a failed run, and a second pass would be harmless. The missed-reap condition
+cannot fire on apply: its series starts with the first pass after the metric is created,
+within 5 minutes, and it needs 30. Passes are summed by service, so a worker release's new
+revision label does not break the series. The uptime probes reach the API about every 100 seconds, so it seldom sits
 at zero instances; under request-based billing an idle instance costs nothing.
 
-**Voice worker logs.** When a stage ends failed for good (an error that is not retried,
-its tries used, or the reaper failing a stalled stage), the worker prints
+**Voice worker logs.** When a stage ends failed for good (an error that is not retried
+or comes on the last try, a delivery whose tries were already used, or the reaper failing
+a stalled stage), the worker prints
 `{"severity":"ERROR","message":"voice_stage_failed","stage":"transcribe"|"summarize","reason":…}`
 on stdout, `reason` being the fixed code the recording row stores (`blocked`,
 `truncated`, `stalled`, `transcribe_attempts`, `summary_attempts` …), never an account,
 recording, text or provider message ([voice](../voice.md#the-worker)). A retry, a discard
 and a silent call (`no_speech`) print nothing. The log metric `milton-voice-stage-failed`
 counts the line. It is ERROR on purpose, so it also counts in `milton-errors` and opens the
-release gate. The line ships with the worker's next release; until then the metric reads
-nothing and the condition cannot fire.
+release gate. A corrupt upload that passes finalize's header check (finalize parses only
+the first 64 KiB) fails in decode and pages on purpose: at v0 the only client is Milton's
+own Mac app, so it is an encoder or storage bug worth an email. The line ships with the
+worker's next release; until then the metric reads nothing and the condition cannot fire.
 
 **Mail job logs.** `milton-auth-mail` logs each pass as one JSON line
 (`{"message":"auth_mail_pass",…}`), one line per failed or throttled send

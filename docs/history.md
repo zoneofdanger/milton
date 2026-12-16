@@ -23,6 +23,41 @@ Earlier records are in git history: the last runbook holding them is at commit 4
 (`git show 492b96a:server/deploy/README.md`), and the runbook's later versions are in
 `git log -p server/deploy/README.md` until 2026-11-10, when this file began.
 
+## 2026-12-16: Voice transcripts split into turns (`milton-voice-turns-57811ce`, `milton-voice-worker-turns-57811ce`, PR #298)
+
+- **#298 (`57811ce9`), voice worker and API only, with Peter's "go" in T3 Code on
+  2026-12-16 PST to merge, release and rerun the fictional call.** The go-live check
+  below found each track transcribed as one utterance; the worker now splits utterances
+  into turns at word-time silences (2 s, or 300 ms where the other track speaks) and
+  tags mic bleed per turn ([voice](voice.md)). No schema step, no secret change; app,
+  MCP, admission, the jobs, auth and the site were not released.
+- **Image:** `sha256:3cb4a7604b626f7e111b177294005d2d70145955e4e4f45e29a6696ce956aa2c`
+  (tagged `runtime:server-turns-57811ce`; amd64 `sha256:27d4653c…`), built from a clean
+  export of `57811ce9`. CI on #298 passed (4 of 4); on the branch, `check-types` exit 0,
+  `bun test` 387 pass and 0 fail, `format:check` and `agent-docs check` exit 0.
+- **Deploy:** worker at 17:22:59Z (403 without a token), then the API at 17:23:12Z, each
+  with `gcloud run deploy --image … --revision-suffix`, which kept the service account,
+  command, limits, ingress, secret mounts and invokers (read back after). `/health`
+  200, `/v1/sync` 401 with no key.
+- **Validation, fictional data only:** `voice-test@milton-test.invalid` was provisioned
+  again and enabled for voice, and the same two synthetic 53 s tracks uploaded: create
+  201, uploads 200, finalize 200, `ready` 21 s later. The synced Markdown held nine
+  lines alternating "Me" and "Speaker 1" in the order spoken, from 00:00:00 to
+  00:00:49, each with its punctuation. The account was then deleted from
+  `/account/delete`: "Account deleted", two `purge-user` calls 200 on the new worker,
+  `pre_erased_at` 17:24:36.142Z and `storage_purged_at` 17:24:36.437Z, lifecycle
+  `complete`, bucket empty, 0 recordings and segments, users back to 16.
+- **Cost:** about 1.8 minutes of audio transcribed and one summary on Vertex AI, cents;
+  not read from billing.
+- **Gate** at `17:33:30Z`: 0 alerts open or opened since `17:20:00Z`, 0 `ERROR`+ logs or
+  5xx, 0 requests on the two older voice revisions after `17:24:00Z`; scheduled reap
+  passes 200 at 17:25Z and 17:30Z.
+- **Rollback:** route both services back to `milton-voice-voice-143303d` and
+  `milton-voice-worker-voice-143303d`; stored transcripts are unaffected.
+- **Not observed:** the thresholds on real speech (cross-talk, a monologue, a
+  single-track recording), and a call over 25 minutes stitched then split, outside
+  tests.
+
 ## 2026-12-16: Voice goes live (`milton-voice-voice-143303d`, `milton-voice-worker-voice-143303d`, `milton-app-purge-143303d`, PRs #294, #295)
 
 - **Voice services, activation and validation, with Peter's "Go and go" in T3 Code on

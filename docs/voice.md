@@ -182,6 +182,12 @@ memory ([cloud](deploy/cloud.md#voice-services)): a 4-hour track's samples
 - Summarize sends the transcript without bleed (none left: `summary_failed`), and
   publishes the title (unless the person set one), the TL;DR, the Markdown summary as
   the current version, suggested speaker names, and chunks, retried 3 times.
+- A stage that ends failed for good (an error that is not retried, its tries used at the
+  next delivery, or the reaper failing it as `stalled`) prints one line on stdout,
+  `{"severity":"ERROR","message":"voice_stage_failed","stage":"transcribe"|"summarize","reason":…}`,
+  `reason` being the fixed code the recording stores: never an account, recording, text
+  or provider message. A retry, a discard and a silent call (`no_speech`) print none. The
+  log metric `milton-voice-stage-failed` pages on it ([alerts](deploy/alerts.md)).
 - `POST /internal/voice/reap` (a Cloud Scheduler job sending `X-Voice-Worker-Secret`)
   does one bounded pass, each item on its own so one failure never ends it, and only
   for active accounts not being deleted (the purge owns those):

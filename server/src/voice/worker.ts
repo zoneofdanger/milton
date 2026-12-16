@@ -97,6 +97,24 @@ const errorCode = (error: unknown) =>
     ? error.code
     : "stage_error";
 
+/** The line the worker prints when a stage ends failed for good, through an
+ * error, its tries used or the reaper; never on a retry, a discard or a
+ * silent call (no_speech). Fixed codes only, the one the store records: no
+ * account, recording, text or provider message. The log metric
+ * milton-voice-stage-failed counts it (docs/deploy/alerts.md). */
+export const stageFailedLine = (
+  stage: "transcribe" | "summarize",
+  reason: string,
+) =>
+  JSON.stringify({
+    severity: "ERROR",
+    message: "voice_stage_failed",
+    stage,
+    reason,
+  });
+const logStageFailed = (stage: "transcribe" | "summarize", reason: string) =>
+  console.log(stageFailedLine(stage, reason));
+
 /** Constant-time equality of a presented secret with the expected one. */
 const matches = (presented: string | null, expected: Buffer) => {
   const received = Buffer.from(presented ?? "");
@@ -192,12 +210,17 @@ export function createVoiceWorker(
         !(error instanceof FlacError)
       )
         logUnexpected("voice_transcribe", error);
-      await store.release(
-        lease,
-        "transcribe",
-        again ? "retry" : "failed",
-        errorCode(error),
-      );
+      const code = errorCode(error);
+      if (
+        (await store.release(
+          lease,
+          "transcribe",
+          again ? "retry" : "failed",
+          code,
+        )) &&
+        !again
+      )
+        logStageFailed("transcribe", code);
       return again
         ? reply({ status: "retry" }, 503)
         : reply({ status: "failed" });
@@ -241,6 +264,7 @@ export function createVoiceWorker(
       })),
       signal: AbortSignal.timeout(STAGE_TIMEOUT_MS),
     };
+    // A silent call: a normal outcome, so no stage-failed line.
     if (!content.segments.some((s) => !s.bleed_suppressed)) {
       await store.release(lease, "summarize", "failed", "no_speech");
       return reply({ status: "summary_failed" });
@@ -250,12 +274,17 @@ export function createVoiceWorker(
       summary = await deps.summarizer.summarize(input);
     } catch (error) {
       const again = retryable(error) && lease.attempts < MAX_SUMMARIZE_ATTEMPTS;
-      await store.release(
-        lease,
-        "summarize",
-        again ? "retry" : "failed",
-        errorCode(error),
-      );
+      const code = errorCode(error);
+      if (
+        (await store.release(
+          lease,
+          "summarize",
+          again ? "retry" : "failed",
+          code,
+        )) &&
+        !again
+      )
+        logStageFailed("summarize", code);
       return again
         ? reply({ status: "retry" }, 503)
         : reply({ status: "summary_failed" });
@@ -316,6 +345,10 @@ export function createVoiceWorker(
       try {
         const next = await store.reap(row);
         if (!next) continue;
+        if (next.failed) {
+          logStageFailed(next.failed, next.reason);
+          continue;
+        }
         await deps.tasks.enqueue(next.stage, next.task);
         requeued++;
       } catch (error) {
@@ -441,7 +474,10 @@ export function createVoiceWorker(
     // A malformed task never parses on a retry either: 200 ends it.
     if (!task) return reply({ status: "invalid" });
     const acquired = await store.acquire(stage, task);
-    if ("skip" in acquired) return reply({ status: acquired.skip });
+    if ("skip" in acquired) {
+      if (acquired.failed) logStageFailed(stage, acquired.failed);
+      return reply({ status: acquired.skip });
+    }
     return stage === "transcribe"
       ? transcribe(acquired.lease)
       : summarize(acquired.lease);

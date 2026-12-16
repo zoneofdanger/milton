@@ -1,0 +1,119 @@
+{
+  "displayName": "milton-voice-worker",
+  "documentation": {
+    "content": "**milton-voice-worker is failing, stuck or not reaping.** The private worker (docs/voice.md, \"The worker\") transcribes and summarizes recordings for Cloud Tasks queue `milton-voice` (us-east4), runs the reaper when Cloud Scheduler job `milton-voice-reap` POSTs `/internal/voice/reap` every 5 minutes, and purges storage for deletions (app, admission, `milton-finish`). One email per incident; it closes 30 minutes after the condition clears. The condition name says which signal fired.\n\nCheck first:\n1. Did a release just move traffic? `gcloud run services describe milton-voice-worker --project=milton-510506 --region=us-east4 --format='yaml(status.traffic)'`. If so, roll back per docs/deploy/releases.md, \"Rollback\".\n2. Errors and failed stages: `gcloud logging read 'resource.type=\"cloud_run_revision\" AND resource.labels.service_name=\"milton-voice-worker\" AND severity>=ERROR' --project=milton-510506 --freshness=2h --limit=50`. A `voice_stage_failed` line gives the stage and the code the recording stores (`blocked`, `truncated`, `stalled`, `transcribe_attempts` and so on); 503s on `/internal/voice/tasks/*` are stage retries. Look for Vertex AI (Gemini) quota or outage, Neon (`store_unavailable`, endpoint `ep-quiet-sound-am9hyagh`) or bucket `milton-voice-app`.\n3. The queue: `gcloud tasks queues describe milton-voice --project=milton-510506 --location=us-east4` (state RUNNING), then `gcloud tasks list --queue=milton-voice --project=milton-510506 --location=us-east4 --limit=20` (dispatch counts, last response).\n4. The reaper: `gcloud scheduler jobs describe milton-voice-reap --project=milton-510506 --location=us-east4` (state ENABLED, schedule `*/5 * * * *`, URI ending in `/internal/voice/reap`); a paused job cannot be run by hand, so resume it first. Then the reap requests' status in the worker's request log.\n5. A recording that failed for good is the person's: name its reason to Peter, never its contents. Nothing is retried or fixed by hand without his word.\n\nThresholds, copied or chosen and not backtested: the worker went live on 2026-12-16, hours before they were written.\n- 5xx: 10 or more in a rolling 15 minutes, held 5 minutes. Reason: a retryable stage error (a rate limit, an outage, a timeout, a malformed reply) answers 503 on purpose so Cloud Tasks backs off (30 s to 300 s); each stage tries 3 times and a task gets 5 attempts, so a few 5xx are normal during a provider blip. With at most 2 dispatches at once, ten in a quarter hour is a sustained outage (Vertex AI, the database, the bucket) or a failing purge or reap.\n- ERROR log entries (metric `milton-errors`): 10 or more in a rolling 15 minutes, held 5 minutes. Reason: copied from the API services. Cloud Run logs each 5xx at ERROR, so a retry burst counts here too.\n- Queue: the fewest tasks waiting in `milton-voice` over a rolling hour is 1 or more, so it was never empty for an hour; no data, no alert. Reason: a 4-hour dual-track call is transcribed well inside one stage's 840 s, and a stage that keeps failing is ended after 3 tries (under 45 minutes even if each try times out), so a queue never empty for an hour means recordings are stuck: a paused queue, a worker that cannot start or answer, or a backlog the 2-dispatch cap cannot clear. Chosen, not backtested: the queue is hours old.\n- No reap pass (metric `milton-voice-reap-passes`, the 200s of `POST /internal/voice/reap`) for 30 minutes: six missed 5-minute runs. Reason: a broken Scheduler trigger or a worker that cannot start fails no request, and a reap that fails answers 503 at most 3 times in 15 minutes, below the 5xx threshold. The reaper's work (requeuing lost stages, deleting audio that is due) can wait half an hour; one or two runs missed around a release or a cold start are no incident.\n- Failed stages (metric `milton-voice-stage-failed`): 1 or more in an hour. Reason: at v0 volume one call that failed for good is the signal, like the end-to-end check: a person's call was not transcribed or not summarized, and nothing retries it. A silent call (`no_speech`) prints no line.\n- No latency condition: stages run for minutes by design (up to 840 s). No instance condition: the worker is capped at 3 instances.\n",
+    "mimeType": "text/markdown"
+  },
+  "userLabels": {
+    "tier": "page",
+    "service": "milton-voice-worker"
+  },
+  "conditions": [
+    {
+      "displayName": "milton-voice-worker 5xx: ≥ 10 in 15 min, held 5 min",
+      "conditionThreshold": {
+        "filter": "metric.type = \"run.googleapis.com/request_count\" AND resource.type = \"cloud_run_revision\" AND resource.labels.service_name = \"milton-voice-worker\" AND metric.labels.response_code_class = \"5xx\"",
+        "aggregations": [
+          {
+            "alignmentPeriod": "900s",
+            "perSeriesAligner": "ALIGN_DELTA",
+            "crossSeriesReducer": "REDUCE_SUM",
+            "groupByFields": ["resource.label.service_name"]
+          }
+        ],
+        "comparison": "COMPARISON_GT",
+        "thresholdValue": 9,
+        "duration": "300s",
+        "trigger": {
+          "count": 1
+        }
+      }
+    },
+    {
+      "displayName": "milton-voice-worker ERROR logs: ≥ 10 in 15 min, held 5 min",
+      "conditionThreshold": {
+        "filter": "metric.type = \"logging.googleapis.com/user/milton-errors\" AND resource.type = \"cloud_run_revision\" AND resource.labels.service_name = \"milton-voice-worker\"",
+        "aggregations": [
+          {
+            "alignmentPeriod": "900s",
+            "perSeriesAligner": "ALIGN_DELTA",
+            "crossSeriesReducer": "REDUCE_SUM",
+            "groupByFields": ["resource.label.service_name"]
+          }
+        ],
+        "comparison": "COMPARISON_GT",
+        "thresholdValue": 9,
+        "duration": "300s",
+        "trigger": {
+          "count": 1
+        }
+      }
+    },
+    {
+      "displayName": "milton-voice queue: never empty for 1 h",
+      "conditionThreshold": {
+        "filter": "metric.type = \"cloudtasks.googleapis.com/queue/depth\" AND resource.type = \"cloud_tasks_queue\" AND resource.labels.queue_id = \"milton-voice\"",
+        "aggregations": [
+          {
+            "alignmentPeriod": "3600s",
+            "perSeriesAligner": "ALIGN_MIN",
+            "crossSeriesReducer": "REDUCE_MAX",
+            "groupByFields": ["resource.label.queue_id"]
+          }
+        ],
+        "comparison": "COMPARISON_GT",
+        "thresholdValue": 0,
+        "duration": "0s",
+        "trigger": {
+          "count": 1
+        },
+        "evaluationMissingData": "EVALUATION_MISSING_DATA_INACTIVE"
+      }
+    },
+    {
+      "displayName": "milton-voice-worker: no reap pass for 30 min",
+      "conditionAbsent": {
+        "filter": "metric.type = \"logging.googleapis.com/user/milton-voice-reap-passes\" AND resource.type = \"cloud_run_revision\" AND resource.labels.service_name = \"milton-voice-worker\"",
+        "aggregations": [
+          {
+            "alignmentPeriod": "300s",
+            "perSeriesAligner": "ALIGN_DELTA",
+            "crossSeriesReducer": "REDUCE_SUM",
+            "groupByFields": ["resource.label.service_name"]
+          }
+        ],
+        "duration": "1800s",
+        "trigger": {
+          "count": 1
+        }
+      }
+    },
+    {
+      "displayName": "milton-voice-worker: ≥ 1 failed stage in 1 h",
+      "conditionThreshold": {
+        "filter": "metric.type = \"logging.googleapis.com/user/milton-voice-stage-failed\" AND resource.type = \"cloud_run_revision\" AND resource.labels.service_name = \"milton-voice-worker\"",
+        "aggregations": [
+          {
+            "alignmentPeriod": "3600s",
+            "perSeriesAligner": "ALIGN_DELTA",
+            "crossSeriesReducer": "REDUCE_SUM",
+            "groupByFields": ["resource.label.service_name"]
+          }
+        ],
+        "comparison": "COMPARISON_GT",
+        "thresholdValue": 0,
+        "duration": "0s",
+        "trigger": {
+          "count": 1
+        }
+      }
+    }
+  ],
+  "combiner": "OR",
+  "enabled": true,
+  "notificationChannels": ["milton-ops-email"],
+  "alertStrategy": {
+    "autoClose": "1800s",
+    "notificationPrompts": ["OPENED"]
+  }
+}

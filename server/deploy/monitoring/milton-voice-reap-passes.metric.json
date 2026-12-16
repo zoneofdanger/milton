@@ -1,0 +1,10 @@
+{
+  "name": "milton-voice-reap-passes",
+  "description": "milton-voice-worker request-log entries for a reap pass that answered 200: POST /internal/voice/reap, sent by Cloud Scheduler job milton-voice-reap every 5 minutes. A 200 means the pass read the database. Read by milton-voice-worker's missed-reap condition.",
+  "filter": "resource.type=\"cloud_run_revision\" AND resource.labels.service_name=\"milton-voice-worker\" AND logName=\"projects/milton-510506/logs/run.googleapis.com%2Frequests\" AND httpRequest.requestMethod=\"POST\" AND httpRequest.requestUrl:\"/internal/voice/reap\" AND httpRequest.status=200",
+  "metricDescriptor": {
+    "metricKind": "DELTA",
+    "valueType": "INT64",
+    "unit": "1"
+  }
+}

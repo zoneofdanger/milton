@@ -1024,11 +1024,11 @@ export function voiceWorkerStore(db: StoreDatabase) {
     /** Takes the stage's lease. Answers why not when the task is stale (its
      * version moved on), the recording or account is gone or closing, or
      * another worker holds an unexpired lease; a stage past its attempts is
-     * failed here and answered as such. */
+     * failed here and answered as such, with the code it records. */
     async acquire(
       stage: "transcribe" | "summarize",
       task: { user_id: string; recording_id: string; stage_version: number },
-    ): Promise<{ lease: Lease } | { skip: string }> {
+    ): Promise<{ lease: Lease } | { skip: string; failed?: string }> {
       return db.transaction(async (tx) => {
         if (!(await lockIfLive(tx, task.user_id)))
           return { skip: "account_unavailable" };
@@ -1055,7 +1055,7 @@ export function voiceWorkerStore(db: StoreDatabase) {
           attempts = Math.max(0, ...jobs.map((j) => Number(j.attempts)));
           if (attempts > MAX_TRANSCRIBE_ATTEMPTS) {
             await failTranscription(tx, task.user_id, task.recording_id);
-            return { skip: "failed" };
+            return { skip: "failed", failed: "transcribe_attempts" };
           }
         } else {
           attempts = recording.summarize_attempts + 1;
@@ -1066,7 +1066,7 @@ export function voiceWorkerStore(db: StoreDatabase) {
               task.recording_id,
               sql`status='summary_failed',lease_id=NULL,lease_expires_at=NULL,error_code='summary_attempts'`,
             );
-            return { skip: "failed" };
+            return { skip: "failed", failed: "summary_attempts" };
           }
         }
         const leaseId = crypto.randomUUID();
@@ -1216,21 +1216,22 @@ export function voiceWorkerStore(db: StoreDatabase) {
     /** Ends a stage that did not finish. `retry`: the lease is let go for
      * Cloud Tasks to try again. Otherwise transcription fails (its seconds
      * go back) or the summary fails once its attempts are used, the
-     * transcript staying readable. */
+     * transcript staying readable. Answers whether it wrote: not when the
+     * lease no longer holds or the account is gone or closing. */
     async release(
       lease: Lease,
       stage: "transcribe" | "summarize",
       outcome: "retry" | "failed",
       code: string,
     ) {
-      await db.transaction(async (tx) => {
-        if (!(await lockIfLive(tx, lease.userId))) return;
-        if (!(await fenced(tx, lease))) return;
+      return db.transaction(async (tx) => {
+        if (!(await lockIfLive(tx, lease.userId))) return false;
+        if (!(await fenced(tx, lease))) return false;
         if (outcome === "retry") {
           await tx.query(
             sql`UPDATE voice_recordings SET lease_id=NULL,lease_expires_at=NULL,error_code=${code},updated_at=now() WHERE user_id=${lease.userId} AND id=${lease.recordingId}`,
           );
-          return;
+          return true;
         }
         if (stage === "transcribe")
           await failTranscription(tx, lease.userId, lease.recordingId, code);
@@ -1241,6 +1242,7 @@ export function voiceWorkerStore(db: StoreDatabase) {
             lease.recordingId,
             sql`status='summary_failed',lease_id=NULL,lease_expires_at=NULL,error_code=${code}`,
           );
+        return true;
       });
     },
 
@@ -1384,7 +1386,8 @@ export function voiceWorkerStore(db: StoreDatabase) {
     },
 
     /** Requeues one stalled stage under a new version, or fails it once its
-     * attempts are used. Answers what to enqueue, if anything. */
+     * attempts are used. Answers what to enqueue, or which stage it failed
+     * and the code recorded, or null when it left the row alone. */
     async reap(row: { user_id: string; id: string; stage_version: number }) {
       return db.transaction(async (tx) => {
         if (!(await lockIfLive(tx, row.user_id))) return null;
@@ -1408,7 +1411,7 @@ export function voiceWorkerStore(db: StoreDatabase) {
             MAX_TRANSCRIBE_ATTEMPTS
           ) {
             await failTranscription(tx, row.user_id, row.id, "stalled");
-            return null;
+            return { failed: "transcribe" as const, reason: "stalled" };
           }
         } else if (recording.summarize_attempts >= MAX_SUMMARIZE_ATTEMPTS) {
           await touch(
@@ -1417,7 +1420,7 @@ export function voiceWorkerStore(db: StoreDatabase) {
             row.id,
             sql`status='summary_failed',lease_id=NULL,lease_expires_at=NULL,error_code='stalled'`,
           );
-          return null;
+          return { failed: "summarize" as const, reason: "stalled" };
         }
         const version = recording.stage_version + 1;
         await tx.query(

@@ -10,16 +10,17 @@ import {
   resolveIdentityAccount,
 } from "../src/store";
 import { createVoiceApi, type VoiceApiDeps } from "../src/voice/api";
-import { createVoiceWorker } from "../src/voice/worker";
+import { createVoiceWorker, stageFailedLine } from "../src/voice/worker";
 import { transcribeRecording } from "../src/voice/transcribe";
 import { WORKER_SECRET_HEADER } from "../src/voice/tasks";
 import type { VoiceApiConfig } from "../src/voice/config";
 import { localStore } from "./local-store";
 import { appSchema } from "./auth-fixtures";
 import { issuer, origin, resource, tokenFixture } from "./mcp-fixtures";
-import type {
-  TranscribedUtterance,
-  TranscriptionProvider,
+import {
+  TranscriptionError,
+  type TranscribedUtterance,
+  type TranscriptionProvider,
 } from "@milton/voice/stt/provider";
 import {
   fakeGcs,
@@ -718,6 +719,11 @@ test("bodies are bounded before sign-in; create refuses no allowance, too many w
 
 test("each Gemini call counts as it returns, a deletion stops the next one, and a refused file fails at once", async () => {
   const f = await voiceFixture();
+  const printed = spyOn(console, "log").mockImplementation(() => {});
+  const failedLines = () =>
+    printed.mock.calls
+      .map(([line]) => String(line))
+      .filter((line) => line.includes("voice_stage_failed"));
   try {
     const { userId, token } = await f.account("voice-usage");
     const gemini = async () =>
@@ -750,11 +756,67 @@ test("each Gemini call counts as it returns, a deletion stops the next one, and 
     const bad = await f.upload(token, { mic });
     await f.call(token, "POST", `/v1/recordings/${bad.id}/finalize`);
     f.gcs.put(`audio/${userId}/${bad.id}/mic.flac`, mic.slice(0, -2));
+    // A discard and a transcript print no stage-failed line.
+    expect(failedLines()).toEqual([]);
     expect(await f.runTask(3)).toEqual({
       status: 200,
       body: { status: "failed" },
     });
+    // The failure prints one line with the code the store recorded, and
+    // nothing that names the account or recording.
+    const [stored] = await f.local.db.query<{ error_code: string }>(
+      sql`SELECT error_code FROM voice_recordings WHERE user_id=${userId} AND id=${bad.id}`,
+    );
+    expect(failedLines()).toEqual([
+      stageFailedLine("transcribe", stored!.error_code),
+    ]);
+    expect(JSON.parse(failedLines()[0]!)).toEqual({
+      severity: "ERROR",
+      message: "voice_stage_failed",
+      stage: "transcribe",
+      reason: stored!.error_code,
+    });
   } finally {
+    printed.mockRestore();
+    await f.local.dispose();
+  }
+});
+
+test("a summary that fails for good prints one stage-failed line; a silent call prints none", async () => {
+  const f = await voiceFixture();
+  const printed = spyOn(console, "log").mockImplementation(() => {});
+  const failedLines = () =>
+    printed.mock.calls
+      .map(([line]) => String(line))
+      .filter((line) => line.includes("voice_stage_failed"));
+  try {
+    const { token } = await f.account("voice-summary-failed");
+    // Nobody spoke: the summary fails as no_speech, a normal outcome.
+    const transcribe = f.provider.provider.transcribeTrack;
+    f.provider.provider.transcribeTrack = async (input) => ({
+      ...(await transcribe(input)),
+      utterances: [],
+    });
+    const silent = await f.upload(token, { mic });
+    await f.call(token, "POST", `/v1/recordings/${silent.id}/finalize`);
+    expect((await f.runTask(0)).body).toEqual({ status: "transcript_ready" });
+    expect((await f.runTask(1)).body).toEqual({ status: "summary_failed" });
+    expect(failedLines()).toEqual([]);
+    f.provider.provider.transcribeTrack = transcribe;
+    // A blocked reply is never retried: one line, its fixed code.
+    const spoken = await f.upload(token, { mic });
+    await f.call(token, "POST", `/v1/recordings/${spoken.id}/finalize`);
+    expect((await f.runTask(2)).body).toEqual({ status: "transcript_ready" });
+    f.summarizer.summarizer.summarize = async () => {
+      throw new TranscriptionError("blocked");
+    };
+    expect(await f.runTask(3)).toEqual({
+      status: 200,
+      body: { status: "summary_failed" },
+    });
+    expect(failedLines()).toEqual([stageFailedLine("summarize", "blocked")]);
+  } finally {
+    printed.mockRestore();
     await f.local.dispose();
   }
 });

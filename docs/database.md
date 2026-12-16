@@ -91,10 +91,8 @@ updated_at)`). Neither runtime can update a memo's words (a replace deletes the 
     only `SELECT(id,status,test_account)` and `UPDATE(id)` (for the account lock); on
     `trial_accounts` only the quota inputs (start, status, trial end, period start and
     end); SELECT on `identities` and `store_config`, so the voice API finds the
-    account a voice token names and reads whether trials are on; and `SELECT,
-UPDATE(last_used_at)` on `connection_keys`, unused since the voice API stopped
-    accepting connection keys and due for removal with native `012`'s
-    `connection_key_status` grant; on the eleven voice tables SELECT, INSERT and DELETE plus UPDATE on each
+    account a voice token names and reads whether trials are on; `SELECT,
+UPDATE(last_used_at)` on `connection_keys`, which owner file `020` revokes; on the eleven voice tables SELECT, INSERT and DELETE plus UPDATE on each
     table's mutable columns (never `user_id`, a recording's id, capture mode or times,
     a stored key's ciphertext, or `voice_accounts.voice_test_enabled`, which only the
     owner sets); segments and chunks are rebuilt, never updated; USAGE on the two voice
@@ -123,7 +121,16 @@ UPDATE(last_used_at)` on `connection_keys`, unused since the voice API stopped
     reserves against the period current then, and SELECT plus `UPDATE` of
     `orphan_cursor` and `updated_at` on the one-row `voice_reaper` (no INSERT or
     DELETE: `0020` inserts its row and revokes the legacy login). MCP and the app get
-    nothing new.
+    nothing new. It also revokes everything on `connection_keys` from the voice login
+    (018's `SELECT` and `UPDATE(last_used_at)`; the table holds each key's
+    `secret_hash`), as the voice API refuses connection keys. Before the voice release
+    that stopped accepting them, only a request with an `mk_` bearer read the table,
+    and no released client sends one to the voice API.
+  - After `020` and native `013`, the voice login reaches: on `users` the account lock
+    and its status and test flag, the quota inputs of `trial_accounts`, `identities`
+    and `store_config` (read only), the voice tables as above, the deletion a purge
+    names (019), and in `milton_guard` only `binding_status`. No memo, app session,
+    connection key or native table.
 - `trial_accounts.stripe_revision` (Drizzle `0011`) needs no grant file: app's
   table-wide grant on `trial_accounts` (005) covers it, and MCP's column list leaves it
   out.
@@ -135,6 +142,12 @@ UPDATE(last_used_at)` on `connection_keys`, unused since the voice API stopped
   and EXECUTE on `binding_status` and `connection_key_status` only, as MCP has. It runs
   as `milton_auth_owner`, which cannot create roles, so it refuses (and records
   nothing) until owner file 018 has created the login.
+- Native `013-voice-drop-key-status` revokes the voice login's EXECUTE on
+  `connection_key_status`, which the voice API no longer calls, leaving it
+  `binding_status` only; like `012` it refuses until the login exists. Restoring native
+  `007` (which drops the function's grants) is followed by `012` and `013`, in ledger
+  order. `server/scripts/check-runtime-role.ts` with `MILTON_SERVICE=voice` fails while
+  the voice login can still execute it or touch `connection_keys`.
 - `public.prune_usage_calls(batch)` (Drizzle `0008`) is SECURITY DEFINER, owned by the
   table owner, with a fixed `pg_catalog, pg_temp` search path and EXECUTE revoked from
   PUBLIC.
@@ -250,7 +263,7 @@ UPDATE(last_used_at)` on `connection_keys`, unused since the voice API stopped
 
 - There are three tracks: Drizzle (`server/drizzle/`, `0000` to `0019`), owner files
   (`server/migrations/`, numbered up to `019`) and native auth (`apps/auth/migrations/`,
-  `000` to `012`).
+  `000` to `013`).
 - Fresh installs use one Drizzle baseline (`0000_baseline.sql`: the original 14 tables,
   seven guard functions and triggers, the `milton_runtime` role and its grants, and the
   singleton `store_config` seed); a populated older database refuses it. Older revisions

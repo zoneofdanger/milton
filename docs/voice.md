@@ -8,6 +8,7 @@ covers:
   - server/migrations/018-voice-roles.sql
   - server/migrations/019-voice-purge.up.sql
   - apps/auth/migrations/012-voice-auth-grants.up.sql
+  - apps/auth/migrations/013-voice-drop-key-status.up.sql
 ---
 
 # Voice
@@ -77,9 +78,8 @@ client. Both services serve in production; which revisions serve is in
 - `milton_voice_runtime` is the login of the voice API and voice worker, created by
   owner file `018-voice-roles.sql`; its exact grants and the MCP's read-only,
   column-scoped ones are in [database](database.md#runtime-roles). It reads no memo
-  and no app storage, and may run only the two native status checks (native `012`);
-  it calls only `binding_status`, and the `connection_key_status` grant is unused and
-  due for removal.
+  and no app storage, no connection key (owner file `020` and native `013` revoke what
+  `018` and `012` granted on them), and may run only the native `binding_status` check.
 - MCP may read transcripts, people, speakers, summaries and chunks, and whether the
   account lets AIs read them; never a stored key, usage, a job or an operational column.
 - The app reads only `voice_accounts.user_id` (which accounts touched voice, so deletion

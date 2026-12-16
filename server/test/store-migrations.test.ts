@@ -2283,7 +2283,7 @@ test("native 008 links each authorized registration from what survives, by ident
   }
 });
 
-test("native 012 refuses until owner file 018 creates the voice login, then grants it only the two status checks", async () => {
+test("native 012 refuses until owner file 018 creates the voice login, then grants it the two status checks, and 013 leaves only the binding check", async () => {
   const native = (name: string) =>
     Bun.file(
       new URL(`../../apps/auth/migrations/${name}`, import.meta.url),
@@ -2302,7 +2302,7 @@ test("native 012 refuses until owner file 018 creates the voice login, then gran
       "RESET ROLE; CREATE ROLE milton_voice_runtime NOLOGIN NOINHERIT; SET ROLE milton_auth_owner",
     );
     await pg.exec(grants);
-    expect(
+    const granted = async () =>
       (
         await pg.query<Record<string, boolean>>(
           `SELECT has_function_privilege('milton_voice_runtime','milton_guard.binding_status(text,text,text,text[],text[])','EXECUTE') binding,
@@ -2311,10 +2311,21 @@ test("native 012 refuses until owner file 018 creates the voice login, then gran
             has_function_privilege('milton_voice_runtime','milton_guard.bind_flow(text,text,text,text,text[],text[],boolean)','EXECUTE') bind,
             has_table_privilege('milton_voice_runtime','milton_guard.authorization_binding','SELECT') bindings`,
         )
-      ).rows[0],
-    ).toEqual({
+      ).rows[0];
+    expect(await granted()).toEqual({
       binding: true,
       key: true,
+      lifecycle: false,
+      bind: false,
+      bindings: false,
+    });
+    // 013, run twice: the voice API refuses connection keys, so the key
+    // check goes and the binding check stays.
+    for (let n = 0; n < 2; n++)
+      await pg.exec(await native("013-voice-drop-key-status.up.sql"));
+    expect(await granted()).toEqual({
+      binding: true,
+      key: false,
       lifecycle: false,
       bind: false,
       bindings: false,

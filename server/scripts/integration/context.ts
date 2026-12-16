@@ -542,7 +542,7 @@ export async function createServerIntegrationContext(): Promise<ServerIntegratio
       public: false,
       app: true,
       mcp: true,
-      voice: true,
+      voice: false,
       auth: false,
     };
 

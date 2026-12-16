@@ -102,13 +102,14 @@ export const migrationAndProvisioningStages: readonly IntegrationStage<AuthInteg
             )
           ).rows[0];
         let before009: unknown, before010: unknown, before011: unknown;
-        // The rest over rows 001 left; this suite never needs 007, nor 012,
-        // which grants the voice login 007's function.
+        // The rest over rows 001 left; this suite never needs 007, nor 012
+        // and 013, which grant and revoke the voice login 007's function.
         for (const n of AUTH_MIGRATIONS.filter(
           (n) =>
             n !== "001-native" &&
             n !== "007-connection-key-status" &&
-            n !== "012-voice-auth-grants",
+            n !== "012-voice-auth-grants" &&
+            n !== "013-voice-drop-key-status",
         )) {
           if (n === "009-approvals-per-client") before009 = await consentGate();
           if (n === "010-safe-cleanup-json")

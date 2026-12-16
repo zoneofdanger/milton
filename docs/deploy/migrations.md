@@ -183,8 +183,11 @@ to, so it runs in this order, after a snapshot:
 
 The voice retries release (`0020`) runs, after a snapshot: Drizzle `0020_voice_retries`
 as `neondb_owner` (additive, traffic may stay open), then owner file
-`020-voice-retries-roles.sql` as `neondb_owner`, then the voice API and worker release,
-then the role audit with `MILTON_SERVICE=voice`, which now also requires 020's grants.
+`020-voice-retries-roles.sql` as `neondb_owner` (which also revokes the voice login's
+`connection_keys` grants), then the voice API and worker release, then the native auth
+migrator, which applies `013-voice-drop-key-status`, then the role audit with
+`MILTON_SERVICE=voice`, which now also requires 020's grants and refuses a voice login
+that can read `connection_keys` or execute `connection_key_status`.
 
 ## Neon lessons
 

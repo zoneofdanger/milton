@@ -211,9 +211,9 @@ All under `server/scripts/`.
   bootstrap) and `--filter <substring>` (runs matching stages with their prerequisites,
   exiting 1 on 0 matches), and reports failures with stage name, source-mapped stack trace,
   and redacted/truncated `AssertionError` diagnostics.
-- `check-runtime-role.ts` audits selected NOINHERIT app/MCP roles, ownership, DDL/TEMP,
-  native and app credential and function boundaries, and the role's own 20 s statement
-  and 10 s lock timeouts ([database](database.md)).
+- `check-runtime-role.ts` audits selected NOINHERIT app, MCP or voice roles, ownership,
+  DDL/TEMP, native and app credential and function boundaries, and the role's own
+  statement (20 s, or 30 s for voice) and 10 s lock timeouts ([database](database.md)).
 - `probe-forms.ts` confirms a signed-out form post passes CSRF.
 - `monitoring.ts` plans production alerts from `server/deploy/monitoring/` and, with
   `--apply`, upserts them; dry run by default.

@@ -88,5 +88,6 @@ the backlog. The concept files indexed below hold everything else.
 - [setup](docs/setup.md) — First setup on an account with no memos (offered once, the standing line, optional sent emails, then start writing), setup prompt and shared facts
 - [site](docs/site.md) — The static site at meetmilton.com: what Astro builds it from, what Vercel uploads and publishes, and what its pages do
 - [tps-page](docs/tps-page.md) — The web app a signed-in person sees: the TPS page, one memo, memo settings, the TPS.md export and the Connected AIs page
+- [voice](docs/voice.md) — Milton Voice v0 as built so far: the voice tables and who may touch them, the voice purge record, and what account deletion removes
 
 <!-- concepts:end -->

@@ -250,6 +250,8 @@ covers:
   before that, `subscription_required` included, records nothing, and replaying a save
   receipt is not admitted. Admission is tracked per tool call, so calls sharing a request
   or a server are recorded independently.
+- `usage_calls.tool` also accepts the three transcript tools (`list_transcripts`,
+  `search_transcripts`, `get_transcript`, Drizzle `0019`), which no server serves yet.
 - Each admitted call starts one `usage_calls` row (account, time, tool) at admission, on
   its own connection alongside the call's work; the reply waits for it at most 250 ms,
   then goes and lets the row finish in the background. Outcomes stay in the

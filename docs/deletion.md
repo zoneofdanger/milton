@@ -92,7 +92,12 @@ covers:
   cancellation succeeds. Without billing configured, deleting an account with a stored
   Stripe customer stops at the Stripe step and stays retryable.
 - Account erasure removes memos (with their requests and changes), kinds, save
-  receipts, the Keep memos switch and usage rows, through cascades from `users`.
+  receipts, the Keep memos switch and usage rows, through cascades from `users`, and
+  every voice row (recordings, transcripts, speakers, people, summaries, search chunks,
+  jobs, usage, reservations, stored provider keys and the voice settings), each table
+  through `user_id` composite foreign keys ([voice](voice.md)). The voice storage purge
+  that pairs with it is tracked in `milton_app.voice_purge` (owner file 019), beside the
+  lifecycle operation, whose five progress states are unchanged.
 - No sign-in recreates a deleted account: once the deletion is past `pending`,
   admission makes no account for that identity, even for a sign-in native read before
   the refusal ([accounts](accounts.md#admission)).
@@ -189,7 +194,7 @@ in. So the Cloud Run job `milton-finish` (`server/scripts/finish.ts`, every 15 m
   tracks create as deleted by account deletion, hidden (kept, never served), retained
   (tied to no account, so deletion cannot remove it, such as anonymous client
   registrations) or not personal, with a reason. `server/test/deletion-inventory.test.ts`
-  applies all three tracks (ordered by the shared 7-phase bootstrap manifest in
+  applies all three tracks (ordered by the shared 8-phase bootstrap manifest in
   `server/test/fresh-schema.ts`, [database](database.md#migrations)) to an empty PGlite
   and fails on any text, character, JSON, bytea, tsvector, XML or enum column (or array,
   domain or composite holding one), in a table or materialized view, missing from it.

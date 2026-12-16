@@ -148,10 +148,11 @@ tables` order under 5 s lock and 30 s statement limits, rewrites `memos_first_dr
   rerunning converges. As `milton_app_owner`, go
   **through the direct host**: Neon's pooler refuses the `role` startup option.
 - **Then the role audit:** `server/scripts/check-runtime-role.ts` must print `ok` for app and
-  MCP before rolling out code that needs the change. With `MILTON_SERVICE=app` or `mcp` it
-  audits that service's own `milton_<service>_runtime` login (NOINHERIT, no memberships,
-  ownership, TEMP or CREATE, and only that service's guard functions, plus the role settings
-  from owner file 007) in one direct-TLS query. It prints only `ok` or `fail`; a driver
+  MCP (and voice, once the voice login exists) before rolling out code that needs the
+  change. With `MILTON_SERVICE=app`, `mcp` or `voice` it audits that service's own
+  `milton_<service>_runtime` login (NOINHERIT, no memberships, ownership, TEMP or CREATE,
+  and only that service's guard functions, plus the role settings from owner file 007, or
+  018 for voice) in one direct-TLS query. It prints only `ok` or `fail`; a driver
   failure adds the usual one-line error log (class and code, never the URL) on stderr. Run
   it through a service payload, from the repository checkout (`<dir>` is a private temporary
   directory holding the encrypted payload, that payload's `DOTENV_PRIVATE_KEY` exported).
@@ -161,10 +162,24 @@ tables` order under 5 s lock and 30 s statement limits, rewrites `memos_first_dr
   ```sh
   MILTON_SERVICE=app dotenvx run -f <dir>/app-next.env -- bun --no-env-file server/scripts/check-runtime-role.ts
   MILTON_SERVICE=mcp dotenvx run -f <dir>/mcp-next.env -- bun --no-env-file server/scripts/check-runtime-role.ts
+  MILTON_SERVICE=voice dotenvx run -f <dir>/voice-next.env -- bun --no-env-file server/scripts/check-runtime-role.ts
   ```
 
   Admission uses the app's login, so its audit runs as the app's
   (`MILTON_SERVICE=app` with the admit payload).
+
+## The voice release
+
+Voice's schema spans all three tracks, and native auth cannot create the login it grants
+to, so it runs in this order, after a snapshot:
+
+1. Drizzle `0019_voice` as `neondb_owner`: additive, traffic may stay open.
+2. Owner file `018-voice-roles.sql` as `neondb_owner`: creates or audits
+   `milton_voice_runtime` and converges its, MCP's and the app's voice grants.
+3. Owner file `019-voice-purge.up.sql` as `milton_app_owner`, through the direct host.
+4. The native auth migrator, which applies `012-voice-auth-grants`. Run before step 2,
+   it refuses with nothing recorded; run it again after.
+5. Once the voice login has its password, the role audit with `MILTON_SERVICE=voice`.
 
 ## Neon lessons
 

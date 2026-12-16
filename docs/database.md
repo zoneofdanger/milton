@@ -35,8 +35,8 @@ production order and snapshots are in [migrations](deploy/migrations.md).
   certificate and hostname verification (`rejectUnauthorized: true`); and preserves the
   URL verbatim when `sslmode` is omitted. The writing store additionally requires the
   database pathname `/milton`.
-- The services use distinct auth, app and MCP login roles that own nothing, so the
-  triggers that guard the data hold against them; only migrations run as the owner.
+- The services use distinct auth, app, MCP and voice login roles that own nothing, so
+  the triggers that guard the data hold against them; only migrations run as the owner.
 - Neon's point-in-time history for the whole branch is the backup (the retention is a
   project setting). Product rehearsals use a disposable PostgreSQL database and
   fictional identities; build work does not read private writing. Verified production
@@ -84,6 +84,30 @@ updated_at)`). Neither runtime can update a memo's words (a replace deletes the 
     and inserts its successor under the same id, with these grants;
     [saves](saves.md#replacing-a-final)) or change or delete a stored change; forgetting
     a memo and account erasure cascade through foreign keys as the table owner.
+  - `018-voice-roles.sql` (as `neondb_owner`, after `0019`): creates
+    `milton_voice_runtime` (NOLOGIN, NOINHERIT, no other attribute; the operator gives
+    it a password as for the other logins) when absent, and refuses the whole file when
+    an existing one has any superuser, inherit, create, replication or bypass attribute
+    or any membership. It grants CONNECT on `milton`, sets the voice login's timeouts
+    ([below](#timeouts-and-pools)) and, revoking first, the voice grants: on `users`
+    only `SELECT(id,status,test_account)` and `UPDATE(id)` (for the account lock); on
+    `trial_accounts` only the quota inputs (start, status, trial end, period start and
+    end); on the eleven voice tables SELECT, INSERT and DELETE plus UPDATE on each
+    table's mutable columns (never `user_id`, a recording's id, capture mode or times,
+    a stored key's ciphertext, or `voice_accounts.voice_test_enabled`, which only the
+    owner sets); segments and chunks are rebuilt, never updated; USAGE on the two voice
+    sequences. MCP gets column-scoped SELECT on the transcript columns only (accounts'
+    `mcp_transcripts_enabled`; recordings' id, title, space, time, duration, status and
+    tombstone; people; speakers without suggestions; segments; chunks; summaries'
+    Markdown), and nothing on keys, usage, reservations, jobs or operational columns.
+    The app gets nothing on the voice tables: account erasure cascades to them as
+    their owner.
+  - `019-voice-purge.up.sql` (as `milton_app_owner`, after 018): creates
+    `milton_app.voice_purge` (operation, account, pre-erase and storage-purge times),
+    which cascades from `milton_app.lifecycle` and has no foreign key to `users`, so it
+    outlives the account for the post-erase sweep. The app may read it, insert it and
+    set its two times; no other runtime reaches it. `lifecycle.progress` keeps its five
+    states.
 - `trial_accounts.stripe_revision` (Drizzle `0011`) needs no grant file: app's
   table-wide grant on `trial_accounts` (005) covers it, and MCP's column list leaves it
   out.
@@ -91,6 +115,10 @@ updated_at)`). Neither runtime can update a memo's words (a replace deletes the 
   SECURITY DEFINER, fixed `pg_catalog, pg_temp` path, false on NULL or any mismatch, no
   PUBLIC or auth EXECUTE and no table grants; MCP and app may execute it. Without it,
   every key is refused.
+- Native `012-voice-auth-grants` grants `milton_voice_runtime` USAGE on `milton_guard`
+  and EXECUTE on `binding_status` and `connection_key_status` only, as MCP has. It runs
+  as `milton_auth_owner`, which cannot create roles, so it refuses (and records
+  nothing) until owner file 018 has created the login.
 - `public.prune_usage_calls(batch)` (Drizzle `0008`) is SECURITY DEFINER, owned by the
   table owner, with a fixed `pg_catalog, pg_temp` search path and EXECUTE revoked from
   PUBLIC.
@@ -102,9 +130,12 @@ updated_at)`). Neither runtime can update a memo's words (a replace deletes the 
   pass them, which plain PostgreSQL applies). Owner file `007-role-timeouts.up.sql` sets,
   in database `milton` only, 20 s statement and 10 s lock limits for
   `milton_app_runtime` and `milton_mcp_runtime` and a 5 s statement limit for
-  `milton_auth_runtime` (no lock limit). Owner, delegate and legacy roles get none. A
-  setting reaches only sessions that start after it; `check-runtime-role.ts` requires
-  the app and MCP settings.
+  `milton_auth_runtime` (no lock limit); owner file 018 sets 30 s statement and 10 s
+  lock limits for `milton_voice_runtime` (its longest statement is one recording's
+  batch of segments or chunks). Owner, delegate and legacy roles get none. A setting
+  reaches only sessions that start after it; `check-runtime-role.ts` requires the app,
+  MCP and voice settings, and with `MILTON_SERVICE=voice` also that the voice login can
+  read no memo or lifecycle row; for MCP, that it reaches no stored voice key.
 - Runtime queries borrow bounded direct PostgreSQL TLS connections from one process pool
   per URL (at most 40, waiting at most 5 s for one). A connection idle over 30 s by the
   wall clock, whose last command, BEGIN, COMMIT or ROLLBACK failed, or with a query or
@@ -164,6 +195,17 @@ updated_at)`). Neither runtime can update a memo's words (a replace deletes the 
   account ([billing](billing.md)).
 - `trial_accounts.stripe_revision` (`0011`, bigint, default 0) advances on every write of
   the Stripe state columns by Milton's code.
+- The voice tables (`0019`, [voice](voice.md)) each carry `user_id NOT NULL` and cascade
+  from `users`, directly or through composite `(user_id, …)` foreign keys to their
+  parent recording, speaker or person, so no row can name another account's parent.
+  A speaker's person link is `ON DELETE SET NULL (person_id)`, which clears only that
+  column. Checks fix each status, mode, role and retention value; lease id and expiry
+  come in pairs; times, counters and seconds are non-negative; a provider name is
+  `^[a-z0-9_-]{2,32}$`; a stored key's nonce is 12 bytes. `voice_chunks.tsv` is a
+  generated `simple` search vector with GIN indexes on it and on speaker names, and at
+  most one summary per recording is current. `0019` also widened `usage_calls_tool` to
+  the three transcript tools and revoked the legacy group's default grants on every
+  voice table and sequence.
 - `connection_keys` (`0004`) cascades from users and from its (issuer, subject)
   identity, requires the native binding (issuer, subject, incarnation, generation),
   checks id, hash, name, scope, binding lengths and dates, and grants nothing to the
@@ -178,20 +220,21 @@ updated_at)`). Neither runtime can update a memo's words (a replace deletes the 
 
 ## Migrations
 
-- There are three tracks: Drizzle (`server/drizzle/`, `0000` to `0018`), owner files
-  (`server/migrations/`, numbered up to `017`) and native auth (`apps/auth/migrations/`,
-  `000` to `011`).
+- There are three tracks: Drizzle (`server/drizzle/`, `0000` to `0019`), owner files
+  (`server/migrations/`, numbered up to `019`) and native auth (`apps/auth/migrations/`,
+  `000` to `012`).
 - Fresh installs use one Drizzle baseline (`0000_baseline.sql`: the original 14 tables,
   seven guard functions and triggers, the `milton_runtime` role and its grants, and the
   singleton `store_config` seed); a populated older database refuses it. Older revisions
   are unsupported.
-- Fresh installs apply every migration in `drizzle/` in order across 7 phases: Drizzle
-  `0000`–`0012`, native auth, owner files through `015` (`005` grants on tables `0013`
-  drops; `015` runs before `0013`), Drizzle `0013`–`0017`, owner file `016` (`016` grants
-  on `0015`'s `memo_changes` and on retired tables `0018` drops), Drizzle `0018` onward,
-  and owner files from `017` onward. After `0013`, `005-app-roles.sql` is never rerun;
+- Fresh installs apply every migration in `drizzle/` in order across 8 phases: Drizzle
+  `0000`–`0012`, native auth through `011`, owner files through `015` (`005` grants on
+  tables `0013` drops; `015` runs before `0013`), Drizzle `0013`–`0017`, owner file `016`
+  (`016` grants on `0015`'s `memo_changes` and on retired tables `0018` drops), Drizzle
+  `0018` onward, owner files from `017` onward, and native auth from `012` onward (`012`
+  grants to the voice login `018` creates). After `0013`, `005-app-roles.sql` is never rerun;
   after `0018`, `014-memos-roles.sql` and `016-memo-evidence-roles.sql` are never rerun
-  (use `017-memo-roles.sql`). `server/test/fresh-schema.ts` defines this 7-phase
+  (use `017-memo-roles.sql`). `server/test/fresh-schema.ts` defines this 8-phase
   bootstrap manifest in one place (verifying `server/drizzle/meta/_journal.json` matches
   every `server/drizzle/*.sql` file and filtering `server/migrations/` to `.sql` files)
   for both the single-session PGlite test (`server/test/deletion-inventory.test.ts`) and
@@ -236,6 +279,8 @@ updated_at)`). Neither runtime can update a memo's words (a replace deletes the 
   `ACCESS EXCLUSIVE` locks in runtime lock order (`users`, `store_config`, `memos`,
   `memo_changes`, then the five retired tables) under 5 s lock and 30 s statement limits;
   owner file `017-memo-roles.sql` restates the surviving memo table grants afterwards.
+- The voice release runs Drizzle `0019`, owner files `018` and `019`, then native
+  `012`, in the order in [migrations](deploy/migrations.md#the-voice-release).
 - The unread `deleted_identities` table (`0005`), the legacy mapping table
   `milton_app.legacy_mapping` (owner file `008`), the generated `payload_bytes` columns (`0006`), the daily allowance's
   `usage_daily` table and `daily_calls` key (`0008`) and the app session's stored native

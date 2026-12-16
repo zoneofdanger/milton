@@ -628,6 +628,56 @@ export const loopbackHttpStages: readonly IntegrationStage<ServerIntegrationCont
             "INSERT INTO memo_settings(user_id,keep_memos) VALUES($1,false)",
             [alder.userId],
           );
+          // No voice code writes yet (0019): one recording with every voice row
+          // and the marker in its words, so erasure must cascade through each
+          // composite foreign key.
+          const recording = randomUUID(),
+            person = randomUUID(),
+            speaker = randomUUID();
+          for (const [statement, params] of [
+            ["INSERT INTO voice_accounts(user_id) VALUES($1)", []],
+            [
+              "INSERT INTO voice_byok_keys(user_id,provider,key_version,wrapped_dek,ciphertext,nonce,last4) VALUES($1,'deepgram',1,'\\x01','\\x02',decode(repeat('00',12),'hex'),'wxyz')",
+              [],
+            ],
+            [
+              "INSERT INTO voice_usage_periods(user_id,period_key,billed_seconds) VALUES($1,'trial',60)",
+              [],
+            ],
+            [
+              "INSERT INTO voice_people(id,user_id,canonical_name) VALUES($2,$1,'Fictional Teammate')",
+              [person],
+            ],
+            [
+              "INSERT INTO voice_recordings(id,user_id,sync_seq,title,capture_mode,audio_retention,status,recorded_at) VALUES($2,$1,1,'Fictional standup','dual_track','keep','ready',now())",
+              [recording],
+            ],
+            [
+              "INSERT INTO voice_usage_reservations(recording_id,user_id,period_key,reserved_seconds) VALUES($2,$1,'trial',60)",
+              [recording],
+            ],
+            [
+              "INSERT INTO voice_stt_jobs(user_id,recording_id,track_role,provider,status) VALUES($1,$2,'system','gemini','completed')",
+              [recording],
+            ],
+            [
+              "INSERT INTO voice_speakers(id,user_id,recording_id,raw_label,role,person_id) VALUES($3,$1,$2,'A','remote',$4)",
+              [recording, speaker, person],
+            ],
+            [
+              "INSERT INTO voice_segments(user_id,recording_id,speaker_id,seq,start_ms,end_ms,text) VALUES($1,$2,$3,0,0,1000,$4)",
+              [recording, speaker, alder.marker],
+            ],
+            [
+              "INSERT INTO voice_chunks(user_id,recording_id,chunk_index,kind,start_ms,end_ms,content) VALUES($1,$2,0,'transcript',0,1000,$3)",
+              [recording, alder.marker],
+            ],
+            [
+              "INSERT INTO voice_summaries(user_id,recording_id,version,is_current,markdown) VALUES($1,$2,1,true,$3)",
+              [recording, alder.marker],
+            ],
+          ] as const)
+            await owner.query(statement, [alder.userId, ...params]);
           const authCookie = (s: Side) =>
             [...s.cookies]
               .filter(([k, v]) => k.startsWith("auth.meetmilton.com\t") && v)

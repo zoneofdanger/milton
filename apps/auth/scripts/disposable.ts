@@ -90,6 +90,11 @@ export async function disposable(
         ],
       );
       await setup.query(prerequisites);
+      // The voice login comes from the writing owner's file
+      // (server/migrations/018-voice-roles.sql); native 012 refuses without it.
+      await setup.query(
+        "CREATE ROLE milton_voice_runtime NOLOGIN NOINHERIT NOSUPERUSER NOCREATEDB NOCREATEROLE",
+      );
       const retainedPassword = randomBytes(32).toString("hex");
       await setup.query(
         `ALTER ROLE fictional_retained PASSWORD '${retainedPassword}'`,

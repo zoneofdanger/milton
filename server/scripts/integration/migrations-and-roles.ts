@@ -859,6 +859,56 @@ export const migrationsAndRolesStages: readonly IntegrationStage<ServerIntegrati
         assert(
           await checkProductRuntimeRole(postgresDatabase(url("mcp")), "mcp"),
         );
+        assert(
+          await checkProductRuntimeRole(
+            postgresDatabase(url("voice")),
+            "voice",
+          ),
+        );
+        assert.equal(
+          await checkProductRuntimeRole(postgresDatabase(url("voice")), "mcp"),
+          false,
+          "the voice login fails another service's audit",
+        );
+        // 018 and 019: voice reads no writing or app storage, MCP reads
+        // transcripts but no key or operational column, the app reaches voice
+        // only through milton_app.voice_purge, and no runtime sets the
+        // owner's voice_test_enabled switch.
+        assert.deepEqual(
+          (
+            await owner.query(
+              `SELECT
+                has_any_column_privilege('milton_voice_runtime','public.memos','SELECT') voice_memos,
+                has_table_privilege('milton_voice_runtime','milton_app.voice_purge','SELECT') voice_purge_row,
+                has_column_privilege('milton_voice_runtime','public.voice_accounts','voice_test_enabled','UPDATE') voice_test_switch,
+                has_column_privilege('milton_voice_runtime','public.users','test_account','UPDATE') voice_test_account,
+                has_any_column_privilege('milton_mcp_runtime','public.voice_byok_keys','SELECT') mcp_keys,
+                has_column_privilege('milton_mcp_runtime','public.voice_recordings','upload_sessions','SELECT') mcp_uploads,
+                has_column_privilege('milton_mcp_runtime','public.voice_segments','text','SELECT') mcp_segments,
+                has_any_column_privilege('milton_mcp_runtime','public.voice_recordings','UPDATE') mcp_writes,
+                has_any_column_privilege('milton_app_runtime','public.voice_recordings','SELECT') app_recordings,
+                has_column_privilege('milton_app_runtime','milton_app.voice_purge','storage_purged_at','UPDATE') app_purge,
+                has_function_privilege('milton_voice_runtime','milton_guard.binding_status(text,text,text,text[],text[])','EXECUTE') voice_binding,
+                has_function_privilege('milton_voice_runtime','milton_guard.begin_operation(text,text,text,text,text)','EXECUTE') voice_lifecycle,
+                (SELECT c.relowner::regrole::text FROM pg_class c WHERE c.oid='milton_app.voice_purge'::regclass) purge_owner`,
+            )
+          ).rows[0],
+          {
+            voice_memos: false,
+            voice_purge_row: false,
+            voice_test_switch: false,
+            voice_test_account: false,
+            mcp_keys: false,
+            mcp_uploads: false,
+            mcp_segments: true,
+            mcp_writes: false,
+            app_recordings: false,
+            app_purge: true,
+            voice_binding: true,
+            voice_lifecycle: false,
+            purge_owner: "milton_app_owner",
+          },
+        );
         // 0018 dropped the five retired tables and six retired columns.
         assert.deepEqual(
           (

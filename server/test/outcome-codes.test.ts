@@ -12,6 +12,13 @@ import { triggerRefusals } from "../src/store/database";
 import { localStore } from "./local-store";
 
 const src = new URL("../src/", import.meta.url).pathname;
+// Every source but the voice services' (src/voice/): they answer the Mac app
+// and account deletion over HTTP, never an AI, and their codes are in
+// docs/voice.md.
+const mcpSources = () =>
+  [...new Glob("**/*.{ts,tsx}").scanSync(src)].filter(
+    (file) => !file.startsWith("voice/"),
+  );
 
 // Every code an MCP error result or refusal can carry has its own next step in
 // the one table, from the closed set, as one short line, and is logged by name
@@ -26,7 +33,7 @@ test("every MCP error code has its own next step from the closed set and is logg
     "tool_error",
   ];
   const codes = new Set<string>([...triggerRefusals.keys(), ...named]);
-  for (const file of new Glob("**/*.{ts,tsx}").scanSync(src)) {
+  for (const file of mcpSources()) {
     const text = await Bun.file(src + file).text();
     const patterns = [
       /new StoreError\(\s*"([a-z_]+)"/g,
@@ -124,7 +131,7 @@ test("every StoreError code and every live trigger refusal is logged or mapped",
   const known = (code: string) =>
     loggedErrorCodes.has(code) || triggerRefusals.has(code);
   const codes = new Set<string>();
-  for (const file of new Glob("**/*.{ts,tsx}").scanSync(src)) {
+  for (const file of mcpSources()) {
     const text = await Bun.file(src + file).text();
     for (const pattern of [
       /new StoreError\(\s*"([a-z_]+)"/g,

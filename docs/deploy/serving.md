@@ -10,9 +10,10 @@ covers:
 
 Rewritten in place by the session running each release, never appended to; the
 release's record goes in [history](../history.md). How to release and roll back:
-[releases](releases.md). As of 2026-12-16 17:33Z (after the voice turn-order
-release of main `57811ce9`, #298: `milton-voice-turns-57811ce` and
-`milton-voice-worker-turns-57811ce` serve; unchanged since voice went live on
+[releases](releases.md). As of 2026-12-16 19:52Z (after the voice alerts
+release of main `e7f5db87`, #300: `milton-voice-alerts-e7f5db8` and
+`milton-voice-worker-alerts-e7f5db8` serve, and the voice alert definitions are
+applied; unchanged since voice went live on
 `143303d8`, #294 and #295, `milton-app-purge-143303d` and
 `milton-admit-00041-dj9` carry the purge settings, and `store_config.voice_enabled` is
 true; MCP unchanged on `milton-mcp-voice-143303d`, auth on `milton-auth-pg19-20261215`).
@@ -213,22 +214,27 @@ true; MCP unchanged on `milton-mcp-voice-143303d`, auth on `milton-auth-pg19-202
   `sha256:35ffb003f6a5918ced32bffd039fad9ff9315e108aa98b84c243d601efe2afbd` (#121), with no
   schema step. Below that, `milton-auth-00021-2gc` and image
   `sha256:d394050c2687a6872655b6075d1e3de9f4c2defe4a05353721dd0ea31ec0a832` (#102).
-- **Voice API and worker:** `milton-voice-turns-57811ce` (`voice.meetmilton.com`, as
+- **Voice API and worker:** `milton-voice-alerts-e7f5db8` (`voice.meetmilton.com`, as
   `milton-voice@`, `node server/dist/voice-api.js`, 512 MiB, concurrency 40, 60 s, 0 to 3
-  instances) and `milton-voice-worker-turns-57811ce` (private, as
+  instances) and `milton-voice-worker-alerts-e7f5db8` (private, as
   `milton-voice-worker@`, `node server/dist/voice-worker.js`, 4 GiB, 2 CPU, concurrency
-  1, 900 s, 0 to 3 instances), both since 2026-12-16 17:23Z on image
-  `sha256:3cb4a7604b626f7e111b177294005d2d70145955e4e4f45e29a6696ce956aa2c` (main at
-  `57811ce9`, #298, tagged `runtime:server-turns-57811ce`; amd64 `sha256:27d4653c…`:
-  transcripts are split into turns). Only these two services run it; app, MCP,
+  1, 900 s, 0 to 3 instances), both since 2026-12-16 19:40Z on image
+  `sha256:e1c5abad63cf150e2c80af636a4f079a3aa33f32388f8120c843d8912b238bc2` (main at
+  `e7f5db87`, #300, tagged `runtime:server-alerts-e7f5db8`; amd64 `sha256:f62cb17f…`:
+  the worker prints `voice_stage_failed` when a stage ends failed for good, and a reap
+  pass with a failed step answers 503). Only these two services run it; app, MCP,
   admission and the jobs stay on the `143303d8` image, whose code differs in nothing
   they run. The public address has answered since 13:30Z
   ([cloud](cloud.md#voice-services)). `VOICE_KMS_KEY` is unset, so own-provider keys
-  answer 503 `byok_unavailable`. **Rollback:** `milton-voice-voice-143303d` and
-  `milton-voice-worker-voice-143303d` (the `143303d8` image), with no schema step; new
-  transcripts then come back as one block per speaker run, and stored ones are
-  unchanged either way. Never delete the worker while `voice_enabled` is true:
-  deletion's purge calls it.
+  answer 503 `byok_unavailable`. **Rollback:** `milton-voice-turns-57811ce` and
+  `milton-voice-worker-turns-57811ce` (image
+  `sha256:3cb4a7604b626f7e111b177294005d2d70145955e4e4f45e29a6696ce956aa2c`, main at
+  `57811ce9`, #298), with no schema step; the worker then prints no
+  `voice_stage_failed` line, so the stage-failed alert cannot fire, and a reap pass
+  that fails inside answers 200 again. Below that, `milton-voice-voice-143303d` and
+  `milton-voice-worker-voice-143303d` (the `143303d8` image): new transcripts come back
+  as one block per speaker run. Stored transcripts are unchanged either way. Never
+  delete the worker while `voice_enabled` is true: deletion's purge calls it.
 - **Site:** Vercel production deployment of main (latest site changes: `6fb77268`
   replaced `SETUP_PROMPT` and removed `AGENTS_PROMPT`, added `/agents.md` step 5 for the
   standing line on second/read-only AIs, hid the homepage slip's onboarding row, and
@@ -397,9 +403,9 @@ true; MCP unchanged on `milton-mcp-voice-143303d`, auth on `milton-auth-pg19-202
   alternating turns with punctuation kept. Its 300 ms and 2 s thresholds are chosen,
   not measured: cross-talk, a long monologue and a single-track recording have not
   been seen in production.
-- Alerts for the voice services: defined in the repo (page policies `milton-voice` and
-  `milton-voice-worker`, uptime check `milton-voice-health`, the shared metrics and the
-  release gate), not yet applied; applying them needs Peter's go and a review
-  ([alerts](alerts.md)). Until then no live policy, uptime check or release-gate filter
-  names either service. The worker's `voice_stage_failed` line is not released until the
-  worker is next released.
+- Alerts for the voice services ([alerts](alerts.md)), applied 2026-12-16 19:39Z: the
+  only voice alert so far is the missed-reap condition's false one at apply. No stage
+  has failed in production, so Cloud Logging reading the worker's `voice_stage_failed`
+  line into the `milton-voice-stage-failed` metric is not seen, and neither is a reap
+  pass answering 503. The thresholds are chosen or copied from the other services, not
+  backtested.

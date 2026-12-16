@@ -23,6 +23,46 @@ Earlier records are in git history: the last runbook holding them is at commit 4
 (`git show 492b96a:server/deploy/README.md`), and the runbook's later versions are in
 `git log -p server/deploy/README.md` until 2026-11-10, when this file began.
 
+## 2026-12-16: Voice alerts applied, worker failure line released (`milton-voice-alerts-e7f5db8`, `milton-voice-worker-alerts-e7f5db8`, PR #300)
+
+- **#300 (`e7f5db87`), with Peter's "Go" in T3 Code on 2026-12-16 PST to merge, apply
+  the alerts and release the voice worker and API.** The definitions add page policies
+  `milton-voice` and `milton-voice-worker`, uptime check `milton-voice-health`, log
+  metrics `milton-voice-reap-passes` and `milton-voice-stage-failed`, and both voice
+  services to the shared metrics, milton-instance-start, milton-uptime and the release
+  gate ([alerts](deploy/alerts.md)). The worker now prints `voice_stage_failed` when a
+  stage ends failed for good, and a reap pass with a failed step answers 503. An
+  independent read-only review (Gemini 4 Carbon) asked for changes, all made in
+  `532def39` and not reviewed again. No schema step, no secret change; app, MCP,
+  admission, the jobs, auth and the site were not released.
+- **Alerts:** `bun server/scripts/monitoring.ts --apply` at 19:39:06Z from a clean
+  export of `e7f5db87`, exit 0: 5 created, 5 updated, 13 unchanged, 0 deleted, every
+  call accepted. A second plan showed no change. Before it: 0 open alerts and 0
+  `ERROR`+ logs or 5xx on either voice service in 2 hours.
+- **Image:** `sha256:e1c5abad63cf150e2c80af636a4f079a3aa33f32388f8120c843d8912b238bc2`
+  (tagged `runtime:server-alerts-e7f5db8`; amd64 `sha256:f62cb17f…`; Node v26.14.0, runs
+  as `node`), built from the same export. CI on #300 passed (4 of 4); on the branch,
+  whose tree equals the merge's, `check-types` exit 0, `bun test` 391 pass and 0 fail,
+  `format:check` and `agent-docs check` exit 0.
+- **Deploy:** worker at 19:40:16Z (403 without a token), then the API at 19:40:30Z, each
+  with `gcloud run deploy --image … --revision-suffix`, which kept the service account,
+  command, limits, ingress, secret mounts and invokers (read back after). `/health`
+  200, `/v1/sync` 401 with no key. No call was run through it: the change is in failure
+  paths only.
+- **Gate** at `19:51:30Z`: one row. `milton-voice-worker`'s missed-reap condition
+  opened an alert at 19:44:08Z and closed it at 19:44:34Z, a false page from creating
+  the condition with a new metric ([alerts](deploy/alerts.md)); one email to
+  `milton-ops-email` is expected, not confirmed. Reap
+  passes answered 200 at 19:40Z (old revision), 19:45Z and 19:50Z. Otherwise 0 alerts
+  open or opened, 0 `ERROR`+ logs or 5xx on any service since 19:40Z, 0 requests on the
+  two older voice revisions after 19:41Z; rechecked at 19:52Z, nothing open.
+- **Rollback:** route both services back to `milton-voice-turns-57811ce` and
+  `milton-voice-worker-turns-57811ce`. The alerts stay; the stage-failed alert then
+  cannot fire.
+- **Not observed:** a stage failing in production (the `voice_stage_failed` line
+  reaching its metric and paging), a reap pass answering 503, and any threshold against
+  real traffic.
+
 ## 2026-12-16: Voice transcripts split into turns (`milton-voice-turns-57811ce`, `milton-voice-worker-turns-57811ce`, PR #298)
 
 - **#298 (`57811ce9`), voice worker and API only, with Peter's "go" in T3 Code on

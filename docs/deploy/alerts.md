@@ -80,8 +80,8 @@ route and refuses unauthenticated probes, and a failing admission is a failing s
 which auth answers with 503 and milton-auth's 5xx condition pages (its documentation
 points at milton-admit). No new condition, so no added cost.
 
-The voice definitions were written on 2026-12-16 and are not yet applied: applying them
-needs Peter's go and a review. `milton-voice` and `milton-voice-worker` are in
+The voice definitions were applied on 2026-12-16 19:39Z, with Peter's go and after an
+independent review (#300). `milton-voice` and `milton-voice-worker` are in
 `milton-errors`, `milton-startup-failures`, milton-instance-start and the release gate's
 5xx, ERROR, startup and 429 conditions, and each has its own page policy; the API also has
 an uptime check, `voice.meetmilton.com/health`. The worker has no uptime check (it is
@@ -91,8 +91,11 @@ status 200), checked on 2026-12-16 against 57 passes since 13:19Z. A reap pass i
 any step or item threw still finishes but answers 503, so a reap that keeps failing stops
 the 200s and pages after 30 minutes, while one transient failure is one 5xx; Scheduler does
 not retry a failed run, and a second pass would be harmless. The missed-reap condition
-cannot fire on apply: its series starts with the first pass after the metric is created,
-within 5 minutes, and it needs 30. Passes are summed by service, so a worker release's new
+fired once when it was first applied: created at 19:39Z with a new metric, it opened an
+alert at 19:44:08Z and closed it 26 seconds later, with passes answering 200 throughout.
+The likely cause, not confirmed: the time before a new metric's first point counts as no
+data, which this condition treats as no passes. Expect one such page whenever the metric is created again or
+renamed, and none from an edit that keeps the metric. Passes are summed by service, so a worker release's new
 revision label does not break the series. The uptime probes reach the API about every 100 seconds, so it seldom sits
 at zero instances; under request-based billing an idle instance costs nothing.
 
@@ -150,7 +153,7 @@ only after an old failure has left its window, or it emails a stale failure.
 wanted; none is applied.
 
 Cost: free until no sooner than 2027-09-01, then $0.35 per non-uptime condition per month
-(29 applied, about $10.15; 37 once the voice policies are applied, about $12.95) plus $0.50
-per million points. Uptime checks run about 78k times a month (about 104k with the voice
-check) against a free million. Stripe's webhook-failure emails and Neon's compute alerts
+(37 applied, about $12.95; 29, about $10.15, before the voice policies) plus $0.50
+per million points. Uptime checks run about 104k times a month (about 78k before the
+voice check) against a free million. Stripe's webhook-failure emails and Neon's compute alerts
 are Dashboard settings, not these policies.

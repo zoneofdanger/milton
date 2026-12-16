@@ -355,10 +355,9 @@ Live since 2026-12-16 ([voice](../voice.md); what serves now is in
   admission revision loses its purge settings ([voice](../voice.md#deletion)). Set the
   purge settings before the switch on any new environment, in that order.
 - **Alerts:** page policies `milton-voice` and `milton-voice-worker`, uptime check
-  `milton-voice-health` and the voice services in the shared metrics and release gate are
-  defined in the repo but not yet applied; applying them needs Peter's go and a review
-  ([alerts](alerts.md)). The worker's `voice_stage_failed` line is not released until the
-  worker is next released.
+  `milton-voice-health` and the voice services in the shared metrics and release gate,
+  applied on 2026-12-16 ([alerts](alerts.md)). The worker has printed its
+  `voice_stage_failed` line since `milton-voice-worker-alerts-e7f5db8`.
 
 ## Secrets
 

@@ -147,9 +147,9 @@ above its login's 30 s statement timeout (its pool sets the same 30 s).
   recording (429 `summarize_limit`), counted (`resummarize_requests`) apart from the
   summary's automatic tries, so an outage never uses up the person's.
 - `GET` and `PATCH /v1/settings`: the account (`account_id`, the Milton user id, `m_`
-  and a UUID, the same whichever credential is used) and whether this credential may change recordings
-  (`can_write`), then default retention, whether AIs may read transcripts,
-  the quota, and an own speech-to-text provider, which v0 refuses (422
+  and a UUID, the same whichever credential is used) and whether this credential may
+  change recordings (`can_write`), then default retention, whether AIs may read
+  transcripts, the quota, and an own speech-to-text provider, which v0 refuses (422
   `byok_provider_unsupported`): transcription always runs on Gemini.
 - `GET /v1/byok-keys` lists stored provider keys by provider, version, last 4
   characters and date; `PUT /v1/byok-keys/{provider}` seals a new version with Cloud

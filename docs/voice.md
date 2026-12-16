@@ -70,7 +70,9 @@ client. Both services serve in production; which revisions serve is in
 - `milton_voice_runtime` is the login of the voice API and voice worker, created by
   owner file `018-voice-roles.sql`; its exact grants and the MCP's read-only,
   column-scoped ones are in [database](database.md#runtime-roles). It reads no memo
-  and no app storage, and may run only the two native status checks (native `012`).
+  and no app storage, and may run only the two native status checks (native `012`);
+  it calls only `binding_status`, and the `connection_key_status` grant is unused and
+  due for removal.
 - MCP may read transcripts, people, speakers, summaries and chunks, and whether the
   account lets AIs read them; never a stored key, usage, a job or an operational column.
 - The app reads only `voice_accounts.user_id` (which accounts touched voice, so deletion
@@ -81,17 +83,23 @@ client. Both services serve in production; which revisions serve is in
 
 ## The voice API
 
-`server/dist/voice-api.js` (`createVoiceApi`, `api.ts`) serves the Mac app and any other
-client of the person's, on its own origin (`VOICE_ORIGIN`) with a 60 s request timeout,
-above its login's 30 s statement timeout (its pool sets the same 30 s).
+`server/dist/voice-api.js` (`createVoiceApi`, `api.ts`) serves only the Mac app, on its
+own origin (`VOICE_ORIGIN`) with a 60 s request timeout, above its login's 30 s
+statement timeout (its pool sets the same 30 s).
 
 - Every request body other than a GET's is read up to 64 KiB before authentication or
   any route: larger is 413 `request_too_large`, a body the client broke off is 400.
-- It accepts what MCP accepts, checked the same way: a sign-in token for MCP's resource
-  (`MCP_RESOURCE`) whose native binding is read live, or a connection key (`mk_…`,
-  with the same lookup limits). `milton:read` (a `read` key) reads; changing anything
-  needs `milton:write` (a `read_write` key), or it answers 403 `insufficient_scope`.
-  Errors are JSON: `{error, message, …}`.
+- It accepts only a Milton Voice token: a native access token whose audience is the
+  voice resource (`VOICE_ORIGIN`, `https://voice.meetmilton.com`) and whose every scope
+  is `offline_access` or `milton:voice`, its native binding read live for that resource
+  as MCP reads its own, so disconnecting Milton Voice or a security change ends it at
+  once. Auth issues one only to an app on the person's computer, after its own consent
+  screen ([accounts](accounts.md#the-auth-service)). No AI's credential gets in: an MCP
+  token, whatever its scope, and a connection key (`mk_…`) both answer 401
+  `invalid_token`, as a missing or expired token does, with
+  `WWW-Authenticate: Bearer error="invalid_token", scope="milton:voice"`. A voice
+  token without `milton:voice` answers 403 `insufficient_scope`. Every route needs the
+  same token; there is no read-only access. Errors are JSON: `{error, message, …}`.
 - `POST /v1/recordings` takes the Mac app's recording id, capture mode, recording time,
   optional title, space and retention, and each track's size (and
   optional CRC32C), each at most about 484 MB (1.05 times 4 hours of 16 kHz 16-bit
@@ -143,10 +151,9 @@ above its login's 30 s statement timeout (its pool sets the same 30 s).
   speakers, segments and summaries are read 10 recordings at a time
   (`SYNC_CONTENT_BATCH`), three queries a batch, and rendering stops at the byte
   budget. A summarize stage moving a recording to `summarizing` takes a new `sync_seq` on purpose: the Mac app
-  shows the status and files `summarizing` under processing. Read-only connections
-  (`milton:read`, `read` keys) receive 403 `transcripts_off` on `/v1/sync` and
-  `/v1/recordings/{id}` when `mcp_transcripts_enabled` is false; write connections (such
-  as the Mac app) keep syncing.
+  shows the status and files `summarizing` under processing. Whether AIs may read
+  transcripts (`mcp_transcripts_enabled`) does not touch the API: AIs reach transcripts
+  only through MCP's tools, which enforce it, and the Mac app keeps syncing.
 - `GET /v1/recordings/{id}` gives the speakers, current summary and segments, leaving
   out mic echoes of the system track (`bleed_suppressed`, which the Mac app hides; the
   field stays, always false). The 4-hour cap bounds the rest.
@@ -156,9 +163,8 @@ above its login's 30 s statement timeout (its pool sets the same 30 s).
   recording (429 `summarize_limit`), counted (`resummarize_requests`) apart from the
   summary's automatic tries, so an outage never uses up the person's.
 - `GET` and `PATCH /v1/settings`: the account (`account_id`, the Milton user id, `m_`
-  and a UUID, the same whichever credential is used) and whether this credential may
-  change recordings (`can_write`), then default retention, whether AIs may read
-  transcripts and the quota. Transcription always runs on Gemini: there is no own
+  and a UUID), then default retention, whether AIs may read transcripts and the
+  quota. Transcription always runs on Gemini: there is no own
   provider key, setting or route.
 
 ## The worker
@@ -352,7 +358,8 @@ spend without bound.
   Cloud Storage, Cloud Tasks and the models (`voice-fixtures.ts`, FLAC made with
   `encodeFlacVerbatim`): upload to summary, sync and its tombstone, a rename that
   reindexes, a corrupt FLAC and a file too large for its header's duration refused
-  (422) with its upload kept, `quota_paused`, read keys refused writes, two accounts kept apart, each secret opening
+  (422) with its upload kept, `quota_paused`, connection keys, MCP tokens and voice tokens holding an AI's scope
+  refused (401), the AI switch leaving the app's reads alone, two accounts kept apart, each secret opening
   only its own routes, the pre-erase fence and its operation check, bodies bounded before
   sign-in, create's refusals (no allowance, too many waiting, a changed retry), Gemini
   seconds counted per call and a deletion stopping the next, a mismatched track failing
@@ -378,9 +385,11 @@ spend without bound.
   escaped line separators, the framing, the switch, the trial gate, usage rows (none for
   a bad cursor or an unknown recording), and `get_report` unchanged.
 - Two PostgreSQL 18 stages in the server rehearsal ([checks](checks.md#ci)), on the real
-  logins: `voice-api-real-roles` (native tokens and connection keys at the voice API,
-  read connections refused writes, upload to summary on `milton_voice_runtime`, the
-  transcript tools on `milton_mcp_runtime`, a second account seeing nothing, composite
+  logins: `voice-api-real-roles` (a Mac-shaped voice sign-in through native, upload to
+  summary with its token on `milton_voice_runtime`, MCP tokens and connection keys
+  refused at the voice API and the voice token refused at MCP, the transcript tools on
+  `milton_mcp_runtime`, a second account with its own voice sign-in seeing nothing,
+  disconnecting Milton Voice on Connected AIs ending its token, composite
   keys refusing cross-account rows even for the owner, and each login refused what its
   grants leave out) and `voice-deletion-purge` (a deletion stopped by a purge outage
   erases nothing; then pre-erase, a stage leased before it refused its publish, the erase,

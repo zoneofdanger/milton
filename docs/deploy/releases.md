@@ -123,6 +123,33 @@ a server release that changes voice code moves the worker, then the API, to the 
 image with their own secret mounts, and app, admission and `milton-finish` keep their
 purge settings on every release ([serving](serving.md#the-floor)).
 
+**Milton Voice's own sign-in.** The voice API takes only a Milton Voice token, for its
+own resource, which auth issues only to an app on the person's computer
+([voice](../voice.md#the-voice-api), [accounts](../accounts.md#the-auth-service)). The
+release that made it so has no schema change and goes in this order:
+
+1. **The server image**: `milton-voice` (worker unchanged in behavior, moved with it as
+   above), then the app, whose Connected AIs names Milton Voice. This closes the hole: no
+   AI's token or connection key reaches the voice API from then on. Until steps 2 and 3
+   nothing can sign in to it, because the old Mac build asks for MCP's resource, now
+   refused with 401; that build was never released, so no person loses anything. Check
+   `milton-voice`'s `VOICE_ORIGIN` is `https://voice.meetmilton.com`, the audience auth
+   issues; its `MCP_RESOURCE` is no longer read.
+2. **The auth image** (service and both jobs, [below](#auth-image-the-service-and-both-jobs)):
+   adds the voice resource, its loopback-only rule and its consent screen. Additive for
+   AIs: discovery still lists the same six scopes, and MCP grants are unchanged.
+3. **The Mac app build** that asks for the voice resource, checked by signing in as the
+   fictional `voice-test@milton-test.invalid` and syncing one synthetic recording
+   ([verify](#verify)).
+
+Rolling the server back reopens the hole (the old image accepts MCP tokens and keys
+again) and refuses voice tokens, whose audience it does not know, so the Mac app signs
+out. Rolling auth back after Mac sign-ins leaves their voice tokens to expire within the
+hour and their refreshes refused, so the Mac app signs out; the voice resource row it
+seeded stays and is harmless. AI clients registered while the new auth served hold
+`milton:voice` in their stored scope, so under the old auth an authorize of theirs that
+names no scope may be refused (not observed).
+
 **Never apply `app.service.json` or `mcp.service.json` with `services replace`.** They are
 not kept current: they still pin the pre-cutover release (app `milton-app-edit-00223ec` and
 MCP `milton-mcp-edit-00223ec`, image index `sha256:2682542b…`, env 3, key 1), so replacing
@@ -195,7 +222,10 @@ in production without it.
    `/forgot-password` 200, `/reset-password` 200 only with a `token` query (since #213 a
    request with no token gets the try-again page with 400), and one manual
    `milton-auth-maint` execution on the new image succeeded
-   ([above](#auth-image-the-service-and-both-jobs)).
+   ([above](#auth-image-the-service-and-both-jobs)). After a voice release:
+   `https://voice.meetmilton.com/health` 200, and `/v1/sync` 401 with no credential and
+   with a connection key; once the Mac app asks for the voice resource, a Mac sign-in as
+   `voice-test@milton-test.invalid` uploads one synthetic recording and syncs it back.
 5. **Release gate.** Note the UTC time traffic moved, wait 10 minutes (the gate's 5-minute
    windows plus metric and log ingestion delay) and, after an auth release, until the manual
    maintenance run has succeeded, then run one query:

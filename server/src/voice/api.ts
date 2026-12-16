@@ -1,9 +1,9 @@
-// milton-voice: the API the Mac app (and any client of the person's) uses to
-// upload recordings and read and change transcripts (docs/voice.md). It
-// accepts what MCP accepts, checked the same way: a sign-in token for MCP's
-// resource, its native binding read live in the account statement, or a
-// connection key. milton:read (a read key) reads; milton:write (a read_write
-// key) also changes.
+// milton-voice: the API the Mac app uses to upload recordings and read and
+// change transcripts (docs/voice.md). It accepts only a Milton Voice token:
+// one for its own resource holding milton:voice, which auth issues only to an
+// app on the person's computer after its own consent screen, its native
+// binding read live in the account statement as MCP reads its own. No AI's
+// token or connection key reaches it.
 import { Hono, type Context } from "hono";
 import { hostHeaderValidationResponse } from "@modelcontextprotocol/server";
 import { z } from "zod";
@@ -18,23 +18,14 @@ import {
   TRACK_ROLES,
   type TrackRole,
 } from "@milton/voice/types";
-import {
-  connectionKeyAccount,
-  lookupIdentityAccount,
-  parseConnectionKey,
-  StoreError,
-} from "../store";
+import { lookupIdentityAccount, StoreError } from "../store";
 import {
   AuthError,
   createAccessTokenVerifier,
+  voiceScopes,
   type AccessTokenVerifier,
 } from "../token";
 import { bindingStatus, checkBinding, unavailable } from "../auth-authority";
-import {
-  KeyAttemptsLimited,
-  keyAttemptSource,
-  keyLookupGate,
-} from "../handler";
 import { bodyJson, boundRequest, loggedFront, rebuildRequest } from "../http";
 import { database } from "../store";
 import { logUnexpected } from "../error-log";
@@ -135,43 +126,30 @@ const refusal = (code: string, message: string, status: number) =>
   new StoreError(code, message, status);
 const invalidInput = (message = "The request is malformed.") =>
   refusal("invalid_input", message, 400);
-const invalidKey = () =>
-  new AuthError("invalid_token", "Sign in to Milton again.", 401);
 
-type Access = { userId: string; write: boolean };
+type Access = { userId: string };
+
+/** The voice API's token check: signed by auth for this resource, every
+ * scope a voice one. */
+export function voiceTokenVerifier(
+  config: Pick<VoiceApiConfig, "issuer" | "resource">,
+  fetchKeys?: Parameters<typeof createAccessTokenVerifier>[1],
+) {
+  return createAccessTokenVerifier(
+    { issuer: config.issuer, resource: config.resource, scopes: voiceScopes },
+    fetchKeys,
+  );
+}
 
 export function createVoiceApi(config: VoiceApiConfig, deps: VoiceApiDeps) {
-  const verify = deps.verify ?? createAccessTokenVerifier(config);
-  const keyLookup = keyLookupGate();
+  const verify = deps.verify ?? voiceTokenVerifier(config);
 
-  /** Who is calling, refusing unless they may `need`. */
-  async function authenticate(
-    request: Request,
-    need: "read" | "write",
-  ): Promise<Access> {
-    const authorization = request.headers.get("Authorization");
-    const forbidden = () =>
-      new AuthError(
-        "insufficient_scope",
-        need === "write"
-          ? "This connection can only read. Connect with Read and write to change recordings."
-          : "This connection can't read Milton.",
-        403,
-      );
-    if (authorization !== null && /^Bearer mk_/i.test(authorization)) {
-      const parsed = parseConnectionKey(authorization.slice(7));
-      if (!parsed) throw invalidKey();
-      const key = await keyLookup(keyAttemptSource(request), async () => {
-        const found = await connectionKeyAccount(config, parsed);
-        return found.ok ? { ok: true as const, value: found } : found;
-      });
-      if (!key) throw invalidKey();
-      const write = key.scope === "read_write";
-      if (need === "write" && !write) throw forbidden();
-      return { userId: key.auth.userId, write };
-    }
-    const identity = await verify(authorization);
-    const scopes = identity.scope.split(" ");
+  /** Whose account is calling. Only a voice token for this resource whose
+   * every scope is a voice one passes the verifier (401 otherwise, a
+   * connection key included); it must hold milton:voice, and its approval
+   * must be live, so a disconnect or a security change ends it at once. */
+  async function authenticate(request: Request): Promise<Access> {
+    const identity = await verify(request.headers.get("Authorization"));
     const auth = await lookupIdentityAccount(
       config,
       { provider: identity.issuer, subject: identity.subject },
@@ -179,14 +157,17 @@ export function createVoiceApi(config: VoiceApiConfig, deps: VoiceApiDeps) {
         value: bindingStatus(config, identity),
         admit(status) {
           checkBinding(status, identity);
-          if (!scopes.includes("milton:read")) throw forbidden();
-          if (need === "write" && !scopes.includes("milton:write"))
-            throw forbidden();
+          if (!identity.scope.split(" ").includes("milton:voice"))
+            throw new AuthError(
+              "insufficient_scope",
+              "Sign in to Milton Voice again.",
+              403,
+            );
         },
         outage: unavailable,
       },
     );
-    return { userId: auth.userId, write: scopes.includes("milton:write") };
+    return { userId: auth.userId };
   }
 
   /** A route's JSON body. The front below already read it, bounded to
@@ -199,12 +180,9 @@ export function createVoiceApi(config: VoiceApiConfig, deps: VoiceApiDeps) {
 
   const app = new Hono();
   const route =
-    (
-      need: "read" | "write",
-      work: (c: Context, access: Access) => Promise<Response>,
-    ) =>
+    (work: (c: Context, access: Access) => Promise<Response>) =>
     async (c: Context) =>
-      work(c, await authenticate(c.req.raw, need));
+      work(c, await authenticate(c.req.raw));
   const recordingId = (c: Context) => {
     const id = c.req.param("id") ?? "";
     if (!RECORDING_ID.test(id))
@@ -218,13 +196,11 @@ export function createVoiceApi(config: VoiceApiConfig, deps: VoiceApiDeps) {
     if (error instanceof AuthError || error instanceof StoreError) {
       const headers: Record<string, string> = {};
       if (error.status === 401)
-        headers["WWW-Authenticate"] = `Bearer error="invalid_token"`;
+        headers["WWW-Authenticate"] =
+          `Bearer error="invalid_token", scope="milton:voice"`;
       if (error.code === "insufficient_scope")
         headers["WWW-Authenticate"] =
-          `Bearer error="insufficient_scope", scope="milton:read milton:write"`;
-      if (error instanceof KeyAttemptsLimited)
-        headers["Retry-After"] = String(error.retryAfter);
-      if (error.code === "server_busy") headers["Retry-After"] = "1";
+          `Bearer error="insufficient_scope", scope="milton:voice"`;
       return reply(
         {
           error: error.code,
@@ -249,7 +225,7 @@ export function createVoiceApi(config: VoiceApiConfig, deps: VoiceApiDeps) {
 
   app.post(
     "/v1/recordings",
-    route("write", async (c, access) => {
+    route(async (c, access) => {
       const input = await body(c.req.raw, createInput);
       const store = storeFor(access);
       const declared: UploadSession[] = input.tracks.map((t) => ({
@@ -344,7 +320,7 @@ export function createVoiceApi(config: VoiceApiConfig, deps: VoiceApiDeps) {
 
   app.post(
     "/v1/recordings/:id/finalize",
-    route("write", async (c, access) => {
+    route(async (c, access) => {
       const id = recordingId(c);
       const store = storeFor(access);
       // Live, on an open account, before any storage call.
@@ -484,7 +460,7 @@ export function createVoiceApi(config: VoiceApiConfig, deps: VoiceApiDeps) {
 
   app.post(
     "/v1/recordings/:id/cancel",
-    route("write", async (c, access) => {
+    route(async (c, access) => {
       const id = recordingId(c);
       const removed = await storeFor(access).remove(id, { uploading: true });
       if (removed) await clearStorage(access, removed);
@@ -494,7 +470,7 @@ export function createVoiceApi(config: VoiceApiConfig, deps: VoiceApiDeps) {
 
   app.delete(
     "/v1/recordings/:id",
-    route("write", async (c, access) => {
+    route(async (c, access) => {
       const id = recordingId(c);
       const removed = await storeFor(access).remove(id);
       if (removed) await clearStorage(access, removed);
@@ -504,35 +480,27 @@ export function createVoiceApi(config: VoiceApiConfig, deps: VoiceApiDeps) {
 
   app.get(
     "/v1/sync",
-    route("read", async (c, access) => {
+    route(async (c, access) => {
       const after = c.req.query("after_seq") ?? "0";
       const limit = c.req.query("limit") ?? "20";
       if (!/^\d{1,15}$/.test(after) || !/^\d{1,2}$/.test(limit))
         throw invalidInput();
       const n = Number(limit);
       if (n < 1 || n > 50) throw invalidInput("limit is 1 to 50.");
-      return reply(
-        await storeFor(access).sync(Number(after), n, {
-          readOnly: !access.write,
-        }),
-      );
+      return reply(await storeFor(access).sync(Number(after), n));
     }),
   );
 
   app.get(
     "/v1/recordings/:id",
-    route("read", async (c, access) =>
-      reply(
-        await storeFor(access).detail(recordingId(c), {
-          readOnly: !access.write,
-        }),
-      ),
+    route(async (c, access) =>
+      reply(await storeFor(access).detail(recordingId(c))),
     ),
   );
 
   app.patch(
     "/v1/recordings/:id/speakers/:speakerId",
-    route("write", async (c, access) => {
+    route(async (c, access) => {
       const id = recordingId(c);
       const speakerId = c.req.param("speakerId") ?? "";
       if (!RECORDING_ID.test(speakerId))
@@ -545,7 +513,7 @@ export function createVoiceApi(config: VoiceApiConfig, deps: VoiceApiDeps) {
   // The person's Retry of a failed or paused recording.
   app.post(
     "/v1/recordings/:id/retry",
-    route("write", async (c, access) => {
+    route(async (c, access) => {
       const id = recordingId(c);
       const result = await storeFor(access).retry(id);
       if (result.queued)
@@ -556,7 +524,7 @@ export function createVoiceApi(config: VoiceApiConfig, deps: VoiceApiDeps) {
 
   app.post(
     "/v1/recordings/:id/resummarize",
-    route("write", async (c, access) => {
+    route(async (c, access) => {
       const id = recordingId(c);
       const { stage_version } = await storeFor(access).resummarize(id);
       await enqueue(access, "summarize", id, stage_version);
@@ -564,20 +532,19 @@ export function createVoiceApi(config: VoiceApiConfig, deps: VoiceApiDeps) {
     }),
   );
 
-  /** Settings with who is asking: the account (the Mac app's owner of its
-   * local recordings, whichever credential signed in) and whether this
-   * credential may change recordings. */
+  /** Settings with whose account they are: the owner of the Mac app's
+   * local recordings. */
   const settingsReply = (access: Access, settings: object) =>
-    reply({ account_id: access.userId, can_write: access.write, ...settings });
+    reply({ account_id: access.userId, ...settings });
   app.get(
     "/v1/settings",
-    route("read", async (_c, access) =>
+    route(async (_c, access) =>
       settingsReply(access, await storeFor(access).settings()),
     ),
   );
   app.patch(
     "/v1/settings",
-    route("write", async (c, access) => {
+    route(async (c, access) => {
       const change = await body(c.req.raw, settingsInput);
       return settingsReply(
         access,

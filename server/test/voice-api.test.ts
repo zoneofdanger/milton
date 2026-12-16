@@ -30,6 +30,7 @@ import type { VoiceApiConfig } from "../src/voice/config";
 import { localStore } from "./local-store";
 import { appSchema } from "./auth-fixtures";
 import { issuer, origin, resource, tokenFixture } from "./mcp-fixtures";
+import { voiceScopes } from "../src/token";
 import {
   TranscriptionError,
   type TranscribedUtterance,
@@ -61,7 +62,10 @@ async function voiceFixture({
 }: { windowConcurrency?: number } = {}) {
   const local = await localStore();
   await appSchema(local.pg);
-  const fixture = await tokenFixture(local.pg);
+  // The voice API's own resource; its tokens carry only the voice scopes.
+  const fixture = await tokenFixture(local.pg, voiceResource, voiceScopes);
+  const voiceToken = (subject: string) =>
+    fixture.token(subject, "voice-app", "offline_access milton:voice");
   const gcs = fakeGcs();
   const tasks = fakeTasks();
   const provider = fakeProvider(words);
@@ -80,8 +84,8 @@ async function voiceFixture({
   const config: VoiceApiConfig = {
     storeDatabase: local.db,
     issuer,
-    resource,
-    origin: "https://voice.example",
+    resource: voiceResource,
+    origin: voiceResource,
     bucket: "fixture-voice-bucket",
     queue: "projects/fixture-project/locations/us-central1/queues/voice",
     workerUrl: "http://127.0.0.1:9",
@@ -114,7 +118,7 @@ async function voiceFixture({
       provider: issuer,
       subject,
     });
-    return { userId: auth.userId, token: await fixture.token(subject) };
+    return { userId: auth.userId, token: await voiceToken(subject) };
   };
   const call = async (
     token: string,
@@ -193,6 +197,8 @@ async function voiceFixture({
     config,
   };
 }
+
+const voiceResource = "https://voice.example";
 
 const mic = toneFlac(2000, [[100, 900]]);
 const system = toneFlac(2000, [[1000, 1800]]);
@@ -587,7 +593,7 @@ test("the person's Retry starts a failed recording again or rechecks a paused on
   }
 });
 
-test("a read key reads but cannot write, and one account never sees another's recordings", async () => {
+test("only a Milton Voice token gets in: no connection key, no AI's token, and the AI switch never stops the app; one account never sees another's recordings", async () => {
   const f = await voiceFixture();
   try {
     const a = await f.account("voice-tenant-a");
@@ -611,79 +617,71 @@ test("a read key reads but cannot write, and one account never sees another's re
         generation: "f:2",
       },
     );
-    const reader = await keys.create({
-      name: "Voice reader",
-      scope: "read",
-      expiry: 90,
-    });
-    const writer = await keys.create({
-      name: "Voice writer",
-      scope: "read_write",
-      expiry: null,
-    });
-    // Settings say whose account it is and whether this credential writes.
-    for (const [key, write] of [
-      [reader.key, false],
-      [writer.key, true],
-    ] as const)
-      expect((await f.call(key, "GET", "/v1/settings")).body).toMatchObject({
-        account_id: a.userId,
-        can_write: write,
+    const refused = [
+      (await keys.create({ name: "Reader", scope: "read", expiry: 90 })).key,
+      (await keys.create({ name: "Writer", scope: "read_write", expiry: null }))
+        .key,
+      // An AI's token for MCP, whatever it holds.
+      await f.fixture.token(
+        "voice-tenant-a",
+        "verified-client",
+        "offline_access milton:voice",
+        { aud: resource },
+      ),
+      // A voice token carrying an AI's scope.
+      await f.fixture.token(
+        "voice-tenant-a",
+        "voice-app",
+        "offline_access milton:voice milton:read",
+      ),
+      "mk_not-a-key",
+      "not-a-token",
+    ];
+    for (const credential of refused) {
+      expect(await f.call(credential, "GET", "/v1/sync")).toMatchObject({
+        status: 401,
+        body: { error: "invalid_token" },
       });
-    const readSync = await f.call(reader.key, "GET", "/v1/sync");
-    expect(readSync.status).toBe(200);
-    expect(readSync.body.items.map((i: any) => i.id)).toEqual([id]);
-    const refused = await f.call(reader.key, "DELETE", `/v1/recordings/${id}`);
-    expect(refused).toMatchObject({
-      status: 403,
-      body: { error: "insufficient_scope" },
-    });
-    const readToken = await f.fixture.token(
-      "voice-tenant-a",
-      "verified-client",
-      "openid milton:read",
-    );
+      expect(
+        (await f.call(credential, "DELETE", `/v1/recordings/${id}`)).status,
+      ).toBe(401);
+    }
+    expect(
+      await f.call(
+        await f.fixture.token("voice-tenant-a", "voice-app", "offline_access"),
+        "GET",
+        "/v1/sync",
+      ),
+    ).toMatchObject({ status: 403, body: { error: "insufficient_scope" } });
+
+    // Settings say whose account it is, and nothing about writing.
+    const settings = await f.call(a.token, "GET", "/v1/settings");
+    expect(settings.body).toMatchObject({ account_id: a.userId });
+    expect(settings.body).not.toHaveProperty("can_write");
     expect(
       (
-        await f.call(readToken, "PATCH", "/v1/settings", {
-          mcp_transcripts_enabled: false,
-        })
-      ).status,
-    ).toBe(403);
-    expect(
-      (
-        await f.call(writer.key, "PATCH", "/v1/settings", {
+        await f.call(a.token, "PATCH", "/v1/settings", {
           mcp_transcripts_enabled: false,
         })
       ).body.mcp_transcripts_enabled,
     ).toBe(false);
     // Own-provider keys are gone: their routes and settings fields.
-    expect((await f.call(writer.key, "GET", "/v1/byok-keys")).status).toBe(404);
+    expect((await f.call(a.token, "GET", "/v1/byok-keys")).status).toBe(404);
     expect(
       (
-        await f.call(writer.key, "PATCH", "/v1/settings", {
+        await f.call(a.token, "PATCH", "/v1/settings", {
           byok_stt_provider: "openai",
         })
       ).status,
     ).toBe(400);
-    // Turning AI access off blocks read-only tokens and keys on /v1/sync and
-    // /v1/recordings/:id too; write connections (the Mac app) keep reading.
-    expect(await f.call(readToken, "GET", "/v1/sync")).toMatchObject({
-      status: 403,
-      body: { error: "transcripts_off" },
-    });
-    expect(
-      await f.call(reader.key, "GET", `/v1/recordings/${id}`),
-    ).toMatchObject({
-      status: 403,
-      body: { error: "transcripts_off" },
-    });
-    expect((await f.call(writer.key, "GET", "/v1/sync")).status).toBe(200);
-    expect(
-      (await f.call(writer.key, "GET", `/v1/recordings/${id}`)).status,
-    ).toBe(200);
-    expect((await f.call("mk_not-a-key", "GET", "/v1/sync")).status).toBe(401);
-    expect((await f.call("not-a-token", "GET", "/v1/sync")).status).toBe(401);
+    // The switch is for AIs, which reach transcripts only through MCP; the
+    // person's own app keeps reading with it off.
+    const sync = await f.call(a.token, "GET", "/v1/sync");
+    expect(sync.status).toBe(200);
+    expect(sync.body.items.map((i: any) => i.id)).toEqual([id]);
+    expect((await f.call(a.token, "GET", `/v1/recordings/${id}`)).status).toBe(
+      200,
+    );
 
     // Tenant B: no sight of A's recording, and no way to touch it.
     expect((await f.call(b.token, "GET", "/v1/sync")).body.items).toEqual([]);

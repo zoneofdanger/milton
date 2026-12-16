@@ -346,9 +346,13 @@ Checked only by hand or not at all, because tests cannot reach the hardware or s
 - live capture on real devices: the process tap, the permission probe (that the tone is
   never heard) and its prompts, AirPods and Bluetooth route changes mid-call, the engine
   restart after a configuration change, the system tap rebuild after an output change
-  (only the decision to rebuild is tested), and drift on real clocks;
-- the sleep seal's timing on a real sleep with live devices, and resuming after real
-  sleep and network loss;
+  (only the decision to rebuild is tested), drift on real clocks, and the restart gaps the
+  packager keeps as silence (tested only with written anchors, never with a real device
+  restart);
+- the sleep seal's timing on a real sleep with live devices (whether 2 s to drain is ever
+  needed, or ever too little), and resuming after real sleep and network loss;
+- how long a first sync of hundreds of transcripts takes now: one disk barrier per page
+  is by construction, not measured;
 - the sign-in: the app has never signed in against the real auth service, only against
   an in-process fake. Not observed: that registration with `resources` links the client to
   the voice resource, that the authorize page accepts the loopback redirect with
@@ -360,6 +364,10 @@ Checked only by hand or not at all, because tests cannot reach the hardware or s
 - the app against the live voice API (`voice.meetmilton.com`, the `voiceAPIBaseURL`
   default) and its real Cloud Storage session URLs: a script has uploaded through them,
   the app has not. Its account check (`account_id` in `GET /v1/settings`) and Retry on
-  Milton's copy (`POST /v1/recordings/:id/retry`) are built to the agreed contract and
+  Milton's copy (`POST /v1/recordings/:id/retry`, including after finalize answered
+  `failed` and the `audio_gone` path to Upload again) are built to the agreed contract and
   tested only against fixtures;
+- the app target itself has no tests: how the menu shows sign-in, held recordings and
+  their messages is checked only by building it; the decisions behind them run in
+  `MiltonVoiceCore` and are tested there;
 - notarization, Developer ID signing and the app's look on screen.

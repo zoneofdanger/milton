@@ -40,7 +40,10 @@ async function appSession(ctx: ServerIntegrationContext) {
 }
 
 /** A new verified person, signed in to native and the app, with an account. */
-async function freshAccount(ctx: ServerIntegrationContext, email: string) {
+export async function freshAccount(
+  ctx: ServerIntegrationContext,
+  email: string,
+) {
   const { owner, native, config, request, authCookies, appCookies, mail } = ctx;
   await owner.query(
     'delete from milton_auth."rateLimit"; delete from milton_guard.rate_bucket',

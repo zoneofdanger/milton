@@ -114,6 +114,12 @@ closed ingress; no route or split may keep sending requests to the side being le
 
 Then [verify](#verify) and run the release gate.
 
+The transcript tools ([voice](../voice.md)) are such a change, and they read the voice
+tables: release them only once production has Drizzle `0019`, owner files `018` and `019`
+and native `012` ([migrations](migrations.md)). Without those tables every transcript call
+fails as `store_unavailable`. The image also carries `voice-api.js` and `voice-worker.js`,
+which no Cloud Run service runs yet, so releasing it changes nothing else for voice.
+
 **Never apply `app.service.json` or `mcp.service.json` with `services replace`.** They are
 not kept current: they still pin the pre-cutover release (app `milton-app-edit-00223ec` and
 MCP `milton-mcp-edit-00223ec`, image index `sha256:2682542b…`, env 3, key 1), so replacing

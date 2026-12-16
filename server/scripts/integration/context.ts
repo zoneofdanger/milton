@@ -127,6 +127,7 @@ export interface ServerIntegrationContext {
         public: boolean;
         app: boolean;
         mcp: boolean;
+        voice: boolean;
         auth: boolean;
       }
     | undefined
@@ -137,6 +138,7 @@ export interface ServerIntegrationContext {
     public: boolean;
     app: boolean;
     mcp: boolean;
+    voice: boolean;
     auth: boolean;
   };
   readonly nativeConfig: ReturnType<typeof fixtureConfig>;
@@ -519,12 +521,14 @@ export async function createServerIntegrationContext(): Promise<ServerIntegratio
           public: boolean;
           app: boolean;
           mcp: boolean;
+          voice: boolean;
           auth: boolean;
         }>(
           `SELECT p.prosecdef definer,p.proconfig config,
             EXISTS(SELECT 1 FROM aclexplode(p.proacl) a WHERE a.grantee=0) public,
             has_function_privilege('milton_app_runtime',p.oid,'EXECUTE') app,
             has_function_privilege('milton_mcp_runtime',p.oid,'EXECUTE') mcp,
+            has_function_privilege('milton_voice_runtime',p.oid,'EXECUTE') voice,
             has_function_privilege('milton_auth_runtime',p.oid,'EXECUTE') auth
             FROM pg_proc p WHERE p.oid=to_regprocedure($1)`,
           [keyStatus],
@@ -536,6 +540,7 @@ export async function createServerIntegrationContext(): Promise<ServerIntegratio
       public: false,
       app: true,
       mcp: true,
+      voice: true,
       auth: false,
     };
 

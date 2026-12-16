@@ -1,0 +1,621 @@
+// The voice API and worker end to end on a local store: upload, finalize,
+// transcribe, summarize, sync, rename, delete, provider keys, and who may do
+// what. Cloud Storage, Cloud Tasks, KMS and the models are stand-ins
+// (voice-fixtures.ts); fictional people and words only.
+import { sql } from "drizzle-orm";
+import { expect, test } from "bun:test";
+import {
+  connectionKeysForAccount,
+  lookupIdentityAccount,
+  resolveIdentityAccount,
+} from "../src/store";
+import { createVoiceApi, type VoiceApiDeps } from "../src/voice/api";
+import { createVoiceWorker } from "../src/voice/worker";
+import { WORKER_SECRET_HEADER } from "../src/voice/tasks";
+import type { VoiceApiConfig } from "../src/voice/config";
+import { localStore } from "./local-store";
+import { appSchema } from "./auth-fixtures";
+import { issuer, origin, resource, tokenFixture } from "./mcp-fixtures";
+import {
+  fakeGcs,
+  fakeKms,
+  fakeProvider,
+  fakeSummarizer,
+  fakeTasks,
+  toneFlac,
+  WORKER_SECRET,
+} from "./voice-fixtures";
+
+const words = {
+  mic: [{ startMs: 100, endMs: 900, text: "Fictional mic words about lunch." }],
+  system: [
+    {
+      startMs: 1000,
+      endMs: 1800,
+      text: "Remote fictional update about the Ridgeway budget.",
+    },
+  ],
+};
+
+async function voiceFixture() {
+  const local = await localStore();
+  await appSchema(local.pg);
+  const fixture = await tokenFixture(local.pg);
+  const gcs = fakeGcs();
+  const tasks = fakeTasks();
+  const provider = fakeProvider(words);
+  const summarizer = fakeSummarizer((input) => ({
+    title: "Fictional budget sync",
+    tldr: "The Ridgeway budget moved.",
+    markdown: "## Notes\n\n- The Ridgeway budget moved.",
+    speakerSuggestions: input.speakers
+      .filter((s) => s.role === "remote")
+      .map((s) => ({
+        speakerId: s.id,
+        name: "Dana Ortiz",
+        evidence: "Introduced herself as Dana.",
+      })),
+  }));
+  const config: VoiceApiConfig = {
+    storeDatabase: local.db,
+    issuer,
+    resource,
+    origin: "https://voice.example",
+    bucket: "fixture-voice-bucket",
+    queue: "projects/fixture-project/locations/us-central1/queues/voice",
+    workerUrl: "http://127.0.0.1:9",
+    workerSecret: WORKER_SECRET,
+    invoker: "fixture-tasks@fixture-project.iam.gserviceaccount.com",
+  };
+  const deps: VoiceApiDeps = {
+    gcs: gcs.client,
+    tasks: tasks.queue,
+    verify: fixture.verify,
+  };
+  let api = createVoiceApi(config, deps);
+  const worker = createVoiceWorker(
+    { storeDatabase: local.db, workerSecret: WORKER_SECRET },
+    {
+      gcs: gcs.client,
+      tasks: tasks.queue,
+      provider: provider.provider,
+      summarizer: summarizer.summarizer,
+    },
+  );
+  const account = async (subject: string) => {
+    await resolveIdentityAccount(local.env, { provider: issuer, subject });
+    const auth = await lookupIdentityAccount(local.env, {
+      provider: issuer,
+      subject,
+    });
+    return { userId: auth.userId, token: await fixture.token(subject) };
+  };
+  const call = async (
+    token: string,
+    method: string,
+    path: string,
+    body?: unknown,
+  ) => {
+    const response = await api(
+      new Request(`https://voice.example${path}`, {
+        method,
+        headers: {
+          Authorization: `Bearer ${token}`,
+          ...(body === undefined ? {} : { "Content-Type": "application/json" }),
+        },
+        ...(body === undefined ? {} : { body: JSON.stringify(body) }),
+      }),
+    );
+    return {
+      status: response.status,
+      body: (await response.json()) as Record<string, any>,
+    };
+  };
+  const runTask = async (index: number) => {
+    const { stage, task } = tasks.queued[index]!;
+    const response = await worker(
+      new Request(`http://worker.example/internal/voice/tasks/${stage}`, {
+        method: "POST",
+        headers: {
+          [WORKER_SECRET_HEADER]: WORKER_SECRET,
+          "Content-Type": "application/json",
+        },
+        body: JSON.stringify(task),
+      }),
+    );
+    return { status: response.status, body: (await response.json()) as any };
+  };
+  /** Creates a recording, uploads its tracks and returns its id. */
+  const upload = async (
+    token: string,
+    tracks: { mic: Uint8Array; system?: Uint8Array },
+    extra: Record<string, unknown> = {},
+  ) => {
+    const id = crypto.randomUUID();
+    const created = await call(token, "POST", "/v1/recordings", {
+      recording_id: id,
+      capture_mode: tracks.system ? "dual_track" : "mic_only",
+      recorded_at: "2026-12-01T17:00:00Z",
+      tracks: [
+        { role: "mic", bytes: tracks.mic.length },
+        ...(tracks.system
+          ? [{ role: "system", bytes: tracks.system.length }]
+          : []),
+      ],
+      ...extra,
+    });
+    expect(created.status).toBe(201);
+    for (const session of created.body.upload_sessions)
+      gcs.upload(
+        session.upload_url,
+        session.role === "mic" ? tracks.mic : tracks.system!,
+      );
+    return { id, created };
+  };
+  return {
+    local,
+    gcs,
+    tasks,
+    provider,
+    summarizer,
+    worker,
+    account,
+    call,
+    runTask,
+    upload,
+    withKms() {
+      api = createVoiceApi(config, { ...deps, kms: fakeKms });
+    },
+    fixture,
+    config,
+  };
+}
+
+const mic = toneFlac(2000, [[100, 900]]);
+const system = toneFlac(2000, [[1000, 1800]]);
+
+test("a recording goes from upload to a summarized transcript, syncs, renames, and deletes to a tombstone", async () => {
+  const f = await voiceFixture();
+  try {
+    const { userId, token } = await f.account("voice-lifecycle");
+    const id = crypto.randomUUID();
+    const created = await f.call(token, "POST", "/v1/recordings", {
+      recording_id: id,
+      capture_mode: "dual_track",
+      recorded_at: "2026-12-01T17:00:00Z",
+      space: "Ridgeway",
+      tracks: [
+        { role: "mic", bytes: mic.length },
+        { role: "system", bytes: system.length },
+      ],
+    });
+    expect(created.status).toBe(201);
+    expect(created.body.upload_sessions.map((s: any) => s.role)).toEqual([
+      "mic",
+      "system",
+    ]);
+    // Trials are off, so the account has paid seconds (early access).
+    expect(created.body.remaining_seconds).toBe(18_000);
+
+    // A retry of the same create reuses its sessions.
+    const again = await f.call(token, "POST", "/v1/recordings", {
+      recording_id: id,
+      capture_mode: "dual_track",
+      recorded_at: "2026-12-01T17:00:00Z",
+      tracks: [
+        { role: "mic", bytes: mic.length },
+        { role: "system", bytes: system.length },
+      ],
+    });
+    expect(again.body.upload_sessions).toEqual(created.body.upload_sessions);
+    expect(f.gcs.sessions.size).toBe(2);
+
+    // Not uploaded yet.
+    const early = await f.call(token, "POST", `/v1/recordings/${id}/finalize`);
+    expect(early).toMatchObject({
+      status: 409,
+      body: { error: "upload_incomplete", track: "mic" },
+    });
+
+    for (const s of created.body.upload_sessions)
+      f.gcs.upload(s.upload_url, s.role === "mic" ? mic : system);
+    const finalized = await f.call(
+      token,
+      "POST",
+      `/v1/recordings/${id}/finalize`,
+    );
+    expect(finalized).toMatchObject({
+      status: 200,
+      body: { status: "transcribing", remaining_seconds: 18_000 - 2 },
+    });
+    expect(f.gcs.under(`staging/${userId}/`)).toEqual([]);
+    expect(f.gcs.under(`audio/${userId}/${id}/`).sort()).toEqual([
+      `audio/${userId}/${id}/mic.flac`,
+      `audio/${userId}/${id}/system.flac`,
+    ]);
+    expect(f.tasks.queued).toEqual([
+      {
+        stage: "transcribe",
+        task: { user_id: userId, recording_id: id, stage_version: 1 },
+      },
+    ]);
+    // A second finalize changes nothing.
+    expect(
+      (await f.call(token, "POST", `/v1/recordings/${id}/finalize`)).body
+        .status,
+    ).toBe("transcribing");
+    expect(f.tasks.queued).toHaveLength(1);
+
+    expect(await f.runTask(0)).toEqual({
+      status: 200,
+      body: { status: "transcript_ready" },
+    });
+    // Short tracks go whole, as the uploaded object.
+    expect(f.provider.calls.map((c) => [c.trackRole, c.audio])).toEqual([
+      [
+        "system",
+        {
+          kind: "gcs",
+          uri: f.gcs.client.uri(`audio/${userId}/${id}/system.flac`),
+        },
+      ],
+      [
+        "mic",
+        {
+          kind: "gcs",
+          uri: f.gcs.client.uri(`audio/${userId}/${id}/mic.flac`),
+        },
+      ],
+    ]);
+    // The same task again is a fenced no-op.
+    expect((await f.runTask(0)).body.status).not.toBe("transcript_ready");
+    expect(f.tasks.queued[1]).toMatchObject({ stage: "summarize" });
+    expect(await f.runTask(1)).toEqual({
+      status: 200,
+      body: { status: "ready" },
+    });
+
+    // Usage settles on what the provider counted.
+    const [usage] = await f.local.db.query<{ billed_seconds: number }>(
+      sql`SELECT billed_seconds FROM voice_usage_periods WHERE user_id=${userId}`,
+    );
+    expect(usage!.billed_seconds).toBe(2);
+
+    const synced = await f.call(token, "GET", "/v1/sync?after_seq=0");
+    expect(synced.status).toBe(200);
+    expect(synced.body.items).toHaveLength(1);
+    const item = synced.body.items[0];
+    expect(item).toMatchObject({
+      id,
+      deleted: false,
+      status: "ready",
+      title: "Fictional budget sync",
+    });
+    expect(item.markdown).toContain("Fictional mic words about lunch.");
+    expect(item.markdown).toContain("Ridgeway budget");
+
+    const detail = await f.call(token, "GET", `/v1/recordings/${id}`);
+    const remote = detail.body.speakers.find((s: any) => s.role === "remote");
+    expect(remote).toMatchObject({
+      suggested_name: "Dana Ortiz",
+      display_name: null,
+    });
+    const renamed = await f.call(
+      token,
+      "PATCH",
+      `/v1/recordings/${id}/speakers/${remote.id}`,
+      { display_name: "Dana Ortiz" },
+    );
+    expect(renamed.status).toBe(200);
+    // Search reindexes under the new name.
+    const names = await f.local.db.query<{ names: string[] }>(
+      sql`SELECT speaker_names AS names FROM voice_chunks WHERE user_id=${userId} AND recording_id=${id} AND kind='transcript'`,
+    );
+    expect(names.flatMap((r) => r.names)).toContain("Dana Ortiz");
+    const resynced = await f.call(
+      token,
+      "GET",
+      `/v1/sync?after_seq=${synced.body.next_seq}`,
+    );
+    expect(resynced.body.items).toHaveLength(1);
+    expect(resynced.body.items[0].markdown).toContain("Dana Ortiz");
+
+    const removed = await f.call(token, "DELETE", `/v1/recordings/${id}`);
+    expect(removed).toEqual({
+      status: 200,
+      body: { recording_id: id, deleted: true },
+    });
+    expect(f.gcs.under(`audio/${userId}/`)).toEqual([]);
+    const tombstone = await f.call(
+      token,
+      "GET",
+      `/v1/sync?after_seq=${resynced.body.next_seq}`,
+    );
+    expect(tombstone.body.items).toEqual([
+      { id, sync_seq: expect.any(Number), deleted: true },
+    ]);
+    expect((await f.call(token, "GET", `/v1/recordings/${id}`)).status).toBe(
+      404,
+    );
+    const [left] = await f.local.db.query<{ n: number }>(
+      sql`SELECT (SELECT count(*) FROM voice_segments WHERE user_id=${userId})+(SELECT count(*) FROM voice_chunks WHERE user_id=${userId})+(SELECT count(*) FROM voice_summaries WHERE user_id=${userId}) AS n`,
+    );
+    expect(Number(left!.n)).toBe(0);
+  } finally {
+    await f.local.dispose();
+  }
+});
+
+test("finalize refuses audio that is not 16 kHz mono FLAC and keeps the upload", async () => {
+  const f = await voiceFixture();
+  try {
+    const { userId, token } = await f.account("voice-corrupt");
+    const corrupt = new Uint8Array(mic.length).fill(7);
+    const { id } = await f.upload(token, { mic: corrupt });
+    const refused = await f.call(
+      token,
+      "POST",
+      `/v1/recordings/${id}/finalize`,
+    );
+    expect(refused).toMatchObject({
+      status: 422,
+      body: { error: "invalid_flac", track: "mic" },
+    });
+    expect(f.gcs.under(`staging/${userId}/${id}/`)).toHaveLength(1);
+    expect(f.tasks.queued).toEqual([]);
+    // Cancel ends it and clears its storage.
+    const cancelled = await f.call(
+      token,
+      "POST",
+      `/v1/recordings/${id}/cancel`,
+    );
+    expect(cancelled.status).toBe(200);
+    expect(f.gcs.under(`staging/${userId}/`)).toEqual([]);
+  } finally {
+    await f.local.dispose();
+  }
+});
+
+test("over its allowance a recording waits in quota_paused with its audio kept", async () => {
+  const f = await voiceFixture();
+  try {
+    const { userId, token } = await f.account("voice-quota");
+    await f.local.db.query(sql`UPDATE store_config SET trials_enabled=true`);
+    await f.local.db.query(
+      sql`INSERT INTO trial_accounts(user_id,started_at,subscription_status) VALUES(${userId},now(),'trialing') ON CONFLICT (user_id) DO UPDATE SET subscription_status='trialing'`,
+    );
+    await f.local.db.query(
+      sql`INSERT INTO voice_usage_periods(user_id,period_key,billed_seconds) VALUES(${userId},'trial',3599)`,
+    );
+    const { id } = await f.upload(token, { mic });
+    const paused = await f.call(token, "POST", `/v1/recordings/${id}/finalize`);
+    expect(paused).toMatchObject({
+      status: 200,
+      body: { status: "quota_paused", remaining_seconds: 1 },
+    });
+    expect(f.tasks.queued).toEqual([]);
+    expect(f.gcs.under(`audio/${userId}/${id}/`)).toHaveLength(1);
+    const settings = await f.call(token, "GET", "/v1/settings");
+    expect(settings.body.quota).toMatchObject({
+      allowed_seconds: 3_600,
+      used_seconds: 3_599,
+      period_key: "trial",
+    });
+  } finally {
+    await f.local.dispose();
+  }
+});
+
+test("a read key reads but cannot write, and one account never sees another's recordings", async () => {
+  const f = await voiceFixture();
+  try {
+    const a = await f.account("voice-tenant-a");
+    const b = await f.account("voice-tenant-b");
+    const { id } = await f.upload(a.token, { mic });
+    await f.call(a.token, "POST", `/v1/recordings/${id}/finalize`);
+
+    await f.local.pg.exec(`CREATE SCHEMA IF NOT EXISTS milton_guard;
+      CREATE FUNCTION milton_guard.connection_key_status(text,text,text) RETURNS boolean
+        LANGUAGE sql AS $$ SELECT ($1,$2,$3)=('voice-tenant-a','f:1','f:2') $$`);
+    const keys = connectionKeysForAccount(
+      f.local.env,
+      await lookupIdentityAccount(f.local.env, {
+        provider: issuer,
+        subject: "voice-tenant-a",
+      }),
+      {
+        issuer,
+        subject: "voice-tenant-a",
+        incarnation: "f:1",
+        generation: "f:2",
+      },
+    );
+    const reader = await keys.create({
+      name: "Voice reader",
+      scope: "read",
+      expiry: 90,
+    });
+    const writer = await keys.create({
+      name: "Voice writer",
+      scope: "read_write",
+      expiry: null,
+    });
+    const readSync = await f.call(reader.key, "GET", "/v1/sync");
+    expect(readSync.status).toBe(200);
+    expect(readSync.body.items.map((i: any) => i.id)).toEqual([id]);
+    const refused = await f.call(reader.key, "DELETE", `/v1/recordings/${id}`);
+    expect(refused).toMatchObject({
+      status: 403,
+      body: { error: "insufficient_scope" },
+    });
+    const readToken = await f.fixture.token(
+      "voice-tenant-a",
+      "verified-client",
+      "openid milton:read",
+    );
+    expect(
+      (
+        await f.call(readToken, "PATCH", "/v1/settings", {
+          mcp_transcripts_enabled: false,
+        })
+      ).status,
+    ).toBe(403);
+    expect(
+      (
+        await f.call(writer.key, "PATCH", "/v1/settings", {
+          mcp_transcripts_enabled: false,
+        })
+      ).body.mcp_transcripts_enabled,
+    ).toBe(false);
+    expect((await f.call("mk_not-a-key", "GET", "/v1/sync")).status).toBe(401);
+    expect((await f.call("not-a-token", "GET", "/v1/sync")).status).toBe(401);
+
+    // Tenant B: no sight of A's recording, and no way to touch it.
+    expect((await f.call(b.token, "GET", "/v1/sync")).body.items).toEqual([]);
+    expect((await f.call(b.token, "GET", `/v1/recordings/${id}`)).status).toBe(
+      404,
+    );
+    expect(
+      (await f.call(b.token, "DELETE", `/v1/recordings/${id}`)).status,
+    ).toBe(404);
+    // Its id is taken: B can't create under it either.
+    expect(
+      (
+        await f.call(b.token, "POST", "/v1/recordings", {
+          recording_id: id,
+          capture_mode: "mic_only",
+          recorded_at: "2026-12-01T17:00:00Z",
+          tracks: [{ role: "mic", bytes: mic.length }],
+        })
+      ).status,
+    ).toBe(409);
+    expect((await f.call(a.token, "GET", `/v1/recordings/${id}`)).status).toBe(
+      200,
+    );
+  } finally {
+    await f.local.dispose();
+  }
+});
+
+test("provider keys are write-only and no provider other than Gemini transcribes yet", async () => {
+  const f = await voiceFixture();
+  try {
+    const { token } = await f.account("voice-byok");
+    const apiKey = "sk-fictional-provider-key-0123456789abcdef";
+    expect(
+      await f.call(token, "PUT", "/v1/byok-keys/openai", { api_key: apiKey }),
+    ).toMatchObject({ status: 503, body: { error: "byok_unavailable" } });
+    f.withKms();
+    const saved = await f.call(token, "PUT", "/v1/byok-keys/openai", {
+      api_key: apiKey,
+    });
+    expect(saved).toMatchObject({
+      status: 201,
+      body: { provider: "openai", key_version: 1, last4: "cdef" },
+    });
+    const listed = await f.call(token, "GET", "/v1/byok-keys");
+    expect(listed.body.keys).toEqual([
+      {
+        provider: "openai",
+        key_version: 1,
+        last4: "cdef",
+        created_at: expect.any(String),
+      },
+    ]);
+    expect(JSON.stringify([saved, listed])).not.toContain(apiKey.slice(0, 20));
+    const [stored] = await f.local.db.query<{ text: string }>(
+      sql`SELECT row_to_json(k)::text AS text FROM voice_byok_keys k`,
+    );
+    expect(stored!.text).not.toContain(apiKey.slice(0, 20));
+    expect(
+      await f.call(token, "PATCH", "/v1/settings", {
+        byok_stt_provider: "openai",
+      }),
+    ).toMatchObject({
+      status: 422,
+      body: { error: "byok_provider_unsupported" },
+    });
+    expect(await f.call(token, "DELETE", "/v1/byok-keys/openai")).toMatchObject(
+      { status: 200, body: { revoked: true } },
+    );
+    expect((await f.call(token, "GET", "/v1/byok-keys")).body.keys).toEqual([]);
+    expect((await f.call(token, "DELETE", "/v1/byok-keys/openai")).status).toBe(
+      404,
+    );
+  } finally {
+    await f.local.dispose();
+  }
+});
+
+test("the worker admits only its secret and ends malformed tasks", async () => {
+  const f = await voiceFixture();
+  try {
+    const post = (headers: Record<string, string>, body = "{}") =>
+      f.worker(
+        new Request("http://worker.example/internal/voice/tasks/transcribe", {
+          method: "POST",
+          headers,
+          body,
+        }),
+      );
+    expect((await post({})).status).toBe(401);
+    expect(
+      (await post({ [WORKER_SECRET_HEADER]: "x".repeat(40) })).status,
+    ).toBe(401);
+    expect(
+      (await post({ Authorization: `Bearer ${WORKER_SECRET}` })).status,
+    ).toBe(200);
+    expect(
+      await (await post({ [WORKER_SECRET_HEADER]: WORKER_SECRET })).json(),
+    ).toEqual({ status: "invalid" });
+    const get = await f.worker(
+      new Request("http://worker.example/internal/voice/reap"),
+    );
+    expect(get.status).toBe(405);
+  } finally {
+    await f.local.dispose();
+  }
+});
+
+test("pre-erase stops publishing, ends uploads and empties storage; post-erase confirms nothing remains", async () => {
+  const f = await voiceFixture();
+  try {
+    const { userId, token } = await f.account("voice-purge");
+    const { id } = await f.upload(token, { mic, system });
+    await f.call(token, "POST", `/v1/recordings/${id}/finalize`);
+    const before = new Set(f.gcs.sessions.keys());
+    const pending = await f.upload(token, { mic });
+    const open = [...f.gcs.sessions.keys()].filter((uri) => !before.has(uri));
+    const purge = async (phase: string) =>
+      (await (
+        await f.worker(
+          new Request("http://worker.example/internal/voice/purge-user", {
+            method: "POST",
+            headers: { Authorization: `Bearer ${WORKER_SECRET}` },
+            body: JSON.stringify({ user_id: userId, phase }),
+          }),
+        )
+      ).json()) as { remaining: number };
+    expect(await purge("pre-erase")).toEqual({ remaining: 0 });
+    // The upload not yet finalized is ended; finished ones have no session.
+    expect(open.map((uri) => f.gcs.sessions.get(uri)!.aborted)).toEqual([true]);
+    expect(f.gcs.objects.size).toBe(0);
+    // A stage leased before the purge cannot publish after it.
+    expect((await f.runTask(0)).body.status).not.toBe("transcript_ready");
+    // And the account takes no new writes.
+    expect(
+      await f.call(token, "POST", "/v1/recordings", {
+        recording_id: crypto.randomUUID(),
+        capture_mode: "mic_only",
+        recorded_at: "2026-12-01T17:00:00Z",
+        tracks: [{ role: "mic", bytes: mic.length }],
+      }),
+    ).toMatchObject({ status: 403, body: { error: "account_unavailable" } });
+    expect(
+      (await f.call(token, "DELETE", `/v1/recordings/${pending.id}`)).status,
+    ).toBe(403);
+    expect(await purge("post-erase")).toEqual({ remaining: 0 });
+  } finally {
+    await f.local.dispose();
+  }
+});

@@ -172,6 +172,30 @@ its audio kept, up to 14 days.
 - For a `run.app` worker the purge call carries a Google ID token in
   `X-Serverless-Authorization` for Cloud Run's invoker check.
 
+## Checks
+
+- `server/test/voice-api.test.ts` runs the API and worker on PGlite through stand-ins for
+  Cloud Storage, Cloud Tasks, KMS and the models (`voice-fixtures.ts`, FLAC made with
+  `encodeFlacVerbatim`): upload to summary, sync and its tombstone, a rename that
+  reindexes, a corrupt FLAC refused (422) with its upload kept, `quota_paused`, write-only
+  provider keys, read keys refused writes, two accounts kept apart, the worker secret, and
+  the pre-erase fence.
+- `server/test/voice-deletion.test.ts` runs account deletion through the app with the
+  worker behind its purge: pre-erase while the account exists, post-erase after, both on
+  record, and a purge outage that erases nothing until a retry finishes.
+- `server/test/voice-mcp.test.ts` calls the transcript tools through the MCP server: the
+  tool lists, paging by cursor, search by speaker, pages under their byte limits that
+  move past an oversized line, escaped line separators, the framing, the switch, the
+  trial gate, usage rows, and `get_report` unchanged.
+- Two PostgreSQL 18 stages in the server rehearsal ([checks](checks.md#ci)), on the real
+  logins: `voice-api-real-roles` (native tokens and connection keys at the voice API,
+  read connections refused writes, upload to summary on `milton_voice_runtime`, the
+  transcript tools on `milton_mcp_runtime`, a second account seeing nothing, composite
+  keys refusing cross-account rows even for the owner, and each login refused what its
+  grants leave out) and `voice-deletion-purge` (a deletion stopped by a purge outage
+  erases nothing; then pre-erase, a stage leased before it refused its publish, the erase,
+  post-erase, and another account's rows, audio and upload untouched).
+
 ## The voice package
 
 `packages/voice` (`@milton/voice`) is source only, with no runtime dependencies; the

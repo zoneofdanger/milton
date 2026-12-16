@@ -1184,15 +1184,18 @@ export const migrationsAndRolesStages: readonly IntegrationStage<ServerIntegrati
             }),
             (e) => e instanceof StoreError,
           );
-          await authOwner.query(
-            readFileSync(
-              new URL(
-                "../apps/auth/migrations/007-connection-key-status.up.sql",
-                sourceRoot,
+          // Restoring 007 drops the voice login's grant until 012 runs after
+          // it, as scripts/migrate.ts would.
+          for (const file of [
+            "007-connection-key-status",
+            "012-voice-auth-grants",
+          ])
+            await authOwner.query(
+              readFileSync(
+                new URL(`../apps/auth/migrations/${file}.up.sql`, sourceRoot),
+                "utf8",
               ),
-              "utf8",
-            ),
-          );
+            );
           assert.deepEqual(await keyStatusShape(), keyStatusGrants);
           assert.equal((await keyCheck(made.key)).ok, true);
           await appPool.query("DELETE FROM users WHERE id=$1", [keyUser]);
@@ -1459,12 +1462,14 @@ export const migrationsAndRolesStages: readonly IntegrationStage<ServerIntegrati
           "-e",
           `import assert from 'node:assert/strict'; import { createProvider } from ${JSON.stringify(new URL("../apps/auth/src/provider.ts", sourceRoot).href)}; import { readConfig } from ${JSON.stringify(new URL("../apps/auth/src/config.ts", sourceRoot).href)}; const service=createProvider(readConfig(process.env)); try { const r=await service.pool.query('select ssl from pg_stat_ssl where pid=pg_backend_pid()'); assert.equal(r.rows[0].ssl,true); } finally { await service.pool.end(); }`,
         ]);
-        // A ledger from before native 007: the owner CLI applies only 007.
+        // A ledger from before native 007: the owner CLI applies only 007, and
+        // 012, which grants the voice login on the restored function.
         await authOwner.query(
           `DROP FUNCTION ${keyStatus}; create table milton_credential.migration_ledger(name text primary key)`,
         );
         for (const name of AUTH_MIGRATIONS.filter(
-          (n) => n !== "007-connection-key-status",
+          (n) =>
+            n !== "007-connection-key-status" && n !== "012-voice-auth-grants",
         ))
           await authOwner.query(
             "insert into milton_credential.migration_ledger values($1)",

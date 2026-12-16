@@ -103,7 +103,9 @@ updated_at)`). Neither runtime can update a memo's words (a replace deletes the 
     tombstone; people; speakers without suggestions; segments; chunks; summaries'
     Markdown), and nothing on keys, usage, reservations, jobs or operational columns.
     The app gets nothing on the voice tables: account erasure cascades to them as
-    their owner.
+    their owner. The rehearsal's `voice-api-real-roles` stage runs the voice API and
+    worker on this login and the transcript tools on MCP's, and checks each refusal
+    in fact, not only by privilege ([voice](voice.md#checks)).
   - `019-voice-purge.up.sql` (as `milton_app_owner`, after 018): creates
     `milton_app.voice_purge` (operation, account, pre-erase and storage-purge times),
     which cascades from `milton_app.lifecycle` and has no foreign key to `users`, so it

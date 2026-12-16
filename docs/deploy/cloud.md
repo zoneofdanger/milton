@@ -341,6 +341,15 @@ Live since 2026-12-16 ([voice](../voice.md); what serves now is in
   values never equal each other: `VOICE_WORKER_SECRET` (Cloud Tasks and the reap job)
   and `VOICE_PURGE_SECRET` (app, admission and `milton-finish`, for deletion's purge);
   the worker holds both, the others only the purge secret with `VOICE_WORKER_URL`.
+  To rotate the worker secret without refusing tasks already queued under it (they
+  carry it in their headers) or the reap job: give the worker the new value as
+  `VOICE_WORKER_SECRET` and the old one as `VOICE_WORKER_SECRET_PREVIOUS` (optional; 32
+  to 512 characters, never the purge secret), so it admits both and enqueues with the
+  new one; then the API's `VOICE_WORKER_SECRET` and the reap job's
+  `X-Voice-Worker-Secret` header; then, once the queue holds no task enqueued before
+  (`gcloud tasks list` shows none older than the API's release), remove
+  `VOICE_WORKER_SECRET_PREVIOUS` from the worker. The secret is still sent only in
+  that header.
   `VOICE_KMS_KEY` is unset in v0 (Peter, 2026-12-16), so own-provider keys answer 503
   `byok_unavailable`.
 - **Edge:** serverless NEG and backend `milton-voice` (with the HSTS header), URL-map

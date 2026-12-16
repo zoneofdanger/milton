@@ -632,6 +632,38 @@ test("the worker admits only its secret and ends malformed tasks", async () => {
       new Request("http://worker.example/internal/voice/reap"),
     );
     expect(get.status).toBe(405);
+    // Mid-rotation the worker admits the new secret and the one before it,
+    // and the purge secret still opens no stage.
+    const rotated = createVoiceWorker(
+      {
+        storeDatabase: f.local.db,
+        workerSecret: "fictional-rotated-worker-secret-abcdefghij",
+        previousWorkerSecret: WORKER_SECRET,
+        purgeSecret: PURGE_SECRET,
+      },
+      {
+        gcs: f.gcs.client,
+        tasks: f.tasks.queue,
+        provider: f.provider.provider,
+        summarizer: f.summarizer.summarizer,
+      },
+    );
+    const reap = (secret: string) =>
+      rotated(
+        new Request("http://worker.example/internal/voice/reap", {
+          method: "POST",
+          headers: { [WORKER_SECRET_HEADER]: secret },
+        }),
+      ).then((r) => r.status);
+    expect(
+      await Promise.all(
+        [
+          "fictional-rotated-worker-secret-abcdefghij",
+          WORKER_SECRET,
+          PURGE_SECRET,
+        ].map(reap),
+      ),
+    ).toEqual([200, 200, 401]);
   } finally {
     printed.mockRestore();
     await f.local.dispose();

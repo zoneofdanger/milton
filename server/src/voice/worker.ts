@@ -41,7 +41,13 @@ export interface VoiceWorkerDeps {
     summarize(input: SummarizeInput): Promise<Summary>;
   };
 }
-export type VoiceWorkerSecrets = { workerSecret: string; purgeSecret: string };
+export type VoiceWorkerSecrets = {
+  workerSecret: string;
+  purgeSecret: string;
+  /** The worker secret before a rotation, still admitted for stages and the
+   * reaper until the tasks queued under it are gone. */
+  previousWorkerSecret?: string;
+};
 
 /** A stage's own deadline, inside Cloud Run's 900 s request timeout. */
 export const STAGE_TIMEOUT_MS = 840_000;
@@ -139,14 +145,20 @@ export function createVoiceWorker(
   deps: VoiceWorkerDeps,
 ) {
   const store = voiceWorkerStore(database(config));
-  const workerSecret = Buffer.from(config.workerSecret);
+  const workerSecrets = [config.workerSecret, config.previousWorkerSecret]
+    .filter((secret): secret is string => secret !== undefined)
+    .map((secret) => Buffer.from(secret));
   const purgeSecret = Buffer.from(config.purgeSecret);
-  /** Stages and the reaper: the worker secret only. */
-  const workerAdmitted = (request: Request) =>
-    matches(
-      request.headers.get(WORKER_SECRET_HEADER) ?? bearer(request),
-      workerSecret,
-    );
+  /** Stages and the reaper: the worker secret only (or, during a rotation,
+   * the one before it). Both are compared, so the time taken does not say
+   * which matched. */
+  const workerAdmitted = (request: Request) => {
+    const presented =
+      request.headers.get(WORKER_SECRET_HEADER) ?? bearer(request);
+    return workerSecrets
+      .map((secret) => matches(presented, secret))
+      .some(Boolean);
+  };
   /** Purges: the purge secret only, in Authorization. */
   const purgeAdmitted = (request: Request) =>
     matches(bearer(request), purgeSecret);

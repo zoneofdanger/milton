@@ -28,6 +28,10 @@ export interface VoiceWorkerConfig extends StoreBindings {
   /** VOICE_PURGE_SECRET: the only secret /internal/voice/purge-user accepts
    * (account deletion's), never the task secret. */
   purgeSecret: string;
+  /** VOICE_WORKER_SECRET_PREVIOUS, optional: the worker secret before a
+   * rotation, still accepted from stages and the reaper so tasks queued
+   * under it are not refused (docs/deploy/cloud.md). Never sent. */
+  previousWorkerSecret?: string;
   invoker: string;
   /** The GCP project whose Vertex AI the worker calls. */
   vertexProject: string;
@@ -100,16 +104,22 @@ export function voiceApiConfig(env: NodeJS.ProcessEnv): VoiceApiConfig {
 export function voiceWorkerConfig(env: NodeJS.ProcessEnv): VoiceWorkerConfig {
   const base = shared(env);
   const purgeSecret = env.VOICE_PURGE_SECRET ?? "";
+  const previous = env.VOICE_WORKER_SECRET_PREVIOUS;
   if (
     !PROJECT.test(env.VOICE_VERTEX_PROJECT ?? "") ||
     purgeSecret.length < 32 ||
     purgeSecret.length > 512 ||
-    purgeSecret === base.workerSecret
+    purgeSecret === base.workerSecret ||
+    (previous !== undefined &&
+      (previous.length < 32 ||
+        previous.length > 512 ||
+        previous === purgeSecret))
   )
     throw refuse();
   return {
     ...base,
     purgeSecret,
+    ...(previous !== undefined ? { previousWorkerSecret: previous } : {}),
     vertexProject: env.VOICE_VERTEX_PROJECT!,
   };
 }

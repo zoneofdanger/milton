@@ -149,7 +149,9 @@ invoker check admits only the services that call it, and a secret compared in co
 time is its second check, one per caller. Stages and the reaper take only the worker
 secret (`VOICE_WORKER_SECRET`): Cloud Tasks puts its own OIDC token in
 `Authorization`, so tasks and the Cloud Scheduler reap job carry it in
-`X-Voice-Worker-Secret`. The purge takes only the purge secret (`VOICE_PURGE_SECRET`,
+`X-Voice-Worker-Secret`; during a rotation the worker also admits the secret before
+it (`VOICE_WORKER_SECRET_PREVIOUS`, optional, never the purge secret;
+[cloud](deploy/cloud.md#voice-services)). The purge takes only the purge secret (`VOICE_PURGE_SECRET`,
 32 to 512 characters, never equal to the worker secret) as its bearer, so neither
 caller can act as the other. Its request timeout is 900 s, the longest a task delivery
 waits; each stage stops itself at 840 s. It runs one request per instance with 4 GiB of

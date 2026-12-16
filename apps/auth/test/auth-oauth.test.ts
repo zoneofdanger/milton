@@ -716,7 +716,7 @@ describe("OAuth profile refusals before database access", () => {
   });
 });
 
-test("an MCP authorize gains offline_access only with exactly one MCP resource and one scope lacking it", async () => {
+test("an MCP authorize gains offline_access only with exactly one MCP resource and one scope lacking it, and one naming no scope gets the MCP scopes", async () => {
   const { prepareNativeRequest } = await import("../src/provider-guards.ts");
   const mcp = "https://mcp.meetmilton.com/mcp";
   const scopeOf = async (params: [string, string][]) => {
@@ -737,6 +737,10 @@ test("an MCP authorize gains offline_access only with exactly one MCP resource a
       ["resource", mcp],
     ]),
   ).toEqual([scope + " offline_access"]);
+  // Not every scope the client registered, which may hold milton:voice.
+  expect(await scopeOf([["resource", mcp]])).toEqual([
+    "openid profile email offline_access milton:read milton:write",
+  ]);
   for (const params of [
     [
       ["scope", scope],
@@ -761,4 +765,149 @@ test("an MCP authorize gains offline_access only with exactly one MCP resource a
     expect(await scopeOf(params)).toEqual(
       params.filter(([k]) => k === "scope").map(([, v]) => v),
     );
+});
+
+test("a request mentioning Milton Voice names it alone, asks for exactly its two scopes and sends its code to 127.0.0.1", async () => {
+  const { voiceRequestRefused } = await import("../src/provider-oauth.ts");
+  const voice = "https://voice.meetmilton.com";
+  const mcp = "https://mcp.meetmilton.com/mcp";
+  const loopback = "http://127.0.0.1:53124/callback";
+  const voiceScopes = ["offline_access", "milton:voice"];
+  const refused = (
+    params: [string, string][],
+    scopes: string[] = voiceScopes,
+  ) =>
+    voiceRequestRefused(
+      new URLSearchParams([["client_id", "fictional"], ...params]),
+      scopes,
+    );
+  // The Mac app's request, on any port.
+  for (const redirect of [loopback, "http://127.0.0.1:1/callback"])
+    expect(
+      refused([
+        ["redirect_uri", redirect],
+        ["resource", voice],
+      ]),
+    ).toBe(false);
+  // An MCP request is not this rule's.
+  expect(
+    refused(
+      [
+        ["redirect_uri", "https://assistant.example.invalid/callback"],
+        ["resource", mcp],
+      ],
+      ["openid", "offline_access", "milton:read", "milton:write"],
+    ),
+  ).toBe(false);
+  for (const [label, params, scopes] of [
+    [
+      "a web redirect",
+      [
+        ["redirect_uri", "https://assistant.example.invalid/cb"],
+        ["resource", voice],
+      ],
+    ],
+    [
+      "https on loopback",
+      [
+        ["redirect_uri", "https://127.0.0.1:53124/callback"],
+        ["resource", voice],
+      ],
+    ],
+    [
+      "localhost",
+      [
+        ["redirect_uri", "http://localhost:53124/callback"],
+        ["resource", voice],
+      ],
+    ],
+    [
+      "an app scheme",
+      [
+        ["redirect_uri", "com.example.app:/callback"],
+        ["resource", voice],
+      ],
+    ],
+    [
+      "user info",
+      [
+        ["redirect_uri", "http://fictional@127.0.0.1:53124/callback"],
+        ["resource", voice],
+      ],
+    ],
+    [
+      "two redirects",
+      [
+        ["redirect_uri", loopback],
+        ["redirect_uri", loopback],
+        ["resource", voice],
+      ],
+    ],
+    ["no redirect", [["resource", voice]]],
+    [
+      "MCP beside voice",
+      [
+        ["redirect_uri", loopback],
+        ["resource", voice],
+        ["resource", mcp],
+      ],
+    ],
+    [
+      "voice twice",
+      [
+        ["redirect_uri", loopback],
+        ["resource", voice],
+        ["resource", voice],
+      ],
+    ],
+    [
+      "voice with a trailing slash",
+      [
+        ["redirect_uri", loopback],
+        ["resource", voice + "/"],
+      ],
+      voiceScopes,
+    ],
+    [
+      "milton:voice for MCP",
+      [
+        ["redirect_uri", loopback],
+        ["resource", mcp],
+      ],
+    ],
+    ["milton:voice with no resource", [["redirect_uri", loopback]]],
+    [
+      "openid beside it",
+      [
+        ["redirect_uri", loopback],
+        ["resource", voice],
+      ],
+      ["openid", ...voiceScopes],
+    ],
+    [
+      "MCP scopes for voice",
+      [
+        ["redirect_uri", loopback],
+        ["resource", voice],
+      ],
+      ["offline_access", "milton:read"],
+    ],
+    [
+      "without offline_access",
+      [
+        ["redirect_uri", loopback],
+        ["resource", voice],
+      ],
+      ["milton:voice"],
+    ],
+    [
+      "milton:voice twice",
+      [
+        ["redirect_uri", loopback],
+        ["resource", voice],
+      ],
+      ["milton:voice", "milton:voice"],
+    ],
+  ] as [string, [string, string][], string[]?][])
+    expect(refused(params, scopes), label).toBe(true);
 });

@@ -19,7 +19,10 @@ import {
   FRESH_SESSION_MS,
   ISSUER,
   MCP_RESOURCE,
+  MCP_SCOPES,
   SCOPES,
+  VOICE_RESOURCE,
+  VOICE_SCOPES,
   authError,
   logLine,
   safeError,
@@ -433,10 +436,20 @@ export function createProvider(
               },
             }),
         scopes: SCOPES,
+        // Native seeds each resource's row once and never updates it, so the
+        // MCP row keeps the six scopes it was seeded with, and MCP_SCOPES is
+        // those six. The voice API is its own resource with its own scope
+        // (docs/voice.md): an MCP grant can never reach it, nor a voice grant
+        // MCP. Both last one hour, the longest server/src/token.ts accepts.
         resources: [
           {
             identifier: MCP_RESOURCE,
-            allowedScopes: SCOPES,
+            allowedScopes: MCP_SCOPES,
+            accessTokenTtl: 3600,
+          },
+          {
+            identifier: VOICE_RESOURCE,
+            allowedScopes: VOICE_SCOPES,
             accessTokenTtl: 3600,
           },
         ],
@@ -456,11 +469,16 @@ export function createProvider(
           "milton:read",
         ],
         clientRegistrationAllowedScopes: SCOPES,
+        // A registration is linked to MCP, and to voice only when its body
+        // names voice in `resources`; a metadata document client is linked to
+        // the defaults alone, so it can never ask for voice (docs/accounts.md).
         clientRegistrationDefaultResources: options.owner ? [] : [MCP_RESOURCE],
-        clientRegistrationAllowedResources: [MCP_RESOURCE],
+        clientRegistrationAllowedResources: [MCP_RESOURCE, VOICE_RESOURCE],
         clientRegistrationRequirePKCE: true,
         dpop: { signingAlgorithms: [] },
+        // Discovery lists only what an AI may ask for: never milton:voice.
         advertisedMetadata: {
+          scopes_supported: MCP_SCOPES,
           claims_supported: [
             "sub",
             "iss",

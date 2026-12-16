@@ -29,7 +29,7 @@ covers:
 The services and hosts are in [hosting](hosting.md); disconnecting and deleting an
 account are in [deletion](deletion.md); trials started at admission are in
 [billing](billing.md). Auth's own operations are in
-[apps/auth/README.md](../apps/auth/README.md); its 32-stage PostgreSQL 19 integration
+[apps/auth/README.md](../apps/auth/README.md); its 33-stage PostgreSQL 19 integration
 suite (`apps/auth/scripts/integration.ts`, with stage modules under
 `apps/auth/scripts/integration/`) runs unbundled under Node 26 `--experimental-strip-types`
 and supports `--list`, `--filter <substring>` (exit 1 on 0 matches), and redacted failure
@@ -348,7 +348,31 @@ The app never handles passwords or native cookies.
   `scope` without it (native would store only that scope, so the next refresh would get
   no refresh token) has it appended the same way. Like any offline grant it stays
   connected when the person's browser session ends. The app's own sign-in names no
-  resource and gets no refresh token.
+  resource and gets no refresh token. An authorize with that one MCP `resource` and no
+  `scope` at all gets the six MCP scopes by name (`MCP_SCOPES`), not every scope its
+  client registered: a client registered since `milton:voice` existed holds that too, and
+  every client registered before held exactly these six.
+- Milton Voice is its own resource, `https://voice.meetmilton.com` (the voice origin,
+  no trailing slash), with the one scope `milton:voice`, so no AI's grant reaches the
+  voice API ([voice](voice.md#the-voice-api)). Discovery lists only the six MCP scopes,
+  never `milton:voice`, and the MCP resource keeps them as its allowed scopes. A client
+  is linked to the voice resource only when its dynamic registration names it in
+  `resources`, as the Mac app's does; every registration is linked to MCP, and a client
+  metadata document client, or any client registered earlier, to MCP alone, so native
+  refuses them the voice resource (`invalid_target`). A request that names the voice
+  resource or asks for `milton:voice` must name that resource alone, ask for exactly
+  `offline_access milton:voice`, and send its code to one `http://127.0.0.1` address
+  (any port, which native ignores when matching a loopback redirect); anything else
+  mentioning either is refused (400 `invalid_grant`) before a code, at the same check
+  that binds the request, so a code reaches only an app on the person's own computer.
+  An AI running on that computer could still register its own client and open the
+  browser: only the consent screen stops it, and every voice sign-in needs its own
+  Allow. A voice access token lasts one hour; its refresh token rotates and slides like
+  any approval's. A refresh can never widen a grant to voice: native refuses a
+  `resource` outside the refresh token's (`invalid_target`) or outside the client's
+  links, and the claims every new token takes come from `binding_status`, which refuses
+  a resource outside the approval's (`invalid_grant`). A voice token has no `openid`, so
+  UserInfo refuses it, and MCP and the app check their own resource.
 - An approval ends after 30 days without use, with no overall cap (Peter, 2026-12-08):
   each new refresh token for it, the first and every rotation, moves its expiry to 30
   days on (`greatest` of the old expiry and now plus 30 days), in `token_gate` under the

@@ -6,6 +6,7 @@ COPY server/package.json server/package.json
 COPY packages/theme/package.json packages/theme/package.json
 COPY packages/forwarded-client/package.json packages/forwarded-client/package.json
 COPY packages/runtime/package.json packages/runtime/package.json
+COPY packages/voice/package.json packages/voice/package.json
 COPY apps/site/package.json apps/site/package.json
 COPY apps/auth/package.json apps/auth/package.json
 RUN bun install --frozen-lockfile --filter @milton/server
@@ -20,6 +21,7 @@ COPY server/tsconfig.json server/tsconfig.json
 COPY packages/theme packages/theme
 COPY packages/forwarded-client packages/forwarded-client
 COPY packages/runtime packages/runtime
+COPY packages/voice packages/voice
 RUN bun run --cwd server build
 
 FROM node:26-bookworm-slim@sha256:c54438ba7af5c051f986abcbd084d07111a0c442343f3c27941806a4dddcb57c
@@ -29,6 +31,8 @@ COPY server/package.json ./server/package.json
 COPY --from=build /repo/server/dist/cloud-run.js ./server/dist/cloud-run.js
 COPY --from=build /repo/server/dist/e2e.js ./server/dist/e2e.js
 COPY --from=build /repo/server/dist/finish.js ./server/dist/finish.js
+COPY --from=build /repo/server/dist/voice-api.js ./server/dist/voice-api.js
+COPY --from=build /repo/server/dist/voice-worker.js ./server/dist/voice-worker.js
 COPY --from=build /repo/server/public ./server/public
 USER node
 EXPOSE 8080

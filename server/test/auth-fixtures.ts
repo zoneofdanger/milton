@@ -60,6 +60,11 @@ export async function appSchema(pg: PGlite) {
  * explicit real-PostgreSQL rehearsal; these functions are not native evidence. */
 export async function appStorage(pg: PGlite) {
   await appSchema(pg);
+  // The voice purge's record (owner file 019, after 018 creates the voice
+  // login): every deletion reads it to decide whether voice must be purged.
+  await pg.exec(
+    `CREATE ROLE milton_voice_runtime; ${await Bun.file(new URL("../migrations/019-voice-purge.up.sql", import.meta.url)).text()}`,
+  );
   // `fail` names one lifecycle function (begin_operation or cleanup_operation)
   // that raises for this subject, as a native outage would.
   await pg.exec(`CREATE SCHEMA milton_guard;

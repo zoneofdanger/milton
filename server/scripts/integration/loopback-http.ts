@@ -628,6 +628,56 @@ export const loopbackHttpStages: readonly IntegrationStage<ServerIntegrationCont
             "INSERT INTO memo_settings(user_id,keep_memos) VALUES($1,false)",
             [alder.userId],
           );
+          // No voice code writes yet (0019): one recording with every voice row
+          // and the marker in its words, so erasure must cascade through each
+          // composite foreign key.
+          const recording = randomUUID(),
+            person = randomUUID(),
+            speaker = randomUUID();
+          for (const [statement, params] of [
+            ["INSERT INTO voice_accounts(user_id) VALUES($1)", []],
+            [
+              "INSERT INTO voice_byok_keys(user_id,provider,key_version,wrapped_dek,ciphertext,nonce,last4) VALUES($1,'deepgram',1,'\\x01','\\x02',decode(repeat('00',12),'hex'),'wxyz')",
+              [],
+            ],
+            [
+              "INSERT INTO voice_usage_periods(user_id,period_key,billed_seconds) VALUES($1,'trial',60)",
+              [],
+            ],
+            [
+              "INSERT INTO voice_people(id,user_id,canonical_name) VALUES($2,$1,'Fictional Teammate')",
+              [person],
+            ],
+            [
+              "INSERT INTO voice_recordings(id,user_id,sync_seq,title,capture_mode,audio_retention,status,recorded_at) VALUES($2,$1,1,'Fictional standup','dual_track','keep','ready',now())",
+              [recording],
+            ],
+            [
+              "INSERT INTO voice_usage_reservations(recording_id,user_id,period_key,reserved_seconds) VALUES($2,$1,'trial',60)",
+              [recording],
+            ],
+            [
+              "INSERT INTO voice_stt_jobs(user_id,recording_id,track_role,provider,status) VALUES($1,$2,'system','gemini','completed')",
+              [recording],
+            ],
+            [
+              "INSERT INTO voice_speakers(id,user_id,recording_id,raw_label,role,person_id) VALUES($3,$1,$2,'A','remote',$4)",
+              [recording, speaker, person],
+            ],
+            [
+              "INSERT INTO voice_segments(user_id,recording_id,speaker_id,seq,start_ms,end_ms,text) VALUES($1,$2,$3,0,0,1000,$4)",
+              [recording, speaker, alder.marker],
+            ],
+            [
+              "INSERT INTO voice_chunks(user_id,recording_id,chunk_index,kind,start_ms,end_ms,content) VALUES($1,$2,0,'transcript',0,1000,$3)",
+              [recording, alder.marker],
+            ],
+            [
+              "INSERT INTO voice_summaries(user_id,recording_id,version,is_current,markdown) VALUES($1,$2,1,true,$3)",
+              [recording, alder.marker],
+            ],
+          ] as const)
+            await owner.query(statement, [alder.userId, ...params]);
           const authCookie = (s: Side) =>
             [...s.cookies]
               .filter(([k, v]) => k.startsWith("auth.meetmilton.com\t") && v)
@@ -903,10 +953,10 @@ export const loopbackHttpStages: readonly IntegrationStage<ServerIntegrationCont
             ).status;
           assert.equal(await userInfo(), 200, "the assistant's token works");
           const assistantTools = () => toolsWith(grant.access_token);
-          assert.equal(await assistantTools(), 2, "the assistant reaches MCP");
+          assert.equal(await assistantTools(), 5, "the assistant reaches MCP");
           assert.equal(
             await toolsWith(birchGrant.access_token),
-            2,
+            5,
             "Birch's assistant reaches MCP",
           );
           assert.equal(
@@ -987,19 +1037,39 @@ export const loopbackHttpStages: readonly IntegrationStage<ServerIntegrationCont
               confirm.html,
             )![1]!;
           const operation = field("operation");
-          const deleted = await deleting.follow(
-            PRODUCTION.app + "/account/delete",
-            {
-              csrf: field("csrf"),
-              operation,
-              confirm: "delete my account",
+          // The account holds voice rows, so its deletion requires the voice
+          // purge: a stand-in worker that reports nothing left
+          // (voice-deletion-purge runs the real one).
+          const phases: string[] = [];
+          lb.appConfig.voicePurge = {
+            url: "http://127.0.0.1:9",
+            secret: "fictional-voice-purge-secret-0123456789",
+            fetch: async (_input, init) => {
+              phases.push(
+                (JSON.parse(String(init.body)) as { phase: string }).phase,
+              );
+              return Response.json({ remaining: 0 });
             },
-          );
-          assert(
-            deleted.status === 200 && deleted.html.includes("Account deleted"),
-            "the app's deletion completes",
-          );
-          await backgroundSettled();
+          };
+          try {
+            const deleted = await deleting.follow(
+              PRODUCTION.app + "/account/delete",
+              {
+                csrf: field("csrf"),
+                operation,
+                confirm: "delete my account",
+              },
+            );
+            assert(
+              deleted.status === 200 &&
+                deleted.html.includes("Account deleted"),
+              "the app's deletion completes",
+            );
+            await backgroundSettled();
+          } finally {
+            delete lb.appConfig.voicePurge;
+          }
+          assert.deepEqual(phases, ["pre-erase", "post-erase"]);
           assert.equal(
             (
               await owner.query(
@@ -1085,6 +1155,9 @@ export const loopbackHttpStages: readonly IntegrationStage<ServerIntegrationCont
               // The original deletion operation, kept so a retry stays safe.
               "milton_app.lifecycle.subject": { subject: 1 },
               "milton_app.lifecycle.user_id": { account: 1 },
+              // Its voice purge record, kept with the operation for the
+              // post-erase sweep.
+              "milton_app.voice_purge.user_id": { account: 1 },
               // The trial-eligibility fingerprint's first claimant.
               "milton_app.trial_fingerprint.first_user_id": { account: 1 },
               // Sent mail jobs, their payloads already cleared; owner maintenance
@@ -1155,7 +1228,7 @@ export const loopbackHttpStages: readonly IntegrationStage<ServerIntegrationCont
           // Birch can authorize it again.
           assert.equal(
             await toolsWith(birchGrant.access_token),
-            2,
+            5,
             "Birch's assistant still reaches MCP",
           );
           const refreshed = await oidc.refreshTokenGrant(
@@ -1165,12 +1238,12 @@ export const loopbackHttpStages: readonly IntegrationStage<ServerIntegrationCont
           );
           assert.equal(
             await toolsWith(refreshed.access_token),
-            2,
+            5,
             "Birch's refreshed token reaches MCP",
           );
           assert.equal(
             await toolsWith((await connect(birch, shared)).access_token),
-            2,
+            5,
             "Birch reconnects the cleared registration",
           );
           assert.deepEqual(outbound, [], "no request left the machine");

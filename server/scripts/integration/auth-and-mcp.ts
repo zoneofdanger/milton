@@ -245,7 +245,8 @@ export const authAndMcpStages: readonly IntegrationStage<ServerIntegrationContex
           200,
           "actual native JWT profile and MCP role",
         );
-        assert.equal((await result(list)).result.tools?.length, 2);
+        // The memo tools and the three transcript tools (docs/mcp.md).
+        assert.equal((await result(list)).result.tools?.length, 5);
 
         const retired = await result(
           await rpc(grant.access_token, "tools/call", {
@@ -918,7 +919,7 @@ export const authAndMcpStages: readonly IntegrationStage<ServerIntegrationContex
     {
       name: "mcp-readonly-grant",
       description:
-        "actual native controlled code/refresh grant reaches scoped product MCP: two/one tools, the retired tool refused, a report and model-free memo saves",
+        "actual native controlled code/refresh grant reaches scoped product MCP: five/four tools, the retired tool refused, a report and model-free memo saves",
       dependsOn: ["mcp-refusal-receipt-lock"],
       run: async (ctx) => {
         const authorizeAssistant = ctx.authorizeAssistant!;
@@ -929,7 +930,7 @@ export const authAndMcpStages: readonly IntegrationStage<ServerIntegrationContex
         );
         const roList = await rpc(readGrant.access_token, "tools/list");
         assert.equal(roList.status, 200);
-        assert.equal((await result(roList)).result.tools?.length, 1);
+        assert.equal((await result(roList)).result.tools?.length, 4);
         assert.equal(
           (
             await rpc(readGrant.access_token, "tools/call", {
@@ -1037,7 +1038,7 @@ export const authAndMcpStages: readonly IntegrationStage<ServerIntegrationContex
           assert(t3Grant.refresh_token, "a T3-shaped approval's refresh token");
           const t3List = await rpc(t3Grant.access_token, "tools/list");
           assert.equal(t3List.status, 200);
-          assert.equal((await result(t3List)).result.tools?.length, 2);
+          assert.equal((await result(t3List)).result.tools?.length, 5);
           const rotated = await oidc.refreshTokenGrant(
             t3Client,
             t3Grant.refresh_token,

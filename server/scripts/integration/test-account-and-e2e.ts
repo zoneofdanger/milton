@@ -325,7 +325,7 @@ export const testAccountAndE2eStages: readonly IntegrationStage<ServerIntegratio
     {
       name: "e2e-check",
       description:
-        "e2e check: browser sign-in, MCP key, two tools, the memo-count gate, a marked memo saved and read fresh, a marked drafted memo saved with its one change listed on its page, both forgotten, restored baseline; bounded per-run footprint with no served reports; marked leftovers forgotten, one left mid-run included; expiring key warns; an unmarked memo of its kind, hidden (untouched, oversized) memos, six leftovers, a duplicated id, malformed or missing counts and the old listing refused without writing; legacy rows kept and unread",
+        "e2e check: browser sign-in, MCP key, five tools, the memo-count gate, a marked memo saved and read fresh, a marked drafted memo saved with its one change listed on its page, both forgotten, restored baseline; bounded per-run footprint with no served reports; marked leftovers forgotten, one left mid-run included; expiring key warns; an unmarked memo of its kind, hidden (untouched, oversized) memos, six leftovers, a duplicated id, malformed or missing counts and the old listing refused without writing; legacy rows kept and unread",
       dependsOn: ["test-account-provisioning"],
       run: async (ctx) => {
         const env = await ctx.ensureTestAccountEnv();

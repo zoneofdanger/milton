@@ -15,6 +15,9 @@ export interface RuntimeConfig extends StoreBindings {
   supportEmail?: string;
   /** Stripe, for the app service only; unset means billing answers 503. */
   billing?: BillingConfig;
+  /** The voice worker's purge, for account deletion; unset, deletion refuses
+   * any account that may hold voice storage. */
+  voicePurge?: VoicePurgeConfig;
 }
 /** The admission service's settings (MILTON_SERVICE=admit): the database, the
  * issuer whose accounts it admits, the bearer auth sends, the trial-eligibility
@@ -25,6 +28,17 @@ export interface AdmitConfig extends StoreBindings {
   trialFingerprintKey: string;
   /** Stripe without the webhook secret: admission only starts trials. */
   billing?: StripeApiConfig;
+  /** The voice worker's purge, for milton-finish's deletions. */
+  voicePurge?: VoicePurgeConfig;
+}
+/** Where account deletion asks the voice worker to purge an account's voice
+ * storage (VOICE_WORKER_URL, VOICE_PURGE_SECRET: its own secret, never the
+ * worker's task secret, so neither caller can act as the other). */
+export interface VoicePurgeConfig {
+  url: string;
+  secret: string;
+  /** Private dependency injection for tests; never populated from env. */
+  fetch?: (url: string, init: RequestInit) => Promise<Response>;
 }
 /** Stripe API settings, from STRIPE_SECRET_KEY and STRIPE_PRICE_ID. */
 export interface StripeApiConfig {
@@ -82,13 +96,62 @@ export function billingConfig(
   return { ...api, webhookSecret };
 }
 
+/** Where a service sends the voice worker's calls: its run.app origin,
+ * which gets a Google ID token, or a loopback origin outside production
+ * (local development and tests), which does not. Nothing else, as auth's
+ * admission target (apps/auth/src/config.ts). */
+export function workerTarget(
+  value: string,
+  env: NodeJS.ProcessEnv,
+): "cloud-run" | "loopback" | null {
+  if (!URL.canParse(value)) return null;
+  const url = new URL(value);
+  if (url.origin !== value) return null;
+  if (
+    url.protocol === "https:" &&
+    !url.port &&
+    /^[a-z0-9-]+(\.[a-z0-9-]+)*\.run\.app$/.test(url.hostname)
+  )
+    return "cloud-run";
+  if (
+    env.NODE_ENV !== "production" &&
+    url.protocol === "http:" &&
+    isLoopback(url.hostname)
+  )
+    return "loopback";
+  return null;
+}
+
+// Both unset leaves the purge off, as before voice; account deletion then
+// refuses any account that may hold voice storage (auth-lifecycle.ts). Either
+// set means both must be valid, or startup fails. Values are never logged.
+export function voicePurgeConfig(
+  env: NodeJS.ProcessEnv,
+): VoicePurgeConfig | undefined {
+  const url = env.VOICE_WORKER_URL;
+  const secret = env.VOICE_PURGE_SECRET;
+  if (url === undefined && secret === undefined) return undefined;
+  if (
+    !url ||
+    !secret ||
+    secret.length < 32 ||
+    secret.length > 512 ||
+    !workerTarget(url, env)
+  )
+    throw new StoreError(
+      "configuration",
+      "Milton's server configuration is unavailable.",
+    );
+  return { url, secret };
+}
+
 const HOSTED_SUPPORT_EMAIL = "support@meetmilton.com";
 export const supportEmail = (config: Pick<RuntimeConfig, "supportEmail">) =>
   config.supportEmail ?? HOSTED_SUPPORT_EMAIL;
 export const isLoopback = (hostname: string) =>
   ["localhost", "127.0.0.1", "[::1]"].includes(hostname);
 
-const validUrl = (env: NodeJS.ProcessEnv, url: URL) =>
+export const validUrl = (env: NodeJS.ProcessEnv, url: URL) =>
   !url.username &&
   !url.password &&
   !url.search &&
@@ -157,6 +220,7 @@ export function runtimeConfig(
       "Milton's server configuration is unavailable.",
     );
   const billing = billingConfig(env);
+  const voicePurge = voicePurgeConfig(env);
   return {
     ...config,
     oidc: {
@@ -166,6 +230,7 @@ export function runtimeConfig(
     trialFingerprintKey: env.MILTON_TRIAL_FINGERPRINT_KEY,
     ...(support === undefined ? {} : { supportEmail: support }),
     ...(billing ? { billing } : {}),
+    ...(voicePurge ? { voicePurge } : {}),
   };
 }
 
@@ -190,11 +255,13 @@ export function admitRuntimeConfig(
     );
   // Admission starts trials but never verifies webhooks: no webhook secret.
   const billing = stripeApiConfig(env);
+  const voicePurge = voicePurgeConfig(env);
   return {
     issuer: issuer.href,
     admissionSecret: env.AUTH_ADMISSION_SECRET,
     trialFingerprintKey: env.MILTON_TRIAL_FINGERPRINT_KEY,
     DATABASE_URL: env.DATABASE_URL,
     ...(billing ? { billing } : {}),
+    ...(voicePurge ? { voicePurge } : {}),
   };
 }

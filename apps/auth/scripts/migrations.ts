@@ -12,4 +12,5 @@ export const AUTH_MIGRATIONS = [
   "009-approvals-per-client",
   "010-safe-cleanup-json",
   "011-sliding-approval",
+  "012-voice-auth-grants",
 ];

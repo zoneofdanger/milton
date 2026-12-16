@@ -27,7 +27,7 @@ What to run before handing work back is in [agents/working](agents/working.md).
 
 - CI (`.github/workflows/checks.yml`) runs on every push and pull request to main: the
   migration guards, the concept docs check, types, tests, formatting, the site upload
-  build, and both integration suites (the server's 51-stage auth rehearsal and the
+  build, and both integration suites (the server's 53-stage auth rehearsal and the
   32-stage `apps/auth` suite) on PostgreSQL 19 under Node 26. It holds no secrets and does
   not deploy. Both integration entrypoints support `--list` (instant stage listing with no
   Postgres cluster), `--filter <substring>` (case-insensitive substring match with
@@ -36,7 +36,7 @@ What to run before handing work back is in [agents/working](agents/working.md).
   one shared stage runner, `scripts/integration-runner.mts`, which is test-only: neither
   image's build context names `scripts/`, so it ships in neither image. The
   server integration suite (`server/scripts/integration/context.ts`) and the deletion
-  inventory test share the 7-phase fresh-schema bootstrap manifest in
+  inventory test share the 8-phase fresh-schema bootstrap manifest in
   `server/test/fresh-schema.ts` ([database](database.md#migrations)).
 - Each action it uses is pinned to a full commit SHA, with its release tag in a
   trailing comment, so a moved tag cannot change what CI runs.
@@ -53,14 +53,14 @@ What to run before handing work back is in [agents/working](agents/working.md).
   cache, so a broken Dockerfile or an ignore file that leaves out a needed file fails the
   pull request.
 - First it plants fictional local files: env, key, pem and other secret-shaped files in
-  and beside the directories the ignore files name (including `packages/runtime/`), and
-  source files under hidden, key, `node_modules` and `dist` directories. It fails if a
-  planted file, or any path with a hidden, key, pem, `node_modules` or `dist` part or a
-  test file, is in either build context, even as the empty name-only entry BuildKit sends
-  for a file under an excluded directory; if such a path still gets in when everything
-  above an ignore file's `# Never` lines is allowed, so each of those lines is tested; or
-  if a hidden, key or pem file is among an image's application files, or a planted file's
-  text is anywhere in an image.
+  and beside the directories the ignore files name (including `packages/runtime/` and
+  `packages/voice/`), and source files under hidden, key, `node_modules` and `dist`
+  directories. It fails if a planted file, or any path with a hidden, key, pem,
+  `node_modules` or `dist` part or a test file, is in either build context, even as the
+  empty name-only entry BuildKit sends for a file under an excluded directory; if such a
+  path still gets in when everything above an ignore file's `# Never` lines is allowed,
+  so each of those lines is tested; or if a hidden, key or pem file is among an image's
+  application files, or a planted file's text is anywhere in an image.
 - It also fails when an image's built CSS keeps a `url()` the build could not resolve or
   version (Vite only warns when the file it names was left out of the context), or when
   a tracked theme file the build copies whole is missing from an image.

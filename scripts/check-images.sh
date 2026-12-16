@@ -60,14 +60,20 @@ planted=(
   packages/theme/public/fonts/fictional.key
   packages/forwarded-client/.dev.vars
   packages/runtime/.dev.vars
+  packages/voice/.dev.vars
+  packages/voice/src/secrets.json
   # Files of a kind a line names, which only a "# Never" line keeps out: hidden, a test,
   # or under a hidden, key, pem, node_modules or dist directory.
   packages/forwarded-client/.local.ts
   packages/forwarded-client/fictional.test.ts
   packages/runtime/src/.local.ts
   packages/runtime/src/fictional.test.ts
+  packages/voice/src/.local.ts
+  packages/voice/src/fictional.test.ts
+  packages/voice/src/fictional.key
+  packages/voice/voice.local.ts
 )
-for tree in server/src apps/auth/src packages/runtime/src; do
+for tree in server/src apps/auth/src packages/runtime/src packages/voice/src; do
   for dir in .secrets fictional-dir.key FICTIONAL-DIR.PEM node_modules/pkg dist; do
     planted+=("$tree/$dir/leak.ts")
   done

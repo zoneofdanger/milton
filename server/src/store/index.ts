@@ -42,6 +42,7 @@ import {
 } from "./compiled";
 import type { ReportIntent, ReportRead } from "./memos";
 import { tpsStore } from "./tps";
+import { voiceTranscripts, type VoiceTranscripts } from "./voice-mcp";
 import { recordToolUsage, type CallUsage } from "./usage";
 import {
   authenticateConnectionKey,
@@ -69,6 +70,9 @@ export type { TrialStatus } from "./trials";
 
 export interface StoreBindings {
   DATABASE_URL?: string;
+  /** The login's statement timeout: 20 s by default (app, MCP); 30 s for the
+   * voice services, matching milton_voice_runtime. */
+  statementTimeoutMs?: number;
   // Private dependency injection for the embedded fixture; never populated from a request.
   storeDatabase?: StoreDatabase;
 }
@@ -78,7 +82,13 @@ export function database(bindings: StoreBindings): StoreDatabase {
   if (bindings.storeDatabase) return mappedDatabase(bindings.storeDatabase);
   if (!bindings.DATABASE_URL)
     throw new StoreError("configuration", "The memo store is unavailable.");
-  return mappedDatabase(postgresDatabase(bindings.DATABASE_URL));
+  return mappedDatabase(
+    postgresDatabase(bindings.DATABASE_URL, {
+      ...(bindings.statementTimeoutMs
+        ? { statementTimeoutMs: bindings.statementTimeoutMs }
+        : {}),
+    }),
+  );
 }
 interface VerifiedIdentity {
   provider: string;
@@ -399,6 +409,8 @@ export interface TenantStore {
   /** Whether a save receipt exists under this request id, for a
    * rollout-boundary refusal's words (docs/saves.md); never its contents. */
   requestReceipt(requestId: string): Promise<boolean>;
+  /** The account's call transcripts, read only (docs/voice.md). */
+  transcripts?: VoiceTranscripts;
 }
 
 /** The store for an `auth` this request just looked up, which required an
@@ -419,7 +431,7 @@ export function tenantStore(
 ): TenantStore {
   const userId = auth.userId;
   const db = database(bindings);
-  const compiled = compiledMemos(db, userId, assistant, (call) => {
+  const admit = (call?: CallUsage) => {
     if (!call || call.recorded) return;
     try {
       call.recorded = recordToolUsage(
@@ -431,7 +443,8 @@ export function tenantStore(
     } catch {
       /* Usage never fails a call. */
     }
-  });
+  };
+  const compiled = compiledMemos(db, userId, assistant, admit);
   return {
     appOrigin: bindings.appOrigin,
     trialNotice: async (gated?: TrialStatus) => {
@@ -449,6 +462,7 @@ export function tenantStore(
     readReport: compiled.readReport,
     saveMemo: compiled.saveMemo,
     requestReceipt: compiled.requestReceipt,
+    transcripts: voiceTranscripts(db, userId, admit),
   };
 }
 

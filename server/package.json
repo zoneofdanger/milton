@@ -19,6 +19,7 @@
     "@milton/forwarded-client": "workspace:*",
     "@milton/runtime": "workspace:*",
     "@milton/theme": "workspace:*",
+    "@milton/voice": "workspace:*",
     "@modelcontextprotocol/server": "2.4.0",
     "drizzle-orm": "0.45.4",
     "hono": "4.13.23",

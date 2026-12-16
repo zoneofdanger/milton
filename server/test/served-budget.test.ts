@@ -12,18 +12,25 @@ import { createMiltonServer } from "../src/mcp";
 // 2026-11-18 for started_from under the starting-text spec (1,851 served), to
 // the smallest multiples of 50 that fit. The read-write total raised on
 // 2026-11-19 for get_report's "never changes their memos" (Peter's wording for
-// the Claude directory, 2,610 served before started_from).
+// the Claude directory, 2,610 served before started_from). The three
+// transcript tools (docs/voice.md) have 280 each, the cap Milton Voice's spec
+// set, and raised both totals on 2026-12-15.
+const TRANSCRIPT_TOOLS = {
+  list_transcripts: 280,
+  search_transcripts: 280,
+  get_transcript: 280,
+};
 const BUDGETS: Record<
   "readWrite" | "readOnly",
   { tools: Record<string, number>; total: number }
 > = {
   readWrite: {
-    tools: { get_report: 900, create_memo: 1900 },
-    total: 2750, // 2,733 served
+    tools: { get_report: 900, create_memo: 1900, ...TRANSCRIPT_TOOLS },
+    total: 3450, // 3,436 served
   },
   readOnly: {
-    tools: { get_report: 620 },
-    total: 620, // 608 served
+    tools: { get_report: 620, ...TRANSCRIPT_TOOLS },
+    total: 1350, // 1,311 served
   },
 };
 

@@ -196,9 +196,9 @@ signed for distribution yet; the voice API it calls has been live since 2026-12-
 
 - The app has its own credential, for the voice resource, never the MCP credential AIs
   hold. OAuth 2.0 with PKCE (S256) against `auth.meetmilton.com`: discovery, dynamic
-  registration as a native public client whose body names `"resources":
-  ["https://voice.meetmilton.com"]` (the auth service links a client to the voice resource
-  only when its registration asks), the authorize page in the browser with
+  registration as a native public client whose body names
+  `"resources": ["https://voice.meetmilton.com"]` (the auth service links a client to the
+  voice resource only when its registration asks), the authorize page in the browser with
   `resource=https://voice.meetmilton.com` (no trailing slash) and scopes
   `offline_access milton:voice`, and a listener on `http://127.0.0.1:<port>/callback` that
   answers a callback with another `state` 400 and keeps waiting. The code exchange and

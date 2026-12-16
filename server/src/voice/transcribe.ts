@@ -16,8 +16,10 @@ import {
   overlapTags,
   planWindows,
   splitTurns,
+  sentMs,
   stitchSpeakers,
   tagBleed,
+  windowPieces,
   WINDOW_OVERLAP_MS,
   type TranscribeWindow,
 } from "@milton/voice/stt/energy-gate";
@@ -113,6 +115,67 @@ async function readKept(
   }
 }
 
+/** What a window sends and how its reply's times map back. A window
+ * without a skip is one range of the track, sent with its offset, so the
+ * provider returns track times. A spliced one (skip) is its pieces joined,
+ * sent from 0 with its speech regions in that joined time, and every time
+ * in its reply is mapped back to the track: one in the shared audio from the
+ * window's start, one after it from the end of the skip. */
+function splice(w: TranscribeWindow) {
+  const pieces = windowPieces(w);
+  const skip = w.skip;
+  const lead = pieces[0]!.endMs - pieces[0]!.startMs;
+  const toTrack = (t: number) =>
+    !skip ? t : t < lead ? w.startMs + t : skip.endMs + (t - lead);
+  return {
+    offsetMs: skip ? 0 : w.startMs,
+    pcm(track: Int16Array) {
+      if (!skip)
+        return track.subarray(
+          w.startMs * SAMPLES_PER_MS,
+          w.endMs * SAMPLES_PER_MS,
+        );
+      const parts = pieces.map((p) =>
+        track.subarray(p.startMs * SAMPLES_PER_MS, p.endMs * SAMPLES_PER_MS),
+      );
+      const joined = new Int16Array(parts.reduce((n, p) => n + p.length, 0));
+      let at = 0;
+      for (const part of parts) {
+        joined.set(part, at);
+        at += part.length;
+      }
+      return joined;
+    },
+    regions(regions: readonly TimeRange[]): readonly TimeRange[] {
+      if (!skip) return regions;
+      let local = 0;
+      return pieces.flatMap((p) => {
+        const base = local;
+        local += p.endMs - p.startMs;
+        return regions
+          .filter((r) => r.endMs > p.startMs && r.startMs < p.endMs)
+          .map((r) => ({
+            startMs: base + Math.max(r.startMs, p.startMs) - p.startMs,
+            endMs: base + Math.min(r.endMs, p.endMs) - p.startMs,
+          }));
+      });
+    },
+    toTrack(utterances: TranscribedUtterance[]): TranscribedUtterance[] {
+      if (!skip) return utterances;
+      return utterances.map((u) => ({
+        ...u,
+        startMs: toTrack(u.startMs),
+        endMs: toTrack(u.endMs),
+        words: u.words.map((word) => ({
+          ...word,
+          startMs: toTrack(word.startMs),
+          endMs: toTrack(word.endMs),
+        })),
+      }));
+    },
+  };
+}
+
 /** The stage's lease stopped holding (the recording was deleted, the account
  * began closing, or another stage took over): nothing more is spent. */
 export class LeaseLostError extends Error {
@@ -139,7 +202,7 @@ export class DeadlineError extends Error {
  * middle, leaving a third piece; then the window is not split. */
 function halves(w: TranscribeWindow, regions: readonly TimeRange[]) {
   const length = w.endMs - w.startMs;
-  const maxWindowMs = Math.ceil(length / 2) + WINDOW_OVERLAP_MS;
+  const maxWindowMs = Math.ceil(sentMs(w) / 2) + WINDOW_OVERLAP_MS;
   if (WINDOW_OVERLAP_MS * 2 >= maxWindowMs) return undefined;
   const pieces = planWindows(
     length,
@@ -156,6 +219,14 @@ function halves(w: TranscribeWindow, regions: readonly TimeRange[]) {
     endMs: p.endMs + w.startMs,
     ownedStartMs: p.ownedStartMs + w.startMs,
     ownedEndMs: p.ownedEndMs + w.startMs,
+    ...(p.skip
+      ? {
+          skip: {
+            startMs: p.skip.startMs + w.startMs,
+            endMs: p.skip.endMs + w.startMs,
+          },
+        }
+      : {}),
   }));
   return pieces.length === 2
     ? (pieces as [TranscribeWindow, TranscribeWindow])
@@ -308,7 +379,9 @@ export async function transcribeRecording(
       track.role,
       n,
       createHash("sha256")
-        .update(`${track.hash}\n${deps.provider.id}\n${w.startMs}\n${w.endMs}`)
+        .update(
+          `${track.hash}\n${deps.provider.id}\n${w.startMs}\n${w.endMs}${w.skip ? `\n${w.skip.startMs}\n${w.skip.endMs}` : ""}`,
+        )
         .digest("hex")
         .slice(0, 32),
       half,
@@ -322,10 +395,11 @@ export async function transcribeRecording(
       track.seconds += reused.audioSeconds;
       return reused.utterances;
     }
-    if (half && !timeFor(w.endMs - w.startMs)) throw new DeadlineError();
+    if (half && !timeFor(sentMs(w))) throw new DeadlineError();
     // A whole track in one window is sent as uploaded; a window of a
     // longer one is written as its own file for the provider to read.
-    const whole = w.startMs === 0 && w.endMs >= track.durationMs;
+    const whole = w.startMs === 0 && w.endMs >= track.durationMs && !w.skip;
+    const sent = splice(w);
     const object = whole
       ? track.object
       : sttRawObject(
@@ -350,15 +424,7 @@ export async function transcribeRecording(
       );
     try {
       if (!whole)
-        await guardedWrite(
-          object,
-          encodeFlacVerbatim(
-            track.pcm.subarray(
-              w.startMs * SAMPLES_PER_MS,
-              w.endMs * SAMPLES_PER_MS,
-            ),
-          ),
-        );
+        await guardedWrite(object, encodeFlacVerbatim(sent.pcm(track.pcm)));
       await ensureActive();
       let transcript;
       try {
@@ -366,16 +432,16 @@ export async function transcribeRecording(
           audio: { kind: "gcs", uri: deps.gcs.uri(object) },
           mimeType: "audio/flac",
           trackRole: track.role,
-          durationMs: w.endMs - w.startMs,
-          offsetMs: w.startMs,
-          speechRegions: track.regions,
+          durationMs: sentMs(w),
+          offsetMs: sent.offsetMs,
+          speechRegions: sent.regions(track.regions),
           signal,
         });
       } catch (error) {
         // A cut-off reply was paid for: its audio counts, as the provider
         // billed it, and a whole window remembers it was cut off.
         if (error instanceof TranscriptionError && error.code === "truncated") {
-          const seconds = (w.endMs - w.startMs) / 1000;
+          const seconds = sentMs(w) / 1000;
           track.spent += seconds;
           await deps.onProviderUsage?.(seconds);
           if (!half) await keep({ v: 1, truncated: true });
@@ -384,6 +450,7 @@ export async function transcribeRecording(
       }
       track.seconds += transcript.audioSeconds;
       track.spent += transcript.audioSeconds;
+      const utterances = sent.toTrack(transcript.utterances);
       // Counted first (it never throws), so the paid seconds count even if
       // the recording went away meanwhile. Then kept, before anything else
       // can fail, so a later failure (another window, the publish) does not
@@ -393,11 +460,11 @@ export async function transcribeRecording(
         await keep({
           v: 1,
           audioSeconds: transcript.audioSeconds,
-          utterances: transcript.utterances,
+          utterances,
         })
       )
         deps.onWindowKept?.();
-      return transcript.utterances;
+      return utterances;
     } finally {
       if (!whole) await deps.gcs.deleteObject(object).catch(() => {});
     }
@@ -422,7 +489,10 @@ export async function transcribeRecording(
       for (const [k, half] of split.entries())
         heard.push({
           window: half,
-          utterances: await call(track, n, half, (k + 1) as 1 | 2),
+          // A half whose own time is silent is not sent, as a window's.
+          utterances: half.hasSpeech
+            ? await call(track, n, half, (k + 1) as 1 | 2)
+            : [],
         });
       return stitchSpeakers(heard);
     }
@@ -436,7 +506,7 @@ export async function transcribeRecording(
       {
         canStart: (j) => {
           const w = planned[jobs[j]!.t]!.windows[jobs[j]!.n]!;
-          return timeFor(w.endMs - w.startMs);
+          return timeFor(sentMs(w));
         },
       },
     );

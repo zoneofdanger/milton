@@ -1993,3 +1993,101 @@ test("a call returned as one part per track is stored as alternating turns, blee
   // Splitting changes no billing: one 12 s track billed, two sent.
   expect([result.billed_seconds, result.gemini_seconds]).toEqual([12, 24]);
 });
+
+test("after a long pause a window sends the 30 s before the cut spliced to the next speech, and its times map back to the track", async () => {
+  const MIN = 60_000;
+  // Remote speech for 10 minutes, 18 minutes of silence, then 4 minutes.
+  const gcs = fakeGcs();
+  const bytes = toneFlac(32 * MIN, [
+    [0, 10 * MIN],
+    [28 * MIN, 32 * MIN],
+  ]);
+  gcs.put("audio/system.flac", bytes);
+  const word = (text: string, startMs: number) => ({
+    text,
+    startMs,
+    endMs: startMs + 400,
+  });
+  const say = (label: string, words: ReturnType<typeof word>[]) => ({
+    speakerLabel: label,
+    startMs: words[0]!.startMs,
+    endMs: words.at(-1)!.endMs,
+    text: words.map((w) => w.text).join(" "),
+    words,
+  });
+  const calls: { offsetMs: number; durationMs: number }[] = [];
+  // Hears in the audio it is sent, in that audio's own time plus the offset,
+  // as Gemini does.
+  const provider: TranscriptionProvider = {
+    id: "gemini",
+    async transcribeTrack(input) {
+      calls.push({ offsetMs: input.offsetMs, durationMs: input.durationMs });
+      const at = (localMs: number) => input.offsetMs + localMs;
+      const end = input.durationMs;
+      const utterances =
+        calls.length === 1
+          ? // The first window ends a second after the speech before the pause.
+            [
+              say("A", [
+                word("alpha", at(end - 4_000)),
+                word("bravo", at(end - 3_400)),
+                word("charlie", at(end - 2_800)),
+              ]),
+            ]
+          : // The second: the same words in its spliced shared audio (which
+            // ends a second after them too), then speech 4 minutes on.
+            [
+              say("B", [
+                word("alpha", at(30_000 - 4_000)),
+                word("bravo", at(30_000 - 3_400)),
+                word("charlie", at(30_000 - 2_800)),
+              ]),
+              say("B", [
+                word("delta", at(end - 3_000)),
+                word("echo", at(end - 2_400)),
+              ]),
+            ];
+      return {
+        provider: "gemini",
+        model: "fixture-transcribe",
+        audioSeconds: input.durationMs / 1000,
+        utterances,
+      };
+    },
+  };
+  const result = await transcribeRecording(
+    { gcs: gcs.client, provider },
+    {
+      userId: "fixture-user",
+      recordingId: "3f2b8c1e-7a4d-4e2f-9b6a-0c1d2e3f4a5b",
+      captureMode: "mic_only",
+      tracks: [
+        {
+          role: "system",
+          object: "audio/system.flac",
+          bytes: bytes.byteLength,
+          duration_ms: 32 * MIN,
+        },
+      ],
+    },
+  );
+  // 10 minutes and a second, then the 30 s before the cut and the 4 minutes
+  // from a second before the speech at 28: the pause is never sent.
+  expect(calls).toEqual([
+    { offsetMs: 0, durationMs: 10 * MIN + 1_000 },
+    { offsetMs: 0, durationMs: 30_000 + 4 * MIN + 1_000 },
+  ]);
+  // Times on the far side of the pause are the track's, and the speaker
+  // keeps the label matched on the shared words.
+  expect(
+    result.segments.map((s) => [s.speaker, s.start_ms, s.end_ms, s.text]),
+  ).toEqual([
+    [
+      "system:speaker_1",
+      10 * MIN - 3_000,
+      10 * MIN - 1_400,
+      "alpha bravo charlie",
+    ],
+    ["system:speaker_1", 32 * MIN - 3_000, 32 * MIN - 2_000, "delta echo"],
+  ]);
+});

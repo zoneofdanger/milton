@@ -218,9 +218,10 @@ flight (about 96 MB each), about 1.4 GB at the peak by arithmetic, not measured.
 - Transcribe reads each track and checks it is the file finalize recorded (its size
   and STREAMINFO duration) before decoding, letting the file go once decoded and before
   the next track is read, so a file is held beside samples only while it decodes. It
-  skips a track without speech, sends a track of at most 25 minutes whole (as its
-  `gs://` object) and a longer one as verbatim FLAC windows under `stt-raw/` (deleted
-  once sent). Both tracks' windows go through one pool, four at a time
+  skips a track without speech, sends a track of at most 25 minutes with no long pause
+  at either end whole (as its `gs://` object), and otherwise verbatim FLAC windows
+  under `stt-raw/` (deleted once sent); a spliced window's pieces are joined into one
+  file, sent from 0, and every time in its reply is mapped back to the track. Both tracks' windows go through one pool, four at a time
   (`WINDOW_CONCURRENCY`): a 4-hour dual-track call is 20 to 40 windows, 5 to 10 rounds
   of provider calls; whether that fits in one try has not been measured, as no call
   that long has been run. When one window fails the pool starts no new window but lets
@@ -505,13 +506,21 @@ fetches, so they make no network or paid call.
 - `stt/energy-gate`, on 16-bit PCM:
   - Speech is 300 ms or more of 30 ms frames above −40 dBFS; a track without it is
     never sent to a provider.
-  - Tracks over 25 minutes are planned as windows of at most 25 minutes with
-    30 seconds of overlap, cut at the latest pause after half a window, or at the
-    bound when speech never pauses. A cut falls 1 second after the speech before the
-    pause (`CUT_AFTER_SPEECH_MS`, or the pause's middle when sooner), so the next
-    window's 30 seconds of shared audio hold that speech even after a pause of a
-    minute or more. Each window owns the time from its start's cut to its end; one
-    whose own time holds no speech is not sent.
+  - Tracks are planned as windows that send at most 25 minutes, 30 seconds of overlap
+    included. A window is cut at the last pause before that bound when no speech
+    follows it before the bound (wherever in the window it falls), else at the latest
+    pause after half its own audio, or at the bound when speech never pauses. A cut
+    falls 1 second after the speech before the pause (`CUT_AFTER_SPEECH_MS`, or the
+    pause's middle when sooner), so the next window's 30 seconds of shared audio hold
+    that speech. A pause of 30 seconds or more (`SKIP_PAUSE_MS`) is never sent at a
+    window's edge: the first window starts a second before the first speech, the last
+    ends a second after the last, and after a cut at such a pause the next window
+    sends the 30 seconds before the cut spliced to the audio from a second before the
+    next speech (`skip`), so a pause longer than a window is never sent at all. Each
+    window owns the time from its start's cut to its end; one whose own time holds no
+    speech is not sent. Known limits: a pause inside a window that is not cut there is
+    still sent, and a speaker who said nothing in the 30 seconds before a cut gets a
+    new label after it, as no shared word matches them.
   - Speaker labels, which restart in each window, are matched one to one across
     windows by the words both windows heard (two or more agreeing), then renamed
     `speaker_1`, `speaker_2` and so on in order of first speech. An utterance that

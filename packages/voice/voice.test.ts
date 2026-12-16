@@ -16,6 +16,7 @@ import {
   detectSpeech,
   overlapTags,
   planWindows,
+  sentMs,
   splitTurns,
   stitchSpeakers,
   tagBleed,
@@ -157,7 +158,7 @@ describe("energy gate", () => {
     expect(gated.peakDbfs).toBeCloseTo(-20, 0);
   });
 
-  test("windows stay within 25 minutes, overlap included, and cut in silence", () => {
+  test("windows send at most 25 minutes, overlap included, cut in silence, and never send a long pause at their edges", () => {
     const regions = [
       { startMs: 0, endMs: 18 * MIN },
       { startMs: 19 * MIN, endMs: 40 * MIN },
@@ -165,9 +166,11 @@ describe("energy gate", () => {
     ];
     const windows = planWindows(70 * MIN, regions);
     for (const w of windows)
-      expect(w.endMs - w.startMs).toBeLessThanOrEqual(GEMINI_CHUNK_MAX_MS);
+      expect(sentMs(w)).toBeLessThanOrEqual(GEMINI_CHUNK_MAX_MS);
     // Each cut falls a second after the speech before a pause, so the next
-    // window's 30 s of shared audio holds that speech.
+    // window's 30 s of shared audio holds that speech; the minute's pause
+    // after it is not sent: the window's own audio starts a second before
+    // the next speech.
     expect(windows[0]).toMatchObject({
       startMs: 0,
       ownedEndMs: 18 * MIN + 1_000,
@@ -176,27 +179,54 @@ describe("energy gate", () => {
       startMs: 17.5 * MIN + 1_000,
       ownedStartMs: 18 * MIN + 1_000,
       ownedEndMs: 40 * MIN + 1_000,
+      skip: { startMs: 18 * MIN + 1_000, endMs: 19 * MIN - 1_000 },
     });
     expect(windows.at(-1)!.ownedEndMs).toBe(70 * MIN);
     for (let k = 1; k < windows.length; k++)
       expect(windows[k]!.ownedStartMs).toBe(windows[k - 1]!.ownedEndMs);
     // Speech that never pauses is cut at the bound.
     const solid = planWindows(60 * MIN, [{ startMs: 0, endMs: 60 * MIN }]);
-    expect(solid.map((w) => [w.startMs, w.endMs])).toEqual([
-      [0, 25 * MIN],
-      [24.5 * MIN, 49.5 * MIN],
-      [49 * MIN, 60 * MIN],
+    expect(solid.map((w) => [w.startMs, w.endMs, w.skip])).toEqual([
+      [0, 25 * MIN, undefined],
+      [24.5 * MIN, 49.5 * MIN, undefined],
+      [49 * MIN, 60 * MIN, undefined],
     ]);
-    // A window whose own time is silent is not sent, though its shared
-    // audio holds the speech before the cut.
-    const trailing = planWindows(50 * MIN, [{ startMs: 0, endMs: 20 * MIN }]);
+    // A pause from 11 to 26 minutes, starting in the window's first half:
+    // the window is cut at it instead of sending 14 minutes of silence, and
+    // the next sends the 30 s before the cut and then the speech at 26.
+    const early = planWindows(40 * MIN, [
+      { startMs: 0, endMs: 11 * MIN },
+      { startMs: 26 * MIN, endMs: 40 * MIN },
+    ]);
     expect(
-      trailing.map((w) => [w.startMs, w.ownedStartMs, w.hasSpeech]),
+      early.map((w) => [w.startMs, w.ownedStartMs, w.ownedEndMs, w.skip]),
     ).toEqual([
-      [0, 0, true],
-      [19.5 * MIN + 1_000, 20 * MIN + 1_000, false],
-      [44 * MIN + 1_000, 44.5 * MIN + 1_000, false],
+      [0, 0, 11 * MIN + 1_000, undefined],
+      [
+        10.5 * MIN + 1_000,
+        11 * MIN + 1_000,
+        40 * MIN,
+        { startMs: 11 * MIN + 1_000, endMs: 26 * MIN - 1_000 },
+      ],
     ]);
+    expect(sentMs(early[1]!)).toBe(30_000 + 14 * MIN + 1_000);
+    // A pause longer than a window is never sent, whole or in part.
+    const long = planWindows(70 * MIN, [
+      { startMs: 0, endMs: 10 * MIN },
+      { startMs: 60 * MIN, endMs: 70 * MIN },
+    ]);
+    expect(long.map((w) => sentMs(w))).toEqual([
+      10 * MIN + 1_000,
+      30_000 + 10 * MIN + 1_000,
+    ]);
+    // Silence before the first speech and after the last is not sent; the
+    // windows still own the whole track.
+    const edges = planWindows(50 * MIN, [
+      { startMs: 5 * MIN, endMs: 20 * MIN },
+    ]);
+    expect(
+      edges.map((w) => [w.startMs, w.endMs, w.ownedStartMs, w.ownedEndMs]),
+    ).toEqual([[5 * MIN - 1_000, 20 * MIN + 1_000, 0, 50 * MIN]]);
     // A short track is one window; a silent one is never sent.
     expect(planWindows(10 * MIN, [])).toEqual([
       {

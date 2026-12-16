@@ -276,6 +276,12 @@ signed for distribution yet; the voice API it calls has been live since 2026-12-
   sign-in to its account uploads it. Each sign-in, sign-out and expiry starts a new
   generation, and a refresh from an older one changes nothing, so a late refresh never
   overwrites a newer sign-in or clears a fresh grant.
+- When the Milton account is deleted elsewhere (on the web, or by Milton), its credential
+  is refused and the app signs out as above. By design it keeps every recording held on
+  this Mac and every transcript file in the transcripts folder: they are the person's
+  copies, and nothing on this Mac deletes them because the account is gone. The recordings
+  stay listed under that account, never upload to another one, and go only when the person
+  discards them; the transcript files stay until the person removes them.
 
 ## Transcript sync
 

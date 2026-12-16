@@ -20,6 +20,7 @@ import {
 import {
   MAX_TRANSCRIBE_ATTEMPTS,
   SLOW_RETRY_SECONDS,
+  SYNC_CONTENT_BATCH,
 } from "../src/voice/store";
 import { transcribeRecording } from "../src/voice/transcribe";
 import { SummarizeError } from "@milton/voice/summarize/gemini-summarize";
@@ -1264,6 +1265,41 @@ test("a removal stands when storage can't be cleared, and the reaper finishes it
     expect(f.gcs.objects.has(fresh)).toBe(true);
   } finally {
     quiet.mockRestore();
+    await f.local.dispose();
+  }
+});
+
+test("a sync reads its recordings' content a batch at a time, each recording's own", async () => {
+  const f = await voiceFixture();
+  try {
+    const { token } = await f.account("voice-sync-batch");
+    // Eleven, one more than a batch, so the page needs two.
+    expect(SYNC_CONTENT_BATCH).toBe(10);
+    const ids: string[] = [];
+    for (let n = 0; n < 11; n++) {
+      const { id } = await f.upload(
+        token,
+        { mic },
+        { title: `Fictional standup ${n}` },
+      );
+      await f.call(token, "POST", `/v1/recordings/${id}/finalize`);
+      expect((await f.runTask(f.tasks.queued.length - 1)).body.status).toBe(
+        "transcript_ready",
+      );
+      ids.push(id);
+    }
+    const queries = spyOn(f.local.db, "query");
+    const synced = await f.call(token, "GET", "/v1/sync?after_seq=0&limit=50");
+    // Three to reach the page (the token, the access check, the page), then
+    // three per batch of content: not three per recording.
+    expect(queries.mock.calls.length).toBe(3 + 2 * 3);
+    queries.mockRestore();
+    expect(synced.body.items.map((i: any) => i.id)).toEqual(ids);
+    for (const item of synced.body.items) {
+      expect(item.markdown).toContain(item.id);
+      expect(item.markdown).toContain("Fictional mic words about lunch.");
+    }
+  } finally {
     await f.local.dispose();
   }
 });

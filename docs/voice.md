@@ -139,7 +139,11 @@ above its login's 30 s statement timeout (its pool sets the same 30 s).
 - `GET /v1/sync?after_seq=&limit=` (1 to 50, default 20, at most 8 MiB) answers changes
   in order: each recording as it is, with its Markdown once readable, or
   `{id, sync_seq, deleted: true}`, then `next_seq` and `has_more`. Every change a
-  person or stage makes takes the account's next `sync_seq`. Read-only connections
+  person or stage makes takes the account's next `sync_seq`. The readable recordings'
+  speakers, segments and summaries are read 10 recordings at a time
+  (`SYNC_CONTENT_BATCH`), three queries a batch, and rendering stops at the byte
+  budget. A summarize stage moving a recording to `summarizing` takes a new `sync_seq` on purpose: the Mac app
+  shows the status and files `summarizing` under processing. Read-only connections
   (`milton:read`, `read` keys) receive 403 `transcripts_off` on `/v1/sync` and
   `/v1/recordings/{id}` when `mcp_transcripts_enabled` is false; write connections (such
   as the Mac app) keep syncing.

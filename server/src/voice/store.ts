@@ -399,36 +399,63 @@ export type SummaryRow = {
   created_at: Date;
 };
 
+export type RecordingContent = {
+  speakers: SpeakerRow[];
+  segments: SegmentRow[];
+  summary: SummaryRow | undefined;
+};
+
+/** Several recordings' speakers, segments in order and current summaries,
+ * in three queries whatever their number. */
+export async function recordingContents(
+  db: StoreSession,
+  userId: string,
+  recordingIds: string[],
+) {
+  const out = new Map<string, RecordingContent>(
+    recordingIds.map((id) => [
+      id,
+      { speakers: [], segments: [], summary: undefined },
+    ]),
+  );
+  if (!recordingIds.length) return out;
+  const ids = sql`ANY(${sql.param(recordingIds)}::uuid[])`;
+  const [speakers, segments, summaries] = [
+    await db.query<SpeakerRow & { recording_id: string }>(
+      sql`SELECT recording_id,id,raw_label,display_name,suggested_name,suggestion_evidence,role,person_id FROM voice_speakers WHERE user_id=${userId} AND recording_id=${ids} ORDER BY recording_id,raw_label`,
+    ),
+    await db.query<SegmentRow & { recording_id: string }>(
+      sql`SELECT recording_id,speaker_id,seq,start_ms,end_ms,text,bleed_suppressed FROM voice_segments WHERE user_id=${userId} AND recording_id=${ids} ORDER BY recording_id,seq`,
+    ),
+    await db.query<SummaryRow & { recording_id: string }>(
+      sql`SELECT recording_id,version,markdown,structured_json->>'tldr' AS tldr,model,created_at FROM voice_summaries WHERE user_id=${userId} AND recording_id=${ids} AND is_current`,
+    ),
+  ];
+  for (const { recording_id, ...row } of speakers)
+    out.get(recording_id)?.speakers.push(row);
+  for (const { recording_id, ...row } of segments)
+    out.get(recording_id)?.segments.push(row);
+  for (const { recording_id, ...row } of summaries) {
+    const content = out.get(recording_id);
+    if (content) content.summary = row;
+  }
+  return out;
+}
+
 /** A recording's speakers, segments in order and current summary. */
 export async function recordingContent(
   db: StoreSession,
   userId: string,
   recordingId: string,
 ) {
-  const [speakers, segments, summaries] = [
-    await db.query<SpeakerRow>(
-      sql`SELECT id,raw_label,display_name,suggested_name,suggestion_evidence,role,person_id FROM voice_speakers WHERE user_id=${userId} AND recording_id=${recordingId} ORDER BY raw_label`,
-    ),
-    await db.query<SegmentRow>(
-      sql`SELECT speaker_id,seq,start_ms,end_ms,text,bleed_suppressed FROM voice_segments WHERE user_id=${userId} AND recording_id=${recordingId} ORDER BY seq`,
-    ),
-    await db.query<SummaryRow>(
-      sql`SELECT version,markdown,structured_json->>'tldr' AS tldr,model,created_at FROM voice_summaries WHERE user_id=${userId} AND recording_id=${recordingId} AND is_current`,
-    ),
-  ];
-  return { speakers, segments, summary: summaries[0] };
+  return (await recordingContents(db, userId, [recordingId])).get(recordingId)!;
 }
 
-/** The recording's synced Markdown file. */
-export async function renderRecording(
-  db: StoreSession,
+/** The recording's synced Markdown file, from its content. */
+export function renderRecordingWith(
   recording: RecordingRow,
+  { speakers, segments, summary }: RecordingContent,
 ) {
-  const { speakers, segments, summary } = await recordingContent(
-    db,
-    recording.user_id,
-    recording.id,
-  );
   return renderRecordingMarkdown({
     recording: {
       id: recording.id,
@@ -451,6 +478,14 @@ export async function renderRecording(
       : null,
   });
 }
+
+/** Readable recordings one sync reads the content of at a time. A page is
+ * at most 50 (the route's cap), so 10 at a time is 3 queries per 10 rather
+ * than per recording, 15 for a full page instead of 150; and a batch holds
+ * at most 10 transcripts, a few MB even of 4-hour calls (about 300 KB of
+ * Markdown each, by arithmetic, not measured), before the 8 MB byte budget
+ * stops the page. */
+export const SYNC_CONTENT_BATCH = 10;
 
 export interface NewRecording {
   id: string;
@@ -891,7 +926,24 @@ export function voiceStore(db: StoreDatabase, userId: string) {
       ).map(asRecording);
       const items: SyncItem[] = [];
       let bytes = 0;
-      for (const row of rows.slice(0, limit)) {
+      let contents = new Map<string, RecordingContent>();
+      const page = rows.slice(0, limit);
+      for (const [i, row] of page.entries()) {
+        // The next readable recordings' content, read together.
+        if (
+          !row.deleted_at &&
+          READABLE.includes(row.status) &&
+          !contents.has(row.id)
+        )
+          contents = await recordingContents(
+            db,
+            userId,
+            page
+              .slice(i)
+              .filter((r) => !r.deleted_at && READABLE.includes(r.status))
+              .slice(0, SYNC_CONTENT_BATCH)
+              .map((r) => r.id),
+          );
         const item: SyncItem = row.deleted_at
           ? { id: row.id, sync_seq: row.sync_seq, deleted: true }
           : {
@@ -903,7 +955,7 @@ export function voiceStore(db: StoreDatabase, userId: string) {
               recorded_at: row.recorded_at.toISOString(),
               duration_ms: row.duration_ms,
               ...(READABLE.includes(row.status)
-                ? { markdown: await renderRecording(db, row) }
+                ? { markdown: renderRecordingWith(row, contents.get(row.id)!) }
                 : {}),
             };
         const size = Buffer.byteLength(JSON.stringify(item));

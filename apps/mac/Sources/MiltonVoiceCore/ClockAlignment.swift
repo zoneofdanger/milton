@@ -84,6 +84,35 @@ public struct AnchorTimeline: Sendable {
     }
 }
 
+extension AnchorTimeline {
+    /// The inverse of `hostSeconds(at:)`: the (fractional) sample index heard at host time
+    /// `host`, within the last span that started by then, extrapolated with its nearest slope.
+    public func sample(atHost host: Double) -> Double {
+        guard !spans.isEmpty else { return host * PCM.sampleRate }
+        var anchors = spans[0]
+        for s in spans where s[0].hostSeconds <= host { anchors = s }
+        guard anchors.count > 1 else {
+            let a = anchors[0]
+            return Double(a.sampleIndex) + (host - a.hostSeconds) * PCM.sampleRate
+        }
+        var lo = 0, hi = anchors.count - 1
+        if host <= anchors[0].hostSeconds {
+            hi = 1
+        } else if host >= anchors[hi].hostSeconds {
+            lo = hi - 1
+        } else {
+            while hi - lo > 1 {
+                let mid = (lo + hi) / 2
+                if anchors[mid].hostSeconds <= host { lo = mid } else { hi = mid }
+            }
+        }
+        let a = anchors[lo], b = anchors[hi]
+        let dh = b.hostSeconds - a.hostSeconds
+        guard dh > 0 else { return Double(a.sampleIndex) + (host - a.hostSeconds) * PCM.sampleRate }
+        return Double(a.sampleIndex) + (host - a.hostSeconds) * Double(b.sampleIndex - a.sampleIndex) / dh
+    }
+}
+
 /// Emits an anchor every `interval` seconds of output samples, stamped with the input
 /// buffer's `mHostTime`.
 public struct ClockAnchorTracker: Sendable {
@@ -104,6 +133,9 @@ public struct ClockAnchorTracker: Sendable {
         return a
     }
 
+    /// Anchors the next buffer whatever the interval: a new device means a new clock.
+    public mutating func anchorNext() { nextAnchorAt = samples }
+
     /// Measured clock rate against the host clock, in ppm (positive: the device runs fast).
     public var measuredPPM: Double? {
         guard let f = anchors.first, let l = anchors.last, l.sampleIndex > f.sampleIndex else { return nil }
@@ -112,7 +144,8 @@ public struct ClockAnchorTracker: Sendable {
     }
 }
 
-/// The voice API's `time_anchors`: `{track_ms, wall_time}`, at most 2,000 (api.ts).
+/// The voice API's `time_anchors`: `{track_ms, wall_time}`, at most 2,000 (api.ts), inside a
+/// request body the server caps at 65,536 bytes.
 public struct TimeAnchor: Codable, Sendable, Equatable {
     public var trackMs: Int
     public var wallTime: String
@@ -120,19 +153,50 @@ public struct TimeAnchor: Codable, Sendable, Equatable {
 
     public static let maxCount = 2_000
 
-    /// Maps mic-track anchors to wall-clock time through the recording's start pair
-    /// (host time and wall time read together), thinned evenly to at most `maxCount`.
+    /// Maps mic-track anchors, sorted by sample, to wall-clock time through the recording's
+    /// start pair (host time and wall time read together). Not thinned:
+    /// `CreateRecordingRequest.fitted` thins them to fit the body.
     public static func from(anchors: [ClockAnchor], startHostSeconds: Double, startWall: Date) -> [TimeAnchor] {
-        var picked = anchors.sorted { $0.sampleIndex < $1.sampleIndex }
-        if picked.count > maxCount {
-            let step = Double(picked.count - 1) / Double(maxCount - 1)
-            picked = (0..<maxCount).map { picked[Int((Double($0) * step).rounded())] }
-        }
-        return picked.map { a in
+        anchors.sorted { $0.sampleIndex < $1.sampleIndex }.map { a in
             let wall = startWall.addingTimeInterval(a.hostSeconds - startHostSeconds)
             let ms = Int((Double(a.sampleIndex) / PCM.sampleRate * 1000).rounded())
             return TimeAnchor(trackMs: min(max(ms, 0), Int(RecordingLimits.maxRecordingSeconds * 1000)),
                               wallTime: ISO8601.string(wall))
+        }
+    }
+
+    /// Indexes (in sample order) thinning must keep: the first, the last, and the anchors on
+    /// either side of each route change, where the clock is discontinuous.
+    public static func mustKeep(_ anchors: [ClockAnchor], discontinuities: [Int64]) -> Set<Int> {
+        let sorted = anchors.sorted { $0.sampleIndex < $1.sampleIndex }
+        guard !sorted.isEmpty else { return [] }
+        var keep: Set<Int> = [0, sorted.count - 1]
+        for cut in discontinuities {
+            guard let after = sorted.firstIndex(where: { $0.sampleIndex >= cut }) else { continue }
+            keep.insert(after)
+            if after > 0 { keep.insert(after - 1) }
+        }
+        return keep
+    }
+}
+
+extension CreateRecordingRequest {
+    /// Well under the server's 65,536-byte request body limit.
+    public static let maxBodyBytes = 56 * 1024
+
+    /// This request with `timeAnchors` thinned evenly (keeping the `keep` indexes) until there
+    /// are at most 2,000 and the whole JSON body, as sent, is at most `maxBytes`.
+    public func fitted(timeAnchors anchors: [TimeAnchor], keep: Set<Int>, maxBytes: Int = maxBodyBytes) throws -> CreateRecordingRequest {
+        var out = self
+        guard !anchors.isEmpty else { out.timeAnchors = nil; return out }
+        var stride = max(1, Int((Double(anchors.count) / Double(TimeAnchor.maxCount)).rounded(.up)))
+        while true {
+            let picked = anchors.indices.filter { $0 % stride == 0 || keep.contains($0) || $0 == anchors.count - 1 }
+            out.timeAnchors = picked.map { anchors[$0] }
+            let bytes = try VoiceAPIClient.encoder.encode(out).count
+            let fits = picked.count <= TimeAnchor.maxCount && bytes <= maxBytes
+            if fits || picked.count <= max(keep.count, 2) { return out }
+            stride += max(1, stride / 4)
         }
     }
 }
@@ -140,6 +204,8 @@ public struct TimeAnchor: Codable, Sendable, Equatable {
 /// Server limits the app must stay inside (packages/voice types.ts).
 public enum RecordingLimits {
     public static let maxRecordingSeconds: Double = 4 * 3600
+    /// 4 hours of 16 kHz samples: 230,400,000 per track.
+    public static let maxTrackFrames: Int64 = 4 * 3600 * 16_000
     /// 1.05 times 4 hours of 16 kHz 16-bit PCM.
     public static let maxTrackBytes: Int64 = Int64((4.0 * 3600 * 16_000 * 2 * 1.05).rounded(.up))
     public static let minTrackBytes: Int64 = 44

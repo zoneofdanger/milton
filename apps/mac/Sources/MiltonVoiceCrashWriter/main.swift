@@ -23,7 +23,10 @@ do {
             try session.append(track: track, samples: TestSignal.block(track: track, from: index, count: 1600))
         }
         if iteration % 10 == 0 {
-            for track in session.tracks { try session.addAnchor(track: track, sampleIndex: index, hostTime: HostClock.now) }
+            // One host time for both tracks: they share a clock here, so packaging (which maps
+            // the system track onto the mic's timeline) must leave the signal untouched.
+            let host = HostClock.now
+            for track in session.tracks { try session.addAnchor(track: track, sampleIndex: index, hostTime: host) }
         }
         index += 1600
         iteration += 1

@@ -20,6 +20,21 @@ public enum VoiceError: Error, CustomStringConvertible, Equatable {
 
 /// 16 kHz mono 16-bit PCM: the format every track is kept and uploaded in (as FLAC).
 public enum PCM {
+    /// A copy of a device buffer's samples, made inside the callback that lends it.
+    public static func copy(_ buf: AVAudioPCMBuffer) -> AVAudioPCMBuffer? {
+        guard let out = AVAudioPCMBuffer(pcmFormat: buf.format, frameCapacity: max(buf.frameLength, 1)) else { return nil }
+        out.frameLength = buf.frameLength
+        let src = UnsafeMutableAudioBufferListPointer(UnsafeMutablePointer(mutating: buf.audioBufferList))
+        let dst = UnsafeMutableAudioBufferListPointer(out.mutableAudioBufferList)
+        for (i, b) in src.enumerated() where i < dst.count {
+            guard let from = b.mData, let to = dst[i].mData else { continue }
+            let n = min(b.mDataByteSize, dst[i].mDataByteSize)
+            memcpy(to, from, Int(n))
+            dst[i].mDataByteSize = n
+        }
+        return out
+    }
+
     public static let sampleRate: Double = 16_000
     public static let bytesPerSample = 2
 
@@ -48,21 +63,34 @@ public enum PCM {
     public static func fromInt16(_ x: [Int16]) -> [Float] { x.map { Float($0) / 32767 } }
 
     /// Little-endian bytes of 16-bit samples, as CAF segments and FLAC input hold them.
+    /// (A plain copy on this little-endian Mac: a 4-hour track streams through here.)
     public static func littleEndianBytes(_ samples: ArraySlice<Int16>) -> Data {
+        #if _endian(little)
+        return samples.withUnsafeBufferPointer { Data(buffer: $0) }
+        #else
         var d = Data(count: samples.count * 2)
         d.withUnsafeMutableBytes { raw in
             let out = raw.bindMemory(to: UInt16.self)
             for (i, s) in samples.enumerated() { out[i] = UInt16(bitPattern: s).littleEndian }
         }
         return d
+        #endif
     }
 
     public static func samples(fromLittleEndian d: Data) -> [Int16] {
         let n = d.count / 2
+        guard n > 0 else { return [] }
+        #if _endian(little)
+        return [Int16](unsafeUninitializedCapacity: n) { out, count in
+            d.withUnsafeBytes { raw in _ = memcpy(out.baseAddress!, raw.baseAddress!, n * 2) }
+            count = n
+        }
+        #else
         return d.withUnsafeBytes { raw in
             let b = raw.bindMemory(to: UInt8.self)
             return (0..<n).map { i in Int16(bitPattern: UInt16(b[2 * i]) | (UInt16(b[2 * i + 1]) << 8)) }
         }
+        #endif
     }
 }
 

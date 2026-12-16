@@ -89,4 +89,39 @@ final class CrashRecoveryTests: TempDirTestCase {
             }
         }
     }
+
+    /// A sealed segment that changed after sealing (or vanished, or an open one short of its
+    /// durable frames) makes the recording `damaged`: every file stays byte for byte as found,
+    /// and nothing uploads it until the person chooses Upload anyway.
+    func testDamagedRecordingIsHeldWithItsFilesUntouched() async throws {
+        let j = try RecoveryJournal(directory: tmp)
+        let s = try RecordingSession(journal: j, captureMode: .micOnly, segmentSeconds: 1)
+        try s.append(track: "mic", samples: TestSignal.block(track: "mic", from: 0, count: 24_000))
+        try s.checkpoint() // one sealed segment, one open at 8,000 durable frames
+        let segs = try j.segments(s.id)
+        XCTAssertEqual(segs.map(\.state), ["sealed", "open"])
+        let sealedURL = URL(fileURLWithPath: segs[0].path), openURL = URL(fileURLWithPath: segs[1].path)
+        var bytes = try Data(contentsOf: sealedURL)
+        bytes[100] ^= 0xFF
+        try bytes.write(to: sealedURL)
+        let before = [try Data(contentsOf: sealedURL), try Data(contentsOf: openURL)]
+
+        let report = try XCTUnwrap(CrashRecovery.recoverAll(j).first)
+        XCTAssertTrue(report.damaged)
+        XCTAssertEqual(report.sealedChecksumFailures, 1)
+        let rec = try XCTUnwrap(j.recording(s.id))
+        XCTAssertEqual(rec.state, .damaged)
+        XCTAssertTrue(rec.lastError?.contains("changed") == true)
+        XCTAssertEqual([try Data(contentsOf: sealedURL), try Data(contentsOf: openURL)], before, "no file touched")
+        XCTAssertEqual(try j.segments(s.id).map(\.state), ["sealed", "open"])
+
+        let backend = FakeVoiceBackend()
+        let manager = UploadManager(journal: j, api: VoiceAPIClient(baseURL: URL(string: "https://voice.test")!, transport: backend, auth: StaticAuth()),
+                                    storage: backend, pause: { _ in })
+        let pending = await manager.processPending(accountKey: "key:a")
+        XCTAssertEqual(pending, [:])
+        XCTAssertEqual(backend.requestCount, 0)
+        let o = await manager.retry(s.id, accountKey: "key:a")
+        XCTAssertEqual(o, .finalizedAndDeleted(status: "transcribing"), "Upload anyway sends what is there")
+    }
 }

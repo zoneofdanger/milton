@@ -28,14 +28,15 @@ public final class RecordingSession: @unchecked Sendable {
 
     public init(journal: RecoveryJournal, id: String = UUID().uuidString.lowercased(), captureMode: CaptureMode = .dualTrack,
                 recordedAt: Date = Date(), startHostSeconds: Double = HostClock.seconds(HostClock.now),
-                retention: AudioRetention? = nil, segmentSeconds: Double = 30) throws {
+                retention: AudioRetention? = nil, segmentSeconds: Double = 30, accountKey: String? = nil) throws {
         self.id = id
         self.captureMode = captureMode
         self.journal = journal
         directory = journal.recordingDirectory(id)
         segmentFrames = Int64(segmentSeconds * PCM.sampleRate)
         try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
-        try journal.insertRecording(id: id, captureMode: captureMode, recordedAt: recordedAt, startHostSeconds: startHostSeconds, retention: retention)
+        try journal.insertRecording(id: id, captureMode: captureMode, recordedAt: recordedAt, startHostSeconds: startHostSeconds,
+                                    retention: retention, accountKey: accountKey)
         for t in captureMode.tracks { seqs[t] = -1; totals[t] = 0 }
     }
 
@@ -130,7 +131,8 @@ public final class RecordingSession: @unchecked Sendable {
     }
 }
 
-/// Finds recordings left `recording` (crash, SIGKILL, power loss) and makes them whole.
+/// Finds recordings left `recording` (crash, SIGKILL, power loss) and makes them whole, or,
+/// when something is missing, marks them `damaged` and leaves every file exactly as found.
 public enum CrashRecovery {
     public struct Report: Sendable {
         public var recordingID: String
@@ -139,7 +141,11 @@ public enum CrashRecovery {
         public var tornBytesDropped: Int64 = 0
         public var framesPerTrack: [String: Int64] = [:]
         public var sealedChecksumFailures = 0
+        public var missingSegments = 0
         public var lostBelowDurableMark: Int64 = 0
+        /// A segment was missing or changed, or held fewer frames than the journal had made
+        /// durable: the recording is `damaged` and nothing uploads or deletes it on its own.
+        public var damaged: Bool { sealedChecksumFailures > 0 || missingSegments > 0 || lostBelowDurableMark > 0 }
     }
 
     /// Call at launch and on wake, before any new recording starts.
@@ -147,13 +153,47 @@ public enum CrashRecovery {
         try journal.recordings(in: [.recording]).map { try recover(journal, $0.id) }
     }
 
-    public static func recover(_ journal: RecoveryJournal, _ id: String) throws -> Report {
+    /// Checks every segment first without changing a file. A whole recording is then sealed
+    /// (torn trailing frames dropped, headers patched). A damaged one is left untouched as
+    /// `damaged`, unless `acceptDamage` (the person chose to upload what is there).
+    public static func recover(_ journal: RecoveryJournal, _ id: String, acceptDamage: Bool = false) throws -> Report {
         var r = Report(recordingID: id)
-        for s in try journal.segments(id) {
+        let segs = try journal.segments(id)
+        var problems: [String] = []
+        for s in segs {
             r.segmentsChecked += 1
             let url = URL(fileURLWithPath: s.path)
-            if s.state == "sealed" {
-                if try FileDigest.sha256Hex(url) != s.sha256 { r.sealedChecksumFailures += 1 }
+            let exists = FileManager.default.fileExists(atPath: s.path)
+            switch s.state {
+            case "sealed", "recovered":
+                if !exists {
+                    r.missingSegments += 1
+                    problems.append("\(url.lastPathComponent) missing")
+                } else if try FileDigest.sha256Hex(url) != s.sha256 {
+                    r.sealedChecksumFailures += 1
+                    problems.append("\(url.lastPathComponent) changed")
+                }
+            case "open":
+                // An open row whose file never appeared lost nothing unless frames were durable.
+                let frames = exists ? try CAFSegment.inspect(url).frames : 0
+                if !exists && s.framesDurable > 0 {
+                    r.missingSegments += 1
+                    problems.append("\(url.lastPathComponent) missing")
+                }
+                if frames < s.framesDurable {
+                    r.lostBelowDurableMark += s.framesDurable - frames
+                    if exists { problems.append("\(url.lastPathComponent) short of its durable frames") }
+                }
+            default: continue
+            }
+        }
+        if r.damaged && !acceptDamage {
+            try journal.setState(id, .damaged, reason: "crash_recovery", error: problems.joined(separator: "; "))
+            return r
+        }
+        for s in segs {
+            let url = URL(fileURLWithPath: s.path)
+            if s.state == "sealed" || s.state == "recovered" {
                 r.framesPerTrack[s.track, default: 0] += s.framesFinal ?? 0
                 continue
             }
@@ -165,20 +205,48 @@ public enum CrashRecovery {
                 frames = res.frames
                 r.tornBytesDropped += res.tornBytesDropped
             }
-            if frames < s.framesDurable { r.lostBelowDurableMark += s.framesDurable - frames }
             let sha = exists ? try FileDigest.sha256Hex(url) : ""
             try journal.run("UPDATE segments SET state='recovered', frames_final=?, sha256=? WHERE id=?", [.int(frames), .text(sha), .int(s.id)])
             r.segmentsRecovered += 1
             r.framesPerTrack[s.track, default: 0] += frames
         }
-        try journal.setState(id, .sealed, reason: "crash_recovery")
+        try journal.setState(id, .sealed, reason: acceptDamage && r.damaged ? "damage_accepted" : "crash_recovery")
         return r
     }
 }
 
-/// Encodes each track's sealed or recovered segments, trimmed to the recording's trim time,
-/// into 16 kHz mono FLAC with Core Audio, proves the decode sample-identical (by PCM SHA-256,
-/// streamed) and records the upload row with the file's size, SHA-256 and CRC32C.
+/// Reads one track's sealed or recovered segments in order as one stream of samples.
+final class TrackReader {
+    private var paths: [URL]
+    private var fh: FileHandle?
+
+    init(_ paths: [URL]) { self.paths = paths }
+    deinit { try? fh?.close() }
+
+    /// Up to `n` samples; empty at the end of the track.
+    func read(_ n: Int) throws -> [Int16] {
+        while true {
+            if fh == nil {
+                guard !paths.isEmpty else { return [] }
+                let url = paths.removeFirst()
+                guard FileManager.default.fileExists(atPath: url.path) else { continue }
+                let h = try FileHandle(forReadingFrom: url)
+                try h.seek(toOffset: UInt64(CAFSegmentWriter.headerBytes))
+                fh = h
+            }
+            if let d = try fh?.read(upToCount: n * 2), d.count >= 2 { return PCM.samples(fromLittleEndian: d) }
+            try? fh?.close()
+            fh = nil
+        }
+    }
+}
+
+/// Encodes each track's sealed or recovered segments, trimmed to the recording's trim time
+/// and never past 4 hours, into 16 kHz mono FLAC with Core Audio, proves the decode
+/// sample-identical (by PCM SHA-256, streamed), makes the FLAC durable (F_FULLFSYNC) and only
+/// then records the upload row with the file's size, SHA-256 and CRC32C. A dual-track
+/// recording with clock anchors on both tracks has its system track mapped onto the mic
+/// track's timeline (start offset and drift, `AnchorTimeline`).
 public enum Packager {
     public struct TrackResult: Sendable, Equatable {
         public var track: String
@@ -192,7 +260,9 @@ public enum Packager {
     public static func encode(_ journal: RecoveryJournal, _ id: String) throws -> [TrackResult] {
         guard let rec = try journal.recording(id) else { throw VoiceError.verification("unknown recording") }
         let segs = try journal.segments(id)
-        let maxFrames = rec.trimAt.map { Int64(($0 * PCM.sampleRate).rounded()) }
+        // Every track stops at 4 hours, the server's limit, trim or not.
+        let maxFrames = min(rec.trimAt.map { Int64(($0 * PCM.sampleRate).rounded()) } ?? RecordingLimits.maxTrackFrames,
+                            RecordingLimits.maxTrackFrames)
         var results: [TrackResult] = []
         var tracks = rec.captureMode.tracks
         // A system track that never delivered a sample (the tap failed to start) uploads as
@@ -207,16 +277,32 @@ public enum Packager {
             tracks = ["mic"]
             try journal.run("UPDATE recordings SET capture_mode='mic_only' WHERE id=?", [.text(id)])
         }
+        var alignment: (reference: AnchorTimeline, system: AnchorTimeline)?
+        if tracks == ["mic", "system"] {
+            let mic = try journal.anchors(id, track: "mic"), sys = try journal.anchors(id, track: "system")
+            if !mic.isEmpty && !sys.isEmpty {
+                alignment = (AnchorTimeline(mic, discontinuities: try journal.discontinuities(id, track: "mic")),
+                             AnchorTimeline(sys, discontinuities: try journal.discontinuities(id, track: "system")))
+            }
+        }
         for track in tracks {
             let flac = rec.directory.appendingPathComponent("\(track).flac")
             let encoder = try FLACCodec.Encoder(url: flac)
             var source = SHA256()
-            var remaining = maxFrames ?? Int64.max
-            for s in segs where s.track == track && (s.state == "sealed" || s.state == "recovered") && remaining > 0 {
-                guard FileManager.default.fileExists(atPath: s.path) else { continue }
-                try CAFSegment.forEachChunk(URL(fileURLWithPath: s.path), maxFrames: remaining) { chunk in
-                    try encoder.write(chunk)
-                    source.update(data: PCM.littleEndianBytes(chunk[...]))
+            let reader = TrackReader(segs.filter { $0.track == track && ($0.state == "sealed" || $0.state == "recovered") }
+                .map { URL(fileURLWithPath: $0.path) })
+            let emit: ([Int16]) throws -> Void = { chunk in
+                try encoder.write(chunk)
+                source.update(data: PCM.littleEndianBytes(chunk[...]))
+            }
+            if track == "system", let alignment {
+                try align(reader, reference: alignment.reference, track: alignment.system, maxFrames: maxFrames, emit)
+            } else {
+                var remaining = maxFrames
+                while remaining > 0 {
+                    let chunk = try reader.read(Int(min(65_536, remaining)))
+                    if chunk.isEmpty { break }
+                    try emit(chunk)
                     remaining -= Int64(chunk.count)
                 }
             }
@@ -237,6 +323,7 @@ public enum Packager {
             guard d.bytes >= RecordingLimits.minTrackBytes, d.bytes <= RecordingLimits.maxTrackBytes else {
                 throw VoiceError.verification("\(track) FLAC size \(d.bytes) outside the server's bounds")
             }
+            try Durable.fullSync(flac)
             try journal.run("""
               INSERT OR REPLACE INTO uploads(recording_id, track, flac_path, flac_bytes, flac_sha256, crc32c, state)
               VALUES(?,?,?,?,?,?, 'pending')
@@ -245,6 +332,51 @@ public enum Packager {
         }
         try journal.setState(id, .encoded)
         return results
+    }
+
+    /// Streams `reader` (the system track) resampled onto the reference (mic) timeline: output
+    /// sample k is the track's sample whose host time matches reference sample k, mapped per
+    /// 1 s block and filled by nearest index (a dropped or repeated sample where the clocks
+    /// drift). Before the track started it is silence; it ends where the track's audio does.
+    static func align(_ reader: TrackReader, reference: AnchorTimeline, track: AnchorTimeline, maxFrames: Int64,
+                      block: Int64 = 16_000, _ emit: ([Int16]) throws -> Void) throws {
+        func source(_ k: Int64) -> Int64 { Int64(track.sample(atHost: reference.hostSeconds(at: Double(k))).rounded()) }
+        var buffer: [Int16] = []
+        var bufStart: Int64 = 0
+        var exhausted = false
+        var k: Int64 = 0
+        var s0 = source(0)
+        while k < maxFrames {
+            let k1 = min(k + block, maxFrames)
+            let s1 = max(source(k1), s0)
+            // Drop what lies before this block, reading past any gap.
+            let lo = max(s0, 0)
+            let drop = Int(min(max(lo - bufStart, 0), Int64(buffer.count)))
+            buffer.removeFirst(drop)
+            bufStart += Int64(drop)
+            while bufStart < lo && !exhausted {
+                let skipped = try reader.read(Int(min(lo - bufStart, 65_536)))
+                if skipped.isEmpty { exhausted = true } else { bufStart += Int64(skipped.count) }
+            }
+            while bufStart + Int64(buffer.count) < s1 && !exhausted {
+                let more = try reader.read(65_536)
+                if more.isEmpty { exhausted = true } else { buffer += more }
+            }
+            let len = Int(k1 - k)
+            var out: [Int16] = []
+            out.reserveCapacity(len)
+            let available = bufStart + Int64(buffer.count)
+            for i in 0..<len {
+                let idx = s0 + Int64(i) * (s1 - s0) / Int64(len)
+                if idx < 0 { out.append(0); continue }
+                guard idx >= bufStart, idx < available else { break }
+                out.append(buffer[Int(idx - bufStart)])
+            }
+            if !out.isEmpty { try emit(out) }
+            if out.count < len { return }
+            k = k1
+            s0 = s1
+        }
     }
 }
 

@@ -54,8 +54,7 @@ public final class CAFSegmentWriter {
             let step = writeGranularity > 0 ? writeGranularity : raw.count
             while off < raw.count {
                 let n = min(step, raw.count - off)
-                let w = write(fd, raw.baseAddress! + off, n)
-                guard w == n else { throw VoiceError.io("short write \(w) of \(n): \(String(cString: strerror(errno)))") }
+                try Durable.writeFully(fd, raw.baseAddress! + off, n)
                 off += n
                 if interWriteDelayMicros > 0 && off < raw.count { usleep(interWriteDelayMicros) }
             }
@@ -104,15 +103,48 @@ public struct CAFRecoveryResult: Sendable, Equatable {
     public var headerValid: Bool
 }
 
-public enum CAFSegment {
-    /// Makes a possibly torn segment a valid sealed CAF holding every whole frame that reached
-    /// the file: drops a partial trailing frame, patches the data size, F_FULLFSYNCs.
-    public static func recover(_ url: URL) throws -> CAFRecoveryResult {
+/// POSIX helpers for durable writes.
+public enum Durable {
+    /// Writes all `count` bytes, continuing after a short write and retrying EINTR, so a
+    /// partial write never shifts the samples that follow.
+    static func writeFully(_ fd: Int32, _ base: UnsafeRawPointer, _ count: Int) throws {
+        var done = 0
+        while done < count {
+            let w = Darwin.write(fd, base + done, count - done)
+            if w < 0 {
+                if errno == EINTR { continue }
+                throw VoiceError.io("write: \(String(cString: strerror(errno)))")
+            }
+            guard w > 0 else { throw VoiceError.io("write returned 0") }
+            done += w
+        }
+    }
+
+    /// F_FULLFSYNC (falling back to fsync) on a file that is already written and closed.
+    public static func fullSync(_ url: URL) throws {
         let fd = open(url.path, O_RDWR | O_CLOEXEC)
+        guard fd >= 0 else { throw VoiceError.io("open \(url.lastPathComponent): \(String(cString: strerror(errno)))") }
+        defer { close(fd) }
+        if fcntl(fd, F_FULLFSYNC) != 0 {
+            guard fsync(fd) == 0 else { throw VoiceError.io("fsync \(url.lastPathComponent) failed") }
+        }
+    }
+}
+
+public enum CAFSegment {
+    /// What a segment holds, read only: whole frames, a torn trailing frame's bytes, whether
+    /// its header is this writer's and whether its size was ever patched.
+    public static func inspect(_ url: URL) throws -> CAFRecoveryResult {
+        let fd = open(url.path, O_RDONLY | O_CLOEXEC)
         guard fd >= 0 else { throw VoiceError.io("open \(url.lastPathComponent)") }
         defer { close(fd) }
+        return try inspect(fd: fd)
+    }
+
+    private static func inspect(fd: Int32) throws -> CAFRecoveryResult {
         var st = stat()
         guard fstat(fd, &st) == 0 else { throw VoiceError.io("fstat") }
+        guard lseek(fd, 0, SEEK_SET) == 0 else { throw VoiceError.io("lseek") }
         let len = Int64(st.st_size)
         var head = [UInt8](repeating: 0, count: Int(CAFSegmentWriter.headerBytes))
         let r = read(fd, &head, head.count)
@@ -127,6 +159,18 @@ public enum CAFSegment {
         let frames = payload / Int64(CAFSegmentWriter.bytesPerFrame)
         let torn = payload - frames * Int64(CAFSegmentWriter.bytesPerFrame)
         let unsealed = size == -1 || size != 4 + payload
+        return CAFRecoveryResult(frames: frames, tornBytesDropped: torn, wasUnsealed: unsealed, headerValid: true)
+    }
+
+    /// Makes a possibly torn segment a valid sealed CAF holding every whole frame that reached
+    /// the file: drops a partial trailing frame, patches the data size, F_FULLFSYNCs.
+    public static func recover(_ url: URL) throws -> CAFRecoveryResult {
+        let fd = open(url.path, O_RDWR | O_CLOEXEC)
+        guard fd >= 0 else { throw VoiceError.io("open \(url.lastPathComponent)") }
+        defer { close(fd) }
+        let r = try inspect(fd: fd)
+        guard r.headerValid else { return r }
+        let frames = r.frames, torn = r.tornBytesDropped, unsealed = r.wasUnsealed
         if torn > 0 {
             guard ftruncate(fd, CAFSegmentWriter.headerBytes + frames * 2) == 0 else { throw VoiceError.io("ftruncate") }
         }

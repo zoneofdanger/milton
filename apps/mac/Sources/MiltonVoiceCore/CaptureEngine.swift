@@ -117,6 +117,7 @@ public final class ProcessTapCapture: @unchecked Sendable {
 
     public enum Mode { case globalExcluding([AudioObjectID]), onlyProcesses([AudioObjectID]) }
 
+    /// Creates the tap and its aggregate device; on any error both are destroyed again.
     public init(mode: Mode, muteWhenTapped: Bool = false, name: String) throws {
         let desc: CATapDescription
         switch mode {
@@ -128,14 +129,15 @@ public final class ProcessTapCapture: @unchecked Sendable {
         desc.isPrivate = true
         desc.muteBehavior = muteWhenTapped ? .mutedWhenTapped : .unmuted
         var tap = AudioObjectID(kAudioObjectUnknown)
-        try CA.check(AudioHardwareCreateProcessTap(desc, &tap), "AudioHardwareCreateProcessTap")
-        tapID = tap
-
-        let outputID = try CA.defaultDevice(kAudioHardwarePropertyDefaultSystemOutputDevice)
-        guard let outputUID = CA.string(outputID, kAudioDevicePropertyDeviceUID) else {
-            AudioHardwareDestroyProcessTap(tap)
-            throw VoiceError.audio("no output device UID")
+        var aggID = AudioObjectID(kAudioObjectUnknown)
+        func cleanUp() {
+            if aggID != kAudioObjectUnknown { AudioHardwareDestroyAggregateDevice(aggID) }
+            if tap != kAudioObjectUnknown { AudioHardwareDestroyProcessTap(tap) }
         }
+        do {
+            try CA.check(AudioHardwareCreateProcessTap(desc, &tap), "AudioHardwareCreateProcessTap")
+            let outputID = try CA.defaultDevice(kAudioHardwarePropertyDefaultSystemOutputDevice)
+            guard let outputUID = CA.string(outputID, kAudioDevicePropertyDeviceUID) else { throw VoiceError.audio("no output device UID") }
         let agg: [String: Any] = [
             kAudioAggregateDeviceNameKey: "Milton Voice \(name)",
             kAudioAggregateDeviceUIDKey: UUID().uuidString,
@@ -146,16 +148,16 @@ public final class ProcessTapCapture: @unchecked Sendable {
             kAudioAggregateDeviceSubDeviceListKey: [[kAudioSubDeviceUIDKey: outputUID]],
             kAudioAggregateDeviceTapListKey: [[kAudioSubTapDriftCompensationKey: true, kAudioSubTapUIDKey: desc.uuid.uuidString]],
         ]
-        var aggID = AudioObjectID(kAudioObjectUnknown)
-        let s = AudioHardwareCreateAggregateDevice(agg as CFDictionary, &aggID)
-        guard s == noErr else {
-            AudioHardwareDestroyProcessTap(tap)
-            throw VoiceError.audio("AudioHardwareCreateAggregateDevice failed: OSStatus \(s)")
+            try CA.check(AudioHardwareCreateAggregateDevice(agg as CFDictionary, &aggID), "AudioHardwareCreateAggregateDevice")
+            var asbd = try CA.tapFormat(tap)
+            guard let f = AVAudioFormat(streamDescription: &asbd) else { throw VoiceError.audio("unsupported tap format") }
+            format = f
+        } catch {
+            cleanUp()
+            throw error
         }
+        tapID = tap
         aggregateID = aggID
-        var asbd = try CA.tapFormat(tap)
-        guard let f = AVAudioFormat(streamDescription: &asbd) else { throw VoiceError.audio("unsupported tap format") }
-        format = f
     }
 
     public func start() throws {
@@ -226,17 +228,29 @@ public final class RouteChangeMonitor: @unchecked Sendable {
 
 // MARK: - Frame FIFO
 
-/// A FIFO of 16 kHz samples handed to the silence detector in 20 ms frames.
+/// A FIFO of 16 kHz samples handed to the silence detector in 20 ms frames, bounded so a
+/// track whose partner stalls never grows without limit (the oldest samples go first).
 struct FrameFIFO {
     private var buffer: [Float] = []
     private var head = 0
     var count: Int { buffer.count - head }
-    mutating func append(_ x: [Float]) { buffer += x }
+    /// Appends, then drops the oldest beyond `cap`; returns how many were dropped.
+    @discardableResult
+    mutating func append(_ x: [Float], cap: Int = .max) -> Int {
+        buffer += x
+        let over = count - cap
+        if over > 0 { head += over }
+        compact()
+        return max(over, 0)
+    }
     mutating func pop(_ n: Int) -> [Float] {
         let out = Array(buffer[head..<head + n])
         head += n
-        if head > 16_000 { buffer.removeFirst(head); head = 0 }
+        compact()
         return out
+    }
+    private mutating func compact() {
+        if head > 16_000 { buffer.removeFirst(head); head = 0 }
     }
 }
 
@@ -245,8 +259,14 @@ struct FrameFIFO {
 /// mic (AVAudioEngine input, voice processing explicitly off) plus system audio (a process
 /// tap excluding this app) -> AVAudioConverter -> 16 kHz mono -> rolling CAF segments and the
 /// journal, with 10 s clock anchors, route-change discontinuities, the shared silence
-/// auto-stop and the system-audio permission detector. Hardware-bound: exercised by hand,
-/// not by `swift test` (docs/mac.md lists what is unverified).
+/// auto-stop, a wall-clock 4-hour cap and the system-audio permission detector.
+///
+/// Threads: every device and engine change (start, stop, the sleep seal, a configuration
+/// change, ending the probe) runs on the serial `lifecycle` queue; every sample is copied out
+/// of its device buffer inside the callback and then converted, detected and written on the
+/// serial `work` queue, which alone owns the converters, detectors and FIFOs.
+/// Hardware-bound apart from the ingest and sleep-seal path: exercised by hand, not by
+/// `swift test` (docs/mac.md lists what is unverified).
 public final class CaptureEngine: @unchecked Sendable {
     public struct Levels: Sendable, Equatable {
         public var micDB = -120.0
@@ -262,15 +282,26 @@ public final class CaptureEngine: @unchecked Sendable {
         case error(String)
     }
 
+    /// 30 s of samples: the most either silence FIFO holds while its partner stalls.
+    public static let fifoCapSamples = 30 * 16_000
+    /// After this much one-sided backlog the stalled track counts as silence.
+    static let stallSamples = 2 * 16_000
+
     public let session: RecordingSession
     private let engine = AVAudioEngine()
+    private let lifecycle = DispatchQueue(label: "com.meetmilton.voice.capture-lifecycle")
+    private let work = DispatchQueue(label: "com.meetmilton.voice.capture")
+    // Owned by `lifecycle`.
     private var systemTap: ProcessTapCapture?
     private var probeTap: ProcessTapCapture?
     private var probeNode: AVAudioSourceNode?
+    private var routeMonitor: RouteChangeMonitor?
+    private var micTapInstalled = false
+    private var engineRunning = false
+    private var stopped = false
+    // Owned by `work`.
     private var micConverter: TrackConverter?
     private var sysConverter: TrackConverter?
-    private var routeMonitor: RouteChangeMonitor?
-    private let work = DispatchQueue(label: "com.meetmilton.voice.capture")
     private var micAnchors = ClockAnchorTracker()
     private var systemAnchors = ClockAnchorTracker()
     private var permission = SystemAudioPermissionDetector()
@@ -279,6 +310,8 @@ public final class CaptureEngine: @unchecked Sendable {
     private var pendingMic = FrameFIFO()
     private var pendingSys = FrameFIFO()
     private var lastLevelsAt = 0.0
+    private var startedAt: Double?
+    private var capSignalled = false
     private var checkpointTimer: DispatchSourceTimer?
     private let onEvent: @Sendable (Event) -> Void
 
@@ -288,76 +321,154 @@ public final class CaptureEngine: @unchecked Sendable {
     }
 
     public func start(runPermissionProbe: Bool = true) throws {
+        try lifecycle.sync {
+            do { try startLocked(runPermissionProbe: runPermissionProbe) } catch {
+                teardownLocked()
+                throw error
+            }
+        }
+    }
+
+    private func startLocked(runPermissionProbe: Bool) throws {
         let captureSystem = session.captureMode == .dualTrack
         let s = session
         routeMonitor = RouteChangeMonitor(engine: engine) { [weak self] kind, detail, host in
             try? s.addRouteChange(hostTime: host, kind: kind, detail: detail)
             self?.onEvent(.routeChange(kind))
+            guard let self, kind == "engine_configuration_change" else { return }
+            self.lifecycle.async { self.rebuildMicLocked() }
         }
         let input = engine.inputNode
         try input.setVoiceProcessingEnabled(false) // voice processing explicitly off
         let fmt = input.outputFormat(forBus: 0)
-        micConverter = try TrackConverter(inputFormat: fmt)
-        input.installTap(onBus: 0, bufferSize: 4096, format: fmt) { [weak self] buf, when in
-            guard let self else { return }
-            let host = when.hostTime
-            self.work.async { self.ingest(track: "mic", buf, hostTime: host) }
-        }
-        if captureSystem && runPermissionProbe {
-            // A quiet tone from our own process, heard only by a private muted tap of ourselves.
-            final class Phase: @unchecked Sendable { var value: Float = 0 }
-            let phase = Phase()
-            let src = AVAudioSourceNode { _, _, frameCount, abl -> OSStatus in
-                let buffers = UnsafeMutableAudioBufferListPointer(abl)
-                for f in 0..<Int(frameCount) {
-                    let v = 0.01 * sin(phase.value) // about -40 dBFS
-                    phase.value += 2 * .pi * 440 / 48_000
-                    if phase.value > 2 * .pi { phase.value -= 2 * .pi }
-                    for b in buffers { b.mData!.assumingMemoryBound(to: Float.self)[f] = v }
-                }
-                return noErr
-            }
-            engine.attach(src)
-            engine.connect(src, to: engine.mainMixerNode, format: AVAudioFormat(standardFormatWithSampleRate: 48_000, channels: 1))
-            probeNode = src
-        }
+        let conv = try TrackConverter(inputFormat: fmt)
+        work.sync { micConverter = conv }
+        installMicTapLocked(format: fmt)
+        let probing = captureSystem && runPermissionProbe
+        // The mixer joins the graph before start; the probe's tone joins it only once the
+        // muted probe tap is listening, so the tone is never heard.
+        if probing { _ = engine.mainMixerNode }
         engine.prepare()
         try engine.start()
+        engineRunning = true
 
+        var probeRunning = false
         if captureSystem {
             let me = CA.processObject(for: getpid())
             let tap = try ProcessTapCapture(mode: .globalExcluding(me.map { [$0] } ?? []), name: "system")
-            sysConverter = try TrackConverter(inputFormat: tap.format)
+            let sc = try TrackConverter(inputFormat: tap.format)
+            work.sync { sysConverter = sc }
             tap.onBuffer = { [weak self] buf, host in
                 guard let self else { return }
                 self.work.async { self.ingest(track: "system", buf, hostTime: host) }
             }
             try tap.start()
             systemTap = tap
-            if runPermissionProbe, let me {
-                let probe = try ProcessTapCapture(mode: .onlyProcesses([me]), muteWhenTapped: true, name: "probe")
-                probe.onBuffer = { [weak self] buf, _ in
-                    guard let self else { return }
-                    self.work.async {
-                        guard let ch = buf.floatChannelData else { return }
-                        self.permission.feedProbe(UnsafeBufferPointer(start: ch[0], count: Int(buf.frameLength)), sampleRate: buf.format.sampleRate)
+            if probing, let me {
+                do {
+                    let probe = try ProcessTapCapture(mode: .onlyProcesses([me]), muteWhenTapped: true, name: "probe")
+                    probe.onBuffer = { [weak self] buf, _ in
+                        guard let self else { return }
+                        self.work.async {
+                            guard let ch = buf.floatChannelData else { return }
+                            self.permission.feedProbe(UnsafeBufferPointer(start: ch[0], count: Int(buf.frameLength)), sampleRate: buf.format.sampleRate)
+                        }
                     }
+                    try probe.start()
+                    probeTap = probe
+                    try attachToneLocked()
+                    probeRunning = true
+                    // Never longer than the detector's window and a margin.
+                    let window = permission.window
+                    lifecycle.asyncAfter(deadline: .now() + window + 2) { [weak self] in self?.stopProbeLocked() }
+                } catch {
+                    stopProbeLocked()
                 }
-                try probe.start()
-                probeTap = probe
-            } else {
-                permission.probeAvailable = false
             }
         }
-        // Durability point about once a second.
+        let started = monotonicSeconds()
+        work.sync {
+            if !probeRunning { permission.probeAvailable = false }
+            startedAt = started
+        }
+        // Durability point and the wall-clock cap, about once a second.
         let timer = DispatchSource.makeTimerSource(queue: work)
         timer.schedule(deadline: .now() + 1, repeating: 1)
-        timer.setEventHandler { [weak self] in
-            do { try self?.session.checkpoint() } catch { self?.onEvent(.error("checkpoint: \(error)")) }
-        }
+        timer.setEventHandler { [weak self] in self?.tick() }
         timer.resume()
         checkpointTimer = timer
     }
+
+    private func installMicTapLocked(format: AVAudioFormat) {
+        engine.inputNode.installTap(onBus: 0, bufferSize: 4096, format: format) { [weak self] buf, when in
+            // The engine reuses its buffer after this returns: copy the samples now.
+            guard let self, let copy = PCM.copy(buf) else { return }
+            let host = when.hostTime
+            self.work.async { self.ingest(track: "mic", copy, hostTime: host) }
+        }
+        micTapInstalled = true
+    }
+
+    /// A quiet 440 Hz tone (about -40 dBFS) from this process, heard only by the private,
+    /// muted probe tap.
+    private func attachToneLocked() throws {
+        final class Phase: @unchecked Sendable { var value: Float = 0 }
+        let phase = Phase()
+        let src = AVAudioSourceNode { _, _, frameCount, abl -> OSStatus in
+            let buffers = UnsafeMutableAudioBufferListPointer(abl)
+            for f in 0..<Int(frameCount) {
+                let v = 0.01 * sin(phase.value)
+                phase.value += 2 * .pi * 440 / 48_000
+                if phase.value > 2 * .pi { phase.value -= 2 * .pi }
+                for b in buffers { b.mData!.assumingMemoryBound(to: Float.self)[f] = v }
+            }
+            return noErr
+        }
+        guard let fmt = AVAudioFormat(standardFormatWithSampleRate: 48_000, channels: 1) else { throw VoiceError.audio("tone format") }
+        probeNode = src
+        engine.attach(src)
+        engine.connect(src, to: engine.mainMixerNode, format: fmt)
+    }
+
+    /// Ends the probe: the tone first, then the tap that mutes it. Idempotent.
+    private func stopProbeLocked() {
+        if let n = probeNode {
+            engine.disconnectNodeOutput(n)
+            engine.detach(n)
+            probeNode = nil
+        }
+        probeTap?.stop()
+        probeTap = nil
+    }
+
+    /// `AVAudioEngineConfigurationChange` (a new input device or format): the route change is
+    /// already journaled; the old tap and converter go (its tail written), a converter for the
+    /// new hardware format and a new tap come in, the next mic buffer anchors the new clock,
+    /// and the engine starts again.
+    private func rebuildMicLocked() {
+        guard !stopped, !session.sealed else { return }
+        if micTapInstalled { engine.inputNode.removeTap(onBus: 0); micTapInstalled = false }
+        engine.stop()
+        engineRunning = false
+        let fmt = engine.inputNode.outputFormat(forBus: 0)
+        guard fmt.sampleRate > 0, fmt.channelCount > 0 else { onEvent(.error("mic: no input device after the change")); return }
+        do {
+            let conv = try TrackConverter(inputFormat: fmt)
+            work.sync {
+                drainConverter("mic")
+                micConverter = conv
+                micAnchors.anchorNext()
+            }
+            installMicTapLocked(format: fmt)
+            engine.prepare()
+            try engine.start()
+            engineRunning = true
+        } catch {
+            onEvent(.error("mic: restart after a device change failed: \(error)"))
+        }
+    }
+
+    // MARK: Samples (work queue)
 
     private func ingest(track: String, _ buf: AVAudioPCMBuffer, hostTime: UInt64) {
         guard !session.sealed else { return }
@@ -365,10 +476,9 @@ public final class CaptureEngine: @unchecked Sendable {
             if track == "system", let ch = buf.floatChannelData {
                 let before = permission.verdict
                 permission.feedMain(UnsafeBufferPointer(start: ch[0], count: Int(buf.frameLength)), sampleRate: buf.format.sampleRate)
-                if permission.verdict != before { onEvent(.permission(permission.verdict)) }
-                if permission.verdict != .pending, let p = probeTap {
-                    p.stop(); probeTap = nil
-                    if let n = probeNode { engine.disconnectNodeOutput(n) }
+                if permission.verdict != before {
+                    onEvent(.permission(permission.verdict))
+                    lifecycle.async { [weak self] in self?.stopProbeLocked() }
                 }
             }
             guard let conv = track == "mic" ? micConverter : sysConverter else { return }
@@ -376,11 +486,11 @@ public final class CaptureEngine: @unchecked Sendable {
             guard !out.isEmpty else { return }
             if track == "mic" {
                 if let a = micAnchors.onBuffer(hostTime: hostTime, count: out.count) { try session.addAnchor(track: "mic", sampleIndex: a.sampleIndex, hostTime: hostTime) }
-                pendingMic.append(out)
+                pendingMic.append(out, cap: Self.fifoCapSamples)
                 levels.micDB = PCM.dbfs(rms: PCM.rms(out))
             } else {
                 if let a = systemAnchors.onBuffer(hostTime: hostTime, count: out.count) { try session.addAnchor(track: "system", sampleIndex: a.sampleIndex, hostTime: hostTime) }
-                pendingSys.append(out)
+                pendingSys.append(out, cap: Self.fifoCapSamples)
                 levels.systemDB = PCM.dbfs(rms: PCM.rms(out))
             }
             try session.append(track: track, samples: PCM.toInt16(out))
@@ -392,16 +502,46 @@ public final class CaptureEngine: @unchecked Sendable {
         }
     }
 
-    /// Feeds the shared detector aligned frames; a track not captured counts as silence.
+    /// Feeds the shared detector aligned frames; a track not captured, or stalled while the
+    /// other has 2 s waiting, counts as silence.
     private func runSilenceDetector() {
         let n = silence.config.frameSamples
         let sysOn = sysConverter != nil
         let zeros = [Float](repeating: 0, count: n)
-        while pendingMic.count >= n && (!sysOn || pendingSys.count >= n) {
-            let m = pendingMic.pop(n)
-            let s = sysOn ? pendingSys.pop(n) : zeros
-            if let e = silence.process(mic: m, system: s) { onEvent(.silence(e, secondsUntilStop: silence.secondsUntilStop)) }
+        while true {
+            let micReady = pendingMic.count >= n, sysReady = sysOn && pendingSys.count >= n
+            let micStalled = !micReady && pendingSys.count >= Self.stallSamples
+            let sysStalled = !sysReady && (!sysOn || pendingMic.count >= Self.stallSamples)
+            guard (micReady || micStalled) && (sysReady || sysStalled), micReady || sysReady else { break }
+            let m = micReady ? pendingMic.pop(n) : zeros
+            let s = sysReady ? pendingSys.pop(n) : zeros
+            if let e = silence.process(mic: m, system: s) {
+                if case .capReached = e { if capSignalled { continue }; capSignalled = true }
+                onEvent(.silence(e, secondsUntilStop: silence.secondsUntilStop))
+            }
         }
+    }
+
+    /// Once a second: the durability point, and the 4-hour cap by the clock and by samples,
+    /// which hold even when a stalled track keeps the detector from advancing.
+    private func tick() {
+        do { try session.checkpoint() } catch { onEvent(.error("checkpoint: \(error)")) }
+        guard !capSignalled, let t0 = startedAt else { return }
+        let cap = silence.config.maxDuration
+        let frames = session.tracks.map { session.frames($0) }.max() ?? 0
+        if monotonicSeconds() - t0 >= cap || frames >= Int64(cap * PCM.sampleRate) {
+            capSignalled = true
+            onEvent(.silence(.capReached(at: cap), secondsUntilStop: nil))
+        }
+    }
+
+    /// The converter's held-back tail, written to its track.
+    private func drainConverter(_ track: String) {
+        guard let c = track == "mic" ? micConverter : sysConverter else { return }
+        do {
+            let tail = try c.flush()
+            if !tail.isEmpty { try session.append(track: track, samples: PCM.toInt16(tail)) }
+        } catch { onEvent(.error("\(track) flush: \(error)")) }
     }
 
     /// "Keep recording" on the 14-minute warning.
@@ -412,32 +552,69 @@ public final class CaptureEngine: @unchecked Sendable {
         }
     }
 
-    private func teardownDevices() {
+    // MARK: Stopping
+
+    /// Stops every input (lifecycle queue). AudioDeviceStop returns once the IOProc has
+    /// finished, and removing the tap ends mic callbacks, so nothing new is queued after.
+    private func teardownLocked() {
+        stopped = true
         checkpointTimer?.cancel(); checkpointTimer = nil
-        engine.inputNode.removeTap(onBus: 0)
-        engine.stop()
-        probeTap?.stop(); probeTap = nil
+        stopProbeLocked()
+        if micTapInstalled { engine.inputNode.removeTap(onBus: 0); micTapInstalled = false }
+        if engineRunning { engine.stop(); engineRunning = false }
         systemTap?.stop(); systemTap = nil
         routeMonitor = nil
     }
 
     /// Stops capture, drains the converters so each track's last samples reach disk, and
-    /// seals. `trimAt` (seconds) comes from an auto-stop; nil keeps everything.
+    /// seals. `trimAt` (seconds) comes from an auto-stop or the cap; nil keeps everything up
+    /// to the 4-hour limit.
     public func stop(reason: String, trimAt: Double? = nil) throws -> RecordingSession.SealReport {
-        teardownDevices()
+        lifecycle.sync { teardownLocked() }
         return try work.sync {
-            if let c = micConverter { let tail = try c.flush(); if !tail.isEmpty { try session.append(track: "mic", samples: PCM.toInt16(tail)) } }
-            if let c = sysConverter { let tail = try c.flush(); if !tail.isEmpty { try session.append(track: "system", samples: PCM.toInt16(tail)) } }
+            drainConverter("mic")
+            drainConverter("system")
             return try session.sealAll(reason: reason, trimAt: trimAt)
         }
     }
 
-    /// The `willSleep` path: seal first (local only, no network, no waiting on the capture
-    /// queue), then release the devices. Samples arriving after the seal are dropped.
-    public func sealForSleep() throws -> RecordingSession.SealReport {
-        let report = try session.sealAll(reason: "will_sleep")
-        DispatchQueue.global(qos: .userInitiated).async { [self] in teardownDevices() }
-        return report
+    /// The `willSleep` path, local only (no network call): stop the inputs first, give the
+    /// capture queue a bounded moment to drain what it already holds, then flush the
+    /// converters and seal with F_FULLFSYNC on that queue. If it is still busy after
+    /// `drainBudget`, seal from here; anything it writes later is dropped.
+    public func sealForSleep(stopBudget: Double = 0.2, drainBudget: Double = 0.025) throws -> RecordingSession.SealReport {
+        let inputsStopped = DispatchSemaphore(value: 0)
+        lifecycle.async { [self] in teardownLocked(); inputsStopped.signal() }
+        _ = inputsStopped.wait(timeout: .now() + stopBudget)
+        let drained = DispatchSemaphore(value: 0)
+        work.async { drained.signal() }
+        guard drained.wait(timeout: .now() + drainBudget) == .success else {
+            return try session.sealAll(reason: "will_sleep")
+        }
+        return try work.sync {
+            drainConverter("mic")
+            drainConverter("system")
+            return try session.sealAll(reason: "will_sleep")
+        }
+    }
+
+    // MARK: Tests
+
+    /// Converters for the given formats, without touching a device.
+    func prepareForTesting(micFormat: AVAudioFormat, systemFormat: AVAudioFormat?) throws {
+        let mic = try TrackConverter(inputFormat: micFormat)
+        let sys = try systemFormat.map { try TrackConverter(inputFormat: $0) }
+        work.sync {
+            micConverter = mic
+            sysConverter = sys
+            permission.probeAvailable = false
+        }
+    }
+
+    /// Hands a buffer to the capture queue exactly as a device callback does.
+    func deliverForTesting(track: String, _ buf: AVAudioPCMBuffer, hostTime: UInt64) {
+        guard let copy = PCM.copy(buf) else { return }
+        work.async { self.ingest(track: track, copy, hostTime: hostTime) }
     }
 }
 

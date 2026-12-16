@@ -14,6 +14,7 @@ import {
   createVoiceWorker,
   invalidTaskLine,
   ORPHAN_DELETE_CAP,
+  STAGE_TIMEOUT_MS,
   stageFailedLine,
   stageOverdueLine,
   stageWaitingLine,
@@ -60,7 +61,8 @@ const words = {
 
 async function voiceFixture({
   windowConcurrency,
-}: { windowConcurrency?: number } = {}) {
+  now,
+}: { windowConcurrency?: number; now?: () => number } = {}) {
   const local = await localStore();
   await appSchema(local.pg);
   // The voice API's own resource; its tokens carry only the voice scopes.
@@ -111,6 +113,7 @@ async function voiceFixture({
       provider: provider.provider,
       summarizer: summarizer.summarizer,
       ...(windowConcurrency ? { windowConcurrency } : {}),
+      ...(now ? { now } : {}),
     },
   );
   const account = async (subject: string) => {
@@ -1047,6 +1050,128 @@ test("a window that fails stops no sibling already in flight: its paid call fini
     expect((await f.runTask(0)).body).toEqual({ status: "retry" });
     expect(f.gcs.under(`stt-raw/${userId}/${id}/`)).toEqual([
       expect.stringMatching(/\/system-0-[0-9a-f]{32}\.json$/),
+    ]);
+  } finally {
+    quiet.mockRestore();
+    await f.local.dispose();
+  }
+});
+
+test("a try that runs out of time keeps what finished and goes on at once, using no slot and printing nothing; one that kept nothing uses a slot", async () => {
+  let clock = Date.now();
+  const f = await voiceFixture({ windowConcurrency: 1, now: () => clock });
+  const printed = spyOn(console, "log").mockImplementation(() => {});
+  try {
+    const { userId, token } = await f.account("voice-deadline");
+    const state = async (id: string) =>
+      (
+        await f.local.db.query<{ attempts: number; error_code: string | null }>(
+          sql`SELECT attempts,error_code FROM voice_recordings WHERE user_id=${userId} AND id=${id}`,
+        )
+      )[0]!;
+    const transcribe = f.provider.provider.transcribeTrack;
+    // The system window's call takes all but 20 s of the stage's time,
+    // too little for the mic's to start.
+    f.provider.provider.transcribeTrack = async (input) => {
+      const result = await transcribe(input);
+      clock += STAGE_TIMEOUT_MS - 20_000;
+      return result;
+    };
+    const { id } = await f.upload(token, { mic, system });
+    await f.call(token, "POST", `/v1/recordings/${id}/finalize`);
+    expect((await f.runTask(0)).body).toEqual({ status: "continued" });
+    expect(f.provider.calls.map((c) => c.trackRole)).toEqual(["system"]);
+    expect(f.tasks.queued.at(-1)!.at).toBeUndefined();
+    expect(await state(id)).toEqual({ attempts: 0, error_code: null });
+    expect(printed.mock.calls).toEqual([]);
+    // The next try goes on from there, re-using the system window.
+    f.provider.provider.transcribeTrack = transcribe;
+    expect((await f.runTask(f.tasks.queued.length - 1)).body).toEqual({
+      status: "transcript_ready",
+    });
+    expect(f.provider.calls.map((c) => c.trackRole)).toEqual(["system", "mic"]);
+    // Reading the tracks took the whole stage: nothing kept, a slot used.
+    const read = f.gcs.client.read;
+    f.gcs.client.read = async (object, options) => {
+      clock += STAGE_TIMEOUT_MS;
+      return read(object, options);
+    };
+    const slow = await f.upload(token, { mic });
+    await f.call(token, "POST", `/v1/recordings/${slow.id}/finalize`);
+    const index = f.tasks.queued.length - 1;
+    expect((await f.runTask(index)).body).toEqual({ status: "retry" });
+    expect(f.provider.calls).toHaveLength(2);
+    expect(await state(slow.id)).toEqual({
+      attempts: 1,
+      error_code: "deadline",
+    });
+    expect(f.tasks.queued.at(-1)!.at).toBeDefined();
+  } finally {
+    printed.mockRestore();
+    await f.local.dispose();
+  }
+});
+
+test("a window whose reply is cut off is split once into halves, stitched and kept, and not paid for whole again; a half cut off fails", async () => {
+  const f = await voiceFixture();
+  const quiet = spyOn(console, "log").mockImplementation(() => {});
+  try {
+    const { userId, token } = await f.account("voice-truncated");
+    const transcribe = f.provider.provider.transcribeTrack;
+    // Three minutes, one window; pauses at 60, 100 and 170 s, so the halves
+    // cut at the 100 s pause: [0, 100.5 s) and [70.5 s, 180 s).
+    const long = toneFlac(180_000, [
+      [100, 60_000],
+      [61_000, 100_000],
+      [101_000, 170_000],
+    ]);
+    let outage = true;
+    f.provider.provider.transcribeTrack = async (input) => {
+      if (input.durationMs > 120_000) {
+        f.provider.calls.push(input);
+        throw new TranscriptionError("truncated", false);
+      }
+      if (input.durationMs === 109_500 && outage) {
+        outage = false;
+        f.provider.calls.push(input);
+        throw new TranscriptionError("http_error", true, 503);
+      }
+      return transcribe(input);
+    };
+    const { id } = await f.upload(token, { mic: long });
+    await f.call(token, "POST", `/v1/recordings/${id}/finalize`);
+    // The first half is kept, so the outage on the second uses no slot.
+    expect((await f.runTask(0)).body).toEqual({ status: "retry" });
+    const [row] = await f.local.db.query<{ attempts: number }>(
+      sql`SELECT attempts FROM voice_recordings WHERE id=${id}`,
+    );
+    expect(row!.attempts).toBe(0);
+    // The retry pays for the second half only.
+    expect((await f.runTask(1)).body).toEqual({ status: "transcript_ready" });
+    expect(f.provider.calls.map((c) => [c.offsetMs, c.durationMs])).toEqual([
+      [0, 180_000],
+      [0, 100_500],
+      [70_500, 109_500],
+      [70_500, 109_500],
+    ]);
+    const segments = await f.local.db.query<{ text: string }>(
+      sql`SELECT text FROM voice_segments WHERE user_id=${userId} AND recording_id=${id}`,
+    );
+    expect(segments.map((s) => s.text)).toEqual([
+      "Fictional mic words about lunch.",
+    ]);
+    // A half cut off again is a real failure.
+    f.provider.provider.transcribeTrack = async (input) => {
+      f.provider.calls.push(input);
+      throw new TranscriptionError("truncated", false);
+    };
+    const cut = await f.upload(token, { mic: long });
+    await f.call(token, "POST", `/v1/recordings/${cut.id}/finalize`);
+    expect((await f.runTask(f.tasks.queued.length - 1)).body).toEqual({
+      status: "failed",
+    });
+    expect(f.provider.calls.slice(4).map((c) => c.durationMs)).toEqual([
+      180_000, 100_500,
     ]);
   } finally {
     quiet.mockRestore();

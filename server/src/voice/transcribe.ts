@@ -18,11 +18,13 @@ import {
   splitTurns,
   stitchSpeakers,
   tagBleed,
+  WINDOW_OVERLAP_MS,
   type TranscribeWindow,
 } from "@milton/voice/stt/energy-gate";
-import type {
-  TranscribedUtterance,
-  TranscriptionProvider,
+import {
+  TranscriptionError,
+  type TranscribedUtterance,
+  type TranscriptionProvider,
 } from "@milton/voice/stt/provider";
 import {
   SAMPLE_RATE_HZ,
@@ -38,32 +40,53 @@ const SAMPLES_PER_MS = SAMPLE_RATE_HZ / 1000;
  * track is about 10 windows when its cuts fall near the 25-minute bound, and
  * up to about 20 when every cut comes at the first pause past half a window,
  * so a 4-hour dual-track call is 20 to 40 windows: 5 to 10 rounds of provider
- * calls. Whether that finishes inside the stage's 840 s has not been
- * measured: no call that long has been run. Four keeps memory bounded (each
+ * calls. Whether that finishes inside one stage try (worker.ts,
+ * STAGE_TIMEOUT_MS) has not been measured: no call that long has been run;
+ * a try that runs out of time keeps what finished and the next try goes on
+ * from there (DeadlineError). Four keeps memory bounded (each
  * window in flight holds about 96 MB, below) and Vertex AI's per-minute
  * request rate low. */
 export const WINDOW_CONCURRENCY = 4;
 
-/** A window's kept transcript, as stored under stt-raw/ (sttResultObject). */
-const keptWindow = z.strictObject({
-  v: z.literal(1),
-  audioSeconds: z.number().min(0),
-  utterances: z.array(
-    z.strictObject({
-      speakerLabel: z.string(),
-      startMs: z.number(),
-      endMs: z.number(),
-      text: z.string(),
-      words: z.array(
-        z.strictObject({
-          text: z.string(),
-          startMs: z.number(),
-          endMs: z.number(),
-        }),
-      ),
-    }),
-  ),
-});
+/** How long a window's provider call is allowed to need before the stage's
+ * deadline when it starts: 30 s, plus 15 s for each minute of its audio (a
+ * 25-minute window: 405 s). Not measured, as no long call has been run; it
+ * comes from the reply's size: about 150 spoken words a minute, each word
+ * returned with its two timestamps (about 15 output tokens), written at about
+ * 150 to 250 tokens a second, so a minute of audio is about 9 to 15 s of
+ * output, and the 30 s covers the request and Gemini reading the audio. A
+ * window that would start later waits for the next try, which comes at once
+ * (DeadlineError), rather than being cut off at the deadline and paid again. */
+export const WINDOW_CALL_BASE_MS = 30_000;
+export const WINDOW_CALL_MS_PER_AUDIO_MINUTE = 15_000;
+const callMs = (audioMs: number) =>
+  WINDOW_CALL_BASE_MS + (audioMs / 60_000) * WINDOW_CALL_MS_PER_AUDIO_MINUTE;
+
+/** A window's kept transcript, as stored under stt-raw/ (sttResultObject);
+ * or, for a window whose reply was cut off, that it was, so a retry goes
+ * straight to its halves instead of paying for the cut-off call again. */
+const keptWindow = z.union([
+  z.strictObject({ v: z.literal(1), truncated: z.literal(true) }),
+  z.strictObject({
+    v: z.literal(1),
+    audioSeconds: z.number().min(0),
+    utterances: z.array(
+      z.strictObject({
+        speakerLabel: z.string(),
+        startMs: z.number(),
+        endMs: z.number(),
+        text: z.string(),
+        words: z.array(
+          z.strictObject({
+            text: z.string(),
+            startMs: z.number(),
+            endMs: z.number(),
+          }),
+        ),
+      }),
+    ),
+  }),
+]);
 type KeptWindow = z.infer<typeof keptWindow>;
 
 /** A window's kept transcript, or undefined when there is none or it cannot
@@ -95,11 +118,60 @@ export class LeaseLostError extends Error {
   }
 }
 
+/** The stage's time ran out: windows left unstarted (too little time for
+ * them) or stopped at the deadline. What finished is kept; the next try goes
+ * on from there. */
+export class DeadlineError extends Error {
+  constructor() {
+    super("deadline");
+    this.name = "DeadlineError";
+  }
+}
+
+/** A cut-off window's two halves, planned like a track's windows (cut at a
+ * pause near the middle, sharing WINDOW_OVERLAP_MS for stitching), each
+ * owning its share of the window; undefined when the window is too short to
+ * share that overlap and still be halved. The planner may cut before the
+ * middle, leaving a third piece; then the window is not split. */
+function halves(w: TranscribeWindow, regions: readonly TimeRange[]) {
+  const length = w.endMs - w.startMs;
+  const maxWindowMs = Math.ceil(length / 2) + WINDOW_OVERLAP_MS;
+  if (WINDOW_OVERLAP_MS * 2 >= maxWindowMs) return undefined;
+  const pieces = planWindows(
+    length,
+    regions
+      .filter((r) => r.endMs > w.startMs && r.startMs < w.endMs)
+      .map((r) => ({
+        startMs: Math.max(0, r.startMs - w.startMs),
+        endMs: Math.min(length, r.endMs - w.startMs),
+      })),
+    { maxWindowMs },
+  ).map((p) => ({
+    ...p,
+    startMs: p.startMs + w.startMs,
+    endMs: p.endMs + w.startMs,
+    ownedStartMs: p.ownedStartMs + w.startMs,
+    ownedEndMs: p.ownedEndMs + w.startMs,
+  }));
+  return pieces.length === 2
+    ? (pieces as [TranscribeWindow, TranscribeWindow])
+    : undefined;
+}
+
 export async function transcribeRecording(
   deps: {
     gcs: GcsClient;
     provider: TranscriptionProvider;
+    /** The stage's own deadline: it aborts every call still running. */
     signal?: AbortSignal;
+    /** When that deadline falls (epoch ms): no window starts that could not
+     * finish by then (callMs). */
+    deadlineAt?: number;
+    /** The clock deadlineAt is read against; tests set it. */
+    now?: () => number;
+    /** Called as each newly paid window's transcript is kept: the try's
+     * progress, which a retry does not pay for again. */
+    onWindowKept?: () => void;
     /** Whether the stage's lease still holds; asked before every window
      * written and every provider call. */
     verifyActive?: () => Promise<boolean>;
@@ -195,12 +267,20 @@ export async function transcribeRecording(
   );
   // Every call takes the stage's own signal: a failed sibling window stops
   // new windows from starting (inPool) but never aborts one in flight, so a
-  // call already paid for finishes and is kept.
+  // call already paid for finishes and is kept. Only the deadline aborts it.
   const signal = deps.signal;
-  const one = async (j: number): Promise<TranscribedUtterance[]> => {
-    const { t, n } = jobs[j]!;
-    const track = planned[t]!;
-    const w = track.windows[n]!;
+  const now = deps.now ?? Date.now;
+  /** Whether a call on this much audio may still start (callMs). */
+  const timeFor = (audioMs: number) =>
+    deps.deadlineAt === undefined || now() + callMs(audioMs) <= deps.deadlineAt;
+  type Track = (typeof planned)[number];
+  /** One provider call on a window (or a half of one), or its kept reply. */
+  const call = async (
+    track: Track,
+    n: number,
+    w: TranscribeWindow,
+    half?: 1 | 2,
+  ): Promise<TranscribedUtterance[]> => {
     // The same file, provider and window bounds: nothing else may match.
     const kept = sttResultObject(
       recording.userId,
@@ -211,19 +291,37 @@ export async function transcribeRecording(
         .update(`${track.hash}\n${deps.provider.id}\n${w.startMs}\n${w.endMs}`)
         .digest("hex")
         .slice(0, 32),
+      half,
     );
     const reused = await readKept(deps.gcs, kept, signal);
+    // Cut off on an earlier try: it would be again.
+    if (reused && "truncated" in reused)
+      throw new TranscriptionError("truncated", false);
     if (reused) {
       // Paid and counted on an earlier try: no provider call, no usage.
       track.seconds += reused.audioSeconds;
       return reused.utterances;
     }
+    if (half && !timeFor(w.endMs - w.startMs)) throw new DeadlineError();
     // A whole track in one window is sent as uploaded; a window of a
     // longer one is written as its own file for the provider to read.
     const whole = w.startMs === 0 && w.endMs >= track.durationMs;
     const object = whole
       ? track.object
-      : sttRawObject(recording.userId, recording.recordingId, track.role, n);
+      : sttRawObject(
+          recording.userId,
+          recording.recordingId,
+          track.role,
+          n,
+          half,
+        );
+    const keep = async (body: KeptWindow) => {
+      await deps.gcs.write(
+        kept,
+        new TextEncoder().encode(JSON.stringify(body)),
+        { signal, contentType: "application/json" },
+      );
+    };
     try {
       if (!whole) {
         await ensureActive();
@@ -239,40 +337,98 @@ export async function transcribeRecording(
         );
       }
       await ensureActive();
-      const transcript = await deps.provider.transcribeTrack({
-        audio: { kind: "gcs", uri: deps.gcs.uri(object) },
-        mimeType: "audio/flac",
-        trackRole: track.role,
-        durationMs: w.endMs - w.startMs,
-        offsetMs: w.startMs,
-        speechRegions: track.regions,
-        signal,
-      });
+      let transcript;
+      try {
+        transcript = await deps.provider.transcribeTrack({
+          audio: { kind: "gcs", uri: deps.gcs.uri(object) },
+          mimeType: "audio/flac",
+          trackRole: track.role,
+          durationMs: w.endMs - w.startMs,
+          offsetMs: w.startMs,
+          speechRegions: track.regions,
+          signal,
+        });
+      } catch (error) {
+        // A cut-off reply was paid for: its audio counts, as the provider
+        // billed it, and a whole window remembers it was cut off.
+        if (error instanceof TranscriptionError && error.code === "truncated") {
+          const seconds = (w.endMs - w.startMs) / 1000;
+          track.spent += seconds;
+          await deps.onProviderUsage?.(seconds);
+          if (!half) await keep({ v: 1, truncated: true }).catch(() => {});
+        }
+        throw error;
+      }
       track.seconds += transcript.audioSeconds;
       track.spent += transcript.audioSeconds;
       // Kept before anything else can fail, so a later failure (another
       // window, a usage write, the publish) does not throw this one away. A
       // failed write only means a retry pays for this window again.
-      const body: KeptWindow = {
+      await keep({
         v: 1,
         audioSeconds: transcript.audioSeconds,
         utterances: transcript.utterances,
-      };
-      await deps.gcs
-        .write(kept, new TextEncoder().encode(JSON.stringify(body)), {
-          signal,
-          contentType: "application/json",
-        })
-        .catch(() => {});
+      }).then(
+        () => deps.onWindowKept?.(),
+        () => {},
+      );
       await deps.onProviderUsage?.(transcript.audioSeconds);
       return transcript.utterances;
     } finally {
       if (!whole) await deps.gcs.deleteObject(object).catch(() => {});
     }
   };
-  const heard = (
-    await inPool(jobs.length, deps.concurrency ?? WINDOW_CONCURRENCY, one)
-  ).out as TranscribedUtterance[][];
+  /** One planned window. A reply cut off at the provider's output limit
+   * would be cut off again: the window is split once into halves, each
+   * transcribed (one after the other, in this window's place in the pool)
+   * and stitched like a track's windows. A half cut off again fails. */
+  const one = async (j: number): Promise<TranscribedUtterance[]> => {
+    const { t, n } = jobs[j]!;
+    const track = planned[t]!;
+    const w = track.windows[n]!;
+    try {
+      return await call(track, n, w);
+    } catch (error) {
+      const split =
+        error instanceof TranscriptionError && error.code === "truncated"
+          ? halves(w, track.regions)
+          : undefined;
+      if (!split) throw error;
+      const heard = [];
+      for (const [k, half] of split.entries())
+        heard.push({
+          window: half,
+          utterances: await call(track, n, half, (k + 1) as 1 | 2),
+        });
+      return stitchSpeakers(heard);
+    }
+  };
+  let pooled;
+  try {
+    pooled = await inPool(
+      jobs.length,
+      deps.concurrency ?? WINDOW_CONCURRENCY,
+      one,
+      {
+        canStart: (j) => {
+          const w = planned[jobs[j]!.t]!.windows[jobs[j]!.n]!;
+          return timeFor(w.endMs - w.startMs);
+        },
+      },
+    );
+  } catch (error) {
+    // Calls stopped by the stage's deadline are its time running out, not a
+    // failure: what finished is kept.
+    if (
+      signal?.aborted &&
+      error instanceof Error &&
+      (error.name === "TimeoutError" || error.name === "AbortError")
+    )
+      throw new DeadlineError();
+    throw error;
+  }
+  if (!pooled.complete) throw new DeadlineError();
+  const heard = pooled.out as TranscribedUtterance[][];
   const byWindow = planned.map((p) =>
     p.windows.map((): TranscribedUtterance[] => []),
   );

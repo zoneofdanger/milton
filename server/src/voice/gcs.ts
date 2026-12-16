@@ -35,15 +35,23 @@ export function audioObject(
   checked(userId, recordingId);
   return `audio/${userId}/${recordingId}/${role}.flac`;
 }
+/** A window's name in stt-raw/: its index in the track's plan, and for a
+ * half of a window split after a cut-off reply (transcribe.ts), which half. */
+const windowName = (role: TrackRole, window: number, half?: 1 | 2) => {
+  if (!Number.isInteger(window) || window < 0)
+    throw new Error("invalid window");
+  return `${role}-${window}${half ? `.${half}` : ""}`;
+};
 /** One provider window of a long track, deleted once transcribed. */
 export function sttRawObject(
   userId: string,
   recordingId: string,
   role: TrackRole,
   window: number,
+  half?: 1 | 2,
 ) {
   checked(userId, recordingId);
-  return `stt-raw/${userId}/${recordingId}/${role}-${window}.flac`;
+  return `stt-raw/${userId}/${recordingId}/${windowName(role, window, half)}.flac`;
 }
 /** One window's transcript as the provider returned it, kept so a retry of
  * the same audio and window re-uses it instead of paying again. `key` hashes
@@ -57,10 +65,11 @@ export function sttResultObject(
   role: TrackRole,
   window: number,
   key: string,
+  half?: 1 | 2,
 ) {
   checked(userId, recordingId);
   if (!/^[0-9a-f]{32}$/.test(key)) throw new Error("invalid window key");
-  return `stt-raw/${userId}/${recordingId}/${role}-${window}-${key}.json`;
+  return `stt-raw/${userId}/${recordingId}/${windowName(role, window, half)}-${key}.json`;
 }
 /** Every stt-raw/ object of one recording: its windows and their results. */
 export function sttRawPrefix(userId: string, recordingId: string) {
@@ -132,10 +141,11 @@ export interface GcsClient {
   /** Deletes one object; a missing one is no error. */
   deleteObject(object: string, options?: CallOptions): Promise<void>;
   /** Deletes up to `limit` objects under `prefix` and says how many remain
-   * (0 only once a full listing finds none). */
+   * (0 only once a full listing finds none). `signal` stops it between
+   * calls and aborts those in flight. */
   deletePrefix(
     prefix: string,
-    limit?: number,
+    options?: CallOptions & { limit?: number },
   ): Promise<{ deleted: number; remaining: number }>;
   /** One page of objects under `prefix`, in name order, with when each last
    * changed; from `startOffset` (that name or any after it) when given. */
@@ -364,19 +374,22 @@ export function cloudStorage(options: {
       });
       await response.body?.cancel();
     },
-    async deletePrefix(prefix, limit = 10_000) {
+    async deletePrefix(prefix, { limit = 10_000, signal } = {}) {
       if (!prefix.endsWith("/") || prefix.split("/").length < 3)
         throw new Error("prefix must name an account or recording");
       let deleted = 0;
       let page: string | undefined;
       do {
-        const { items, next } = await listPage(prefix, { pageToken: page });
+        const { items, next } = await listPage(prefix, {
+          pageToken: page,
+          signal,
+        });
         const batch = items.slice(0, limit - deleted);
         // The first failed delete starts no more and is thrown once those
         // in flight finish, so a caller never counts a prefix cleared unless
         // every delete succeeded.
         await inPool(batch.length, DELETE_CONCURRENCY, (n) =>
-          client.deleteObject(batch[n]!.name),
+          client.deleteObject(batch[n]!.name, { signal }),
         );
         deleted += batch.length;
         page = next;
@@ -386,7 +399,10 @@ export function cloudStorage(options: {
       let remaining = 0;
       page = undefined;
       do {
-        const { items, next } = await listPage(prefix, { pageToken: page });
+        const { items, next } = await listPage(prefix, {
+          pageToken: page,
+          signal,
+        });
         remaining += items.length;
         page = next;
       } while (remaining === 0 && page);

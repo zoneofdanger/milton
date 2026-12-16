@@ -37,7 +37,11 @@ import {
   type Lease,
   type NextTry,
 } from "./store";
-import { LeaseLostError, transcribeRecording } from "./transcribe";
+import {
+  DeadlineError,
+  LeaseLostError,
+  transcribeRecording,
+} from "./transcribe";
 import { speakerName } from "./names";
 
 export interface VoiceWorkerDeps {
@@ -50,6 +54,8 @@ export interface VoiceWorkerDeps {
   };
   /** Windows transcribed at once; WINDOW_CONCURRENCY unless set. */
   windowConcurrency?: number;
+  /** The clock a stage's deadline is read against; tests set it. */
+  now?: () => number;
 }
 export type VoiceWorkerSecrets = {
   workerSecret: string;
@@ -59,8 +65,23 @@ export type VoiceWorkerSecrets = {
   previousWorkerSecret?: string;
 };
 
-/** A stage's own deadline, inside Cloud Run's 900 s request timeout. */
-export const STAGE_TIMEOUT_MS = 840_000;
+/** A stage's own deadline, from when it takes its lease. Cloud Run ends a
+ * request at 900 s, and around the stage come:
+ * - before it, acquire: one transaction whose statements are each bounded by
+ *   the voice login's 30 s statement timeout (10 s lock timeout); 30 s;
+ * - after it, the publish: one transaction of about ten statements, each
+ *   bounded the same way. It takes well under a second on a normal day; 60 s
+ *   is a budget, not a bound, as each statement could in principle take 30 s.
+ *   A try that does not publish releases instead (one transaction) and
+ *   enqueues its next try (10 s, tasks.ts), within the same 60 s;
+ * - then cleanup: enqueueing the summary (10 s), the storage deletes
+ *   (CLEANUP_STORAGE_MS, one signal for all of them) and forgetting deleted
+ *   audio (one statement, 30 s): 80 s.
+ * 30 + 690 + 60 + 80 = 860 s, 40 s inside Cloud Run's limit. */
+export const STAGE_TIMEOUT_MS = 690_000;
+/** Every storage delete after a publish (the windows' copies and, under
+ * delete_after_stt, the audio) shares this; what is left is the reaper's. */
+export const CLEANUP_STORAGE_MS = 40_000;
 /** Post-erase sweeps of every prefix before it reports what remains. */
 export const POST_ERASE_SWEEPS = 5;
 /** Recordings one reap pass looks at, of each kind. */
@@ -229,10 +250,14 @@ export function createVoiceWorker(
   /** Deletes a live recording's stored audio (every track and window under
    * its prefixes) and forgets it once confirmed gone. Errors reach the
    * caller; nothing is forgotten unless every delete succeeded. */
-  async function dropAudio(userId: string, recordingId: string) {
+  async function dropAudio(
+    userId: string,
+    recordingId: string,
+    signal?: AbortSignal,
+  ) {
     let remaining = 0;
     for (const prefix of recordingPrefixes(userId, recordingId))
-      remaining += (await deps.gcs.deletePrefix(prefix)).remaining;
+      remaining += (await deps.gcs.deletePrefix(prefix, { signal })).remaining;
     if (remaining !== 0) return false;
     await store.clearAudio(userId, recordingId);
     return true;
@@ -309,6 +334,9 @@ export function createVoiceWorker(
     // Seconds paid for whose usage write failed USAGE_WRITE_TRIES times:
     // counted by whatever ends the stage.
     const uncounted = { seconds: 0 };
+    // Windows newly paid for and kept in this try: its progress.
+    let kept = 0;
+    const now = deps.now ?? Date.now;
     const countUsage = async (seconds: number) => {
       for (let tries = 1; ; tries++)
         try {
@@ -330,6 +358,9 @@ export function createVoiceWorker(
           gcs: deps.gcs,
           provider: deps.provider,
           signal: AbortSignal.timeout(STAGE_TIMEOUT_MS),
+          deadlineAt: now() + STAGE_TIMEOUT_MS,
+          now,
+          onWindowKept: () => void kept++,
           verifyActive: () => store.leaseActive(lease),
           onProviderUsage: countUsage,
           ...(deps.windowConcurrency
@@ -347,19 +378,30 @@ export function createVoiceWorker(
       // Deleted, closing or taken over meanwhile: nothing more to do.
       if (error instanceof LeaseLostError)
         return discarded(lease, uncounted.seconds);
+      const progress = kept > 0;
+      // Out of time: not a failure. With new windows kept the next try is
+      // due at once; with none, the try is spent like an error's.
+      if (error instanceof DeadlineError)
+        return stageEnded(
+          lease,
+          "transcribe",
+          progress ? "continue" : "retry",
+          "deadline",
+          { uncountedSeconds: uncounted.seconds, progress },
+        );
       if (
         !(error instanceof TranscriptionError) &&
         !(error instanceof FlacError)
       )
         logUnexpected("voice_transcribe", error);
       // Only what may pass later is tried again; a refused file, a blocked
-      // or truncated reply or a 4xx fails at once.
+      // reply, a half still cut off or a 4xx fails at once.
       return stageEnded(
         lease,
         "transcribe",
         retryable(error) ? "retry" : "failed",
         errorCode(error),
-        { uncountedSeconds: uncounted.seconds, progress: false },
+        { uncountedSeconds: uncounted.seconds, progress },
       );
     }
     let published;
@@ -375,10 +417,6 @@ export function createVoiceWorker(
     // Deleted, or the account began closing, meanwhile: nothing was kept
     // (the publish counted any uncounted seconds before its fence).
     if (!published) return discarded(lease);
-    // The windows' transcripts are stored now; their copies go.
-    await deps.gcs
-      .deletePrefix(sttRawPrefix(lease.userId, lease.recordingId))
-      .catch((error) => logUnexpected("voice_clear_windows", error));
     // A lost enqueue is queued again by the reaper (store.ts, DUE).
     await enqueue({
       stage: "summarize",
@@ -389,9 +427,17 @@ export function createVoiceWorker(
       },
       waitSeconds: 0,
     }).catch((error) => logUnexpected("voice_enqueue", error));
+    const cleanup = AbortSignal.timeout(CLEANUP_STORAGE_MS);
+    // The windows' transcripts are stored now; their copies go (or go with
+    // the bucket's one-day rule).
+    await deps.gcs
+      .deletePrefix(sttRawPrefix(lease.userId, lease.recordingId), {
+        signal: cleanup,
+      })
+      .catch((error) => logUnexpected("voice_clear_windows", error));
     // Kept only until transcribed; a failed delete is retried by the reaper.
     if (published.recording.audio_retention === "delete_after_stt")
-      await dropAudio(lease.userId, lease.recordingId).catch((error) =>
+      await dropAudio(lease.userId, lease.recordingId, cleanup).catch((error) =>
         logUnexpected("voice_clear_audio", error),
       );
     return reply({ status: "transcript_ready" });

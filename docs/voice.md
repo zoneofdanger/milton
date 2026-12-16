@@ -187,7 +187,12 @@ it (`VOICE_WORKER_SECRET_PREVIOUS`, optional, never the purge secret;
 [cloud](deploy/cloud.md#voice-services)). The purge takes only the purge secret (`VOICE_PURGE_SECRET`,
 32 to 512 characters, never equal to the worker secret) as its bearer, so neither
 caller can act as the other. Its request timeout is 900 s, the longest a task delivery
-waits; each stage stops itself at 840 s. It runs one request per instance with 4 GiB of
+waits; each stage stops itself 690 s after taking its lease (`STAGE_TIMEOUT_MS`), leaving
+30 s for taking it, 60 s for the publish or release (a budget: each statement is
+bounded at 30 s, the transaction is not), and 80 s for the cleanup after a publish: the
+summary's enqueue (10 s), every storage delete under one 40 s signal
+(`CLEANUP_STORAGE_MS`, the rest left to the reaper) and forgetting deleted audio (one
+statement). It runs one request per instance with 4 GiB of
 memory ([cloud](deploy/cloud.md#voice-services)): a 4-hour call's two tracks of samples
 (about 460 MB each), one track's file beside them while it decodes, and four windows in
 flight (about 96 MB each), about 1.4 GB at the peak by arithmetic, not measured.
@@ -210,9 +215,22 @@ flight (about 96 MB each), about 1.4 GB at the peak by arithmetic, not measured.
   `gs://` object) and a longer one as verbatim FLAC windows under `stt-raw/` (deleted
   once sent). Both tracks' windows go through one pool, four at a time
   (`WINDOW_CONCURRENCY`): a 4-hour dual-track call is 20 to 40 windows, 5 to 10 rounds
-  of provider calls; whether that fits in 840 s has not been measured, as no call that
-  long has been run. When one window fails the pool starts no new window but lets the
-  ones already running finish and be kept; it aborts nothing itself. Then it stitches
+  of provider calls; whether that fits in one try has not been measured, as no call
+  that long has been run. When one window fails the pool starts no new window but lets
+  the ones already running finish and be kept; it aborts nothing itself. A window starts
+  only if the time left could plausibly carry its call: 30 s plus 15 s for each minute
+  of its audio (405 s for 25 minutes), an estimate from the reply's size (about 150
+  words a minute, about 15 output tokens a word with its timestamps, 150 to 250 tokens
+  a second), not a measurement. When time runs out (a window not started for lack of
+  time, or calls stopped at the deadline) the try ends cleanly as `deadline`: what
+  finished is kept, and a try that kept a new window made progress, so its next try is
+  due at once (`continued`), uses no slot and prints nothing. A try out of time that
+  kept nothing uses a slot as `deadline`. A reply cut off at the model's output limit
+  (`truncated`) would be cut off again, so that window is split once into two halves,
+  planned as a track's windows are (cut at a pause, sharing 30 s for stitching),
+  transcribed one after the other and stitched; a window too short to halve, or a half
+  cut off again, fails. The cut-off call's audio seconds count, as the provider billed
+  them, and its kept marker sends a retry straight to the halves. Then it stitches
   each track's speakers.
   Each window's transcript is kept as it returns, under `stt-raw/` as JSON named by a
   hash of the track's bytes, the provider and the window's bounds, so a retry of the
@@ -244,7 +262,8 @@ flight (about 96 MB each), about 1.4 GB at the peak by arithmetic, not measured.
   Each error class that may pass says so in its own typed `retryable`. The recording
   carries one counter for its current stage, `attempts`, and one due time,
   `next_attempt_at`; nothing else decides when a stage runs. A try that fails on an
-  error that may pass and made no progress uses the next slot of `RETRY_SECONDS`
+  error that may pass and kept no new window (made no progress) uses the next slot of
+  `RETRY_SECONDS`
   (30 s, 2 minutes, 15 minutes, 1, 4 and 12 hours: about 17.6 hours, so a blip, an
   outage or a spent daily quota can pass): its next try is recorded under a new
   stage version, due then, and enqueued with Cloud Tasks' `scheduleTime` at that

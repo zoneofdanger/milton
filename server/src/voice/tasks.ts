@@ -1,6 +1,7 @@
 // The voice stage queue: Cloud Tasks delivers each transcribe and summarize
 // stage to the private worker, signed with an OIDC token for Cloud Run's
 // invoker check and carrying the worker secret as its second check.
+import { WORKER_REQUEST_TIMEOUT_MS } from "./config";
 import { GoogleError, type Fetch } from "./google";
 
 export const STAGES = ["transcribe", "summarize"] as const;
@@ -30,7 +31,7 @@ export interface TaskQueue {
  * writes its OIDC token into Authorization itself. */
 export const WORKER_SECRET_HEADER = "x-voice-worker-secret";
 /** Cloud Run's request timeout for the worker; Cloud Tasks waits as long. */
-export const DISPATCH_DEADLINE = "900s";
+export const DISPATCH_DEADLINE = `${WORKER_REQUEST_TIMEOUT_MS / 1000}s`;
 
 /** The Cloud Tasks REST API with the service account's token. */
 export function cloudTasks(options: {

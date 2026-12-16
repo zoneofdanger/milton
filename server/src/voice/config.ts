@@ -36,6 +36,17 @@ export interface VoiceWorkerConfig extends StoreBindings {
   vertexProject: string;
 }
 
+/** Each service's Cloud Run request timeout, which its server enforces too
+ * (voice-api.ts, voice-worker.ts) and server/deploy/voice-runtime.json
+ * records: the API's requests are short (audio goes straight to Cloud
+ * Storage) and must outlast one statement; the worker's is the longest a
+ * Cloud Tasks delivery waits (tasks.ts, DISPATCH_DEADLINE) and holds a whole
+ * stage try (worker.ts, STAGE_TIMEOUT_MS). */
+export const API_REQUEST_TIMEOUT_MS = 60_000;
+export const WORKER_REQUEST_TIMEOUT_MS = 900_000;
+/** milton_voice_runtime's own statement timeout (018-voice-roles.sql). */
+export const VOICE_STATEMENT_TIMEOUT_MS = 30_000;
+
 const refuse = () =>
   new StoreError(
     "configuration",
@@ -60,8 +71,7 @@ function shared(env: NodeJS.ProcessEnv) {
     throw refuse();
   return {
     DATABASE_URL: env.DATABASE_URL,
-    // milton_voice_runtime's own statement timeout (018-voice-roles.sql).
-    statementTimeoutMs: 30_000,
+    statementTimeoutMs: VOICE_STATEMENT_TIMEOUT_MS,
     bucket: env.VOICE_BUCKET!,
     queue: env.VOICE_TASKS_QUEUE!,
     workerUrl: env.VOICE_WORKER_URL!,

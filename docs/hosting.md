@@ -234,6 +234,17 @@ All under `server/scripts/`.
 - `probe-forms.ts` confirms a signed-out form post passes CSRF.
 - `monitoring.ts` plans production alerts from `server/deploy/monitoring/` and, with
   `--apply`, upserts them; dry run by default.
+- `voice-runtime.ts` compares `server/deploy/voice-runtime.json` (the voice services'
+  instance, timeout, concurrency, ingress and invoker settings, the `milton-voice`
+  queue's dispatch cap and retries, and the `milton-voice-reap` job) with production
+  through `gcloud … describe --format=json`, read only, printing one line per setting
+  that differs (only the file's own settings, never the job's secret header); exit 1 on
+  drift, 2 when gcloud cannot be read. `server/test/voice-runtime.test.ts` checks every
+  relation the code relies on against that file (a stage try and what surrounds it
+  inside the worker's request timeout, the lease above it, one request per instance,
+  the queue leaving an instance free, the reap period against its margin and the
+  overdue line) and the comparison on fixture answers. It has not been run against
+  production.
 - `test-account.ts` (owner only) provisions the fictional end-to-end account
   (`e2e@milton-test.invalid`): its Milton account first, created by the owner, marked
   `test_account`, with no trial row and bound to a pre-chosen native id, so sign-in,

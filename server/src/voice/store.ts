@@ -108,8 +108,9 @@ export const FAILED_AUDIO_DAYS = 7;
  * so a paused call gets a period with room. Then its audio is deleted and
  * the recording ends failed with quota_expired. */
 export const PAUSED_AUDIO_DAYS = 60;
-/** A stage's lease: Cloud Run's 900 s request timeout plus a margin, so a
- * lease outlives the request holding it. */
+/** A stage's lease: the worker's 900 s request timeout
+ * (WORKER_REQUEST_TIMEOUT_MS) plus a margin, so a lease outlives the request
+ * holding it. */
 export const LEASE_SECONDS = 960;
 /** A stage due this long ago with no live lease is given a new try by the
  * reaper: every enqueue runs right after its commit and gives up after 10 s

@@ -82,6 +82,10 @@ export type VoiceWorkerSecrets = {
  *   audio (one statement, 30 s): 80 s.
  * 30 + 690 + 60 + 80 = 860 s, 40 s inside Cloud Run's limit. */
 export const STAGE_TIMEOUT_MS = 690_000;
+/** The rest of a stage's request, as above: acquire, then the publish or
+ * release, then cleanup. STAGE_TIMEOUT_MS plus this stays inside the
+ * worker's request timeout (server/deploy/voice-runtime.json, tested). */
+export const STAGE_TAIL_MS = 30_000 + 60_000 + 80_000;
 /** Every storage delete after a publish (the windows' copies and, under
  * delete_after_stt, the audio) shares this; what is left is the reaper's. */
 export const CLEANUP_STORAGE_MS = 40_000;

@@ -29,6 +29,11 @@ release's record to [history](../history.md).
    release (they should match [serving](serving.md)). Preserve those resources for
    rollback.
 3. Run the usual Bun checks (types, tests, format) on the merged tree.
+4. For a release that moves `milton-voice` or `milton-voice-worker`, run
+   `bun server/scripts/voice-runtime.ts` (read only) and settle every line it prints
+   first: the worker is only correct with the settings in
+   `server/deploy/voice-runtime.json` ([hosting](../hosting.md#operation-scripts)).
+   Run it again after the deploy, as `gcloud run deploy` flags can change them.
 
 Do not delete validation or production resources as part of an ordinary release.
 

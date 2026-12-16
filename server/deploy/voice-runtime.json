@@ -1,0 +1,48 @@
+{
+  "project": "milton-510506",
+  "region": "us-east4",
+  "services": {
+    "milton-voice": {
+      "serviceAccount": "milton-voice@milton-510506.iam.gserviceaccount.com",
+      "cpu": "1",
+      "memory": "512Mi",
+      "concurrency": 40,
+      "timeoutSeconds": 60,
+      "ingress": "internal-and-cloud-load-balancing",
+      "minInstances": 0,
+      "maxInstances": 3,
+      "invokers": ["allUsers"]
+    },
+    "milton-voice-worker": {
+      "serviceAccount": "milton-voice-worker@milton-510506.iam.gserviceaccount.com",
+      "cpu": "2",
+      "memory": "4Gi",
+      "concurrency": 1,
+      "timeoutSeconds": 900,
+      "ingress": "all",
+      "minInstances": 0,
+      "maxInstances": 3,
+      "invokers": [
+        "serviceAccount:milton-admit@milton-510506.iam.gserviceaccount.com",
+        "serviceAccount:milton-app@milton-510506.iam.gserviceaccount.com",
+        "serviceAccount:milton-voice-tasks@milton-510506.iam.gserviceaccount.com"
+      ]
+    }
+  },
+  "queue": {
+    "name": "milton-voice",
+    "maxConcurrentDispatches": 2,
+    "maxAttempts": 5,
+    "minBackoff": "30s",
+    "maxBackoff": "300s"
+  },
+  "scheduler": {
+    "name": "milton-voice-reap",
+    "schedule": "*/5 * * * *",
+    "timeZone": "Etc/UTC",
+    "attemptDeadline": "300s",
+    "retryCount": 0,
+    "uri": "/internal/voice/reap",
+    "invoker": "milton-voice-tasks@milton-510506.iam.gserviceaccount.com"
+  }
+}

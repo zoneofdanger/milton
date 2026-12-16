@@ -6,7 +6,7 @@ import { loadEnvironment } from "../environment";
 import { unexpectedLine } from "../error-log";
 import { closeDatabasePools, validateDatabaseUrl } from "../store/database";
 import { createVoiceApp } from "./api";
-import { voiceApiConfig } from "./config";
+import { API_REQUEST_TIMEOUT_MS, voiceApiConfig } from "./config";
 import { cloudStorage } from "./gcs";
 import { metadataAccessToken } from "./google";
 import { cloudTasks } from "./tasks";
@@ -36,7 +36,7 @@ try {
       }),
     }),
     port,
-    requestTimeoutMs: 60_000,
+    requestTimeoutMs: API_REQUEST_TIMEOUT_MS,
     refusalTimeoutMs: 2_000,
     formatListenError: (error) => unexpectedLine("startup", error, "listen"),
     onListeningError: (error, refuse) => {

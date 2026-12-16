@@ -318,6 +318,11 @@ Live since 2026-12-16 ([voice](../voice.md); what serves now is in
   Tasks, Cloud Scheduler and the other services call its `run.app` address; only
   `milton-voice-tasks@` (tasks and the reap job), `milton-app@` and `milton-admit@`
   (deletion's purge) hold `roles/run.invoker`.
+- **The settings the worker relies on** (each service's instances, timeout,
+  concurrency, ingress and invokers, the queue's dispatch cap and retries, the reap
+  job) are recorded in `server/deploy/voice-runtime.json`, which a test holds to the
+  code's constants and `server/scripts/voice-runtime.ts` compares with production
+  ([releases](releases.md#before-a-release)).
 - **Scale to zero (Peter, 2026-12-16):** neither voice service keeps a warm instance, so
   the first request after idle waits for a start.
 - **Bucket `milton-voice-app`** (`us-east4`, uniform access, public access prevention

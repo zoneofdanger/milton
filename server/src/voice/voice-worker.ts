@@ -7,7 +7,7 @@ import { createGeminiSummarizer } from "@milton/voice/summarize/gemini-summarize
 import { loadEnvironment } from "../environment";
 import { unexpectedLine } from "../error-log";
 import { closeDatabasePools, validateDatabaseUrl } from "../store/database";
-import { voiceWorkerConfig } from "./config";
+import { voiceWorkerConfig, WORKER_REQUEST_TIMEOUT_MS } from "./config";
 import { cloudStorage } from "./gcs";
 import { metadataAccessToken } from "./google";
 import { cloudTasks } from "./tasks";
@@ -48,7 +48,7 @@ try {
       }),
     }),
     port,
-    requestTimeoutMs: 900_000,
+    requestTimeoutMs: WORKER_REQUEST_TIMEOUT_MS,
     refusalTimeoutMs: 2_000,
     formatListenError: (error) => unexpectedLine("startup", error, "listen"),
     onListeningError: (error, refuse) => {

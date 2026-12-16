@@ -3,7 +3,7 @@
 // what. Cloud Storage, Cloud Tasks, KMS and the models are stand-ins
 // (voice-fixtures.ts); fictional people and words only.
 import { sql } from "drizzle-orm";
-import { expect, test } from "bun:test";
+import { expect, spyOn, test } from "bun:test";
 import {
   connectionKeysForAccount,
   lookupIdentityAccount,
@@ -23,6 +23,7 @@ import {
   fakeSummarizer,
   fakeTasks,
   toneFlac,
+  PURGE_SECRET,
   WORKER_SECRET,
 } from "./voice-fixtures";
 
@@ -74,7 +75,11 @@ async function voiceFixture() {
   };
   let api = createVoiceApi(config, deps);
   const worker = createVoiceWorker(
-    { storeDatabase: local.db, workerSecret: WORKER_SECRET },
+    {
+      storeDatabase: local.db,
+      workerSecret: WORKER_SECRET,
+      purgeSecret: PURGE_SECRET,
+    },
     {
       gcs: gcs.client,
       tasks: tasks.queue,
@@ -565,6 +570,10 @@ test("the worker admits only its secret and ends malformed tasks", async () => {
     expect(
       (await post({ Authorization: `Bearer ${WORKER_SECRET}` })).status,
     ).toBe(200);
+    // The purge's secret opens no stage.
+    expect((await post({ [WORKER_SECRET_HEADER]: PURGE_SECRET })).status).toBe(
+      401,
+    );
     expect(
       await (await post({ [WORKER_SECRET_HEADER]: WORKER_SECRET })).json(),
     ).toEqual({ status: "invalid" });
@@ -586,16 +595,31 @@ test("pre-erase stops publishing, ends uploads and empties storage; post-erase c
     const before = new Set(f.gcs.sessions.keys());
     const pending = await f.upload(token, { mic });
     const open = [...f.gcs.sessions.keys()].filter((uri) => !before.has(uri));
+    // A purge names the deletion it belongs to, at its phase's step.
+    await f.local.pg.exec(
+      `CREATE ROLE milton_voice_runtime; ${await Bun.file(new URL("../migrations/019-voice-purge.up.sql", import.meta.url)).text()}`,
+    );
+    const operationId = crypto.randomUUID();
+    await f.local.db.query(
+      sql`INSERT INTO milton_app.lifecycle(operation_id,issuer,subject,incarnation,user_id,requester_hash,kind,progress)
+        VALUES(${operationId}::uuid,'fixture','voice-purge','1',${userId},${"0".repeat(64)},'delete','stripe-ended')`,
+    );
     const purge = async (phase: string) =>
       (await (
         await f.worker(
           new Request("http://worker.example/internal/voice/purge-user", {
             method: "POST",
-            headers: { Authorization: `Bearer ${WORKER_SECRET}` },
-            body: JSON.stringify({ user_id: userId, phase }),
+            headers: { Authorization: `Bearer ${PURGE_SECRET}` },
+            body: JSON.stringify({
+              operation_id: operationId,
+              user_id: userId,
+              phase,
+            }),
           }),
         )
-      ).json()) as { remaining: number };
+      ).json()) as { remaining?: number; error?: string };
+    // Not yet at its step: nothing is touched.
+    expect(await purge("post-erase")).toEqual({ error: "forbidden" });
     expect(await purge("pre-erase")).toEqual({ remaining: 0 });
     // The upload not yet finalized is ended; finished ones have no session.
     expect(open.map((uri) => f.gcs.sessions.get(uri)!.aborted)).toEqual([true]);
@@ -614,8 +638,181 @@ test("pre-erase stops publishing, ends uploads and empties storage; post-erase c
     expect(
       (await f.call(token, "DELETE", `/v1/recordings/${pending.id}`)).status,
     ).toBe(403);
+    await f.local.db.query(
+      sql`UPDATE milton_app.lifecycle SET progress='writing-erased' WHERE operation_id=${operationId}::uuid`,
+    );
     expect(await purge("post-erase")).toEqual({ remaining: 0 });
   } finally {
+    await f.local.dispose();
+  }
+});
+
+test("bodies are bounded before sign-in; create refuses no allowance, too many waiting and a changed retry", async () => {
+  const f = await voiceFixture();
+  try {
+    const { userId, token } = await f.account("voice-guards");
+    const big = await f.call("not-a-token", "POST", "/v1/recordings", {
+      padding: "x".repeat(70_000),
+    });
+    expect(big).toMatchObject({
+      status: 413,
+      body: { error: "request_too_large" },
+    });
+    const create = (id: string, bytes = mic.length) =>
+      f.call(token, "POST", "/v1/recordings", {
+        recording_id: id,
+        capture_mode: "mic_only",
+        recorded_at: "2026-12-01T17:00:00Z",
+        tracks: [{ role: "mic", bytes }],
+      });
+    const id = crypto.randomUUID();
+    const made = await create(id);
+    expect((await create(id)).body.upload_sessions).toEqual(
+      made.body.upload_sessions,
+    );
+    expect(await create(id, mic.length + 1)).toMatchObject({
+      status: 409,
+      body: { error: "recording_exists" },
+    });
+    await f.local.db.query(
+      sql`INSERT INTO voice_recordings(id,user_id,sync_seq,capture_mode,audio_retention,status,recorded_at)
+        SELECT gen_random_uuid(),${userId},1000+g,'mic_only','keep','uploading',now() FROM generate_series(1,19) g`,
+    );
+    expect(await create(crypto.randomUUID())).toMatchObject({
+      status: 429,
+      body: { error: "too_many_pending" },
+    });
+    await f.local.db.query(sql`UPDATE store_config SET trials_enabled=true`);
+    await f.local.db.query(
+      sql`INSERT INTO trial_accounts(user_id,started_at,subscription_status) VALUES(${userId},now(),'canceled') ON CONFLICT (user_id) DO UPDATE SET subscription_status='canceled'`,
+    );
+    expect(await create(crypto.randomUUID())).toMatchObject({
+      status: 402,
+      body: { error: "subscription_required" },
+    });
+  } finally {
+    await f.local.dispose();
+  }
+});
+
+test("each Gemini call counts as it returns, a deletion stops the next one, and a refused file fails at once", async () => {
+  const f = await voiceFixture();
+  try {
+    const { userId, token } = await f.account("voice-usage");
+    const gemini = async () =>
+      Number(
+        (
+          await f.local.db.query<{ s: number }>(
+            sql`SELECT coalesce(sum(gemini_seconds),0)::int AS s FROM voice_usage_periods WHERE user_id=${userId}`,
+          )
+        )[0]!.s,
+      );
+    // Deleted after the system track's call: the mic is never sent.
+    const { id } = await f.upload(token, { mic, system });
+    await f.call(token, "POST", `/v1/recordings/${id}/finalize`);
+    const transcribe = f.provider.provider.transcribeTrack;
+    f.provider.provider.transcribeTrack = async (input) => {
+      const result = await transcribe(input);
+      await f.call(token, "DELETE", `/v1/recordings/${id}`);
+      return result;
+    };
+    expect((await f.runTask(0)).body).toEqual({ status: "discarded" });
+    expect(f.provider.calls.map((c) => c.trackRole)).toEqual(["system"]);
+    expect(await gemini()).toBe(2);
+    f.provider.provider.transcribeTrack = transcribe;
+    // Counted once each, never again when the transcript is stored.
+    const kept = await f.upload(token, { mic });
+    await f.call(token, "POST", `/v1/recordings/${kept.id}/finalize`);
+    expect((await f.runTask(1)).body).toEqual({ status: "transcript_ready" });
+    expect(await gemini()).toBe(4);
+    // A track that is not the file finalize checked is never retried.
+    const bad = await f.upload(token, { mic });
+    await f.call(token, "POST", `/v1/recordings/${bad.id}/finalize`);
+    f.gcs.put(`audio/${userId}/${bad.id}/mic.flac`, mic.slice(0, -2));
+    expect(await f.runTask(3)).toEqual({
+      status: 200,
+      body: { status: "failed" },
+    });
+  } finally {
+    await f.local.dispose();
+  }
+});
+
+test("a removal stands when storage can't be cleared, and the reaper finishes it; it also ends stale uploads, 30d audio and orphans, never paused audio", async () => {
+  const f = await voiceFixture();
+  const quiet = spyOn(console, "error").mockImplementation(() => {});
+  try {
+    const { userId, token } = await f.account("voice-reaper");
+    const column = async (id: string, name: string) =>
+      (
+        await f.local.db.query<Record<string, unknown>>(
+          sql`SELECT ${sql.raw(name)} AS v FROM voice_recordings WHERE id=${id}`,
+        )
+      )[0]!.v;
+    // Removed while Cloud Storage refuses: the tombstone keeps what it owes.
+    const removed = await f.upload(token, { mic });
+    f.gcs.faults.abort = true;
+    expect(
+      (await f.call(token, "DELETE", `/v1/recordings/${removed.id}`)).status,
+    ).toBe(200);
+    f.gcs.faults.abort = false;
+    expect(await column(removed.id, "storage_cleared_at")).toBeNull();
+    expect(await column(removed.id, "upload_sessions")).not.toBeNull();
+    // Transcribed under 30d retention, finalized 31 days ago.
+    const old = await f.upload(token, { mic }, { audio_retention: "30d" });
+    await f.call(token, "POST", `/v1/recordings/${old.id}/finalize`);
+    await f.runTask(0);
+    await f.local.db.query(
+      sql`UPDATE voice_recordings SET finalized_at=now()-interval '31 days' WHERE id=${old.id}`,
+    );
+    // Paused over quota for a month: kept for the next period.
+    await f.local.db.query(sql`UPDATE store_config SET trials_enabled=true`);
+    await f.local.db.query(
+      sql`INSERT INTO trial_accounts(user_id,started_at,subscription_status) VALUES(${userId},now(),'trialing') ON CONFLICT (user_id) DO UPDATE SET subscription_status='trialing'`,
+    );
+    await f.local.db.query(
+      sql`INSERT INTO voice_usage_periods(user_id,period_key,billed_seconds) VALUES(${userId},'trial',3599)`,
+    );
+    const paused = await f.upload(token, { mic });
+    await f.call(token, "POST", `/v1/recordings/${paused.id}/finalize`);
+    await f.local.db.query(
+      sql`UPDATE voice_recordings SET updated_at=now()-interval '30 days' WHERE id=${paused.id}`,
+    );
+    // An upload left for over a day, and audio no recording owns.
+    const stale = await f.upload(token, { mic });
+    await f.local.db.query(
+      sql`UPDATE voice_recordings SET updated_at=now()-interval '25 hours' WHERE id=${stale.id}`,
+    );
+    const orphan = `audio/${userId}/${crypto.randomUUID()}/mic.flac`;
+    const fresh = `audio/${userId}/${crypto.randomUUID()}/mic.flac`;
+    f.gcs.put(orphan, mic);
+    f.gcs.put(fresh, mic);
+    f.gcs.age(orphan, 11 * 60 * 1000);
+    const reaped = await f.worker(
+      new Request("http://worker.example/internal/voice/reap", {
+        method: "POST",
+        headers: { [WORKER_SECRET_HEADER]: WORKER_SECRET },
+      }),
+    );
+    expect(await reaped.json()).toEqual({
+      requeued: 0,
+      abandoned: 1,
+      cleared: 2,
+      retained: 1,
+      orphans: 1,
+    });
+    expect(await column(removed.id, "storage_cleared_at")).not.toBeNull();
+    expect(f.gcs.under(`staging/${userId}/${removed.id}/`)).toEqual([]);
+    expect(await column(stale.id, "deleted_at")).not.toBeNull();
+    expect(f.gcs.under(`staging/${userId}/${stale.id}/`)).toEqual([]);
+    expect(await column(old.id, "audio_tracks")).toBeNull();
+    expect(f.gcs.under(`audio/${userId}/${old.id}/`)).toEqual([]);
+    expect(await column(paused.id, "status")).toBe("quota_paused");
+    expect(f.gcs.under(`audio/${userId}/${paused.id}/`)).toHaveLength(1);
+    expect(f.gcs.objects.has(orphan)).toBe(false);
+    expect(f.gcs.objects.has(fresh)).toBe(true);
+  } finally {
+    quiet.mockRestore();
     await f.local.dispose();
   }
 });

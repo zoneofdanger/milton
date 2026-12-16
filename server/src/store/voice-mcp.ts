@@ -179,13 +179,16 @@ const iso = (value: unknown) => new Date(value as string).toISOString();
 
 /** One account's transcripts as its AIs read them. Every call passes the
  * trial gate, in the same statement checking the account is active and lets
- * AIs read transcripts, then is admitted (its usage row appended). */
+ * AIs read transcripts, then is admitted (its usage row appended). Input the
+ * call can refuse by itself (a cursor, an unknown recording) is refused
+ * before admission, so it records no usage. */
 export function voiceTranscripts(
   db: StoreDatabase,
   userId: string,
   admit?: (call?: CallUsage) => void,
 ) {
-  async function gate(call?: CallUsage) {
+  /** The trial, account and transcripts-on checks, without admission. */
+  async function check(call?: CallUsage) {
     const status = await assertTrialAccess(db, userId, {
       value: sql`CASE WHEN NOT EXISTS(SELECT 1 FROM users WHERE id=${userId} AND status='active') THEN 'closed'
         WHEN coalesce((SELECT mcp_transcripts_enabled FROM voice_accounts WHERE user_id=${userId}),true) THEN 'on'
@@ -196,82 +199,92 @@ export function voiceTranscripts(
       },
     });
     if (call) call.gated = status;
+  }
+  async function gate(call?: CallUsage) {
+    await check(call);
     admit?.(call);
   }
   const guarded =
-    <I, R>(work: (input: I) => Promise<R>) =>
+    <I, R>(work: (input: I, call?: CallUsage) => Promise<R>, gated = true) =>
     async (input: I, call?: CallUsage) => {
       try {
-        await gate(call);
-        return await work(input);
+        if (gated) await gate(call);
+        return await work(input, call);
       } catch (error) {
         throw databaseFailure(error);
       }
     };
 
-  const list = guarded(async (input: z.infer<typeof listTranscriptsInput>) => {
-    const limit = input.limit ?? 20;
-    const where = [
-      sql`r.user_id = ${userId}`,
-      sql`r.deleted_at IS NULL`,
-      ...filters(input),
-    ];
-    if (input.cursor) {
-      const { at, id } = decodeCursor(input.cursor);
-      where.push(
-        sql`(r.recorded_at, r.id) < (${at}::timestamptz, ${id}::uuid)`,
-      );
-    }
-    const rows = await db.query<{
-      id: string;
-      title: string | null;
-      space: string | null;
-      recorded_at: string;
-      duration_ms: number | null;
-      status: string;
-      at_key: string;
-    }>(sql`SELECT r.id, r.title, r.space, r.recorded_at, r.duration_ms, r.status, ${AT_KEY} AS at_key
+  const list = guarded(
+    async (input: z.infer<typeof listTranscriptsInput>, call) => {
+      // A cursor this tool never made is refused before the gate: no usage.
+      const cursor = input.cursor ? decodeCursor(input.cursor) : undefined;
+      await gate(call);
+      const limit = input.limit ?? 20;
+      const where = [
+        sql`r.user_id = ${userId}`,
+        sql`r.deleted_at IS NULL`,
+        ...filters(input),
+      ];
+      if (cursor)
+        where.push(
+          sql`(r.recorded_at, r.id) < (${cursor.at}::timestamptz, ${cursor.id}::uuid)`,
+        );
+      const rows = await db.query<{
+        id: string;
+        title: string | null;
+        space: string | null;
+        recorded_at: string;
+        duration_ms: number | null;
+        status: string;
+        at_key: string;
+      }>(sql`SELECT r.id, r.title, r.space, r.recorded_at, r.duration_ms, r.status, ${AT_KEY} AS at_key
         FROM voice_recordings r WHERE ${sql.join(where, sql` AND `)}
         ORDER BY r.recorded_at DESC, r.id DESC LIMIT ${limit + 1}`);
-    const recordings: Record<string, unknown>[] = [];
-    let truncated = false;
-    let last: (typeof rows)[number] | undefined;
-    // The page's size with no recording and the longest cursor, then each
-    // recording's bytes and comma.
-    let used = servedBytes({
-      recordings: [],
-      next_cursor: encodeCursor(
-        "0000-00-00T00:00:00.000000Z",
-        "00000000-0000-0000-0000-000000000000",
-      ),
-      truncated: false,
-    });
-    const budget = TRANSCRIPT_RESULT_BYTES - NOTICE_BYTES;
-    for (const row of rows.slice(0, limit)) {
-      const item = {
-        recording_id: row.id,
-        title: row.title,
-        space: row.space,
-        recorded_at: iso(row.recorded_at),
-        duration_ms: row.duration_ms === null ? null : Number(row.duration_ms),
-        status: row.status,
-      };
-      const size = servedBytes(item) + (recordings.length ? 1 : 0);
-      if (used + size > budget) {
-        truncated = true;
-        break;
+      const recordings: Record<string, unknown>[] = [];
+      let truncated = false;
+      let last: (typeof rows)[number] | undefined;
+      // The page's size with no recording and the longest cursor, then each
+      // recording's bytes and comma.
+      let used = servedBytes({
+        framing: TRANSCRIPT_FRAMING,
+        recordings: [],
+        next_cursor: encodeCursor(
+          "0000-00-00T00:00:00.000000Z",
+          "00000000-0000-0000-0000-000000000000",
+        ),
+        truncated: false,
+      });
+      const budget = TRANSCRIPT_RESULT_BYTES - NOTICE_BYTES;
+      for (const row of rows.slice(0, limit)) {
+        const item = {
+          recording_id: row.id,
+          title: row.title,
+          space: row.space,
+          recorded_at: iso(row.recorded_at),
+          duration_ms:
+            row.duration_ms === null ? null : Number(row.duration_ms),
+          status: row.status,
+        };
+        const size = servedBytes(item) + (recordings.length ? 1 : 0);
+        if (used + size > budget) {
+          truncated = true;
+          break;
+        }
+        used += size;
+        recordings.push(item);
+        last = row;
       }
-      used += size;
-      recordings.push(item);
-      last = row;
-    }
-    const more = truncated || rows.length > limit;
-    return {
-      recordings,
-      next_cursor: more && last ? encodeCursor(last.at_key, last.id) : null,
-      truncated,
-    };
-  });
+      const more = truncated || rows.length > limit;
+      return {
+        framing: TRANSCRIPT_FRAMING,
+        recordings,
+        next_cursor: more && last ? encodeCursor(last.at_key, last.id) : null,
+        truncated,
+      };
+    },
+    false,
+  );
 
   const search = guarded(
     async (input: z.infer<typeof searchTranscriptsInput>) => {
@@ -339,130 +352,176 @@ export function voiceTranscripts(
     },
   );
 
-  const get = guarded(async (input: z.infer<typeof getTranscriptInput>) => {
-    const recording = (
-      await db.query<{
-        id: string;
-        title: string | null;
-        space: string | null;
-        recorded_at: string;
-        duration_ms: number | null;
-        status: string;
-      }>(sql`SELECT r.id, r.title, r.space, r.recorded_at, r.duration_ms, r.status
+  const get = guarded(
+    async (input: z.infer<typeof getTranscriptInput>, call) => {
+      await check(call);
+      const recording = (
+        await db.query<{
+          id: string;
+          title: string | null;
+          space: string | null;
+          recorded_at: string;
+          duration_ms: number | null;
+          status: string;
+        }>(sql`SELECT r.id, r.title, r.space, r.recorded_at, r.duration_ms, r.status
         FROM voice_recordings r
         WHERE r.user_id = ${userId} AND r.id = ${input.recording_id}
           AND r.deleted_at IS NULL AND r.status IN ${READABLE}`)
-    )[0];
-    if (!recording) throw notFound();
-    const first = input.after_seq === undefined;
-    const afterSeq = input.after_seq ?? -1;
-    const [speakers, summary, segments] = await Promise.all([
-      db.query<{
-        id: string;
-        raw_label: string;
-        display_name: string | null;
-        role: string;
-      }>(sql`SELECT id, raw_label, display_name, role FROM voice_speakers
+      )[0];
+      // Admitted only once there is a transcript to read: a wrong id records
+      // no usage.
+      if (!recording) throw notFound();
+      admit?.(call);
+      const first = input.after_seq === undefined;
+      const afterSeq = input.after_seq ?? -1;
+      const [speakers, summary, segments] = await Promise.all([
+        db.query<{
+          id: string;
+          raw_label: string;
+          display_name: string | null;
+          role: string;
+        }>(sql`SELECT id, raw_label, display_name, role FROM voice_speakers
         WHERE user_id = ${userId} AND recording_id = ${recording.id} ORDER BY raw_label, id`),
-      first
-        ? db.query<{ markdown: string }>(
-            sql`SELECT markdown FROM voice_summaries WHERE user_id = ${userId} AND recording_id = ${recording.id} AND is_current`,
-          )
-        : Promise.resolve([]),
-      // A page holds at most 40 KiB, so 2,000 rows always reach past it.
-      db.query<{
-        seq: number;
-        speaker_id: string;
-        start_ms: number;
-        text: string;
-      }>(sql`SELECT seq, speaker_id, start_ms, text FROM voice_segments
+        first
+          ? db.query<{ markdown: string }>(
+              sql`SELECT markdown FROM voice_summaries WHERE user_id = ${userId} AND recording_id = ${recording.id} AND is_current`,
+            )
+          : Promise.resolve([]),
+        // A page holds at most 40 KiB, so 2,000 rows always reach past it.
+        db.query<{
+          seq: number;
+          speaker_id: string;
+          start_ms: number;
+          text: string;
+        }>(sql`SELECT seq, speaker_id, start_ms, text FROM voice_segments
         WHERE user_id = ${userId} AND recording_id = ${recording.id}
           AND seq > ${afterSeq} AND NOT bleed_suppressed
         ORDER BY seq LIMIT 2001`),
-    ]);
-    const names = new Map(speakers.map((s) => [s.id, speakerName(s)]));
-    const budget =
-      Math.min(
-        input.max_bytes ?? TRANSCRIPT_PAGE_BYTES,
-        TRANSCRIPT_RESULT_BYTES,
-      ) - NOTICE_BYTES;
-    const lines: Record<string, unknown>[] = [];
-    let truncated = false;
-    let last: number | undefined;
-    const page = () => ({
-      framing: TRANSCRIPT_FRAMING,
-      recording: {
-        recording_id: recording.id,
-        title: recording.title,
-        space: recording.space,
-        recorded_at: iso(recording.recorded_at),
-        duration_ms:
-          recording.duration_ms === null ? null : Number(recording.duration_ms),
-        status: recording.status,
-      },
-      ...(first
-        ? {
-            speakers: speakers.map((s) => ({
-              speaker_id: s.id,
-              name: names.get(s.id),
-              role: s.role,
-            })),
-            summary: summary[0]?.markdown ?? null,
+      ]);
+      const names = new Map(speakers.map((s) => [s.id, speakerName(s)]));
+      const budget =
+        Math.min(
+          input.max_bytes ?? TRANSCRIPT_PAGE_BYTES,
+          TRANSCRIPT_RESULT_BYTES,
+        ) - NOTICE_BYTES;
+      const lines: Record<string, unknown>[] = [];
+      const speakerItems: Record<string, unknown>[] = [];
+      let summaryText: string | null = summary[0]?.markdown ?? null;
+      let speakersTruncated = false;
+      let summaryTruncated = false;
+      let truncated = false;
+      let last: number | undefined;
+      const page = () => ({
+        framing: TRANSCRIPT_FRAMING,
+        recording: {
+          recording_id: recording.id,
+          title: recording.title,
+          space: recording.space,
+          recorded_at: iso(recording.recorded_at),
+          duration_ms:
+            recording.duration_ms === null
+              ? null
+              : Number(recording.duration_ms),
+          status: recording.status,
+        },
+        ...(first
+          ? {
+              speakers: speakerItems,
+              ...(speakersTruncated ? { speakers_truncated: true } : {}),
+              summary: summaryText,
+              ...(summaryTruncated ? { summary_truncated: true } : {}),
+            }
+          : {}),
+        segments: lines,
+        truncated,
+        next_seq: last ?? null,
+      });
+      /** The page as served at its longest: both flags set, the longest
+       * next_seq, `false` (longer than `true`). */
+      const envelope = (summaryValue: string | null) =>
+        servedBytes({
+          ...page(),
+          ...(first
+            ? {
+                speakers_truncated: true,
+                summary: summaryValue,
+                summary_truncated: true,
+              }
+            : {}),
+          truncated: false,
+          next_seq: Number.MAX_SAFE_INTEGER,
+        });
+      if (first) {
+        // Speakers take at most half of what is left: the summary and the
+        // first segments still fit beside them.
+        const room = Math.floor((budget - envelope("")) / 2);
+        let used = 0;
+        for (const s of speakers) {
+          const item = {
+            speaker_id: s.id,
+            name: names.get(s.id),
+            role: s.role,
+          };
+          const size = servedBytes(item) + (speakerItems.length ? 1 : 0);
+          if (used + size > room) {
+            speakersTruncated = true;
+            break;
           }
-        : {}),
-      segments: lines,
-      truncated,
-      next_seq: last ?? null,
-    });
-    // The first page's summary alone may not fit a small page: it is cut,
-    // and the segments follow on the next page.
-    if (first && servedBytes(page()) > budget) {
-      const fixed = servedBytes({ ...page(), summary: "" });
-      const markdown = summary[0]!.markdown;
-      summary[0] = { markdown: cutToFit(markdown, budget - fixed - 64) };
-      truncated = true;
-      last = afterSeq;
-      return { ...page(), summary_truncated: true };
-    }
-    // The page with no segment and the longest next_seq, then each
-    // segment's bytes and comma.
-    let used = servedBytes({
-      ...page(),
-      truncated: false,
-      next_seq: Number.MAX_SAFE_INTEGER,
-    });
-    for (const segment of segments.slice(0, 2000)) {
-      const item: Record<string, unknown> = {
-        seq: Number(segment.seq),
-        at: stamp(Number(segment.start_ms)),
-        speaker: names.get(segment.speaker_id) ?? "Unknown",
-        text: segment.text,
-      };
-      const room = budget - used - (lines.length ? 1 : 0);
-      const size = servedBytes(item);
-      if (size <= room) {
-        lines.push(item);
-        used += size + (lines.length > 1 ? 1 : 0);
-        last = Number(segment.seq);
-        continue;
+          used += size;
+          speakerItems.push(item);
+        }
+        // A summary too long for what is left is cut, and the segments
+        // start on the next page.
+        if (summaryText !== null && envelope(summaryText) > budget) {
+          summaryText = cutToFit(summaryText, budget - envelope(""));
+          summaryTruncated = true;
+          truncated = true;
+          last = afterSeq;
+          return page();
+        }
       }
-      truncated = true;
-      // Every page moves forward: a segment too long for a whole page is
-      // cut to fit it, alone, and the next page starts after it.
-      if (!lines.length) {
-        const cut = cutToFit(
-          segment.text,
-          room - servedBytes({ ...item, text: "", text_truncated: true }),
-        );
-        lines.push({ ...item, text: cut, text_truncated: true });
-        last = Number(segment.seq);
+      // The page with no segment, then each segment's bytes and comma.
+      let used = envelope(first ? summaryText : null);
+      for (const segment of segments.slice(0, 2000)) {
+        const item: Record<string, unknown> = {
+          seq: Number(segment.seq),
+          at: stamp(Number(segment.start_ms)),
+          speaker: names.get(segment.speaker_id) ?? "Unknown",
+          text: segment.text,
+        };
+        const room = budget - used - (lines.length ? 1 : 0);
+        const size = servedBytes(item);
+        if (size <= room) {
+          lines.push(item);
+          used += size + (lines.length > 1 ? 1 : 0);
+          last = Number(segment.seq);
+          continue;
+        }
+        truncated = true;
+        if (!lines.length) {
+          // On the first page the speakers and summary took the room: the
+          // next page (after_seq -1, without them) starts at this segment.
+          if (first) {
+            last = afterSeq;
+            break;
+          }
+          // Every later page moves forward: a segment too long for a whole
+          // page is cut to fit it, alone, and the next page starts after it.
+          const cut = cutToFit(
+            segment.text,
+            room - servedBytes({ ...item, text: "", text_truncated: true }),
+          );
+          lines.push({ ...item, text: cut, text_truncated: true });
+          last = Number(segment.seq);
+        }
+        break;
       }
-      break;
-    }
-    const more = truncated || segments.length > 2000;
-    if (!more) last = undefined;
-    return page();
-  });
+      if (segments.length > 2000) truncated = true;
+      if (!truncated) last = undefined;
+      return page();
+    },
+    false,
+  );
 
   return { list, search, get };
 }

@@ -41,12 +41,18 @@ import { logUnexpected } from "../error-log";
 import type { VoiceApiConfig } from "./config";
 import {
   audioObject,
-  recordingPrefixes,
+  clearRecordingStorage,
   stagingObject,
   type GcsClient,
 } from "./gcs";
 import type { TaskQueue } from "./tasks";
-import { voiceStore, type AudioTrack, type UploadSession } from "./store";
+import {
+  sessionUris,
+  voiceStore,
+  type AudioTrack,
+  type RecordingRow,
+  type UploadSession,
+} from "./store";
 
 export interface VoiceApiDeps {
   gcs: GcsClient;
@@ -283,23 +289,28 @@ export function createVoiceApi(config: VoiceApiConfig, deps: VoiceApiDeps) {
         ? recording.upload_sessions
         : null;
       if (!sessions) {
-        sessions = [];
-        for (const track of declared)
-          sessions.push({
-            ...track,
-            session_uri: await deps.gcs.createUploadSession(track.object, {
-              size: track.bytes,
-              crc32c: track.crc32c,
-            }),
-          });
+        const made: UploadSession[] = [];
+        let saved: { sessions: UploadSession[]; won: boolean };
         try {
-          await store.saveUploadSessions(recording.id, sessions);
+          for (const track of declared)
+            made.push({
+              ...track,
+              session_uri: await deps.gcs.createUploadSession(track.object, {
+                size: track.bytes,
+                crc32c: track.crc32c,
+              }),
+            });
+          saved = await store.saveUploadSessions(recording.id, made);
         } catch (error) {
-          // Never hand out a session the account (now deleting) can't track.
-          for (const s of sessions)
-            await deps.gcs.abortUploadSession(s.session_uri!).catch(() => {});
+          // Never leave open a session no row tracks: one made before a
+          // later track failed, or for a recording gone or moved on.
+          await endSessions(made);
           throw error;
         }
+        // A concurrent retry recorded its sessions first: those are the
+        // recording's, and these are ended.
+        if (!saved.won) await endSessions(made);
+        sessions = saved.sessions;
       }
       return reply(
         {
@@ -316,15 +327,28 @@ export function createVoiceApi(config: VoiceApiConfig, deps: VoiceApiDeps) {
     }),
   );
 
+  /** Ends sessions no row will track, best effort: a session left open
+   * can only write its staging object, which expires in a day and which
+   * finalize reads only at the generation it checked. */
+  async function endSessions(sessions: UploadSession[]) {
+    for (const uri of sessionUris(sessions))
+      await deps.gcs
+        .abortUploadSession(uri)
+        .catch((error) => logUnexpected("voice_abort_session", error));
+  }
+
   app.post(
     "/v1/recordings/:id/finalize",
     route("write", async (c, access) => {
       const id = recordingId(c);
       const store = storeFor(access);
-      const row = await store.recording(id);
-      if (!row || row.deleted_at)
-        throw refusal("not_found", "No such recording.", 404);
+      // Live, on an open account, before any storage call.
+      const row = await store.finalizable(id);
       let tracks: AudioTrack[] | null = null;
+      /** The generation each staged track was checked at: only those bytes
+       * are copied. */
+      const generations = new Map<string, string>();
+      const copied: string[] = [];
       if (row.status === "uploading") {
         const sessions = row.upload_sessions;
         if (!sessions?.length)
@@ -357,10 +381,13 @@ export function createVoiceApi(config: VoiceApiConfig, deps: VoiceApiDeps) {
               "invalid_upload",
               "The uploaded track's checksum does not match.",
             );
+          generations.set(s.object, head.generation);
           let durationMs: number;
           try {
             durationMs = parseFlac(
-              await deps.gcs.readRange(s.object, 0, HEADER_BYTES),
+              await deps.gcs.readRange(s.object, 0, HEADER_BYTES, {
+                generation: head.generation,
+              }),
             ).durationMs;
           } catch (error) {
             if (error instanceof FlacError)
@@ -381,11 +408,28 @@ export function createVoiceApi(config: VoiceApiConfig, deps: VoiceApiDeps) {
             duration_ms: durationMs,
           });
         }
-        // Kept audio leaves staging, whose objects expire after a day.
-        for (const s of sessions)
-          await deps.gcs.copy(s.object, audioObject(access.userId, id, s.role));
+        // Kept audio leaves staging, whose objects expire after a day:
+        // exactly the generation checked above, never a later upload.
+        for (const s of sessions) {
+          const to = audioObject(access.userId, id, s.role);
+          await deps.gcs.copy(s.object, to, {
+            sourceGeneration: generations.get(s.object),
+          });
+          copied.push(to);
+        }
       }
-      const result = await store.finalize(id, tracks);
+      let result: Awaited<ReturnType<typeof store.finalize>>;
+      try {
+        result = await store.finalize(id, tracks);
+      } catch (error) {
+        // Not finalized: the copies are deleted, unless the finalize did
+        // commit (an answer lost) or cannot be told, when they are kept.
+        const now = await store.recording(id).catch(() => null);
+        if (now !== null && (!now || now.deleted_at || !now.audio_tracks))
+          for (const object of copied)
+            await deps.gcs.deleteObject(object).catch(() => {});
+        throw error;
+      }
       if (result.queued)
         await deps.tasks
           .enqueue("transcribe", {
@@ -406,17 +450,24 @@ export function createVoiceApi(config: VoiceApiConfig, deps: VoiceApiDeps) {
     }),
   );
 
-  /** Deletes a removed recording's storage, best effort: what remains
-   * expires (staging, stt-raw) or the reaper and account purge sweep. */
-  async function clearStorage(
-    userId: string,
-    removed: { id: string; upload_sessions: UploadSession[] | null },
-  ) {
-    for (const s of removed.upload_sessions ?? [])
-      if (s.session_uri)
-        await deps.gcs.abortUploadSession(s.session_uri).catch(() => {});
-    for (const prefix of recordingPrefixes(userId, removed.id))
-      await deps.gcs.deletePrefix(prefix).catch(() => {});
+  /** Clears a removed recording's storage now: its sessions ended and
+   * every object under its prefixes deleted, then marked cleared. If any
+   * step fails the tombstone keeps what it owes and the reaper finishes
+   * it; the removal stands either way. */
+  async function clearStorage(access: Access, removed: RecordingRow) {
+    try {
+      if (
+        await clearRecordingStorage(
+          deps.gcs,
+          access.userId,
+          removed.id,
+          sessionUris(removed.upload_sessions),
+        )
+      )
+        await storeFor(access).markStorageCleared(removed.id);
+    } catch (error) {
+      logUnexpected("voice_clear_storage", error);
+    }
   }
 
   app.post(
@@ -424,7 +475,7 @@ export function createVoiceApi(config: VoiceApiConfig, deps: VoiceApiDeps) {
     route("write", async (c, access) => {
       const id = recordingId(c);
       const removed = await storeFor(access).remove(id, { uploading: true });
-      if (removed) await clearStorage(access.userId, removed);
+      if (removed) await clearStorage(access, removed);
       return reply({ recording_id: id, deleted: true });
     }),
   );
@@ -434,7 +485,7 @@ export function createVoiceApi(config: VoiceApiConfig, deps: VoiceApiDeps) {
     route("write", async (c, access) => {
       const id = recordingId(c);
       const removed = await storeFor(access).remove(id);
-      if (removed) await clearStorage(access.userId, removed);
+      if (removed) await clearStorage(access, removed);
       return reply({ recording_id: id, deleted: true });
     }),
   );
@@ -567,7 +618,29 @@ export function createVoiceApi(config: VoiceApiConfig, deps: VoiceApiDeps) {
 
   app.notFound(() => reply({ error: "not_found", message: "Not found." }, 404));
 
-  return (request: Request) => app.fetch(request);
+  // Every body is bounded before authentication or any route reads it: too
+  // large is 413, a body the client broke off is 400.
+  return async (request: Request) => {
+    if (request.method === "GET" || request.method === "HEAD")
+      return app.fetch(request);
+    const bounded = await boundRequest(request, BODY_BYTES);
+    if (bounded instanceof Response) {
+      await bounded.body?.cancel();
+      return bounded.status === 413
+        ? reply(
+            {
+              error: "request_too_large",
+              message: "The request is too large.",
+            },
+            413,
+          )
+        : reply(
+            { error: "invalid_input", message: "The request is malformed." },
+            400,
+          );
+    }
+    return app.fetch(bounded);
+  };
 }
 
 /** The Cloud Run front: the canonical Host, then the configured origin. */

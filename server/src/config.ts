@@ -15,7 +15,8 @@ export interface RuntimeConfig extends StoreBindings {
   supportEmail?: string;
   /** Stripe, for the app service only; unset means billing answers 503. */
   billing?: BillingConfig;
-  /** The voice worker's purge, for account deletion; unset skips it. */
+  /** The voice worker's purge, for account deletion; unset, deletion refuses
+   * any account that may hold voice storage. */
   voicePurge?: VoicePurgeConfig;
 }
 /** The admission service's settings (MILTON_SERVICE=admit): the database, the
@@ -31,7 +32,8 @@ export interface AdmitConfig extends StoreBindings {
   voicePurge?: VoicePurgeConfig;
 }
 /** Where account deletion asks the voice worker to purge an account's voice
- * storage (VOICE_WORKER_URL, VOICE_WORKER_SECRET). */
+ * storage (VOICE_WORKER_URL, VOICE_PURGE_SECRET: its own secret, never the
+ * worker's task secret, so neither caller can act as the other). */
 export interface VoicePurgeConfig {
   url: string;
   secret: string;
@@ -120,14 +122,14 @@ export function workerTarget(
   return null;
 }
 
-// Both unset leaves the purge off, as before voice: account deletion erases
-// the voice rows through the cascade and nothing purges storage. Either set
-// means both must be valid, or startup fails. Values are never logged.
+// Both unset leaves the purge off, as before voice; account deletion then
+// refuses any account that may hold voice storage (auth-lifecycle.ts). Either
+// set means both must be valid, or startup fails. Values are never logged.
 export function voicePurgeConfig(
   env: NodeJS.ProcessEnv,
 ): VoicePurgeConfig | undefined {
   const url = env.VOICE_WORKER_URL;
-  const secret = env.VOICE_WORKER_SECRET;
+  const secret = env.VOICE_PURGE_SECRET;
   if (url === undefined && secret === undefined) return undefined;
   if (
     !url ||

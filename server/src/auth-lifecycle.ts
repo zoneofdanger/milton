@@ -305,14 +305,39 @@ async function voicePurgeRow(config: AdvanceConfig, op: Operation) {
   if (!row) throw unavailable();
   return row;
 }
+/** Whether this deletion must run the voice purge: whenever the purge is
+ * configured, voice was ever switched on (store_config.voice_enabled), the
+ * account touched voice (a voice_accounts row) or the deletion already began
+ * one. Without the purge configured such a deletion fails closed, so no
+ * account is erased, or its deletion completed, while its voice storage may
+ * remain. `db` is the erase transaction when it rechecks. */
+async function voicePurgeRequired(
+  config: AdvanceConfig,
+  op: Operation,
+  db: StoreSession = database(config),
+) {
+  if (config.voicePurge) return true;
+  const row = (
+    await db.query<{ required: boolean }>(sql`SELECT
+      coalesce((SELECT voice_enabled FROM store_config WHERE singleton=1),false)
+      OR EXISTS(SELECT 1 FROM voice_accounts WHERE user_id=${op.user_id})
+      OR EXISTS(SELECT 1 FROM milton_app.voice_purge WHERE operation_id=${op.operation_id}::uuid)
+      AS required`)
+  )[0];
+  return row?.required !== false;
+}
 /** Voice's pre-erase, once per deletion: the worker marks the account
  * deleting (no voice write or stage publish lands after it), ends its open
  * uploads and deletes its stored audio. */
 async function voicePreErase(config: AdvanceConfig, op: Operation) {
-  if (!config.voicePurge) return;
+  if (!config.voicePurge) throw unavailable();
   const row = await voicePurgeRow(config, op);
   if (row.pre_erased_at) return;
-  await voicePurgeClient(config.voicePurge)(row.user_id, "pre-erase");
+  await voicePurgeClient(config.voicePurge)(
+    op.operation_id,
+    row.user_id,
+    "pre-erase",
+  );
   await database(config).query(
     sql`UPDATE milton_app.voice_purge SET pre_erased_at=now() WHERE operation_id=${op.operation_id}::uuid AND pre_erased_at IS NULL`,
   );
@@ -358,6 +383,10 @@ export async function advanceOperation(
     op = note(await read());
   }
   if (op.kind === "delete") {
+    // Fails closed before any further step: an account that may hold voice
+    // storage is never erased, nor its deletion completed, without the purge.
+    const voiceRequired = await voicePurgeRequired(config, op);
+    if (voiceRequired && !config.voicePurge) throw unavailable();
     // The billing store's calls, inside this phase's transaction.
     const scoped = (connection: StoreDatabase, tx: StoreSession) => ({
       ...config,
@@ -389,7 +418,7 @@ export async function advanceOperation(
     if (stripeEnded) op = note({ ...op, progress: "stripe-ended" });
     // Before the account's rows go: once they are erased nothing can find
     // the account's open uploads. Skipped once writing is erased.
-    if (config.voicePurge && (await read()).progress === "stripe-ended")
+    if (voiceRequired && (await read()).progress === "stripe-ended")
       await voicePreErase(config, op);
     let writingErased = false;
     await database(config).withConnection((connection) =>
@@ -402,13 +431,6 @@ export async function advanceOperation(
           )[0],
         );
         if (current.progress !== "stripe-ended") return;
-        // Never erased before voice's pre-erase is recorded.
-        if (config.voicePurge) {
-          const purge = await tx.query(
-            sql`SELECT 1 FROM milton_app.voice_purge WHERE operation_id=${op.operation_id}::uuid AND pre_erased_at IS NOT NULL`,
-          );
-          if (!purge.length) throw unavailable();
-        }
         // Nothing links a customer once deletion has begun, but one linked
         // anyway (by an image without that refusal, while a release rolls out)
         // is ended here, holding the billing row until the erase, so the account
@@ -419,6 +441,14 @@ export async function advanceOperation(
         await tx.query(
           sql`SELECT id FROM users WHERE id=${current.user_id} FOR UPDATE`,
         );
+        // Never erased before voice's pre-erase is recorded, rechecked with
+        // the account locked, so no voice row made meanwhile slips past.
+        if (voiceRequired || (await voicePurgeRequired(config, current, tx))) {
+          const purge = await tx.query(
+            sql`SELECT 1 FROM milton_app.voice_purge WHERE operation_id=${op.operation_id}::uuid AND pre_erased_at IS NOT NULL`,
+          );
+          if (!purge.length) throw unavailable();
+        }
         await tx.query(sql`DELETE FROM users WHERE id=${current.user_id}`);
         await tx.query(
           sql`DELETE FROM milton_app.session WHERE issuer=${current.issuer} AND subject=${current.subject} AND incarnation=${current.incarnation}`,
@@ -435,19 +465,24 @@ export async function advanceOperation(
       throw unavailable();
     // After the erase: sweep what a stage or upload wrote meanwhile, until
     // nothing of the account is left in voice storage.
-    if (config.voicePurge && op.progress === "writing-erased") {
+    if (voiceRequired && op.progress === "writing-erased") {
+      if (!config.voicePurge) throw unavailable();
       const row = await voicePurgeRow(config, op);
       if (!row.storage_purged_at) {
         const purge = voicePurgeClient(config.voicePurge);
         // Writing erased without a pre-erase (the purge was configured
         // later): run it now, so both steps are on record.
         if (!row.pre_erased_at) {
-          await purge(row.user_id, "pre-erase");
+          await purge(op.operation_id, row.user_id, "pre-erase");
           await database(config).query(
             sql`UPDATE milton_app.voice_purge SET pre_erased_at=now() WHERE operation_id=${op.operation_id}::uuid AND pre_erased_at IS NULL`,
           );
         }
-        const { remaining } = await purge(row.user_id, "post-erase");
+        const { remaining } = await purge(
+          op.operation_id,
+          row.user_id,
+          "post-erase",
+        );
         if (remaining !== 0) throw unavailable();
         await database(config).query(
           sql`UPDATE milton_app.voice_purge SET storage_purged_at=now() WHERE operation_id=${op.operation_id}::uuid AND storage_purged_at IS NULL`,

@@ -28,18 +28,28 @@ export const POOL_IDLE_MS = 30_000;
 const pools = new Map<string, Pool>();
 const releasedAt = new WeakMap<PoolClient, number>();
 
-function poolFor(options: VerifiedDatabaseOptions): Pool {
-  let pool = pools.get(options.connectionString);
+/** App and MCP statements: 20 s, as migrations/007-role-timeouts.up.sql sets
+ * on their logins. The voice services pass 30 s, milton_voice_runtime's own
+ * (migrations/018-voice-roles.sql). */
+export const DEFAULT_STATEMENT_TIMEOUT_MS = 20_000;
+
+function poolFor(
+  options: VerifiedDatabaseOptions,
+  statementTimeoutMs: number,
+): Pool {
+  const key = `${statementTimeoutMs}\u0000${options.connectionString}`;
+  let pool = pools.get(key);
   if (!pool) {
     pool = new Pool({
       ...options,
       // Bounds both a new connection and a wait for a busy pool's next client.
       connectionTimeoutMillis: 5000,
-      query_timeout: 20000,
+      query_timeout: statementTimeoutMs,
       // Applied by plain PostgreSQL only: Neon's proxy drops connect-time
-      // settings, so production's limits are the app/MCP role settings in
-      // migrations/007-role-timeouts.up.sql. Change both together.
-      statement_timeout: 20000,
+      // settings, so production's limits are the role settings in
+      // migrations/007-role-timeouts.up.sql (app, MCP) and
+      // 018-voice-roles.sql (voice). Change both together.
+      statement_timeout: statementTimeoutMs,
       lock_timeout: 10000,
       // Cloud Run containerConcurrency. A request holds up to five connections at
       // once (/assistants) and none borrows while holding one, so a full pool waits.
@@ -51,7 +61,7 @@ function poolFor(options: VerifiedDatabaseOptions): Pool {
     // A dropped connection surfaces at its next use, idle or held.
     pool.on("error", () => {});
     pool.on("connect", (client) => client.on("error", () => {}));
-    pools.set(options.connectionString, pool);
+    pools.set(key, pool);
   }
   return pool;
 }
@@ -96,14 +106,17 @@ async function checkout(pool: Pool, now: () => number): Promise<PoolClient> {
  * either writing runtime. `now` is for tests. */
 export function postgresDatabase(
   url: string,
-  { now = Date.now }: { now?: () => number } = {},
+  {
+    now = Date.now,
+    statementTimeoutMs = DEFAULT_STATEMENT_TIMEOUT_MS,
+  }: { now?: () => number; statementTimeoutMs?: number } = {},
 ): StoreDatabase {
   const options = databaseOptions(url);
   const dialect = new PgDialect();
   const connect = async <T>(work: (db: StoreDatabase) => Promise<T>) => {
     let client: PoolClient;
     try {
-      client = await checkout(poolFor(options), now);
+      client = await checkout(poolFor(options, statementTimeoutMs), now);
     } catch (error) {
       throw databaseFailure(error);
     }

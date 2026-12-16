@@ -78,10 +78,11 @@ so it needs no model credential, project or budget.
 | `STRIPE_WEBHOOK_SECRET`        | App only. The signing secret of the Stripe endpoint for `POST /billing/webhook`.                                                                                                     |
 | `STRIPE_PRICE_ID`              | App and admit only. The one recurring price sign-in's trial and Checkout subscribe to.                                                                                               |
 | `VOICE_WORKER_URL`             | App and admit only, optional. The voice worker's origin, which account deletion asks to purge voice storage ([voice](../docs/voice.md#deletion)).                                    |
-| `VOICE_WORKER_SECRET`          | App and admit only, with `VOICE_WORKER_URL`. The worker's bearer secret, 32 to 512 characters.                                                                                       |
+| `VOICE_PURGE_SECRET`           | App and admit only, with `VOICE_WORKER_URL`. The purge's bearer secret, 32 to 512 characters; never the worker's task secret.                                                        |
 
 The three Stripe settings are all or nothing on the app; on admit, key and price come
-together or neither. The two voice worker settings come together or neither; the voice
+together or neither. The two voice worker settings come together or neither (without
+them, deleting an account that may hold voice storage refuses); the voice
 services' own settings are in [hosting](../docs/hosting.md#the-image-and-startup). Use separate Neon branches and matching environment settings for
 development and previews. Redeploy after changing runtime configuration.
 

@@ -24,6 +24,7 @@ import {
   fakeSummarizer,
   fakeTasks,
   toneFlac,
+  PURGE_SECRET,
   WORKER_SECRET,
 } from "../../test/voice-fixtures";
 import type { IntegrationStage } from "../../../scripts/integration-runner.mts";
@@ -67,7 +68,12 @@ function voiceServices(ctx: ServerIntegrationContext) {
     ),
   });
   const worker = createVoiceWorker(
-    { DATABASE_URL: ctx.url("voice"), workerSecret: WORKER_SECRET },
+    {
+      DATABASE_URL: ctx.url("voice"),
+      statementTimeoutMs: 30_000,
+      workerSecret: WORKER_SECRET,
+      purgeSecret: PURGE_SECRET,
+    },
     {
       gcs: gcs.client,
       tasks: tasks.queue,

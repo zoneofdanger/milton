@@ -16,6 +16,7 @@ import {
   renderRecordingMarkdown,
 } from "@milton/voice/markdown";
 import {
+  fairUseGeminiSeconds,
   MAX_SUMMARIZE_ATTEMPTS,
   voiceAllowance,
   type AudioRetention,
@@ -64,6 +65,8 @@ export interface RecordingRow {
   recorded_at: Date;
   error_code: string | null;
   deleted_at: Date | null;
+  finalized_at: Date | null;
+  storage_cleared_at: Date | null;
   updated_at: Date;
 }
 export interface Quota {
@@ -80,8 +83,13 @@ export const MAX_TRANSCRIBE_ATTEMPTS = 3;
 /** A stage's lease: Cloud Run's 900 s request timeout plus a margin, so a
  * lease outlives the request holding it. */
 export const LEASE_SECONDS = 960;
-/** Audio paused over quota is kept this long for a retry, then deleted. */
-export const QUOTA_PAUSED_DAYS = 14;
+/** Open recordings an account may hold of each kind: waiting for uploads
+ * (each may hold two resumable sessions) and paused over quota (each keeps
+ * up to two 4-hour tracks). Bounds storage one account can claim. */
+export const MAX_PENDING_RECORDINGS = 20;
+/** An upload left unfinished this long is abandoned; its sessions and
+ * staging objects are cleared by the reaper. */
+export const STALE_UPLOAD_HOURS = 24;
 /** Readable statuses: the transcript is stored and may be shown. */
 export const READABLE: readonly RecordingStatus[] = [
   "transcript_ready",
@@ -90,7 +98,15 @@ export const READABLE: readonly RecordingStatus[] = [
   "summary_failed",
 ];
 
-const RECORDING_COLUMNS = sql`id,user_id,sync_seq,title,title_source,capture_mode,space,audio_retention,status,stage_version,lease_id,summarize_attempts,audio_tracks,upload_sessions,duration_ms,recorded_at,error_code,deleted_at,updated_at`;
+const RECORDING_COLUMN_NAMES =
+  "id,user_id,sync_seq,title,title_source,capture_mode,space,audio_retention,status,stage_version,lease_id,summarize_attempts,audio_tracks,upload_sessions,duration_ms,recorded_at,error_code,deleted_at,finalized_at,storage_cleared_at,updated_at";
+const RECORDING_COLUMNS = sql.raw(RECORDING_COLUMN_NAMES);
+/** The same columns of voice_recordings aliased r, beside a join. */
+const R_COLUMNS = sql.raw(
+  RECORDING_COLUMN_NAMES.split(",")
+    .map((c) => `r.${c}`)
+    .join(","),
+);
 const asRecording = (row: Record<string, unknown>): RecordingRow => ({
   ...(row as unknown as RecordingRow),
   sync_seq: Number(row.sync_seq),
@@ -100,10 +116,36 @@ const asRecording = (row: Record<string, unknown>): RecordingRow => ({
   recorded_at: new Date(row.recorded_at as string),
   updated_at: new Date(row.updated_at as string),
   deleted_at: row.deleted_at ? new Date(row.deleted_at as string) : null,
+  finalized_at: row.finalized_at ? new Date(row.finalized_at as string) : null,
+  storage_cleared_at: row.storage_cleared_at
+    ? new Date(row.storage_cleared_at as string)
+    : null,
 });
+/** The open upload sessions a row still tracks. */
+export const sessionUris = (sessions: UploadSession[] | null) =>
+  (sessions ?? []).flatMap((s) => (s.session_uri ? [s.session_uri] : []));
+/** Whether a retried create declares the same tracks as the first. */
+const sameTracks = (a: UploadSession[] | null, b: UploadSession[]) => {
+  const key = (t: UploadSession[]) =>
+    JSON.stringify(
+      [...t]
+        .sort((x, y) => (x.role < y.role ? -1 : 1))
+        .map((x) => [x.role, x.bytes, x.crc32c ?? null]),
+    );
+  return a !== null && key(a) === key(b);
+};
+/** What a tombstone keeps: its id, sync sequence and what storage it still
+ * owes (upload_sessions, audio_tracks) until storage_cleared_at is set. */
+const TOMBSTONE = sql`deleted_at=now(),storage_cleared_at=NULL,title=NULL,title_source=NULL,space=NULL,time_anchors=NULL,lease_id=NULL,lease_expires_at=NULL,stage_version=stage_version+1`;
 
 export const notFound = () =>
   new StoreError("not_found", "No such recording.", 404);
+const recordingExists = () =>
+  new StoreError(
+    "recording_exists",
+    "This recording was already uploaded.",
+    409,
+  );
 const conflict = (code: string, message: string) =>
   new StoreError(code, message, 409);
 
@@ -406,13 +448,43 @@ export function voiceStore(db: StoreDatabase, userId: string) {
         );
         const existing = await mine(tx, input.id, true);
         if (existing) {
-          if (existing.status !== "uploading" || existing.deleted_at)
-            throw conflict(
-              "recording_exists",
-              "This recording was already uploaded.",
-            );
+          // A retry only when it declares what the first create did.
+          if (
+            existing.status !== "uploading" ||
+            existing.deleted_at ||
+            existing.capture_mode !== input.capture_mode ||
+            !sameTracks(existing.upload_sessions, input.tracks)
+          )
+            throw recordingExists();
           return { recording: existing, created: false, quota };
         }
+        if (quota.allowed_seconds === 0)
+          throw testAccount && !account.voice_test_enabled
+            ? new StoreError(
+                "voice_disabled",
+                "Voice is not available on this account.",
+                403,
+              )
+            : new StoreError(
+                "subscription_required",
+                "Subscribe to Milton to transcribe recordings.",
+                402,
+              );
+        const pending = (
+          await tx.query<{ uploading: number; paused: number }>(
+            sql`SELECT count(*) FILTER (WHERE status='uploading')::int AS uploading,count(*) FILTER (WHERE status='quota_paused')::int AS paused
+              FROM voice_recordings WHERE user_id=${userId} AND deleted_at IS NULL AND status IN ('uploading','quota_paused')`,
+          )
+        )[0]!;
+        if (
+          Number(pending.uploading) >= MAX_PENDING_RECORDINGS ||
+          Number(pending.paused) >= MAX_PENDING_RECORDINGS
+        )
+          throw new StoreError(
+            "too_many_pending",
+            "Too many recordings are waiting. Finish or cancel some first.",
+            429,
+          );
         const seq = await nextSyncSeq(tx, userId);
         const inserted =
           await tx.query(sql`INSERT INTO voice_recordings(id,user_id,sync_seq,title,title_source,capture_mode,space,audio_retention,status,recorded_at,time_anchors,upload_sessions)
@@ -421,11 +493,7 @@ export function voiceStore(db: StoreDatabase, userId: string) {
             ${input.time_anchors === undefined ? null : JSON.stringify(input.time_anchors)}::jsonb,${JSON.stringify(input.tracks)}::jsonb)
           ON CONFLICT (id) DO NOTHING RETURNING id`);
         // Another account holds this id: the same answer as a used one.
-        if (!inserted.length)
-          throw conflict(
-            "recording_exists",
-            "This recording was already uploaded.",
-          );
+        if (!inserted.length) throw recordingExists();
         return {
           recording: (await mine(tx, input.id))!,
           created: true,
@@ -434,12 +502,51 @@ export function voiceStore(db: StoreDatabase, userId: string) {
       });
     },
 
-    /** Records the upload sessions made for a waiting recording. */
-    async saveUploadSessions(id: string, sessions: UploadSession[]) {
+    /** Records the upload sessions made for a waiting recording. The first
+     * request to record them wins: a concurrent retry gets those back with
+     * won false, and must end its own. Refused (so the caller ends what it
+     * made) when the recording is gone or no longer waiting. */
+    async saveUploadSessions(
+      id: string,
+      sessions: UploadSession[],
+    ): Promise<{ sessions: UploadSession[]; won: boolean }> {
+      return db.transaction(async (tx) => {
+        await lockVoiceAccount(tx, userId);
+        const row = await mine(tx, id, true);
+        if (!row || row.deleted_at) throw notFound();
+        if (row.status !== "uploading") throw recordingExists();
+        const existing = row.upload_sessions;
+        if (existing?.length && existing.every((s) => s.session_uri))
+          return { sessions: existing, won: false };
+        await tx.query(
+          sql`UPDATE voice_recordings SET upload_sessions=${JSON.stringify(sessions)}::jsonb,updated_at=now() WHERE user_id=${userId} AND id=${id}`,
+        );
+        return { sessions, won: true };
+      });
+    },
+
+    /** The recording finalize may work on: live, on an active account that
+     * is not being deleted. Checked before any storage call. */
+    async finalizable(id: string) {
+      const row = (
+        await db.query(
+          sql`SELECT ${R_COLUMNS},(u.status='active' AND NOT coalesce(a.deleting,false)) AS open
+            FROM voice_recordings r JOIN users u ON u.id=r.user_id LEFT JOIN voice_accounts a ON a.user_id=r.user_id
+            WHERE r.user_id=${userId} AND r.id=${id}`,
+        )
+      )[0];
+      if (!row || row.deleted_at) throw notFound();
+      if (row.open !== true) throw accountUnavailable();
+      return asRecording(row);
+    },
+
+    /** Notes that a removed recording's storage is gone: its sessions ended
+     * and every object under its prefixes deleted. */
+    async markStorageCleared(id: string) {
       await db.transaction(async (tx) => {
         await lockVoiceAccount(tx, userId);
         await tx.query(
-          sql`UPDATE voice_recordings SET upload_sessions=${JSON.stringify(sessions)}::jsonb,updated_at=now() WHERE user_id=${userId} AND id=${id} AND status='uploading' AND deleted_at IS NULL`,
+          sql`UPDATE voice_recordings SET upload_sessions=NULL,audio_tracks=NULL,storage_cleared_at=now(),updated_at=now() WHERE user_id=${userId} AND id=${id} AND deleted_at IS NOT NULL`,
         );
       });
     },
@@ -470,12 +577,27 @@ export function voiceStore(db: StoreDatabase, userId: string) {
           throw conflict("upload_incomplete", "The upload is not complete.");
         const durationMs = Math.max(...audio.map((t) => t.duration_ms));
         const seconds = Math.ceil(durationMs / 1000);
-        if (!quota.period_key || quota.remaining_seconds < seconds) {
+        // Provider audio this period, retries and deleted recordings
+        // included: at the fair-use cap new work waits like over quota.
+        const gemini = quota.period_key
+          ? Number(
+              (
+                await tx.query<{ s: number | string }>(
+                  sql`SELECT coalesce((SELECT gemini_seconds FROM voice_usage_periods WHERE user_id=${userId} AND period_key=${quota.period_key}),0) AS s`,
+                )
+              )[0]?.s ?? 0,
+            )
+          : 0;
+        if (
+          !quota.period_key ||
+          quota.remaining_seconds < seconds ||
+          gemini >= fairUseGeminiSeconds(quota.allowed_seconds)
+        ) {
           await touch(
             tx,
             userId,
             id,
-            sql`status='quota_paused',audio_tracks=${JSON.stringify(audio)}::jsonb,upload_sessions=NULL,duration_ms=${durationMs},error_code=NULL`,
+            sql`status='quota_paused',audio_tracks=${JSON.stringify(audio)}::jsonb,upload_sessions=NULL,duration_ms=${durationMs},error_code=NULL,finalized_at=coalesce(finalized_at,now())`,
           );
           return {
             status: "quota_paused" as const,
@@ -494,7 +616,7 @@ export function voiceStore(db: StoreDatabase, userId: string) {
           tx,
           userId,
           id,
-          sql`status='transcribing',stage_version=${stage},lease_id=NULL,lease_expires_at=NULL,audio_tracks=${JSON.stringify(audio)}::jsonb,upload_sessions=NULL,duration_ms=${durationMs},error_code=NULL`,
+          sql`status='transcribing',stage_version=${stage},lease_id=NULL,lease_expires_at=NULL,audio_tracks=${JSON.stringify(audio)}::jsonb,upload_sessions=NULL,duration_ms=${durationMs},error_code=NULL,finalized_at=coalesce(finalized_at,now())`,
         );
         return {
           status: "transcribing" as const,
@@ -506,9 +628,11 @@ export function voiceStore(db: StoreDatabase, userId: string) {
     },
 
     /** Tombstones a recording and removes its words, keeping only what a
-     * sync needs to delete it too. Returns the recording as it was, for its
-     * storage to be cleared; undefined when it was already gone. With
-     * `uploading`, only a recording not yet transcribed (a cancel). */
+     * sync needs to delete it too and the storage it still owes (its upload
+     * sessions and tracks), until markStorageCleared or the reaper clears
+     * it. Returns the recording as it was; undefined when it was already
+     * gone. With `uploading`, only a recording not yet transcribed (a
+     * cancel). */
     async remove(id: string, { uploading = false } = {}) {
       return db.transaction(async (tx) => {
         await lockVoiceAccount(tx, userId);
@@ -538,12 +662,7 @@ export function voiceStore(db: StoreDatabase, userId: string) {
         await tx.query(
           sql`UPDATE voice_usage_reservations SET reserved_seconds=0,settled_at=now() WHERE recording_id=${id} AND user_id=${userId} AND settled_at IS NULL`,
         );
-        await touch(
-          tx,
-          userId,
-          id,
-          sql`deleted_at=now(),title=NULL,title_source=NULL,space=NULL,time_anchors=NULL,audio_tracks=NULL,upload_sessions=NULL,lease_id=NULL,lease_expires_at=NULL,stage_version=stage_version+1`,
-        );
+        await touch(tx, userId, id, TOMBSTONE);
         return row;
       });
     },
@@ -988,14 +1107,14 @@ export function voiceWorkerStore(db: StoreDatabase) {
             Number(reservation.reserved_seconds),
             Math.ceil(result.billed_seconds),
           );
-          const gemini = Math.ceil(result.gemini_seconds);
+          // Gemini seconds were counted as each call returned
+          // (recordProviderUsage); only the recorded seconds settle here.
           await tx.query(
             sql`UPDATE voice_usage_reservations SET reserved_seconds=${billed},settled_at=now() WHERE recording_id=${lease.recordingId} AND user_id=${lease.userId}`,
           );
-          await tx.query(sql`INSERT INTO voice_usage_periods(user_id,period_key,billed_seconds,gemini_seconds)
-            VALUES(${lease.userId},${reservation.period_key},${billed},${gemini})
-            ON CONFLICT (user_id,period_key) DO UPDATE SET billed_seconds=voice_usage_periods.billed_seconds+EXCLUDED.billed_seconds,
-              gemini_seconds=voice_usage_periods.gemini_seconds+EXCLUDED.gemini_seconds`);
+          await tx.query(sql`INSERT INTO voice_usage_periods(user_id,period_key,billed_seconds)
+            VALUES(${lease.userId},${reservation.period_key},${billed})
+            ON CONFLICT (user_id,period_key) DO UPDATE SET billed_seconds=voice_usage_periods.billed_seconds+EXCLUDED.billed_seconds`);
         }
         await tx.query(
           sql`UPDATE voice_stt_jobs SET status='completed',lease_id=NULL,lease_expires_at=NULL,updated_at=now() WHERE user_id=${lease.userId} AND recording_id=${lease.recordingId}`,
@@ -1094,20 +1213,93 @@ export function voiceWorkerStore(db: StoreDatabase) {
       });
     },
 
-    /** Forgets a recording's audio after it was deleted from storage. */
+    /** Whether the lease still holds: the recording live on this lease and
+     * version, the lease unexpired, the account active and not deleting.
+     * Checked before every provider call and window write. */
+    async leaseActive(lease: Lease) {
+      const rows = await db.query(
+        sql`SELECT 1 FROM voice_recordings r JOIN users u ON u.id=r.user_id JOIN voice_accounts a ON a.user_id=r.user_id
+          WHERE r.user_id=${lease.userId} AND r.id=${lease.recordingId} AND r.lease_id=${lease.leaseId} AND r.stage_version=${lease.stageVersion}
+          AND r.deleted_at IS NULL AND r.lease_expires_at>now() AND u.status='active' AND NOT a.deleting`,
+      );
+      return rows.length > 0;
+    },
+
+    /** Adds one provider call's audio seconds to the period the recording
+     * reserved against, at once and whatever later happens to the
+     * recording, so the fair-use cap sees every call. */
+    async recordProviderUsage(lease: Lease, audioSeconds: number) {
+      const seconds = Math.ceil(audioSeconds);
+      if (!(seconds > 0)) return;
+      await db.transaction(async (tx) => {
+        if (!(await lockIfLive(tx, lease.userId))) return;
+        const reservation = (
+          await tx.query<{ period_key: string }>(
+            sql`SELECT period_key FROM voice_usage_reservations WHERE recording_id=${lease.recordingId} AND user_id=${lease.userId}`,
+          )
+        )[0];
+        if (!reservation) return;
+        await tx.query(sql`INSERT INTO voice_usage_periods(user_id,period_key,gemini_seconds)
+          VALUES(${lease.userId},${reservation.period_key},${seconds})
+          ON CONFLICT (user_id,period_key) DO UPDATE SET gemini_seconds=voice_usage_periods.gemini_seconds+EXCLUDED.gemini_seconds`);
+      });
+    },
+
+    /** Forgets a live recording's audio once every object under its
+     * prefixes was confirmed deleted. */
     async clearAudio(userId: string, recordingId: string) {
       await db.transaction(async (tx) => {
         if (!(await lockIfLive(tx, userId))) return;
         await tx.query(
-          sql`UPDATE voice_recordings SET audio_tracks=NULL,updated_at=now() WHERE user_id=${userId} AND id=${recordingId}`,
+          sql`UPDATE voice_recordings SET audio_tracks=NULL,storage_cleared_at=now(),updated_at=now() WHERE user_id=${userId} AND id=${recordingId} AND deleted_at IS NULL`,
         );
       });
     },
 
+    /** Notes that a tombstone's storage is gone (the reaper's sweep). */
+    async markStorageCleared(userId: string, recordingId: string) {
+      await db.transaction(async (tx) => {
+        if (!(await lockIfLive(tx, userId))) return;
+        await tx.query(
+          sql`UPDATE voice_recordings SET upload_sessions=NULL,audio_tracks=NULL,storage_cleared_at=now(),updated_at=now() WHERE user_id=${userId} AND id=${recordingId} AND deleted_at IS NOT NULL`,
+        );
+      });
+    },
+
+    /** Whether a purge request names a real deletion of this account at the
+     * step its phase belongs to. pre-erase: the account's Stripe ended and
+     * writing not yet erased, or erased before any pre-erase was recorded;
+     * post-erase: writing erased. */
+    async verifyPurgeOperation(
+      operationId: string,
+      userId: string,
+      phase: "pre-erase" | "post-erase",
+    ) {
+      const row = (
+        await db.query<{
+          kind: string;
+          user_id: string;
+          progress: string;
+          pre_erased: boolean;
+        }>(
+          sql`SELECT l.kind,l.user_id,l.progress,(p.pre_erased_at IS NOT NULL) AS pre_erased
+            FROM milton_app.lifecycle l LEFT JOIN milton_app.voice_purge p ON p.operation_id=l.operation_id
+            WHERE l.operation_id=${operationId}::uuid`,
+        )
+      )[0];
+      if (!row || row.kind !== "delete" || row.user_id !== userId) return false;
+      return phase === "pre-erase"
+        ? row.progress === "stripe-ended" ||
+            (row.progress === "writing-erased" && !row.pre_erased)
+        : row.progress === "writing-erased";
+    },
+
     /** The purge's first step: marks the account deleting, so no stage
      * publishes and no request writes from here on, and returns the upload
-     * sessions still open. Works on a closed account; nothing when the
-     * account is already gone. */
+     * sessions still open. The sessions stay recorded until
+     * clearUploadSessions, after every abort succeeded, so a failed abort is
+     * retried. Works on a closed account; nothing when the account is
+     * already gone. */
     async markDeleting(userId: string) {
       return db.transaction(async (tx) => {
         const user = await tx.query(
@@ -1129,31 +1321,35 @@ export function voiceWorkerStore(db: StoreDatabase) {
           sql`SELECT upload_sessions FROM voice_recordings WHERE user_id=${userId} AND upload_sessions IS NOT NULL`,
         );
         await tx.query(
-          sql`UPDATE voice_recordings SET upload_sessions=NULL,lease_id=NULL,lease_expires_at=NULL,stage_version=stage_version+1,updated_at=now() WHERE user_id=${userId}`,
+          sql`UPDATE voice_recordings SET lease_id=NULL,lease_expires_at=NULL,stage_version=stage_version+1,updated_at=now() WHERE user_id=${userId}`,
         );
         return {
-          sessions: rows.flatMap((r) =>
-            (r.upload_sessions ?? []).flatMap((s) =>
-              s.session_uri ? [s.session_uri] : [],
-            ),
-          ),
+          sessions: rows.flatMap((r) => sessionUris(r.upload_sessions)),
         };
       });
     },
 
+    /** Forgets a deleting account's upload sessions once all were ended. */
+    async clearUploadSessions(userId: string) {
+      await db.query(
+        sql`UPDATE voice_recordings SET upload_sessions=NULL,updated_at=now() WHERE user_id=${userId} AND upload_sessions IS NOT NULL`,
+      );
+    },
+
     /** Recordings a stage lost: a lease past its expiry, or a stage queued
-     * and never leased (its enqueue failed) for over LEASE_SECONDS. */
+     * and never leased (its enqueue failed) for over LEASE_SECONDS. Only
+     * active accounts not being deleted, so closed ones never fill the
+     * batch. */
     async stalled(limit: number) {
       return db.query<{
         user_id: string;
         id: string;
         status: RecordingStatus;
         stage_version: number;
-      }>(sql`SELECT user_id,id,status,stage_version FROM voice_recordings
-        WHERE deleted_at IS NULL AND status IN ('transcribing','transcript_ready','summarizing')
-        AND ((lease_id IS NOT NULL AND lease_expires_at<now())
-          OR (lease_id IS NULL AND updated_at<now()-make_interval(secs=>${LEASE_SECONDS})))
-        ORDER BY updated_at LIMIT ${limit}`);
+      }>(sql`SELECT r.user_id,r.id,r.status,r.stage_version FROM voice_recordings r
+        JOIN users u ON u.id=r.user_id JOIN voice_accounts a ON a.user_id=r.user_id
+        WHERE ${STALLED} AND u.status='active' AND NOT coalesce(a.deleting,false)
+        ORDER BY r.updated_at LIMIT ${limit}`);
     },
 
     /** Requeues one stalled stage under a new version, or fails it once its
@@ -1161,9 +1357,11 @@ export function voiceWorkerStore(db: StoreDatabase) {
     async reap(row: { user_id: string; id: string; stage_version: number }) {
       return db.transaction(async (tx) => {
         if (!(await lockIfLive(tx, row.user_id))) return null;
+        // Every stalled condition again, under the row lock: a stage that
+        // leased or finished meanwhile is left alone.
         const current = (
           await tx.query(
-            sql`SELECT ${RECORDING_COLUMNS} FROM voice_recordings WHERE user_id=${row.user_id} AND id=${row.id} AND stage_version=${row.stage_version} AND deleted_at IS NULL FOR UPDATE`,
+            sql`SELECT ${RECORDING_COLUMNS} FROM voice_recordings r WHERE user_id=${row.user_id} AND id=${row.id} AND stage_version=${row.stage_version} AND ${STALLED} FOR UPDATE`,
           )
         )[0];
         if (!current) return null;
@@ -1205,32 +1403,87 @@ export function voiceWorkerStore(db: StoreDatabase) {
       });
     },
 
-    /** Recordings paused over quota longer than QUOTA_PAUSED_DAYS. */
-    async expiredPauses(limit: number) {
+    /** Uploads left unfinished over STALE_UPLOAD_HOURS, of active
+     * accounts not being deleted. */
+    async staleUploads(limit: number) {
       return db.query<{ user_id: string; id: string }>(
-        sql`SELECT user_id,id FROM voice_recordings WHERE deleted_at IS NULL AND status='quota_paused' AND updated_at<now()-make_interval(days=>${QUOTA_PAUSED_DAYS}) ORDER BY updated_at LIMIT ${limit}`,
+        sql`SELECT r.user_id,r.id FROM voice_recordings r
+          JOIN users u ON u.id=r.user_id JOIN voice_accounts a ON a.user_id=r.user_id
+          WHERE r.deleted_at IS NULL AND r.status='uploading' AND r.updated_at<now()-make_interval(hours=>${STALE_UPLOAD_HOURS})
+          AND u.status='active' AND NOT coalesce(a.deleting,false)
+          ORDER BY r.updated_at LIMIT ${limit}`,
       );
     },
 
-    /** Fails a recording paused past its keep, before its audio is deleted. */
-    async expirePause(row: { user_id: string; id: string }) {
+    /** Tombstones an abandoned upload, its storage left for the sweep of
+     * pending clears. False when it moved on meanwhile. */
+    async abandonUpload(row: { user_id: string; id: string }) {
       return db.transaction(async (tx) => {
         if (!(await lockIfLive(tx, row.user_id))) return false;
         const current = await tx.query(
-          sql`SELECT 1 FROM voice_recordings WHERE user_id=${row.user_id} AND id=${row.id} AND status='quota_paused' AND deleted_at IS NULL FOR UPDATE`,
+          sql`SELECT 1 FROM voice_recordings WHERE user_id=${row.user_id} AND id=${row.id} AND status='uploading' AND deleted_at IS NULL
+            AND updated_at<now()-make_interval(hours=>${STALE_UPLOAD_HOURS}) FOR UPDATE`,
         );
         if (!current.length) return false;
-        await touch(
-          tx,
-          row.user_id,
-          row.id,
-          sql`status='failed',error_code='quota_paused_expired',audio_tracks=NULL`,
-        );
+        await touch(tx, row.user_id, row.id, TOMBSTONE);
         return true;
       });
     },
+
+    /** Tombstones whose storage is not yet confirmed gone, of active
+     * accounts not being deleted (a deletion's purge clears the rest). */
+    async pendingClears(limit: number) {
+      return (
+        await db.query<{
+          user_id: string;
+          id: string;
+          upload_sessions: UploadSession[] | null;
+        }>(
+          sql`SELECT r.user_id,r.id,r.upload_sessions FROM voice_recordings r
+            JOIN users u ON u.id=r.user_id JOIN voice_accounts a ON a.user_id=r.user_id
+            WHERE r.deleted_at IS NOT NULL AND r.storage_cleared_at IS NULL
+            AND u.status='active' AND NOT coalesce(a.deleting,false)
+            ORDER BY r.deleted_at LIMIT ${limit}`,
+        )
+      ).map((r) => ({ ...r, sessions: sessionUris(r.upload_sessions) }));
+    },
+
+    /** Readable recordings whose audio is due to go: delete_after_stt ones
+     * a transcribe could not clear, and 30d ones 30 days past finalize. */
+    async retentionDue(limit: number) {
+      return db.query<{ user_id: string; id: string }>(
+        sql`SELECT r.user_id,r.id FROM voice_recordings r
+          JOIN users u ON u.id=r.user_id JOIN voice_accounts a ON a.user_id=r.user_id
+          WHERE r.deleted_at IS NULL AND r.audio_tracks IS NOT NULL AND r.storage_cleared_at IS NULL
+          AND r.audio_retention IN ('delete_after_stt','30d')
+          AND r.status IN ('transcript_ready','summarizing','ready','summary_failed')
+          AND (r.audio_retention='delete_after_stt' OR coalesce(r.finalized_at,r.recorded_at)<now()-interval '30 days')
+          AND u.status='active' AND NOT coalesce(a.deleting,false)
+          ORDER BY r.finalized_at NULLS FIRST LIMIT ${limit}`,
+      );
+    },
+
+    /** Of the given recordings, the ones still live on an active account
+     * not being deleted: their audio/ objects are not orphans. */
+    async liveRecordings(pairs: { user_id: string; id: string }[]) {
+      if (!pairs.length) return new Set<string>();
+      const rows = await db.query<{ user_id: string; id: string }>(
+        sql`SELECT r.user_id,r.id FROM voice_recordings r
+          JOIN users u ON u.id=r.user_id JOIN voice_accounts a ON a.user_id=r.user_id
+          JOIN jsonb_to_recordset(${JSON.stringify(pairs)}::jsonb) AS x(user_id text,id uuid) ON x.user_id=r.user_id AND x.id=r.id
+          WHERE r.deleted_at IS NULL AND u.status='active' AND NOT coalesce(a.deleting,false)`,
+      );
+      return new Set(rows.map((r) => `${r.user_id}/${r.id}`));
+    },
   };
 }
+
+/** A stage the reaper may requeue, for the recording aliased r: live, in a
+ * stage, and either leased past its expiry or never leased for over
+ * LEASE_SECONDS. */
+const STALLED = sql`r.deleted_at IS NULL AND r.status IN ('transcribing','transcript_ready','summarizing')
+  AND ((r.lease_id IS NOT NULL AND r.lease_expires_at<now())
+    OR (r.lease_id IS NULL AND r.updated_at<now()-make_interval(secs=>${LEASE_SECONDS})))`;
 export type VoiceWorkerStore = ReturnType<typeof voiceWorkerStore>;
 
 /** Fails transcription and gives its reserved seconds back. */

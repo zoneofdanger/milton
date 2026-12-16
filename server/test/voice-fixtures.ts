@@ -15,6 +15,7 @@ import { GoogleError } from "../src/voice/google";
 import type { Stage, StageTask, TaskQueue } from "../src/voice/tasks";
 
 export const WORKER_SECRET = "fictional-voice-worker-secret-0123456789";
+export const PURGE_SECRET = "fictional-voice-purge-secret-9876543210ab";
 
 /** Samples of a 440 Hz tone at -12 dBFS inside `[fromMs, toMs)` spans, and
  * digital silence elsewhere, 16 kHz mono. */
@@ -30,10 +31,20 @@ export const toneFlac = (durationMs: number, spans: [number, number][]) =>
 
 export function fakeGcs() {
   const objects = new Map<string, Uint8Array>();
+  const generations = new Map<string, number>();
+  const updated = new Map<string, Date>();
+  let generation = 0;
+  const put = (object: string, bytes: Uint8Array) => {
+    objects.set(object, bytes);
+    generations.set(object, ++generation);
+    updated.set(object, new Date());
+  };
   const sessions = new Map<
     string,
     { object: string; size: number; aborted: boolean }
   >();
+  /** Set to make every abort fail, as an outage would. */
+  const faults = { abort: false };
   const client: GcsClient = {
     uri: (object) => `gs://fixture-voice-bucket/${object}`,
     async createUploadSession(object, { size }) {
@@ -42,12 +53,19 @@ export function fakeGcs() {
       return uri;
     },
     async abortUploadSession(uri) {
+      if (faults.abort) throw new GoogleError("storage_error", 503);
       const session = sessions.get(uri);
       if (session) session.aborted = true;
     },
     async head(object) {
       const bytes = objects.get(object);
-      return bytes ? { name: object, size: bytes.length } : null;
+      return bytes
+        ? {
+            name: object,
+            size: bytes.length,
+            generation: String(generations.get(object)),
+          }
+        : null;
     },
     async readRange(object, start, end) {
       const bytes = objects.get(object);
@@ -60,15 +78,31 @@ export function fakeGcs() {
       return bytes;
     },
     async write(object, bytes) {
-      objects.set(object, bytes);
+      put(object, bytes);
     },
-    async copy(from, to) {
+    async copy(from, to, options = {}) {
       const bytes = objects.get(from);
       if (!bytes) throw new GoogleError("storage_error", 404);
-      objects.set(to, bytes);
+      if (
+        options.sourceGeneration &&
+        options.sourceGeneration !== String(generations.get(from))
+      )
+        throw new GoogleError("storage_error", 412);
+      put(to, bytes);
     },
     async deleteObject(object) {
       objects.delete(object);
+    },
+    async listObjects(prefix, { maxResults = 1000 } = {}) {
+      return {
+        items: [...objects.keys()]
+          .filter((name) => name.startsWith(prefix))
+          .slice(0, maxResults)
+          .map((name) => ({
+            name,
+            updated: updated.get(name)!.toISOString(),
+          })),
+      };
     },
     async deletePrefix(prefix) {
       let deleted = 0;
@@ -88,11 +122,18 @@ export function fakeGcs() {
     client,
     objects,
     sessions,
+    faults,
+    /** Backdates an object, as one written before the reaper's grace. */
+    age(object: string, ms: number) {
+      updated.set(object, new Date(Date.now() - ms));
+    },
+    /** Stores an object directly, as a write outside the API would. */
+    put,
     /** The Mac app's upload through a session it was given. */
     upload(uri: string, bytes: Uint8Array) {
       const session = sessions.get(uri);
       if (!session || session.aborted) throw new Error("session ended");
-      objects.set(session.object, bytes);
+      put(session.object, bytes);
     },
     under: (prefix: string) =>
       [...objects.keys()].filter((name) => name.startsWith(prefix)),

@@ -14,20 +14,20 @@ import {
   fakeProvider,
   fakeSummarizer,
   fakeTasks,
+  PURGE_SECRET,
   WORKER_SECRET,
 } from "./voice-fixtures";
 
 async function voiceDeletion() {
   const fixture = await deletionFixture();
   const { local, userId } = fixture;
-  await local.pg.exec(
-    await Bun.file(
-      new URL("../migrations/019-voice-purge.up.sql", import.meta.url),
-    ).text(),
-  );
   const gcs = fakeGcs();
   const worker = createVoiceWorker(
-    { storeDatabase: local.db, workerSecret: WORKER_SECRET },
+    {
+      storeDatabase: local.db,
+      workerSecret: WORKER_SECRET,
+      purgeSecret: PURGE_SECRET,
+    },
     {
       gcs: gcs.client,
       tasks: fakeTasks().queue,
@@ -42,7 +42,7 @@ async function voiceDeletion() {
   const state = { down: false };
   const voicePurge: VoicePurgeConfig = {
     url: "http://127.0.0.1:9",
-    secret: WORKER_SECRET,
+    secret: PURGE_SECRET,
     async fetch(input, init) {
       if (state.down) throw new TypeError("fictional network failure");
       const { phase } = JSON.parse(String(init.body)) as { phase: string };
@@ -99,7 +99,18 @@ async function voiceDeletion() {
         sql`SELECT pre_erased_at IS NOT NULL AS pre, storage_purged_at IS NOT NULL AS purged FROM milton_app.voice_purge`,
       )
     )[0];
-  return { fixture, gcs, calls, state, send, purgeRow, open };
+  return {
+    fixture,
+    gcs,
+    calls,
+    state,
+    send,
+    purgeRow,
+    open,
+    worker,
+    voicePurge,
+    userId,
+  };
 }
 
 test("account deletion purges voice storage around the erase and records both steps", async () => {
@@ -150,6 +161,55 @@ test("a voice purge that fails stops the deletion before anything is erased; a r
     expect(done.status).toBe(200);
     expect(calls.map((c) => c.phase)).toEqual(["pre-erase", "post-erase"]);
     expect(await purgeRow()).toEqual({ pre: true, purged: true });
+    expect((await fixture.remains()).account).toBe(0);
+    expect(gcs.objects.size).toBe(0);
+  } finally {
+    quiet.mockRestore();
+    await fixture.dispose();
+  }
+}, 30000);
+
+test("deletion fails closed: no purge configured, a failed abort or a forged purge erases nothing", async () => {
+  const { fixture, gcs, send, purgeRow, worker, voicePurge, userId } =
+    await voiceDeletion();
+  const quiet = spyOn(console, "error").mockImplementation(() => {});
+  try {
+    const before = await fixture.remains();
+    // The account touched voice: without the purge its deletion refuses.
+    const unconfigured = browser(appFor(fixture.local.config), fixture.jar);
+    const operation = operationIn(
+      await (await unconfigured("/account/delete")).text(),
+    );
+    const confirm = { operation, confirm: "delete my account" };
+    expect((await unconfigured("/account/delete", confirm)).status).toBe(503);
+    expect((await fixture.remains()).account).toBe(before.account);
+    // A purge with the task secret, or naming no deletion, touches nothing.
+    const purge = (secret: string, operationId: string) =>
+      worker(
+        new Request("http://worker.example/internal/voice/purge-user", {
+          method: "POST",
+          headers: { Authorization: `Bearer ${secret}` },
+          body: JSON.stringify({
+            operation_id: operationId,
+            user_id: userId,
+            phase: "pre-erase",
+          }),
+        }),
+      );
+    expect((await purge(WORKER_SECRET, crypto.randomUUID())).status).toBe(401);
+    expect((await purge(PURGE_SECRET, crypto.randomUUID())).status).toBe(403);
+    expect(gcs.objects.size).toBe(3);
+    // An upload that cannot be ended stops the deletion, its session kept.
+    gcs.faults.abort = true;
+    expect((await send("/account/delete", confirm)).status).toBe(503);
+    expect(await purgeRow()).toEqual({ pre: false, purged: false });
+    const [kept] = await fixture.local.db.query<{ n: number }>(
+      sql`SELECT count(*)::int AS n FROM voice_recordings WHERE upload_sessions IS NOT NULL`,
+    );
+    expect(Number(kept!.n)).toBe(1);
+    gcs.faults.abort = false;
+    expect(voicePurge.secret).toBe(PURGE_SECRET);
+    expect((await send("/account/delete", confirm)).status).toBe(200);
     expect((await fixture.remains()).account).toBe(0);
     expect(gcs.objects.size).toBe(0);
   } finally {

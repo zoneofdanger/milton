@@ -157,6 +157,7 @@ test("both connections list the transcript tools beside unchanged memo tools, an
     expect(report.value).toMatchObject({ is_empty: true, memos: 0 });
     const listed = await read.call("list_transcripts");
     expect(listed.value).toEqual({
+      framing: TRANSCRIPT_FRAMING,
       recordings: [],
       next_cursor: null,
       truncated: false,
@@ -236,7 +237,10 @@ test("list_transcripts pages newest first by cursor, filters, and shows only the
         })
       ).value.recordings.map((r: any) => r.recording_id),
     ).toEqual([mid]);
+    const calls = (await f.usage(a.userId)).length;
     const bad = await call("list_transcripts", { cursor: "not-a-cursor" });
+    // Refused before admission: no usage row.
+    expect((await f.usage(a.userId)).length).toBe(calls);
     expect(bad.isError).toBe(true);
     expect(bad.value).toMatchObject({
       error: "invalid_input",
@@ -387,11 +391,56 @@ test("get_transcript pages a long transcript within its byte limit, moves past a
     expect(cut.text.length).toBeGreaterThan(1000);
     expect(cut.text.length).toBeLessThan(30_000);
 
+    const calls = (await f.usage(a.userId)).length;
     const missing = await call("get_transcript", { recording_id: other });
+    expect((await f.usage(a.userId)).length).toBe(calls);
     expect(missing.isError).toBe(true);
     expect(missing.value).toMatchObject({
       error: "transcript_not_found",
       next: { action: "reread" },
+    });
+  } finally {
+    await f.dispose();
+  }
+});
+
+test("a first page with no room beside its summary sends no segment, and the next page starts whole at the first", async () => {
+  const f = await mcpFixture();
+  try {
+    const a = await f.account("voice-mcp-summary");
+    const line = `Fictional opening: ${"the Ridgeway plan moved again ".repeat(90)}`;
+    const id = await seedRecording(f.local, a.userId, {
+      title: "Fictional summary call",
+      recordedAt: "2026-12-01T15:00:00Z",
+      lines: [{ speaker: "remote", text: line }],
+      summary: `## Notes\n\n${"- A fictional decision about the budget.\n".repeat(140)}`,
+    });
+    const { call } = await f.connect(a, true);
+    const page = async (args: Record<string, unknown>) => {
+      const result = await call("get_transcript", {
+        recording_id: id,
+        max_bytes: 8192,
+        ...args,
+      });
+      expect(Buffer.byteLength(result.text)).toBeLessThanOrEqual(8192 - 1024);
+      return result.value;
+    };
+    const first = await page({});
+    expect(first.summary_truncated).toBeUndefined();
+    expect(first.segments).toEqual([]);
+    expect(first).toMatchObject({ truncated: true, next_seq: -1 });
+    const next = await page({ after_seq: -1 });
+    expect(next.segments).toEqual([
+      { seq: 0, at: "[00:00:00]", speaker: "Speaker 1", text: line },
+    ]);
+    expect(next).toMatchObject({ truncated: false, next_seq: null });
+    // A summary longer than the page is cut, flagged, and segments follow.
+    const small = await page({ max_bytes: 4096 });
+    expect(small).toMatchObject({
+      summary_truncated: true,
+      truncated: true,
+      next_seq: -1,
+      segments: [],
     });
   } finally {
     await f.dispose();

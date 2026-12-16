@@ -2,8 +2,10 @@
 // pre-erase before the account's rows are erased, post-erase after. For a
 // run.app worker each call carries a Google-signed ID token for its origin in
 // X-Serverless-Authorization, which Cloud Run's invoker check reads; the
-// worker secret in Authorization is the worker's own second check, as auth's
-// calls to milton-admit do (apps/auth/src/admission.ts).
+// purge secret (VOICE_PURGE_SECRET, never the task secret) in Authorization is
+// the worker's own second check, as auth's calls to milton-admit do
+// (apps/auth/src/admission.ts). The worker also checks the deletion the
+// operation id names before it touches anything.
 import { z } from "zod";
 import { workerTarget, type VoicePurgeConfig } from "../config";
 import { StoreError } from "../store/errors";
@@ -11,6 +13,7 @@ import { metadataIdToken } from "./google";
 
 export type PurgePhase = "pre-erase" | "post-erase";
 export type VoicePurge = (
+  operationId: string,
   userId: string,
   phase: PurgePhase,
 ) => Promise<{ remaining: number }>;
@@ -35,7 +38,7 @@ export function voicePurgeClient(config: VoicePurgeConfig): VoicePurge {
   const doFetch = config.fetch ?? fetch;
   const google = workerTarget(config.url, process.env) === "cloud-run";
   const idToken = metadataIdToken(doFetch, config.url);
-  const client: VoicePurge = async (userId, phase) => {
+  const client: VoicePurge = async (operationId, userId, phase) => {
     const headers: Record<string, string> = {
       authorization: `Bearer ${config.secret}`,
       "content-type": "application/json",
@@ -49,7 +52,11 @@ export function voicePurgeClient(config: VoicePurgeConfig): VoicePurge {
         redirect: "error",
         signal: AbortSignal.timeout(PURGE_TIMEOUT_MS),
         headers,
-        body: JSON.stringify({ user_id: userId, phase }),
+        body: JSON.stringify({
+          operation_id: operationId,
+          user_id: userId,
+          phase,
+        }),
       });
     } catch {
       throw unavailable();

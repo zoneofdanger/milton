@@ -1,9 +1,11 @@
-// milton-voice-worker: the private service that runs voice stages and purges
-// (docs/voice.md). Cloud Run's invoker check admits only Cloud Tasks, Cloud
-// Scheduler and the deletion services' accounts; the worker secret, compared
-// in constant time, is its own second check. Cloud Tasks writes its OIDC
-// token into Authorization, so its deliveries carry the secret in
-// X-Voice-Worker-Secret; the purge client sends it in Authorization.
+// milton-voice-worker: the private service that runs voice stages, purges and
+// the reaper (docs/voice.md). Cloud Run's invoker check admits only Cloud
+// Tasks, Cloud Scheduler and the deletion services' accounts; a secret,
+// compared in constant time, is the worker's own second check, and each
+// caller has its own: stages and the reaper take the worker secret
+// (X-Voice-Worker-Secret, as Cloud Tasks writes its OIDC token into
+// Authorization), purges take only the purge secret (Authorization), and a
+// purge must also name a deletion the database shows at that step.
 import { timingSafeEqual } from "node:crypto";
 import { Hono } from "hono";
 import { z } from "zod";
@@ -15,13 +17,18 @@ import {
 import type { SummarizeInput } from "@milton/voice/summarize/gemini-summarize";
 import type { Summary } from "@milton/voice/types";
 import { bodyJson, boundRequest, loggedFront, rebuildRequest } from "../http";
-import { database, type StoreBindings } from "../store";
+import { database, StoreError, type StoreBindings } from "../store";
 import { logUnexpected } from "../error-log";
 import { GoogleError } from "./google";
-import { accountPrefixes, recordingPrefixes, type GcsClient } from "./gcs";
+import {
+  accountPrefixes,
+  clearRecordingStorage,
+  recordingPrefixes,
+  type GcsClient,
+} from "./gcs";
 import { WORKER_SECRET_HEADER, type TaskQueue } from "./tasks";
 import { MAX_TRANSCRIBE_ATTEMPTS, voiceWorkerStore, type Lease } from "./store";
-import { transcribeRecording } from "./transcribe";
+import { LeaseLostError, transcribeRecording } from "./transcribe";
 import { speakerName } from "./names";
 import { MAX_SUMMARIZE_ATTEMPTS } from "@milton/voice/types";
 
@@ -34,6 +41,7 @@ export interface VoiceWorkerDeps {
     summarize(input: SummarizeInput): Promise<Summary>;
   };
 }
+export type VoiceWorkerSecrets = { workerSecret: string; purgeSecret: string };
 
 /** A stage's own deadline, inside Cloud Run's 900 s request timeout. */
 export const STAGE_TIMEOUT_MS = 840_000;
@@ -41,6 +49,11 @@ export const STAGE_TIMEOUT_MS = 840_000;
 export const POST_ERASE_SWEEPS = 5;
 /** Recordings one reap pass looks at, of each kind. */
 export const REAP_BATCH = 50;
+/** audio/ objects one reap pass checks for a live recording. */
+export const ORPHAN_BATCH = 200;
+/** An audio/ object younger than this may belong to a finalize still
+ * committing; the orphan sweep leaves it. */
+export const ORPHAN_GRACE_MS = 10 * 60 * 1000;
 
 const ACCOUNT_ID = /^[A-Za-z0-9_-]{1,128}$/;
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
@@ -50,6 +63,7 @@ const taskInput = z.strictObject({
   stage_version: z.int().min(0),
 });
 const purgeInput = z.strictObject({
+  operation_id: z.string().regex(UUID),
   user_id: z.string().regex(ACCOUNT_ID),
   phase: z.enum(["pre-erase", "post-erase"]),
 });
@@ -57,11 +71,15 @@ const purgeInput = z.strictObject({
 const reply = (body: unknown, status = 200) =>
   Response.json(body, { status, headers: { "Cache-Control": "no-store" } });
 
-/** Whether a stage error may pass on a later try (rate limits, outages). */
+/** Whether a stage error may pass on a later try (rate limits, outages):
+ * never a refused file, a blocked or truncated reply, or a 4xx. */
 const retryable = (error: unknown) =>
   (error instanceof TranscriptionError && error.retryable) ||
   (error instanceof GoogleError && error.retryable) ||
-  (typeof error === "object" &&
+  (error instanceof StoreError &&
+    (error.code === "store_unavailable" || error.code === "server_busy")) ||
+  (!(error instanceof FlacError) &&
+    typeof error === "object" &&
     error !== null &&
     "retryable" in error &&
     error.retryable === true) ||
@@ -75,29 +93,66 @@ const errorCode = (error: unknown) =>
     ? error.code
     : "stage_error";
 
+/** Constant-time equality of a presented secret with the expected one. */
+const matches = (presented: string | null, expected: Buffer) => {
+  const received = Buffer.from(presented ?? "");
+  return (
+    received.length === expected.length && timingSafeEqual(received, expected)
+  );
+};
+const bearer = (request: Request) => {
+  const authorization = request.headers.get("Authorization");
+  return authorization?.startsWith("Bearer ") ? authorization.slice(7) : null;
+};
+
 export function createVoiceWorker(
-  config: StoreBindings & { workerSecret: string },
+  config: StoreBindings & VoiceWorkerSecrets,
   deps: VoiceWorkerDeps,
 ) {
   const store = voiceWorkerStore(database(config));
-  const expected = Buffer.from(config.workerSecret);
-  const admitted = (request: Request) => {
-    const header = request.headers.get(WORKER_SECRET_HEADER);
-    const authorization = request.headers.get("Authorization");
-    const received = Buffer.from(
-      header ??
-        (authorization?.startsWith("Bearer ") ? authorization.slice(7) : ""),
+  const workerSecret = Buffer.from(config.workerSecret);
+  const purgeSecret = Buffer.from(config.purgeSecret);
+  /** Stages and the reaper: the worker secret only. */
+  const workerAdmitted = (request: Request) =>
+    matches(
+      request.headers.get(WORKER_SECRET_HEADER) ?? bearer(request),
+      workerSecret,
     );
-    return (
-      received.length === expected.length && timingSafeEqual(received, expected)
-    );
-  };
+  /** Purges: the purge secret only, in Authorization. */
+  const purgeAdmitted = (request: Request) =>
+    matches(bearer(request), purgeSecret);
   const read = async <T>(request: Request, schema: z.ZodType<T>) => {
     const bounded = await boundRequest(request, 4096);
     if (bounded instanceof Response) return undefined;
     const parsed = schema.safeParse(bodyJson(await bounded.arrayBuffer()));
     return parsed.success ? parsed.data : undefined;
   };
+
+  /** Deletes a live recording's stored audio (every track and window under
+   * its prefixes) and forgets it once confirmed gone. Errors reach the
+   * caller; nothing is forgotten unless every delete succeeded. */
+  async function dropAudio(userId: string, recordingId: string) {
+    let remaining = 0;
+    for (const prefix of recordingPrefixes(userId, recordingId))
+      remaining += (await deps.gcs.deletePrefix(prefix)).remaining;
+    if (remaining !== 0) return false;
+    await store.clearAudio(userId, recordingId);
+    return true;
+  }
+
+  /** Ends a stage that failed outside the provider (a publish), letting
+   * Cloud Tasks try again. */
+  async function publishFailed(
+    lease: Lease,
+    stage: "transcribe" | "summarize",
+    error: unknown,
+  ) {
+    logUnexpected("voice_publish", error);
+    await store
+      .release(lease, stage, "retry", "publish_failed")
+      .catch(() => {});
+    return reply({ status: "retry" }, 503);
+  }
 
   async function transcribe(lease: Lease) {
     const tracks = lease.recording.audio_tracks ?? [];
@@ -109,6 +164,9 @@ export function createVoiceWorker(
           gcs: deps.gcs,
           provider: deps.provider,
           signal: AbortSignal.timeout(STAGE_TIMEOUT_MS),
+          verifyActive: () => store.leaseActive(lease),
+          onProviderUsage: (seconds) =>
+            store.recordProviderUsage(lease, seconds),
         },
         {
           userId: lease.userId,
@@ -118,11 +176,13 @@ export function createVoiceWorker(
         },
       );
     } catch (error) {
-      // Audio that does not decode never will; anything else gets the
-      // stage's remaining attempts.
+      // Deleted, closing or taken over meanwhile: nothing more to do.
+      if (error instanceof LeaseLostError)
+        return reply({ status: "discarded" });
+      // Only what may pass later is tried again; a refused file, a blocked
+      // or truncated reply or a 4xx fails at once.
       const again =
-        !(error instanceof FlacError) &&
-        lease.attempts < MAX_TRANSCRIBE_ATTEMPTS;
+        retryable(error) && lease.attempts < MAX_TRANSCRIBE_ATTEMPTS;
       if (
         !(error instanceof TranscriptionError) &&
         !(error instanceof FlacError)
@@ -135,10 +195,15 @@ export function createVoiceWorker(
         errorCode(error),
       );
       return again
-        ? reply({ status: "retry" }, retryable(error) ? 503 : 500)
+        ? reply({ status: "retry" }, 503)
         : reply({ status: "failed" });
     }
-    const published = await store.publishTranscript(lease, result);
+    let published;
+    try {
+      published = await store.publishTranscript(lease, result);
+    } catch (error) {
+      return publishFailed(lease, "transcribe", error);
+    }
     // Deleted, or the account began closing, meanwhile: nothing was kept.
     if (!published) return reply({ status: "discarded" });
     await deps.tasks
@@ -148,11 +213,11 @@ export function createVoiceWorker(
         stage_version: published.stage_version,
       })
       .catch((error) => logUnexpected("voice_enqueue", error));
-    if (published.recording.audio_retention === "delete_after_stt") {
-      for (const track of tracks)
-        await deps.gcs.deleteObject(track.object).catch(() => {});
-      await store.clearAudio(lease.userId, lease.recordingId);
-    }
+    // Kept only until transcribed; a failed delete is retried by the reaper.
+    if (published.recording.audio_retention === "delete_after_stt")
+      await dropAudio(lease.userId, lease.recordingId).catch((error) =>
+        logUnexpected("voice_clear_audio", error),
+      );
     return reply({ status: "transcript_ready" });
   }
 
@@ -180,7 +245,7 @@ export function createVoiceWorker(
     try {
       summary = await deps.summarizer.summarize(input);
     } catch (error) {
-      const again = lease.attempts < MAX_SUMMARIZE_ATTEMPTS;
+      const again = retryable(error) && lease.attempts < MAX_SUMMARIZE_ATTEMPTS;
       await store.release(
         lease,
         "summarize",
@@ -188,21 +253,27 @@ export function createVoiceWorker(
         errorCode(error),
       );
       return again
-        ? reply({ status: "retry" }, retryable(error) ? 503 : 500)
+        ? reply({ status: "retry" }, 503)
         : reply({ status: "summary_failed" });
     }
-    const published = await store.publishSummary(
-      lease,
-      summary,
-      deps.summarizer.model,
-    );
+    let published;
+    try {
+      published = await store.publishSummary(
+        lease,
+        summary,
+        deps.summarizer.model,
+      );
+    } catch (error) {
+      return publishFailed(lease, "summarize", error);
+    }
     return reply({ status: published ? "ready" : "discarded" });
   }
 
   /** pre-erase: the account is marked deleting, so no stage publishes and
-   * no request writes; its tracked uploads end; its objects are deleted.
-   * post-erase (once its rows are gone): sweeps until nothing is left, and
-   * says how much remains. */
+   * no request writes; every tracked upload is ended (any failure fails the
+   * call, the sessions kept for its retry); its objects are deleted; then
+   * the sessions are forgotten. post-erase (once its rows are gone): sweeps
+   * until nothing is left, and says how much remains. */
   async function purge(userId: string, phase: "pre-erase" | "post-erase") {
     if (phase === "pre-erase") {
       const { sessions } = await store.markDeleting(userId);
@@ -219,27 +290,111 @@ export function createVoiceWorker(
         remaining += (await deps.gcs.deletePrefix(prefix)).remaining;
       if (remaining === 0) break;
     }
+    if (phase === "pre-erase") await store.clearUploadSessions(userId);
     return reply({ remaining });
   }
 
-  /** Requeues stages whose lease expired or that were never leased, failing
-   * those past their attempts, and deletes audio paused over quota too long. */
+  /** One pass of upkeep, each kind bounded and each item on its own, so
+   * one failure never ends the pass:
+   * - requeues stages whose lease expired or that were never leased,
+   *   failing those past their attempts;
+   * - tombstones uploads abandoned over a day;
+   * - clears tombstones' storage (sessions ended, objects deleted, checked
+   *   empty) before marking it cleared;
+   * - deletes audio due under its retention (delete_after_stt left over,
+   *   30d past finalize);
+   * - deletes audio/ objects no live recording owns.
+   * Audio paused over quota is never deleted here: it waits for the
+   * person's next period, or their delete. */
   async function reap() {
     let requeued = 0;
     for (const row of await store.stalled(REAP_BATCH)) {
-      const next = await store.reap(row);
-      if (!next) continue;
-      await deps.tasks.enqueue(next.stage, next.task);
-      requeued++;
+      try {
+        const next = await store.reap(row);
+        if (!next) continue;
+        await deps.tasks.enqueue(next.stage, next.task);
+        requeued++;
+      } catch (error) {
+        logUnexpected("voice_reap", error);
+      }
     }
-    let expired = 0;
-    for (const row of await store.expiredPauses(REAP_BATCH)) {
-      if (!(await store.expirePause(row))) continue;
-      for (const prefix of recordingPrefixes(row.user_id, row.id))
-        await deps.gcs.deletePrefix(prefix).catch(() => {});
-      expired++;
+    let abandoned = 0;
+    for (const row of await store.staleUploads(REAP_BATCH)) {
+      try {
+        if (await store.abandonUpload(row)) abandoned++;
+      } catch (error) {
+        logUnexpected("voice_reap_abandon", error);
+      }
     }
-    return reply({ requeued, expired });
+    let cleared = 0;
+    for (const row of await store.pendingClears(REAP_BATCH)) {
+      try {
+        if (
+          await clearRecordingStorage(
+            deps.gcs,
+            row.user_id,
+            row.id,
+            row.sessions,
+          )
+        ) {
+          await store.markStorageCleared(row.user_id, row.id);
+          cleared++;
+        }
+      } catch (error) {
+        logUnexpected("voice_reap_clear", error);
+      }
+    }
+    let retained = 0;
+    for (const row of await store.retentionDue(REAP_BATCH)) {
+      try {
+        if (await dropAudio(row.user_id, row.id)) retained++;
+      } catch (error) {
+        logUnexpected("voice_reap_retention", error);
+      }
+    }
+    let orphans = 0;
+    try {
+      orphans = await sweepOrphans();
+    } catch (error) {
+      logUnexpected("voice_reap_orphans", error);
+    }
+    return reply({ requeued, abandoned, cleared, retained, orphans });
+  }
+
+  /** Deletes audio/{account}/{recording}/ objects older than the grace whose
+   * recording is not live on an active account (erased, tombstoned or never
+   * recorded), checking up to ORPHAN_BATCH objects a pass. */
+  async function sweepOrphans() {
+    const { items } = await deps.gcs.listObjects("audio/", {
+      maxResults: ORPHAN_BATCH,
+    });
+    const cutoff = Date.now() - ORPHAN_GRACE_MS;
+    const found: { name: string; user_id: string; id: string }[] = [];
+    for (const item of items) {
+      const updated = item.updated ? Date.parse(item.updated) : NaN;
+      if (!(updated < cutoff)) continue;
+      const [, userId, recordingId] = item.name.split("/");
+      if (
+        !userId ||
+        !recordingId ||
+        !ACCOUNT_ID.test(userId) ||
+        !UUID.test(recordingId)
+      )
+        continue;
+      found.push({ name: item.name, user_id: userId, id: recordingId });
+    }
+    const live = await store.liveRecordings(
+      [...new Map(found.map((f) => [`${f.user_id}/${f.id}`, f])).values()].map(
+        ({ user_id, id }) => ({ user_id, id }),
+      ),
+    );
+    let deleted = 0;
+    for (const f of found)
+      if (!live.has(`${f.user_id}/${f.id}`)) {
+        await deps.gcs.deleteObject(f.name);
+        deleted++;
+      }
+    return deleted;
   }
 
   const app = new Hono();
@@ -250,7 +405,11 @@ export function createVoiceWorker(
   app.use("*", async (c, next) => {
     if (c.req.method !== "POST")
       return reply({ error: "method_not_allowed" }, 405);
-    if (!admitted(c.req.raw)) return reply({ error: "unauthorized" }, 401);
+    const admitted =
+      c.req.path === "/internal/voice/purge-user"
+        ? purgeAdmitted(c.req.raw)
+        : workerAdmitted(c.req.raw);
+    if (!admitted) return reply({ error: "unauthorized" }, 401);
     await next();
   });
   app.post("/internal/voice/tasks/:stage", async (c) => {
@@ -269,6 +428,16 @@ export function createVoiceWorker(
   app.post("/internal/voice/purge-user", async (c) => {
     const input = await read(c.req.raw, purgeInput);
     if (!input) return reply({ error: "invalid_input" }, 400);
+    // Only a deletion of this account at this phase's step: anything else
+    // touches nothing.
+    if (
+      !(await store.verifyPurgeOperation(
+        input.operation_id,
+        input.user_id,
+        input.phase,
+      ))
+    )
+      return reply({ error: "forbidden" }, 403);
     return purge(input.user_id, input.phase);
   });
   app.post("/internal/voice/reap", () => reap());
@@ -278,7 +447,7 @@ export function createVoiceWorker(
 
 /** The Cloud Run front of the worker. */
 export function createVoiceWorkerApp(
-  config: StoreBindings & { workerSecret: string },
+  config: StoreBindings & VoiceWorkerSecrets,
   deps: VoiceWorkerDeps,
 ) {
   const worker = createVoiceWorker(config, deps);

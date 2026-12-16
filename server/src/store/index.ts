@@ -70,6 +70,9 @@ export type { TrialStatus } from "./trials";
 
 export interface StoreBindings {
   DATABASE_URL?: string;
+  /** The login's statement timeout: 20 s by default (app, MCP); 30 s for the
+   * voice services, matching milton_voice_runtime. */
+  statementTimeoutMs?: number;
   // Private dependency injection for the embedded fixture; never populated from a request.
   storeDatabase?: StoreDatabase;
 }
@@ -79,7 +82,13 @@ export function database(bindings: StoreBindings): StoreDatabase {
   if (bindings.storeDatabase) return mappedDatabase(bindings.storeDatabase);
   if (!bindings.DATABASE_URL)
     throw new StoreError("configuration", "The memo store is unavailable.");
-  return mappedDatabase(postgresDatabase(bindings.DATABASE_URL));
+  return mappedDatabase(
+    postgresDatabase(bindings.DATABASE_URL, {
+      ...(bindings.statementTimeoutMs
+        ? { statementTimeoutMs: bindings.statementTimeoutMs }
+        : {}),
+    }),
+  );
 }
 interface VerifiedIdentity {
   provider: string;

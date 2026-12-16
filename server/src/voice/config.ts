@@ -25,6 +25,9 @@ export interface VoiceWorkerConfig extends StoreBindings {
   queue: string;
   workerUrl: string;
   workerSecret: string;
+  /** VOICE_PURGE_SECRET: the only secret /internal/voice/purge-user accepts
+   * (account deletion's), never the task secret. */
+  purgeSecret: string;
   invoker: string;
   /** The GCP project whose Vertex AI the worker calls. */
   vertexProject: string;
@@ -56,6 +59,8 @@ function shared(env: NodeJS.ProcessEnv) {
     throw refuse();
   return {
     DATABASE_URL: env.DATABASE_URL,
+    // milton_voice_runtime's own statement timeout (018-voice-roles.sql).
+    statementTimeoutMs: 30_000,
     bucket: env.VOICE_BUCKET!,
     queue: env.VOICE_TASKS_QUEUE!,
     workerUrl: env.VOICE_WORKER_URL!,
@@ -93,6 +98,18 @@ export function voiceApiConfig(env: NodeJS.ProcessEnv): VoiceApiConfig {
 }
 
 export function voiceWorkerConfig(env: NodeJS.ProcessEnv): VoiceWorkerConfig {
-  if (!PROJECT.test(env.VOICE_VERTEX_PROJECT ?? "")) throw refuse();
-  return { ...shared(env), vertexProject: env.VOICE_VERTEX_PROJECT! };
+  const base = shared(env);
+  const purgeSecret = env.VOICE_PURGE_SECRET ?? "";
+  if (
+    !PROJECT.test(env.VOICE_VERTEX_PROJECT ?? "") ||
+    purgeSecret.length < 32 ||
+    purgeSecret.length > 512 ||
+    purgeSecret === base.workerSecret
+  )
+    throw refuse();
+  return {
+    ...base,
+    purgeSecret,
+    vertexProject: env.VOICE_VERTEX_PROJECT!,
+  };
 }

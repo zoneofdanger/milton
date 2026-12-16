@@ -319,10 +319,14 @@ final class AppModel {
         }
         if let uploads {
             // Discards whose files would not go: try again, and say so while any remain.
-            let stuck = await uploads.finishPendingDiscards()
-            if let why = stuck.values.first {
-                lastError = "\(stuck.count) discarded recording(s) could not be deleted from this Mac (\(why)). "
-                    + "Milton Voice keeps trying; Reveal Audio shows the files."
+            do {
+                let stuck = try await uploads.finishPendingDiscards()
+                if let why = stuck.values.first {
+                    lastError = "\(stuck.count) discarded recording(s) could not be deleted from this Mac (\(why)). "
+                        + "Milton Voice keeps trying; Reveal Audio shows the files."
+                }
+            } catch {
+                lastError = "Could not check for discarded recordings still on this Mac: \(Self.describe(error))"
             }
         }
         refreshLocal()
@@ -569,10 +573,19 @@ final class AppModel {
     /// Deletes everywhere. Local audio of a recording not yet accepted is discarded first, so
     /// the tombstone the next sync brings never re-uploads it.
     func delete(_ id: String) async {
-        if let journal, let uploads, let rec = try? journal.recording(serverID: id) {
-            do { try await uploads.discard(rec.id, reason: "deleted") } catch {
-                lastError = "Could not delete this recording's audio from this Mac: \(Self.describe(error)). It stays "
-                    + "listed on this Mac, and Milton Voice keeps trying."
+        if let journal, let uploads {
+            // Its local audio must be found (and discarded) first: deleting on Milton while it
+            // is still unaccepted here would bring it back as a re-upload.
+            let rec: RecoveryJournal.Recording?
+            do { rec = try journal.recording(serverID: id) } catch {
+                lastError = "Not deleted: the recording journal could not be read (\(Self.describe(error)))."
+                return
+            }
+            if let rec {
+                do { try await uploads.discard(rec.id, reason: "deleted") } catch {
+                    lastError = "Could not delete this recording's audio from this Mac: \(Self.describe(error)). It stays "
+                        + "listed on this Mac, and Milton Voice keeps trying."
+                }
             }
         }
         do { _ = try await api.delete(id) } catch { await failed(error) }

@@ -581,6 +581,14 @@ public final class RecoveryJournal: @unchecked Sendable {
         try run("UPDATE recordings SET last_error=?, updated_at=? WHERE id=?", [.opt(error), .real(Date().timeIntervalSince1970), .text(id)])
     }
 
+    /// Sets the error only while the recording is still in one of `states`; throws
+    /// `stateChanged` if it moved meanwhile.
+    public func setError(_ id: String, _ error: String, whileIn states: [RecordingState]) throws {
+        let n = try change("UPDATE recordings SET last_error=?, updated_at=? WHERE id=? AND state IN (\(Self.placeholders(states.count)))",
+                           [.text(error), .real(Date().timeIntervalSince1970), .text(id)] + states.map { .text($0.rawValue) })
+        guard n == 1 else { throw VoiceError.stateChanged(id) }
+    }
+
     public func setTrim(_ id: String, at seconds: Double) throws {
         try run("UPDATE recordings SET trim_at=? WHERE id=?", [.real(seconds), .text(id)])
     }

@@ -112,10 +112,11 @@ public actor UploadManager {
     }
 
     /// Tries again to delete the files of every recording whose discard could not finish
-    /// (`discarding`). Returns those that still could not be removed, with why.
-    public func finishPendingDiscards() async -> [String: String] {
+    /// (`discarding`). Returns those that still could not be removed, with why; throws if the
+    /// journal cannot list them.
+    public func finishPendingDiscards() async throws -> [String: String] {
         var failed: [String: String] = [:]
-        for r in (try? journal.recordings(in: [.discarding])) ?? [] {
+        for r in try journal.recordings(in: [.discarding]) {
             do { try await discard(r.id, reason: nil) } catch { failed[r.id] = error.localizedDescription }
         }
         return failed
@@ -469,13 +470,13 @@ public actor UploadManager {
             return .preserved("quota_paused")
         case .audioGone:
             guard Self.localAudioIntact(journal, rec.id) else {
-                try journal.setError(rec.id, "\(Self.audioGoneReason), and the audio on this Mac changed")
+                try journal.setError(rec.id, "\(Self.audioGoneReason), and the audio on this Mac changed", whileIn: [.needsAttention])
                 return .preserved("audio_gone")
             }
             try journal.setState(rec.id, .deletedOnServer, from: [.needsAttention], error: Self.audioGoneReason)
             return .preserved("audio_gone")
         case .retryLimit:
-            try journal.setError(rec.id, "retried too many times")
+            try journal.setError(rec.id, "retried too many times", whileIn: [.needsAttention])
             return .preserved("retry_limit")
         case .failed(let why):
             return .preserved(why)

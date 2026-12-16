@@ -115,6 +115,13 @@ export const stageFailedLine = (
 const logStageFailed = (stage: "transcribe" | "summarize", reason: string) =>
   console.log(stageFailedLine(stage, reason));
 
+/** The line printed for a stage task whose body does not parse: a broken
+ * task shape (an enqueue and the worker disagreeing), which would otherwise
+ * end with 200 unseen. The stage only; never the payload. ERROR, so it counts
+ * in milton-errors and opens the release gate. */
+export const invalidTaskLine = (stage: "transcribe" | "summarize") =>
+  JSON.stringify({ severity: "ERROR", message: "voice_task_invalid", stage });
+
 /** Constant-time equality of a presented secret with the expected one. */
 const matches = (presented: string | null, expected: Buffer) => {
   const received = Buffer.from(presented ?? "");
@@ -478,8 +485,12 @@ export function createVoiceWorker(
     if (stage !== "transcribe" && stage !== "summarize")
       return reply({ error: "not_found" }, 404);
     const task = await read(c.req.raw, taskInput);
-    // A malformed task never parses on a retry either: 200 ends it.
-    if (!task) return reply({ status: "invalid" });
+    // A malformed task never parses on a retry either: 200 ends it, and one
+    // fixed line (never the payload) says a task shape broke.
+    if (!task) {
+      console.log(invalidTaskLine(stage));
+      return reply({ status: "invalid" });
+    }
     const acquired = await store.acquire(stage, task);
     if ("skip" in acquired) {
       if (acquired.failed) logStageFailed(stage, acquired.failed);

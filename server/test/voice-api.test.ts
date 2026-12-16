@@ -10,7 +10,11 @@ import {
   resolveIdentityAccount,
 } from "../src/store";
 import { createVoiceApi, type VoiceApiDeps } from "../src/voice/api";
-import { createVoiceWorker, stageFailedLine } from "../src/voice/worker";
+import {
+  createVoiceWorker,
+  invalidTaskLine,
+  stageFailedLine,
+} from "../src/voice/worker";
 import { transcribeRecording } from "../src/voice/transcribe";
 import { SummarizeError } from "@milton/voice/summarize/gemini-summarize";
 import { MAX_SUMMARIZE_ATTEMPTS } from "@milton/voice/types";
@@ -590,6 +594,7 @@ test("provider keys are write-only and no provider other than Gemini transcribes
 
 test("the worker admits only its secret and ends malformed tasks", async () => {
   const f = await voiceFixture();
+  const printed = spyOn(console, "log").mockImplementation(() => {});
   try {
     const post = (headers: Record<string, string>, body = "{}") =>
       f.worker(
@@ -611,13 +616,24 @@ test("the worker admits only its secret and ends malformed tasks", async () => {
       401,
     );
     expect(
-      await (await post({ [WORKER_SECRET_HEADER]: WORKER_SECRET })).json(),
+      await (
+        await post(
+          { [WORKER_SECRET_HEADER]: WORKER_SECRET },
+          '{"user_id":"fictional-payload"}',
+        )
+      ).json(),
     ).toEqual({ status: "invalid" });
+    // Each malformed task prints one fixed line, never its payload.
+    expect(printed.mock.calls.map(([line]) => String(line))).toEqual([
+      invalidTaskLine("transcribe"),
+      invalidTaskLine("transcribe"),
+    ]);
     const get = await f.worker(
       new Request("http://worker.example/internal/voice/reap"),
     );
     expect(get.status).toBe(405);
   } finally {
+    printed.mockRestore();
     await f.local.dispose();
   }
 });

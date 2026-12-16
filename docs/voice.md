@@ -161,7 +161,9 @@ memory ([cloud](deploy/cloud.md#voice-services)): a 4-hour track's samples
   so a repeat enqueue is a no-op). A stage leases the recording for 960 s under its
   version; a task for an older version, a deleted recording or a closing account
   answers 200 and does nothing, and a publish whose lease is no longer current is
-  discarded, so a late or duplicate delivery never overwrites newer work.
+  discarded, so a late or duplicate delivery never overwrites newer work. A task body
+  that does not parse answers 200 (it never would on a retry) and prints one fixed line,
+  `{"severity":"ERROR","message":"voice_task_invalid","stage":…}`, never its payload.
 - Transcribe reads each track and checks it is the file finalize recorded (its size
   and STREAMINFO duration) before decoding, dropping the file before the windows are
   cut so its bytes and samples are never both held. It skips a track without speech,

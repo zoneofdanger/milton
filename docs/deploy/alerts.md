@@ -107,7 +107,9 @@ on stdout, `reason` being the fixed code the recording row stores (`blocked`,
 `truncated`, `stalled`, `transcribe_attempts`, `summary_attempts` …), never an account,
 recording, text or provider message ([voice](../voice.md#the-worker)). A retry, a discard
 and a silent call (`no_speech`) print nothing. The log metric `milton-voice-stage-failed`
-counts the line. It is ERROR on purpose, so it also counts in `milton-errors` and opens the
+counts the line. A stage task whose body does not parse prints
+`{"severity":"ERROR","message":"voice_task_invalid","stage":…}` instead (no metric reads it;
+it counts in `milton-errors` and opens the release gate). It is ERROR on purpose, so it also counts in `milton-errors` and opens the
 release gate. A corrupt upload that passes finalize's header check (finalize parses only
 the first 64 KiB) fails in decode and pages on purpose: at v0 the only client is Milton's
 own Mac app, so it is an encoder or storage bug worth an email. The line ships with the

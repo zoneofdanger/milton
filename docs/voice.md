@@ -81,8 +81,11 @@ and a stand-in for Cloud KMS, so they make no network or paid call.
   - Quotas count recorded seconds, once per recording whatever its tracks: 5.0 hours
     (18,000 s) per Stripe billing period on the paid plan, while `active` or within
     3 days of the period's start when `past_due`; 1.0 hour (3,600 s) for a trial's
-    lifetime (`trialing`, or no subscription yet); none for a test account unless the
-    owner sets `voice_test_enabled`; none otherwise (`voiceAllowance`).
+    lifetime (`trialing`, or a trial row with no subscription yet); none for a test
+    account unless the owner sets `voice_test_enabled`. Early access, read as
+    [billing](billing.md) reads it (trials off, or no trial row and no subscription),
+    gets the paid hours per UTC month (period `early:YYYY-MM`). Ended or unknown
+    statuses get none (`voiceAllowance`).
   - Fair use: recordings of at most 4 hours; transcription windows of at most
     25 minutes (the model diarizes at most 30); Gemini audio up to twice a period's
     quota, since a dual-track recording is transcribed twice; summaries of at most

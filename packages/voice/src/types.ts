@@ -165,6 +165,12 @@ export interface VoiceAllowanceInput {
   /** Stripe's subscription status as stored; null means no subscription yet. */
   subscriptionStatus: string | null;
   currentPeriodStart: Date | null;
+  /** store_config.trials_enabled: off, every account has early access. */
+  trialsEnabled: boolean;
+  /** Whether the account has a trial_accounts row. Sign-up writes one only
+   * while trials are on, so an account without one is grandfathered early
+   * access (server/src/store/trials.ts reads it the same way). */
+  hasTrialRow: boolean;
   testAccount: boolean;
   voiceTestEnabled: boolean;
   now: Date;
@@ -172,33 +178,51 @@ export interface VoiceAllowanceInput {
 
 export interface VoiceAllowance {
   seconds: number;
-  /** voice_usage_periods.period_key: "trial", or "p:" and the period start. */
+  /** voice_usage_periods.period_key: "trial", "p:" and the Stripe period
+   * start, or "early:" and the UTC month; null when nothing is allowed. */
   periodKey: string | null;
 }
 
 /** The recorded seconds an account may use now and the period they count
- * against. Paid (active, or past_due within the grace after the period
- * starts): 5 hours per Stripe period. Trial (trialing or no status yet): one
- * hour for the trial's lifetime. Test accounts: none unless voice_test_enabled.
- * Anything else: none. */
+ * against, aligned with trialStatus (server/src/store/trials.ts):
+ * - a test account: none unless the owner set voice_test_enabled;
+ * - trials off: early access, the paid hours per UTC month;
+ * - paid (active, or past_due within the grace after the period starts): the
+ *   paid hours per Stripe period (per UTC month if the period start is
+ *   missing);
+ * - trialing, or a trial row with no status yet: one hour for the trial;
+ * - no trial row and no status (early access from before trials): the paid
+ *   hours per UTC month;
+ * - anything else (ended or unknown): none. */
 export function voiceAllowance(input: VoiceAllowanceInput): VoiceAllowance {
-  const none = { seconds: 0, periodKey: null };
   if (input.testAccount && !input.voiceTestEnabled)
     return { seconds: TEST_ACCOUNT_VOICE_SECONDS, periodKey: null };
+  const early = { seconds: PAID_VOICE_SECONDS, periodKey: earlyKey(input.now) };
+  if (!input.trialsEnabled) return early;
   const status = input.subscriptionStatus;
   const start = input.currentPeriodStart;
-  const paid =
+  if (status === "active")
+    return start
+      ? { seconds: PAID_VOICE_SECONDS, periodKey: periodKey(start) }
+      : early;
+  if (
+    status === "past_due" &&
     start !== null &&
-    (status === "active" ||
-      (status === "past_due" &&
-        input.now.getTime() - start.getTime() <= PAST_DUE_GRACE_MS));
-  if (paid) return { seconds: PAID_VOICE_SECONDS, periodKey: periodKey(start) };
-  if (status === null || status === "trialing")
+    input.now.getTime() - start.getTime() <= PAST_DUE_GRACE_MS
+  )
+    return { seconds: PAID_VOICE_SECONDS, periodKey: periodKey(start) };
+  if (status === "trialing" || (status === null && input.hasTrialRow))
     return { seconds: TRIAL_VOICE_SECONDS, periodKey: "trial" };
-  return none;
+  if (status === null) return early;
+  return { seconds: 0, periodKey: null };
 }
 
 /** The usage period key for a Stripe period start. */
 export function periodKey(currentPeriodStart: Date): string {
   return `p:${currentPeriodStart.toISOString()}`;
+}
+
+/** The usage period key for early access: the UTC month. */
+export function earlyKey(now: Date): string {
+  return `early:${now.toISOString().slice(0, 7)}`;
 }

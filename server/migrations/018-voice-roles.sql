@@ -33,7 +33,8 @@ REVOKE ALL ON public.voice_accounts, public.voice_byok_keys, public.voice_usage_
  FROM milton_voice_runtime, milton_mcp_runtime, milton_app_runtime;
 REVOKE ALL ON SEQUENCE public.voice_segments_id_seq, public.voice_chunks_id_seq
  FROM milton_voice_runtime, milton_mcp_runtime, milton_app_runtime;
-REVOKE ALL ON public.users, public.trial_accounts FROM milton_voice_runtime;
+REVOKE ALL ON public.users, public.trial_accounts, public.identities, public.store_config,
+ public.connection_keys FROM milton_voice_runtime;
 GRANT USAGE ON SCHEMA public TO milton_voice_runtime;
 -- Voice locks the account (users FOR NO KEY UPDATE, then voice_accounts FOR UPDATE) and
 -- reads its quota inputs. Row locks need UPDATE on one column; the immutable-ID trigger
@@ -41,6 +42,11 @@ GRANT USAGE ON SCHEMA public TO milton_voice_runtime;
 GRANT SELECT(id, status, test_account), UPDATE(id) ON public.users TO milton_voice_runtime;
 GRANT SELECT(user_id, started_at, subscription_status, trial_end, current_period_start, current_period_end)
  ON public.trial_accounts TO milton_voice_runtime;
+-- The voice API verifies callers as MCP does: a sign-in token's identity
+-- (lookupIdentityAccount) and a connection key (authenticateConnectionKey, which
+-- stamps last_used_at), and reads whether trials are on for the quota.
+GRANT SELECT ON public.identities, public.store_config TO milton_voice_runtime;
+GRANT SELECT, UPDATE(last_used_at) ON public.connection_keys TO milton_voice_runtime;
 -- voice_test_enabled is the owner's switch: no runtime inserts or updates it.
 GRANT SELECT,
  INSERT(user_id, last_sync_seq, default_audio_retention, byok_stt_provider, byok_stt_model, mcp_transcripts_enabled, deleting, updated_at),

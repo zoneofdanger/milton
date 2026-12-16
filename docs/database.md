@@ -92,7 +92,9 @@ updated_at)`). Neither runtime can update a memo's words (a replace deletes the 
     ([below](#timeouts-and-pools)) and, revoking first, the voice grants: on `users`
     only `SELECT(id,status,test_account)` and `UPDATE(id)` (for the account lock); on
     `trial_accounts` only the quota inputs (start, status, trial end, period start and
-    end); on the eleven voice tables SELECT, INSERT and DELETE plus UPDATE on each
+    end); SELECT on `identities` and `store_config` and `SELECT, UPDATE(last_used_at)`
+    on `connection_keys`, so the voice API verifies sign-in tokens and connection keys
+    as MCP does and reads whether trials are on; on the eleven voice tables SELECT, INSERT and DELETE plus UPDATE on each
     table's mutable columns (never `user_id`, a recording's id, capture mode or times,
     a stored key's ciphertext, or `voice_accounts.voice_test_enabled`, which only the
     owner sets); segments and chunks are rebuilt, never updated; USAGE on the two voice

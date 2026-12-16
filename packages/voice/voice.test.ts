@@ -869,8 +869,10 @@ describe("Markdown and search chunks", () => {
 describe("allowance", () => {
   const now = new Date("2026-12-15T12:00:00Z");
   const base = {
-    subscriptionStatus: "active",
+    subscriptionStatus: "active" as string | null,
     currentPeriodStart: new Date("2026-12-01T00:00:00Z"),
+    trialsEnabled: true,
+    hasTrialRow: true,
     testAccount: false,
     voiceTestEnabled: false,
     now,
@@ -899,8 +901,34 @@ describe("allowance", () => {
       voiceAllowance({ ...base, testAccount: true, voiceTestEnabled: true })
         .seconds,
     ).toBe(PAID_VOICE_SECONDS);
+    expect(voiceAllowance({ ...base, subscriptionStatus: "canceled" })).toEqual(
+      { seconds: 0, periodKey: null },
+    );
     expect(
-      voiceAllowance({ ...base, subscriptionStatus: "canceled" }).seconds,
+      voiceAllowance({ ...base, subscriptionStatus: "a_new_status" }).seconds,
     ).toBe(0);
+  });
+  test("early access: trials off, or no trial row and no status", () => {
+    const early = { seconds: PAID_VOICE_SECONDS, periodKey: "early:2026-12" };
+    expect(
+      voiceAllowance({
+        ...base,
+        trialsEnabled: false,
+        subscriptionStatus: "canceled",
+      }),
+    ).toEqual(early);
+    expect(
+      voiceAllowance({
+        ...base,
+        hasTrialRow: false,
+        subscriptionStatus: null,
+      }),
+    ).toEqual(early);
+    expect(
+      voiceAllowance({ ...base, hasTrialRow: true, subscriptionStatus: null }),
+    ).toEqual({ seconds: TRIAL_VOICE_SECONDS, periodKey: "trial" });
+    expect(
+      voiceAllowance({ ...base, trialsEnabled: false, testAccount: true }),
+    ).toEqual({ seconds: 0, periodKey: null });
   });
 });

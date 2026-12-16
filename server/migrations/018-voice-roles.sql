@@ -62,7 +62,8 @@ GRANT SELECT, INSERT, UPDATE(reserved_seconds, settled_at)
 GRANT SELECT, INSERT, DELETE,
  UPDATE(sync_seq, title, title_source, requested_template_id, space, language_mode, audio_retention,
   used_byok, status, stage_version, lease_id, lease_expires_at, summarize_attempts, audio_tracks,
-  upload_sessions, time_anchors, duration_ms, error_code, deleted_at, updated_at)
+  upload_sessions, time_anchors, duration_ms, error_code, deleted_at, finalized_at,
+  storage_cleared_at, updated_at)
  ON public.voice_recordings TO milton_voice_runtime;
 GRANT SELECT, INSERT, DELETE,
  UPDATE(external_job_id, raw_output_gcs_uri, status, stage_version, lease_id, lease_expires_at, attempts, error_code, updated_at)
@@ -90,7 +91,9 @@ GRANT SELECT(user_id, recording_id, chunk_index, kind, start_ms, end_ms, speaker
  ON public.voice_chunks TO milton_mcp_runtime;
 GRANT SELECT(user_id, recording_id, version, is_current, markdown, created_at)
  ON public.voice_summaries TO milton_mcp_runtime;
--- The app gets nothing on the voice tables: account erasure (DELETE FROM users) cascades
--- to them as the tables' owner, and the app tracks the voice purge only in
--- milton_app.voice_purge (019-voice-purge.up.sql).
+-- The app reads only which accounts have a voice_accounts row, so account deletion fails
+-- closed (requires the voice purge) for any account that touched voice. Erasure (DELETE
+-- FROM users) cascades to the voice tables as their owner, and the app tracks the purge
+-- in milton_app.voice_purge (019-voice-purge.up.sql).
+GRANT SELECT(user_id) ON public.voice_accounts TO milton_app_runtime;
 COMMIT;

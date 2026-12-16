@@ -1,4 +1,5 @@
--- Voice (docs/voice.md): eleven empty voice_* tables and a looser usage_calls tool check.
+-- Voice (docs/voice.md): eleven empty voice_* tables, the reaper's four partial indexes on
+-- voice_recordings, store_config.voice_enabled and a looser usage_calls tool check.
 -- Additive: no existing row is rewritten, and code before this release never touches the
 -- new tables, so it runs unchanged beside them; traffic may stay open.
 -- Every table carries user_id NOT NULL and cascades from users, directly or through a
@@ -106,6 +107,8 @@ CREATE TABLE "voice_recordings" (
 	"recorded_at" timestamp with time zone NOT NULL,
 	"error_code" text,
 	"deleted_at" timestamp with time zone,
+	"finalized_at" timestamp with time zone,
+	"storage_cleared_at" timestamp with time zone,
 	"created_at" timestamp with time zone DEFAULT now() NOT NULL,
 	"updated_at" timestamp with time zone DEFAULT now() NOT NULL,
 	CONSTRAINT "voice_recordings_user_id_id" UNIQUE("user_id","id"),
@@ -225,6 +228,10 @@ CREATE INDEX "voice_chunks_tsv" ON "voice_chunks" USING gin ("tsv");--> statemen
 CREATE INDEX "voice_chunks_speaker_names" ON "voice_chunks" USING gin ("speaker_names");--> statement-breakpoint
 CREATE INDEX "voice_people_by_name" ON "voice_people" USING btree ("user_id",lower("canonical_name"));--> statement-breakpoint
 CREATE INDEX "voice_recordings_by_user" ON "voice_recordings" USING btree ("user_id","recorded_at");--> statement-breakpoint
+CREATE INDEX "voice_recordings_active_stage" ON "voice_recordings" USING btree ("updated_at") WHERE "voice_recordings"."deleted_at" IS NULL AND "voice_recordings"."status" IN ('transcribing','transcript_ready','summarizing');--> statement-breakpoint
+CREATE INDEX "voice_recordings_pending_clear" ON "voice_recordings" USING btree ("deleted_at") WHERE "voice_recordings"."deleted_at" IS NOT NULL AND "voice_recordings"."storage_cleared_at" IS NULL;--> statement-breakpoint
+CREATE INDEX "voice_recordings_retention_due" ON "voice_recordings" USING btree ("finalized_at") WHERE "voice_recordings"."deleted_at" IS NULL AND "voice_recordings"."audio_tracks" IS NOT NULL AND "voice_recordings"."storage_cleared_at" IS NULL AND "voice_recordings"."audio_retention" IN ('delete_after_stt','30d');--> statement-breakpoint
+CREATE INDEX "voice_recordings_stale_upload" ON "voice_recordings" USING btree ("updated_at") WHERE "voice_recordings"."deleted_at" IS NULL AND "voice_recordings"."status" = 'uploading';--> statement-breakpoint
 CREATE UNIQUE INDEX "voice_summaries_current" ON "voice_summaries" USING btree ("user_id","recording_id") WHERE "voice_summaries"."is_current";
 --> statement-breakpoint
 -- Only the runtimes owner file 018 names reach these tables; the legacy writing group's
@@ -232,6 +239,10 @@ CREATE UNIQUE INDEX "voice_summaries_current" ON "voice_summaries" USING btree (
 REVOKE ALL ON voice_accounts, voice_byok_keys, voice_chunks, voice_people, voice_recordings, voice_segments, voice_speakers, voice_stt_jobs, voice_summaries, voice_usage_periods, voice_usage_reservations FROM milton_runtime;
 --> statement-breakpoint
 REVOKE ALL ON SEQUENCE voice_chunks_id_seq, voice_segments_id_seq FROM milton_runtime;
+--> statement-breakpoint
+-- The owner sets voice_enabled when the voice services first serve; account deletion then
+-- requires the voice purge even without its configuration. A constant default: no rewrite.
+ALTER TABLE "store_config" ADD COLUMN "voice_enabled" boolean DEFAULT false NOT NULL;
 --> statement-breakpoint
 ALTER TABLE "usage_calls" DROP CONSTRAINT "usage_calls_tool";--> statement-breakpoint
 ALTER TABLE "usage_calls" ADD CONSTRAINT "usage_calls_tool" CHECK ("usage_calls"."tool" IN ('get_cover_sheet','get_report','list_reports','create_memo','list_transcripts','search_transcripts','get_transcript'));

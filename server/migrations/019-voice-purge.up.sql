@@ -23,4 +23,11 @@ CREATE TABLE IF NOT EXISTS milton_app.voice_purge (
 REVOKE ALL ON milton_app.voice_purge FROM PUBLIC, milton_auth_runtime, milton_mcp_runtime, milton_app_runtime;
 GRANT SELECT, INSERT(operation_id, user_id, pre_erased_at, storage_purged_at),
  UPDATE(pre_erased_at, storage_purged_at) ON milton_app.voice_purge TO milton_app_runtime;
+-- The voice worker checks a purge request against the deletion it names (kind, account,
+-- progress and purge state) before touching storage: column-scoped reads, never a write.
+GRANT USAGE ON SCHEMA milton_app TO milton_voice_runtime;
+REVOKE ALL ON milton_app.lifecycle, milton_app.voice_purge FROM milton_voice_runtime;
+GRANT SELECT(operation_id, user_id, kind, progress) ON milton_app.lifecycle TO milton_voice_runtime;
+GRANT SELECT(operation_id, user_id, pre_erased_at, storage_purged_at)
+ ON milton_app.voice_purge TO milton_voice_runtime;
 COMMIT;

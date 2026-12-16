@@ -29,6 +29,11 @@ export const storeConfig = pgTable(
   {
     singleton: integer("singleton").primaryKey(),
     trialsEnabled: boolean("trials_enabled").notNull().default(false),
+    // Voice's activation switch (0019, docs/voice.md): set by the owner when
+    // the voice services first serve, and never cleared while any account
+    // may hold voice storage, so account deletion keeps requiring the voice
+    // purge even if its configuration is lost (the rollback floor).
+    voiceEnabled: boolean("voice_enabled").notNull().default(false),
   },
   (t) => [check("config_singleton", sql`${t.singleton} = 1`)],
 );
@@ -603,6 +608,11 @@ export const voiceRecordings = pgTable(
     recordedAt: timestamp("recorded_at", { withTimezone: true }).notNull(),
     errorCode: text("error_code"),
     deletedAt: timestamp("deleted_at", { withTimezone: true }),
+    // When finalize accepted the audio: the 30d retention clock.
+    finalizedAt: timestamp("finalized_at", { withTimezone: true }),
+    // When every storage object (audio, stt-raw, open upload sessions) was
+    // confirmed gone; NULL on a tombstone means the reaper still owes it.
+    storageClearedAt: timestamp("storage_cleared_at", { withTimezone: true }),
     createdAt: createdAt(),
     updatedAt: timestamp("updated_at", { withTimezone: true })
       .notNull()
@@ -612,6 +622,23 @@ export const voiceRecordings = pgTable(
     unique("voice_recordings_user_id_id").on(t.userId, t.id),
     unique("voice_recordings_user_sync_seq").on(t.userId, t.syncSeq),
     index("voice_recordings_by_user").on(t.userId, t.recordedAt),
+    // The reaper's four scans, each a partial index so none reads the table.
+    index("voice_recordings_active_stage")
+      .on(t.updatedAt)
+      .where(
+        sql`${t.deletedAt} IS NULL AND ${t.status} IN ('transcribing','transcript_ready','summarizing')`,
+      ),
+    index("voice_recordings_pending_clear")
+      .on(t.deletedAt)
+      .where(sql`${t.deletedAt} IS NOT NULL AND ${t.storageClearedAt} IS NULL`),
+    index("voice_recordings_retention_due")
+      .on(t.finalizedAt)
+      .where(
+        sql`${t.deletedAt} IS NULL AND ${t.audioTracks} IS NOT NULL AND ${t.storageClearedAt} IS NULL AND ${t.audioRetention} IN ('delete_after_stt','30d')`,
+      ),
+    index("voice_recordings_stale_upload")
+      .on(t.updatedAt)
+      .where(sql`${t.deletedAt} IS NULL AND ${t.status} = 'uploading'`),
     check(
       "voice_recordings_title",
       sql`(${t.title} IS NULL OR char_length(${t.title}) BETWEEN 1 AND 200) AND (${t.titleSource} IS NULL OR ${t.titleSource} IN ('ai','user'))`,

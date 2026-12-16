@@ -881,6 +881,13 @@
           "primaryKey": false,
           "notNull": true,
           "default": false
+        },
+        "voice_enabled": {
+          "name": "voice_enabled",
+          "type": "boolean",
+          "primaryKey": false,
+          "notNull": true,
+          "default": false
         }
       },
       "indexes": {},
@@ -1813,6 +1820,18 @@
           "primaryKey": false,
           "notNull": false
         },
+        "finalized_at": {
+          "name": "finalized_at",
+          "type": "timestamp with time zone",
+          "primaryKey": false,
+          "notNull": false
+        },
+        "storage_cleared_at": {
+          "name": "storage_cleared_at",
+          "type": "timestamp with time zone",
+          "primaryKey": false,
+          "notNull": false
+        },
         "created_at": {
           "name": "created_at",
           "type": "timestamp with time zone",
@@ -1846,6 +1865,70 @@
             }
           ],
           "isUnique": false,
+          "concurrently": false,
+          "method": "btree",
+          "with": {}
+        },
+        "voice_recordings_active_stage": {
+          "name": "voice_recordings_active_stage",
+          "columns": [
+            {
+              "expression": "updated_at",
+              "isExpression": false,
+              "asc": true,
+              "nulls": "last"
+            }
+          ],
+          "isUnique": false,
+          "where": "\"voice_recordings\".\"deleted_at\" IS NULL AND \"voice_recordings\".\"status\" IN ('transcribing','transcript_ready','summarizing')",
+          "concurrently": false,
+          "method": "btree",
+          "with": {}
+        },
+        "voice_recordings_pending_clear": {
+          "name": "voice_recordings_pending_clear",
+          "columns": [
+            {
+              "expression": "deleted_at",
+              "isExpression": false,
+              "asc": true,
+              "nulls": "last"
+            }
+          ],
+          "isUnique": false,
+          "where": "\"voice_recordings\".\"deleted_at\" IS NOT NULL AND \"voice_recordings\".\"storage_cleared_at\" IS NULL",
+          "concurrently": false,
+          "method": "btree",
+          "with": {}
+        },
+        "voice_recordings_retention_due": {
+          "name": "voice_recordings_retention_due",
+          "columns": [
+            {
+              "expression": "finalized_at",
+              "isExpression": false,
+              "asc": true,
+              "nulls": "last"
+            }
+          ],
+          "isUnique": false,
+          "where": "\"voice_recordings\".\"deleted_at\" IS NULL AND \"voice_recordings\".\"audio_tracks\" IS NOT NULL AND \"voice_recordings\".\"storage_cleared_at\" IS NULL AND \"voice_recordings\".\"audio_retention\" IN ('delete_after_stt','30d')",
+          "concurrently": false,
+          "method": "btree",
+          "with": {}
+        },
+        "voice_recordings_stale_upload": {
+          "name": "voice_recordings_stale_upload",
+          "columns": [
+            {
+              "expression": "updated_at",
+              "isExpression": false,
+              "asc": true,
+              "nulls": "last"
+            }
+          ],
+          "isUnique": false,
+          "where": "\"voice_recordings\".\"deleted_at\" IS NULL AND \"voice_recordings\".\"status\" = 'uploading'",
           "concurrently": false,
           "method": "btree",
           "with": {}

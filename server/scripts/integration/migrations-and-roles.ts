@@ -870,16 +870,25 @@ export const migrationsAndRolesStages: readonly IntegrationStage<ServerIntegrati
           false,
           "the voice login fails another service's audit",
         );
-        // 018 and 019: voice reads no writing or app storage, MCP reads
-        // transcripts but no key or operational column, the app reaches voice
-        // only through milton_app.voice_purge, and no runtime sets the
-        // owner's voice_test_enabled switch.
+        // 018 and 019: voice reads no writing, and of app storage only the
+        // deletion a purge names (read only); MCP reads transcripts but no key
+        // or operational column; the app reads only which accounts touched
+        // voice and records the purge in milton_app.voice_purge; and no
+        // runtime sets the owner's voice_test_enabled switch.
         assert.deepEqual(
           (
             await owner.query(
               `SELECT
                 has_any_column_privilege('milton_voice_runtime','public.memos','SELECT') voice_memos,
                 has_table_privilege('milton_voice_runtime','milton_app.voice_purge','SELECT') voice_purge_row,
+                has_column_privilege('milton_voice_runtime','milton_app.voice_purge','pre_erased_at','SELECT') voice_purge_read,
+                has_any_column_privilege('milton_voice_runtime','milton_app.voice_purge','INSERT,UPDATE') voice_purge_write,
+                has_column_privilege('milton_voice_runtime','milton_app.lifecycle','progress','SELECT') voice_lifecycle_read,
+                has_column_privilege('milton_voice_runtime','milton_app.lifecycle','requester_hash','SELECT') voice_lifecycle_requester,
+                has_any_column_privilege('milton_voice_runtime','milton_app.lifecycle','INSERT,UPDATE') voice_lifecycle_write,
+                has_column_privilege('milton_app_runtime','public.voice_accounts','user_id','SELECT') app_voice_accounts,
+                has_column_privilege('milton_app_runtime','public.voice_accounts','deleting','SELECT') app_voice_deleting,
+                has_column_privilege('milton_voice_runtime','public.voice_recordings','storage_cleared_at','UPDATE') voice_storage_cleared,
                 has_column_privilege('milton_voice_runtime','public.voice_accounts','voice_test_enabled','UPDATE') voice_test_switch,
                 has_column_privilege('milton_voice_runtime','public.users','test_account','UPDATE') voice_test_account,
                 has_any_column_privilege('milton_mcp_runtime','public.voice_byok_keys','SELECT') mcp_keys,
@@ -902,6 +911,14 @@ export const migrationsAndRolesStages: readonly IntegrationStage<ServerIntegrati
           {
             voice_memos: false,
             voice_purge_row: false,
+            voice_purge_read: true,
+            voice_purge_write: false,
+            voice_lifecycle_read: true,
+            voice_lifecycle_requester: false,
+            voice_lifecycle_write: false,
+            app_voice_accounts: true,
+            app_voice_deleting: false,
+            voice_storage_cleared: true,
             voice_test_switch: false,
             voice_test_account: false,
             mcp_keys: false,

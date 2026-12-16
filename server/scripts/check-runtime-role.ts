@@ -2,7 +2,9 @@
 // its own DATABASE_URL, distinct NOINHERIT roles, explicit authority grants and
 // the role's own statement / 10 s lock timeouts in this database (app and MCP
 // 20 s, migrations/007-role-timeouts.up.sql; voice 30 s, 018-voice-roles.sql;
-// Neon drops the client's connect-time ones).
+// Neon drops the client's connect-time ones). Voice reads only the deletion a
+// purge names (milton_app.lifecycle and voice_purge, column-scoped); the app
+// reads only voice_accounts.user_id, so deletion can fail closed.
 // Only ok/fail is printed; no credentials or database errors reach the log.
 import { sql } from "drizzle-orm";
 import { postgresDatabase, type StoreDatabase } from "../src/store/database";
@@ -61,7 +63,23 @@ export async function checkProductRuntimeRole(
       AND has_function_privilege('milton_guard.begin_operation(text,text,text,text,text)','EXECUTE')=${service === "app"}
       AND (${service}<>'voice' OR (
         NOT has_any_column_privilege((SELECT c.oid FROM pg_class c JOIN pg_namespace n ON n.oid=c.relnamespace WHERE n.nspname='public' AND c.relname='memos'),'SELECT,INSERT,UPDATE,REFERENCES')
-        AND NOT has_any_column_privilege((SELECT c.oid FROM pg_class c JOIN pg_namespace n ON n.oid=c.relnamespace WHERE n.nspname='milton_app' AND c.relname='lifecycle'),'SELECT,INSERT,UPDATE,REFERENCES')))
+        AND has_column_privilege('milton_app.lifecycle','operation_id','SELECT')
+        AND has_column_privilege('milton_app.lifecycle','user_id','SELECT')
+        AND has_column_privilege('milton_app.lifecycle','kind','SELECT')
+        AND has_column_privilege('milton_app.lifecycle','progress','SELECT')
+        AND NOT has_column_privilege('milton_app.lifecycle','requester_hash','SELECT')
+        AND NOT has_any_column_privilege('milton_app.lifecycle','INSERT,UPDATE,REFERENCES')
+        AND has_column_privilege('milton_app.voice_purge','pre_erased_at','SELECT')
+        AND has_column_privilege('milton_app.voice_purge','storage_purged_at','SELECT')
+        AND NOT has_any_column_privilege('milton_app.voice_purge','INSERT,UPDATE,REFERENCES')
+        AND NOT has_table_privilege('milton_app.voice_purge','DELETE')
+        AND NOT has_table_privilege('milton_app.lifecycle','DELETE')))
+      AND (${service}<>'app' OR (
+        has_column_privilege('public.voice_accounts','user_id','SELECT')
+        AND NOT has_column_privilege('public.voice_accounts','deleting','SELECT')
+        AND NOT has_any_column_privilege('public.voice_accounts','INSERT,UPDATE,REFERENCES')
+        AND NOT has_table_privilege('public.voice_accounts','DELETE')
+        AND NOT has_any_column_privilege('public.voice_recordings','SELECT,INSERT,UPDATE,REFERENCES')))
       AND coalesce(${service}<>'mcp' OR NOT has_any_column_privilege((SELECT c.oid FROM pg_class c JOIN pg_namespace n ON n.oid=c.relnamespace WHERE n.nspname='public' AND c.relname='voice_byok_keys'),'SELECT,INSERT,UPDATE,REFERENCES'),true)
       AS scoped,
       EXISTS(SELECT 1 FROM pg_db_role_setting s JOIN pg_database d ON d.oid=s.setdatabase

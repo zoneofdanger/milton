@@ -305,8 +305,9 @@ flight (about 96 MB each), about 1.4 GB at the peak by arithmetic, not measured.
     (`stalled`): its next try is recorded under a new version and enqueued, or it fails
     once the schedule is used. One with no lease is enqueued again under the same name,
     which Cloud Tasks refuses as a duplicate while it still holds the task (a backlog
-    makes no second run) and creates when the enqueue was lost; its due time moves to
-    now, so the next look is 2 minutes away and other overdue stages get their turn. A
+    makes no second run) and creates when the enqueue was lost; it keeps its due time
+    (so how overdue it is stays measured) and goes to the back of the reaper's order
+    (`updated_at`), so other overdue stages get their turn. A
     stage scheduled for later or running is left alone. Worst-case recovery, with the
     reaper every 5 minutes: a lost enqueue, about 7 minutes (2 + 5); a worker that died,
     its lease (960 s) plus 5 minutes, about 21 minutes, before its next try is

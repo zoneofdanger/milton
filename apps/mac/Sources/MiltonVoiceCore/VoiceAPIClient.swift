@@ -299,9 +299,8 @@ public struct VoiceAPIClient: Sendable {
 
     static func error(_ resp: HTTPURLResponse, _ data: Data) -> VoiceAPIError {
         let o = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any]
-        // The voice API sends `{"error": "<code>", "message": …}`; a code nested as
-        // `{"error": {"code": …}}` (how the retry contract writes its examples) reads the same.
-        let code = o?["error"] as? String ?? (o?["error"] as? [String: Any])?["code"] as? String
+        // The voice API sends `{"error": "<code>", "message": …}`.
+        let code = o?["error"] as? String
         return VoiceAPIError(status: resp.statusCode, code: code ?? "http_\(resp.statusCode)",
                              message: o?["message"] as? String ?? "HTTP \(resp.statusCode)",
                              track: o?["track"] as? String, reason: o?["reason"] as? String,

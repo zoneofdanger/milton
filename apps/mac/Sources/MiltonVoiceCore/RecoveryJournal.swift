@@ -80,10 +80,6 @@ public final class InstanceLock: @unchecked Sendable {
 /// before the action it describes counts as done. It holds no token or key: those live only
 /// in the Keychain (AuthStore).
 public final class RecoveryJournal: @unchecked Sendable {
-    /// 3: transcript sync state (cursor, manifest, failures) is kept per account and
-    /// transcripts folder, and the library cache per account (version 2 kept one of each).
-    /// 4: no recording is owned by a connection key (`key:`), which can no longer sign in.
-    public static let schemaVersion = 4
     public let directory: URL
     public let url: URL
     private var db: OpaquePointer?
@@ -96,6 +92,9 @@ public final class RecoveryJournal: @unchecked Sendable {
     }
 
     /// `journal.db` under `directory` (the app passes `defaultDirectory()`, tests a temp one).
+    /// A new file gets the whole schema at once. A file whose schema is not this build's
+    /// (`schemaFingerprint`) is neither migrated nor deleted: opening it throws
+    /// `VoiceError.journalFromAnotherBuild` and leaves it exactly as it was.
     public init(directory: URL) throws {
         self.directory = directory
         try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true,
@@ -108,61 +107,50 @@ public final class RecoveryJournal: @unchecked Sendable {
         guard sqlite3_open_v2(url.path, &db, SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE | SQLITE_OPEN_FULLMUTEX, nil) == SQLITE_OK else {
             let msg = db.map { String(cString: sqlite3_errmsg($0)) } ?? "?"
             sqlite3_close_v2(db)
+            db = nil
             throw VoiceError.sqlite("open journal: \(msg)")
         }
         sqlite3_busy_timeout(db, 5_000)
-        try exec("PRAGMA journal_mode=WAL")
-        try exec("PRAGMA synchronous=FULL")
-        try exec("PRAGMA fullfsync=ON")
-        try exec("PRAGMA checkpoint_fullfsync=ON")
-        try exec("PRAGMA foreign_keys=ON")
-        try exec(Self.schema)
-        try migrate()
+        do {
+            // Checked before any pragma or write, so another build's file is never changed.
+            try adoptSchema()
+            try exec("PRAGMA journal_mode=WAL")
+            try exec("PRAGMA synchronous=FULL")
+            try exec("PRAGMA fullfsync=ON")
+            try exec("PRAGMA checkpoint_fullfsync=ON")
+            try exec("PRAGMA foreign_keys=ON")
+        } catch {
+            sqlite3_close_v2(db)
+            db = nil
+            throw error
+        }
     }
 
-    /// Brings a journal an earlier version wrote up to `schemaVersion` in place; a new one is
-    /// stamped with it. No recording or file is ever dropped.
-    private func migrate() throws {
+    /// Identifies the schema: the SHA-256 of its text, kept in `meta` when the file is made.
+    /// Any change to `schema` changes it, so no version number can be forgotten. Until launch
+    /// there is no migration (the repository adds no backwards-compatibility shims).
+    public static let schemaFingerprint = FileDigest.sha256Hex(Data(schema.utf8))
+
+    /// Creates the schema in an empty file, in one transaction; otherwise only reads the
+    /// file's fingerprint and refuses one from another build.
+    private func adoptSchema() throws {
+        func tables() throws -> Int64 { try query("SELECT COUNT(*) FROM sqlite_master").first?.first?.int ?? 0 }
+        func verify() throws {
+            let found = try? query("SELECT value FROM meta WHERE key='schema'").first?.first?.text
+            guard found == Self.schemaFingerprint else { throw VoiceError.journalFromAnotherBuild(url.path) }
+        }
+        if try tables() > 0 { return try verify() }
         try transaction {
-            guard let found = try meta("schema_version").flatMap({ Int($0) }) else {
-                try setMeta("schema_version", String(Self.schemaVersion))
-                return
-            }
-            if found < 3 {
-                // Version 2 kept one cursor, manifest and library, all belonging to the active
-                // account and folder: they become that account's and folder's.
-                let account = try meta("active_account_key") ?? "", root = try meta("sync_root") ?? ""
-                try run("""
-                  INSERT INTO sync_files(account, root, recording_id, relative_path, last_synced_sha256, sync_seq, tombstoned,
-                                         tombstoned_local_edit, updated_at)
-                  SELECT ?, ?, recording_id, relative_path, last_synced_sha256, sync_seq, tombstoned, tombstoned_local_edit, updated_at
-                  FROM sync_manifest
-                  """, [.text(account), .text(root)])
-                let seq = Int64(try meta("last_sync_seq") ?? "0") ?? 0
-                try run("INSERT INTO sync_cursors(account, root, last_seq) VALUES(?, ?, ?)", [.text(account), .text(root), .int(seq)])
-                try run("""
-                  INSERT INTO library_items(account, recording_id, sync_seq, status, title, recorded_at, duration_ms, deleted)
-                  SELECT ?, recording_id, sync_seq, status, title, recorded_at, duration_ms, deleted FROM library
-                  """, [.text(account)])
-                try run("DROP TABLE sync_manifest")
-                try run("DROP TABLE library")
-                // Per-item retry counts start over; the cursor already held before those items.
-                try run("DELETE FROM meta WHERE key IN ('last_sync_seq', 'sync_failures')")
-            }
-            if found < 4 {
-                // An earlier build tagged recordings made under a pasted connection key with
-                // `key:` and a hash of its public id. Keys can no longer sign in, so no account
-                // could ever upload them: they become recordings made while signed out, which
-                // the person is asked to add to the account that signs in, or keeps or discards.
-                try run("UPDATE recordings SET account_key=NULL WHERE account_key LIKE 'key:%'")
-            }
-            try setMeta("schema_version", String(Self.schemaVersion))
+            // Another process may have made it since the count above.
+            if try tables() > 0 { return try verify() }
+            try exec(Self.schema)
+            try setMeta("schema", Self.schemaFingerprint)
         }
     }
 
     static let schema = """
-    CREATE TABLE IF NOT EXISTS meta(key TEXT PRIMARY KEY, value TEXT NOT NULL);
-    CREATE TABLE IF NOT EXISTS recordings(
+    CREATE TABLE meta(key TEXT PRIMARY KEY, value TEXT NOT NULL);
+    CREATE TABLE recordings(
       id TEXT PRIMARY KEY,
       server_id TEXT NOT NULL UNIQUE,
       created_at REAL NOT NULL, updated_at REAL NOT NULL,
@@ -176,7 +164,7 @@ public final class RecoveryJournal: @unchecked Sendable {
       account_key TEXT,
       finalize_attempted INTEGER NOT NULL DEFAULT 0,
       attempts INTEGER NOT NULL DEFAULT 0, next_attempt_at REAL, resume_state TEXT);
-    CREATE TABLE IF NOT EXISTS segments(
+    CREATE TABLE segments(
       id INTEGER PRIMARY KEY AUTOINCREMENT,
       recording_id TEXT NOT NULL REFERENCES recordings(id),
       track TEXT NOT NULL CHECK (track IN ('mic','system')), seq INTEGER NOT NULL,
@@ -184,22 +172,22 @@ public final class RecoveryJournal: @unchecked Sendable {
       state TEXT NOT NULL CHECK (state IN ('open','sealed','recovered','deleted')),
       frames_durable INTEGER NOT NULL DEFAULT 0, frames_final INTEGER, sha256 TEXT,
       UNIQUE(recording_id, track, seq));
-    CREATE TABLE IF NOT EXISTS anchors(
+    CREATE TABLE anchors(
       recording_id TEXT NOT NULL REFERENCES recordings(id), track TEXT NOT NULL,
       sample_index INTEGER NOT NULL, host_time INTEGER NOT NULL);
-    CREATE TABLE IF NOT EXISTS route_changes(
+    CREATE TABLE route_changes(
       recording_id TEXT NOT NULL REFERENCES recordings(id), host_time INTEGER NOT NULL,
       mic_sample INTEGER, system_sample INTEGER, kind TEXT NOT NULL, detail TEXT);
-    CREATE TABLE IF NOT EXISTS uploads(
+    CREATE TABLE uploads(
       recording_id TEXT NOT NULL REFERENCES recordings(id), track TEXT NOT NULL,
       flac_path TEXT NOT NULL, flac_bytes INTEGER NOT NULL, flac_sha256 TEXT NOT NULL, crc32c TEXT NOT NULL,
       upload_url TEXT, confirmed_offset INTEGER NOT NULL DEFAULT 0,
       state TEXT NOT NULL CHECK (state IN ('pending','in_progress','uploaded','deleted')),
       PRIMARY KEY(recording_id, track));
-    CREATE TABLE IF NOT EXISTS sync_cursors(
+    CREATE TABLE sync_cursors(
       account TEXT NOT NULL, root TEXT NOT NULL, last_seq INTEGER NOT NULL DEFAULT 0,
       PRIMARY KEY(account, root));
-    CREATE TABLE IF NOT EXISTS sync_files(
+    CREATE TABLE sync_files(
       account TEXT NOT NULL, root TEXT NOT NULL,
       recording_id TEXT NOT NULL,
       relative_path TEXT NOT NULL,
@@ -210,11 +198,11 @@ public final class RecoveryJournal: @unchecked Sendable {
       updated_at REAL NOT NULL,
       PRIMARY KEY(account, root, recording_id),
       UNIQUE(account, root, relative_path));
-    CREATE TABLE IF NOT EXISTS sync_failures(
+    CREATE TABLE sync_failures(
       account TEXT NOT NULL, root TEXT NOT NULL, recording_id TEXT NOT NULL,
       sync_seq INTEGER NOT NULL, attempts INTEGER NOT NULL, last_error TEXT,
       PRIMARY KEY(account, root, recording_id));
-    CREATE TABLE IF NOT EXISTS library_items(
+    CREATE TABLE library_items(
       account TEXT NOT NULL, recording_id TEXT NOT NULL, sync_seq INTEGER NOT NULL, status TEXT,
       title TEXT, recorded_at TEXT, duration_ms INTEGER, deleted INTEGER NOT NULL DEFAULT 0,
       PRIMARY KEY(account, recording_id));
@@ -471,22 +459,6 @@ public final class RecoveryJournal: @unchecked Sendable {
         if let dueBy { due = " AND (next_attempt_at IS NULL OR next_attempt_at <= ?)"; args.append(.real(dueBy)) }
         return try query("SELECT \(Self.recordingColumns) FROM recordings WHERE state IN (\(qs)) AND account_key = ?\(due) ORDER BY created_at",
                          args).map(recording)
-    }
-
-    /// Moves what an owner once derived from a credential (`Credential.credentialOwnerKey`)
-    /// holds to `new`, the Milton account id that credential signs in as: its recordings, its
-    /// sync state and library (where `new` has none of its own for the same recording or
-    /// folder), and the journal's active account.
-    public func reown(from old: String, to new: String) throws {
-        guard old != new else { return }
-        try transaction {
-            try run("UPDATE recordings SET account_key=? WHERE account_key=?", [.text(new), .text(old)])
-            for table in ["sync_cursors", "sync_files", "sync_failures", "library_items"] {
-                try run("UPDATE OR IGNORE \(table) SET account=? WHERE account=?", [.text(new), .text(old)])
-                try run("DELETE FROM \(table) WHERE account=?", [.text(old)])
-            }
-            if try activeAccountKey() == old { try setMeta("active_account_key", new) }
-        }
     }
 
     /// Gives recordings made while signed out to `accountKey`: all of them, or only `id`. Only

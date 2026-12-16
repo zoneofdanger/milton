@@ -14,47 +14,26 @@ final class JournalTests: TempDirTestCase {
         XCTAssertEqual(try RecoveryJournal.defaultDirectory().pathComponents.suffix(3), ["Library", "Application Support", "MiltonVoice"])
     }
 
-    /// A version 2 journal (one cursor, manifest and library) opens migrated in place: its
-    /// sync state becomes its active account's and folder's, and its recordings are kept. One
-    /// a connection key owned (`key:`) becomes unowned, for the person to add to an account.
-    /// No table holds a credential.
-    func testAVersion2JournalMigratesInPlace() throws {
-        let s: RecordingSession, ofOAuth: RecordingSession
+    /// A journal another build wrote (here one stamped as the earlier `schema_version` 4) is
+    /// neither migrated nor deleted: opening it says so and leaves the file and the
+    /// recordings' folders byte for byte as they were. No table holds a credential.
+    func testAJournalFromAnotherBuildIsLeftUntouched() throws {
+        let s: RecordingSession
         do {
             let j = try RecoveryJournal(directory: tmp)
-            s = try makeSealedRecording(j, seconds: 1, accountKey: "key:0f3a")
-            ofOAuth = try makeSealedRecording(j, seconds: 1, accountKey: "oauth:7c1e")
-            // Back to the shape version 2 wrote.
-            try j.exec("""
-              DROP TABLE sync_cursors; DROP TABLE sync_files; DROP TABLE sync_failures; DROP TABLE library_items;
-              CREATE TABLE sync_manifest(recording_id TEXT PRIMARY KEY, relative_path TEXT NOT NULL UNIQUE, last_synced_sha256 TEXT,
-                sync_seq INTEGER NOT NULL, tombstoned INTEGER NOT NULL DEFAULT 0, tombstoned_local_edit INTEGER NOT NULL DEFAULT 0,
-                updated_at REAL NOT NULL);
-              CREATE TABLE library(recording_id TEXT PRIMARY KEY, sync_seq INTEGER NOT NULL, status TEXT, title TEXT, recorded_at TEXT,
-                duration_ms INTEGER, deleted INTEGER NOT NULL DEFAULT 0);
-              INSERT INTO sync_manifest VALUES('r1', '2026/12/a.md', 'abc', 42, 0, 0, 0);
-              INSERT INTO library VALUES('r1', 42, 'ready', 'Vendor sync', '2026-12-15T17:05:00.000Z', 1000, 0);
-              UPDATE meta SET value='2' WHERE key='schema_version';
-              INSERT INTO meta VALUES('last_sync_seq', '42'), ('active_account_key', 'key:a'), ('sync_root', '/Users/x/Transcripts'),
-                ('sync_failures', '{}');
-              """)
+            let all = try j.query("SELECT sql FROM sqlite_master WHERE type='table'").compactMap { $0.first?.text }.joined()
+            for word in ["token", "secret", "password", "api_key"] { XCTAssertFalse(all.lowercased().contains(word), word) }
+            s = try makeSealedRecording(j, seconds: 1)
+            try j.exec("DELETE FROM meta WHERE key='schema'; INSERT INTO meta VALUES('schema_version', '4')")
         }
-        let j = try RecoveryJournal(directory: tmp)
-        XCTAssertEqual(try j.meta("schema_version"), String(RecoveryJournal.schemaVersion))
-        XCTAssertEqual(try j.lastSyncSeq(), 42)
-        XCTAssertEqual(try j.manifest("r1")?.relativePath, "2026/12/a.md")
-        XCTAssertEqual(try j.manifest("r1", in: .init(account: "key:a", root: "/Users/x/Transcripts"))?.syncSeq, 42)
-        XCTAssertEqual(try j.library().map(\.title), ["Vendor sync"])
-        XCTAssertEqual(try j.recording(s.id)?.state, .sealed)
-        XCTAssertNil(try j.recording(s.id)?.accountKey, "a key's recording waits for the person")
-        XCTAssertEqual(try j.recording(ofOAuth.id)?.accountKey, "oauth:7c1e", "moved only when that sign-in is confirmed")
-        XCTAssertEqual(try j.segments(s.id).count, 1)
-        XCTAssertNil(try j.meta("last_sync_seq"))
-        let all = try j.query("SELECT sql FROM sqlite_master WHERE type='table'").compactMap { $0.first?.text }.joined()
-        XCTAssertFalse(all.contains("sync_manifest"))
-        for word in ["token", "secret", "password", "api_key"] { XCTAssertFalse(all.lowercased().contains(word), word) }
-        try j.setLastSyncSeq(43)
-        XCTAssertEqual(try RecoveryJournal(directory: tmp).lastSyncSeq(), 43)
+        let file = tmp.appendingPathComponent("journal.db")
+        let before = try Data(contentsOf: file)
+        let segment = try Data(contentsOf: s.directory.appendingPathComponent("mic-00000.caf"))
+        XCTAssertThrowsError(try RecoveryJournal(directory: tmp)) { e in
+            XCTAssertEqual(e as? VoiceError, .journalFromAnotherBuild(file.path))
+        }
+        XCTAssertEqual(try Data(contentsOf: file), before, "not migrated, not deleted")
+        XCTAssertEqual(try Data(contentsOf: s.directory.appendingPathComponent("mic-00000.caf")), segment)
     }
 
     /// The library has no cap: past 500 recordings every one is listed, a page at a time, and

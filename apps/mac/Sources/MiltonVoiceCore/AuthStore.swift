@@ -103,27 +103,6 @@ public enum Credential: Codable, Equatable, Sendable {
 
     /// What Settings may show: never the token itself.
     public var summary: String { "Signed in with Milton" }
-
-    /// The owner the app once derived from a browser sign-in and wrote on local recordings:
-    /// `oauth:<sha256(iss NUL sub)>` from the access token's claims. Recordings and sync
-    /// state now belong to the Milton account id `GET /v1/settings` names; this is used only
-    /// to move rows that still carry it to that id (`RecoveryJournal.reown`). A voice token
-    /// has the same issuer and subject as the MCP token an earlier build held.
-    public var credentialOwnerKey: String? {
-        guard let c = Self.jwtClaims(tokens.accessToken), let iss = c["iss"] as? String, let sub = c["sub"] as? String,
-              !iss.isEmpty, !sub.isEmpty else { return nil }
-        return "oauth:" + FileDigest.sha256Hex(Data((iss + "\u{0}" + sub).utf8))
-    }
-
-    /// The payload of a compact JWS, unverified: the server verifies it on every call.
-    static func jwtClaims(_ token: String) -> [String: Any]? {
-        let parts = token.split(separator: ".", omittingEmptySubsequences: false)
-        guard parts.count == 3 else { return nil }
-        var b64 = parts[1].replacingOccurrences(of: "-", with: "+").replacingOccurrences(of: "_", with: "/")
-        while b64.count % 4 != 0 { b64 += "=" }
-        guard let d = Data(base64Encoded: b64) else { return nil }
-        return (try? JSONSerialization.jsonObject(with: d)) as? [String: Any]
-    }
 }
 
 // MARK: - OAuth 2.0 with PKCE
@@ -716,8 +695,8 @@ public actor AuthStore: AuthProviding {
 
     /// The dynamically registered client for an issuer and resource is kept (it is public, not
     /// a secret) and reused, so signing in again does not register another client. Keyed by
-    /// the resource too, because a client registered for another resource (the MCP resource,
-    /// as an earlier build did) is not linked to the voice resource and must never be reused.
+    /// the resource too, because a client registered for another resource is not linked to the
+    /// voice resource and must never be reused.
     /// A space separates the two: neither URL can contain one. The auth service matches a
     /// loopback redirect ignoring its port (RFC 8252 §7.3).
     static func clientAccount(issuer: String, resource: String) -> String { "oauth-client:\(issuer) \(resource)" }
@@ -792,9 +771,7 @@ public actor AuthStore: AuthProviding {
 
 /// What the app runs after a sign-in, and at launch for a credential not yet verified:
 /// `GET /v1/settings` names the Milton account the credential signs in as (`account_id`).
-/// Only then does the credential become the active account, local rows that still carry the
-/// owner once derived from it move to that account, and the journal switches to it. Every
-/// voice credential may write, so nothing else is asked of the answer.
+/// Only then does the credential become the active account and the journal switch to it.
 public enum AccountVerification {
     public enum Outcome: Sendable, Equatable {
         /// Verified and active. `switched`: the journal moved from another account.
@@ -832,11 +809,8 @@ public enum AccountVerification {
         guard let accountID = settings.accountId, !accountID.isEmpty else {
             return .unconfirmed("Milton did not say which account this is.")
         }
-        let legacy = credential.credentialOwnerKey
         guard let switched = try await auth.bindAccount(accountID, generation: generation, then: { () throws -> Bool in
-            guard let journal else { return false }
-            if let legacy { try journal.reown(from: legacy, to: accountID) }
-            return try journal.activateAccount(accountID)
+            try journal?.activateAccount(accountID) ?? false
         }) else { return .superseded }
         return .active(accountID: accountID, summary: credential.summary, settings: settings, switched: switched)
     }

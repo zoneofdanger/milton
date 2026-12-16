@@ -397,38 +397,31 @@ final class AuthTests: XCTestCase {
         }
     }
 
-    /// The owner is the account Milton names, not the credential. Rows that still carry the
-    /// owner an earlier build derived from its sign-in (the token's issuer and subject) move to
-    /// that account at sign-in, and a grant revoked and replaced by a new sign-in to the same
-    /// account keeps the account's recordings uploading.
+    /// The owner is the account Milton names, not the credential: a grant revoked and replaced
+    /// by a new sign-in to the same account keeps the account's sync state, and its recordings
+    /// upload.
     func testReplacedCredentialKeepsItsAccountsRecordings() async throws {
         let tmp = FileManager.default.temporaryDirectory.appendingPathComponent("milton-voice-\(UUID().uuidString)")
         defer { try? FileManager.default.removeItem(at: tmp) }
         let j = try RecoveryJournal(directory: tmp)
-        let first = fakeJWT(["iss": "https://auth.test/api/auth", "sub": "user-fictional-1", "jti": "1"])
-        let legacy = try XCTUnwrap(Credential.oauth(liveTokens(first)).credentialOwnerKey)
-        XCTAssertEqual(legacy, "oauth:" + FileDigest.sha256Hex(Data("https://auth.test/api/auth\u{0}user-fictional-1".utf8)))
-        try j.activateAccount(legacy) // as the earlier app left its journal
-        let s = try makeSealedRecording(j, seconds: 1, accountKey: legacy)
-        try j.setLastSyncSeq(7)
         let backend = FakeVoiceBackend()
+        let account = backend.settingsAccountID
+        let s = try makeSealedRecording(j, seconds: 1, accountKey: account)
         let auth = AuthStore(keychain: InMemoryKeychainStore(), oauth: OAuthClient(config: FakeAuthServer.config, transport: FakeAuthServer()))
         let api = VoiceAPIClient(baseURL: URL(string: "https://voice.test")!, transport: backend, auth: auth)
-        try await auth.signIn(tokens: liveTokens(first))
-        let account = backend.settingsAccountID
-        guard case .active(account, _, _, false) = try await AccountVerification.verify(auth: auth, api: api, journal: j) else {
+        try await auth.signIn(tokens: liveTokens("at-first"))
+        guard case .active(account, _, _, true) = try await AccountVerification.verify(auth: auth, api: api, journal: j) else {
             return XCTFail("not active")
         }
-        XCTAssertEqual(try j.recording(s.id)?.accountKey, account, "moved to the account")
-        XCTAssertEqual(try j.activeAccountKey(), account)
-        XCTAssertEqual(try j.lastSyncSeq(), 7, "the same account keeps its sync state")
+        try j.setLastSyncSeq(7)
 
         // The grant is revoked, and the person signs in again to the same account.
-        backend.refusedBearers = [first: 401]
-        try await auth.signIn(tokens: liveTokens(fakeJWT(["iss": "https://auth.test/api/auth", "sub": "user-fictional-1", "jti": "2"])))
+        backend.refusedBearers = ["at-first": 401]
+        try await auth.signIn(tokens: liveTokens("at-second"))
         guard case .active(account, _, _, false) = try await AccountVerification.verify(auth: auth, api: api, journal: j) else {
             return XCTFail("not active")
         }
+        XCTAssertEqual(try j.lastSyncSeq(), 7, "the same account keeps its sync state")
         let manager = UploadManager(journal: j, api: api, storage: backend, pause: { _ in })
         let out = await manager.processPending(accountKey: account)
         XCTAssertEqual(out, [s.id: .finalizedAndDeleted(status: "transcribing")], "its own recording uploads")
@@ -436,8 +429,8 @@ final class AuthTests: XCTestCase {
 
     /// A credential the voice API refuses after sign-in signs out with a plain reason, and the
     /// recording waits on this Mac as it was (no backoff, not held, nothing sent): one still
-    /// refused after a refresh (revoked, or not a voice credential), and an earlier build's
-    /// grant the auth service will not refresh for the voice resource (`invalid_target`).
+    /// refused after a refresh (revoked, or not a voice credential), and a grant the auth
+    /// service will not refresh for the voice resource (`invalid_target`).
     func testRefusedCredentialSignsOutAndKeepsTheRecording() async throws {
         let tmp = FileManager.default.temporaryDirectory.appendingPathComponent("milton-voice-\(UUID().uuidString)")
         defer { try? FileManager.default.removeItem(at: tmp) }
@@ -486,7 +479,7 @@ final class AuthTests: XCTestCase {
     /// A spent grant (invalid_grant) on a pinned account still reports sign-in expiry rather
     /// than accountChanged, for both bearer() and refreshAfterUnauthorized().
     func testSpentGrantOnPinnedAccountReportsExpiryNotAccountChanged() async throws {
-        let jwt = fakeJWT(["iss": "https://auth.test/api/auth", "sub": "user-fictional-exp"])
+        let jwt = "at-spent-fictional"
         let spent = OAuthTokens(accessToken: jwt, refreshToken: "rt-spent",
                                 expiresAt: Date().addingTimeInterval(-10),
                                 scope: "offline_access milton:voice", clientID: "client-fictional-1",

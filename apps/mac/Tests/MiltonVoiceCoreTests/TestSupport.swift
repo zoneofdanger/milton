@@ -260,9 +260,3 @@ func liveTokens(_ access: String) -> OAuthTokens {
                 scope: "offline_access milton:voice", clientID: "client-fictional-1",
                 tokenEndpoint: "https://auth.test/api/auth/oauth2/token")
 }
-
-/// An unsigned compact JWS carrying `claims`, as the auth service's access tokens look.
-func fakeJWT(_ claims: [String: Any]) -> String {
-    func b64(_ d: Data) -> String { PKCE.base64url(d) }
-    return "\(b64(Data(#"{"alg":"none"}"#.utf8))).\(b64(json(claims))).sig"
-}

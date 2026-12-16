@@ -130,10 +130,11 @@ signed for distribution yet; the voice API it calls has been live since 2026-12-
   Time Machine. It holds recordings, segments, anchors, route changes, upload sessions with
   their confirmed offsets, each FLAC's size, SHA-256 and CRC32C, and per account and
   transcripts folder the sync cursor, manifest and failed items. It holds no token or key.
-  A journal an earlier version wrote is migrated in place when it opens (version 2's one
-  cursor and manifest become its active account's and folder's, and a recording an earlier
-  build tagged as made under a pasted connection key, `key:`, becomes one made while
-  signed out, since no key can sign in now); recordings are never dropped.
+- The journal has one schema, created whole in a new file and recorded there by its
+  SHA-256, so any change to the schema is a different schema. Until launch nothing is
+  migrated: a journal with another schema was written by a different build, and the app
+  says so and leaves it (and every recording folder) exactly as it is, recording nothing
+  until the person moves the folder aside.
 - On sleep (`NSWorkspace.willSleepNotification`) the inputs stop first, the capture queue
   gets at most 25 ms to drain what it holds, the converters' tails are written and the
   open segments sealed locally, with no network call. At launch and on wake, crash
@@ -222,10 +223,7 @@ signed for distribution yet; the voice API it calls has been live since 2026-12-
   signed in but not yet confirmed, with nothing uploading until a later check succeeds (an
   account confirmed before stays active). Every voice credential may write, so nothing
   else is asked of the answer. The account id is kept with the credential in its Keychain item, and a check
-  overtaken by a newer sign-in or sign-out changes nothing. Recordings an earlier version
-  tagged with an owner derived from its sign-in (`oauth:` and the SHA-256 of the token's
-  issuer and subject, which a voice token shares) move to that account when it is
-  confirmed, with their sync state and library.
+  overtaken by a newer sign-in or sign-out changes nothing.
 - Credentials live only in the Keychain, as one item, so the access and refresh tokens
   always change together. The item asks for
   `kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly`, but in the file-based login keychain
@@ -307,11 +305,9 @@ Checked only by hand or not at all, because tests cannot reach the hardware or s
   the voice resource, that the authorize page accepts the loopback redirect with
   `offline_access milton:voice` and shows the "Sign in to Milton Voice" screen, that the
   code exchange and refresh return voice tokens the voice API accepts, a later sign-in
-  reusing that client with another port, that voice access tokens are JWTs carrying `iss`
-  and `sub` (needed only to move rows an earlier build tagged), what the real services
-  answer a refused credential (the voice API's 401 or 403, and the error code the auth
-  service gives when an earlier build's MCP grant is refreshed for the voice resource,
-  assumed to be one of those listed under Sign-in), and the real Keychain;
+  reusing that client with another port, what the real services answer a refused
+  credential (the voice API's 401 or 403, and the auth service's refresh refusals, assumed
+  to be those listed under Sign-in), and the real Keychain;
 - the app against the live voice API (`voice.meetmilton.com`, the `voiceAPIBaseURL`
   default) and its real Cloud Storage session URLs: a script has uploaded through them,
   the app has not. Its account check (`account_id` in `GET /v1/settings`) and Retry on

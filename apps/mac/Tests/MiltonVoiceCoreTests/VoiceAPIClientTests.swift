@@ -115,13 +115,13 @@ final class VoiceAPIClientTests: XCTestCase {
     }
 
     /// Retry on a recording the server holds posts with no body, and each outcome the
-    /// contract names is told apart (the error code read flat or nested).
+    /// contract names is told apart.
     func testServerRetryOutcomes() async throws {
         let t = ScriptedTransport([
             (200, [:], json(["status": "transcribing"])),
             (200, [:], json(["status": "quota_paused"])),
             (409, [:], json(["error": "not_retryable", "message": "Not now."])),
-            (409, [:], json(["error": ["code": "audio_gone"]])),
+            (409, [:], json(["error": "audio_gone", "message": "Gone."])),
             (429, [:], json(["error": "retry_limit", "message": "Too many."])),
             (500, [:], json(["error": "server_unavailable", "message": "Try again shortly."])),
         ])

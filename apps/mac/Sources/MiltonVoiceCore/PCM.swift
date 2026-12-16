@@ -9,6 +9,8 @@ public enum VoiceError: Error, CustomStringConvertible, Equatable {
     /// The voice API refused the signed-in credential (revoked, or not a voice credential),
     /// and the app signed it out: the plain reason, for the person.
     case signedOut(String)
+    /// The journal at this path has a schema another build wrote: it was left untouched.
+    case journalFromAnotherBuild(String)
     public var description: String {
         switch self {
         case .audio(let s): "audio: \(s)"
@@ -19,6 +21,9 @@ public enum VoiceError: Error, CustomStringConvertible, Equatable {
         case .auth(let s): "auth: \(s)"
         case .accountChanged: "account changed"
         case .signedOut(let s): s
+        case .journalFromAnotherBuild(let path):
+            "The recording journal at \(path) was written by a different build of Milton Voice. It was left exactly as it is; "
+                + "move its folder aside to start a new one."
         }
     }
 

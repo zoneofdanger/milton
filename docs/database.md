@@ -228,7 +228,8 @@ UPDATE(last_used_at)` on `connection_keys`, unused since the voice API stopped
   stages by due time, paused audio by finalize time, and `delete_after_stt` audio not
   yet cleared); `0020` also indexes an account's open reservations by period
   (`voice_usage_reservations_open`, `settled_at IS NULL`), which the quota sums, since
-  settled rows are kept; and
+  settled rows are kept, and the segments' speaker foreign key
+  (`voice_segments_speaker`), which a speaker's delete or cascade needs; and
   `store_config.voice_enabled` (default false) is the voice purge's activation switch.
   `0019` also widened `usage_calls_tool` to
   the three transcript tools and revoked the legacy group's default grants on every
@@ -314,7 +315,8 @@ UPDATE(last_used_at)` on `connection_keys`, unused since the voice API stopped
   default stamps existing rows with the migration's time), `person_retries` and
   `resummarize_requests` (the person's own requests), a check that the three counters
   are non-negative, the reaper's `voice_recordings_due` index, the two retention
-  indexes above and the open-reservations index, and creates the one-row
+  indexes above, the open-reservations index and `voice_segments_speaker` (on
+  `voice_segments`, a SHARE lock while it builds), and creates the one-row
   `voice_reaper` table (where the orphan sweep stopped; it holds no account). Then
   owner file `020`, then the code
   ([voice](voice.md)).

@@ -1,5 +1,5 @@
 -- Voice retries, retention and scale (docs/voice.md): four voice_recordings columns, one
--- check, four partial indexes and the one-row voice_reaper table.
+-- check, five indexes and the one-row voice_reaper table.
 -- attempts and next_attempt_at are a stage's one retry schedule: the failed tries that
 -- made no progress, and when its next try is due; nothing else decides when a stage
 -- runs, and the reaper requeues a stage overdue with no live lease (voice_recordings_due
@@ -8,7 +8,10 @@
 -- person_retries and resummarize_requests count the person's own Retry and re-summarize
 -- apart from automatic tries. Two indexes serve retention's scans;
 -- voice_usage_reservations_open serves the quota's sum of an account's open reservations
--- in a period, since settled rows are kept. voice_reaper holds where the orphan sweep
+-- in a period, since settled rows are kept. voice_segments_speaker covers the columns of
+-- the voice_segments_speaker_fk foreign key (0019), which had no index, so a speaker
+-- deleted (or cascaded from its recording or account) no longer scans its recording's
+-- segments; the constraint itself is unchanged. voice_reaper holds where the orphan sweep
 -- resumes; its one row is made here.
 -- Additive: each new column has a constant or stable default (now() is evaluated once
 -- for the existing rows), so no row is rewritten, and code before this release never
@@ -16,8 +19,9 @@
 -- migrations/020-voice-retries-roles.sql, then release the code.
 -- Locks: ADD COLUMN and ADD CONSTRAINT take ACCESS EXCLUSIVE on voice_recordings alone
 -- until commit; the check scans the table once (every row passes: the counters start at
--- 0) and CREATE INDEX reads voice_recordings three times and voice_usage_reservations
--- once (SHARE lock), all small; the new table is empty but for its row. The 5 s
+-- 0) and CREATE INDEX reads voice_recordings three times, voice_segments and
+-- voice_usage_reservations once each (SHARE lock: writes to them wait until commit), all
+-- small at v0 volume; the new table is empty but for its row. The 5 s
 -- lock_timeout and 30 s statement_timeout are set inside the migration's transaction,
 -- because Neon drops the limits a client passes at connect. A lock not free in time fails
 -- this migration and its journal row together. Grants: only the legacy group's default
@@ -42,6 +46,7 @@ ALTER TABLE "voice_recordings" ADD COLUMN "resummarize_requests" integer DEFAULT
 CREATE INDEX "voice_recordings_due" ON "voice_recordings" USING btree ("next_attempt_at") WHERE "voice_recordings"."deleted_at" IS NULL AND "voice_recordings"."status" IN ('transcribing','transcript_ready','summarizing');--> statement-breakpoint
 CREATE INDEX "voice_recordings_paused" ON "voice_recordings" USING btree ("finalized_at") WHERE "voice_recordings"."deleted_at" IS NULL AND "voice_recordings"."status" = 'quota_paused';--> statement-breakpoint
 CREATE INDEX "voice_recordings_delete_after_stt" ON "voice_recordings" USING btree ("updated_at") WHERE "voice_recordings"."deleted_at" IS NULL AND "voice_recordings"."audio_tracks" IS NOT NULL AND "voice_recordings"."storage_cleared_at" IS NULL AND "voice_recordings"."audio_retention" = 'delete_after_stt';--> statement-breakpoint
+CREATE INDEX "voice_segments_speaker" ON "voice_segments" USING btree ("user_id","recording_id","speaker_id");--> statement-breakpoint
 CREATE INDEX "voice_usage_reservations_open" ON "voice_usage_reservations" USING btree ("user_id","period_key") WHERE "voice_usage_reservations"."settled_at" IS NULL;--> statement-breakpoint
 ALTER TABLE "voice_recordings" ADD CONSTRAINT "voice_recordings_retries" CHECK ("voice_recordings"."attempts" >= 0 AND "voice_recordings"."person_retries" >= 0 AND "voice_recordings"."resummarize_requests" >= 0);
 --> statement-breakpoint

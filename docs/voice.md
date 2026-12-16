@@ -52,7 +52,9 @@ client. Both services serve in production; which revisions serve is in
   - `voice_people`, `voice_speakers`, `voice_segments`: named people, each recording's
     diarized speakers (`self`, `remote` or `unknown`; deleting a person clears only the
     speaker's `person_id`) and the verbatim transcript, one row per turn, with
-    `bleed_suppressed` for mic speech the system track overlapped.
+    `bleed_suppressed` for mic speech the system track overlapped. `0020` indexes the
+    segments' speaker foreign key (`voice_segments_speaker`), which `0019` left
+    unindexed, so deleting a speaker no longer scans its recording's segments.
   - `voice_chunks`: bounded transcript and summary chunks (at most 8,000 characters)
     with speaker names, searched through a generated `simple` text-search vector.
   - `voice_summaries`: summary versions, at most one current per recording.
@@ -393,7 +395,12 @@ spend without bound.
     (any failure fails the call, the sessions kept for its retry), its `staging/`,
     `audio/` and `stt-raw/` objects deleted (16 at once, `DELETE_CONCURRENCY`, up to
     10,000 a prefix a call; the first failed delete fails the call), and only then
-    are the sessions forgotten.
+    are the sessions forgotten. Then its recordings are deleted 20 at a time
+    (`PURGE_ROW_BATCH`), each statement taking their transcripts, speakers, summaries,
+    chunks and reservations with them through the foreign keys' indexes, so the
+    erase's one cascade from `users` (20 s statement timeout) has little left on a
+    large account. After 45 s (`PURGE_ROW_BUDGET_MS`) a call with rows left answers 503
+    and is retried, keeping what it deleted.
     The erase refuses to run until this is on record.
   - post-erase, once the rows are gone: it first waits until 30 s after the pre-erase
     was recorded (`ACCOUNT_SETTLE_SECONDS`: a stage write that passed its lease check

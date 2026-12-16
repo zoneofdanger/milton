@@ -1554,6 +1554,28 @@ export function voiceWorkerStore(db: StoreDatabase) {
       });
     },
 
+    /** Deletes up to `limit` of a deleting account's recordings, and with
+     * them (by cascade) their transcripts, speakers, summaries, chunks and
+     * reservations, in one statement under the account's lock, so the
+     * erase's single cascade from users has little left. The number
+     * deleted; 0 once none is left. */
+    async deleteRecordings(userId: string, limit: number) {
+      return db.transaction(async (tx) => {
+        const user = await tx.query(
+          sql`SELECT 1 FROM users WHERE id=${userId} FOR NO KEY UPDATE`,
+        );
+        if (!user.length) return 0;
+        const deleting = await tx.query(
+          sql`SELECT 1 FROM voice_accounts WHERE user_id=${userId} AND deleting FOR UPDATE`,
+        );
+        if (!deleting.length) return 0;
+        const rows = await tx.query(
+          sql`DELETE FROM voice_recordings WHERE user_id=${userId} AND id IN (SELECT id FROM voice_recordings WHERE user_id=${userId} LIMIT ${limit}) RETURNING 1`,
+        );
+        return rows.length;
+      });
+    },
+
     /** Forgets a deleting account's upload sessions once all were ended. */
     async clearUploadSessions(userId: string) {
       await db.query(

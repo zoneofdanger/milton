@@ -1,5 +1,5 @@
 {
-  "id": "8abace22-1ad4-4e28-900f-934464f19ccf",
+  "id": "0629ab41-4dbb-4503-971a-156aa1cefd1b",
   "prevId": "ab747359-55bf-42ea-8c99-205b3a09d2a9",
   "version": "7",
   "dialect": "postgresql",
@@ -2175,7 +2175,35 @@
           "default": false
         }
       },
-      "indexes": {},
+      "indexes": {
+        "voice_segments_speaker": {
+          "name": "voice_segments_speaker",
+          "columns": [
+            {
+              "expression": "user_id",
+              "isExpression": false,
+              "asc": true,
+              "nulls": "last"
+            },
+            {
+              "expression": "recording_id",
+              "isExpression": false,
+              "asc": true,
+              "nulls": "last"
+            },
+            {
+              "expression": "speaker_id",
+              "isExpression": false,
+              "asc": true,
+              "nulls": "last"
+            }
+          ],
+          "isUnique": false,
+          "concurrently": false,
+          "method": "btree",
+          "with": {}
+        }
+      },
       "foreignKeys": {
         "voice_segments_speaker_fk": {
           "name": "voice_segments_speaker_fk",

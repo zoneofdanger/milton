@@ -14,6 +14,7 @@ import {
   createVoiceWorker,
   invalidTaskLine,
   ORPHAN_DELETE_CAP,
+  PURGE_ROW_BATCH,
   STAGE_TIMEOUT_MS,
   stageFailedLine,
   stageOverdueLine,
@@ -844,9 +845,32 @@ test("pre-erase stops publishing, ends uploads and empties storage; post-erase c
           }),
         )
       ).json()) as { remaining?: number; error?: string };
+    // A large account: more recordings than one batch deletes, each with
+    // a speaker and a transcript.
+    await f.local.db.query(
+      sql`INSERT INTO voice_recordings(id,user_id,sync_seq,capture_mode,audio_retention,status,recorded_at)
+        SELECT gen_random_uuid(),${userId},1000+g,'mic_only','keep','ready',now() FROM generate_series(1,${2 * PURGE_ROW_BATCH + 5}) g`,
+    );
+    await f.local.db.query(
+      sql`INSERT INTO voice_speakers(id,user_id,recording_id,raw_label,role)
+        SELECT gen_random_uuid(),user_id,id,'A','remote' FROM voice_recordings WHERE user_id=${userId} AND sync_seq>1000`,
+    );
+    await f.local.db.query(
+      sql`INSERT INTO voice_segments(user_id,recording_id,speaker_id,seq,start_ms,end_ms,text)
+        SELECT user_id,recording_id,id,0,0,1000,'Fictional words.' FROM voice_speakers WHERE user_id=${userId}`,
+    );
+    const rows = async () =>
+      (
+        await f.local.db.query<{ n: number }>(
+          sql`SELECT (SELECT count(*) FROM voice_recordings WHERE user_id=${userId})+(SELECT count(*) FROM voice_segments WHERE user_id=${userId}) AS n`,
+        )
+      )[0]!.n;
+    expect(Number(await rows())).toBeGreaterThan(2 * PURGE_ROW_BATCH);
     // Not yet at its step: nothing is touched.
     expect(await purge("post-erase")).toEqual({ error: "forbidden" });
     expect(await purge("pre-erase")).toEqual({ remaining: 0 });
+    // Its voice rows go in batches, so the erase's cascade has nothing left.
+    expect(Number(await rows())).toBe(0);
     // The upload not yet finalized is ended; finished ones have no session.
     expect(open.map((uri) => f.gcs.sessions.get(uri)!.aborted)).toEqual([true]);
     expect(f.gcs.objects.size).toBe(0);

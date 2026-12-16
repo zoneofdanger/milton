@@ -85,6 +85,18 @@ export const STAGE_TIMEOUT_MS = 690_000;
 export const CLEANUP_STORAGE_MS = 40_000;
 /** Post-erase sweeps of every prefix before it reports what remains. */
 export const POST_ERASE_SWEEPS = 5;
+/** Recordings a pre-erase deletes per statement, and how long it starts
+ * new ones. A recording's rows are mostly its segments and chunks: a 4-hour
+ * call is a few thousand of each, so 20 recordings are well under 100,000
+ * rows, removed through their foreign keys' indexes (voice_segments_speaker,
+ * 0020) far inside the voice login's 30 s statement timeout. After 45 s the
+ * call stops and answers 503 with rows left, so its caller (whose own
+ * deadline is PURGE_TIMEOUT_MS, 120 s, beside the storage deletes) retries
+ * it, each call keeping what it deleted. Without this the erase's one
+ * cascade from users could outrun its 20 s timeout on a large account and
+ * never finish. */
+export const PURGE_ROW_BATCH = 20;
+export const PURGE_ROW_BUDGET_MS = 45_000;
 /** Recordings one reap pass looks at, of each kind. */
 export const REAP_BATCH = 50;
 /** Objects one list page checks, pages walked, and orphans deleted in one
@@ -493,7 +505,8 @@ export function createVoiceWorker(
   /** pre-erase: the account is marked deleting, so no stage publishes and
    * no request writes; every tracked upload is ended (any failure fails the
    * call, the sessions kept for its retry); its objects are deleted; then
-   * the sessions are forgotten. post-erase (once its rows are gone): waits
+   * the sessions are forgotten and its recordings deleted in batches
+   * (PURGE_ROW_BATCH). post-erase (once its rows are gone): waits
    * until no stage write that passed its lease check before the account was
    * marked deleting can still land (ACCOUNT_SETTLE_SECONDS after the
    * pre-erase is on record; nothing once that has passed), then sweeps
@@ -521,7 +534,17 @@ export function createVoiceWorker(
         remaining += (await deps.gcs.deletePrefix(prefix)).remaining;
       if (remaining === 0) break;
     }
-    if (phase === "pre-erase") await store.clearUploadSessions(userId);
+    if (phase === "pre-erase") {
+      await store.clearUploadSessions(userId);
+      const started = Date.now();
+      // A batch short of full was the last.
+      while (
+        (await store.deleteRecordings(userId, PURGE_ROW_BATCH)) ===
+        PURGE_ROW_BATCH
+      )
+        if (Date.now() - started >= PURGE_ROW_BUDGET_MS)
+          return reply({ error: "purge_unfinished" }, 503);
+    }
     return reply({ remaining });
   }
 

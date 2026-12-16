@@ -847,6 +847,10 @@ export const voiceSegments = pgTable(
   },
   (t) => [
     unique("voice_segments_seq").on(t.userId, t.recordingId, t.seq),
+    // The speaker foreign key's own columns (0020): a speaker deleted, or
+    // cascaded from its recording or account, finds its segments here
+    // instead of scanning the recording's.
+    index("voice_segments_speaker").on(t.userId, t.recordingId, t.speakerId),
     foreignKey({
       name: "voice_segments_speaker_fk",
       columns: [t.userId, t.recordingId, t.speakerId],

@@ -592,10 +592,15 @@ export function createVoiceApi(config: VoiceApiConfig, deps: VoiceApiDeps) {
     }),
   );
 
+  /** Settings with who is asking: the account (the Mac app's owner of its
+   * local recordings, whichever credential signed in) and whether this
+   * credential may change recordings. */
+  const settingsReply = (access: Access, settings: object) =>
+    reply({ account_id: access.userId, can_write: access.write, ...settings });
   app.get(
     "/v1/settings",
     route("read", async (_c, access) =>
-      reply(await storeFor(access).settings()),
+      settingsReply(access, await storeFor(access).settings()),
     ),
   );
   app.patch(
@@ -611,7 +616,10 @@ export function createVoiceApi(config: VoiceApiConfig, deps: VoiceApiDeps) {
           "Transcription with that provider is not available yet.",
           422,
         );
-      return reply(await storeFor(access).updateSettings(change));
+      return settingsReply(
+        access,
+        await storeFor(access).updateSettings(change),
+      );
     }),
   );
 

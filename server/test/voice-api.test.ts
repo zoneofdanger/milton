@@ -571,6 +571,15 @@ test("a read key reads but cannot write, and one account never sees another's re
       scope: "read_write",
       expiry: null,
     });
+    // Settings say whose account it is and whether this credential writes.
+    for (const [key, write] of [
+      [reader.key, false],
+      [writer.key, true],
+    ] as const)
+      expect((await f.call(key, "GET", "/v1/settings")).body).toMatchObject({
+        account_id: a.userId,
+        can_write: write,
+      });
     const readSync = await f.call(reader.key, "GET", "/v1/sync");
     expect(readSync.status).toBe(200);
     expect(readSync.body.items.map((i: any) => i.id)).toEqual([id]);

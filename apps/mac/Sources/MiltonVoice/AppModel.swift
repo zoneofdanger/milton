@@ -368,6 +368,8 @@ final class AppModel {
             do {
                 try await auth.signInWithBrowser { url in Task { @MainActor in NSWorkspace.shared.open(url) } }
                 await completeSignIn()
+            } catch is CancellationError {
+                // A newer sign-in took its place.
             } catch { lastError = Self.describe(error) }
         }
     }

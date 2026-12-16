@@ -188,6 +188,9 @@ signed for distribution yet; the voice API it calls has been live since 2026-12-
   no new client; it is forgotten when a sign-in with it fails. Or a pasted connection key
   in Milton's exact format (`mk_`, a 22-character id, `_`, a 43-character secret), which
   must be Read and write.
+- One browser sign-in runs at a time: starting another, pasting a key or signing out
+  closes the older one's listener, and an older one whose code arrives anyway keeps none
+  of its tokens, so an abandoned browser tab never replaces the account signed in since.
 - A credential becomes the active account only once `GET /v1/settings` names its
   `account_id`, checked after every sign-in and on every upload pass: a 401 or 403, or
   `can_write: false` (a read-only key or token, which could read settings but never

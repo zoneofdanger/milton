@@ -375,6 +375,11 @@ public final class LoopbackRedirectServer: @unchecked Sendable {
                     guard !once.done else { return }
                     once.done = true
                     c.resume(throwing: e)
+                case .cancelled:
+                    // Cancelled (by a newer sign-in) before it was ready.
+                    guard !once.done else { return }
+                    once.done = true
+                    c.resume(throwing: CancellationError())
                 default: break
                 }
             }
@@ -482,6 +487,10 @@ public actor AuthStore: AuthProviding {
     /// The verified account of `current`; nil until `bindAccount`.
     private var accountID: String?
     private var refreshTask: Task<OAuthTokens, Error>?
+    /// The browser sign-in waiting for its redirect, and how many have been started: a newer
+    /// one, or any other sign-in or sign-out, cancels the older one's listener.
+    private var browserListener: LoopbackRedirectServer?
+    private var browserAttempts: UInt64 = 0
     public private(set) var authGeneration: UInt64 = 0
     public private(set) var refreshCount = 0
     /// Set when a refreshed credential could not be saved: it is kept in memory and saved again
@@ -553,6 +562,8 @@ public actor AuthStore: AuthProviding {
     private func newGeneration() {
         authGeneration &+= 1
         accountID = nil
+        browserListener?.cancel()
+        browserListener = nil
         refreshTask?.cancel()
         refreshTask = nil
     }
@@ -698,10 +709,20 @@ public actor AuthStore: AuthProviding {
 
     /// The whole browser sign-in: loopback listener, discovery, dynamic registration (once per
     /// issuer), the authorize page in the browser (`open`), the code exchange, then the
-    /// Keychain.
+    /// Keychain. A newer browser sign-in cancels this one's listener; and if any sign-in,
+    /// sign-out or newer browser sign-in happened while this one waited, its tokens are not
+    /// kept (it throws `CancellationError`), so an old authorization never replaces a newer
+    /// session.
     public func signInWithBrowser(open: @Sendable (URL) -> Void) async throws {
         let pkce = PKCE.generate()
         let server = try LoopbackRedirectServer(expectedState: pkce.state)
+        browserListener?.cancel()
+        browserAttempts &+= 1
+        let attempt = browserAttempts
+        browserListener = server
+        let generation = authGeneration
+        func superseded() -> Bool { attempt != browserAttempts || generation != authGeneration }
+        defer { if browserListener === server { browserListener = nil } }
         try await server.start()
         let cached = cachedClientID()
         do {
@@ -716,10 +737,16 @@ public actor AuthStore: AuthProviding {
             }
             open(url)
             let cb = try await server.waitForCallback()
+            if superseded() { throw CancellationError() }
             guard cb.state == pkce.state else { throw VoiceError.auth("sign-in state did not match") }
             guard let code = cb.code else { throw VoiceError.auth(cb.error == "access_denied" ? "Sign-in was denied." : "Sign-in did not finish.") }
             let tokens = try await oauth.exchange(code: code, pkce: pkce, redirectURI: server.redirectURI, clientID: clientID, metadata: metadata, now: now())
+            // Checked with nothing else on this actor until the tokens are kept.
+            if superseded() { throw CancellationError() }
             try signIn(tokens: tokens)
+        } catch is CancellationError {
+            server.cancel()
+            throw CancellationError()
         } catch {
             server.cancel()
             // A kept client the service no longer knows would fail every sign-in: forget it,

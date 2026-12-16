@@ -210,6 +210,43 @@ final class AuthTests: XCTestCase {
         XCTAssertEqual(server.registrations, 1, "the registered client is reused")
     }
 
+    /// An older browser sign-in never replaces a newer session: starting another cancels its
+    /// listener, and one whose authorization completes after a key sign-in keeps nothing.
+    func testOverlappingBrowserSignInsKeepOnlyTheNewest() async throws {
+        let server = FakeAuthServer()
+        server.delayNanos = 400_000_000
+        let keychain = InMemoryKeychainStore()
+        let store = AuthStore(keychain: keychain, oauth: OAuthClient(config: FakeAuthServer.config, transport: server))
+        final class Redirected: @unchecked Sendable { let done = DispatchSemaphore(value: 0) }
+        let redirected = Redirected()
+        let finish: @Sendable (URL) -> Void = { url in
+            let q = Dictionary(uniqueKeysWithValues: URLComponents(url: url, resolvingAgainstBaseURL: false)!.queryItems!.map { ($0.name, $0.value!) })
+            var redirect = URLComponents(string: q["redirect_uri"]!)!
+            redirect.queryItems = [URLQueryItem(name: "code", value: "code-fictional"), URLQueryItem(name: "state", value: q["state"])]
+            let target = redirect.url!
+            Task.detached {
+                _ = try? await URLSession(configuration: .ephemeral).data(from: target)
+                redirected.done.signal()
+            }
+        }
+        // The person leaves the first browser tab unfinished and starts again.
+        let abandoned = Task { try await store.signInWithBrowser(open: { _ in }) }
+        try await Task.sleep(nanoseconds: 200_000_000)
+        try await store.signInWithBrowser(open: finish)
+        do { try await abandoned.value; XCTFail("the older sign-in finished") } catch is CancellationError {}
+        guard case .oauth(let t) = try stored(keychain) else { return XCTFail("not signed in") }
+        XCTAssertEqual(t.accessToken, "at-2")
+
+        // A browser authorization that completes after the person pasted a key keeps nothing.
+        let late = Task { try await store.signInWithBrowser(open: finish) }
+        XCTAssertEqual(redirected.done.wait(timeout: .now() + 5), .success) // the first sign-in's redirect
+        XCTAssertEqual(redirected.done.wait(timeout: .now() + 5), .success) // this one's: its exchange is under way
+        try await store.signIn(connectionKey: fictionalConnectionKey)
+        do { try await late.value; XCTFail("the late sign-in was kept") } catch is CancellationError {}
+        XCTAssertEqual(try stored(keychain), .connectionKey(fictionalConnectionKey))
+        XCTAssertEqual(server.tokenCalls, 2, "the late code was exchanged, and its tokens dropped")
+    }
+
     /// Discovery must name the configured issuer, and every endpoint must be HTTPS on the
     /// issuer's origin, so a tampered document cannot redirect the code or tokens.
     func testDiscoveryRejectsAnotherIssuerOrAnEndpointOffItsOrigin() async throws {

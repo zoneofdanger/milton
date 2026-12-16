@@ -155,6 +155,41 @@ seeded stays and is harmless. AI clients registered while the new auth served ho
 `milton:voice` in their stored scope, so under the old auth an authorize of theirs that
 names no scope may be refused (not observed).
 
+### Narrowing what Gemini can read
+
+A one-time step, no image involved, for the lead with Peter's go: the Vertex AI
+Service Agent's `roles/storage.objectViewer` on bucket `milton-voice-app` is
+bucket-wide, and it needs only the FLAC the worker sends
+([cloud](cloud.md#voice-services), which gives the condition and why). The bucket uses
+uniform access, which conditional bindings need.
+
+1. Write the condition to a file outside the repository, `gemini-reads.yaml`:
+
+   ```yaml
+   title: gemini-reads-sent-audio
+   description: Only the FLAC the voice worker hands Gemini (audio/ tracks, stt-raw/ windows)
+   expression: >-
+     resource.type == "storage.googleapis.com/Object" &&
+     (resource.name.startsWith("projects/_/buckets/milton-voice-app/objects/audio/") ||
+     (resource.name.startsWith("projects/_/buckets/milton-voice-app/objects/stt-raw/") &&
+     resource.name.endsWith(".flac")))
+   ```
+
+2. Add the conditional binding, then remove the unconditional one, so Gemini never
+   loses access in between:
+
+   ```sh
+   gcloud storage buckets add-iam-policy-binding gs://milton-voice-app      --member=serviceAccount:service-419545871671@gcp-sa-aiplatform.iam.gserviceaccount.com      --role=roles/storage.objectViewer --condition-from-file=gemini-reads.yaml
+   gcloud storage buckets remove-iam-policy-binding gs://milton-voice-app      --member=serviceAccount:service-419545871671@gcp-sa-aiplatform.iam.gserviceaccount.com      --role=roles/storage.objectViewer --condition=None
+   ```
+
+3. Check `gcloud storage buckets get-iam-policy gs://milton-voice-app --format=json`
+   shows the agent only under the condition. A transcription is the real check (one
+   whole track and one window, as the test account's synthetic recording makes); it
+   is a paid call, so it needs Peter's go like any other. A refused read fails that
+   window as a 4xx from Gemini (`voice_stage_failed`); to undo, add the unconditional
+   binding back.
+
 **Never apply `app.service.json` or `mcp.service.json` with `services replace`.** They are
 not kept current: they still pin the pre-cutover release (app `milton-app-edit-00223ec` and
 MCP `milton-mcp-edit-00223ec`, image index `sha256:2682542b…`, env 3, key 1), so replacing

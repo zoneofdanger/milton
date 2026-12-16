@@ -333,6 +333,27 @@ Live since 2026-12-16 ([voice](../voice.md); what serves now is in
   `roles/storage.objectAdmin` on it, and the Vertex AI Service Agent
   (`service-419545871671@gcp-sa-aiplatform.iam.gserviceaccount.com`)
   `roles/storage.objectViewer`, so Gemini can read a track sent as its `gs://` object.
+  That grant is bucket-wide today, so the agent could also read `staging/` uploads and
+  the window transcripts kept under `stt-raw/` (JSON). The worker hands Gemini only
+  FLAC: a whole track as `audio/<account>/<recording>/<track>.flac` (`audioObject` in
+  `server/src/voice/gcs.ts`) or a window as
+  `stt-raw/<account>/<recording>/<track>-<n>[.<half>].flac` (`sttRawObject`); every
+  kept transcript under the same `stt-raw/` prefix ends in `.json`
+  (`sttResultObject`). So the binding is due to carry this IAM condition (title
+  `gemini-reads-sent-audio`), applied as a release step
+  ([releases](releases.md#narrowing-what-gemini-can-read)):
+
+  ```text
+  resource.type == "storage.googleapis.com/Object" &&
+  (resource.name.startsWith("projects/_/buckets/milton-voice-app/objects/audio/") ||
+   (resource.name.startsWith("projects/_/buckets/milton-voice-app/objects/stt-raw/") &&
+    resource.name.endsWith(".flac")))
+  ```
+
+  A prefix alone cannot leave the kept transcripts out, as windows and transcripts
+  share `stt-raw/<account>/<recording>/`; the `.flac` suffix does. Until the lead
+  applies it, the bucket-wide grant stands.
+
 - **Queue `milton-voice`** (Cloud Tasks, `us-east4`): at most 2 dispatches at once, 5
   attempts, 30 s to 300 s backoff. Both voice service accounts may enqueue
   (`roles/cloudtasks.enqueuer` on the queue) and act as `milton-voice-tasks@`

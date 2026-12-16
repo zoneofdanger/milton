@@ -97,6 +97,24 @@ const errorCode = (error: unknown) =>
     ? error.code
     : "stage_error";
 
+/** The line the worker prints when a stage ends failed for good, through an
+ * error, its tries used or the reaper; never on a retry, a discard or a
+ * silent call (no_speech). Fixed codes only, the one the store records: no
+ * account, recording, text or provider message. The log metric
+ * milton-voice-stage-failed counts it (docs/deploy/alerts.md). */
+export const stageFailedLine = (
+  stage: "transcribe" | "summarize",
+  reason: string,
+) =>
+  JSON.stringify({
+    severity: "ERROR",
+    message: "voice_stage_failed",
+    stage,
+    reason,
+  });
+const logStageFailed = (stage: "transcribe" | "summarize", reason: string) =>
+  console.log(stageFailedLine(stage, reason));
+
 /** Constant-time equality of a presented secret with the expected one. */
 const matches = (presented: string | null, expected: Buffer) => {
   const received = Buffer.from(presented ?? "");
@@ -192,12 +210,17 @@ export function createVoiceWorker(
         !(error instanceof FlacError)
       )
         logUnexpected("voice_transcribe", error);
-      await store.release(
-        lease,
-        "transcribe",
-        again ? "retry" : "failed",
-        errorCode(error),
-      );
+      const code = errorCode(error);
+      if (
+        (await store.release(
+          lease,
+          "transcribe",
+          again ? "retry" : "failed",
+          code,
+        )) &&
+        !again
+      )
+        logStageFailed("transcribe", code);
       return again
         ? reply({ status: "retry" }, 503)
         : reply({ status: "failed" });
@@ -241,6 +264,7 @@ export function createVoiceWorker(
       })),
       signal: AbortSignal.timeout(STAGE_TIMEOUT_MS),
     };
+    // A silent call: a normal outcome, so no stage-failed line.
     if (!content.segments.some((s) => !s.bleed_suppressed)) {
       await store.release(lease, "summarize", "failed", "no_speech");
       return reply({ status: "summary_failed" });
@@ -250,12 +274,17 @@ export function createVoiceWorker(
       summary = await deps.summarizer.summarize(input);
     } catch (error) {
       const again = retryable(error) && lease.attempts < MAX_SUMMARIZE_ATTEMPTS;
-      await store.release(
-        lease,
-        "summarize",
-        again ? "retry" : "failed",
-        errorCode(error),
-      );
+      const code = errorCode(error);
+      if (
+        (await store.release(
+          lease,
+          "summarize",
+          again ? "retry" : "failed",
+          code,
+        )) &&
+        !again
+      )
+        logStageFailed("summarize", code);
       return again
         ? reply({ status: "retry" }, 503)
         : reply({ status: "summary_failed" });
@@ -309,60 +338,71 @@ export function createVoiceWorker(
    *   30d past finalize);
    * - deletes audio/ objects no live recording owns.
    * Audio paused over quota is never deleted here: it waits for the
-   * person's next period, or their delete. */
+   * person's next period, or their delete. If any step or item threw, the
+   * pass still finishes but answers 503 with its counts, so a reap that
+   * keeps failing stops the passes milton-voice-reap-passes counts and
+   * pages (docs/deploy/alerts.md). */
   async function reap() {
+    let failed = false;
+    /** Runs one step or item; a throw is logged and marks the pass failed. */
+    const attempt = async (where: string, run: () => Promise<void>) => {
+      try {
+        await run();
+      } catch (error) {
+        failed = true;
+        logUnexpected(where, error);
+      }
+    };
     let requeued = 0;
-    for (const row of await store.stalled(REAP_BATCH)) {
-      try {
-        const next = await store.reap(row);
-        if (!next) continue;
-        await deps.tasks.enqueue(next.stage, next.task);
-        requeued++;
-      } catch (error) {
-        logUnexpected("voice_reap", error);
-      }
-    }
+    await attempt("voice_reap", async () => {
+      for (const row of await store.stalled(REAP_BATCH))
+        await attempt("voice_reap", async () => {
+          const next = await store.reap(row);
+          if (!next) return;
+          if (next.failed) return logStageFailed(next.failed, next.reason);
+          await deps.tasks.enqueue(next.stage, next.task);
+          requeued++;
+        });
+    });
     let abandoned = 0;
-    for (const row of await store.staleUploads(REAP_BATCH)) {
-      try {
-        if (await store.abandonUpload(row)) abandoned++;
-      } catch (error) {
-        logUnexpected("voice_reap_abandon", error);
-      }
-    }
+    await attempt("voice_reap_abandon", async () => {
+      for (const row of await store.staleUploads(REAP_BATCH))
+        await attempt("voice_reap_abandon", async () => {
+          if (await store.abandonUpload(row)) abandoned++;
+        });
+    });
     let cleared = 0;
-    for (const row of await store.pendingClears(REAP_BATCH)) {
-      try {
-        if (
-          await clearRecordingStorage(
-            deps.gcs,
-            row.user_id,
-            row.id,
-            row.sessions,
-          )
-        ) {
-          await store.markStorageCleared(row.user_id, row.id);
-          cleared++;
-        }
-      } catch (error) {
-        logUnexpected("voice_reap_clear", error);
-      }
-    }
+    await attempt("voice_reap_clear", async () => {
+      for (const row of await store.pendingClears(REAP_BATCH))
+        await attempt("voice_reap_clear", async () => {
+          if (
+            await clearRecordingStorage(
+              deps.gcs,
+              row.user_id,
+              row.id,
+              row.sessions,
+            )
+          ) {
+            await store.markStorageCleared(row.user_id, row.id);
+            cleared++;
+          }
+        });
+    });
     let retained = 0;
-    for (const row of await store.retentionDue(REAP_BATCH)) {
-      try {
-        if (await dropAudio(row.user_id, row.id)) retained++;
-      } catch (error) {
-        logUnexpected("voice_reap_retention", error);
-      }
-    }
+    await attempt("voice_reap_retention", async () => {
+      for (const row of await store.retentionDue(REAP_BATCH))
+        await attempt("voice_reap_retention", async () => {
+          if (await dropAudio(row.user_id, row.id)) retained++;
+        });
+    });
     let orphans = 0;
-    try {
+    await attempt("voice_reap_orphans", async () => {
       orphans = await sweepOrphans();
-    } catch (error) {
-      logUnexpected("voice_reap_orphans", error);
-    }
-    return reply({ requeued, abandoned, cleared, retained, orphans });
+    });
+    return reply(
+      { requeued, abandoned, cleared, retained, orphans },
+      failed ? 503 : 200,
+    );
   }
 
   /** Walks audio/{account}/{recording}/ pages (up to ORPHAN_MAX_PAGES pages,
@@ -441,7 +481,10 @@ export function createVoiceWorker(
     // A malformed task never parses on a retry either: 200 ends it.
     if (!task) return reply({ status: "invalid" });
     const acquired = await store.acquire(stage, task);
-    if ("skip" in acquired) return reply({ status: acquired.skip });
+    if ("skip" in acquired) {
+      if (acquired.failed) logStageFailed(stage, acquired.failed);
+      return reply({ status: acquired.skip });
+    }
     return stage === "transcribe"
       ? transcribe(acquired.lease)
       : summarize(acquired.lease);

@@ -75,6 +75,15 @@ const MINIMUMS: [RegExp, { duration: number; window: number }][] = [
   [/^milton-finish: ≥ 1 stalled operation/, { duration: 0, window: 3600 }],
   [/^milton-finish: ≥ 2 failed/, { duration: 0, window: 2700 }],
   [/^milton-finish: no execution for 45 min/, { duration: 2700, window: 0 }],
+  [/^milton-voice queue: never empty for 1 h/, { duration: 3600, window: 300 }],
+  [
+    /^milton-voice-worker: no reap pass for 30 min/,
+    { duration: 1800, window: 300 },
+  ],
+  [
+    /^milton-voice-worker: ≥ 1 failed stage in 1 h/,
+    { duration: 0, window: 3600 },
+  ],
 ];
 
 test("page policies email only the ops channel, once per incident, and auto-close", () => {
@@ -89,6 +98,8 @@ test("page policies email only the ops channel, once per incident, and auto-clos
     "milton-jobs",
     "milton-mcp",
     "milton-uptime",
+    "milton-voice",
+    "milton-voice-worker",
   ]);
   for (const p of page) {
     expect(p.notificationChannels).toEqual([EMAIL_CHANNEL]);
@@ -342,5 +353,120 @@ test("the finish job's stalled line pages through its log metric, and its failed
   )!.conditionThreshold as unknown as { filter: string };
   expect(jobs.filter).toContain(
     'resource.labels.job_name = one_of("milton-auth-mail", "milton-auth-maint", "milton-finish")',
+  );
+});
+
+test("the voice services share the error, startup and gate signals, and the worker pages on a failed stage, a stuck queue or a missed reap", async () => {
+  const { stageFailedLine } = await import("../src/voice/worker.ts");
+  const defs = loadDefinitions();
+  const metric = (name: string) =>
+    defs.find((d) => d.kind === "metric" && d.key === name)!.body as {
+      filter: string;
+    };
+  const voice = '"milton-voice", "milton-voice-worker"';
+  for (const name of ["milton-errors", "milton-startup-failures"])
+    expect(metric(name).filter).toContain(
+      '"milton-admit" OR "milton-voice" OR "milton-voice-worker")',
+    );
+  const gate = policies.find((p) => p.displayName === "milton-release-gate")!;
+  const gated = gate.conditions
+    .filter((c) =>
+      (c.conditionThreshold as unknown as { filter: string }).filter.includes(
+        voice,
+      ),
+    )
+    .map((c) => c.displayName);
+  expect(gated).toEqual([
+    "gate: any 5xx in 5 min",
+    "gate: any ERROR log entry in 5 min",
+    "gate: any startup failure in 5 min",
+    "gate: ≥ 10 429s in 5 min",
+  ]);
+  const start = policies.find(
+    (p) => p.displayName === "milton-instance-start",
+  )!;
+  expect(
+    (start.conditions[0]!.conditionThreshold as unknown as { filter: string })
+      .filter,
+  ).toContain(voice);
+  // The line the worker prints is what the metric reads, as jsonPayload.
+  const line = JSON.parse(stageFailedLine("summarize", "blocked")) as Record<
+    string,
+    string
+  >;
+  expect(line).toEqual({
+    severity: "ERROR",
+    message: "voice_stage_failed",
+    stage: "summarize",
+    reason: "blocked",
+  });
+  expect(metric("milton-voice-stage-failed").filter).toBe(
+    'resource.type="cloud_run_revision" AND resource.labels.service_name="milton-voice-worker"' +
+      ` AND jsonPayload.message="${line.message}"`,
+  );
+  expect(metric("milton-voice-reap-passes").filter).toContain(
+    'httpRequest.requestUrl:"/internal/voice/reap" AND httpRequest.status=200',
+  );
+  const worker = policies.find((p) => p.displayName === "milton-voice-worker")!;
+  type Spec = {
+    filter: string;
+    comparison?: string;
+    thresholdValue?: number;
+    duration: string;
+    evaluationMissingData?: string;
+    aggregations: { perSeriesAligner: string; alignmentPeriod: string }[];
+  };
+  const spec = (name: string) => {
+    const c = worker.conditions.find((x) => x.displayName === name)!;
+    return (c.conditionThreshold ?? c.conditionAbsent) as unknown as Spec;
+  };
+  // Never empty for an hour: every 5-minute window's minimum depth is at
+  // least 1 for 60 minutes, so one sample after a gap cannot page.
+  const queue = spec("milton-voice queue: never empty for 1 h");
+  expect(queue.filter).toContain('resource.labels.queue_id = "milton-voice"');
+  expect([
+    queue.aggregations[0]!.perSeriesAligner,
+    queue.aggregations[0]!.alignmentPeriod,
+    queue.comparison,
+    queue.thresholdValue,
+    queue.duration,
+    queue.evaluationMissingData,
+  ]).toEqual([
+    "ALIGN_MIN",
+    "300s",
+    "COMPARISON_GT",
+    0,
+    "3600s",
+    "EVALUATION_MISSING_DATA_INACTIVE",
+  ]);
+  const failed = spec("milton-voice-worker: ≥ 1 failed stage in 1 h");
+  expect(failed.filter).toContain("user/milton-voice-stage-failed");
+  expect([failed.comparison, failed.thresholdValue]).toEqual([
+    "COMPARISON_GT",
+    0,
+  ]);
+  // Fewer than 1 pass in every 5-minute window for 30 minutes, an empty
+  // window counting as none, whether or not the log metric writes zeros.
+  const reap = spec("milton-voice-worker: no reap pass for 30 min");
+  expect(reap.filter).toContain("user/milton-voice-reap-passes");
+  expect([
+    reap.aggregations[0]!.perSeriesAligner,
+    reap.aggregations[0]!.alignmentPeriod,
+    reap.comparison,
+    reap.thresholdValue,
+    reap.duration,
+    reap.evaluationMissingData,
+  ]).toEqual([
+    "ALIGN_DELTA",
+    "300s",
+    "COMPARISON_LT",
+    1,
+    "1800s",
+    "EVALUATION_MISSING_DATA_ACTIVE",
+  ]);
+  // The API is capped at 3 instances, so it has no instance condition.
+  const api = policies.find((p) => p.displayName === "milton-voice")!;
+  expect(api.conditions.some((c) => / instances: /.test(c.displayName))).toBe(
+    false,
   );
 });

@@ -354,8 +354,11 @@ Live since 2026-12-16 ([voice](../voice.md); what serves now is in
   any account may hold voice storage: it keeps deletion failing closed if a later app or
   admission revision loses its purge settings ([voice](../voice.md#deletion)). Set the
   purge settings before the switch on any new environment, in that order.
-- **Not there yet:** alert policies and uptime checks for the two services
-  ([alerts](alerts.md)).
+- **Alerts:** page policies `milton-voice` and `milton-voice-worker`, uptime check
+  `milton-voice-health` and the voice services in the shared metrics and release gate are
+  defined in the repo but not yet applied; applying them needs Peter's go and a review
+  ([alerts](alerts.md)). The worker's `voice_stage_failed` line is not released until the
+  worker is next released.
 
 ## Secrets
 

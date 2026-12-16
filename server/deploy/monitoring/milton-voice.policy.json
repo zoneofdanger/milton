@@ -1,0 +1,81 @@
+{
+  "displayName": "milton-voice",
+  "documentation": {
+    "content": "**milton-voice is failing users.** The voice API at `voice.meetmilton.com` (docs/voice.md): the Mac app's recording creates, finalizes, sync, renames and deletes. One email per incident; it closes 30 minutes after the condition clears. The condition name says which signal fired.\n\nCheck first:\n1. Did a release just move traffic? `gcloud run services describe milton-voice --project=milton-510506 --region=us-east4 --format='yaml(status.traffic)'`. If so, roll back per docs/deploy/releases.md, \"Rollback\".\n2. Errors: `gcloud logging read 'resource.type=\"cloud_run_revision\" AND resource.labels.service_name=\"milton-voice\" AND severity>=ERROR' --project=milton-510506 --freshness=1h --limit=50`\n3. If errors mention the database: Neon status and endpoint `ep-quiet-sound-am9hyagh`. If they mention storage or tasks: bucket `milton-voice-app` and queue `milton-voice` (us-east4).\n\nThresholds, copied from milton-mcp and not backtested: the service went live on 2026-12-16, hours before they were written.\n- 5xx: 10 or more in a rolling 15 minutes, held 5 minutes. Reason: as for app and MCP (7-day worst 6 and 0 to 2026-11-08); at this traffic ten is a sustained failure, not one bad request.\n- Latency: p95 over a rolling 5 minutes above 5 s, held 30 minutes; no data, no alert. Reason: as for MCP. Audio goes straight to Cloud Storage, so every API request is short. The service keeps no warm instance, so a request after idle waits for a start: that can lift one 5-minute window, never half an hour of them.\n- ERROR log entries (metric `milton-errors`): 10 or more in a rolling 15 minutes, held 5 minutes. Reason: as for MCP. Cloud Run logs each 5xx at ERROR, so a 5xx burst counts here too.\n- No instance condition: the service is capped at 3 instances, so the siblings' \"more than 8 for 15 minutes\" could never fire.\n",
+    "mimeType": "text/markdown"
+  },
+  "userLabels": {
+    "tier": "page",
+    "service": "milton-voice"
+  },
+  "conditions": [
+    {
+      "displayName": "milton-voice 5xx: ≥ 10 in 15 min, held 5 min",
+      "conditionThreshold": {
+        "filter": "metric.type = \"run.googleapis.com/request_count\" AND resource.type = \"cloud_run_revision\" AND resource.labels.service_name = \"milton-voice\" AND metric.labels.response_code_class = \"5xx\"",
+        "aggregations": [
+          {
+            "alignmentPeriod": "900s",
+            "perSeriesAligner": "ALIGN_DELTA",
+            "crossSeriesReducer": "REDUCE_SUM",
+            "groupByFields": ["resource.label.service_name"]
+          }
+        ],
+        "comparison": "COMPARISON_GT",
+        "thresholdValue": 9,
+        "duration": "300s",
+        "trigger": {
+          "count": 1
+        }
+      }
+    },
+    {
+      "displayName": "milton-voice latency: p95 over 5 min > 5 s, held 30 min",
+      "conditionThreshold": {
+        "filter": "metric.type = \"run.googleapis.com/request_latencies\" AND resource.type = \"cloud_run_revision\" AND resource.labels.service_name = \"milton-voice\"",
+        "aggregations": [
+          {
+            "alignmentPeriod": "300s",
+            "perSeriesAligner": "ALIGN_DELTA",
+            "crossSeriesReducer": "REDUCE_PERCENTILE_95",
+            "groupByFields": ["resource.label.service_name"]
+          }
+        ],
+        "comparison": "COMPARISON_GT",
+        "thresholdValue": 5000,
+        "duration": "1800s",
+        "trigger": {
+          "count": 1
+        },
+        "evaluationMissingData": "EVALUATION_MISSING_DATA_INACTIVE"
+      }
+    },
+    {
+      "displayName": "milton-voice ERROR logs: ≥ 10 in 15 min, held 5 min",
+      "conditionThreshold": {
+        "filter": "metric.type = \"logging.googleapis.com/user/milton-errors\" AND resource.type = \"cloud_run_revision\" AND resource.labels.service_name = \"milton-voice\"",
+        "aggregations": [
+          {
+            "alignmentPeriod": "900s",
+            "perSeriesAligner": "ALIGN_DELTA",
+            "crossSeriesReducer": "REDUCE_SUM",
+            "groupByFields": ["resource.label.service_name"]
+          }
+        ],
+        "comparison": "COMPARISON_GT",
+        "thresholdValue": 9,
+        "duration": "300s",
+        "trigger": {
+          "count": 1
+        }
+      }
+    }
+  ],
+  "combiner": "OR",
+  "enabled": true,
+  "notificationChannels": ["milton-ops-email"],
+  "alertStrategy": {
+    "autoClose": "1800s",
+    "notificationPrompts": ["OPENED"]
+  }
+}

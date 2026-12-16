@@ -397,5 +397,9 @@ true; MCP unchanged on `milton-mcp-voice-143303d`, auth on `milton-auth-pg19-202
   alternating turns with punctuation kept. Its 300 ms and 2 s thresholds are chosen,
   not measured: cross-talk, a long monologue and a single-track recording have not
   been seen in production.
-- Alerts for the voice services: no policy, uptime check or release-gate filter names
-  `milton-voice` or `milton-voice-worker` yet ([alerts](alerts.md)).
+- Alerts for the voice services: defined in the repo (page policies `milton-voice` and
+  `milton-voice-worker`, uptime check `milton-voice-health`, the shared metrics and the
+  release gate), not yet applied; applying them needs Peter's go and a review
+  ([alerts](alerts.md)). Until then no live policy, uptime check or release-gate filter
+  names either service. The worker's `voice_stage_failed` line is not released until the
+  worker is next released.

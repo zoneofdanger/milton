@@ -1,0 +1,10 @@
+{
+  "name": "milton-voice-stage-failed",
+  "description": "milton-voice-worker stages that ended failed for good (a transcript never made, or a summary never written): one JSON line each, {\"severity\":\"ERROR\",\"message\":\"voice_stage_failed\",\"stage\":\"transcribe\"|\"summarize\",\"reason\":<code>} (server/src/voice/worker.ts). A silent call (no_speech) prints no line. Read by milton-voice-worker.",
+  "filter": "resource.type=\"cloud_run_revision\" AND resource.labels.service_name=\"milton-voice-worker\" AND jsonPayload.message=\"voice_stage_failed\"",
+  "metricDescriptor": {
+    "metricKind": "DELTA",
+    "valueType": "INT64",
+    "unit": "1"
+  }
+}

@@ -37,11 +37,12 @@ conditions, and none remain) and close 30 minutes after the condition clears. **
 low for ratios (one 5xx in five requests is 20%), so conditions count over a window.
 Baselines and backtests: 7 days to 2026-11-08 06:30Z, Monitoring and Logging APIs; no page
 condition would have fired except the two no-execution ones, during the real incident noted
-below.
+below. The voice conditions (2026-12-16) are copied from sibling services or chosen, and not
+backtested: both voice services went live hours before they were written.
 
 | Policy (tier)                                    | Condition                                                                                                                                            | Reason                                                                                                                                                                                                                                                                |
 | ------------------------------------------------ | ---------------------------------------------------------------------------------------------------------------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `milton-uptime` (page)                           | `/health` (app, MCP) and `/api/auth/ok` (auth), every 5 min from 3 US regions, 10 s timeout; failing from ≥ 2 regions for 10 min                     | One region can fail alone; two consecutive rounds rule out a dropped probe. Not backtested: the checks are new. Uptime conditions are never charged.                                                                                                                  |
+| `milton-uptime` (page)                           | `/health` (app, MCP, voice API) and `/api/auth/ok` (auth), every 5 min from 3 US regions, 10 s timeout; failing from ≥ 2 regions for 10 min          | One region can fail alone; two consecutive rounds rule out a dropped probe. Not backtested: the checks are new. Uptime conditions are never charged.                                                                                                                  |
 | `milton-app`, `milton-mcp`, `milton-auth` (page) | 5xx ≥ 10 in a rolling 15 min, held 5 min                                                                                                             | 7-day worst: 6 (app, a release's 503s, 11-04), 0 (MCP), 1 (auth).                                                                                                                                                                                                     |
 | same                                             | p95 over a rolling 5 min > 5 s, held 30 min; no data, no alert                                                                                       | 40 to 70× the median 5-min p95 (116 / 72 / 81 ms); the longest 7-day run above 5 s was 5 min. The specified 30-min window was rejected: one 7.8 s scanner request (`GET /?p=1`, app, 11-04 16:00Z) held it above 5 s for 30 min at this traffic and would have paged. |
 | same                                             | `milton-errors` (ERROR log entries) ≥ 10 in a rolling 15 min, held 5 min                                                                             | 7-day worst: 6 (app), 3 (MCP), 3 (auth). Each 5xx is also an ERROR request-log line, and deploy errors are ERROR audit lines.                                                                                                                                         |
@@ -52,13 +53,19 @@ below.
 | same                                             | no `milton-auth-maint` execution for 45 min                                                                                                          | Three missed 15-minute runs: a broken maintenance trigger, which fails no execution. 7-day longest gap otherwise 31 min. Would have fired once, 11-07 08:09Z, in the same incident. With this, deleting `milton-auth-jobs-errors-log` loses no coverage.              |
 | `milton-auth-mail` (page)                        | ≥ 3 failed or throttled sends combined in a rolling 15 min (`milton-auth-mail-problems`)                                                             | Peter asked not to be spammed, and one blip should not page; a sustained key, sender or throttle problem crosses 3 within a quarter-hour. Baseline 2,778 passes, 0 failed, 0 throttled (11-07 to 11-09).                                                              |
 | same                                             | ≥ 1 delivery pause over 15 min set by a 429 (`milton-auth-mail-long-pause`)                                                                          | An outage of real people's mail, not a blip, so one event pages: queued mail expires before the pause ends and later passes log nothing. Covers a quota 429, which never reaches 3.                                                                                   |
-| `milton-instance-start` (page)                   | `milton-startup-failures` ≥ 3 in a rolling 15 min, per service                                                                                       | Cloud Run system log lines `Default STARTUP TCP probe failed …` and `Container called exit(N).` (N ≠ 0); a failed start writes both. 30-day worst: 2 (auth, 11-07 08:30Z, one failed start that recovered in 8 s).                                                    |
+| `milton-instance-start` (page)                   | `milton-startup-failures` ≥ 3 in a rolling 15 min, per service                                                                                       | Cloud Run system log lines `Default STARTUP TCP probe failed …` and `Container called exit(N).` (N ≠ 0); a failed start writes both. 30-day worst: 2 (auth, 11-07 08:30Z, one failed start that recovered in 8 s). Voice: same threshold, not backtested.             |
 | `milton-e2e-daily` (page)                        | ≥ 1 failed `milton-e2e-daily` execution in 24 h                                                                                                      | Each run is a full end-to-end pass, so one failure is the signal.                                                                                                                                                                                                     |
 | same                                             | no `milton-e2e-daily` execution for 13 h                                                                                                             | Runs are 12 hours apart, plus an hour of margin; alignment plus duration (14 h) stays inside the API's one-day absence limit.                                                                                                                                         |
 | `milton-finish` (page)                           | `milton-finish-stalled` ≥ 1 in 1 h                                                                                                                   | An account deletion or disconnect still incomplete 24 hours after it began is a privacy promise late, whatever the cause; four runs an hour show it within the hour. Not backtested: the job is new.                                                                  |
 | same                                             | ≥ 2 failed `milton-finish` executions in 45 min                                                                                                      | A failed execution means the job could not start or read the operations; one can be a transient database timeout, two of three runs is not. A failing Stripe step fails no execution.                                                                                 |
 | same                                             | no `milton-finish` execution for 45 min                                                                                                              | Three missed 15-minute runs: a broken trigger, which fails no execution, as for `milton-auth-maint`.                                                                                                                                                                  |
-| `milton-release-gate` (gate)                     | per service or job, rolling 5 min: any 5xx; any ERROR entry; any failed `milton-auth-*` or `milton-finish` execution; any startup failure; ≥ 10 429s | Fast and loud by design; emails no one. 429 needs 10: MCP had a 48-request 429 burst on 11-07 10:55Z.                                                                                                                                                                 |
+| `milton-voice` (page)                            | as `milton-mcp` without instances: 5xx ≥ 10 in 15 min, held 5 min; p95 > 5 s, held 30 min; `milton-errors` ≥ 10 in 15 min, held 5 min                | Copied from `milton-mcp`, not backtested. Audio goes straight to Cloud Storage, so requests are short; a cold start lifts one 5-minute window, not thirty minutes of them. No instance condition: capped at 3 instances, "> 8" could never fire.                      |
+| `milton-voice-worker` (page)                     | 5xx ≥ 10 in a rolling 15 min, held 5 min                                                                                                             | A retryable stage error answers 503 so Cloud Tasks backs off (3 tries per stage, 5 task attempts): a few are normal in a provider blip; 10 in 15 min is a sustained Vertex AI, database or bucket outage, or a failing purge or reap. Chosen, not backtested.         |
+| same                                             | `milton-errors` ≥ 10 in a rolling 15 min, held 5 min                                                                                                 | Copied from the API services, not backtested. Each 5xx is also an ERROR request-log line, as is each `voice_stage_failed` line.                                                                                                                                       |
+| same                                             | queue `milton-voice` depth: each 5-min window's minimum (`ALIGN_MIN`) ≥ 1, held 1 h, so never empty for an hour; no data, no alert                   | A 4-hour call is transcribed well inside one stage's 840 s, and a failing stage ends after 3 tries. A transcribe and then a summarize each using all 3 tries on timeouts can hold it an hour or more: a sustained provider failure, paged on purpose. Chosen.         |
+| same                                             | `milton-voice-reap-passes` (reap requests answered 200) < 1 in every 5-min window for 30 min; a window without data counts as none                   | Six missed runs: a broken trigger or a worker that cannot start fails no request, and a failing pass answers 503 (3 in 15 min, under the 5xx threshold). A threshold, not absence, so it holds whether the log metric writes zeros or not. Chosen.                    |
+| same                                             | `milton-voice-stage-failed` ≥ 1 in 1 h                                                                                                               | At v0 volume one call that failed for good (never transcribed or summarized, and nothing retries it) is the signal, like the end-to-end check. A silent call prints no line. Chosen, not backtested.                                                                  |
+| `milton-release-gate` (gate)                     | per service or job, rolling 5 min: any 5xx; any ERROR entry; any failed `milton-auth-*` or `milton-finish` execution; any startup failure; ≥ 10 429s | Fast and loud by design; emails no one. 429 needs 10: MCP had a 48-request 429 burst on 11-07 10:55Z. The voice worker opens it outside releases by design: a stage retry answers 503, and a failed stage prints an ERROR line.                                       |
 
 The startup signal is the log-based metric, not `run.googleapis.com/container/completed_probe_count`:
 that metric did not record the one real failed start in 30 days, because the container exited
@@ -72,6 +79,36 @@ the release gate, but has no page policy or uptime check of its own: it has no h
 route and refuses unauthenticated probes, and a failing admission is a failing sign-in,
 which auth answers with 503 and milton-auth's 5xx condition pages (its documentation
 points at milton-admit). No new condition, so no added cost.
+
+The voice definitions were written on 2026-12-16 and are not yet applied: applying them
+needs Peter's go and a review. `milton-voice` and `milton-voice-worker` are in
+`milton-errors`, `milton-startup-failures`, milton-instance-start and the release gate's
+5xx, ERROR, startup and 429 conditions, and each has its own page policy; the API also has
+an uptime check, `voice.meetmilton.com/health`. The worker has no uptime check (it is
+private) and no latency condition (a stage runs for minutes by design, up to 840 s). The
+reap metric reads the worker's request log (`httpRequest.requestUrl:"/internal/voice/reap"`,
+status 200), checked on 2026-12-16 against 57 passes since 13:19Z. A reap pass in which
+any step or item threw still finishes but answers 503, so a reap that keeps failing stops
+the 200s and pages after 30 minutes, while one transient failure is one 5xx; Scheduler does
+not retry a failed run, and a second pass would be harmless. The missed-reap condition
+cannot fire on apply: its series starts with the first pass after the metric is created,
+within 5 minutes, and it needs 30. Passes are summed by service, so a worker release's new
+revision label does not break the series. The uptime probes reach the API about every 100 seconds, so it seldom sits
+at zero instances; under request-based billing an idle instance costs nothing.
+
+**Voice worker logs.** When a stage ends failed for good (an error that is not retried
+or comes on the last try, a delivery whose tries were already used, or the reaper failing
+a stalled stage), the worker prints
+`{"severity":"ERROR","message":"voice_stage_failed","stage":"transcribe"|"summarize","reason":…}`
+on stdout, `reason` being the fixed code the recording row stores (`blocked`,
+`truncated`, `stalled`, `transcribe_attempts`, `summary_attempts` …), never an account,
+recording, text or provider message ([voice](../voice.md#the-worker)). A retry, a discard
+and a silent call (`no_speech`) print nothing. The log metric `milton-voice-stage-failed`
+counts the line. It is ERROR on purpose, so it also counts in `milton-errors` and opens the
+release gate. A corrupt upload that passes finalize's header check (finalize parses only
+the first 64 KiB) fails in decode and pages on purpose: at v0 the only client is Milton's
+own Mac app, so it is an encoder or storage bug worth an email. The line ships with the
+worker's next release; until then the metric reads nothing and the condition cannot fire.
 
 **Mail job logs.** `milton-auth-mail` logs each pass as one JSON line
 (`{"message":"auth_mail_pass",…}`), one line per failed or throttled send
@@ -113,6 +150,7 @@ only after an old failure has left its window, or it emails a stale failure.
 wanted; none is applied.
 
 Cost: free until no sooner than 2027-09-01, then $0.35 per non-uptime condition per month
-(29 applied, about $10.15) plus $0.50 per million points.
-Uptime checks run about 78k times a month against a free million. Stripe's webhook-failure
-emails and Neon's compute alerts are Dashboard settings, not these policies.
+(29 applied, about $10.15; 37 once the voice policies are applied, about $12.95) plus $0.50
+per million points. Uptime checks run about 78k times a month (about 104k with the voice
+check) against a free million. Stripe's webhook-failure emails and Neon's compute alerts
+are Dashboard settings, not these policies.

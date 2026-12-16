@@ -10,9 +10,10 @@ covers:
 
 Rewritten in place by the session running each release, never appended to; the
 release's record goes in [history](../history.md). How to release and roll back:
-[releases](releases.md). As of 2026-12-16 13:40Z (after voice went live on main
-`143303d8`, #294 and #295: `milton-voice-voice-143303d` and
-`milton-voice-worker-voice-143303d` serve, `milton-app-purge-143303d` and
+[releases](releases.md). As of 2026-12-16 17:33Z (after the voice turn-order
+release of main `57811ce9`, #298: `milton-voice-turns-57811ce` and
+`milton-voice-worker-turns-57811ce` serve; unchanged since voice went live on
+`143303d8`, #294 and #295, `milton-app-purge-143303d` and
 `milton-admit-00041-dj9` carry the purge settings, and `store_config.voice_enabled` is
 true; MCP unchanged on `milton-mcp-voice-143303d`, auth on `milton-auth-pg19-20261215`).
 
@@ -212,15 +213,22 @@ true; MCP unchanged on `milton-mcp-voice-143303d`, auth on `milton-auth-pg19-202
   `sha256:35ffb003f6a5918ced32bffd039fad9ff9315e108aa98b84c243d601efe2afbd` (#121), with no
   schema step. Below that, `milton-auth-00021-2gc` and image
   `sha256:d394050c2687a6872655b6075d1e3de9f4c2defe4a05353721dd0ea31ec0a832` (#102).
-- **Voice API and worker:** `milton-voice-voice-143303d` (`voice.meetmilton.com`, as
+- **Voice API and worker:** `milton-voice-turns-57811ce` (`voice.meetmilton.com`, as
   `milton-voice@`, `node server/dist/voice-api.js`, 512 MiB, concurrency 40, 60 s, 0 to 3
-  instances) and `milton-voice-worker-voice-143303d` (private, as
+  instances) and `milton-voice-worker-turns-57811ce` (private, as
   `milton-voice-worker@`, `node server/dist/voice-worker.js`, 4 GiB, 2 CPU, concurrency
-  1, 900 s, 0 to 3 instances), both on the server image above, since 2026-12-16;
-  the public address has answered since 13:30Z ([cloud](cloud.md#voice-services)).
-  `VOICE_KMS_KEY` is unset, so own-provider keys answer 503 `byok_unavailable`.
-  **Rollback:** none; these are the first revisions. Fix forward, and never delete the
-  worker while `voice_enabled` is true: deletion's purge calls it.
+  1, 900 s, 0 to 3 instances), both since 2026-12-16 17:23Z on image
+  `sha256:3cb4a7604b626f7e111b177294005d2d70145955e4e4f45e29a6696ce956aa2c` (main at
+  `57811ce9`, #298, tagged `runtime:server-turns-57811ce`; amd64 `sha256:27d4653c…`:
+  transcripts are split into turns). Only these two services run it; app, MCP,
+  admission and the jobs stay on the `143303d8` image, whose code differs in nothing
+  they run. The public address has answered since 13:30Z
+  ([cloud](cloud.md#voice-services)). `VOICE_KMS_KEY` is unset, so own-provider keys
+  answer 503 `byok_unavailable`. **Rollback:** `milton-voice-voice-143303d` and
+  `milton-voice-worker-voice-143303d` (the `143303d8` image), with no schema step; new
+  transcripts then come back as one block per speaker run, and stored ones are
+  unchanged either way. Never delete the worker while `voice_enabled` is true:
+  deletion's purge calls it.
 - **Site:** Vercel production deployment of main (latest site changes: `6fb77268`
   replaced `SETUP_PROMPT` and removed `AGENTS_PROMPT`, added `/agents.md` step 5 for the
   standing line on second/read-only AIs, hid the homepage slip's onboarding row, and
@@ -385,7 +393,9 @@ true; MCP unchanged on `milton-mcp-voice-143303d`, auth on `milton-auth-pg19-202
   synthetic tracks. Not seen: the app's sign-in, a real call, a long call's latency (a
   4-hour track, the 25-minute windows), the monthly cap being reached, a failed
   transcription's retry, the reap job doing real work, and `~/Transcripts` sync.
-- Turn order in a transcript: in the live check each track came back as one utterance
-  spanning the whole call, so the transcript read as two blocks, not alternating turns.
+- Turn splitting (#298) on real calls: one synthetic two-track call came back as nine
+  alternating turns with punctuation kept. Its 300 ms and 2 s thresholds are chosen,
+  not measured: cross-talk, a long monologue and a single-track recording have not
+  been seen in production.
 - Alerts for the voice services: no policy, uptime check or release-gate filter names
   `milton-voice` or `milton-voice-worker` yet ([alerts](alerts.md)).

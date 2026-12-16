@@ -72,6 +72,10 @@ final class FakeVoiceBackend: HTTPTransport, @unchecked Sendable {
     var settingsCanWrite = true
     /// Bearers `GET /v1/settings` refuses with 401 (a revoked key).
     var refusedBearers: Set<String> = []
+    /// Per bearer, the account and write access `GET /v1/settings` names instead of the above.
+    var settingsByBearer: [String: (accountID: String, canWrite: Bool)] = [:]
+    /// Runs while a `GET /v1/settings` is in flight, before it is answered.
+    var whileSettingsInFlight: (@Sendable () async -> Void)?
     /// Cut the Nth chunk PUT (1-based) after this many bytes; the server keeps whole 256 KiB units.
     var disconnectOnChunkPut: Int?
     var disconnectAfterBytes = 3 * 1024 * 1024 + 1000
@@ -89,7 +93,10 @@ final class FakeVoiceBackend: HTTPTransport, @unchecked Sendable {
 
     private func note(_ s: String) { log.append(s) }
 
-    func send(_ request: URLRequest) async throws -> (Data, HTTPURLResponse) { try lock.withLock { try handle(request) } }
+    func send(_ request: URLRequest) async throws -> (Data, HTTPURLResponse) {
+        if request.url?.path == "/v1/settings", let hook = lock.withLock({ whileSettingsInFlight }) { await hook() }
+        return try lock.withLock { try handle(request) }
+    }
     private func handle(_ request: URLRequest) throws -> (Data, HTTPURLResponse) {
         requestCount += 1
         let url = request.url!
@@ -103,8 +110,10 @@ final class FakeVoiceBackend: HTTPTransport, @unchecked Sendable {
             if let b = request.value(forHTTPHeaderField: "Authorization"), refusedBearers.contains(String(b.dropFirst(7))) {
                 return (json(["error": "invalid_token", "message": "Sign in to Milton again."]), http(url, 401))
             }
+            let named = request.value(forHTTPHeaderField: "Authorization").flatMap { settingsByBearer[String($0.dropFirst(7))] }
+                ?? (settingsAccountID, settingsCanWrite)
             // Shaped as server/src/voice/store.ts answers it, with the contract's two fields.
-            return (json(["account_id": settingsAccountID, "can_write": settingsCanWrite, "default_audio_retention": "keep",
+            return (json(["account_id": named.accountID, "can_write": named.canWrite, "default_audio_retention": "keep",
                           "mcp_transcripts_enabled": true,
                           "quota": ["allowed_seconds": 18_000, "used_seconds": 600, "reserved_seconds": 0,
                                     "remaining_seconds": 17_400, "period_key": "early:2026-12"]]), http(url, 200))

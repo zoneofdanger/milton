@@ -210,6 +210,61 @@ final class AuthTests: XCTestCase {
         XCTAssertEqual(server.registrations, 1, "the registered client is reused")
     }
 
+    /// The path the app runs after every sign-in (`AccountVerification`, then uploads), against
+    /// settings answers shaped like the server's. A read-only browser sign-in is signed out
+    /// with the reason, the journal never switches to it and nothing is claimed. Of two
+    /// overlapping sign-ins, the older one's check finishes last and changes nothing: the
+    /// newer account is the one bound and active, and only its own recordings upload.
+    func testOnlyAConfirmedWritableSignInBecomesTheActiveAccount() async throws {
+        let tmp = FileManager.default.temporaryDirectory.appendingPathComponent("milton-voice-\(UUID().uuidString)")
+        defer { try? FileManager.default.removeItem(at: tmp) }
+        let j = try RecoveryJournal(directory: tmp)
+        let unowned = try makeSealedRecording(j, seconds: 1, accountKey: nil)
+        let accountA = "0b6c9e44-2f1d-4c8a-9e57-3a1b2c3d4e5f", accountB = "7d2e1f00-5a6b-4c7d-8e9f-a0b1c2d3e4f5"
+        let keyB = "mk_fictionalReadWrite0002_fictionalSecretValueForTestsOnly00000000003"
+        let ofB = try makeSealedRecording(j, seconds: 1, accountKey: accountB)
+        let backend = FakeVoiceBackend()
+        backend.settingsByBearer = ["at-2": (accountA, false), fictionalConnectionKey: (accountA, true), keyB: (accountB, true)]
+        let keychain = InMemoryKeychainStore()
+        let auth = AuthStore(keychain: keychain, oauth: OAuthClient(config: FakeAuthServer.config, transport: FakeAuthServer()))
+        let api = VoiceAPIClient(baseURL: URL(string: "https://voice.test")!, transport: backend, auth: auth)
+
+        // A browser sign-in whose token can only read.
+        try await auth.signInWithBrowser { url in
+            let q = Dictionary(uniqueKeysWithValues: URLComponents(url: url, resolvingAgainstBaseURL: false)!.queryItems!.map { ($0.name, $0.value!) })
+            var redirect = URLComponents(string: q["redirect_uri"]!)!
+            redirect.queryItems = [URLQueryItem(name: "code", value: "code-fictional"), URLQueryItem(name: "state", value: q["state"])]
+            let target = redirect.url!
+            Task.detached { _ = try? await URLSession(configuration: .ephemeral).data(from: target) }
+        }
+        do {
+            _ = try await AccountVerification.verify(auth: auth, api: api, journal: j)
+            XCTFail("a read-only sign-in became active")
+        } catch VoiceError.auth(let why) { XCTAssertTrue(why.contains("can only read"), why) }
+        XCTAssertNil(try stored(keychain), "signed out")
+        XCTAssertNil(try j.activeAccountKey())
+        XCTAssertNil(try j.recording(unowned.id)?.accountKey, "nothing claimed")
+
+        // Key A is checked; while that check is in flight the person signs in with key B.
+        try await auth.signIn(connectionKey: fictionalConnectionKey)
+        backend.whileSettingsInFlight = { [backend] in
+            backend.whileSettingsInFlight = nil
+            try? await auth.signIn(connectionKey: keyB)
+        }
+        let older = try await AccountVerification.verify(auth: auth, api: api, journal: j)
+        XCTAssertEqual(older, .superseded)
+        XCTAssertNil(try j.activeAccountKey(), "the older check bound nothing")
+        guard case .active(accountB, _, _, true) = try await AccountVerification.verify(auth: auth, api: api, journal: j) else {
+            return XCTFail("B is not active")
+        }
+        let bound = await auth.verifiedAccountID()
+        XCTAssertEqual(bound, accountB)
+        XCTAssertEqual(try j.activeAccountKey(), accountB)
+        let out = await UploadManager(journal: j, api: api, storage: backend, pause: { _ in }).processPending(accountKey: accountB)
+        XCTAssertEqual(out, [ofB.id: .finalizedAndDeleted(status: "transcribing")])
+        XCTAssertNil(try j.recording(unowned.id)?.accountKey, "still waits for the person")
+    }
+
     /// An older browser sign-in never replaces a newer session: starting another cancels its
     /// listener, and one whose authorization completes after a key sign-in keeps nothing.
     func testOverlappingBrowserSignInsKeepOnlyTheNewest() async throws {

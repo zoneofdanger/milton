@@ -236,12 +236,15 @@ export function createGeminiSummarizer(options: GeminiSummarizeOptions) {
         body: JSON.stringify(summarizeRequestBody(input)),
         signal: signals.length ? AbortSignal.any(signals) : undefined,
       });
-      if (!response.ok)
+      // The status alone; the error body is cancelled, never read or kept.
+      if (!response.ok) {
+        await response.body?.cancel().catch(() => {});
         throw new SummarizeError(
           "http_error",
           response.status === 429 || response.status >= 500,
           response.status,
         );
+      }
       let json: unknown;
       try {
         json = await response.json();

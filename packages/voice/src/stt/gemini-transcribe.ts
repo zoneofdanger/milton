@@ -217,13 +217,16 @@ export function createGeminiTranscriptionProvider(
         body: JSON.stringify(transcribeRequestBody(input.audio)),
         signal: signals.length ? AbortSignal.any(signals) : undefined,
       });
-      // The status alone: a provider's error body is never logged or kept.
-      if (!response.ok)
+      // The status alone: a provider's error body is never logged or kept,
+      // and is cancelled so its connection is not held open.
+      if (!response.ok) {
+        await response.body?.cancel().catch(() => {});
         throw new TranscriptionError(
           "http_error",
           response.status === 429 || response.status >= 500,
           response.status,
         );
+      }
       let json: unknown;
       try {
         json = await response.json();

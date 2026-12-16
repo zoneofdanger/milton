@@ -324,6 +324,26 @@ public enum Packager {
         }
         for track in tracks {
             let flac = rec.directory.appendingPathComponent("\(track).flac")
+            // Journaled before the file exists, so Reveal and Discard know it even if encoding
+            // fails halfway; its size and digests are filled in once it is proved.
+            try journal.run("""
+              INSERT OR REPLACE INTO uploads(recording_id, track, flac_path, flac_bytes, flac_sha256, crc32c, state)
+              VALUES(?,?,?,0,'','','pending')
+              """, [.text(id), .text(track), .text(flac.path)])
+            let result: TrackResult
+            do { result = try encodeTrack(track, to: flac) } catch {
+                try? FileManager.default.removeItem(at: flac)
+                throw error
+            }
+            try journal.run("""
+              UPDATE uploads SET flac_bytes=?, flac_sha256=?, crc32c=? WHERE recording_id=? AND track=?
+              """, [.int(result.bytes), .text(result.sha256), .text(result.crc32c), .text(id), .text(track)])
+            results.append(result)
+        }
+        try journal.setState(id, .encoded)
+        return results
+
+        func encodeTrack(_ track: String, to flac: URL) throws -> TrackResult {
             let encoder = try FLACCodec.Encoder(url: flac)
             var source = SHA256()
             let reader = TrackReader(segs.filter { $0.track == track && present[$0.id] == true }
@@ -345,10 +365,7 @@ public enum Packager {
             }
             let written = encoder.samplesWritten
             encoder.finish()
-            guard written > 0 else {
-                try? FileManager.default.removeItem(at: flac)
-                throw VoiceError.verification("no \(track) audio recorded")
-            }
+            guard written > 0 else { throw VoiceError.verification("no \(track) audio recorded") }
             let decoded = try FLACCodec.decodedPCMDigest(flac)
             guard decoded.samples == written, decoded.sha256 == FileDigest.hex(source.finalize()) else {
                 throw VoiceError.verification("FLAC round trip mismatch on \(track)")
@@ -361,14 +378,8 @@ public enum Packager {
                 throw VoiceError.verification("\(track) FLAC size \(d.bytes) outside the server's bounds")
             }
             try Durable.fullSync(flac)
-            try journal.run("""
-              INSERT OR REPLACE INTO uploads(recording_id, track, flac_path, flac_bytes, flac_sha256, crc32c, state)
-              VALUES(?,?,?,?,?,?, 'pending')
-              """, [.text(id), .text(track), .text(flac.path), .int(d.bytes), .text(d.sha256), .text(d.crc32c)])
-            results.append(TrackResult(track: track, samples: written, bytes: d.bytes, crc32c: d.crc32c, sha256: d.sha256))
+            return TrackResult(track: track, samples: written, bytes: d.bytes, crc32c: d.crc32c, sha256: d.sha256)
         }
-        try journal.setState(id, .encoded)
-        return results
     }
 
     /// Streams `reader` (the system track) resampled onto the reference (mic) timeline: output

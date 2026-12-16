@@ -536,15 +536,27 @@ public final class RecoveryJournal: @unchecked Sendable {
         }
     }
 
-    /// Every local audio file a recording owns that is still on disk.
+    /// Every local audio file a recording owns that is still on disk: its journaled segments
+    /// and FLACs, and anything else in its own folder (such as a FLAC an interrupted encode
+    /// left behind).
     public func localAudioFiles(_ id: String) throws -> [String] {
-        let paths = try segments(id).map(\.path) + uploads(id).map(\.flacPath)
-        return paths.filter { FileManager.default.fileExists(atPath: $0) }
+        let fm = FileManager.default
+        var paths = try segments(id).map(\.path) + uploads(id).map(\.flacPath)
+        let dir = recordingDirectory(id)
+        for name in (try? fm.contentsOfDirectory(atPath: dir.path)) ?? [] {
+            let path = dir.appendingPathComponent(name).path
+            if !paths.contains(path) { paths.append(path) }
+        }
+        var seen = Set<String>()
+        return paths.filter { fm.fileExists(atPath: $0) && seen.insert($0).inserted }
     }
 
-    /// Deletes a recording's audio (segments and FLAC) and marks it so in the journal.
+    /// Deletes a recording's audio (segments, FLACs and its whole folder, so nothing an
+    /// interrupted step wrote stays behind) and marks it so in the journal.
     public func deleteLocalAudio(_ id: String) throws {
         for path in try localAudioFiles(id) { try FileManager.default.removeItem(atPath: path) }
+        let dir = recordingDirectory(id)
+        if FileManager.default.fileExists(atPath: dir.path) { try FileManager.default.removeItem(at: dir) }
         try transaction {
             try run("UPDATE segments SET state='deleted' WHERE recording_id=?", [.text(id)])
             try run("UPDATE uploads SET state='deleted' WHERE recording_id=?", [.text(id)])

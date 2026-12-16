@@ -39,7 +39,9 @@ signed for distribution yet; the voice API it calls has been live since 2026-12-
 - A recording held on this Mac (paused over quota, upload stopped, damaged by a crash, or
   deleted on Milton) shows what it waits for and offers Retry (Upload anyway when damaged,
   Upload again when deleted on Milton), Reveal Audio and Discard, which asks first because
-  the audio is the only copy. Another account's recordings are listed, never uploaded.
+  the audio is the only copy and then deletes the recording's whole folder (segments,
+  FLACs and anything an interrupted step left). Another account's recordings are listed,
+  never uploaded.
 - While recording, a dark frosted pill (a 268 × 42 non-activating panel on every Space,
   never taking focus, remembering where it was dragged) shows a pulsing stamp-red light,
   the elapsed time, mic and system levels, the capture mode and Stop; during the silence
@@ -122,8 +124,8 @@ signed for distribution yet; the voice API it calls has been live since 2026-12-
 
 - FLAC is encoded with Core Audio's own encoder (16 kHz, mono, 16-bit), streamed so a
   4-hour track never sits in memory, and checked: the decoded samples' SHA-256 equals the
-  source's and STREAMINFO is the format the server accepts. Each FLAC is `F_FULLFSYNC`ed
-  before the journal records it. A dual-track recording whose system track captured
+  source's and STREAMINFO is the format the server accepts. Its path is journaled before
+  the file is made, and its size and digests only after it is `F_FULLFSYNC`ed. A dual-track recording whose system track captured
   nothing uploads as mic only.
 - `POST /v1/recordings` declares each track's size and CRC32C. Each track then goes to its
   Cloud Storage resumable session in 8 MiB `PUT`s (`Content-Range`), the last carrying

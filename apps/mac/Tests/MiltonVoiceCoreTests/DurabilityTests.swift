@@ -23,6 +23,22 @@ final class JournalTests: TempDirTestCase {
         try j.setLastSyncSeq(42)
         XCTAssertEqual(try RecoveryJournal(directory: tmp).lastSyncSeq(), 42)
     }
+
+    /// A FLAC is journaled before it is made, and Discard sweeps the recording's whole folder,
+    /// so audio an interrupted encode left behind never outlives the person's Discard.
+    func testDiscardSweepsTheRecordingFolder() throws {
+        let j = try RecoveryJournal(directory: tmp.appendingPathComponent("j"))
+        let s = try makeSealedRecording(j, seconds: 1)
+        try j.setTrim(s.id, at: 0) // nothing to encode: the encode fails after creating its FLAC
+        XCTAssertThrowsError(try Packager.encode(j, s.id))
+        XCTAssertEqual(try j.uploads(s.id).map(\.track), ["mic"], "journaled before it was made")
+        let stray = s.directory.appendingPathComponent("mic.flac") // as a killed encode leaves it
+        try Data("partial".utf8).write(to: stray)
+        XCTAssertTrue(try j.localAudioFiles(s.id).contains(stray.path))
+        try j.deleteLocalAudio(s.id)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: s.directory.path))
+        XCTAssertEqual(try j.localAudioFiles(s.id), [])
+    }
 }
 
 final class CrashRecoveryTests: TempDirTestCase {

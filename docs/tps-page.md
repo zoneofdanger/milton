@@ -153,7 +153,11 @@ What each change does to memos and their tweaks is in [memos](memos.md) and
 - It lists bounded live native connections, one row per AI client with its access per
   device: "Read and write" or "Read only" when it has one approval, otherwise each
   access with its count of approvals, such as "Read and write on 2 devices · Read only
-  on 1 device". Each row has one Disconnect, which ends all of that client's approvals.
+  on 1 device". The Mac app's voice sign-in is a row named "Milton Voice" with "Full
+  control of Milton Voice" (or that access on N devices); its client's own name is not
+  shown, since any app may register under any name. Each row has one Disconnect, which
+  ends all of that client's approvals, a Milton Voice token at the voice API included
+  ([voice](voice.md#the-voice-api)).
   It also lists original incomplete disconnects, each with a Retry that says Milton keeps
   retrying on its own until it is done (a row from before 2026-12-09 still at `pending`
   says only to retry); a full native page (64 approvals) says the listing is incomplete.

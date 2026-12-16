@@ -68,19 +68,26 @@ export async function connections(config: RuntimeConfig, user: SessionUser) {
   const parsed = connectionSchema.safeParse(value);
   if (!parsed.success) throw invalid();
   // One item per client (a client can hold several approvals, one per
-  // machine), counting its approvals by access; its reference is one of them,
-  // which a disconnect names to end them all.
+  // machine), counting its approvals by access: Milton Voice (the Mac app's,
+  // for the voice resource), read and write, or read only. Its reference is
+  // one of them, which a disconnect names to end them all.
   const clients = new Map<
     string,
-    (typeof parsed.data)[number] & { write: number; read: number }
+    (typeof parsed.data)[number] & {
+      voice: number;
+      write: number;
+      read: number;
+    }
   >();
   for (const item of parsed.data)
     if (item.client_id !== config.oidc.clientId) {
       const prior = clients.get(item.client_id);
-      const write = item.scopes.includes("milton:write");
+      const voice = item.scopes.includes("milton:voice");
+      const write = !voice && item.scopes.includes("milton:write");
       const counts = {
+        voice: (prior?.voice ?? 0) + (voice ? 1 : 0),
         write: (prior?.write ?? 0) + (write ? 1 : 0),
-        read: (prior?.read ?? 0) + (write ? 0 : 1),
+        read: (prior?.read ?? 0) + (voice || write ? 0 : 1),
       };
       clients.set(
         item.client_id,

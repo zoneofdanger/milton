@@ -811,7 +811,7 @@ test("disconnect ends only a listed connection: another one is refused and start
   }
 }, 30000);
 
-test("Connected AIs shows one row per client with its access per device, and its one Disconnect ends every approval of that client", async () => {
+test("Connected AIs shows one row per client with its access per device, Milton Voice by name, and its one Disconnect ends every approval of that client", async () => {
   const fixture = await accountFixture();
   const { local, send } = fixture;
   try {
@@ -821,7 +821,8 @@ test("Connected AIs shows one row per client with its access per device, and its
         ('a2','account','https://claude.example/client','["milton:read"]'),
         ('a3','account','https://claude.example/client','["milton:read","milton:write"]'),
         ('b1','account','https://muse.example/client','["milton:read"]'),
-        ('c1','account','https://solo.example/client','["milton:read","milton:write"]')`,
+        ('c1','account','https://solo.example/client','["milton:read","milton:write"]'),
+        ('v1','account','voice-mac-client','["offline_access","milton:voice"]')`,
     );
     const page = await (await send("/assistants")).text();
     expect(
@@ -832,7 +833,10 @@ test("Connected AIs shows one row per client with its access per device, and its
     );
     expect(page).toContain("<p>Read only</p>");
     expect(page).toContain("<p>Read and write</p>");
-    expect(page.match(/name="connection"/g)).toHaveLength(3);
+    expect(page).toContain(
+      "<p><strong><bdi>Milton Voice</bdi></strong></p><p>Full control of Milton Voice</p>",
+    );
+    expect(page.match(/name="connection"/g)).toHaveLength(4);
     const row =
       /<li><p><strong><bdi>claude\.example<\/bdi><\/strong>[\s\S]*?<\/li>/.exec(
         page,
@@ -848,7 +852,7 @@ test("Connected AIs shows one row per client with its access per device, and its
       await local.db.query(
         sql`SELECT reference FROM milton_guard.fixture_connection WHERE active ORDER BY reference`,
       ),
-    ).toEqual([{ reference: "b1" }, { reference: "c1" }]);
+    ).toEqual([{ reference: "b1" }, { reference: "c1" }, { reference: "v1" }]);
   } finally {
     await fixture.dispose();
   }
@@ -866,6 +870,12 @@ test("access per device names each access once, with its device count", () => {
   );
   expect(accessSummary({ write: 1, read: 3 })).toBe(
     "Read and write on 1 device · Read only on 3 devices",
+  );
+  expect(accessSummary({ voice: 1, write: 0, read: 0 })).toBe(
+    "Full control of Milton Voice",
+  );
+  expect(accessSummary({ voice: 2, write: 0, read: 0 })).toBe(
+    "Full control of Milton Voice on 2 devices",
   );
 });
 

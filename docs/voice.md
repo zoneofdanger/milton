@@ -368,8 +368,14 @@ spend without bound.
   worker behind its purge: pre-erase while the account exists, post-erase after, both on
   record, a purge outage that erases nothing until a retry finishes, and deletion failing
   closed without the purge configured, on a failed upload abort, or for a forged purge.
-- `server/test/voice-adapters.test.ts` drives the real Cloud Storage adapter against a
-  stand-in `fetch`: a prefix clear deletes 16 at once and fails on any refused delete.
+- `server/test/voice-adapters.test.ts` drives the real Google adapters against a
+  stand-in `fetch`: Cloud Storage (head, a pinned range, a two-call rewrite, an upload
+  session refused outside Cloud Storage, errors carrying only a status, and a prefix
+  clear deleting 16 at once that fails on any refused delete), the Cloud Tasks task
+  (name, secret header, OIDC audience, 409 as already queued), the metadata access
+  and ID tokens (cached until 5 minutes before expiry, bad answers refused), the
+  purge call (its secret and a `run.app` worker's ID token; any failure one retryable
+  refusal), and both services' settings refusing startup when malformed.
 - `server/test/voice-mcp.test.ts` calls the transcript tools through the MCP server: the
   tool lists, paging by cursor, search by speaker, pages under their byte limits that
   move past an oversized line, a first page whose summary leaves no room for a segment,

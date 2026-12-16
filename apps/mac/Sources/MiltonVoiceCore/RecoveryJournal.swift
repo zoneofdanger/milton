@@ -80,7 +80,9 @@ public final class InstanceLock: @unchecked Sendable {
 /// before the action it describes counts as done. It holds no token or key: those live only
 /// in the Keychain (AuthStore).
 public final class RecoveryJournal: @unchecked Sendable {
-    public static let schemaVersion = 2
+    /// 3: transcript sync state (cursor, manifest, failures) is kept per account and
+    /// transcripts folder, and the library cache per account (version 2 kept one of each).
+    public static let schemaVersion = 3
     public let directory: URL
     public let url: URL
     private var db: OpaquePointer?
@@ -114,7 +116,40 @@ public final class RecoveryJournal: @unchecked Sendable {
         try exec("PRAGMA checkpoint_fullfsync=ON")
         try exec("PRAGMA foreign_keys=ON")
         try exec(Self.schema)
-        try run("INSERT OR IGNORE INTO meta(key, value) VALUES('schema_version', ?)", [.text(String(Self.schemaVersion))])
+        try migrate()
+    }
+
+    /// Brings a journal an earlier version wrote up to `schemaVersion` in place; a new one is
+    /// stamped with it. Recordings are never touched.
+    private func migrate() throws {
+        try transaction {
+            guard let found = try meta("schema_version").flatMap({ Int($0) }) else {
+                try setMeta("schema_version", String(Self.schemaVersion))
+                return
+            }
+            if found < 3 {
+                // Version 2 kept one cursor, manifest and library, all belonging to the active
+                // account and folder: they become that account's and folder's.
+                let account = try meta("active_account_key") ?? "", root = try meta("sync_root") ?? ""
+                try run("""
+                  INSERT INTO sync_files(account, root, recording_id, relative_path, last_synced_sha256, sync_seq, tombstoned,
+                                         tombstoned_local_edit, updated_at)
+                  SELECT ?, ?, recording_id, relative_path, last_synced_sha256, sync_seq, tombstoned, tombstoned_local_edit, updated_at
+                  FROM sync_manifest
+                  """, [.text(account), .text(root)])
+                let seq = Int64(try meta("last_sync_seq") ?? "0") ?? 0
+                try run("INSERT INTO sync_cursors(account, root, last_seq) VALUES(?, ?, ?)", [.text(account), .text(root), .int(seq)])
+                try run("""
+                  INSERT INTO library_items(account, recording_id, sync_seq, status, title, recorded_at, duration_ms, deleted)
+                  SELECT ?, recording_id, sync_seq, status, title, recorded_at, duration_ms, deleted FROM library
+                  """, [.text(account)])
+                try run("DROP TABLE sync_manifest")
+                try run("DROP TABLE library")
+                // Per-item retry counts start over; the cursor already held before those items.
+                try run("DELETE FROM meta WHERE key IN ('last_sync_seq', 'sync_failures')")
+            }
+            try setMeta("schema_version", String(Self.schemaVersion))
+        }
     }
 
     static let schema = """
@@ -153,17 +188,28 @@ public final class RecoveryJournal: @unchecked Sendable {
       upload_url TEXT, confirmed_offset INTEGER NOT NULL DEFAULT 0,
       state TEXT NOT NULL CHECK (state IN ('pending','in_progress','uploaded','deleted')),
       PRIMARY KEY(recording_id, track));
-    CREATE TABLE IF NOT EXISTS sync_manifest(
-      recording_id TEXT PRIMARY KEY,
-      relative_path TEXT NOT NULL UNIQUE,
+    CREATE TABLE IF NOT EXISTS sync_cursors(
+      account TEXT NOT NULL, root TEXT NOT NULL, last_seq INTEGER NOT NULL DEFAULT 0,
+      PRIMARY KEY(account, root));
+    CREATE TABLE IF NOT EXISTS sync_files(
+      account TEXT NOT NULL, root TEXT NOT NULL,
+      recording_id TEXT NOT NULL,
+      relative_path TEXT NOT NULL,
       last_synced_sha256 TEXT,
       sync_seq INTEGER NOT NULL,
       tombstoned INTEGER NOT NULL DEFAULT 0,
       tombstoned_local_edit INTEGER NOT NULL DEFAULT 0,
-      updated_at REAL NOT NULL);
-    CREATE TABLE IF NOT EXISTS library(
-      recording_id TEXT PRIMARY KEY, sync_seq INTEGER NOT NULL, status TEXT,
-      title TEXT, recorded_at TEXT, duration_ms INTEGER, deleted INTEGER NOT NULL DEFAULT 0);
+      updated_at REAL NOT NULL,
+      PRIMARY KEY(account, root, recording_id),
+      UNIQUE(account, root, relative_path));
+    CREATE TABLE IF NOT EXISTS sync_failures(
+      account TEXT NOT NULL, root TEXT NOT NULL, recording_id TEXT NOT NULL,
+      sync_seq INTEGER NOT NULL, attempts INTEGER NOT NULL, last_error TEXT,
+      PRIMARY KEY(account, root, recording_id));
+    CREATE TABLE IF NOT EXISTS library_items(
+      account TEXT NOT NULL, recording_id TEXT NOT NULL, sync_seq INTEGER NOT NULL, status TEXT,
+      title TEXT, recorded_at TEXT, duration_ms INTEGER, deleted INTEGER NOT NULL DEFAULT 0,
+      PRIMARY KEY(account, recording_id));
     """
 
     deinit { sqlite3_close_v2(db) }
@@ -218,8 +264,10 @@ public final class RecoveryJournal: @unchecked Sendable {
         return rows
     }
 
+    /// Runs `body` in one transaction; inside another one (the lock is held), it joins it.
     public func transaction<T>(_ body: () throws -> T) throws -> T {
         lock.lock(); defer { lock.unlock() }
+        if sqlite3_get_autocommit(db) == 0 { return try body() }
         try exec("BEGIN IMMEDIATE")
         do {
             let r = try body()
@@ -268,55 +316,72 @@ public final class RecoveryJournal: @unchecked Sendable {
         try run("INSERT INTO meta(key, value) VALUES(?, ?) ON CONFLICT(key) DO UPDATE SET value=excluded.value", [.text(key), .text(value)])
     }
 
-    /// The transcript sync cursor: the last `sync_seq` fully applied.
-    public func lastSyncSeq() throws -> Int64 { Int64(try meta("last_sync_seq") ?? "0") ?? 0 }
-    public func setLastSyncSeq(_ v: Int64) throws { try setMeta("last_sync_seq", String(v)) }
+    /// The account and transcripts folder one transcript sync state belongs to. Each pair keeps
+    /// its own cursor, manifest and failures, so switching account or folder and back carries
+    /// on where it was (a deletion made meanwhile still finds its file). "" is none.
+    public struct SyncScope: Sendable, Equatable {
+        public var account: String
+        public var root: String
+        public init(account: String, root: String) { self.account = account; self.root = root }
+    }
 
-    /// The account the cached library, sync manifest and cursor belong to.
+    /// The active account's and folder's scope.
+    public func activeSyncScope() throws -> SyncScope {
+        SyncScope(account: try activeAccountKey() ?? "", root: try syncRoot() ?? "")
+    }
+
+    /// The transcript sync cursor: the last `sync_seq` fully applied in `scope` (default: the
+    /// active one).
+    public func lastSyncSeq(in scope: SyncScope? = nil) throws -> Int64 {
+        let sc = try scope ?? activeSyncScope()
+        return try query("SELECT last_seq FROM sync_cursors WHERE account=? AND root=?", [.text(sc.account), .text(sc.root)])
+            .first?.first?.int ?? 0
+    }
+
+    public func setLastSyncSeq(_ v: Int64, in scope: SyncScope? = nil) throws {
+        let sc = try scope ?? activeSyncScope()
+        try run("""
+          INSERT INTO sync_cursors(account, root, last_seq) VALUES(?, ?, ?)
+          ON CONFLICT(account, root) DO UPDATE SET last_seq=excluded.last_seq
+          """, [.text(sc.account), .text(sc.root), .int(v)])
+    }
+
+    /// The account the cached library and the sync state in use belong to.
     public func activeAccountKey() throws -> String? { try meta("active_account_key") }
 
-    /// Makes `key` the active account. On a switch the cursor goes back to 0 and the cached
-    /// library and manifest are cleared (transcript files on disk stay); recordings stay
-    /// with the account that made them. Returns true on a switch.
+    /// Makes `key` the active account. Nothing is cleared: each account keeps its own library,
+    /// cursor and manifest, and recordings stay with the account that made them. Returns true
+    /// on a switch.
     @discardableResult
     public func activateAccount(_ key: String) throws -> Bool {
         try transaction {
             guard try activeAccountKey() != key else { return false }
             try setMeta("active_account_key", key)
-            try resetSyncState()
-            try run("DELETE FROM library")
             return true
         }
     }
 
-    /// The transcripts folder the cursor and manifest currently belong to.
+    /// The transcripts folder the sync state in use belongs to.
     public func syncRoot() throws -> String? { try meta("sync_root") }
 
-    /// Ties the cursor and manifest to the transcripts folder: a new folder starts the sync
-    /// over so every transcript is written into it. Returns true when it changed.
+    /// Makes `path` the transcripts folder. A folder never synced starts from the beginning,
+    /// so every transcript is written into it. Returns true when it changed from another.
     @discardableResult
     public func activateSyncRoot(_ path: String) throws -> Bool {
         try transaction {
             let old = try meta("sync_root")
             guard old != path else { return false }
             try setMeta("sync_root", path)
-            if old != nil { try resetSyncState() }
             return old != nil
         }
     }
 
-    private func resetSyncState() throws {
-        try setLastSyncSeq(0)
-        try run("DELETE FROM sync_manifest")
-        try run("DELETE FROM meta WHERE key='sync_failures'")
-    }
-
-    /// Runs `body` inside a transaction only while `active_account_key` and `sync_root` still
-    /// match what the sync pass started with, returning false if the account or folder changed.
+    /// Runs `body` inside a transaction only while `scope` is still the active one, returning
+    /// false if the account or folder changed since the sync pass started.
     @discardableResult
-    public func ifSyncContext(account: String?, root: String, _ body: () throws -> Void) throws -> Bool {
+    public func ifSyncScope(_ scope: SyncScope, _ body: () throws -> Void) throws -> Bool {
         try transaction {
-            guard try activeAccountKey() == account && syncRoot() == root else { return false }
+            guard try activeSyncScope() == scope else { return false }
             try body()
             return true
         }
@@ -401,12 +466,17 @@ public final class RecoveryJournal: @unchecked Sendable {
     }
 
     /// Moves what an owner once derived from a credential (`Credential.credentialOwnerKey`)
-    /// holds to `new`, the Milton account id that credential signs in as: its recordings, and
-    /// the journal's active account (keeping its sync state, since it is the same account).
+    /// holds to `new`, the Milton account id that credential signs in as: its recordings, its
+    /// sync state and library (where `new` has none of its own for the same recording or
+    /// folder), and the journal's active account.
     public func reown(from old: String, to new: String) throws {
         guard old != new else { return }
         try transaction {
             try run("UPDATE recordings SET account_key=? WHERE account_key=?", [.text(new), .text(old)])
+            for table in ["sync_cursors", "sync_files", "sync_failures", "library_items"] {
+                try run("UPDATE OR IGNORE \(table) SET account=? WHERE account=?", [.text(new), .text(old)])
+                try run("DELETE FROM \(table) WHERE account=?", [.text(old)])
+            }
             if try activeAccountKey() == old { try setMeta("active_account_key", new) }
         }
     }
@@ -579,7 +649,7 @@ public final class RecoveryJournal: @unchecked Sendable {
         }
     }
 
-    // MARK: Sync manifest
+    // MARK: Sync manifest (per scope)
 
     public struct ManifestRow: Sendable, Equatable {
         public var recordingID: String
@@ -590,25 +660,32 @@ public final class RecoveryJournal: @unchecked Sendable {
         public var tombstonedLocalEdit: Bool
     }
 
-    public func manifest(_ recordingID: String) throws -> ManifestRow? {
-        try query("SELECT recording_id, relative_path, last_synced_sha256, sync_seq, tombstoned, tombstoned_local_edit FROM sync_manifest WHERE recording_id=?",
-                  [.text(recordingID)]).first.map {
+    /// What sync last wrote for `recordingID` in `scope` (default: the active one).
+    public func manifest(_ recordingID: String, in scope: SyncScope? = nil) throws -> ManifestRow? {
+        let sc = try scope ?? activeSyncScope()
+        return try query("""
+          SELECT recording_id, relative_path, last_synced_sha256, sync_seq, tombstoned, tombstoned_local_edit FROM sync_files
+          WHERE account=? AND root=? AND recording_id=?
+          """, [.text(sc.account), .text(sc.root), .text(recordingID)]).first.map {
             ManifestRow(recordingID: $0[0].text!, relativePath: $0[1].text!, lastSyncedSHA256: $0[2].text, syncSeq: $0[3].int!,
                         tombstoned: $0[4].int == 1, tombstonedLocalEdit: $0[5].int == 1)
         }
     }
 
-    public func upsertManifest(_ m: ManifestRow) throws {
+    public func upsertManifest(_ m: ManifestRow, in scope: SyncScope? = nil) throws {
+        let sc = try scope ?? activeSyncScope()
         try run("""
-          INSERT INTO sync_manifest(recording_id, relative_path, last_synced_sha256, sync_seq, tombstoned, tombstoned_local_edit, updated_at)
-          VALUES(?,?,?,?,?,?,?)
-          ON CONFLICT(recording_id) DO UPDATE SET relative_path=excluded.relative_path, last_synced_sha256=excluded.last_synced_sha256,
-            sync_seq=excluded.sync_seq, tombstoned=excluded.tombstoned, tombstoned_local_edit=excluded.tombstoned_local_edit, updated_at=excluded.updated_at
-          """, [.text(m.recordingID), .text(m.relativePath), .opt(m.lastSyncedSHA256), .int(m.syncSeq),
-                .int(m.tombstoned ? 1 : 0), .int(m.tombstonedLocalEdit ? 1 : 0), .real(Date().timeIntervalSince1970)])
+          INSERT INTO sync_files(account, root, recording_id, relative_path, last_synced_sha256, sync_seq, tombstoned,
+                                 tombstoned_local_edit, updated_at)
+          VALUES(?,?,?,?,?,?,?,?,?)
+          ON CONFLICT(account, root, recording_id) DO UPDATE SET relative_path=excluded.relative_path,
+            last_synced_sha256=excluded.last_synced_sha256, sync_seq=excluded.sync_seq, tombstoned=excluded.tombstoned,
+            tombstoned_local_edit=excluded.tombstoned_local_edit, updated_at=excluded.updated_at
+          """, [.text(sc.account), .text(sc.root), .text(m.recordingID), .text(m.relativePath), .opt(m.lastSyncedSHA256),
+                .int(m.syncSeq), .int(m.tombstoned ? 1 : 0), .int(m.tombstonedLocalEdit ? 1 : 0), .real(Date().timeIntervalSince1970)])
     }
 
-    // MARK: Library cache (what sync last said about each recording)
+    // MARK: Library cache (what sync last said about each recording, per account)
 
     public struct LibraryRow: Sendable, Equatable, Identifiable {
         public var id: String
@@ -620,24 +697,56 @@ public final class RecoveryJournal: @unchecked Sendable {
         public var deleted: Bool
     }
 
-    public func upsertLibrary(_ r: LibraryRow) throws {
+    public func upsertLibrary(_ r: LibraryRow, account: String? = nil) throws {
+        let a = try account ?? activeSyncScope().account
         try run("""
-          INSERT INTO library(recording_id, sync_seq, status, title, recorded_at, duration_ms, deleted) VALUES(?,?,?,?,?,?,?)
-          ON CONFLICT(recording_id) DO UPDATE SET sync_seq=excluded.sync_seq, status=excluded.status, title=excluded.title,
+          INSERT INTO library_items(account, recording_id, sync_seq, status, title, recorded_at, duration_ms, deleted)
+          VALUES(?,?,?,?,?,?,?,?)
+          ON CONFLICT(account, recording_id) DO UPDATE SET sync_seq=excluded.sync_seq, status=excluded.status, title=excluded.title,
             recorded_at=COALESCE(excluded.recorded_at, recorded_at), duration_ms=excluded.duration_ms, deleted=excluded.deleted
-          """, [.text(r.id), .int(r.syncSeq), .opt(r.status), .opt(r.title), .opt(r.recordedAt),
+          """, [.text(a), .text(r.id), .int(r.syncSeq), .opt(r.status), .opt(r.title), .opt(r.recordedAt),
                 r.durationMs.map { .int($0) } ?? .null, .int(r.deleted ? 1 : 0)])
     }
 
-    public func librarySyncSeq(_ id: String) throws -> Int64? {
-        try query("SELECT sync_seq FROM library WHERE recording_id=?", [.text(id)]).first?.first?.int
+    public func librarySyncSeq(_ id: String, account: String? = nil) throws -> Int64? {
+        let a = try account ?? activeSyncScope().account
+        return try query("SELECT sync_seq FROM library_items WHERE account=? AND recording_id=?", [.text(a), .text(id)]).first?.first?.int
     }
 
+    /// The active account's library, newest first.
     public func library(includeDeleted: Bool = false, limit: Int = 500) throws -> [LibraryRow] {
-        try query("SELECT recording_id, sync_seq, status, title, recorded_at, duration_ms, deleted FROM library \(includeDeleted ? "" : "WHERE deleted=0") ORDER BY recorded_at DESC LIMIT ?",
-                  [.int(Int64(limit))]).map {
+        let a = try activeSyncScope().account
+        return try query("""
+          SELECT recording_id, sync_seq, status, title, recorded_at, duration_ms, deleted FROM library_items
+          WHERE account=? \(includeDeleted ? "" : "AND deleted=0") ORDER BY recorded_at DESC LIMIT ?
+          """, [.text(a), .int(Int64(limit))]).map {
             LibraryRow(id: $0[0].text!, syncSeq: $0[1].int!, status: $0[2].text, title: $0[3].text, recordedAt: $0[4].text,
                        durationMs: $0[5].int, deleted: $0[6].int == 1)
         }
+    }
+
+    // MARK: Sync failures (per scope)
+
+    /// Counts one more failed attempt at `recordingID`'s item `syncSeq` in `scope` (a newer
+    /// item for the same recording starts the count over) and returns the count.
+    @discardableResult
+    public func noteSyncFailure(_ recordingID: String, syncSeq: Int64, error: String, in scope: SyncScope) throws -> Int {
+        try transaction {
+            let prior = try query("SELECT sync_seq, attempts FROM sync_failures WHERE account=? AND root=? AND recording_id=?",
+                                  [.text(scope.account), .text(scope.root), .text(recordingID)]).first
+            let attempts = (prior?[0].int == syncSeq ? Int(prior?[1].int ?? 0) : 0) + 1
+            try run("""
+              INSERT INTO sync_failures(account, root, recording_id, sync_seq, attempts, last_error) VALUES(?,?,?,?,?,?)
+              ON CONFLICT(account, root, recording_id) DO UPDATE SET sync_seq=excluded.sync_seq, attempts=excluded.attempts,
+                last_error=excluded.last_error
+              """, [.text(scope.account), .text(scope.root), .text(recordingID), .int(syncSeq), .int(Int64(attempts)), .text(error)])
+            return attempts
+        }
+    }
+
+    /// Forgets `recordingID`'s failures in `scope` once an item for it applied.
+    public func clearSyncFailure(_ recordingID: String, in scope: SyncScope) throws {
+        try run("DELETE FROM sync_failures WHERE account=? AND root=? AND recording_id=?",
+                [.text(scope.account), .text(scope.root), .text(recordingID)])
     }
 }

@@ -214,7 +214,7 @@ final class UploadTests: TempDirTestCase {
 
     /// Each account uploads only its own recordings: another account's pending audio stays
     /// on this Mac untouched, one made while signed out uploads only once the person adds it,
-    /// and switching accounts starts the library and sync over.
+    /// and a newly signed-in account starts with its own empty library and sync state.
     func testRecordingsUploadOnlyToTheAccountThatMadeThem() async throws {
         let j = try RecoveryJournal(directory: tmp)
         let backend = FakeVoiceBackend()

@@ -422,11 +422,12 @@ final class AppModel {
         do {
             switch try await AccountVerification.verify(auth: auth, api: api, journal: journal) {
             case .active(let id, let summary, let s, let switched):
-                if switched || accountKey != id {
-                    if switched { library = [] }
-                    rebuildSync()
-                }
+                let changed = switched || accountKey != id
                 accountKey = id
+                if changed {
+                    rebuildSync()
+                    refreshLocal() // that account's own library
+                }
                 signedIn = summary
                 settings = s
             case .superseded:

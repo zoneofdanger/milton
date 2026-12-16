@@ -122,8 +122,11 @@ signed for distribution yet; the voice API it calls has been live since 2026-12-
 - The journal is SQLite (`~/Library/Application Support/MiltonVoice/journal.db`, WAL,
   `synchronous=FULL`, `fullfsync` and `checkpoint_fullfsync` on), in a folder excluded from
   Time Machine. It holds recordings, segments, anchors, route changes, upload sessions with
-  their confirmed offsets, each FLAC's size, SHA-256 and CRC32C, the sync manifest and the
-  sync cursor. It holds no token or key.
+  their confirmed offsets, each FLAC's size, SHA-256 and CRC32C, and per account and
+  transcripts folder the sync cursor, manifest and failed items. It holds no token or key.
+  A journal an earlier version wrote is migrated in place when it opens (version 2's one
+  cursor and manifest become its active account's and folder's); recordings are never
+  dropped.
 - On sleep (`NSWorkspace.willSleepNotification`) the inputs stop first, the capture queue
   gets at most 25 ms to drain what it holds, the converters' tails are written and the
   open segments sealed locally, with no network call. At launch and on wake, crash
@@ -205,8 +208,7 @@ signed for distribution yet; the voice API it calls has been live since 2026-12-
   overtaken by a newer sign-in or sign-out changes nothing. Recordings an earlier version
   tagged with an owner derived from the credential (`oauth:` and the SHA-256 of the token's
   issuer and subject, or `key:` and the SHA-256 of the key's public `mk_<id>` part) move to
-  that account when it is confirmed. Switching account clears the cached library
-  (transcript files stay).
+  that account when it is confirmed, with their sync state and library.
 - Credentials live only in the Keychain, as one item, so the access and refresh tokens
   always change together. The item asks for
   `kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly`, but in the file-based login keychain
@@ -230,9 +232,12 @@ signed for distribution yet; the voice API it calls has been live since 2026-12-
   after five failed tries it is skipped. A systemic storage error (unwritable folder,
   read-only volume, out of space, or SQLite failure) stops the page immediately and never
   skips items.
-- The cursor and manifest belong to the transcripts folder and active account: choosing
-  another folder or switching accounts invalidates and cancels any running sync, starts the
-  sync over, and prevents stale pages from updating the reset state.
+- The cursor, manifest and failed items belong to one account and transcripts folder, and
+  the cached library to one account; switching never clears another's. Choosing another
+  folder or switching accounts invalidates and cancels any running sync, so a stale page
+  never writes into the new pair. A folder or account never synced starts from the
+  beginning; switching back carries on where that pair left off, so a recording deleted
+  on Milton meanwhile still has its unmodified file moved to `.trash`.
 - Each recording has one file, `YYYY/MM/YYYY-MM-DD-HHmm-<first 8 of its id>.md` in the
   Mac's time zone when first written, so a retitle keeps it. Writes go to a temp file
   beside it and `rename()`.

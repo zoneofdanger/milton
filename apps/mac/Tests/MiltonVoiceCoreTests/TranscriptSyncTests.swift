@@ -189,6 +189,35 @@ final class TranscriptSyncTests: TempDirTestCase {
         XCTAssertTrue(FileManager.default.fileExists(atPath: elsewhere.appendingPathComponent("2026/12/2026-12-15-1205-abcdef12.md").path))
     }
 
+    /// Each account keeps its own cursor and manifest per folder: a recording deleted on Milton
+    /// while another account was signed in still has its unmodified file moved to the trash
+    /// once its account is back, and the cursor carries on where that account left off.
+    func testSwitchingAccountAndBackKeepsTrackOfItsFiles() async throws {
+        let j = try RecoveryJournal(directory: tmp.appendingPathComponent("j"))
+        let written: [String: Any] = ["next_seq": 1, "has_more": false, "items": [
+            ["id": id, "sync_seq": 1, "deleted": false, "status": "ready", "title": "Vendor sync", "recorded_at": recordedAt, "markdown": "md\n"],
+        ]]
+        let empty: [String: Any] = ["next_seq": 0, "has_more": false, "items": [Any]()]
+        let deleted: [String: Any] = ["next_seq": 2, "has_more": false, "items": [["id": id, "sync_seq": 2, "deleted": true]]]
+        let t = ScriptedTransport([(200, [:], json(written)), (200, [:], json(empty)), (200, [:], json(deleted))])
+        let api = VoiceAPIClient(baseURL: URL(string: "https://voice.test")!, transport: t, auth: StaticAuth())
+        try j.activateAccount("account-a")
+        _ = try await engine(j, api: api).syncNow()
+        XCTAssertTrue(FileManager.default.fileExists(atPath: file.path))
+
+        try j.activateAccount("account-b")
+        _ = try await engine(j, api: api).syncNow()
+        XCTAssertEqual(try j.library(), [], "B never sees A's library")
+        XCTAssertNil(try j.manifest(id))
+
+        try j.activateAccount("account-a")
+        XCTAssertEqual(try j.library().map(\.id), [id], "A's library is back")
+        let r = try await engine(j, api: api).syncNow()
+        XCTAssertEqual(r.trashed, [".trash/2026-12-15-1205-abcdef12.md"])
+        XCTAssertFalse(FileManager.default.fileExists(atPath: file.path))
+        XCTAssertEqual(t.requests.map { $0.url!.query! }, ["after_seq=0&limit=50", "after_seq=0&limit=50", "after_seq=1&limit=50"])
+    }
+
     /// A malformed id is skipped, a stale item never goes back, and an item that keeps
     /// failing holds the cursor only for a few tries, never the items after it.
     func testBadStaleAndFailingItemsNeverWedgeTheRest() async throws {

@@ -22,7 +22,9 @@ import os
 /// - Concurrent `syncNow()` calls share one run, so pages never interleave; an item older
 ///   than what was applied for its recording, or with a malformed id, is skipped; one item
 ///   that keeps failing is retried a few times and then skipped, so it never wedges the rest.
-/// - The cursor and manifest belong to the transcripts folder: a new folder starts over.
+/// - The cursor, manifest and failures belong to one account and transcripts folder
+///   (`RecoveryJournal.SyncScope`): a folder never synced starts over, and switching account
+///   or folder and back carries on where that pair left off.
 public actor TranscriptSyncEngine {
     public struct Report: Sendable, Equatable {
         public var written = 0
@@ -137,14 +139,14 @@ public actor TranscriptSyncEngine {
         guard !isInvalidated, !Task.isCancelled else { return Report() }
         if activateRootOnStart { try journal.activateSyncRoot(syncRoot) }
         let activeAccount = try journal.activeAccountKey()
-        let context = (account: activeAccount, root: syncRoot)
+        let scope = RecoveryJournal.SyncScope(account: activeAccount ?? "", root: syncRoot)
         func stillValid() throws -> Bool {
             guard !isInvalidated, !Task.isCancelled else { return false }
-            return try journal.activeAccountKey() == activeAccount && journal.syncRoot() == syncRoot
+            return try journal.activeSyncScope() == scope
         }
+        guard try stillValid() else { return Report() }
         var report = Report()
-        var cursor = try journal.lastSyncSeq()
-        var failures = try loadFailures()
+        var cursor = try journal.lastSyncSeq(in: scope)
         while true {
             guard try stillValid() else { return report }
             let page: SyncPage
@@ -164,10 +166,9 @@ public actor TranscriptSyncEngine {
             var systemic: Error?
             for item in page.items {
                 guard try stillValid() else { return report }
-                let key = "\(item.id)@\(item.syncSeq)"
                 do {
-                    try apply(item, into: &report, context: context)
-                    failures[key] = nil
+                    try apply(item, into: &report, scope: scope)
+                    if !(try journal.ifSyncScope(scope) { try journal.clearSyncFailure(item.id, in: scope) }) { return report }
                 } catch VoiceError.accountChanged {
                     return report
                 } catch {
@@ -178,79 +179,69 @@ public actor TranscriptSyncEngine {
                         systemic = error
                         break
                     }
-                    let n = (failures[key] ?? 0) + 1
+                    var n = 0
+                    guard try journal.ifSyncScope(scope, {
+                        n = try journal.noteSyncFailure(item.id, syncSeq: item.syncSeq, error: "\(error)", in: scope)
+                    }) else { return report }
                     if n >= Self.maxItemAttempts {
-                        failures[key] = nil
+                        try journal.ifSyncScope(scope) { try journal.clearSyncFailure(item.id, in: scope) }
                         report.skipped.append(item.id)
                     } else {
-                        failures[key] = n
                         report.failed.append(item.id)
                         hold = min(hold ?? .max, item.syncSeq - 1)
                     }
                 }
             }
             guard try stillValid() else { return report }
-            let committed = try journal.ifSyncContext(account: activeAccount, root: syncRoot) {
-                let saved = try journal.lastSyncSeq()
+            let committed = try journal.ifSyncScope(scope) {
+                let saved = try journal.lastSyncSeq(in: scope)
                 let target = min(page.nextSeq, hold ?? .max)
-                if target > saved { try journal.setLastSyncSeq(target) }
-                if hold != nil { try saveFailures(failures) }
+                if target > saved { try journal.setLastSyncSeq(target, in: scope) }
             }
             guard committed else { return report }
             if let systemic { throw systemic }
             if page.nextSeq > cursor { cursor = page.nextSeq } else { break }
             if !page.hasMore || page.items.isEmpty || hold != nil { break }
         }
-        guard try stillValid() else { return report }
-        try journal.ifSyncContext(account: activeAccount, root: syncRoot) {
-            try saveFailures(failures)
-        }
         return report
-    }
-
-    private func loadFailures() throws -> [String: Int] {
-        guard let s = try journal.meta("sync_failures"), let d = s.data(using: .utf8) else { return [:] }
-        return (try? JSONDecoder().decode([String: Int].self, from: d)) ?? [:]
-    }
-
-    private func saveFailures(_ f: [String: Int]) throws {
-        try journal.setMeta("sync_failures", String(decoding: try JSONEncoder().encode(f), as: UTF8.self))
     }
 
     /// Applies one change (public so tests and recovery can drive it without the network).
     public func apply(_ item: SyncItem) throws -> Report {
         var r = Report()
-        try apply(item, into: &r, context: nil)
+        try apply(item, into: &r, scope: nil)
         return r
     }
 
     private func apply(_ item: SyncItem, into report: inout Report,
-                       context: (account: String?, root: String)?) throws {
+                       scope: RecoveryJournal.SyncScope?) throws {
         // The id names a file path and a journal row: only a lowercase UUID is accepted.
         guard VoiceAPIClient.isRecordingID(item.id) else { report.skipped.append(item.id); return }
         // Never go back: an item no newer than what was applied for this recording is stale.
-        if let m = try journal.manifest(item.id), item.syncSeq <= m.syncSeq { report.unchanged += 1; return }
+        if let m = try journal.manifest(item.id, in: scope), item.syncSeq <= m.syncSeq { report.unchanged += 1; return }
         let row = RecoveryJournal.LibraryRow(id: item.id, syncSeq: item.syncSeq, status: item.deleted ? "deleted" : item.status,
                                              title: item.title, recordedAt: item.recordedAt, durationMs: item.durationMs, deleted: item.deleted)
-        if let context {
+        if let scope {
             guard !isInvalidated, !Task.isCancelled else { throw VoiceError.accountChanged }
-            let ok = try journal.ifSyncContext(account: context.account, root: context.root) {
-                if item.syncSeq > (try journal.librarySyncSeq(item.id) ?? 0) { try journal.upsertLibrary(row) }
+            let ok = try journal.ifSyncScope(scope) {
+                if item.syncSeq > (try journal.librarySyncSeq(item.id, account: scope.account) ?? 0) {
+                    try journal.upsertLibrary(row, account: scope.account)
+                }
             }
             guard ok else { throw VoiceError.accountChanged }
         } else if item.syncSeq > (try journal.librarySyncSeq(item.id) ?? 0) {
             try journal.upsertLibrary(row)
         }
-        if item.deleted { return try tombstone(item, into: &report, context: context) }
+        if item.deleted { return try tombstone(item, into: &report, scope: scope) }
         guard let markdown = item.markdown else { return }
-        try write(markdown, item, into: &report, context: context)
+        try write(markdown, item, into: &report, scope: scope)
     }
 
     // MARK: Writes
 
     private func write(_ markdown: String, _ item: SyncItem, into report: inout Report,
-                       context: (account: String?, root: String)?) throws {
-        let existing = try journal.manifest(item.id)
+                       scope: RecoveryJournal.SyncScope?) throws {
+        let existing = try journal.manifest(item.id, in: scope)
         let rel = existing?.relativePath ?? Self.relativePath(recordedAt: item.recordedAt.flatMap(ISO8601.date) ?? now(),
                                                              recordingID: item.id, timeZone: timeZone)
         let url = root.appendingPathComponent(rel)
@@ -292,9 +283,9 @@ public actor TranscriptSyncEngine {
                 report.conflicts.append(Self.relative(conflict, to: root))
             }
         }
-        if let context {
-            let ok = try journal.ifSyncContext(account: context.account, root: context.root) {
-                try journal.upsertManifest(manifest)
+        if let scope {
+            let ok = try journal.ifSyncScope(scope) {
+                try journal.upsertManifest(manifest, in: scope)
             }
             guard ok else { throw VoiceError.accountChanged }
         } else {
@@ -375,7 +366,7 @@ public actor TranscriptSyncEngine {
     // MARK: Tombstones
 
     private func tombstone(_ item: SyncItem, into report: inout Report,
-                           context: (account: String?, root: String)?) throws {
+                           scope: RecoveryJournal.SyncScope?) throws {
         // Audio the server never accepted is the only copy: never delete it. Upload it again
         // only if finalize was never asked; otherwise the person may have deleted it
         // elsewhere, so it waits for them as deleted_on_server.
@@ -390,7 +381,7 @@ public actor TranscriptSyncEngine {
                 report.reuploads.append(rec.id)
             }
         }
-        guard var m = try journal.manifest(item.id) else { return }
+        guard var m = try journal.manifest(item.id, in: scope) else { return }
         m.syncSeq = item.syncSeq
         let url = root.appendingPathComponent(m.relativePath)
         if FileManager.default.fileExists(atPath: url.path) {
@@ -404,9 +395,9 @@ public actor TranscriptSyncEngine {
             }
         }
         m.tombstoned = true
-        if let context {
-            let ok = try journal.ifSyncContext(account: context.account, root: context.root) {
-                try journal.upsertManifest(m)
+        if let scope {
+            let ok = try journal.ifSyncScope(scope) {
+                try journal.upsertManifest(m, in: scope)
             }
             guard ok else { throw VoiceError.accountChanged }
         } else {

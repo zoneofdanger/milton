@@ -953,10 +953,10 @@ export const loopbackHttpStages: readonly IntegrationStage<ServerIntegrationCont
             ).status;
           assert.equal(await userInfo(), 200, "the assistant's token works");
           const assistantTools = () => toolsWith(grant.access_token);
-          assert.equal(await assistantTools(), 2, "the assistant reaches MCP");
+          assert.equal(await assistantTools(), 5, "the assistant reaches MCP");
           assert.equal(
             await toolsWith(birchGrant.access_token),
-            2,
+            5,
             "Birch's assistant reaches MCP",
           );
           assert.equal(
@@ -1205,7 +1205,7 @@ export const loopbackHttpStages: readonly IntegrationStage<ServerIntegrationCont
           // Birch can authorize it again.
           assert.equal(
             await toolsWith(birchGrant.access_token),
-            2,
+            5,
             "Birch's assistant still reaches MCP",
           );
           const refreshed = await oidc.refreshTokenGrant(
@@ -1215,12 +1215,12 @@ export const loopbackHttpStages: readonly IntegrationStage<ServerIntegrationCont
           );
           assert.equal(
             await toolsWith(refreshed.access_token),
-            2,
+            5,
             "Birch's refreshed token reaches MCP",
           );
           assert.equal(
             await toolsWith((await connect(birch, shared)).access_token),
-            2,
+            5,
             "Birch reconnects the cleared registration",
           );
           assert.deepEqual(outbound, [], "no request left the machine");

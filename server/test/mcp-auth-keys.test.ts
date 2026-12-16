@@ -41,11 +41,13 @@ import {
 
 // The three transcript tools, on every connection after the memo tools: read
 // only, and the same answer for the same call (docs/voice.md).
-const transcriptTools = [
-  ["list_transcripts", "List transcripts"],
-  ["search_transcripts", "Search transcripts"],
-  ["get_transcript", "Get transcript"],
-].map(([name, title]) => ({
+const transcriptTools = (
+  [
+    ["list_transcripts", "List transcripts"],
+    ["search_transcripts", "Search transcripts"],
+    ["get_transcript", "Get transcript"],
+  ] as const
+).map(([name, title]) => ({
   name,
   title,
   annotations: {

@@ -607,9 +607,50 @@ describe("gemini-3.5-transcribe", () => {
     );
     expect(code(reply([], 0))).toBe("malformed_response");
     expect(code(null)).toBe("malformed_response");
-    expect(code(reply([part("spk:0", [["Hello", "soon", "1.0s"]])]))).toBe(
-      "malformed_response",
-    );
+    // A reply of the wrong shape may come back whole: every malformed one
+    // is retryable.
+    for (const bad of [
+      null,
+      { candidates: [] },
+      { candidates: [{ finishReason: "STOP", content: { parts: {} } }] },
+      reply([{ audioTranscription: { text: 7, speakerLabel: "spk:0" } }]),
+      reply([
+        {
+          audioTranscription: {
+            text: "Hi",
+            speakerLabel: "spk:0",
+            words: [{ word: 7 }],
+          },
+        },
+      ]),
+    ]) {
+      try {
+        parseTranscribeResponse(bad, { offsetMs: 0, speechRegions: [] });
+        throw new Error("parsed");
+      } catch (e) {
+        expect(e).toMatchObject({
+          code: "malformed_response",
+          retryable: true,
+        });
+      }
+    }
+    // A word without a timestamp keeps its place, borrowing its neighbor's
+    // time, instead of failing the call.
+    const untimed = part("spk:0", [
+      ["Hello", "0.100s", "0.400s"],
+      ["there", "soon", "never"],
+      ["Dana", "0.900s", "1.200s"],
+    ]);
+    expect(
+      parseTranscribeResponse(reply([untimed]), {
+        offsetMs: 0,
+        speechRegions: [{ startMs: 0, endMs: 2_000 }],
+      }).utterances[0]!.words,
+    ).toEqual([
+      { text: "Hello", startMs: 100, endMs: 400 },
+      { text: "there", startMs: 400, endMs: 400 },
+      { text: "Dana", startMs: 900, endMs: 1_200 },
+    ]);
   });
 
   test("calls v1beta1 in locations/global with a bearer token; refuses windows over 25 minutes; marks 429 and 5xx retryable", async () => {

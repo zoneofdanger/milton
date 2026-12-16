@@ -72,6 +72,12 @@ interface RawPart {
   };
 }
 
+/** A fetch or body read stopped by its signal (a deadline or the stage's
+ * abort), which callers tell apart from a bad reply. */
+export const aborted = (error: unknown) =>
+  error instanceof Error &&
+  (error.name === "AbortError" || error.name === "TimeoutError");
+
 /** "1.250s" -> 1250. */
 function offsetMs(value: unknown): number | undefined {
   if (typeof value !== "string" || !/^\d+(\.\d+)?s$/.test(value)) return;
@@ -85,12 +91,39 @@ const clean = (text: string) => text.replaceAll("\u0000", "").toWellFormed();
 /** Text left after punctuation and spaces: a stray artifact has at most 2. */
 const meaningful = (text: string) => text.replace(/[^\p{L}\p{N}]/gu, "").length;
 
+/** Word timestamps, filled in where the reply left some out: a word missing
+ * one end takes the other, and a word missing both takes the end of the word
+ * before it (or the start of the word after it, if it comes first), so it
+ * keeps its place with no length. That adds no silence and removes none, so
+ * no turn split or window cut moves. Undefined when no word in the part is
+ * timed: the part is then untimed. */
+function timedWords(raw: RawWord[], offset: number) {
+  const words = raw.map((w) => {
+    if (typeof w?.word !== "string")
+      throw new TranscriptionError("malformed_response", true);
+    const start = offsetMs(w.startOffset) ?? offsetMs(w.endOffset);
+    const end = offsetMs(w.endOffset) ?? start;
+    return { text: clean(w.word), start, end };
+  });
+  if (!words.some((w) => w.start !== undefined)) return undefined;
+  let before: number | undefined;
+  const next = (i: number) => words.slice(i).find((w) => w.start !== undefined);
+  return words.map((w, i): TranscribedWord => {
+    const start = w.start ?? before ?? next(i)!.start!;
+    const end = w.start === undefined ? start : Math.max(start, w.end!);
+    before = end;
+    return { text: w.text, startMs: start + offset, endMs: end + offset };
+  });
+}
+
 /** Parses one generateContent response into utterances in whole-track time.
- * A blocked prompt, no candidate, a finish other than STOP or no AUDIO token
- * count is refused; a STOP with no parts is silence (no utterances). A part without word
- * timestamps keeps its text, timed at the end of the utterance before it. An
- * utterance of at most 2 letters or digits outside every speech region is an
- * artifact and is dropped. */
+ * A blocked prompt or a finish other than STOP is refused; no candidate, no
+ * finish reason, no AUDIO token count or a body of the wrong shape is
+ * malformed and retryable (the same request may come back whole); a STOP with
+ * no parts is silence (no utterances). A part without word timestamps keeps
+ * its text, timed at the end of the utterance before it. An utterance of at
+ * most 2 letters or digits outside every speech region is an artifact and is
+ * dropped. */
 export function parseTranscribeResponse(
   json: unknown,
   {
@@ -104,7 +137,7 @@ export function parseTranscribeResponse(
   },
 ): { utterances: TranscribedUtterance[]; audioSeconds: number } {
   if (!json || typeof json !== "object")
-    throw new TranscriptionError("malformed_response");
+    throw new TranscriptionError("malformed_response", true);
   const body = json as {
     promptFeedback?: { blockReason?: unknown };
     candidates?: unknown;
@@ -125,32 +158,22 @@ export function parseTranscribeResponse(
   if (finish !== "STOP")
     throw new TranscriptionError("malformed_response", true);
   const parts = candidate?.content?.parts ?? [];
-  if (!Array.isArray(parts)) throw new TranscriptionError("malformed_response");
+  if (!Array.isArray(parts))
+    throw new TranscriptionError("malformed_response", true);
   const utterances: TranscribedUtterance[] = [];
   let cursor = windowStartMs;
   for (const part of parts as RawPart[]) {
     const t = part?.audioTranscription;
     if (!t) continue;
     if (typeof t.text !== "string" || typeof t.speakerLabel !== "string")
-      throw new TranscriptionError("malformed_response");
+      throw new TranscriptionError("malformed_response", true);
     const text = clean(t.text).trim();
     if (!text) continue;
-    const words: TranscribedWord[] = [];
-    for (const w of (Array.isArray(t.words) ? t.words : []) as RawWord[]) {
-      const start = offsetMs(w?.startOffset);
-      const end = offsetMs(w?.endOffset);
-      if (
-        typeof w?.word !== "string" ||
-        start === undefined ||
-        end === undefined
-      )
-        throw new TranscriptionError("malformed_response");
-      words.push({
-        text: clean(w.word),
-        startMs: start + offset,
-        endMs: Math.max(start, end) + offset,
-      });
-    }
+    const words =
+      timedWords(
+        (Array.isArray(t.words) ? t.words : []) as RawWord[],
+        offset,
+      ) ?? [];
     const startMs = words[0]?.startMs ?? cursor;
     const endMs = words.at(-1)?.endMs ?? cursor;
     cursor = Math.max(cursor, endMs);
@@ -230,8 +253,11 @@ export function createGeminiTranscriptionProvider(
       let json: unknown;
       try {
         json = await response.json();
-      } catch {
-        throw new TranscriptionError("malformed_response");
+      } catch (error) {
+        // A deadline or abort while the body streams keeps its own name; a
+        // body cut off or not JSON may come back whole on a retry.
+        if (aborted(error)) throw error;
+        throw new TranscriptionError("malformed_response", true);
       }
       const parsed = parseTranscribeResponse(json, {
         offsetMs: input.offsetMs,

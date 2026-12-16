@@ -15,6 +15,7 @@ import {
   type Summary,
 } from "../types.ts";
 import { timestamp } from "../markdown.ts";
+import { aborted } from "../stt/gemini-transcribe.ts";
 
 export const GEMINI_SUMMARIZE_MODEL = "gemini-4-hydrogen";
 const MAX_TLDR_CHARS = 1_000;
@@ -248,7 +249,10 @@ export function createGeminiSummarizer(options: GeminiSummarizeOptions) {
       let json: unknown;
       try {
         json = await response.json();
-      } catch {
+      } catch (error) {
+        // A deadline or abort keeps its own name; a body cut off or not
+        // JSON may come back whole on a retry.
+        if (aborted(error)) throw error;
         throw new SummarizeError("malformed_response", true);
       }
       return parseSummaryResponse(json, input.speakers, input.segments);

@@ -362,10 +362,14 @@ and a stand-in for Cloud KMS, so they make no network or paid call.
   whole track; one- and two-character fragments outside detected speech are dropped;
   billed seconds come from the AUDIO tokens (25 a second). A blocked prompt or a reply
   cut short (`MAX_TOKENS`) or ending other than `STOP` is refused; one with no
-  candidate, no finish reason or no AUDIO token count is malformed and retryable; a
-  `STOP` with no parts is silence. 429 and 5xx errors are marked retryable. Text loses
-  NUL characters and lone surrogates, which Postgres would refuse. Errors carry the
-  HTTP status, never the reply's text.
+  candidate, no finish reason or no AUDIO token count, a body that could not be read
+  or parsed, or one of the wrong shape is malformed and retryable; a `STOP` with no
+  parts is silence. A word missing a timestamp takes its other end, or the end of the
+  word before it, so it keeps its place without adding or removing a pause. 429 and
+  5xx errors are marked retryable, and their body is cancelled unread. A deadline or
+  abort while the body streams stays a `TimeoutError` or `AbortError`. Text loses NUL
+  characters and lone surrogates, which Postgres would refuse. Errors carry the HTTP
+  status, never the reply's text.
 - `summarize/gemini-summarize`: `gemini-4-hydrogen` through Vertex AI's `v1` API in
   `locations/global`, with low thinking and JSON output: a title, a one-line TL;DR, a
   Markdown summary and suggested names for remote speakers, each kept only when its

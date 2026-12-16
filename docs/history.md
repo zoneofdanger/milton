@@ -23,6 +23,83 @@ Earlier records are in git history: the last runbook holding them is at commit 4
 (`git show 492b96a:server/deploy/README.md`), and the runbook's later versions are in
 `git log -p server/deploy/README.md` until 2026-11-10, when this file began.
 
+## 2026-12-16: Voice schema and the transcript tools (`milton-*-voice-143303d`, Drizzle `0019`, PRs #294, #295)
+
+- **#294 and #295 (`143303d8`), schema and server, with Peter's "Go" in T3 Code on
+  2026-12-16 PST to the release brief's stages 1 and 2** (the schema, then the server
+  release; the voice services, their cloud resources and `voice_enabled` wait for a
+  second go). MCP now lists five tools: `list_transcripts`, `search_transcripts` and
+  `get_transcript`, read-only, beside `get_report` and `create_memo`, which are
+  unchanged, as are the server instructions. No account has a recording, so the new
+  tools answer empty lists. The image also carries `voice-api.js` and
+  `voice-worker.js`, which no service runs. No secret changed; auth and the site were
+  not released.
+- **Plan review:** a read-only cold review of the release plan (Gemini 4 Carbon, high)
+  asked for changes to the later stages (the voice deploys' identities and mounts, the
+  floor `voice_enabled` raises, queue and bucket settings); its quoted sources were
+  checked against `origin/main` and folded in. Nothing it found touched stages 1 and 2.
+- **Database step** ([migrations](deploy/migrations.md#the-voice-release)):
+  - Read-only preflight: journal 19, 0 `voice_*` tables, no `milton_voice_runtime`,
+    native ledger 11, `usage_calls` 1,836 rows (408 kB), 0 `pending` lifecycle rows.
+  - Rehearsed all four steps on a throwaway Neon branch of production
+    (`rehearse-0019-voice-2026-12-16`, 12:19:39Z to 12:20:02Z, each exit 0; Neon's branch
+    role list gained `milton_voice_runtime` as `no_login`), then deleted the branch.
+  - Manual Neon snapshot `snap-wild-silence-amcg062g` (`before-0019-voice-pr294`,
+    12:20:20Z) plus a private mode-0600 `pg_dump` checkpoint, deleted after the gate.
+  - As `neondb_owner`, `bun --no-env-file run --cwd server db:migrate` applied
+    `0019_voice` (12:20:59Z to 12:21:05Z, `PASS`, production host, journal 20 entries)
+    and `psql -X -v ON_ERROR_STOP=1 -f server/migrations/018-voice-roles.sql`
+    (12:21:06Z to 12:21:10Z). `pg_roles` and Neon's branch role list then agreed:
+    `milton_voice_runtime`, no login, plain, no memberships, `statement_timeout=30s` and
+    `lock_timeout=10s`; `neon_superuser` gained no member.
+  - As `milton_app_owner` through the direct host, `019-voice-purge.up.sql` (12:21:26Z).
+  - As `milton_auth_delegate` assuming `milton_auth_owner` (`milton-auth-owner-url:2`),
+    the native migrator applied `012-voice-auth-grants` (12:21:29Z to 12:21:35Z).
+  - Verified afterwards: 11 `voice_*` tables, `milton_app.voice_purge` present,
+    `store_config.voice_enabled` false, native ledger 12 with head
+    `012-voice-auth-grants`, the voice login may execute both guard functions,
+    `usage_calls_tool` lists seven tools, and users 16, memos 148 and `usage_calls` 1,836
+    unchanged. `check-runtime-role.ts` printed `ok` for app, MCP and admission through
+    their serving payloads. The serving `7483a444` revisions stayed healthy on the new
+    schema (app and MCP `/health` and auth `/api/auth/ok` 200).
+- **Checks on `143303d8`:** `check-types`, `bun test` (382 pass), `format:check`,
+  `agent-docs check` and `check-migrations.ts` (70 files locked), all exit 0; CI passed
+  on #294 and #295 before their merges.
+- **Deploy** (server image, [the tools-change order](deploy/releases.md#when-mcps-tools-change)):
+  - Server image `sha256:147fb87a9b725e22d1d7591c9b779c26938df0a74e65eee619c434a6de3cabd2`
+    (amd64 `sha256:d5fa7b587671b5f4817a3fa6e39bd83ffe3da4af9941cdf0ac27450744ea1f55`; Node
+    v26.14.0, user `node`, fails closed without secrets, the five entrypoints in
+    `server/dist`), tagged `runtime:server-voice-143303d`, built from a clean
+    `git archive` of `143303d8`.
+  - `milton-e2e-daily` idle (last run 02:07Z; next 14:07Z).
+  - Admission `milton-admit-00040-shx` from `admit.service.json` at `12:24:08Z`
+    (`--dry-run` first; unauthenticated POST 403).
+  - Staged `milton-app-voice-143303d` and `milton-mcp-voice-143303d` with `--no-traffic`
+    (both `Ready`, mounting env `5`, key `2`, as the revisions they replace); moved 100%
+    of traffic on the app at `12:25:02Z` and on MCP at `12:26:24Z`; moved
+    `milton-e2e-daily` and `milton-finish` to the image by `12:29:00Z` with no execution
+    running.
+  - Manual runs passed: `milton-finish-qgg6b` (exit 0, `lifecycle_finish`, `found=0`,
+    `finished=0`, `failed=0`), `milton-e2e-daily-rxqrf` (exit 0, `done`, 5 tools at
+    `mcp_connect`), and `probe-forms.ts` (`PASS: form post reached the sign-in check
+(403)`).
+- **Live checks:** `tools/list` on `mcp.meetmilton.com/mcp` with the test account's
+  connection key names the five tools; app `/health` and `/` 200, HTTP redirect 308; MCP
+  `/health` 200, unauthenticated POST `/mcp` 401, CORS preflight 200, direct `run.app`
+  404 on app and MCP; auth `/api/auth/ok` 200; admit unauthenticated POST 403.
+- **Gate** at `12:38:14Z`: clean, exit 0 with 0 alerts open or opened since `12:20:00Z`,
+  0 `ERROR`+ logs or 5xx across Cloud Run services and jobs, and 0 requests on the older
+  app, MCP or admission revisions after `12:27:00Z`. The first scheduled `milton-finish`
+  run on the new image (`milton-finish-fpg6b` at `12:35:19Z`) succeeded.
+- **Rollback:** code only, in the tools-change order: `milton-app-pg19-20261215`,
+  `milton-mcp-pg19-20261215`, `milton-admit-00039-p8g`, and both jobs to image
+  `sha256:ef156f69…`, with no schema step ([serving](deploy/serving.md)). It takes the
+  transcript tools away. The floor has not moved.
+- **Not done, not observed:** the voice services, bucket, queue, the voice login's
+  password, the purge settings on app and admission, `voice_enabled`, and
+  `voice.meetmilton.com`; a transcript tool called by a real AI; the site, `/tools` and
+  the directory listings, which still say two tools.
+
 ## 2026-12-15: Retire old PG 18 Neon project (`gentle-flower-39594008`)
 
 - **Cleanup after #292, with Peter's "do #2", "get rid of it now safely" and "go" in T3

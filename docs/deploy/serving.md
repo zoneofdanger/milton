@@ -10,23 +10,32 @@ covers:
 
 Rewritten in place by the session running each release, never appended to; the
 release's record goes in [history](../history.md). How to release and roll back:
-[releases](releases.md). As of 2026-12-15 19:02Z (after migrating production Neon
-PostgreSQL from 18 to 19 onto project `delicate-bar-06632826`, endpoint
-`ep-quiet-sound-am9hyagh`: `milton-app-pg19-20261215`, `milton-mcp-pg19-20261215`,
-`milton-admit-00039-p8g`, and `milton-auth-pg19-20261215`, same images as #290 and
-`49f5feff`).
+[releases](releases.md). As of 2026-12-16 12:38Z (after the voice schema and the
+server release of main `143303d8`, #294 and #295: `milton-app-voice-143303d`,
+`milton-mcp-voice-143303d` and `milton-admit-00040-shx`; auth unchanged on
+`milton-auth-pg19-20261215`. No voice service is deployed yet).
 
 ## Services
 
-- **App, MCP, admission, daily check, finish job:** `milton-app-pg19-20261215`,
-  `milton-mcp-pg19-20261215`, `milton-admit-00039-p8g` and jobs `milton-e2e-daily` and
+- **App, MCP, admission, daily check, finish job:** `milton-app-voice-143303d`,
+  `milton-mcp-voice-143303d`, `milton-admit-00040-shx` and jobs `milton-e2e-daily` and
   `milton-finish`, all on image
+  `sha256:147fb87a9b725e22d1d7591c9b779c26938df0a74e65eee619c434a6de3cabd2` (main at
+  `143303d8`, #294 and #295, tagged `runtime:server-voice-143303d`: MCP lists five tools,
+  the three read-only transcript tools beside `get_report` and `create_memo`, and the
+  image carries `voice-api.js` and `voice-worker.js`, which no service runs yet; secret
+  versions unchanged, `milton-app-env:5`, `milton-mcp-env:5` and `milton-admit-env:3`;
+  amd64 manifest, which Cloud Run shows, `sha256:d5fa7b58…`; Node v26.14.0).
+  **Rollback:** app and MCP to `milton-app-pg19-20261215` and `milton-mcp-pg19-20261215`,
+  admit to `milton-admit-00039-p8g`, and both jobs to image
   `sha256:ef156f69c9ba0f235387bb68a6ae316b80d08114392106101671f33354d1f0e0` (main at
-  `7483a444`, #290, tagged `runtime:server-version-7483a44`: MCP server info reports
-  version `1.0.0`, the one root `server.json` states, where it said `0.0.0`; PostgreSQL 19
-  cutover updated only the pinned secret versions to `milton-app-env:5`,
-  `milton-mcp-env:5`, and `milton-admit-env:3`, with no schema or code change; amd64
-  manifest, which Cloud Run shows, `sha256:30b70373…`; Node v26.14.0). **Rollback:** do not
+  `7483a444`, #290, tagged `runtime:server-version-7483a44`; amd64 `sha256:30b70373…`),
+  in the tools-change order, with no schema step: the voice schema is additive and that
+  code never touches it. It takes the three transcript tools away, so AIs holding them
+  get "tool not found" until they reconnect. This target ends when
+  `store_config.voice_enabled` is set ([voice](../voice.md#deletion)): code before
+  `143303d8` does not know the switch and would erase an account without purging its
+  audio. Below that, do not
   route traffic back to pre-2026-12-15 revisions (`milton-*-version-7483a44` and earlier),
   which still pin the PG 18 secret versions (`env:4`/`env:2`) pointing at the frozen PG 18
   project; to roll back code while staying on PG 19, deploy the target image with the PG 19
@@ -245,20 +254,25 @@ PostgreSQL from 18 to 19 onto project `delicate-bar-06632826`, endpoint
 
 ## Schema heads
 
-- Drizzle: `0018_drop_retired_writing`, journal 19 entries (`0000_baseline` to `0018`),
-  applied 2026-12-08 04:41Z (#251): dropped the 5 retired legacy tables (`tweak_citations`,
+- Drizzle: `0019_voice`, journal 20 entries (`0000_baseline` to `0019`), applied
+  2026-12-16 12:21Z (#294): eleven empty `voice_*` tables, `store_config.voice_enabled`
+  (false) and the three transcript tools in `usage_calls_tool`; additive. Before it,
+  `0018_drop_retired_writing` (2026-12-08 04:41Z, #251) dropped the 5 retired legacy tables (`tweak_citations`,
   `tweaks`, `cover_sheets`, `served_reports`, `assistant_disconnects`) and 6 retired
   columns (`memo_changes.{by,tweak_id}`, `memos.{rounds,report_id,served_tweak_ids}`,
   `store_config.limits_json`), and rewrote `memos_first_draft` (without `rounds`) and
   `memo_changes_labels` (`about IS NULL OR about = 'format'`). Pre-migration snapshot below.
-- Native auth ledger: 001–011 (`011-sliding-approval`, 2026-12-09 05:02Z, #256: replaces
+- Native auth ledger: 001–012 (`012-voice-auth-grants`, 2026-12-16 12:21Z, #294: the
+  voice login may execute `binding_status` and `connection_key_status`, nothing else in
+  `milton_guard`). Before it, `011-sliding-approval` (2026-12-09 05:02Z, #256) replaces
   `milton_guard.token_gate` so each new refresh-token row moves its approval's
   `expires_at` to `greatest(expires_at, now() + 30 days)`; checks unchanged, no data
   changed). Additive and backward-compatible with `0ad7def`; its pre-migration snapshot is
   below.
-- Owner files: `000-app-owner.sql` through `017-memo-roles.sql`, all applied (`017` on
-  2026-12-08 04:41Z, restating exact table and column grants on the 4 surviving memo
-  tables). `005-app-roles.sql`, `014-memos-roles.sql` and `016-memo-evidence-roles.sql`
+- Owner files: `000-app-owner.sql` through `019-voice-purge.up.sql`, all applied (`018`
+  and `019` on 2026-12-16 12:21Z: `milton_voice_runtime`, created NOLOGIN with no
+  password yet, the voice grants, and `milton_app.voice_purge`; `017` on 2026-12-08
+  04:41Z, restating exact table and column grants on the 4 surviving memo tables). `005-app-roles.sql`, `014-memos-roles.sql` and `016-memo-evidence-roles.sql`
   name dropped tables and are never rerun.
 
 ## Snapshots to keep
@@ -266,6 +280,9 @@ PostgreSQL from 18 to 19 onto project `delicate-bar-06632826`, endpoint
 - `snap-weathered-lake-amzruufz` (`baseline-pg19-2026-12-15`, 2026-12-15 19:37:56Z, on
   `delicate-bar-06632826` / `br-hidden-bird-amepp9uk`): baseline manual snapshot taken on
   PostgreSQL 19 immediately before deleting the retired PG 18 project.
+- `snap-wild-silence-amcg062g` (`before-0019-voice-pr294`, 2026-12-16 12:20:20Z): before
+  the voice schema. A restore loses every write since, and needs code at or below
+  `7483a444` only if the voice tables must be gone; the serving code runs on either.
 - Manual pre-migration snapshots on `delicate-bar-06632826` are kept until deleted;
   scheduled daily snapshots (11:00 UTC) last 14 days. Pre-PG-19 snapshots on the retired
   project `gentle-flower-39594008` were removed when that project was deleted on 2026-12-15
@@ -338,3 +355,9 @@ PostgreSQL from 18 to 19 onto project `delicate-bar-06632826`, endpoint
   and listed both tools. After #290 the first account's sign-in check was run again and
   Muse's listing reads "Milton 1.0.0". No `get_report` or `create_memo` call from Muse
   has been seen, and its review of the listing has not happened.
+- The transcript tools on a real client (#294): the daily check lists five tools and a
+  hand `tools/list` with the test account's key named them; no AI has called one, and
+  no account has a recording, so every call would answer an empty list.
+- Voice end to end: no voice service, bucket, queue or public address exists, the voice
+  login has no password, and `store_config.voice_enabled` is false
+  ([cloud](cloud.md#voice-services-planned)).

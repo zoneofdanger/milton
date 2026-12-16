@@ -130,8 +130,8 @@ above its login's 30 s statement timeout (its pool sets the same 30 s).
   failed recording start a transcription (429 `retry_limit`): each runs a whole
   transcription again, up to 15 provider tries a track.
 - `POST /v1/recordings/{id}/cancel` (before transcription) and `DELETE
-/v1/recordings/{id}` tombstone the recording: its words, speakers, summaries, chunks
-  and jobs go at once, and unused reserved seconds go back. The tombstone keeps its
+/v1/recordings/{id}` tombstone the recording: its words, speakers, summaries and
+  chunks go at once, and unused reserved seconds go back. The tombstone keeps its
   upload sessions and tracks until its storage is cleared: every session ended, every
   object under its prefixes deleted and a full listing empty; only then is
   `storage_cleared_at` set. If Cloud Storage fails, the removal still answers 200 and

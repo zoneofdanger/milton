@@ -575,9 +575,6 @@ export function voiceStore(db: StoreDatabase, userId: string) {
       VALUES(${id},${userId},${quota.period_key},${seconds})
       ON CONFLICT (recording_id) DO UPDATE SET period_key=EXCLUDED.period_key,reserved_seconds=EXCLUDED.reserved_seconds,settled_at=NULL
       WHERE voice_usage_reservations.settled_at IS NOT NULL`);
-    for (const track of audio)
-      await tx.query(sql`INSERT INTO voice_stt_jobs(user_id,recording_id,track_role,provider,status)
-        VALUES(${userId},${id},${track.role},'gemini','queued') ON CONFLICT (user_id,recording_id,track_role) DO NOTHING`);
     const stage = row.stage_version + 1;
     await touch(
       tx,
@@ -805,7 +802,6 @@ export function voiceStore(db: StoreDatabase, userId: string) {
           sql`voice_summaries`,
           sql`voice_segments`,
           sql`voice_speakers`,
-          sql`voice_stt_jobs`,
         ])
           await tx.query(
             sql`DELETE FROM ${table} WHERE user_id=${userId} AND recording_id=${id}`,
@@ -1163,11 +1159,6 @@ export function voiceWorkerStore(db: StoreDatabase) {
             );
             return { skip: "quota_paused" };
           }
-          // voice_stt_jobs.attempts keeps the lifetime count; the round's
-          // tries are the recording's.
-          await tx.query(
-            sql`UPDATE voice_stt_jobs SET attempts=attempts+1,status='processing',updated_at=now() WHERE user_id=${task.user_id} AND recording_id=${task.recording_id}`,
-          );
           attempts = recording.transcribe_attempts + 1;
           if (attempts > MAX_TRANSCRIBE_ATTEMPTS) {
             await failTranscription(tx, task.user_id, task.recording_id);
@@ -1275,9 +1266,6 @@ export function voiceWorkerStore(db: StoreDatabase) {
             VALUES(${lease.userId},${reservation.period_key},${billed})
             ON CONFLICT (user_id,period_key) DO UPDATE SET billed_seconds=voice_usage_periods.billed_seconds+EXCLUDED.billed_seconds`);
         }
-        await tx.query(
-          sql`UPDATE voice_stt_jobs SET status='completed',lease_id=NULL,lease_expires_at=NULL,updated_at=now() WHERE user_id=${lease.userId} AND recording_id=${lease.recordingId}`,
-        );
         const stage = lease.stageVersion + 1;
         await touch(
           tx,
@@ -1789,9 +1777,6 @@ async function failTranscription(
 ) {
   await tx.query(
     sql`UPDATE voice_usage_reservations SET reserved_seconds=0,settled_at=now() WHERE recording_id=${recordingId} AND user_id=${userId} AND settled_at IS NULL`,
-  );
-  await tx.query(
-    sql`UPDATE voice_stt_jobs SET status='failed',lease_id=NULL,lease_expires_at=NULL,error_code=${code},updated_at=now() WHERE user_id=${userId} AND recording_id=${recordingId}`,
   );
   await touch(
     tx,

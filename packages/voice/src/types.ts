@@ -14,17 +14,6 @@ export const RECORDING_STATUSES = [
 ] as const;
 export type RecordingStatus = (typeof RECORDING_STATUSES)[number];
 
-export const STT_JOB_STATUSES = [
-  "queued",
-  "submitting",
-  "ambiguous",
-  "processing",
-  "completed",
-  "deleted",
-  "failed",
-] as const;
-export type SttJobStatus = (typeof STT_JOB_STATUSES)[number];
-
 export const CAPTURE_MODES = ["dual_track", "mic_only"] as const;
 export type CaptureMode = (typeof CAPTURE_MODES)[number];
 

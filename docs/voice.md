@@ -201,8 +201,11 @@ summary's enqueue (10 s), every storage delete under one 40 s signal
 (`CLEANUP_STORAGE_MS`, the rest left to the reaper) and forgetting deleted audio (one
 statement). It runs one request per instance with 4 GiB of
 memory ([cloud](deploy/cloud.md#voice-services)): a 4-hour call's two tracks of samples
-(about 460 MB each), one track's file beside them while it decodes, and four windows in
-flight (about 96 MB each), about 1.4 GB at the peak by arithmetic, not measured.
+(about 460 MB each) and one track's file beside them while it decodes, about 1.4 GB at
+the peak by arithmetic, not measured. A track's samples are let go once its last window
+is cut from them, and at once for a track sent whole; four windows in flight add about
+48 MB each. A window cut off after its track's samples went reads and decodes the track
+again for its halves, checked against the hash it was planned from.
 
 - `POST /internal/voice/tasks/transcribe` and `…/summarize` take
   `{user_id, recording_id, stage_version}` (task names `<recording>-<stage>-<version>`,

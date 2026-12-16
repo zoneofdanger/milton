@@ -1239,10 +1239,15 @@ test("a window whose reply is cut off is split once into halves, stitched and ke
       }
       return transcribe(input);
     };
+    const read = spyOn(f.gcs.client, "read");
     const { id } = await f.upload(token, { mic: long });
     await f.call(token, "POST", `/v1/recordings/${id}/finalize`);
     // The first half is kept, so the outage on the second uses no slot.
     expect((await f.runTask(0)).body).toEqual({ status: "retry" });
+    // A track sent whole lets its samples go once planned, so its halves
+    // read and decode it again.
+    const audio = `audio/${userId}/${id}/mic.flac`;
+    expect(read.mock.calls.filter(([o]) => o === audio).length).toBe(2);
     const [row] = await f.local.db.query<{ attempts: number }>(
       sql`SELECT attempts FROM voice_recordings WHERE id=${id}`,
     );

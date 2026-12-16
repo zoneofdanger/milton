@@ -50,7 +50,7 @@ const SAMPLES_PER_MS = SAMPLE_RATE_HZ / 1000;
  * STAGE_TIMEOUT_MS) has not been measured: no call that long has been run;
  * a try that runs out of time keeps what finished and the next try goes on
  * from there (DeadlineError). Four keeps memory bounded (each
- * window in flight holds about 96 MB, below) and Vertex AI's per-minute
+ * window in flight holds about 48 MB, below) and Vertex AI's per-minute
  * request rate low. */
 export const WINDOW_CONCURRENCY = 4;
 
@@ -176,6 +176,11 @@ function splice(w: TranscribeWindow) {
   };
 }
 
+/** A window covering its whole track with nothing skipped: sent as the
+ * uploaded file, never sliced. */
+const isWhole = (w: TranscribeWindow, durationMs: number) =>
+  w.startMs === 0 && w.endMs >= durationMs && !w.skip;
+
 /** The stage's lease stopped holding (the recording was deleted, the account
  * began closing, or another stage took over): nothing more is spent. */
 export class LeaseLostError extends Error {
@@ -277,14 +282,18 @@ export async function transcribeRecording(
   // Each track is read, checked and decoded in turn, the system track first
   // (its bleed tags come from its samples), and then every window of both
   // tracks goes through one pool. Memory, against the worker's 4 GiB: a
-  // 4-hour track is 230.4 million 16-bit samples, about 460 MB, and both
-  // tracks' samples are held while the pool runs (about 920 MB). A track's
+  // 4-hour track is 230.4 million 16-bit samples, about 460 MB. A track's
   // file (at most about 484 MB) is held beside its samples only while it
   // decodes, and its read may hold the bytes twice for a moment as the body
   // is joined; so the peak is reading and decoding the second track beside
-  // the first's samples, about 1.4 GB. Each window in flight holds its
-  // verbatim FLAC (25 minutes, about 48 MB) and the copy its upload sends,
-  // about 96 MB, so four add about 400 MB to the 920. Arithmetic from the
+  // the first's samples, about 1.4 GB. A track's samples are let go once its
+  // last window is encoded (sliced), and at once for a track sent whole as
+  // uploaded, which is never sliced; the system track's windows come first
+  // in the pool, so its samples go soon after its last window starts. Each window
+  // in flight holds its verbatim FLAC (25 minutes, about 48 MB) while it
+  // uploads, so four add about 200 MB. A window cut off after its track's
+  // samples went reads and decodes the track again for its halves (samples),
+  // one copy a track however many of its windows need it. Arithmetic from the
   // formats, not a measurement.
   const order = [...recording.tracks].sort((a, b) =>
     a.role === b.role ? 0 : a.role === "system" ? -1 : 1,
@@ -293,7 +302,17 @@ export async function transcribeRecording(
   const planned: {
     role: AudioTrack["role"];
     object: string;
-    pcm: Int16Array;
+    /** The file's size as finalize recorded it. */
+    bytes: number;
+    /** The track's samples while a window still needs slicing from them;
+     * undefined once none does (see the memory note above). */
+    pcm: Int16Array | undefined;
+    /** Windows not yet sliced from pcm: when none is left, pcm goes. */
+    unsliced: number;
+    /** The track decoded again for cut-off windows' halves, shared by every
+     * window needing it, and how many still do. */
+    reread: Promise<Int16Array> | undefined;
+    rereaders: number;
     /** SHA-256 of the file as read: a kept window matches these bytes only. */
     hash: string;
     durationMs: number;
@@ -325,14 +344,24 @@ export async function transcribeRecording(
     const gate = detectSpeech(pcm);
     // A silent track is never sent; its samples are let go here.
     if (!gate.hasSpeech) continue;
+    const windows = planWindows(durationMs, gate.regions);
+    const unsliced = windows.filter(
+      (w) => w.hasSpeech && !isWhole(w, durationMs),
+    ).length;
     planned.push({
       role: track.role,
       object: track.object,
-      pcm,
+      bytes: track.bytes,
+      // A track sent whole is never sliced: its samples go before the next
+      // track is decoded.
+      pcm: unsliced ? pcm : undefined,
+      unsliced,
+      reread: undefined,
+      rereaders: 0,
       hash,
       durationMs,
       regions: gate.regions,
-      windows: planWindows(durationMs, gate.regions),
+      windows,
       seconds: 0,
       spent: 0,
     });
@@ -349,6 +378,24 @@ export async function transcribeRecording(
   const timeFor = (audioMs: number) =>
     deps.deadlineAt === undefined || now() + callMs(audioMs) <= deps.deadlineAt;
   type Track = (typeof planned)[number];
+  /** The samples a cut-off window's halves are sliced from, asked for only
+   * when a half is sent (kept halves need none): the track's own while a
+   * window still needs them, else the track read, checked against the hash
+   * its windows were planned from, and decoded again. Shared by every window
+   * of the track being halved (rereaders) and let go when the last is done. */
+  const reread = (track: Track) =>
+    (track.reread ??= track.pcm
+      ? Promise.resolve(track.pcm)
+      : (async () => {
+          await ensureActive();
+          const flac = await deps.gcs.read(track.object, { signal });
+          if (
+            flac.byteLength !== track.bytes ||
+            createHash("sha256").update(flac).digest("hex") !== track.hash
+          )
+            throw new FlacError("truncated");
+          return decodeFlac(flac);
+        })());
   /** Every stt-raw/ write: the lease checked immediately before it, and the
    * write given STT_WRITE_TIMEOUT_MS from before that check (store.ts), so
    * one that passed the check lands, if at all, within the time a deletion
@@ -370,6 +417,11 @@ export async function transcribeRecording(
     track: Track,
     n: number,
     w: TranscribeWindow,
+    /** The samples to slice from (undefined for a window sent whole), read
+     * only when slicing so the call holds no reference to them after. */
+    pcm: () => Int16Array | undefined | Promise<Int16Array>,
+    /** Called once the window no longer needs pcm. */
+    sliced: () => void,
     half?: 1 | 2,
   ): Promise<TranscribedUtterance[]> => {
     // The same file, provider and window bounds: nothing else may match.
@@ -388,9 +440,12 @@ export async function transcribeRecording(
     );
     const reused = await readKept(deps.gcs, kept, signal);
     // Cut off on an earlier try: it would be again.
-    if (reused && "truncated" in reused)
+    if (reused && "truncated" in reused) {
+      sliced();
       throw new TranscriptionError("truncated", false);
+    }
     if (reused) {
+      sliced();
       // Paid and counted on an earlier try: no provider call, no usage.
       track.seconds += reused.audioSeconds;
       return reused.utterances;
@@ -398,7 +453,7 @@ export async function transcribeRecording(
     if (half && !timeFor(sentMs(w))) throw new DeadlineError();
     // A whole track in one window is sent as uploaded; a window of a
     // longer one is written as its own file for the provider to read.
-    const whole = w.startMs === 0 && w.endMs >= track.durationMs && !w.skip;
+    const whole = isWhole(w, track.durationMs);
     const sent = splice(w);
     const object = whole
       ? track.object
@@ -423,8 +478,11 @@ export async function transcribeRecording(
         },
       );
     try {
-      if (!whole)
-        await guardedWrite(object, encodeFlacVerbatim(sent.pcm(track.pcm)));
+      if (!whole) {
+        const flac = encodeFlacVerbatim(sent.pcm((await pcm())!));
+        sliced();
+        await guardedWrite(object, flac);
+      }
       await ensureActive();
       let transcript;
       try {
@@ -477,24 +535,47 @@ export async function transcribeRecording(
     const { t, n } = jobs[j]!;
     const track = planned[t]!;
     const w = track.windows[n]!;
+    // The track's last window to be sliced lets its samples go, whichever
+    // way the window ends (sliced, kept, failed).
+    let done = isWhole(w, track.durationMs);
+    const sliced = () => {
+      if (done) return;
+      done = true;
+      if (--track.unsliced === 0) track.pcm = undefined;
+    };
     try {
-      return await call(track, n, w);
+      return await call(track, n, w, () => track.pcm, sliced);
     } catch (error) {
+      sliced();
       const split =
         error instanceof TranscriptionError && error.code === "truncated"
           ? halves(w, track.regions)
           : undefined;
       if (!split) throw error;
-      const heard = [];
-      for (const [k, half] of split.entries())
-        heard.push({
-          window: half,
-          // A half whose own time is silent is not sent, as a window's.
-          utterances: half.hasSpeech
-            ? await call(track, n, half, (k + 1) as 1 | 2)
-            : [],
-        });
-      return stitchSpeakers(heard);
+      track.rereaders++;
+      try {
+        const heard = [];
+        for (const [k, half] of split.entries())
+          heard.push({
+            window: half,
+            // A half whose own time is silent is not sent, as a window's.
+            utterances: half.hasSpeech
+              ? await call(
+                  track,
+                  n,
+                  half,
+                  () => reread(track),
+                  () => {},
+                  (k + 1) as 1 | 2,
+                )
+              : [],
+          });
+        return stitchSpeakers(heard);
+      } finally {
+        if (--track.rereaders === 0) track.reread = undefined;
+      }
+    } finally {
+      sliced();
     }
   };
   let pooled;

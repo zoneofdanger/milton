@@ -953,9 +953,34 @@ test("bodies are bounded before sign-in; create refuses no allowance, too many w
       status: 429,
       body: { error: "too_many_pending" },
     });
+    // A trial holds at most 2 paused: a third is refused at create, and a
+    // finalize that would pause past them changes nothing.
     await f.local.db.query(sql`UPDATE store_config SET trials_enabled=true`);
     await f.local.db.query(
-      sql`INSERT INTO trial_accounts(user_id,started_at,subscription_status) VALUES(${userId},now(),'canceled') ON CONFLICT (user_id) DO UPDATE SET subscription_status='canceled'`,
+      sql`INSERT INTO trial_accounts(user_id,started_at,subscription_status) VALUES(${userId},now(),'trialing')`,
+    );
+    await f.local.db.query(
+      sql`INSERT INTO voice_usage_periods(user_id,period_key,billed_seconds) VALUES(${userId},'trial',3600)`,
+    );
+    await f.local.db.query(
+      sql`DELETE FROM voice_recordings WHERE user_id=${userId} AND id<>${id} AND sync_seq>1002`,
+    );
+    await f.local.db.query(
+      sql`UPDATE voice_recordings SET status='quota_paused' WHERE user_id=${userId} AND id<>${id}`,
+    );
+    expect(await create(crypto.randomUUID())).toMatchObject({
+      status: 429,
+      body: { error: "too_many_pending" },
+    });
+    f.gcs.upload(made.body.upload_sessions[0].upload_url, mic);
+    expect(
+      await f.call(token, "POST", `/v1/recordings/${id}/finalize`),
+    ).toMatchObject({ status: 429, body: { error: "too_many_pending" } });
+    expect(
+      (await f.call(token, "GET", `/v1/recordings/${id}`)).body.status,
+    ).toBe("uploading");
+    await f.local.db.query(
+      sql`UPDATE trial_accounts SET subscription_status='canceled' WHERE user_id=${userId}`,
     );
     expect(await create(crypto.randomUUID())).toMatchObject({
       status: 402,
@@ -1454,6 +1479,12 @@ test("a removal stands when storage can't be cleared, and the reaper finishes it
       await voiceWorkerStore(f.local.db).clearAudio(userId, old.id, ["failed"]),
     ).toBe(false);
     expect(await column(old.id, "audio_tracks")).not.toBeNull();
+    // An upload left for over a day (made before the trial below, which
+    // holds 2 paused recordings at most).
+    const stale = await f.upload(token, { mic });
+    await f.local.db.query(
+      sql`UPDATE voice_recordings SET updated_at=now()-interval '25 hours' WHERE id=${stale.id}`,
+    );
     // Paused over quota for a month: kept for the next period.
     await f.local.db.query(sql`UPDATE store_config SET trials_enabled=true`);
     await f.local.db.query(
@@ -1473,11 +1504,7 @@ test("a removal stands when storage can't be cleared, and the reaper finishes it
     await f.local.db.query(
       sql`UPDATE voice_recordings SET finalized_at=now()-interval '61 days' WHERE id=${expired.id}`,
     );
-    // An upload left for over a day, and audio no recording owns.
-    const stale = await f.upload(token, { mic });
-    await f.local.db.query(
-      sql`UPDATE voice_recordings SET updated_at=now()-interval '25 hours' WHERE id=${stale.id}`,
-    );
+    // Audio no recording owns.
     const orphan = `audio/${userId}/${crypto.randomUUID()}/mic.flac`;
     const fresh = `audio/${userId}/${crypto.randomUUID()}/mic.flac`;
     f.gcs.put(orphan, mic);

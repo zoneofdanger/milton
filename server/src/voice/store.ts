@@ -152,8 +152,16 @@ export const ACCOUNT_SETTLE_SECONDS = STT_WRITE_TIMEOUT_MS / 1000 + 10;
 export const RECORDING_SETTLE_SECONDS = 600;
 /** Open recordings an account may hold of each kind: waiting for uploads
  * (each may hold two resumable sessions) and paused over quota (each keeps
- * up to two 4-hour tracks). Bounds storage one account can claim. */
+ * up to two 4-hour tracks, about 0.97 GB, so 20 are about 19 GB for up to
+ * PAUSED_AUDIO_DAYS, which a paid or early-access month's hours cover).
+ * Bounds storage one account can claim. */
 export const MAX_PENDING_RECORDINGS = 20;
+/** Recordings paused over quota a trial account may hold. Its allowance is
+ * one hour for the trial's life, so a paused call waits for room only a
+ * subscription brings; 2 bound its stored audio at about 1.9 GB for the 60
+ * days, about 9 cents at Standard storage's list price (about $0.023 a
+ * GB-month in us-east4, not checked live) instead of about 90 for 20. */
+export const MAX_TRIAL_PAUSED_RECORDINGS = 2;
 /** An upload left unfinished this long is abandoned; its sessions and
  * staging objects are cleared by the reaper. */
 export const STALE_UPLOAD_HOURS = 24;
@@ -210,6 +218,18 @@ const sameTracks = (a: UploadSession[] | null, b: UploadSession[]) => {
 /** What a tombstone keeps: its id, sync sequence and what storage it still
  * owes (upload_sessions, audio_tracks) until storage_cleared_at is set. */
 const TOMBSTONE = sql`deleted_at=now(),storage_cleared_at=NULL,title=NULL,title_source=NULL,space=NULL,lease_id=NULL,lease_expires_at=NULL,stage_version=stage_version+1`;
+
+/** Paused recordings the account may hold under its allowance now. */
+const pausedCap = (quota: Quota) =>
+  quota.period_key === "trial"
+    ? MAX_TRIAL_PAUSED_RECORDINGS
+    : MAX_PENDING_RECORDINGS;
+const tooManyPending = () =>
+  new StoreError(
+    "too_many_pending",
+    "Too many recordings are waiting. Finish or cancel some first.",
+    429,
+  );
 
 export const notFound = () =>
   new StoreError("not_found", "No such recording.", 404);
@@ -604,7 +624,10 @@ export function voiceStore(db: StoreDatabase, userId: string) {
    * under a new stage version, every automatic count afresh. A failed one
    * (the person's Retry) that starts again counts against person_retries;
    * one that pauses instead starts its paused time (finalized_at) anew, as
-   * it was never paused before. The caller holds the account lock. */
+   * it was never paused before. One that would pause past the account's
+   * paused cap (pausedCap) is refused instead, changing nothing: an upload
+   * is reaped as stale, a failed recording stays failed. The caller holds
+   * the account lock. */
   const admit = async (
     tx: StoreSession,
     row: RecordingRow,
@@ -619,6 +642,14 @@ export function voiceStore(db: StoreDatabase, userId: string) {
       quota.remaining_seconds < seconds ||
       (await atFairUseCap(tx, userId, quota))
     ) {
+      if (row.status !== "quota_paused") {
+        const paused = (
+          await tx.query<{ n: number }>(
+            sql`SELECT count(*)::int AS n FROM voice_recordings WHERE user_id=${userId} AND status='quota_paused' AND deleted_at IS NULL`,
+          )
+        )[0]!;
+        if (Number(paused.n) >= pausedCap(quota)) throw tooManyPending();
+      }
       await touch(
         tx,
         userId,
@@ -688,13 +719,9 @@ export function voiceStore(db: StoreDatabase, userId: string) {
         )[0]!;
         if (
           Number(pending.uploading) >= MAX_PENDING_RECORDINGS ||
-          Number(pending.paused) >= MAX_PENDING_RECORDINGS
+          Number(pending.paused) >= pausedCap(quota)
         )
-          throw new StoreError(
-            "too_many_pending",
-            "Too many recordings are waiting. Finish or cancel some first.",
-            429,
-          );
+          throw tooManyPending();
         const seq = await nextSyncSeq(tx, userId);
         const inserted =
           await tx.query(sql`INSERT INTO voice_recordings(id,user_id,sync_seq,title,title_source,capture_mode,space,audio_retention,status,recorded_at,upload_sessions)

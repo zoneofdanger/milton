@@ -118,7 +118,11 @@ statement timeout (its pool sets the same 30 s).
   sessions made for a recording gone or moved on meanwhile. It refuses an account with
   no allowance (402 `subscription_required`, or 403 `voice_disabled` for a test account
   without voice) and one already holding 20 recordings waiting for uploads or 20 paused
-  over quota (429 `too_many_pending`), bounding the storage one account can claim.
+  over quota, or a trial account 2 paused (`MAX_TRIAL_PAUSED_RECORDINGS`) (429
+  `too_many_pending`), bounding the storage one account can claim: each paused
+  recording keeps up to two 4-hour tracks (about 0.97 GB) for up to 60 days, so about
+  19 GB for a paid or early-access account and about 1.9 GB for a trial, whose one
+  hour leaves its paused calls waiting for a subscription.
 - `POST /v1/recordings/{id}/finalize` first checks the recording is live and the
   account active and not being deleted, then that each upload is there, the declared
   size (and checksum), and that its first 64 KiB is 16 kHz mono 16-bit FLAC (`flac`),
@@ -130,7 +134,9 @@ statement timeout (its pool sets the same 30 s).
   through a leftover session is never what is kept. Then it reserves the longest
   track's seconds, sets `finalized_at` and queues transcription; over the allowance, or
   once the period's Gemini seconds reach the fair-use cap ([quota](#quota)), the audio
-  waits in `quota_paused`. If the finalize fails because the account or recording is gone or
+  waits in `quota_paused`, unless that would pass the account's paused cap above: then
+  it answers 429 `too_many_pending` and changes nothing (the upload is reaped as stale
+  a day later). If the finalize fails because the account or recording is gone or
   deleted, the copies are deleted; on a transient failure while still live, the copies
   stay so a concurrent finalize retry cannot lose its audio, and stale uploads and
   orphans are reaped. A repeat answers the status it has.
@@ -139,7 +145,8 @@ statement timeout (its pool sets the same 30 s).
   schedule starts afresh, it takes a new stage version and is queued (200
   `{"status":"transcribing"}`), or, as its failure gave its reserved seconds back and
   the quota is decided again, it waits in `quota_paused` (200
-  `{"status":"quota_paused"}`, its paused time starting anew). A stage waiting for its
+  `{"status":"quota_paused"}`, its paused time starting anew; past the paused cap, 429
+  `too_many_pending`, still failed). A stage waiting for its
   next scheduled try (no live lease, due later) is made due now under a new stage
   version and queued, its schedule kept (200 with its status). A stage running or
   already due answers 200 with its status and changes nothing. A `quota_paused` one
@@ -175,10 +182,10 @@ statement timeout (its pool sets the same 30 s).
   `PATCH /v1/recordings/{id}/speakers/{speaker}` names a speaker and rebuilds the
   recording's search chunks in the same transaction. `POST …/resummarize` queues a new
   summary (202) of a `ready` or `summary_failed` recording, at most 3 requests a
-  recording (429 `summarize_limit`), and like create refuses an account with no
-  allowance (402 `subscription_required`, 403 `voice_disabled`), as a summary is a paid
-  call; counted (`resummarize_requests`) apart from the
-  summary's automatic tries, so an outage never uses up the person's.
+  recording (429 `summarize_limit`), counted (`resummarize_requests`) apart from the
+  summary's automatic tries, so an outage never uses up the person's. Like create, it
+  refuses an account with no allowance (402 `subscription_required`, 403
+  `voice_disabled`), as a summary is a paid call.
 - `GET` and `PATCH /v1/settings`: the account (`account_id`, the Milton user id, `m_`
   and a UUID), then default retention, whether AIs may read transcripts and the
   quota. Transcription always runs on Gemini: there is no own

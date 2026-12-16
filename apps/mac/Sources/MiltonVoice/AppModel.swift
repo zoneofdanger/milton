@@ -49,7 +49,6 @@ final class AppModel {
     /// Recordings that belong to another account: kept, never uploaded here.
     var otherAccount: [RecoveryJournal.Recording] = []
     var settings: VoiceSettings?
-    var byokKeys: [ByokKeyInfo] = []
     var transcriptsFolder: URL {
         didSet { UserDefaults.standard.set(transcriptsFolder.path, forKey: "transcriptsFolder"); rebuildSync() }
     }
@@ -391,7 +390,6 @@ final class AppModel {
             signedIn = nil
             accountKey = nil
             settings = nil
-            byokKeys = []
             if let journal {
                 _ = try? journal.activateSyncRoot(transcriptsFolder.standardizedFileURL.path)
                 sync = TranscriptSyncEngine(journal: journal, api: api, root: transcriptsFolder, activateRootOnStart: false)
@@ -406,7 +404,6 @@ final class AppModel {
         guard signedIn != nil else { return }
         do {
             settings = try await api.settings()
-            byokKeys = try await api.byokKeys().keys
         } catch { lastError = Self.describe(error) }
         await refreshAuthState()
     }
@@ -414,24 +411,6 @@ final class AppModel {
     func update(_ change: SettingsChange) {
         Task {
             do { settings = try await api.updateSettings(change) } catch { lastError = Self.describe(error) }
-        }
-    }
-
-    func saveKey(provider: String, key: String) {
-        Task {
-            do {
-                _ = try await api.saveByokKey(provider: provider, apiKey: key)
-                byokKeys = try await api.byokKeys().keys
-            } catch { lastError = Self.describe(error) }
-        }
-    }
-
-    func revokeKey(provider: String) {
-        Task {
-            do {
-                _ = try await api.revokeByokKey(provider: provider)
-                byokKeys = try await api.byokKeys().keys
-            } catch { lastError = Self.describe(error) }
         }
     }
 

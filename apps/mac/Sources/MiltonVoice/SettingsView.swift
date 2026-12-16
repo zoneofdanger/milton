@@ -2,12 +2,10 @@ import AppKit
 import MiltonVoiceCore
 import SwiftUI
 
-/// Account, sync folder, recording defaults, AI access, quota and provider keys.
+/// Account, sync folder, recording defaults, AI access and quota.
 struct SettingsView: View {
     @Bindable var model: AppModel
     @State private var key = ""
-    @State private var provider = ""
-    @State private var providerKey = ""
 
     var body: some View {
         Form {
@@ -45,27 +43,6 @@ struct SettingsView: View {
                     LabeledContent("This period") {
                         Text("\(s.quota.usedSeconds / 60) of \(s.quota.allowedSeconds / 60) min used, \(s.quota.remainingSeconds / 60) left")
                             .font(Theme.mono(11))
-                    }
-                }
-                Section("Speech-to-text provider keys") {
-                    Text("Milton Voice v0 transcribes every recording on Gemini. A key you store here is sealed and kept for a provider Milton adds later.")
-                        .font(.caption).foregroundStyle(Theme.muted)
-                    ForEach(model.byokKeys) { k in
-                        HStack {
-                            Text("\(k.provider) …\(k.last4)").font(Theme.mono(11))
-                            Text("v\(k.keyVersion)").foregroundStyle(Theme.muted)
-                            Spacer()
-                            Button("Remove", role: .destructive) { model.revokeKey(provider: k.provider) }
-                        }
-                    }
-                    HStack {
-                        TextField("provider", text: $provider).frame(width: 110)
-                        SecureField("API key", text: $providerKey)
-                        Button("Save") {
-                            model.saveKey(provider: provider, key: providerKey)
-                            providerKey = ""
-                        }
-                        .disabled(!VoiceAPIClient.isProviderID(provider) || providerKey.isEmpty)
                     }
                 }
             }

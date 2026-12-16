@@ -53,7 +53,7 @@ signed for distribution yet; the voice API it calls has been live since 2026-12-
 - Settings: sign in with Milton or paste a Read and write connection key, sign out; the
   transcripts folder and Sync Now; default audio retention (`keep`, `30d`,
   `delete_after_stt`); whether AIs may read transcripts (`mcp_transcripts_enabled`); the
-  period's quota; provider keys (stored and revoked; v0 transcribes on Gemini).
+  period's quota.
 - Colors come from the Carbon Copy theme (`packages/theme/base.css`), light and dark;
   timers and metadata are monospaced.
 
@@ -79,11 +79,8 @@ signed for distribution yet; the voice API it calls has been live since 2026-12-
   device change is journaled as a discontinuity that no alignment interpolates across.
   When packaging a dual-track recording with anchors on both tracks, the system track is
   mapped onto the mic track's timeline (its start offset as silence or trimmed samples,
-  and clock drift as a dropped or repeated sample per second where needed).
-- Mic anchors are sent as `time_anchors`, thinned evenly (keeping the first, the last and
-  those either side of a route change) until there are at most 2,000 and the whole
-  `POST /v1/recordings` body is at most 56 KiB, under the server's 65,536-byte limit; four
-  hours of anchors every 10 s would not fit unthinned.
+  and clock drift as a dropped or repeated sample per second where needed). Anchors stay
+  on this Mac: they serve only that mapping and are never sent.
 - Silence auto-stop is shared by both tracks: a 20 ms frame counts when it is 9 dB above
   that track's adaptive noise floor and above −70 dBFS, three times within 300 ms. After
   14 minutes without activity the pill warns; at 15 minutes recording stops and both
@@ -141,7 +138,7 @@ signed for distribution yet; the voice API it calls has been live since 2026-12-
   id with `transcribing`, `transcript_ready`, `summarizing`, `ready` or `summary_failed`.
   Anything else keeps it. A network error, a 5xx or a 429 waits and retries with backoff
   (1 minute doubling to 1 hour); a refusal retrying cannot fix (another 4xx, such as
-  `invalid_flac` or a CRC mismatch, `failed`, `byok_key_error`, or a failed check) is held
+  `invalid_flac` or a CRC mismatch, `failed`, or a failed check) is held
   as needing attention for Retry; `200 quota_paused` waits for Retry.
 - An expired session (404, 410 or 499), a taken id, or a recording the server reaped before
   finalize was ever asked starts the upload again under a new recording id from the FLAC

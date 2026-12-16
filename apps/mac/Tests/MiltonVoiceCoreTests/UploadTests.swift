@@ -68,7 +68,8 @@ final class UploadTests: TempDirTestCase {
         try s.addAnchor(track: "mic", sampleIndex: 0, hostTime: HostClock.ticks(seconds: try j.recording(s.id)!.startHostSeconds))
         _ = await makeManager(j, backend).process(s.id)
         let body = try XCTUnwrap(backend.created.first)
-        XCTAssertEqual(Set(body.keys), ["recording_id", "capture_mode", "recorded_at", "time_anchors", "tracks"], "nil optionals are left out")
+        XCTAssertEqual(Set(body.keys), ["recording_id", "capture_mode", "recorded_at", "tracks"],
+                       "nil optionals are left out, and clock anchors stay on this Mac")
         XCTAssertEqual(body["recording_id"] as? String, s.id)
         XCTAssertEqual(body["capture_mode"] as? String, "dual_track")
         let tracks = try XCTUnwrap(body["tracks"] as? [[String: Any]])
@@ -78,9 +79,6 @@ final class UploadTests: TempDirTestCase {
             let crc = try XCTUnwrap(t["crc32c"] as? String)
             XCTAssertTrue(crc.count == 8 && crc.hasSuffix("==") && Data(base64Encoded: crc)?.count == 4, "base64 of 4 bytes, as the server's pattern wants")
         }
-        let anchors = try XCTUnwrap(body["time_anchors"] as? [[String: Any]])
-        XCTAssertEqual(Set(anchors[0].keys), ["track_ms", "wall_time"])
-        XCTAssertEqual(anchors[0]["track_ms"] as? Int, 0)
         XCTAssertNotNil(ISO8601.date(body["recorded_at"] as! String))
     }
 
@@ -140,7 +138,6 @@ final class UploadTests: TempDirTestCase {
 
     func testUnacceptedFinalizeStatusKeepsLocalAudio() async throws {
         try await assertPreserved(.status("failed"), expect: "finalize status failed", state: .needsAttention)
-        try await assertPreserved(.status("byok_key_error"), expect: "finalize status byok_key_error", state: .needsAttention)
     }
 
     /// Local audio is deleted only when finalize answers for this recording's own id.

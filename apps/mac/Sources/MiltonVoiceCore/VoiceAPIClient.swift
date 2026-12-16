@@ -19,12 +19,11 @@ public struct CreateRecordingRequest: Encodable, Sendable, Equatable {
     public var title: String?
     public var space: String?
     public var audioRetention: String?
-    public var timeAnchors: [TimeAnchor]?
     public var tracks: [TrackDeclaration]
     public init(recordingId: String, captureMode: String, recordedAt: String, title: String? = nil, space: String? = nil,
-                audioRetention: String? = nil, timeAnchors: [TimeAnchor]? = nil, tracks: [TrackDeclaration]) {
+                audioRetention: String? = nil, tracks: [TrackDeclaration]) {
         self.recordingId = recordingId; self.captureMode = captureMode; self.recordedAt = recordedAt; self.title = title
-        self.space = space; self.audioRetention = audioRetention; self.timeAnchors = timeAnchors; self.tracks = tracks
+        self.space = space; self.audioRetention = audioRetention; self.tracks = tracks
     }
 }
 
@@ -47,7 +46,7 @@ public struct FinalizeResponse: Decodable, Sendable, Equatable {
 
     /// Finalize statuses that mean the server holds the audio and is processing it: only
     /// these let the Mac delete its local copy. `summary_failed` still holds the transcript
-    /// and audio; `failed`, `byok_key_error` and `quota_paused` keep the local audio.
+    /// and audio; `failed` and `quota_paused` keep the local audio.
     public static let accepted: Set<String> = ["transcribing", "transcript_ready", "summarizing", "ready", "summary_failed"]
     public var audioAccepted: Bool { Self.accepted.contains(status) }
 }
@@ -154,8 +153,6 @@ public struct Quota: Decodable, Sendable, Equatable {
 public struct VoiceSettings: Decodable, Sendable, Equatable {
     public var defaultAudioRetention: String
     public var mcpTranscriptsEnabled: Bool
-    public var byokSttProvider: String?
-    public var byokSttModel: String?
     public var quota: Quota
 }
 
@@ -168,17 +165,6 @@ public struct SettingsChange: Encodable, Sendable, Equatable {
         self.mcpTranscriptsEnabled = mcpTranscriptsEnabled
     }
 }
-
-public struct ByokKeyInfo: Decodable, Sendable, Equatable, Identifiable {
-    public var provider: String
-    public var keyVersion: Int
-    public var last4: String
-    public var createdAt: String
-    public var id: String { "\(provider)-\(keyVersion)" }
-}
-
-public struct ByokKeyList: Decodable, Sendable, Equatable { public var keys: [ByokKeyInfo] }
-public struct RevokedKey: Decodable, Sendable, Equatable { public var provider: String; public var revoked: Bool }
 
 /// An error answer: `{error, message, …}` (with `track` and `reason` on finalize refusals).
 public struct VoiceAPIError: Error, Equatable, Sendable, CustomStringConvertible {
@@ -228,14 +214,6 @@ public struct VoiceAPIClient: Sendable {
         let hex = Set("0123456789abcdef")
         let parts = id.split(separator: "-", omittingEmptySubsequences: false)
         return parts.map(\.count) == [8, 4, 4, 4, 12] && parts.allSatisfy { $0.allSatisfy(hex.contains) }
-    }
-
-    /// PROVIDER_ID_PATTERN: `^[a-z0-9_-]{2,32}$`.
-    public static func isProviderID(_ p: String) -> Bool {
-        let scalars = p.unicodeScalars
-        return (2...32).contains(scalars.count) && scalars.allSatisfy {
-            ($0.value >= 0x61 && $0.value <= 0x7A) || ($0.value >= 0x30 && $0.value <= 0x39) || $0 == "_" || $0 == "-"
-        }
     }
 
     static func checkID(_ id: String) throws -> String {
@@ -322,27 +300,11 @@ public struct VoiceAPIClient: Sendable {
         try await call("POST", "v1/recordings/\(try Self.checkID(id))/resummarize")
     }
 
-    // MARK: Settings and provider keys
+    // MARK: Settings
 
     public func settings() async throws -> VoiceSettings { try await call("GET", "v1/settings") }
 
     public func updateSettings(_ change: SettingsChange) async throws -> VoiceSettings {
         try await call("PATCH", "v1/settings", body: try Self.encoder.encode(change))
-    }
-
-    public func byokKeys() async throws -> ByokKeyList { try await call("GET", "v1/byok-keys") }
-
-    static func checkProvider(_ p: String) throws -> String {
-        guard isProviderID(p) else { throw VoiceAPIError(status: 400, code: "invalid_input", message: "The request is malformed.") }
-        return p
-    }
-
-    public func saveByokKey(provider: String, apiKey: String) async throws -> ByokKeyInfo {
-        struct Body: Encodable { var apiKey: String }
-        return try await call("PUT", "v1/byok-keys/\(try Self.checkProvider(provider))", body: try Self.encoder.encode(Body(apiKey: apiKey)))
-    }
-
-    public func revokeByokKey(provider: String) async throws -> RevokedKey {
-        try await call("DELETE", "v1/byok-keys/\(try Self.checkProvider(provider))")
     }
 }

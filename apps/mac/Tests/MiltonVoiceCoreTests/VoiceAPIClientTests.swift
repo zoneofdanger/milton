@@ -19,14 +19,14 @@ final class VoiceAPIClientTests: XCTestCase {
                                                                         ["role": "system", "upload_url": "https://storage.test/u2", "bytes": 900]]]))])
         let r = try await client(t).createRecording(CreateRecordingRequest(
             recordingId: id, captureMode: "dual_track", recordedAt: "2026-12-15T17:05:00.000Z", title: "Vendor sync",
-            audioRetention: "30d", timeAnchors: [TimeAnchor(trackMs: 0, wallTime: "2026-12-15T17:05:00.000Z")],
+            audioRetention: "30d",
             tracks: [TrackDeclaration(role: "mic", bytes: 1200, crc32c: "4waSgw=="), TrackDeclaration(role: "system", bytes: 900, crc32c: nil)]))
         let req = t.requests[0]
         XCTAssertEqual(req.httpMethod, "POST")
         XCTAssertEqual(req.url?.absoluteString, "https://voice.test/v1/recordings")
         XCTAssertEqual(req.value(forHTTPHeaderField: "Authorization"), "Bearer mk_fictionaltestkey0001")
         XCTAssertEqual(req.value(forHTTPHeaderField: "Content-Type"), "application/json")
-        XCTAssertEqual(body(req), #"{"audio_retention":"30d","capture_mode":"dual_track","recorded_at":"2026-12-15T17:05:00.000Z","recording_id":"\#(id)","time_anchors":[{"track_ms":0,"wall_time":"2026-12-15T17:05:00.000Z"}],"title":"Vendor sync","tracks":[{"bytes":1200,"crc32c":"4waSgw==","role":"mic"},{"bytes":900,"role":"system"}]}"#)
+        XCTAssertEqual(body(req), #"{"audio_retention":"30d","capture_mode":"dual_track","recorded_at":"2026-12-15T17:05:00.000Z","recording_id":"\#(id)","title":"Vendor sync","tracks":[{"bytes":1200,"crc32c":"4waSgw==","role":"mic"},{"bytes":900,"role":"system"}]}"#)
         XCTAssertEqual(r.uploadSessions.map(\.uploadUrl), ["https://storage.test/u1", "https://storage.test/u2"])
         XCTAssertEqual(r.remainingSeconds, 3000)
     }
@@ -98,33 +98,21 @@ final class VoiceAPIClientTests: XCTestCase {
                                                #"{"display_name":"Dana","person_id":null}"#])
     }
 
-    func testSettingsAndProviderKeys() async throws {
-        let settings: [String: Any] = ["default_audio_retention": "keep", "mcp_transcripts_enabled": true, "byok_stt_provider": NSNull(),
-                                       "byok_stt_model": NSNull(), "quota": ["allowed_seconds": 18_000, "used_seconds": 600,
-                                                                             "reserved_seconds": 0, "remaining_seconds": 17_400, "period_key": "early:2026-12"]]
+    /// Settings without the removed own-provider fields decode; PATCH sends only what changed.
+    func testSettingsReadAndChange() async throws {
+        let settings: [String: Any] = ["default_audio_retention": "keep", "mcp_transcripts_enabled": true,
+                                       "quota": ["allowed_seconds": 18_000, "used_seconds": 600, "reserved_seconds": 0,
+                                                 "remaining_seconds": 17_400, "period_key": "early:2026-12"]]
         var changed = settings
         changed["mcp_transcripts_enabled"] = false
-        let key: [String: Any] = ["provider": "deepgram", "key_version": 2, "last4": "a1b2", "created_at": "2026-12-15T17:05:00.000Z"]
-        let t = ScriptedTransport([(200, [:], json(settings)), (200, [:], json(changed)), (200, [:], json(["keys": [key]])),
-                                   (201, [:], json(key)), (200, [:], json(["provider": "deepgram", "revoked": true]))])
+        let t = ScriptedTransport([(200, [:], json(settings)), (200, [:], json(changed))])
         let c = client(t)
         let s = try await c.settings()
         XCTAssertEqual(s.quota.remainingSeconds, 17_400)
         let s2 = try await c.updateSettings(SettingsChange(mcpTranscriptsEnabled: false))
         XCTAssertFalse(s2.mcpTranscriptsEnabled)
-        let list = try await c.byokKeys()
-        XCTAssertEqual(list.keys.first?.last4, "a1b2")
-        _ = try await c.saveByokKey(provider: "deepgram", apiKey: "fictional-provider-key-0001")
-        let revoked = try await c.revokeByokKey(provider: "deepgram")
-        XCTAssertTrue(revoked.revoked)
-        // PROVIDER_ID_PATTERN is ASCII: a letter with a combining accent or a fullwidth digit is not.
-        XCTAssertTrue(VoiceAPIClient.isProviderID("open_ai-2"))
-        for bad in ["a\u{301}b", "ab\u{FF11}", "x", String(repeating: "a", count: 33), "Deepgram"] {
-            XCTAssertFalse(VoiceAPIClient.isProviderID(bad), bad)
-        }
         XCTAssertEqual(t.requests.map { "\($0.httpMethod!) \($0.url!.path) \(body($0))" }, [
-            "GET /v1/settings ", #"PATCH /v1/settings {"mcp_transcripts_enabled":false}"#, "GET /v1/byok-keys ",
-            #"PUT /v1/byok-keys/deepgram {"api_key":"fictional-provider-key-0001"}"#, "DELETE /v1/byok-keys/deepgram ",
+            "GET /v1/settings ", #"PATCH /v1/settings {"mcp_transcripts_enabled":false}"#,
         ])
     }
 

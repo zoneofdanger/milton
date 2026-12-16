@@ -152,34 +152,6 @@ final class AudioCoreTests: TempDirTestCase {
         XCTAssertEqual(joined.hostSeconds(at: 120_000), 110, accuracy: 1e-9, "without the cut it would smear")
     }
 
-    /// Four hours of dual-track anchors (one every 10 s) would overflow the server's
-    /// 65,536-byte body; thinned against the encoded size, the real request fits under
-    /// 56 KiB and keeps the first, the last and both anchors around a route change.
-    func testFourHourDualTrackCreateBodyFitsTheServerLimit() throws {
-        let start = Date(timeIntervalSince1970: 1_800_000_000)
-        let anchors = (0...1440).map { ClockAnchor(sampleIndex: Int64($0) * 160_000, hostSeconds: 50 + Double($0) * 10 + ($0 >= 720 ? 3 : 0)) }
-        let cut = Int64(720 * 160_000 - 5_000)
-        let mapped = TimeAnchor.from(anchors: anchors.shuffled(), startHostSeconds: 50, startWall: start)
-        XCTAssertEqual(mapped.first, TimeAnchor(trackMs: 0, wallTime: ISO8601.string(start)))
-        XCTAssertEqual(mapped.last?.trackMs, 14_400_000)
-        let base = CreateRecordingRequest(
-            recordingId: "1f0e4a52-9c3b-4d7e-8a21-5b6c7d8e9f01", captureMode: "dual_track", recordedAt: ISO8601.string(start),
-            title: String(repeating: "Quarterly vendor renewal, ", count: 8), space: "work", audioRetention: "30d",
-            tracks: [TrackDeclaration(role: "mic", bytes: 400_000_000, crc32c: "4waSgw=="),
-                     TrackDeclaration(role: "system", bytes: 400_000_000, crc32c: "4waSgw==")])
-        var unthinned = base
-        unthinned.timeAnchors = mapped
-        XCTAssertGreaterThan(try VoiceAPIClient.encoder.encode(unthinned).count, 65_536, "every anchor would be refused")
-        let fitted = try base.fitted(timeAnchors: mapped, keep: TimeAnchor.mustKeep(anchors, discontinuities: [cut]))
-        let body = try VoiceAPIClient.encoder.encode(fitted)
-        XCTAssertLessThanOrEqual(body.count, CreateRecordingRequest.maxBodyBytes)
-        let t = try XCTUnwrap(fitted.timeAnchors)
-        XCTAssertGreaterThan(t.count, 500)
-        XCTAssertEqual(t.first, mapped.first)
-        XCTAssertEqual(t.last, mapped.last)
-        XCTAssertTrue(t.contains(mapped[719]) && t.contains(mapped[720]), "both sides of the route change")
-    }
-
     /// The 4-hour limit holds in the packager itself, trim or no trim: a 4 h 10 s track
     /// (a sparse file, so no 460 MB is written) encodes to exactly 230,400,000 samples.
     func testPackagerClampsATrackPastFourHoursTo230400000Samples() throws {

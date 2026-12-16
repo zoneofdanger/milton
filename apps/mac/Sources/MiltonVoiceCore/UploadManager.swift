@@ -208,15 +208,10 @@ public actor UploadManager {
         let rows = try journal.uploads(rec.id).filter { $0.state != "deleted" }
         guard !rows.isEmpty else { throw VoiceError.verification("nothing to upload") }
         let mode = try journal.recording(rec.id)?.captureMode ?? rec.captureMode
-        let anchors = try journal.anchors(rec.id, track: "mic")
-        let timeAnchors = TimeAnchor.from(anchors: anchors, startHostSeconds: rec.startHostSeconds,
-                                          startWall: ISO8601.date(rec.recordedAt) ?? Date())
-        let keep = TimeAnchor.mustKeep(anchors, discontinuities: try journal.discontinuities(rec.id, track: "mic"))
-        let request = try CreateRecordingRequest(
+        let request = CreateRecordingRequest(
             recordingId: rec.serverID, captureMode: mode.rawValue, recordedAt: rec.recordedAt, title: rec.title,
             space: rec.space, audioRetention: rec.audioRetention?.rawValue,
             tracks: rows.map { TrackDeclaration(role: $0.track, bytes: $0.flacBytes, crc32c: $0.crc32c) })
-            .fitted(timeAnchors: timeAnchors, keep: keep)
         let response = try await api.createRecording(request, accountKey: accountKey)
         try journal.transaction {
             for row in rows {

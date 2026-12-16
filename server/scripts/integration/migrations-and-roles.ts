@@ -859,6 +859,85 @@ export const migrationsAndRolesStages: readonly IntegrationStage<ServerIntegrati
         assert(
           await checkProductRuntimeRole(postgresDatabase(url("mcp")), "mcp"),
         );
+        assert(
+          await checkProductRuntimeRole(
+            postgresDatabase(url("voice")),
+            "voice",
+          ),
+        );
+        assert.equal(
+          await checkProductRuntimeRole(postgresDatabase(url("voice")), "mcp"),
+          false,
+          "the voice login fails another service's audit",
+        );
+        // 018 and 019: voice reads no writing, and of app storage only the
+        // deletion a purge names (read only); MCP reads transcripts but no key
+        // or operational column; the app reads only which accounts touched
+        // voice and records the purge in milton_app.voice_purge; and no
+        // runtime sets the owner's voice_test_enabled switch.
+        assert.deepEqual(
+          (
+            await owner.query(
+              `SELECT
+                has_any_column_privilege('milton_voice_runtime','public.memos','SELECT') voice_memos,
+                has_table_privilege('milton_voice_runtime','milton_app.voice_purge','SELECT') voice_purge_row,
+                has_column_privilege('milton_voice_runtime','milton_app.voice_purge','pre_erased_at','SELECT') voice_purge_read,
+                has_any_column_privilege('milton_voice_runtime','milton_app.voice_purge','INSERT,UPDATE') voice_purge_write,
+                has_column_privilege('milton_voice_runtime','milton_app.lifecycle','progress','SELECT') voice_lifecycle_read,
+                has_column_privilege('milton_voice_runtime','milton_app.lifecycle','requester_hash','SELECT') voice_lifecycle_requester,
+                has_any_column_privilege('milton_voice_runtime','milton_app.lifecycle','INSERT,UPDATE') voice_lifecycle_write,
+                has_column_privilege('milton_app_runtime','public.voice_accounts','user_id','SELECT') app_voice_accounts,
+                has_column_privilege('milton_app_runtime','public.voice_accounts','deleting','SELECT') app_voice_deleting,
+                has_column_privilege('milton_voice_runtime','public.voice_recordings','storage_cleared_at','UPDATE') voice_storage_cleared,
+                has_column_privilege('milton_voice_runtime','public.voice_accounts','voice_test_enabled','UPDATE') voice_test_switch,
+                has_column_privilege('milton_voice_runtime','public.users','test_account','UPDATE') voice_test_account,
+                has_any_column_privilege('milton_mcp_runtime','public.voice_byok_keys','SELECT') mcp_keys,
+                has_column_privilege('milton_mcp_runtime','public.voice_recordings','upload_sessions','SELECT') mcp_uploads,
+                has_column_privilege('milton_mcp_runtime','public.voice_segments','text','SELECT') mcp_segments,
+                has_any_column_privilege('milton_mcp_runtime','public.voice_recordings','UPDATE') mcp_writes,
+                has_any_column_privilege('milton_app_runtime','public.voice_recordings','SELECT') app_recordings,
+                has_column_privilege('milton_app_runtime','milton_app.voice_purge','storage_purged_at','UPDATE') app_purge,
+                has_function_privilege('milton_voice_runtime','milton_guard.binding_status(text,text,text,text[],text[])','EXECUTE') voice_binding,
+                has_function_privilege('milton_voice_runtime','milton_guard.begin_operation(text,text,text,text,text)','EXECUTE') voice_lifecycle,
+                has_table_privilege('milton_voice_runtime','public.identities','SELECT') voice_identities,
+                has_table_privilege('milton_voice_runtime','public.store_config','SELECT') voice_store_config,
+                has_table_privilege('milton_voice_runtime','public.connection_keys','SELECT') voice_keys_read,
+                has_column_privilege('milton_voice_runtime','public.connection_keys','last_used_at','UPDATE') voice_keys_used,
+                has_column_privilege('milton_voice_runtime','public.connection_keys','revoked_at','UPDATE') voice_keys_revoke,
+                has_table_privilege('milton_voice_runtime','public.identities','INSERT') voice_identities_insert,
+                (SELECT c.relowner::regrole::text FROM pg_class c WHERE c.oid='milton_app.voice_purge'::regclass) purge_owner`,
+            )
+          ).rows[0],
+          {
+            voice_memos: false,
+            voice_purge_row: false,
+            voice_purge_read: true,
+            voice_purge_write: false,
+            voice_lifecycle_read: true,
+            voice_lifecycle_requester: false,
+            voice_lifecycle_write: false,
+            app_voice_accounts: true,
+            app_voice_deleting: false,
+            voice_storage_cleared: true,
+            voice_test_switch: false,
+            voice_test_account: false,
+            mcp_keys: false,
+            mcp_uploads: false,
+            mcp_segments: true,
+            mcp_writes: false,
+            app_recordings: false,
+            app_purge: true,
+            voice_binding: true,
+            voice_lifecycle: false,
+            voice_identities: true,
+            voice_store_config: true,
+            voice_keys_read: true,
+            voice_keys_used: true,
+            voice_keys_revoke: false,
+            voice_identities_insert: false,
+            purge_owner: "milton_app_owner",
+          },
+        );
         // 0018 dropped the five retired tables and six retired columns.
         assert.deepEqual(
           (
@@ -1122,15 +1201,18 @@ export const migrationsAndRolesStages: readonly IntegrationStage<ServerIntegrati
             }),
             (e) => e instanceof StoreError,
           );
-          await authOwner.query(
-            readFileSync(
-              new URL(
-                "../apps/auth/migrations/007-connection-key-status.up.sql",
-                sourceRoot,
+          // Restoring 007 drops the voice login's grant until 012 runs after
+          // it, as scripts/migrate.ts would.
+          for (const file of [
+            "007-connection-key-status",
+            "012-voice-auth-grants",
+          ])
+            await authOwner.query(
+              readFileSync(
+                new URL(`../apps/auth/migrations/${file}.up.sql`, sourceRoot),
+                "utf8",
               ),
-              "utf8",
-            ),
-          );
+            );
           assert.deepEqual(await keyStatusShape(), keyStatusGrants);
           assert.equal((await keyCheck(made.key)).ok, true);
           await appPool.query("DELETE FROM users WHERE id=$1", [keyUser]);
@@ -1397,12 +1479,14 @@ export const migrationsAndRolesStages: readonly IntegrationStage<ServerIntegrati
           "-e",
           `import assert from 'node:assert/strict'; import { createProvider } from ${JSON.stringify(new URL("../apps/auth/src/provider.ts", sourceRoot).href)}; import { readConfig } from ${JSON.stringify(new URL("../apps/auth/src/config.ts", sourceRoot).href)}; const service=createProvider(readConfig(process.env)); try { const r=await service.pool.query('select ssl from pg_stat_ssl where pid=pg_backend_pid()'); assert.equal(r.rows[0].ssl,true); } finally { await service.pool.end(); }`,
         ]);
-        // A ledger from before native 007: the owner CLI applies only 007.
+        // A ledger from before native 007: the owner CLI applies only 007, and
+        // 012, which grants the voice login on the restored function.
         await authOwner.query(
           `DROP FUNCTION ${keyStatus}; create table milton_credential.migration_ledger(name text primary key)`,
         );
         for (const name of AUTH_MIGRATIONS.filter(
-          (n) => n !== "007-connection-key-status",
+          (n) =>
+            n !== "007-connection-key-status" && n !== "012-voice-auth-grants",
         ))
           await authOwner.query(
             "insert into milton_credential.migration_ledger values($1)",

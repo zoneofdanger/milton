@@ -18,6 +18,7 @@ import {
   type IntegrationStage,
 } from "../../scripts/integration-runner.mts";
 import { testAccountAndE2eStages } from "./integration/test-account-and-e2e";
+import { voiceStages } from "./integration/voice";
 
 const [
   nativeSignupSignin,
@@ -26,6 +27,7 @@ const [
   mcpReplaceAndForgetRace,
   mcpReadonlyGrant,
 ] = authAndMcpStages;
+const [voiceApiRealRoles, voiceDeletionPurge] = voiceStages;
 
 const STAGES: readonly IntegrationStage<ServerIntegrationContext>[] = [
   ...migrationsAndRolesStages,
@@ -35,12 +37,14 @@ const STAGES: readonly IntegrationStage<ServerIntegrationContext>[] = [
   mcpReplaceAndForgetRace!,
   ...replaceAndStartedFromStages,
   mcpReadonlyGrant!,
+  voiceApiRealRoles!,
   ...lifecycleAndBillingStages,
+  voiceDeletionPurge!,
   ...testAccountAndE2eStages,
   ...loopbackHttpStages,
 ];
 
-const EXPECTED_STAGE_COUNT = 51;
+const EXPECTED_STAGE_COUNT = 53;
 assert.equal(
   STAGES.length,
   EXPECTED_STAGE_COUNT,

@@ -40,7 +40,13 @@ export const RUN_MS = 240_000;
 export const KEY_WARN_DAYS = 30;
 /** More leftovers than this means something other than crashed runs. */
 const MAX_LEFTOVERS = 5;
-const TOOLS = ["create_memo", "get_report"];
+const TOOLS = [
+  "create_memo",
+  "get_report",
+  "get_transcript",
+  "list_transcripts",
+  "search_transcripts",
+];
 
 type Severity = "INFO" | "WARNING" | "ERROR";
 export type Line = {

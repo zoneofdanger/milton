@@ -11,20 +11,22 @@ import {
   assertJournalMatchesSqlFiles,
   DROP_OLD_WRITING_TAG,
   DROP_RETIRED_WRITING_TAG,
+  FIRST_VOICE_AUTH_MIGRATION,
   LAST_PRE_DROP_OWNER_FILE,
   LAST_PRE_RETIRED_DROP_OWNER_FILE,
   loadBootstrapManifest,
 } from "./fresh-schema";
+import { AUTH_MIGRATIONS } from "../../apps/auth/scripts/migrations";
 
 const INVENTORY = "docs/deletion-inventory.txt";
 const CLASSES = ["deleted", "hidden", "retained", "not-personal"];
 const root = new URL("../../", import.meta.url);
 const read = (path: string) => readFileSync(new URL(path, root), "utf8");
 
-/** A fresh schema from all three tracks, applied in the shared 7-phase order
- * from fresh-schema.ts: Drizzle through 0012, native auth, owner files through
- * 015, Drizzle 0013..0017, owner file 016, Drizzle 0018+, then owner files from
- * 017 onward (docs/database.md). */
+/** A fresh schema from all three tracks, applied in the shared 8-phase order
+ * from fresh-schema.ts: Drizzle through 0012, native auth through 011, owner
+ * files through 015, Drizzle 0013..0017, owner file 016, Drizzle 0018+, owner
+ * files from 017 onward, then native auth from 012 onward (docs/database.md). */
 async function freshSchema() {
   const manifest = loadBootstrapManifest(root);
   const pg = new PGlite();
@@ -42,7 +44,7 @@ async function freshSchema() {
     // Phase 1: Drizzle through 0012.
     await writeJournalThrough(manifest.preDropDrizzleTags.length);
     await migrate(drizzle(pg), { migrationsFolder: scratch });
-    // Phase 2: Native auth. The audited inventory: this cluster has no other logins.
+    // Phase 2: Native auth through 011. The audited inventory: this cluster has no other logins.
     await pg.query("SELECT set_config('milton.retained_logins','[]',false)");
     await pg.exec(
       readFileSync(
@@ -75,6 +77,9 @@ async function freshSchema() {
   // Phase 7: Owner files from 017 onward.
   for (const file of manifest.postRetiredDropOwnerFiles)
     await pg.exec(readFileSync(join(manifest.migrationsDir, file), "utf8"));
+  // Phase 8: Native auth from 012 onward (after 018 creates the voice login).
+  for (const file of manifest.postVoiceAuthMigrationFiles)
+    await pg.exec(readFileSync(join(manifest.authMigrationsDir, file), "utf8"));
   return pg;
 }
 const schema = freshSchema();
@@ -278,6 +283,13 @@ test("fresh-schema manifest stays CLI-safe, handles percent-encoded paths, ignor
     expect(loaded.postRetiredDropOwnerFiles).toEqual(
       real.postRetiredDropOwnerFiles,
     );
+    expect(loaded.postVoiceAuthMigrationFiles[0]).toBe(
+      `${FIRST_VOICE_AUTH_MIGRATION}.up.sql`,
+    );
+    expect([
+      ...loaded.authMigrationFiles,
+      ...loaded.postVoiceAuthMigrationFiles,
+    ]).toEqual(AUTH_MIGRATIONS.map((name) => `${name}.up.sql`));
     expect(loaded.preDropOwnerFiles).not.toContain(".DS_Store");
     expect(loaded.preRetiredDropOwnerFiles).not.toContain(".DS_Store");
     expect(loaded.postRetiredDropOwnerFiles).not.toContain("README.md");

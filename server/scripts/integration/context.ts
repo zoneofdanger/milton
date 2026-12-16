@@ -94,6 +94,8 @@ export interface LoopbackServers {
   clearRates: () => Promise<unknown>;
   outbound: string[];
   getAdmittedOverLoopback: () => number;
+  /** The loopback app's own configuration (a copy of `config`). */
+  appConfig: RuntimeConfig;
 }
 
 export interface ServerIntegrationContext {
@@ -127,6 +129,7 @@ export interface ServerIntegrationContext {
         public: boolean;
         app: boolean;
         mcp: boolean;
+        voice: boolean;
         auth: boolean;
       }
     | undefined
@@ -137,6 +140,7 @@ export interface ServerIntegrationContext {
     public: boolean;
     app: boolean;
     mcp: boolean;
+    voice: boolean;
     auth: boolean;
   };
   readonly nativeConfig: ReturnType<typeof fixtureConfig>;
@@ -295,7 +299,9 @@ export async function createServerIntegrationContext(): Promise<ServerIntegratio
     for (const role of ["milton_auth_owner", "milton_app_owner"])
       await admin.query(`CREATE ROLE ${role} NOLOGIN NOINHERIT`);
     const credentials: Record<string, string> = {};
-    for (const service of ["auth", "app", "mcp", "guide"]) {
+    // The voice login exists before owner file 018, as it does once the operator
+    // gives it a password, so 018's audit of an existing role runs here.
+    for (const service of ["auth", "app", "mcp", "guide", "voice"]) {
       const password = secret();
       credentials[service] = password;
       await admin.query(
@@ -432,8 +438,15 @@ export async function createServerIntegrationContext(): Promise<ServerIntegratio
     for (const tag of manifest.postRetiredDropDrizzleTags) await writing(tag);
     for (const file of manifest.postRetiredDropOwnerFiles) {
       const sqlText = readFileSync(join(manifest.migrationsDir, file), "utf8");
-      for (let n = 0; n < 2; n++) await owner.query(sqlText);
+      // 019 changes milton_app, so it runs as milton_app_owner, as in production.
+      const runner = file === "019-voice-purge.up.sql" ? appOwner : owner;
+      for (let n = 0; n < 2; n++) await runner.query(sqlText);
     }
+    // Native auth from 012 onward needs the voice login 018 checked.
+    for (const file of manifest.postVoiceAuthMigrationFiles)
+      await authOwner.query(
+        readFileSync(join(manifest.authMigrationsDir, file), "utf8"),
+      );
     assert.deepEqual(
       (
         await owner.query(
@@ -510,12 +523,14 @@ export async function createServerIntegrationContext(): Promise<ServerIntegratio
           public: boolean;
           app: boolean;
           mcp: boolean;
+          voice: boolean;
           auth: boolean;
         }>(
           `SELECT p.prosecdef definer,p.proconfig config,
             EXISTS(SELECT 1 FROM aclexplode(p.proacl) a WHERE a.grantee=0) public,
             has_function_privilege('milton_app_runtime',p.oid,'EXECUTE') app,
             has_function_privilege('milton_mcp_runtime',p.oid,'EXECUTE') mcp,
+            has_function_privilege('milton_voice_runtime',p.oid,'EXECUTE') voice,
             has_function_privilege('milton_auth_runtime',p.oid,'EXECUTE') auth
             FROM pg_proc p WHERE p.oid=to_regprocedure($1)`,
           [keyStatus],
@@ -527,6 +542,7 @@ export async function createServerIntegrationContext(): Promise<ServerIntegratio
       public: false,
       app: true,
       mcp: true,
+      voice: true,
       auth: false,
     };
 
@@ -1328,6 +1344,7 @@ export async function createServerIntegrationContext(): Promise<ServerIntegratio
           clearRates,
           outbound,
           getAdmittedOverLoopback: () => admittedOverLoopback,
+          appConfig: loopConfig,
         };
         return ctx.loopbackServers;
       },

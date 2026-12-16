@@ -57,7 +57,7 @@ the backlog. The concept files indexed below hold everything else.
 - [history](docs/history.md) — Append-only record of Milton's production releases and applied one-time migrations, newest first, with revisions and snapshot names
 - [hosting](docs/hosting.md) — Where Milton runs (Cloud Run services, the Vercel site), startup and configuration, every HTTP request, static assets and the operation scripts
 - [mac](docs/mac.md) — The Milton Voice Mac app: capture, the durable journal, FLAC, sign-in, upload, ~/Transcripts sync, the menu bar UI, bundling and what is unverified
-- [mcp](docs/mcp.md) — An MCP call from token or key to tool result, the two tools and their arguments, retired calls, outcomes and next steps, and the served-text contract
+- [mcp](docs/mcp.md) — An MCP call from token or key to tool result, the memo and transcript tools and their arguments, retired calls, outcomes and the served-text contract
 - [memos](docs/memos.md) — What a memo, tweak and report are; what a memo holds, its tier, change score and tweaks; kinds, legacy data and when AIs save
 - [openai-plugin](docs/openai-plugin.md) — Milton's package for OpenAI's Plugin Directory (ChatGPT and Codex): its three files, how the ZIP is built, and what stays in OpenAI's portal
 - [positioning](docs/positioning.md) — What Milton is for and how to judge features, copy and backlog against it: your AI writes like you
@@ -88,5 +88,6 @@ the backlog. The concept files indexed below hold everything else.
 - [setup](docs/setup.md) — First setup on an account with no memos (offered once, the standing line, optional sent emails, then start writing), setup prompt and shared facts
 - [site](docs/site.md) — The static site at meetmilton.com: what Astro builds it from, what Vercel uploads and publishes, and what its pages do
 - [tps-page](docs/tps-page.md) — The web app a signed-in person sees: the TPS page, one memo, memo settings, the TPS.md export and the Connected AIs page
+- [voice](docs/voice.md) — Milton Voice v0 as built: the voice API and worker, voice tables and grants, quota, deletion's storage purge, and the @milton/voice package
 
 <!-- concepts:end -->

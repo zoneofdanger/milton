@@ -30,6 +30,9 @@ export async function checkMcp(client: Client) {
   assert.deepEqual(tools.map((tool) => tool.name).sort(), [
     "create_memo",
     "get_report",
+    "get_transcript",
+    "list_transcripts",
+    "search_transcripts",
   ]);
   const reply = await client.callTool({
     name: "get_report",
@@ -55,5 +58,5 @@ export async function checkMcp(client: Client) {
     is_empty: z.boolean(),
     memos: z.number().int().min(0),
   }).parse(JSON.parse(content.content[0]!.text));
-  return "initialize: instructions present; tools: exactly two; current report read answered; no save performed";
+  return "initialize: instructions present; tools: exactly five; current report read answered; no save performed";
 }

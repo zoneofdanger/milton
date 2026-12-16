@@ -23,6 +23,11 @@ export const LAST_PRE_RETIRED_DROP_OWNER_FILE = "016-memo-evidence-roles.sql";
 
 export const AUTH_PREREQUISITES_FILE = "000-owner-prerequisites.sql";
 
+/** First native auth migration that grants to milton_voice_runtime, which owner file
+ * 018-voice-roles.sql creates (milton_auth_owner cannot create roles). It and every
+ * later native migration run after the owner files (phase 8). */
+export const FIRST_VOICE_AUTH_MIGRATION = "012-voice-auth-grants";
+
 export interface DrizzleJournalEntry {
   idx: number;
   version: string;
@@ -50,6 +55,7 @@ export interface BootstrapManifest {
   readonly preRetiredDropOwnerFiles: readonly string[];
   readonly postRetiredDropDrizzleTags: readonly string[];
   readonly postRetiredDropOwnerFiles: readonly string[];
+  readonly postVoiceAuthMigrationFiles: readonly string[];
 }
 
 function listSqlFiles(dir: string): string[] {
@@ -72,14 +78,16 @@ export function assertJournalMatchesSqlFiles(
   );
 }
 
-/** Loads and verifies the 7-phase fresh-schema bootstrap manifest from `repoRoot`:
+/** Loads and verifies the 8-phase fresh-schema bootstrap manifest from `repoRoot`:
  * 1. Drizzle through 0012 (`preDropDrizzleTags`)
- * 2. Native auth (`authPrerequisitesFile` + `authMigrationFiles`)
+ * 2. Native auth through 011 (`authPrerequisitesFile` + `authMigrationFiles`)
  * 3. Owner files through 015 (`preDropOwnerFiles`)
  * 4. Drizzle 0013 through 0017 (`preRetiredDropDrizzleTags`)
  * 5. Owner file 016 (`preRetiredDropOwnerFiles`)
  * 6. Drizzle from 0018 onward (`postRetiredDropDrizzleTags`)
  * 7. Owner files after 016 (`postRetiredDropOwnerFiles`)
+ * 8. Native auth from 012 onward (`postVoiceAuthMigrationFiles`), which needs the
+ *    voice login owner file 018 creates
  *
  * Pure filesystem read on call — no bun:test imports, no top-level side effects,
  * and safe on percent-encoded file:// URLs (uses fileURLToPath). */
@@ -122,6 +130,13 @@ export function loadBootstrapManifest(repoRoot: URL): BootstrapManifest {
     `server/migrations/ lists ${LAST_PRE_RETIRED_DROP_OWNER_FILE} after ${LAST_PRE_DROP_OWNER_FILE}`,
   );
 
+  const voiceAuthAt = AUTH_MIGRATIONS.indexOf(FIRST_VOICE_AUTH_MIGRATION);
+  assert.ok(
+    voiceAuthAt > 0,
+    `AUTH_MIGRATIONS lists ${FIRST_VOICE_AUTH_MIGRATION}`,
+  );
+  const authFile = (name: string) => `${name}.up.sql`;
+
   return {
     drizzleDir,
     migrationsDir,
@@ -131,7 +146,7 @@ export function loadBootstrapManifest(repoRoot: URL): BootstrapManifest {
       .slice(0, dropAt)
       .map((entry) => entry.tag),
     authPrerequisitesFile: AUTH_PREREQUISITES_FILE,
-    authMigrationFiles: AUTH_MIGRATIONS.map((name) => `${name}.up.sql`),
+    authMigrationFiles: AUTH_MIGRATIONS.slice(0, voiceAuthAt).map(authFile),
     preDropOwnerFiles: ownerFiles.slice(0, lastPreDropAt + 1),
     preRetiredDropDrizzleTags: journal.entries
       .slice(dropAt, retiredDropAt)
@@ -144,5 +159,7 @@ export function loadBootstrapManifest(repoRoot: URL): BootstrapManifest {
       .slice(retiredDropAt)
       .map((entry) => entry.tag),
     postRetiredDropOwnerFiles: ownerFiles.slice(lastPreRetiredDropAt + 1),
+    postVoiceAuthMigrationFiles:
+      AUTH_MIGRATIONS.slice(voiceAuthAt).map(authFile),
   };
 }

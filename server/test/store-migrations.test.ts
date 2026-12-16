@@ -309,6 +309,17 @@ test("schema declarations generate the same surviving tables, constraints and in
     await generated.exec(statements.join("\n"));
     const actual = await schemaCatalog(local.pg),
       expected = await schemaCatalog(generated);
+    // Drizzle cannot declare SET NULL for one column of a composite key; 0019
+    // adds "(person_id)" by hand, so deleting a person never nulls user_id.
+    for (const c of expected.constraints as {
+      conname: string;
+      definition: string;
+    }[])
+      if (c.conname === "voice_speakers_person_fk")
+        c.definition = c.definition.replace(
+          / ON DELETE SET NULL$/,
+          " ON DELETE SET NULL (person_id)",
+        );
     for (const key of ["tables", "columns", "constraints", "indexes"] as const)
       expect(actual[key]).toEqual(expected[key]);
   } finally {
@@ -381,6 +392,18 @@ test("the runtime has only current grants, its guards hold, and later tables inh
       trial_accounts: "INSERT,SELECT,UPDATE",
       usage_calls: "",
       users: "DELETE,INSERT,SELECT,UPDATE",
+      // 0019 revokes the legacy group's default grants on every voice table.
+      voice_accounts: "",
+      voice_byok_keys: "",
+      voice_chunks: "",
+      voice_people: "",
+      voice_recordings: "",
+      voice_segments: "",
+      voice_speakers: "",
+      voice_stt_jobs: "",
+      voice_summaries: "",
+      voice_usage_periods: "",
+      voice_usage_reservations: "",
     };
     expect(await roles(pg)).toEqual([
       {
@@ -2259,6 +2282,47 @@ test("native 008 links each authorized registration from what survives, by ident
   }
 });
 
+test("native 012 refuses until owner file 018 creates the voice login, then grants it only the two status checks", async () => {
+  const native = (name: string) =>
+    Bun.file(
+      new URL(`../../apps/auth/migrations/${name}`, import.meta.url),
+    ).text();
+  const pg = new PGlite();
+  try {
+    await pg.query("SELECT set_config('milton.retained_logins','[]',false)");
+    await pg.exec(await native("000-owner-prerequisites.sql"));
+    await pg.exec("SET ROLE milton_auth_owner");
+    const at = AUTH_MIGRATIONS.indexOf("012-voice-auth-grants");
+    for (const name of AUTH_MIGRATIONS.slice(0, at))
+      await pg.exec(await native(`${name}.up.sql`));
+    const grants = await native("012-voice-auth-grants.up.sql");
+    await expect(pg.exec(grants)).rejects.toThrow(/018-voice-roles\.sql first/);
+    await pg.exec(
+      "RESET ROLE; CREATE ROLE milton_voice_runtime NOLOGIN NOINHERIT; SET ROLE milton_auth_owner",
+    );
+    await pg.exec(grants);
+    expect(
+      (
+        await pg.query<Record<string, boolean>>(
+          `SELECT has_function_privilege('milton_voice_runtime','milton_guard.binding_status(text,text,text,text[],text[])','EXECUTE') binding,
+            has_function_privilege('milton_voice_runtime','milton_guard.connection_key_status(text,text,text)','EXECUTE') key,
+            has_function_privilege('milton_voice_runtime','milton_guard.begin_operation(text,text,text,text,text)','EXECUTE') lifecycle,
+            has_function_privilege('milton_voice_runtime','milton_guard.bind_flow(text,text,text,text,text[],text[],boolean)','EXECUTE') bind,
+            has_table_privilege('milton_voice_runtime','milton_guard.authorization_binding','SELECT') bindings`,
+        )
+      ).rows[0],
+    ).toEqual({
+      binding: true,
+      key: true,
+      lifecycle: false,
+      bind: false,
+      bindings: false,
+    });
+  } finally {
+    await pg.close();
+  }
+});
+
 test("native 010 skips malformed verification values in cleanup_operation while keeping its security metadata and privileges", async () => {
   const native = (name: string) =>
     Bun.file(
@@ -2268,6 +2332,8 @@ test("native 010 skips malformed verification values in cleanup_operation while 
   try {
     await pg.query("SELECT set_config('milton.retained_logins','[]',false)");
     await pg.exec(await native("000-owner-prerequisites.sql"));
+    // Native 012 needs the voice login owner file 018 creates.
+    await pg.exec("CREATE ROLE milton_voice_runtime NOLOGIN NOINHERIT");
     await pg.exec("SET ROLE milton_auth_owner");
     const procMeta = async () =>
       (

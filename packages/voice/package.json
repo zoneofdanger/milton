@@ -1,0 +1,25 @@
+{
+  "name": "@milton/voice",
+  "version": "0.0.0",
+  "private": true,
+  "type": "module",
+  "exports": {
+    "./types": "./src/types.ts",
+    "./flac": "./src/flac.ts",
+    "./flac-codec": "./src/flac-codec.ts",
+    "./markdown": "./src/markdown.ts",
+    "./stt/provider": "./src/stt/provider.ts",
+    "./stt/energy-gate": "./src/stt/energy-gate.ts",
+    "./stt/gemini-transcribe": "./src/stt/gemini-transcribe.ts",
+    "./summarize/gemini-summarize": "./src/summarize/gemini-summarize.ts",
+    "./crypto/byok": "./src/crypto/byok.ts"
+  },
+  "scripts": {
+    "check-types": "tsc --noEmit"
+  },
+  "devDependencies": {
+    "@types/bun": "catalog:",
+    "@types/node": "catalog:",
+    "typescript": "catalog:"
+  }
+}

@@ -9,6 +9,11 @@ import { subscriptionRequired } from "./store/trials";
 import { usageWithin, type CallUsage, type ToolName } from "./store/usage";
 import { joinSeparators, MEDIA, type ReportRead } from "./store/memos";
 import { setupScript } from "./store/setup";
+import type {
+  getTranscriptInput,
+  listTranscriptsInput,
+  searchTranscriptsInput,
+} from "./store/voice-mcp";
 
 /** The bidirectional controls that open an embedding, override or isolate
  * span (U+202A–U+202E, U+2066–U+2069). A one-line field holding one is
@@ -449,7 +454,39 @@ export function createStoreMemoTools(
       await usageWithin(call);
     }
   }
+  /** A transcript tool: read only, on either connection, with the trial
+   * notice as get_report has it. */
+  const transcripts =
+    <I>(
+      tool: "list_transcripts" | "search_transcripts" | "get_transcript",
+      read: (
+        t: NonNullable<TenantStore["transcripts"]>,
+      ) => (input: I, call: CallUsage) => Promise<Record<string, unknown>>,
+    ) =>
+    (input: I) =>
+      run(tool, async (call) => {
+        if (!store.transcripts)
+          throw new StoreError(
+            "store_unavailable",
+            "Milton is unavailable. Try again.",
+          );
+        return storeResult(
+          await withNotice(await read(store.transcripts)(input, call), call),
+        );
+      });
   return {
+    list_transcripts: transcripts<z.infer<typeof listTranscriptsInput>>(
+      "list_transcripts",
+      (t) => t.list,
+    ),
+    search_transcripts: transcripts<z.infer<typeof searchTranscriptsInput>>(
+      "search_transcripts",
+      (t) => t.search,
+    ),
+    get_transcript: transcripts<z.infer<typeof getTranscriptInput>>(
+      "get_transcript",
+      (t) => t.get,
+    ),
     get_report: (input: z.infer<typeof reportInput>) =>
       run("get_report", async (call) =>
         storeResult(

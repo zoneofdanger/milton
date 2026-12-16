@@ -1,0 +1,240 @@
+// Milton's default speech-to-text: Vertex AI gemini-3.5-transcribe, called
+// through generateContent on v1beta1 in locations/global, with verbatim
+// text, diarization and word timestamps. One request carries one window of at
+// most 25 minutes (energy-gate.ts plans them); the audio is a Cloud Storage
+// object (fileData) or inline FLAC (inlineData). Fetch and the access token
+// are injected, so tests and the worker supply their own.
+import {
+  GEMINI_AUDIO_TOKENS_PER_SECOND,
+  GEMINI_CHUNK_MAX_MS,
+} from "../types.ts";
+import { overlapsSpeech } from "./energy-gate.ts";
+import {
+  TranscriptionError,
+  type AudioSource,
+  type TranscribeTrackInput,
+  type TranscribedUtterance,
+  type TranscribedWord,
+  type TrackTranscript,
+  type TranscriptionProvider,
+} from "./provider.ts";
+
+export const GEMINI_TRANSCRIBE_MODEL = "gemini-3.5-transcribe";
+export const GEMINI_PROVIDER_ID = "gemini";
+
+export interface GeminiTranscribeOptions {
+  /** GCP project id. */
+  project: string;
+  /** An OAuth access token for Vertex AI (the worker's service account). */
+  accessToken: () => Promise<string>;
+  model?: string;
+  fetch?: typeof fetch;
+  /** Per-request deadline; the worker's task timeout bounds the rest. */
+  timeoutMs?: number;
+}
+
+export function geminiTranscribeUrl(project: string, model: string): string {
+  return `https://aiplatform.googleapis.com/v1beta1/projects/${encodeURIComponent(project)}/locations/global/publishers/google/models/${encodeURIComponent(model)}:generateContent`;
+}
+
+export function transcribeRequestBody(audio: AudioSource) {
+  const part =
+    audio.kind === "gcs"
+      ? { fileData: { mimeType: "audio/flac", fileUri: audio.uri } }
+      : {
+          inlineData: {
+            mimeType: "audio/flac",
+            data: Buffer.from(audio.data).toString("base64"),
+          },
+        };
+  return {
+    contents: [{ role: "user", parts: [part] }],
+    generationConfig: {
+      audioTranscriptionConfig: {
+        mode: "VERBATIM",
+        diarization: true,
+        wordTimestamp: true,
+      },
+    },
+  };
+}
+
+interface RawWord {
+  word?: unknown;
+  startOffset?: unknown;
+  endOffset?: unknown;
+}
+interface RawPart {
+  audioTranscription?: {
+    text?: unknown;
+    speakerLabel?: unknown;
+    words?: unknown;
+  };
+}
+
+/** "1.250s" -> 1250. */
+function offsetMs(value: unknown): number | undefined {
+  if (typeof value !== "string" || !/^\d+(\.\d+)?s$/.test(value)) return;
+  return Math.round(Number.parseFloat(value) * 1000);
+}
+
+/** Provider text made safe for Postgres text and jsonb: no NUL, no lone
+ * surrogate. */
+const clean = (text: string) => text.replaceAll("\u0000", "").toWellFormed();
+
+/** Text left after punctuation and spaces: a stray artifact has at most 2. */
+const meaningful = (text: string) => text.replace(/[^\p{L}\p{N}]/gu, "").length;
+
+/** Parses one generateContent response into utterances in whole-track time.
+ * A blocked prompt, no candidate, a finish other than STOP or no AUDIO token
+ * count is refused; a STOP with no parts is silence (no utterances). A part without word
+ * timestamps keeps its text, timed at the end of the utterance before it. An
+ * utterance of at most 2 letters or digits outside every speech region is an
+ * artifact and is dropped. */
+export function parseTranscribeResponse(
+  json: unknown,
+  {
+    offsetMs: offset,
+    windowStartMs = offset,
+    speechRegions,
+  }: {
+    offsetMs: number;
+    windowStartMs?: number;
+    speechRegions: TranscribeTrackInput["speechRegions"];
+  },
+): { utterances: TranscribedUtterance[]; audioSeconds: number } {
+  if (!json || typeof json !== "object")
+    throw new TranscriptionError("malformed_response");
+  const body = json as {
+    promptFeedback?: { blockReason?: unknown };
+    candidates?: unknown;
+    usageMetadata?: {
+      promptTokensDetails?: { modality?: string; tokenCount?: number }[];
+    };
+  };
+  if (body.promptFeedback?.blockReason)
+    throw new TranscriptionError("blocked", false);
+  if (!Array.isArray(body.candidates) || body.candidates.length === 0)
+    throw new TranscriptionError("malformed_response", true);
+  const candidate = body.candidates[0] as
+    { finishReason?: unknown; content?: { parts?: unknown } } | undefined;
+  const finish = candidate?.finishReason;
+  if (finish === "MAX_TOKENS") throw new TranscriptionError("truncated", false);
+  if (typeof finish === "string" && finish !== "" && finish !== "STOP")
+    throw new TranscriptionError("blocked", false);
+  if (finish !== "STOP")
+    throw new TranscriptionError("malformed_response", true);
+  const parts = candidate?.content?.parts ?? [];
+  if (!Array.isArray(parts)) throw new TranscriptionError("malformed_response");
+  const utterances: TranscribedUtterance[] = [];
+  let cursor = windowStartMs;
+  for (const part of parts as RawPart[]) {
+    const t = part?.audioTranscription;
+    if (!t) continue;
+    if (typeof t.text !== "string" || typeof t.speakerLabel !== "string")
+      throw new TranscriptionError("malformed_response");
+    const text = clean(t.text).trim();
+    if (!text) continue;
+    const words: TranscribedWord[] = [];
+    for (const w of (Array.isArray(t.words) ? t.words : []) as RawWord[]) {
+      const start = offsetMs(w?.startOffset);
+      const end = offsetMs(w?.endOffset);
+      if (
+        typeof w?.word !== "string" ||
+        start === undefined ||
+        end === undefined
+      )
+        throw new TranscriptionError("malformed_response");
+      words.push({
+        text: clean(w.word),
+        startMs: start + offset,
+        endMs: Math.max(start, end) + offset,
+      });
+    }
+    const startMs = words[0]?.startMs ?? cursor;
+    const endMs = words.at(-1)?.endMs ?? cursor;
+    cursor = Math.max(cursor, endMs);
+    if (
+      meaningful(text) <= 2 &&
+      !overlapsSpeech({ startMs, endMs }, speechRegions)
+    )
+      continue;
+    utterances.push({
+      speakerLabel: t.speakerLabel,
+      startMs,
+      endMs,
+      text,
+      words,
+    });
+  }
+  // The audio Gemini counted settles the period's usage: a response without
+  // it cannot be billed or trusted, so it is retried.
+  const details = body.usageMetadata?.promptTokensDetails;
+  const audioTokens = Array.isArray(details)
+    ? details.find((d) => d?.modality === "AUDIO")?.tokenCount
+    : undefined;
+  if (
+    typeof audioTokens !== "number" ||
+    !Number.isFinite(audioTokens) ||
+    audioTokens <= 0
+  )
+    throw new TranscriptionError("malformed_response", true);
+  return {
+    utterances,
+    audioSeconds: audioTokens / GEMINI_AUDIO_TOKENS_PER_SECOND,
+  };
+}
+
+/** The gemini provider. It refuses a window over 25 minutes rather than let
+ * the 30-minute diarization limit scramble speakers. */
+export function createGeminiTranscriptionProvider(
+  options: GeminiTranscribeOptions,
+): TranscriptionProvider {
+  const model = options.model ?? GEMINI_TRANSCRIBE_MODEL;
+  const doFetch = options.fetch ?? fetch;
+  const url = geminiTranscribeUrl(options.project, model);
+  return {
+    id: GEMINI_PROVIDER_ID,
+    maxRequestMs: GEMINI_CHUNK_MAX_MS,
+    async transcribeTrack(input): Promise<TrackTranscript> {
+      if (input.durationMs > GEMINI_CHUNK_MAX_MS)
+        throw new TranscriptionError("too_long");
+      if (
+        input.audio.kind === "gcs" &&
+        !/^gs:\/\/[^/]+\/.+/.test(input.audio.uri)
+      )
+        throw new TranscriptionError("invalid_input");
+      const signals = [
+        input.signal,
+        options.timeoutMs ? AbortSignal.timeout(options.timeoutMs) : undefined,
+      ].filter((s): s is AbortSignal => s !== undefined);
+      const response = await doFetch(url, {
+        method: "POST",
+        headers: {
+          authorization: `Bearer ${await options.accessToken()}`,
+          "content-type": "application/json",
+        },
+        body: JSON.stringify(transcribeRequestBody(input.audio)),
+        signal: signals.length ? AbortSignal.any(signals) : undefined,
+      });
+      // The status alone: a provider's error body is never logged or kept.
+      if (!response.ok)
+        throw new TranscriptionError(
+          "http_error",
+          response.status === 429 || response.status >= 500,
+          response.status,
+        );
+      let json: unknown;
+      try {
+        json = await response.json();
+      } catch {
+        throw new TranscriptionError("malformed_response");
+      }
+      const parsed = parseTranscribeResponse(json, {
+        offsetMs: input.offsetMs,
+        speechRegions: input.speechRegions,
+      });
+      return { provider: GEMINI_PROVIDER_ID, model, ...parsed };
+    },
+  };
+}

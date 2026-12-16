@@ -71,6 +71,9 @@ covers:
   the portal answer 409, account creation, the backfill and the returning-identity
   cancellation never give it a row or status, the webhook never writes its row and no
   trial notice is offered. So no path creates a Stripe customer for one.
+- Milton Voice's recording allowance reads these same statuses: a trial (`trialing`,
+  card on file or not) has 1 hour for its lifetime and the paid 5 hours start at
+  `active` ([voice](voice.md#quota)).
 
 ## Starting a trial
 
@@ -233,7 +236,8 @@ covers:
 
 ## Store configuration
 
-- The `store_config` singleton row holds only `singleton` and `trials_enabled` (the
+- The `store_config` singleton row holds only `singleton`, `trials_enabled` and
+  `voice_enabled` (the voice purge's activation switch, [voice](voice.md#deletion); the
   retired `limits_json` column was dropped by `0018`, and no memo bound reads
   `store_config`, [memos](memos.md)). If the singleton row is missing, the trial gate and new-account
   admission fail closed with `configuration`, refusing `get_report` and non-replayed
@@ -250,6 +254,8 @@ covers:
   before that, `subscription_required` included, records nothing, and replaying a save
   receipt is not admitted. Admission is tracked per tool call, so calls sharing a request
   or a server are recorded independently.
+- `usage_calls.tool` also accepts the three transcript tools (`list_transcripts`,
+  `search_transcripts`, `get_transcript`, Drizzle `0019`), which no server serves yet.
 - Each admitted call starts one `usage_calls` row (account, time, tool) at admission, on
   its own connection alongside the call's work; the reply waits for it at most 250 ms,
   then goes and lets the row finish in the background. Outcomes stay in the

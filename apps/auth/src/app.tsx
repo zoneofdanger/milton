@@ -44,6 +44,7 @@ import {
   VerificationFailed,
   Consent,
   ConsentRestart,
+  consentTitle,
   redirectAddress,
   Security,
   SignOutConfirm,
@@ -408,7 +409,7 @@ export function createApp(
       : null;
     if (!address) return consentRestart(c);
     return c.html(
-      <Page title="Connect an AI">
+      <Page title={consentTitle(query)}>
         <Consent query={query} address={address} />
       </Page>,
     );

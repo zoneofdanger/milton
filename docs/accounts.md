@@ -335,6 +335,13 @@ The app never handles passwords or native cookies.
   Read only; the person can still choose Read only. Read only reads memos as reports;
   Read and write also saves a memo when the person accepts a final and forgets one when
   they ask. Connection keys keep their own default ([Connection keys](#connection-keys)).
+  A Milton Voice sign-in (below) gets its own screen instead, titled "Sign in to Milton
+  Voice", with no permission choice: "The app **‹client ID›** is asking for full control
+  of Milton Voice: upload recordings, read every call transcript, rename speakers,
+  delete recordings, and change your Voice settings, including whether your AIs may read
+  transcripts. Only the Milton Voice app on your Mac needs this; your AIs never do. If an
+  AI or a website asked you to approve this, choose Deny.", then the same address line
+  and the buttons "Allow Milton Voice" and "Deny". Allow posts the request's own scopes.
 - Every authorization for MCP gets a refresh token, whether or not the AI asked for one
   (Peter, 2026-12-08, as other popular MCP servers do). The MCP spec leaves refresh
   issuance to the server and keeps `offline_access` out of challenges

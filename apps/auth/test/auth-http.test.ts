@@ -1724,6 +1724,30 @@ test("the Consent component shows a look-alike name as the parser's punycode", a
   expect(html).not.toContain("chatgрt");
 });
 
+test("a Milton Voice sign-in gets its own screen: full control, no permission choice, the same-computer warning and a Deny", async () => {
+  const { sign, page } = await consentFixture();
+  const r = await page(
+    await sign([
+      ["client_id", "fictional-voice-app"],
+      ["redirect_uri", "http://127.0.0.1:53124/callback"],
+      ["scope", "offline_access milton:voice"],
+      ["resource", "https://voice.meetmilton.com"],
+    ]),
+  );
+  expect(r.status).toBe(200);
+  const html = (await r.text()).replace(/\s+/g, " ");
+  expect(html).toContain("<title>Sign in to Milton Voice · Milton</title>");
+  expect(html).toContain("<h1>Sign in to Milton Voice</h1>");
+  expect(html).toContain(
+    'The app <strong class="identifier"><bdi>fictional-voice-app</bdi></strong> is asking for full control of Milton Voice: upload recordings, read every call transcript, rename speakers, delete recordings, and change your Voice settings, including whether your AIs may read transcripts. Only the Milton Voice app on your Mac needs this; your AIs never do. If an AI or a website asked you to approve this, choose Deny.',
+  );
+  expect(html).toContain(thisComputer("127.0.0.1:53124/callback"));
+  expect(html).toContain(">Allow Milton Voice</button>");
+  expect(html).toContain(">Deny</button>");
+  expect(html).not.toContain('name="scope"');
+  expect(html).not.toContain("Choose permission");
+});
+
 test("an auth form whose body is not UTF-8, over 16 KiB or holds NUL is refused before database access", async () => {
   const { createApp } = await import("../src/app.tsx");
   const assets = await versionedAssets();

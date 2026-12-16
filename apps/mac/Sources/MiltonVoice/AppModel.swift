@@ -44,8 +44,10 @@ final class AppModel {
     var silenceCountdown: Double?
     var micPermission: AVAuthorizationStatus = CapturePermissions.microphone
     var systemAudio: SystemAudioPermissionDetector.Verdict = .pending
+    /// The signed-in credential's summary (shown even before Milton confirms its account).
     var signedIn: String?
-    /// The verified account (`Credential.accountKey`) recordings upload to.
+    /// The verified Milton account id recordings upload to; nil until `GET /v1/settings`
+    /// has named it (`AccountVerification`).
     var accountKey: String?
     var statusLine = "Idle"
     var lastError: String?
@@ -106,12 +108,10 @@ final class AppModel {
     /// and refresh.
     private func launch() async {
         if let c = try? await auth.credential() {
-            if let key = c.accountKey {
-                _ = try? journal?.activateAccount(key)
-                accountKey = key
-                signedIn = c.summary
-            } else {
-                lastError = "Sign in to Milton again."
+            signedIn = c.summary
+            if let id = await auth.verifiedAccountID() {
+                _ = try? journal?.activateAccount(id)
+                accountKey = id
             }
         }
         await recoverAndUpload()
@@ -276,6 +276,9 @@ final class AppModel {
             _ = try? CrashRecovery.recoverAll(journal)
         }
         refreshLocal()
+        // A credential Milton has not confirmed yet (offline at sign-in, or a relaunch) is
+        // checked again first.
+        if signedIn != nil { await verifyAccount() }
         guard signedIn != nil, let accountKey, let uploads else { return }
         statusLine = "Uploading…"
         let results = await uploads.processPending(accountKey: accountKey)
@@ -378,37 +381,44 @@ final class AppModel {
         }
     }
 
-    /// Checks the new credential with `GET /v1/settings` before showing it as signed in: a
-    /// 401 or 403 (a bad, revoked or read-only credential) signs out again with the reason.
-    /// Then the journal moves to this account: another account's library and sync state are
-    /// cleared, and its recordings stay on this Mac, never uploaded here.
+    /// After a sign-in: Milton confirms the account before anything uploads to it.
     private func completeSignIn() async {
+        await recoverAndUpload()
+    }
+
+    /// Asks Milton which account the signed-in credential is and makes it the active account
+    /// (`AccountVerification`): local rows that carried the owner once derived from this
+    /// credential move to it, and on a switch the transcript sync starts on that account's
+    /// own state. A refused credential is signed out with the reason; one Milton could not
+    /// confirm stays signed in but inactive, checked again on the next pass.
+    private func verifyAccount() async {
         do {
-            guard let c = try await auth.credential(), let key = c.accountKey else {
-                throw VoiceError.auth("Milton did not say which account this is. Sign in again.")
+            switch try await AccountVerification.verify(auth: auth, api: api, journal: journal) {
+            case .active(let id, let summary, let s, let switched):
+                if switched || accountKey != id {
+                    if switched { library = [] }
+                    rebuildSync()
+                }
+                accountKey = id
+                signedIn = summary
+                settings = s
+            case .superseded:
+                break
+            case .unconfirmed(let why):
+                signedIn = (try? await auth.credential())?.summary
+                accountKey = await auth.verifiedAccountID()
+                // An account confirmed before (a relaunch while offline) carries on as it was.
+                if accountKey == nil {
+                    lastError = "Signed in, but Milton could not confirm the account yet (\(why)). Recordings wait on this Mac."
+                }
             }
-            do { settings = try await api.settings() } catch let e as VoiceAPIError where e.status == 401 || e.status == 403 {
-                throw e
-            } catch {
-                lastError = "Signed in, but Milton Voice could not be reached yet: \(Self.describe(error))"
-            }
-            sync?.invalidate()
-            await sync?.cancel()
-            if try journal?.activateAccount(key) == true { library = [] }
-            if let journal {
-                _ = try? journal.activateSyncRoot(transcriptsFolder.standardizedFileURL.path)
-                sync = TranscriptSyncEngine(journal: journal, api: api, root: transcriptsFolder, activateRootOnStart: false)
-            }
-            accountKey = key
-            signedIn = c.summary
-            await recoverAndUpload()
-            await loadSettings()
-        } catch {
-            try? await auth.signOut()
+        } catch VoiceError.auth(let why) {
             signedIn = nil
             accountKey = nil
             settings = nil
-            lastError = "Sign-in failed: \(Self.describe(error))"
+            lastError = "Sign-in failed: \(why)"
+        } catch {
+            lastError = "Could not switch to this account: \(Self.describe(error))"
         }
     }
 

@@ -125,10 +125,12 @@ public enum Credential: Codable, Equatable, Sendable {
         return String(String.UnicodeScalarView(u[0..<25]))
     }
 
-    /// Which Milton account this credential is, as a stable opaque key the journal can hold:
+    /// The owner the app once derived from this credential and wrote on local recordings:
     /// `oauth:<sha256(iss NUL sub)>` from the access token's claims, or
-    /// `key:<sha256(mk_<id>)>` from a connection key's public id. Nil when it cannot be told.
-    public var accountKey: String? {
+    /// `key:<sha256(mk_<id>)>` from a connection key's public id. Recordings and sync state
+    /// now belong to the Milton account id `GET /v1/settings` names; this is used only to
+    /// move rows that still carry it to that id (`RecoveryJournal.reown`).
+    public var credentialOwnerKey: String? {
         switch self {
         case .oauth(let t):
             guard let c = Self.jwtClaims(t.accessToken), let iss = c["iss"] as? String, let sub = c["sub"] as? String,
@@ -139,8 +141,7 @@ public enum Credential: Codable, Equatable, Sendable {
         }
     }
 
-    /// The payload of a compact JWS, unverified: the server verifies it on every call, and the
-    /// app trusts the claims only after `GET /v1/settings` accepted the token.
+    /// The payload of a compact JWS, unverified: the server verifies it on every call.
     static func jwtClaims(_ token: String) -> [String: Any]? {
         let parts = token.split(separator: ".", omittingEmptySubsequences: false)
         guard parts.count == 3 else { return nil }
@@ -441,7 +442,8 @@ public final class LoopbackRedirectServer: @unchecked Sendable {
 
 /// What the API client needs from auth.
 public protocol AuthProviding: Sendable {
-    /// The signed-in account's key, or nil when signed out.
+    /// The verified Milton account id of the credential signed in, or nil when signed out or
+    /// not yet verified.
     func activeAccountKey() async -> String?
     /// The bearer for the next request, refreshed first when it expires within a minute.
     /// When `expectedAccountKey` is non-nil, throws `VoiceError.accountChanged` unless the
@@ -466,6 +468,10 @@ public extension AuthProviding {
 /// `authGeneration` rises on every sign-in, sign-out and expiry. A refresh remembers the
 /// generation it started in and changes nothing once that has passed, so a refresh that
 /// finishes late can never overwrite a newer sign-in or clear a fresh grant.
+///
+/// The account a credential signs in as is the Milton account id `GET /v1/settings` names
+/// (`AccountVerification`), kept with the credential in its one Keychain item: a connection
+/// key and a browser sign-in to the same account, or a replaced key, are the same account.
 public actor AuthStore: AuthProviding {
     public static let account = "credential"
     private let keychain: KeychainStore
@@ -473,6 +479,8 @@ public actor AuthStore: AuthProviding {
     private let now: @Sendable () -> Date
     private var loaded = false
     private var current: Credential?
+    /// The verified account of `current`; nil until `bindAccount`.
+    private var accountID: String?
     private var refreshTask: Task<OAuthTokens, Error>?
     public private(set) var authGeneration: UInt64 = 0
     public private(set) var refreshCount = 0
@@ -486,21 +494,50 @@ public actor AuthStore: AuthProviding {
         self.now = now
     }
 
+    /// The Keychain item: the credential and its verified account, which always change together.
+    struct Stored: Codable {
+        var credential: Credential
+        var accountID: String?
+    }
+
     public func credential() throws -> Credential? {
         if !loaded {
-            if let d = try keychain.read(account: Self.account) { current = try JSONDecoder().decode(Credential.self, from: d) }
+            // An item in a shape this version cannot read counts as signed out.
+            if let d = try keychain.read(account: Self.account), let stored = try? JSONDecoder().decode(Stored.self, from: d) {
+                current = stored.credential
+                accountID = stored.accountID
+            }
             loaded = true
         }
         return current
     }
 
-    /// The signed-in account's key (`Credential.accountKey`), or nil.
-    public func accountKey() throws -> String? { try credential()?.accountKey }
+    /// The Milton account id the signed-in credential was verified as, or nil.
+    public func verifiedAccountID() -> String? {
+        (try? credential()) == nil ? nil : accountID
+    }
+
+    /// Keeps `id` as the account of the credential signed in at `generation`, after running
+    /// `body` with nothing else on this actor in between; nil (and nothing kept or run) when
+    /// a sign-in, sign-out or expiry has happened since, so a check that finishes late never
+    /// binds a newer credential or moves the journal to an older account.
+    public func bindAccount<T: Sendable>(_ id: String, generation: UInt64, then body: @Sendable () throws -> T) throws -> T? {
+        guard generation == authGeneration, let c = try credential() else { return nil }
+        let result = try body()
+        accountID = id
+        try? save(c) // kept in memory if the Keychain refuses, and saved on the next request
+        return result
+    }
+
+    @discardableResult
+    public func bindAccount(_ id: String, generation: UInt64) throws -> Bool {
+        try bindAccount(id, generation: generation) { true } ?? false
+    }
 
     private func save(_ c: Credential) throws {
         current = c
         loaded = true
-        let data = try JSONEncoder().encode(c)
+        let data = try JSONEncoder().encode(Stored(credential: c, accountID: accountID))
         var lastError: Error?
         for _ in 0..<3 {
             do {
@@ -515,6 +552,7 @@ public actor AuthStore: AuthProviding {
 
     private func newGeneration() {
         authGeneration &+= 1
+        accountID = nil
         refreshTask?.cancel()
         refreshTask = nil
     }
@@ -539,9 +577,15 @@ public actor AuthStore: AuthProviding {
         try keychain.delete(account: Self.account)
     }
 
-    public func activeAccountKey() -> String? {
-        (try? credential())?.accountKey
+    /// Signs out only if nothing has changed since `generation`; true when it did.
+    @discardableResult
+    public func signOut(ifGeneration generation: UInt64) throws -> Bool {
+        guard generation == authGeneration else { return false }
+        try signOut()
+        return true
     }
+
+    public func activeAccountKey() -> String? { verifiedAccountID() }
 
     public func bearer(forAccount expectedAccountKey: String? = nil) async throws -> String {
         if unsavedCredential, let c = current { try? save(c) }
@@ -549,7 +593,7 @@ public actor AuthStore: AuthProviding {
             if expectedAccountKey != nil { throw VoiceError.accountChanged }
             throw VoiceError.auth("Sign in to Milton Voice.")
         }
-        if let expectedAccountKey, c.accountKey != expectedAccountKey { throw VoiceError.accountChanged }
+        if let expectedAccountKey, verifiedAccountID() != expectedAccountKey { throw VoiceError.accountChanged }
         guard case .oauth(let t) = c else { return c.bearer }
         if t.expiresAt.timeIntervalSince(now()) > 60 { return t.accessToken }
         let fresh: OAuthTokens
@@ -557,13 +601,13 @@ public actor AuthStore: AuthProviding {
             fresh = try await refreshed(from: t)
         } catch let e as VoiceError {
             if case .auth(let m) = e, m.contains("expired") { throw e }
-            if let expectedAccountKey, (try? credential())?.accountKey != expectedAccountKey { throw VoiceError.accountChanged }
+            if let expectedAccountKey, verifiedAccountID() != expectedAccountKey { throw VoiceError.accountChanged }
             throw e
         } catch {
-            if let expectedAccountKey, (try? credential())?.accountKey != expectedAccountKey { throw VoiceError.accountChanged }
+            if let expectedAccountKey, verifiedAccountID() != expectedAccountKey { throw VoiceError.accountChanged }
             throw error
         }
-        if let expectedAccountKey, (try? credential())?.accountKey != expectedAccountKey { throw VoiceError.accountChanged }
+        if let expectedAccountKey, verifiedAccountID() != expectedAccountKey { throw VoiceError.accountChanged }
         return fresh.accessToken
     }
 
@@ -572,7 +616,7 @@ public actor AuthStore: AuthProviding {
             if expectedAccountKey != nil { throw VoiceError.accountChanged }
             return nil
         }
-        if let expectedAccountKey, c.accountKey != expectedAccountKey { throw VoiceError.accountChanged }
+        if let expectedAccountKey, verifiedAccountID() != expectedAccountKey { throw VoiceError.accountChanged }
         guard case .oauth(let t) = c else { return nil }
         // Another request already refreshed past the rejected token: use the new one.
         if t.accessToken != rejected { return t.accessToken }
@@ -581,13 +625,13 @@ public actor AuthStore: AuthProviding {
             fresh = try await refreshed(from: t)
         } catch let e as VoiceError {
             if case .auth(let m) = e, m.contains("expired") { throw e }
-            if let expectedAccountKey, (try? credential())?.accountKey != expectedAccountKey { throw VoiceError.accountChanged }
+            if let expectedAccountKey, verifiedAccountID() != expectedAccountKey { throw VoiceError.accountChanged }
             throw e
         } catch {
-            if let expectedAccountKey, (try? credential())?.accountKey != expectedAccountKey { throw VoiceError.accountChanged }
+            if let expectedAccountKey, verifiedAccountID() != expectedAccountKey { throw VoiceError.accountChanged }
             throw error
         }
-        if let expectedAccountKey, (try? credential())?.accountKey != expectedAccountKey { throw VoiceError.accountChanged }
+        if let expectedAccountKey, verifiedAccountID() != expectedAccountKey { throw VoiceError.accountChanged }
         return fresh.accessToken
     }
 
@@ -633,6 +677,7 @@ public actor AuthStore: AuthProviding {
     private func expireGrant(generation: UInt64) -> Bool {
         guard generation == authGeneration else { return false }
         authGeneration &+= 1
+        accountID = nil
         current = nil
         loaded = true
         unsavedCredential = false
@@ -682,5 +727,59 @@ public actor AuthStore: AuthProviding {
             if cached != nil { try? keychain.delete(account: Self.clientAccount(oauth.config.issuer)) }
             throw error
         }
+    }
+}
+
+// MARK: - Account verification
+
+/// What the app runs after a sign-in, and at launch for a credential not yet verified:
+/// `GET /v1/settings` names the Milton account the credential signs in as. Only then does
+/// the credential become the active account, local rows that still carry the owner once
+/// derived from it move to that account, and the journal switches to it.
+public enum AccountVerification {
+    public enum Outcome: Sendable, Equatable {
+        /// Verified and active. `switched`: the journal moved from another account.
+        case active(accountID: String, summary: String, settings: VoiceSettings, switched: Bool)
+        /// A newer sign-in or sign-out overtook it: nothing changed.
+        case superseded
+        /// Milton could not confirm the account (offline, or a server error): the credential
+        /// is kept but not active, and nothing uploads until a later check succeeds.
+        case unconfirmed(String)
+    }
+
+    /// Throws `VoiceError.auth` with the reason when Milton refused the credential, after
+    /// signing it out (only if no newer sign-in has happened).
+    public static func verify(auth: AuthStore, api: VoiceAPIClient, journal: RecoveryJournal?) async throws -> Outcome {
+        let generation = await auth.authGeneration
+        guard let credential = try await auth.credential() else { throw VoiceError.auth("Sign in to Milton Voice.") }
+        let settings: VoiceSettings
+        do {
+            settings = try await api.settings()
+        } catch let e as VoiceAPIError where e.status == 401 || e.status == 403 {
+            return try await refuse(auth, generation, "Milton refused this sign-in (\(e.code)).")
+        } catch let e as VoiceError {
+            if await auth.authGeneration != generation { return .superseded }
+            if case .auth = e { throw e } // a spent grant: AuthStore already signed it out
+            return .unconfirmed(e.description)
+        } catch let e as VoiceAPIError {
+            return .unconfirmed(e.message)
+        } catch {
+            return .unconfirmed(error.localizedDescription)
+        }
+        guard let accountID = settings.accountId, !accountID.isEmpty else {
+            return .unconfirmed("Milton did not say which account this is.")
+        }
+        let legacy = credential.credentialOwnerKey
+        guard let switched = try await auth.bindAccount(accountID, generation: generation, then: { () throws -> Bool in
+            guard let journal else { return false }
+            if let legacy { try journal.reown(from: legacy, to: accountID) }
+            return try journal.activateAccount(accountID)
+        }) else { return .superseded }
+        return .active(accountID: accountID, summary: credential.summary, settings: settings, switched: switched)
+    }
+
+    private static func refuse(_ auth: AuthStore, _ generation: UInt64, _ why: String) async throws -> Outcome {
+        guard try await auth.signOut(ifGeneration: generation) else { return .superseded }
+        throw VoiceError.auth(why)
     }
 }

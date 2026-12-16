@@ -400,6 +400,17 @@ public final class RecoveryJournal: @unchecked Sendable {
                          args).map(recording)
     }
 
+    /// Moves what an owner once derived from a credential (`Credential.credentialOwnerKey`)
+    /// holds to `new`, the Milton account id that credential signs in as: its recordings, and
+    /// the journal's active account (keeping its sync state, since it is the same account).
+    public func reown(from old: String, to new: String) throws {
+        guard old != new else { return }
+        try transaction {
+            try run("UPDATE recordings SET account_key=? WHERE account_key=?", [.text(new), .text(old)])
+            if try activeAccountKey() == old { try setMeta("active_account_key", new) }
+        }
+    }
+
     /// Gives recordings made while signed out to `accountKey`.
     public func claimUnowned(accountKey: String) throws {
         try run("UPDATE recordings SET account_key=? WHERE account_key IS NULL", [.text(accountKey)])

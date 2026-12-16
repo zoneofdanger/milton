@@ -11,7 +11,7 @@ struct SettingsView: View {
         Form {
             Section("Account") {
                 if let who = model.signedIn {
-                    LabeledContent("Signed in", value: who)
+                    LabeledContent("Signed in", value: model.accountKey == nil ? "\(who) (not yet confirmed by Milton)" : who)
                     Button("Sign out", role: .destructive) { model.signOut() }
                 } else {
                     Button("Sign in with Milton…") { model.signInWithBrowser() }

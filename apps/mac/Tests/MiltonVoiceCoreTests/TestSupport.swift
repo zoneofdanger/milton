@@ -67,6 +67,11 @@ final class FakeVoiceBackend: HTTPTransport, @unchecked Sendable {
     private(set) var statusProbes = 0
     private(set) var injectedDisconnects = 0
     var finalizeMode: FinalizeMode = .status("transcribing")
+    /// What `GET /v1/settings` names: the account and whether this credential may write.
+    var settingsAccountID = "6f1d2c3b-4a5e-4f60-8172-839405162738"
+    var settingsCanWrite = true
+    /// Bearers `GET /v1/settings` refuses with 401 (a revoked key).
+    var refusedBearers: Set<String> = []
     /// Cut the Nth chunk PUT (1-based) after this many bytes; the server keeps whole 256 KiB units.
     var disconnectOnChunkPut: Int?
     var disconnectAfterBytes = 3 * 1024 * 1024 + 1000
@@ -94,6 +99,16 @@ final class FakeVoiceBackend: HTTPTransport, @unchecked Sendable {
             return (json(["error": "invalid_token", "message": "Sign in to Milton again."]), http(url, 401))
         }
         let path = url.path
+        if method == "GET", path == "/v1/settings" {
+            if let b = request.value(forHTTPHeaderField: "Authorization"), refusedBearers.contains(String(b.dropFirst(7))) {
+                return (json(["error": "invalid_token", "message": "Sign in to Milton again."]), http(url, 401))
+            }
+            // Shaped as server/src/voice/store.ts answers it, with the contract's two fields.
+            return (json(["account_id": settingsAccountID, "can_write": settingsCanWrite, "default_audio_retention": "keep",
+                          "mcp_transcripts_enabled": true,
+                          "quota": ["allowed_seconds": 18_000, "used_seconds": 600, "reserved_seconds": 0,
+                                    "remaining_seconds": 17_400, "period_key": "early:2026-12"]]), http(url, 200))
+        }
         if method == "POST", path == "/v1/recordings" {
             let body = (try JSONSerialization.jsonObject(with: request.httpBody ?? Data())) as! [String: Any]
             created.append(body)
@@ -211,8 +226,9 @@ final class FakeVoiceBackend: HTTPTransport, @unchecked Sendable {
 }
 
 /// Records a sealed recording of the test signal: `seconds` of each track.
-func makeSealedRecording(_ j: RecoveryJournal, seconds: Double, mode: CaptureMode = .micOnly, segmentSeconds: Double = 30) throws -> RecordingSession {
-    let s = try RecordingSession(journal: j, captureMode: mode, segmentSeconds: segmentSeconds)
+func makeSealedRecording(_ j: RecoveryJournal, seconds: Double, mode: CaptureMode = .micOnly, segmentSeconds: Double = 30,
+                         accountKey: String? = nil) throws -> RecordingSession {
+    let s = try RecordingSession(journal: j, captureMode: mode, segmentSeconds: segmentSeconds, accountKey: accountKey)
     var i: Int64 = 0
     let total = Int64(seconds * PCM.sampleRate)
     while i < total {

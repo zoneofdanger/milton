@@ -151,6 +151,10 @@ public struct Quota: Decodable, Sendable, Equatable {
 }
 
 public struct VoiceSettings: Decodable, Sendable, Equatable {
+    /// The Milton account (user id) the credential signs in as, whichever credential it is:
+    /// the owner of local recordings and sync state. Optional so an answer without it still
+    /// decodes; an account is never activated without it.
+    public var accountId: String?
     public var defaultAudioRetention: String
     public var mcpTranscriptsEnabled: Bool
     public var quota: Quota

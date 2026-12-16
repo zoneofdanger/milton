@@ -65,7 +65,7 @@ final class AuthTests: XCTestCase {
     }
 
     func stored(_ k: InMemoryKeychainStore) throws -> Credential? {
-        try k.read(account: AuthStore.account).map { try JSONDecoder().decode(Credential.self, from: $0) }
+        try k.read(account: AuthStore.account).map { try JSONDecoder().decode(AuthStore.Stored.self, from: $0).credential }
     }
 
     func testPKCEMatchesRFC7636AndAuthorizeURLAsksForTheMCPResource() throws {
@@ -245,22 +245,41 @@ final class AuthTests: XCTestCase {
         }
     }
 
-    /// The account key comes from the access token's issuer and subject, or a connection
-    /// key's public id: stable across refreshes and never derived from the secret.
-    func testAccountKeyFromTokenSubjectOrKeyIDNeverTheSecret() {
-        func oauth(_ claims: [String: Any]) -> Credential {
-            .oauth(OAuthTokens(accessToken: fakeJWT(claims), refreshToken: nil, expiresAt: Date(), scope: nil, clientID: "c", tokenEndpoint: "t"))
+    /// The owner is the account Milton names, not the credential. Rows that still carry the
+    /// owner the app once derived from a credential (its token's issuer and subject, or a
+    /// key's public id, never the secret) move to that account at sign-in, and a key revoked
+    /// and replaced for the same account keeps the account's recordings uploading.
+    func testReplacedCredentialKeepsItsAccountsRecordings() async throws {
+        let tmp = FileManager.default.temporaryDirectory.appendingPathComponent("milton-voice-\(UUID().uuidString)")
+        defer { try? FileManager.default.removeItem(at: tmp) }
+        let j = try RecoveryJournal(directory: tmp)
+        let legacy = try XCTUnwrap(Credential.connectionKey(fictionalConnectionKey).credentialOwnerKey)
+        XCTAssertEqual(legacy, "key:" + FileDigest.sha256Hex(Data("mk_fictionalReadWrite0001".utf8)), "the public id, never the secret")
+        try j.activateAccount(legacy) // as the earlier app left its journal
+        let s = try makeSealedRecording(j, seconds: 1, accountKey: legacy)
+        try j.setLastSyncSeq(7)
+        let backend = FakeVoiceBackend()
+        let auth = AuthStore(keychain: InMemoryKeychainStore(), oauth: OAuthClient(config: FakeAuthServer.config, transport: FakeAuthServer()))
+        let api = VoiceAPIClient(baseURL: URL(string: "https://voice.test")!, transport: backend, auth: auth)
+        try await auth.signIn(connectionKey: fictionalConnectionKey)
+        let account = backend.settingsAccountID
+        guard case .active(account, _, _, false) = try await AccountVerification.verify(auth: auth, api: api, journal: j) else {
+            return XCTFail("not active")
         }
-        let a = oauth(["iss": "https://auth.meetmilton.com/api/auth", "sub": "user-fictional-1", "exp": 1])
-        XCTAssertEqual(a.accountKey, oauth(["iss": "https://auth.meetmilton.com/api/auth", "sub": "user-fictional-1", "exp": 2]).accountKey)
-        XCTAssertNotEqual(a.accountKey, oauth(["iss": "https://auth.meetmilton.com/api/auth", "sub": "user-fictional-2"]).accountKey)
-        XCTAssertTrue(a.accountKey?.hasPrefix("oauth:") == true)
-        XCTAssertNil(oauth(["iss": "https://auth.meetmilton.com/api/auth"]).accountKey)
-        XCTAssertNil(Credential.oauth(OAuthTokens(accessToken: "opaque", refreshToken: nil, expiresAt: Date(), scope: nil, clientID: "c", tokenEndpoint: "t")).accountKey)
-        let k = Credential.connectionKey(fictionalConnectionKey).accountKey
-        XCTAssertEqual(k, "key:" + FileDigest.sha256Hex(Data("mk_fictionalReadWrite0001".utf8)))
-        let rotatedSecret = fictionalConnectionKey.replacingOccurrences(of: "00000000001", with: "00000000002")
-        XCTAssertEqual(Credential.connectionKey(rotatedSecret).accountKey, k, "the secret plays no part")
+        XCTAssertEqual(try j.recording(s.id)?.accountKey, account, "moved to the account")
+        XCTAssertEqual(try j.activeAccountKey(), account)
+        XCTAssertEqual(try j.lastSyncSeq(), 7, "the same account keeps its sync state")
+
+        // The key is revoked and replaced by a new one for the same account.
+        let replacement = "mk_fictionalReplacement01_fictionalSecretValueForTestsOnly00000000002"
+        backend.refusedBearers = [fictionalConnectionKey]
+        try await auth.signIn(connectionKey: replacement)
+        guard case .active(account, _, _, false) = try await AccountVerification.verify(auth: auth, api: api, journal: j) else {
+            return XCTFail("not active")
+        }
+        let manager = UploadManager(journal: j, api: api, storage: backend, pause: { _ in })
+        let out = await manager.processPending(accountKey: account)
+        XCTAssertEqual(out, [s.id: .finalizedAndDeleted(status: "transcribing")], "its own recording uploads")
     }
 
     /// A spent grant (invalid_grant) on a pinned account still reports sign-in expiry rather
@@ -276,8 +295,8 @@ final class AuthTests: XCTestCase {
         let kc1 = InMemoryKeychainStore()
         let s1 = AuthStore(keychain: kc1, oauth: OAuthClient(config: FakeAuthServer.config, transport: server))
         try await s1.signIn(tokens: spent)
-        let fetched1 = await s1.activeAccountKey()
-        let key1 = try XCTUnwrap(fetched1)
+        let key1 = "account-exp"
+        try await s1.bindAccount(key1, generation: await s1.authGeneration)
         do {
             _ = try await s1.bearer(forAccount: key1)
             XCTFail("expected sign-in expired")
@@ -292,8 +311,8 @@ final class AuthTests: XCTestCase {
         let kc2 = InMemoryKeychainStore()
         let s2 = AuthStore(keychain: kc2, oauth: OAuthClient(config: FakeAuthServer.config, transport: server))
         try await s2.signIn(tokens: live)
-        let fetched2 = await s2.activeAccountKey()
-        let key2 = try XCTUnwrap(fetched2)
+        let key2 = "account-exp"
+        try await s2.bindAccount(key2, generation: await s2.authGeneration)
         do {
             _ = try await s2.refreshAfterUnauthorized(rejected: jwt, forAccount: key2)
             XCTFail("expected sign-in expired")

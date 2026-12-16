@@ -172,8 +172,9 @@ signed for distribution yet; the voice API it calls has been live since 2026-12-
   active credential still belongs to that account; switching accounts mid-flight stops
   immediately without uploading or finalizing under the new account or overwriting the
   new account's sync cursor. Another account's recordings stay on this Mac untouched
-  until that account signs in again. A connection key and a browser sign-in, or two keys,
-  count as different accounts.
+  until that account signs in again. An account is the Milton account id
+  `GET /v1/settings` names (`account_id`), so a connection key and a browser sign-in to
+  the same account, or a key revoked and replaced, are the same account.
 
 ## Sign-in
 
@@ -187,12 +188,16 @@ signed for distribution yet; the voice API it calls has been live since 2026-12-
   no new client; it is forgotten when a sign-in with it fails. Or a pasted connection key
   in Milton's exact format (`mk_`, a 22-character id, `_`, a 43-character secret), which
   must be Read and write.
-- A new sign-in shows as signed in only after `GET /v1/settings` accepts it: a 401 or 403
-  signs out again with the reason (a network error keeps it and says so). Its account is
-  `oauth:` and the SHA-256 of the access token's issuer and subject, or `key:` and the
-  SHA-256 of the key's public `mk_<id>` part; the secret is never stored outside the
-  Keychain. Switching account resets the sync cursor and clears the cached library and
-  manifest (transcript files stay).
+- A credential becomes the active account only once `GET /v1/settings` names its
+  `account_id`, checked after every sign-in and on every upload pass: a 401 or 403 signs
+  out again with the reason; a network error keeps it signed in but not yet confirmed,
+  with nothing uploading until a later check succeeds (an account confirmed before stays
+  active). The account id is kept with the credential in its Keychain item, and a check
+  overtaken by a newer sign-in or sign-out changes nothing. Recordings an earlier version
+  tagged with an owner derived from the credential (`oauth:` and the SHA-256 of the token's
+  issuer and subject, or `key:` and the SHA-256 of the key's public `mk_<id>` part) move to
+  that account when it is confirmed. Switching account clears the cached library
+  (transcript files stay).
 - Credentials live only in the Keychain, as one item, so the access and refresh tokens
   always change together. The item asks for
   `kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly`, but in the file-based login keychain

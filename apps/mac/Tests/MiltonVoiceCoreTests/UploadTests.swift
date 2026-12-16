@@ -325,8 +325,8 @@ final class UploadTests: TempDirTestCase {
         let auth = AuthStore(keychain: InMemoryKeychainStore(),
                              oauth: OAuthClient(transport: ScriptedTransport([])))
         try await auth.signIn(connectionKey: keyA)
-        let fetchedA = await auth.activeAccountKey()
-        let accountA = try XCTUnwrap(fetchedA)
+        let accountA = "account-a"
+        try await auth.bindAccount(accountA, generation: await auth.authGeneration)
         let backend = FakeVoiceBackend()
         final class SwitchOnChunk: HTTPTransport, @unchecked Sendable {
             let inner: FakeVoiceBackend
@@ -403,8 +403,8 @@ final class UploadTests: TempDirTestCase {
             accessToken: jwt("user-a"), refreshToken: "rt-1",
             expiresAt: Date().addingTimeInterval(-10), scope: "openid milton:read milton:write",
             clientID: "client-1", tokenEndpoint: "https://auth.test/api/auth/oauth2/token"))
-        let fetchedA = await auth.activeAccountKey()
-        let accountA = try XCTUnwrap(fetchedA)
+        let accountA = "account-a"
+        try await auth.bindAccount(accountA, generation: await auth.authGeneration)
         let backend = FakeVoiceBackend()
         let api = VoiceAPIClient(baseURL: URL(string: "https://voice.meetmilton.com")!, transport: backend, auth: auth)
         let manager = UploadManager(journal: j, api: api, storage: backend, pause: { _ in })

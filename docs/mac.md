@@ -63,7 +63,7 @@ signed for distribution yet; the voice API it calls has been live since 2026-12-
   on Milton, or retried too many times. The summary's inline Markdown is
   rendered with every link removed, so model or transcript text never becomes a clickable
   URL.
-- Settings: sign in with Milton or paste a Read and write connection key, sign out; the
+- Settings: sign in with Milton (in the browser), sign out; the
   transcripts folder and Sync Now; default audio retention (`keep`, `30d`,
   `delete_after_stt`); whether AIs may read transcripts (`mcp_transcripts_enabled`); the
   period's quota.
@@ -187,8 +187,8 @@ signed for distribution yet; the voice API it calls has been live since 2026-12-
   immediately without uploading or finalizing under the new account or overwriting the
   new account's sync cursor. Another account's recordings stay on this Mac untouched
   until that account signs in again. An account is the Milton account id
-  `GET /v1/settings` names (`account_id`), so a connection key and a browser sign-in to
-  the same account, or a key revoked and replaced, are the same account.
+  `GET /v1/settings` names (`account_id`), so two sign-ins to the same account, or a grant
+  revoked and replaced by a new sign-in, are the same account.
 
 ## Sign-in
 
@@ -204,22 +204,24 @@ signed for distribution yet; the voice API it calls has been live since 2026-12-
   `https://auth.meetmilton.com/api/auth`, and every endpoint must be HTTPS on its origin.
   The registered client id is kept per issuer and resource and reused, so signing in again
   registers no new client, and a client an earlier build registered for the MCP resource
-  is never reused; it is forgotten when a sign-in with it fails. Or a pasted connection key
-  in Milton's exact format (`mk_`, a 22-character id, `_`, a 43-character secret), which
-  must be Read and write.
-- One browser sign-in runs at a time: starting another, pasting a key or signing out
-  closes the older one's listener, and an older one whose code arrives anyway keeps none
+  is never reused; it is forgotten when a sign-in with it fails.
+- Signing in is by browser only: no connection key can be pasted, and the voice API
+  accepts none. Allow on the auth service's "Sign in to Milton Voice" screen, which offers
+  no permission choice, gives this app full control of Milton Voice: uploading
+  recordings, reading every call transcript, renaming speakers, deleting recordings and
+  changing the Voice settings, including whether AIs may read transcripts.
+- One browser sign-in runs at a time: starting another or signing out closes the older one's listener, and an older one whose code arrives anyway keeps none
   of its tokens, so an abandoned browser tab never replaces the account signed in since.
 - A credential becomes the active account only once `GET /v1/settings` names its
-  `account_id`, checked after every sign-in and on every upload pass: a 401 or 403, or
-  `can_write: false` (a read-only key or token, which could read settings but never
-  upload), signs out again with the reason; a network error keeps it signed in but not yet confirmed,
-  with nothing uploading until a later check succeeds (an account confirmed before stays
-  active). The account id is kept with the credential in its Keychain item, and a check
+  `account_id`, checked after every sign-in and on every upload pass: a 401 or 403 signs
+  out again with the reason; an answer without `account_id`, or a network error, keeps it
+  signed in but not yet confirmed, with nothing uploading until a later check succeeds (an
+  account confirmed before stays active). Every voice credential may write, so nothing
+  else is asked of the answer. The account id is kept with the credential in its Keychain item, and a check
   overtaken by a newer sign-in or sign-out changes nothing. Recordings an earlier version
-  tagged with an owner derived from the credential (`oauth:` and the SHA-256 of the token's
-  issuer and subject, or `key:` and the SHA-256 of the key's public `mk_<id>` part) move to
-  that account when it is confirmed, with their sync state and library.
+  tagged with an owner derived from its sign-in (`oauth:` and the SHA-256 of the token's
+  issuer and subject, which a voice token shares) move to that account when it is
+  confirmed, with their sync state and library.
 - Credentials live only in the Keychain, as one item, so the access and refresh tokens
   always change together. The item asks for
   `kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly`, but in the file-based login keychain
@@ -289,12 +291,16 @@ Checked only by hand or not at all, because tests cannot reach the hardware or s
   (only the decision to rebuild is tested), and drift on real clocks;
 - the sleep seal's timing on a real sleep with live devices, and resuming after real
   sleep and network loss;
-- the sign-in against the live auth service (dynamic registration of a loopback redirect,
-  a later sign-in reusing that client with another port, and that its access tokens are
-  JWTs carrying `iss` and `sub`) and the real Keychain;
+- the sign-in: the app has never signed in against the real auth service, only against
+  an in-process fake. Not observed: that registration with `resources` links the client to
+  the voice resource, that the authorize page accepts the loopback redirect with
+  `offline_access milton:voice` and shows the "Sign in to Milton Voice" screen, that the
+  code exchange and refresh return voice tokens the voice API accepts, a later sign-in
+  reusing that client with another port, that voice access tokens are JWTs carrying `iss`
+  and `sub` (needed only to move rows an earlier build tagged), and the real Keychain;
 - the app against the live voice API (`voice.meetmilton.com`, the `voiceAPIBaseURL`
   default) and its real Cloud Storage session URLs: a script has uploaded through them,
-  the app has not. Its account check (`account_id` and `can_write` in `GET /v1/settings`)
-  and Retry on Milton's copy (`POST /v1/recordings/:id/retry`) are built to the agreed
-  contract and tested only against fixtures;
+  the app has not. Its account check (`account_id` in `GET /v1/settings`) and Retry on
+  Milton's copy (`POST /v1/recordings/:id/retry`) are built to the agreed contract and
+  tested only against fixtures;
 - notarization, Developer ID signing and the app's look on screen.

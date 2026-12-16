@@ -335,8 +335,7 @@ final class AppModel {
     private static let unownedAskedKey = "unowned_asked_account"
 
     /// The person's answer to the once-per-sign-in question, or "Add to this account" on one
-    /// row (`only`). Only a confirmed account that can write (`AccountVerification`) can take
-    /// them; a "no" leaves them unowned, and the question is not asked again until the next
+    /// row (`only`). Only an account Milton confirmed (`AccountVerification`) can take them; a "no" leaves them unowned, and the question is not asked again until the next
     /// sign-in.
     func answerUnowned(add: Bool, only id: String? = nil) {
         guard let journal, let accountKey else { lastError = "Sign in to add recordings to your account."; return }
@@ -404,15 +403,6 @@ final class AppModel {
                 await completeSignIn()
             } catch is CancellationError {
                 // A newer sign-in took its place.
-            } catch { lastError = Self.describe(error) }
-        }
-    }
-
-    func signIn(connectionKey: String) {
-        Task {
-            do {
-                try await auth.signIn(connectionKey: connectionKey)
-                await completeSignIn()
             } catch { lastError = Self.describe(error) }
         }
     }

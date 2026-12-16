@@ -163,23 +163,6 @@ final class AuthTests: XCTestCase {
         XCTAssertNotNil(try stored(keychain), "a network failure keeps the grant")
     }
 
-    func testConnectionKeyIsValidatedAndNeverRefreshed() async throws {
-        let keychain = InMemoryKeychainStore()
-        let store = AuthStore(keychain: keychain, oauth: OAuthClient(config: FakeAuthServer.config, transport: FakeAuthServer()))
-        for bad in ["sk-not-milton", "mk_fictionalReadWrite0001", fictionalConnectionKey + "x",
-                    fictionalConnectionKey.replacingOccurrences(of: "0001_", with: "0001.")] {
-            do { try await store.signIn(connectionKey: bad); XCTFail(bad) } catch {}
-        }
-        try await store.signIn(connectionKey: "  \(fictionalConnectionKey)\n")
-        let b = try await store.bearer()
-        XCTAssertEqual(b, fictionalConnectionKey)
-        let r = try await store.refreshAfterUnauthorized(rejected: b)
-        XCTAssertNil(r)
-        XCTAssertEqual(try stored(keychain)?.summary, "Connection key …0001")
-        try await store.signOut()
-        XCTAssertNil(try stored(keychain))
-    }
-
     /// The whole browser flow against the fake auth service, with the real loopback listener
     /// on 127.0.0.1 receiving the redirect. Registration, the authorize page and the code
     /// exchange all name the voice resource and `offline_access milton:voice`; a client kept
@@ -229,46 +212,67 @@ final class AuthTests: XCTestCase {
         XCTAssertEqual(server.registrations, 1, "the registered client is reused")
     }
 
-    /// The path the app runs after every sign-in (`AccountVerification`, then uploads), against
-    /// settings answers shaped like the server's. A read-only browser sign-in is signed out
-    /// with the reason, the journal never switches to it and nothing is claimed. Of two
-    /// overlapping sign-ins, the older one's check finishes last and changes nothing: the
-    /// newer account is the one bound and active, and only its own recordings upload.
-    func testOnlyAConfirmedWritableSignInBecomesTheActiveAccount() async throws {
+    /// Opens nothing: answers the authorize page at once with the code the fake accepts, on
+    /// the real loopback listener, as a browser would after Allow.
+    static let allowInBrowser: @Sendable (URL) -> Void = { url in
+        let q = Dictionary(uniqueKeysWithValues: URLComponents(url: url, resolvingAgainstBaseURL: false)!.queryItems!.map { ($0.name, $0.value!) })
+        var redirect = URLComponents(string: q["redirect_uri"]!)!
+        redirect.queryItems = [URLQueryItem(name: "code", value: "code-fictional"), URLQueryItem(name: "state", value: q["state"])]
+        let target = redirect.url!
+        Task.detached { _ = try? await URLSession(configuration: .ephemeral).data(from: target) }
+    }
+
+    /// The path the app runs after every browser sign-in (`AccountVerification`, then
+    /// uploads), against settings answers shaped like the server's. A sign-in whose answer
+    /// names no account stays unconfirmed: nothing is bound, claimed or uploaded. One the
+    /// voice API refuses (here 403, as for a token without `milton:voice`) is signed out with
+    /// the reason, with nothing claimed. Of two overlapping sign-ins, the older one's check
+    /// finishes last and changes nothing: the newer account is the one bound and active, and
+    /// only its own recordings upload.
+    func testOnlyAConfirmedSignInBecomesTheActiveAccount() async throws {
         let tmp = FileManager.default.temporaryDirectory.appendingPathComponent("milton-voice-\(UUID().uuidString)")
         defer { try? FileManager.default.removeItem(at: tmp) }
         let j = try RecoveryJournal(directory: tmp)
         let unowned = try makeSealedRecording(j, seconds: 1, accountKey: nil)
         let accountA = "0b6c9e44-2f1d-4c8a-9e57-3a1b2c3d4e5f", accountB = "7d2e1f00-5a6b-4c7d-8e9f-a0b1c2d3e4f5"
-        let keyB = "mk_fictionalReadWrite0002_fictionalSecretValueForTestsOnly00000000003"
         let ofB = try makeSealedRecording(j, seconds: 1, accountKey: accountB)
         let backend = FakeVoiceBackend()
-        backend.settingsByBearer = ["at-2": (accountA, false), fictionalConnectionKey: (accountA, true), keyB: (accountB, true)]
+        // The fake auth service issues at-2, at-3, … in turn, one per sign-in.
+        backend.bearersWithoutAccount = ["at-2"]
+        backend.refusedBearers = ["at-3": 403]
+        backend.settingsByBearer = ["at-4": accountA, "at-5": accountB]
         let keychain = InMemoryKeychainStore()
         let auth = AuthStore(keychain: keychain, oauth: OAuthClient(config: FakeAuthServer.config, transport: FakeAuthServer()))
         let api = VoiceAPIClient(baseURL: URL(string: "https://voice.test")!, transport: backend, auth: auth)
+        let uploads = UploadManager(journal: j, api: api, storage: backend, pause: { _ in })
 
-        // A browser sign-in whose token can only read.
-        try await auth.signInWithBrowser { url in
-            let q = Dictionary(uniqueKeysWithValues: URLComponents(url: url, resolvingAgainstBaseURL: false)!.queryItems!.map { ($0.name, $0.value!) })
-            var redirect = URLComponents(string: q["redirect_uri"]!)!
-            redirect.queryItems = [URLQueryItem(name: "code", value: "code-fictional"), URLQueryItem(name: "state", value: q["state"])]
-            let target = redirect.url!
-            Task.detached { _ = try? await URLSession(configuration: .ephemeral).data(from: target) }
+        // Milton answers without naming the account.
+        try await auth.signInWithBrowser(open: Self.allowInBrowser)
+        guard case .unconfirmed = try await AccountVerification.verify(auth: auth, api: api, journal: j) else {
+            return XCTFail("an account Milton did not name became active")
         }
+        let unbound = await auth.verifiedAccountID()
+        XCTAssertNil(unbound)
+        XCTAssertNotNil(try stored(keychain), "kept, to be checked again")
+        XCTAssertNil(try j.activeAccountKey())
+        _ = await uploads.processPending(accountKey: accountB)
+        XCTAssertTrue(backend.created.isEmpty, "nothing uploads")
+
+        // The voice API refuses the credential.
+        try await auth.signInWithBrowser(open: Self.allowInBrowser)
         do {
             _ = try await AccountVerification.verify(auth: auth, api: api, journal: j)
-            XCTFail("a read-only sign-in became active")
-        } catch VoiceError.auth(let why) { XCTAssertTrue(why.contains("can only read"), why) }
+            XCTFail("a refused sign-in became active")
+        } catch VoiceError.auth(let why) { XCTAssertTrue(why.contains("Sign in again"), why) }
         XCTAssertNil(try stored(keychain), "signed out")
         XCTAssertNil(try j.activeAccountKey())
         XCTAssertNil(try j.recording(unowned.id)?.accountKey, "nothing claimed")
 
-        // Key A is checked; while that check is in flight the person signs in with key B.
-        try await auth.signIn(connectionKey: fictionalConnectionKey)
+        // A is checked; while that check is in flight the person signs in again, as B.
+        try await auth.signInWithBrowser(open: Self.allowInBrowser)
         backend.whileSettingsInFlight = { [backend] in
             backend.whileSettingsInFlight = nil
-            try? await auth.signIn(connectionKey: keyB)
+            try? await auth.signInWithBrowser(open: Self.allowInBrowser)
         }
         let older = try await AccountVerification.verify(auth: auth, api: api, journal: j)
         XCTAssertEqual(older, .superseded)
@@ -279,13 +283,14 @@ final class AuthTests: XCTestCase {
         let bound = await auth.verifiedAccountID()
         XCTAssertEqual(bound, accountB)
         XCTAssertEqual(try j.activeAccountKey(), accountB)
-        let out = await UploadManager(journal: j, api: api, storage: backend, pause: { _ in }).processPending(accountKey: accountB)
+        let out = await uploads.processPending(accountKey: accountB)
         XCTAssertEqual(out, [ofB.id: .finalizedAndDeleted(status: "transcribing")])
         XCTAssertNil(try j.recording(unowned.id)?.accountKey, "still waits for the person")
     }
 
     /// An older browser sign-in never replaces a newer session: starting another cancels its
-    /// listener, and one whose authorization completes after a key sign-in keeps nothing.
+    /// listener, and one whose authorization completes after the person signed out keeps
+    /// nothing.
     func testOverlappingBrowserSignInsKeepOnlyTheNewest() async throws {
         let server = FakeAuthServer()
         server.delayNanos = 400_000_000
@@ -311,13 +316,13 @@ final class AuthTests: XCTestCase {
         guard case .oauth(let t) = try stored(keychain) else { return XCTFail("not signed in") }
         XCTAssertEqual(t.accessToken, "at-2")
 
-        // A browser authorization that completes after the person pasted a key keeps nothing.
+        // A browser authorization that completes after the person signed out keeps nothing.
         let late = Task { try await store.signInWithBrowser(open: finish) }
         XCTAssertEqual(redirected.done.wait(timeout: .now() + 5), .success) // the first sign-in's redirect
         XCTAssertEqual(redirected.done.wait(timeout: .now() + 5), .success) // this one's: its exchange is under way
-        try await store.signIn(connectionKey: fictionalConnectionKey)
+        try await store.signOut()
         do { try await late.value; XCTFail("the late sign-in was kept") } catch is CancellationError {}
-        XCTAssertEqual(try stored(keychain), .connectionKey(fictionalConnectionKey))
+        XCTAssertNil(try stored(keychain))
         XCTAssertEqual(server.tokenCalls, 2, "the late code was exchanged, and its tokens dropped")
     }
 
@@ -347,32 +352,33 @@ final class AuthTests: XCTestCase {
             try await store.signIn(tokens: stale)
             let refreshing = Task { try await store.bearer() }
             try await Task.sleep(nanoseconds: 50_000_000)
-            try await store.signIn(connectionKey: fictionalConnectionKey)
+            try await store.signIn(tokens: liveTokens("at-newer"))
             _ = try? await refreshing.value
             try await Task.sleep(nanoseconds: 200_000_000)
-            XCTAssertEqual(try stored(keychain), .connectionKey(fictionalConnectionKey))
+            XCTAssertEqual(try stored(keychain)?.bearer, "at-newer")
             let b = try await store.bearer()
-            XCTAssertEqual(b, fictionalConnectionKey)
+            XCTAssertEqual(b, "at-newer")
         }
     }
 
     /// The owner is the account Milton names, not the credential. Rows that still carry the
-    /// owner the app once derived from a credential (its token's issuer and subject, or a
-    /// key's public id, never the secret) move to that account at sign-in, and a key revoked
-    /// and replaced for the same account keeps the account's recordings uploading.
+    /// owner an earlier build derived from its sign-in (the token's issuer and subject) move to
+    /// that account at sign-in, and a grant revoked and replaced by a new sign-in to the same
+    /// account keeps the account's recordings uploading.
     func testReplacedCredentialKeepsItsAccountsRecordings() async throws {
         let tmp = FileManager.default.temporaryDirectory.appendingPathComponent("milton-voice-\(UUID().uuidString)")
         defer { try? FileManager.default.removeItem(at: tmp) }
         let j = try RecoveryJournal(directory: tmp)
-        let legacy = try XCTUnwrap(Credential.connectionKey(fictionalConnectionKey).credentialOwnerKey)
-        XCTAssertEqual(legacy, "key:" + FileDigest.sha256Hex(Data("mk_fictionalReadWrite0001".utf8)), "the public id, never the secret")
+        let first = fakeJWT(["iss": "https://auth.test/api/auth", "sub": "user-fictional-1", "jti": "1"])
+        let legacy = try XCTUnwrap(Credential.oauth(liveTokens(first)).credentialOwnerKey)
+        XCTAssertEqual(legacy, "oauth:" + FileDigest.sha256Hex(Data("https://auth.test/api/auth\u{0}user-fictional-1".utf8)))
         try j.activateAccount(legacy) // as the earlier app left its journal
         let s = try makeSealedRecording(j, seconds: 1, accountKey: legacy)
         try j.setLastSyncSeq(7)
         let backend = FakeVoiceBackend()
         let auth = AuthStore(keychain: InMemoryKeychainStore(), oauth: OAuthClient(config: FakeAuthServer.config, transport: FakeAuthServer()))
         let api = VoiceAPIClient(baseURL: URL(string: "https://voice.test")!, transport: backend, auth: auth)
-        try await auth.signIn(connectionKey: fictionalConnectionKey)
+        try await auth.signIn(tokens: liveTokens(first))
         let account = backend.settingsAccountID
         guard case .active(account, _, _, false) = try await AccountVerification.verify(auth: auth, api: api, journal: j) else {
             return XCTFail("not active")
@@ -381,10 +387,9 @@ final class AuthTests: XCTestCase {
         XCTAssertEqual(try j.activeAccountKey(), account)
         XCTAssertEqual(try j.lastSyncSeq(), 7, "the same account keeps its sync state")
 
-        // The key is revoked and replaced by a new one for the same account.
-        let replacement = "mk_fictionalReplacement01_fictionalSecretValueForTestsOnly00000000002"
-        backend.refusedBearers = [fictionalConnectionKey]
-        try await auth.signIn(connectionKey: replacement)
+        // The grant is revoked, and the person signs in again to the same account.
+        backend.refusedBearers = [first: 401]
+        try await auth.signIn(tokens: liveTokens(fakeJWT(["iss": "https://auth.test/api/auth", "sub": "user-fictional-1", "jti": "2"])))
         guard case .active(account, _, _, false) = try await AccountVerification.verify(auth: auth, api: api, journal: j) else {
             return XCTFail("not active")
         }

@@ -14,7 +14,7 @@ class TempDirTestCase: XCTestCase {
 
 /// A fixed bearer, for tests that are not about auth.
 struct StaticAuth: AuthProviding {
-    var token = "mk_fictionaltestkey0001"
+    var token = "at-fictional-test"
     var accountKey: String?
     func activeAccountKey() async -> String? { accountKey ?? "key:a" }
     func bearer(forAccount expectedAccountKey: String?) async throws -> String {
@@ -67,13 +67,15 @@ final class FakeVoiceBackend: HTTPTransport, @unchecked Sendable {
     private(set) var statusProbes = 0
     private(set) var injectedDisconnects = 0
     var finalizeMode: FinalizeMode = .status("transcribing")
-    /// What `GET /v1/settings` names: the account and whether this credential may write.
+    /// The account `GET /v1/settings` names.
     var settingsAccountID = "6f1d2c3b-4a5e-4f60-8172-839405162738"
-    var settingsCanWrite = true
-    /// Bearers `GET /v1/settings` refuses with 401 (a revoked key).
-    var refusedBearers: Set<String> = []
-    /// Per bearer, the account and write access `GET /v1/settings` names instead of the above.
-    var settingsByBearer: [String: (accountID: String, canWrite: Bool)] = [:]
+    /// Per bearer, the account `GET /v1/settings` names instead.
+    var settingsByBearer: [String: String] = [:]
+    /// Bearers whose `GET /v1/settings` answer names no account.
+    var bearersWithoutAccount: Set<String> = []
+    /// Bearers every voice API route refuses, with the status: 401 `invalid_token` (revoked,
+    /// or not a voice credential) or 403 `insufficient_scope`.
+    var refusedBearers: [String: Int] = [:]
     /// Runs while a `GET /v1/settings` is in flight, before it is answered.
     var whileSettingsInFlight: (@Sendable () async -> Void)?
     /// Cut the Nth chunk PUT (1-based) after this many bytes; the server keeps whole 256 KiB units.
@@ -106,17 +108,18 @@ final class FakeVoiceBackend: HTTPTransport, @unchecked Sendable {
             return (json(["error": "invalid_token", "message": "Sign in to Milton again."]), http(url, 401))
         }
         let path = url.path
+        let bearer = String(request.value(forHTTPHeaderField: "Authorization")!.dropFirst(7))
+        if let status = refusedBearers[bearer] {
+            let code = status == 403 ? "insufficient_scope" : "invalid_token"
+            return (json(["error": code, "message": "Sign in to Milton again."]), http(url, status))
+        }
         if method == "GET", path == "/v1/settings" {
-            if let b = request.value(forHTTPHeaderField: "Authorization"), refusedBearers.contains(String(b.dropFirst(7))) {
-                return (json(["error": "invalid_token", "message": "Sign in to Milton again."]), http(url, 401))
-            }
-            let named = request.value(forHTTPHeaderField: "Authorization").flatMap { settingsByBearer[String($0.dropFirst(7))] }
-                ?? (settingsAccountID, settingsCanWrite)
-            // Shaped as server/src/voice/store.ts answers it, with the contract's two fields.
-            return (json(["account_id": named.accountID, "can_write": named.canWrite, "default_audio_retention": "keep",
-                          "mcp_transcripts_enabled": true,
-                          "quota": ["allowed_seconds": 18_000, "used_seconds": 600, "reserved_seconds": 0,
-                                    "remaining_seconds": 17_400, "period_key": "early:2026-12"]]), http(url, 200))
+            // Shaped as server/src/voice/store.ts answers it, with `account_id`.
+            var body: [String: Any] = ["default_audio_retention": "keep", "mcp_transcripts_enabled": true,
+                                       "quota": ["allowed_seconds": 18_000, "used_seconds": 600, "reserved_seconds": 0,
+                                                 "remaining_seconds": 17_400, "period_key": "early:2026-12"]]
+            if !bearersWithoutAccount.contains(bearer) { body["account_id"] = settingsByBearer[bearer] ?? settingsAccountID }
+            return (json(body), http(url, 200))
         }
         if method == "POST", path == "/v1/recordings" {
             let body = (try JSONSerialization.jsonObject(with: request.httpBody ?? Data())) as! [String: Any]
@@ -250,8 +253,12 @@ func makeSealedRecording(_ j: RecoveryJournal, seconds: Double, mode: CaptureMod
     return s
 }
 
-/// A connection key in Milton's exact format (`mk_<22>_<43>`), fictional.
-let fictionalConnectionKey = "mk_fictionalReadWrite0001_fictionalSecretValueForTestsOnly00000000001"
+/// A browser sign-in's tokens, good for an hour, with `access` as the bearer.
+func liveTokens(_ access: String) -> OAuthTokens {
+    OAuthTokens(accessToken: access, refreshToken: "rt-\(access)", expiresAt: Date().addingTimeInterval(3600),
+                scope: "offline_access milton:voice", clientID: "client-fictional-1",
+                tokenEndpoint: "https://auth.test/api/auth/oauth2/token")
+}
 
 /// An unsigned compact JWS carrying `claims`, as the auth service's access tokens look.
 func fakeJWT(_ claims: [String: Any]) -> String {

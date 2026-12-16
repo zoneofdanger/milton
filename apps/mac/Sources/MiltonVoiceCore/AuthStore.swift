@@ -90,55 +90,29 @@ public struct OAuthTokens: Codable, Equatable, Sendable {
     }
 }
 
+/// The app's one kind of credential: a browser sign-in for the voice resource. A pasted
+/// connection key is not accepted; the voice API takes only voice credentials.
 public enum Credential: Codable, Equatable, Sendable {
     case oauth(OAuthTokens)
-    /// A pasted `read_write` connection key (`mk_…`).
-    case connectionKey(String)
 
-    public var bearer: String {
-        switch self {
-        case .oauth(let t): t.accessToken
-        case .connectionKey(let k): k
-        }
+    public var tokens: OAuthTokens {
+        switch self { case .oauth(let t): t }
     }
+
+    public var bearer: String { tokens.accessToken }
 
     /// What Settings may show: never the token itself.
-    public var summary: String {
-        switch self {
-        case .oauth: "Signed in with Milton"
-        case .connectionKey(let k): "Connection key …\(k.suffix(4))"
-        }
-    }
+    public var summary: String { "Signed in with Milton" }
 
-    /// A connection key exactly as Milton issues it (`server/src/store/connection-keys.ts`):
-    /// `mk_<22-character public id>_<43-character secret>`, URL-safe base64 characters.
-    public static func validConnectionKey(_ s: String) -> Bool { connectionKeyID(s) != nil }
-
-    /// The key's public part, `mk_<id>`: never the secret.
-    static func connectionKeyID(_ s: String) -> String? {
-        let u = Array(s.unicodeScalars)
-        func urlSafe(_ c: Unicode.Scalar) -> Bool {
-            (c.value >= 0x41 && c.value <= 0x5A) || (c.value >= 0x61 && c.value <= 0x7A) || (c.value >= 0x30 && c.value <= 0x39)
-                || c == "_" || c == "-"
-        }
-        guard u.count == 69, s.hasPrefix("mk_"), u[25] == "_", u[3..<25].allSatisfy(urlSafe), u[26...].allSatisfy(urlSafe) else { return nil }
-        return String(String.UnicodeScalarView(u[0..<25]))
-    }
-
-    /// The owner the app once derived from this credential and wrote on local recordings:
-    /// `oauth:<sha256(iss NUL sub)>` from the access token's claims, or
-    /// `key:<sha256(mk_<id>)>` from a connection key's public id. Recordings and sync state
-    /// now belong to the Milton account id `GET /v1/settings` names; this is used only to
-    /// move rows that still carry it to that id (`RecoveryJournal.reown`).
+    /// The owner the app once derived from a browser sign-in and wrote on local recordings:
+    /// `oauth:<sha256(iss NUL sub)>` from the access token's claims. Recordings and sync
+    /// state now belong to the Milton account id `GET /v1/settings` names; this is used only
+    /// to move rows that still carry it to that id (`RecoveryJournal.reown`). A voice token
+    /// has the same issuer and subject as the MCP token an earlier build held.
     public var credentialOwnerKey: String? {
-        switch self {
-        case .oauth(let t):
-            guard let c = Self.jwtClaims(t.accessToken), let iss = c["iss"] as? String, let sub = c["sub"] as? String,
-                  !iss.isEmpty, !sub.isEmpty else { return nil }
-            return "oauth:" + FileDigest.sha256Hex(Data((iss + "\u{0}" + sub).utf8))
-        case .connectionKey(let k):
-            return Self.connectionKeyID(k).map { "key:" + FileDigest.sha256Hex(Data($0.utf8)) }
-        }
+        guard let c = Self.jwtClaims(tokens.accessToken), let iss = c["iss"] as? String, let sub = c["sub"] as? String,
+              !iss.isEmpty, !sub.isEmpty else { return nil }
+        return "oauth:" + FileDigest.sha256Hex(Data((iss + "\u{0}" + sub).utf8))
     }
 
     /// The payload of a compact JWS, unverified: the server verifies it on every call.
@@ -469,7 +443,7 @@ public extension AuthProviding {
     }
 }
 
-/// Holds the person's credential: an OAuth grant or a pasted connection key, read from and
+/// Holds the person's credential, a browser sign-in for the voice resource, read from and
 /// written to the Keychain. Refreshing is single-flight: however many requests see an expired
 /// token or a 401 at once, one refresh request spends the single-use refresh token, and its
 /// rotated successor is written to the Keychain (one atomic item) before any caller uses it.
@@ -479,8 +453,8 @@ public extension AuthProviding {
 /// finishes late can never overwrite a newer sign-in or clear a fresh grant.
 ///
 /// The account a credential signs in as is the Milton account id `GET /v1/settings` names
-/// (`AccountVerification`), kept with the credential in its one Keychain item: a connection
-/// key and a browser sign-in to the same account, or a replaced key, are the same account.
+/// (`AccountVerification`), kept with the credential in its one Keychain item: two browser
+/// sign-ins to the same account are the same account.
 public actor AuthStore: AuthProviding {
     public static let account = "credential"
     private let keychain: KeychainStore
@@ -572,13 +546,6 @@ public actor AuthStore: AuthProviding {
         refreshTask = nil
     }
 
-    public func signIn(connectionKey: String) throws {
-        let key = connectionKey.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard Credential.validConnectionKey(key) else { throw VoiceError.auth("That is not a Milton connection key (mk_…).") }
-        newGeneration()
-        try save(.connectionKey(key))
-    }
-
     public func signIn(tokens: OAuthTokens) throws {
         newGeneration()
         try save(.oauth(tokens))
@@ -609,7 +576,7 @@ public actor AuthStore: AuthProviding {
             throw VoiceError.auth("Sign in to Milton Voice.")
         }
         if let expectedAccountKey, verifiedAccountID() != expectedAccountKey { throw VoiceError.accountChanged }
-        guard case .oauth(let t) = c else { return c.bearer }
+        let t = c.tokens
         if t.expiresAt.timeIntervalSince(now()) > 60 { return t.accessToken }
         let fresh: OAuthTokens
         do {
@@ -632,7 +599,7 @@ public actor AuthStore: AuthProviding {
             return nil
         }
         if let expectedAccountKey, verifiedAccountID() != expectedAccountKey { throw VoiceError.accountChanged }
-        guard case .oauth(let t) = c else { return nil }
+        let t = c.tokens
         // Another request already refreshed past the rejected token: use the new one.
         if t.accessToken != rejected { return t.accessToken }
         let fresh: OAuthTokens
@@ -769,10 +736,10 @@ public actor AuthStore: AuthProviding {
 // MARK: - Account verification
 
 /// What the app runs after a sign-in, and at launch for a credential not yet verified:
-/// `GET /v1/settings` names the Milton account the credential signs in as and whether it may
-/// write. Only for a credential that may write does
-/// the credential become the active account, local rows that still carry the owner once
-/// derived from it move to that account, and the journal switches to it.
+/// `GET /v1/settings` names the Milton account the credential signs in as (`account_id`).
+/// Only then does the credential become the active account, local rows that still carry the
+/// owner once derived from it move to that account, and the journal switches to it. Every
+/// voice credential may write, so nothing else is asked of the answer.
 public enum AccountVerification {
     public enum Outcome: Sendable, Equatable {
         /// Verified and active. `switched`: the journal moved from another account.
@@ -793,7 +760,7 @@ public enum AccountVerification {
         do {
             settings = try await api.settings()
         } catch let e as VoiceAPIError where e.status == 401 || e.status == 403 {
-            return try await refuse(auth, generation, "Milton refused this sign-in (\(e.code)).")
+            return try await refuse(auth, generation, "Milton refused this sign-in (\(e.code)). Sign in again.")
         } catch let e as VoiceError {
             if await auth.authGeneration != generation { return .superseded }
             if case .auth = e { throw e } // a spent grant: AuthStore already signed it out
@@ -803,14 +770,8 @@ public enum AccountVerification {
         } catch {
             return .unconfirmed(error.localizedDescription)
         }
-        guard let accountID = settings.accountId, !accountID.isEmpty, let canWrite = settings.canWrite else {
+        guard let accountID = settings.accountId, !accountID.isEmpty else {
             return .unconfirmed("Milton did not say which account this is.")
-        }
-        // A read-only credential could read settings but every upload would fail: it never
-        // becomes the active account or claims a recording.
-        guard canWrite else {
-            return try await refuse(auth, generation, "This connection can only read. Milton Voice uploads recordings, so it "
-                + "needs Read and write: sign in with Milton, or paste a Read and write connection key.")
         }
         let legacy = credential.credentialOwnerKey
         guard let switched = try await auth.bindAccount(accountID, generation: generation, then: { () throws -> Bool in

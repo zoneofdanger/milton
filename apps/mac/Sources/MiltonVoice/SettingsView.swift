@@ -5,7 +5,6 @@ import SwiftUI
 /// Account, sync folder, recording defaults, AI access and quota.
 struct SettingsView: View {
     @Bindable var model: AppModel
-    @State private var key = ""
 
     var body: some View {
         Form {
@@ -15,10 +14,6 @@ struct SettingsView: View {
                     Button("Sign out", role: .destructive) { model.signOut() }
                 } else {
                     Button("Sign in with Milton…") { model.signInWithBrowser() }
-                    HStack {
-                        SecureField("Or paste a Read and write connection key (mk_…)", text: $key)
-                        Button("Use key") { model.signIn(connectionKey: key); key = "" }.disabled(!key.hasPrefix("mk_"))
-                    }
                 }
             }
             Section("Transcripts") {

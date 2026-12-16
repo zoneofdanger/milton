@@ -24,7 +24,7 @@ final class VoiceAPIClientTests: XCTestCase {
         let req = t.requests[0]
         XCTAssertEqual(req.httpMethod, "POST")
         XCTAssertEqual(req.url?.absoluteString, "https://voice.test/v1/recordings")
-        XCTAssertEqual(req.value(forHTTPHeaderField: "Authorization"), "Bearer mk_fictionaltestkey0001")
+        XCTAssertEqual(req.value(forHTTPHeaderField: "Authorization"), "Bearer at-fictional-test")
         XCTAssertEqual(req.value(forHTTPHeaderField: "Content-Type"), "application/json")
         XCTAssertEqual(body(req), #"{"audio_retention":"30d","capture_mode":"dual_track","recorded_at":"2026-12-15T17:05:00.000Z","recording_id":"\#(id)","title":"Vendor sync","tracks":[{"bytes":1200,"crc32c":"4waSgw==","role":"mic"},{"bytes":900,"role":"system"}]}"#)
         XCTAssertEqual(r.uploadSessions.map(\.uploadUrl), ["https://storage.test/u1", "https://storage.test/u2"])

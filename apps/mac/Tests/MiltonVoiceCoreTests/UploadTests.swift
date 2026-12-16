@@ -329,11 +329,10 @@ final class UploadTests: TempDirTestCase {
     /// account A's recording is never finalized under account B and keeps its local audio.
     func testAccountSwitchMidUploadNeverFinalizesOrReuploadsUnderNewAccount() async throws {
         let j = try RecoveryJournal(directory: tmp)
-        let keyA = "mk_" + String(repeating: "a", count: 22) + "_" + String(repeating: "b", count: 43)
-        let keyB = "mk_" + String(repeating: "c", count: 22) + "_" + String(repeating: "d", count: 43)
+        let keyB = "at-account-b"
         let auth = AuthStore(keychain: InMemoryKeychainStore(),
                              oauth: OAuthClient(transport: ScriptedTransport([])))
-        try await auth.signIn(connectionKey: keyA)
+        try await auth.signIn(tokens: liveTokens("at-account-a"))
         let accountA = "account-a"
         try await auth.bindAccount(accountA, generation: await auth.authGeneration)
         let backend = FakeVoiceBackend()
@@ -360,7 +359,7 @@ final class UploadTests: TempDirTestCase {
                     }
                     if shouldSwitch {
                         try await auth.signOut()
-                        try await auth.signIn(connectionKey: keyB)
+                        try await auth.signIn(tokens: liveTokens(keyB))
                     }
                 }
                 return result
@@ -392,14 +391,14 @@ final class UploadTests: TempDirTestCase {
             let p = PKCE.base64url(json(["iss": "https://auth.test/api/auth", "sub": sub]))
             return "\(h).\(p).sig"
         }
-        let keyB = "mk_" + String(repeating: "e", count: 22) + "_" + String(repeating: "f", count: 43)
+        let keyB = "at-account-b"
         final class SwitchDuringRefresh: HTTPTransport, @unchecked Sendable {
             weak var auth: AuthStore?
             let keyB: String
             let freshToken: String
             init(keyB: String, freshToken: String) { self.keyB = keyB; self.freshToken = freshToken }
             func send(_ request: URLRequest) async throws -> (Data, HTTPURLResponse) {
-                try await auth?.signIn(connectionKey: keyB)
+                try await auth?.signIn(tokens: liveTokens(keyB))
                 return (json(["access_token": freshToken, "refresh_token": "rt-2", "expires_in": 3600]), http(request.url, 200))
             }
         }

@@ -155,6 +155,9 @@ public struct VoiceSettings: Decodable, Sendable, Equatable {
     /// the owner of local recordings and sync state. Optional so an answer without it still
     /// decodes; an account is never activated without it.
     public var accountId: String?
+    /// Whether this credential may change recordings (a read-only key or token may not).
+    /// The app activates an account, or claims recordings for it, only when it is true.
+    public var canWrite: Bool?
     public var defaultAudioRetention: String
     public var mcpTranscriptsEnabled: Bool
     public var quota: Quota

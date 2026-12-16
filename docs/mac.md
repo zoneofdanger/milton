@@ -189,8 +189,9 @@ signed for distribution yet; the voice API it calls has been live since 2026-12-
   in Milton's exact format (`mk_`, a 22-character id, `_`, a 43-character secret), which
   must be Read and write.
 - A credential becomes the active account only once `GET /v1/settings` names its
-  `account_id`, checked after every sign-in and on every upload pass: a 401 or 403 signs
-  out again with the reason; a network error keeps it signed in but not yet confirmed,
+  `account_id`, checked after every sign-in and on every upload pass: a 401 or 403, or
+  `can_write: false` (a read-only key or token, which could read settings but never
+  upload), signs out again with the reason; a network error keeps it signed in but not yet confirmed,
   with nothing uploading until a later check succeeds (an account confirmed before stays
   active). The account id is kept with the credential in its Keychain item, and a check
   overtaken by a newer sign-in or sign-out changes nothing. Recordings an earlier version

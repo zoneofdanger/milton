@@ -733,7 +733,8 @@ public actor AuthStore: AuthProviding {
 // MARK: - Account verification
 
 /// What the app runs after a sign-in, and at launch for a credential not yet verified:
-/// `GET /v1/settings` names the Milton account the credential signs in as. Only then does
+/// `GET /v1/settings` names the Milton account the credential signs in as and whether it may
+/// write. Only for a credential that may write does
 /// the credential become the active account, local rows that still carry the owner once
 /// derived from it move to that account, and the journal switches to it.
 public enum AccountVerification {
@@ -766,8 +767,14 @@ public enum AccountVerification {
         } catch {
             return .unconfirmed(error.localizedDescription)
         }
-        guard let accountID = settings.accountId, !accountID.isEmpty else {
+        guard let accountID = settings.accountId, !accountID.isEmpty, let canWrite = settings.canWrite else {
             return .unconfirmed("Milton did not say which account this is.")
+        }
+        // A read-only credential could read settings but every upload would fail: it never
+        // becomes the active account or claims a recording.
+        guard canWrite else {
+            return try await refuse(auth, generation, "This connection can only read. Milton Voice uploads recordings, so it "
+                + "needs Read and write: sign in with Milton, or paste a Read and write connection key.")
         }
         let legacy = credential.credentialOwnerKey
         guard let switched = try await auth.bindAccount(accountID, generation: generation, then: { () throws -> Bool in

@@ -1,5 +1,5 @@
 {
-  "id": "58193e47-a6be-40cf-979b-60430088b8e7",
+  "id": "8abace22-1ad4-4e28-900f-934464f19ccf",
   "prevId": "ab747359-55bf-42ea-8c99-205b3a09d2a9",
   "version": "7",
   "dialect": "postgresql",
@@ -1816,31 +1816,19 @@
           "notNull": true,
           "default": 0
         },
-        "transcribe_attempts": {
-          "name": "transcribe_attempts",
+        "attempts": {
+          "name": "attempts",
           "type": "integer",
           "primaryKey": false,
           "notNull": true,
           "default": 0
         },
-        "retry_round": {
-          "name": "retry_round",
-          "type": "integer",
+        "next_attempt_at": {
+          "name": "next_attempt_at",
+          "type": "timestamp with time zone",
           "primaryKey": false,
           "notNull": true,
-          "default": 0
-        },
-        "retry_at": {
-          "name": "retry_at",
-          "type": "timestamp with time zone",
-          "primaryKey": false,
-          "notNull": false
-        },
-        "enqueued_at": {
-          "name": "enqueued_at",
-          "type": "timestamp with time zone",
-          "primaryKey": false,
-          "notNull": false
+          "default": "now()"
         },
         "person_retries": {
           "name": "person_retries",
@@ -2011,6 +1999,22 @@
           "method": "btree",
           "with": {}
         },
+        "voice_recordings_due": {
+          "name": "voice_recordings_due",
+          "columns": [
+            {
+              "expression": "next_attempt_at",
+              "isExpression": false,
+              "asc": true,
+              "nulls": "last"
+            }
+          ],
+          "isUnique": false,
+          "where": "\"voice_recordings\".\"deleted_at\" IS NULL AND \"voice_recordings\".\"status\" IN ('transcribing','transcript_ready','summarizing')",
+          "concurrently": false,
+          "method": "btree",
+          "with": {}
+        },
         "voice_recordings_paused": {
           "name": "voice_recordings_paused",
           "columns": [
@@ -2106,7 +2110,7 @@
         },
         "voice_recordings_retries": {
           "name": "voice_recordings_retries",
-          "value": "\"voice_recordings\".\"transcribe_attempts\" >= 0 AND \"voice_recordings\".\"retry_round\" >= 0 AND \"voice_recordings\".\"person_retries\" >= 0 AND \"voice_recordings\".\"resummarize_requests\" >= 0"
+          "value": "\"voice_recordings\".\"attempts\" >= 0 AND \"voice_recordings\".\"person_retries\" >= 0 AND \"voice_recordings\".\"resummarize_requests\" >= 0"
         }
       },
       "isRLSEnabled": false

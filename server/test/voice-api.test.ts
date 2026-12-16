@@ -15,16 +15,17 @@ import {
   invalidTaskLine,
   ORPHAN_DELETE_CAP,
   stageFailedLine,
+  stageOverdueLine,
   stageWaitingLine,
+  WAITING_LINE_SECONDS,
 } from "../src/voice/worker";
 import {
-  MAX_TRANSCRIBE_ATTEMPTS,
-  SLOW_RETRY_SECONDS,
+  REAP_MARGIN_SECONDS,
+  RETRY_SECONDS,
   SYNC_CONTENT_BATCH,
 } from "../src/voice/store";
 import { transcribeRecording } from "../src/voice/transcribe";
 import { SummarizeError } from "@milton/voice/summarize/gemini-summarize";
-import { MAX_SUMMARIZE_ATTEMPTS } from "@milton/voice/types";
 import { WORKER_SECRET_HEADER } from "../src/voice/tasks";
 import type { VoiceApiConfig } from "../src/voice/config";
 import { localStore } from "./local-store";
@@ -575,12 +576,12 @@ test("the person's Retry starts a failed recording again or rechecks a paused on
     // An outage that used the summary's automatic tries leaves the person's
     // re-summaries; those are limited on their own.
     await f.local.db.query(
-      sql`UPDATE voice_recordings SET status='summary_failed',summarize_attempts=${MAX_SUMMARIZE_ATTEMPTS} WHERE id=${id}`,
+      sql`UPDATE voice_recordings SET status='summary_failed',attempts=${RETRY_SECONDS.length} WHERE id=${id}`,
     );
     const resummarize = () =>
       f.call(token, "POST", `/v1/recordings/${id}/resummarize`);
     expect((await resummarize()).status).toBe(202);
-    expect(await column(id, "summarize_attempts")).toBe(0);
+    expect(await column(id, "attempts")).toBe(0);
     await f.local.db.query(
       sql`UPDATE voice_recordings SET status='ready',resummarize_requests=3 WHERE id=${id}`,
     );
@@ -995,7 +996,7 @@ test("a window transcribed once is kept until published: a retry re-uses it with
     expect(await gemini()).toBe(2);
     // The retry pays for the mic only, and counts only it.
     f.provider.provider.transcribeTrack = transcribe;
-    expect((await f.runTask(0)).body).toEqual({ status: "transcript_ready" });
+    expect((await f.runTask(1)).body).toEqual({ status: "transcript_ready" });
     expect(f.provider.calls.map((c) => c.trackRole)).toEqual(["system", "mic"]);
     expect(await gemini()).toBe(4);
     const [segments] = await f.local.db.query<{ n: number }>(
@@ -1012,7 +1013,9 @@ test("a window transcribed once is kept until published: a retry re-uses it with
     };
     const removed = await f.upload(token, { mic, system });
     await f.call(token, "POST", `/v1/recordings/${removed.id}/finalize`);
-    expect((await f.runTask(2)).body).toEqual({ status: "retry" });
+    expect((await f.runTask(f.tasks.queued.length - 1)).body).toEqual({
+      status: "retry",
+    });
     expect(f.gcs.under(`stt-raw/${userId}/${removed.id}/`)).toHaveLength(1);
     await f.call(token, "DELETE", `/v1/recordings/${removed.id}`);
     expect(f.gcs.under(`stt-raw/${userId}/${removed.id}/`)).toEqual([]);
@@ -1083,14 +1086,14 @@ test("a summary that fails for good prints one stage-failed line; a silent call 
     await f.call(token, "POST", `/v1/recordings/${spoken.id}/finalize`);
     expect((await f.runTask(2)).body).toEqual({ status: "transcript_ready" });
     // The transcript cannot be read (a database outage after the lease):
-    // the stage ends as a retry and lets its lease go.
+    // the stage ends as a retry, answered 200, and lets its lease go.
     const query = f.local.db.query;
     f.local.db.query = async () => {
       f.local.db.query = query;
       throw new Error("fictional connection reset");
     };
     expect(await f.runTask(3)).toEqual({
-      status: 503,
+      status: 200,
       body: { status: "retry" },
     });
     const [held] = await f.local.db.query<{ lease_id: string | null }>(
@@ -1100,7 +1103,7 @@ test("a summary that fails for good prints one stage-failed line; a silent call 
     f.summarizer.summarizer.summarize = async () => {
       throw new SummarizeError("blocked");
     };
-    expect(await f.runTask(3)).toEqual({
+    expect(await f.runTask(4)).toEqual({
       status: 200,
       body: { status: "summary_failed" },
     });
@@ -1316,13 +1319,13 @@ test("the orphan sweep resumes where the last pass stopped and starts again at t
   }
 });
 
-test("a retry or a slow round's wait prints no stage-failed line; the last round's last try, used tries and the reaper print one each; a stage whose recording went away prints none", async () => {
+test("one retry schedule: each retryable failure answers 200 and waits its slot under a new version, the waiting line from 15 minutes, the last slot failing with one line; a worker that died uses a slot; the person's Retry brings a wait forward", async () => {
   const f = await voiceFixture();
   const printed = spyOn(console, "log").mockImplementation(() => {});
-  const failedLines = () =>
+  const lines = (message: string) =>
     printed.mock.calls
       .map(([line]) => String(line))
-      .filter((line) => line.includes("voice_stage_failed"));
+      .filter((line) => line.includes(message));
   const reap = () =>
     f.worker(
       new Request("http://worker.example/internal/voice/reap", {
@@ -1330,15 +1333,29 @@ test("a retry or a slow round's wait prints no stage-failed line; the last round
         headers: { [WORKER_SECRET_HEADER]: WORKER_SECRET },
       }),
     );
+  const row = async (id: string) =>
+    (
+      await f.local.db.query<{
+        status: string;
+        attempts: number;
+        wait: number;
+        version: number;
+        person_retries: number;
+      }>(
+        sql`SELECT status,attempts,ceil(extract(epoch FROM next_attempt_at-now()))::int AS wait,stage_version AS version,person_retries FROM voice_recordings WHERE id=${id}`,
+      )
+    )[0]!;
+  const last = () => f.tasks.queued.length - 1;
   try {
-    const { token } = await f.account("voice-stage-failures");
+    const { token } = await f.account("voice-schedule");
     const finalized = async () => {
       const { id } = await f.upload(token, { mic });
       await f.call(token, "POST", `/v1/recordings/${id}/finalize`);
-      return { id, task: f.tasks.queued.length - 1 };
+      return id;
     };
     const transcribe = f.provider.provider.transcribeTrack;
-    // A dropped connection (undici's shape) may pass: a retry, not a failure.
+    // A dropped connection (undici's shape) may pass: each try waits its
+    // slot, still transcribing, under a version of its own.
     f.provider.provider.transcribeTrack = async () => {
       throw new TypeError("fetch failed", {
         cause: Object.assign(new Error("socket hang up"), {
@@ -1346,133 +1363,144 @@ test("a retry or a slow round's wait prints no stage-failed line; the last round
         }),
       });
     };
-    const dropped = await finalized();
-    expect(await f.runTask(dropped.task)).toEqual({
-      status: 503,
-      body: { status: "retry" },
+    const outage = await finalized();
+    for (const [n, wait] of RETRY_SECONDS.entries()) {
+      const before = (await row(outage)).version;
+      expect(await f.runTask(last())).toEqual({
+        status: 200,
+        body: { status: "retry" },
+      });
+      const now = await row(outage);
+      expect(now).toMatchObject({
+        status: "transcribing",
+        attempts: n + 1,
+        version: before + 1,
+      });
+      expect(Math.abs(now.wait - wait)).toBeLessThanOrEqual(2);
+      expect(f.tasks.queued[last()]).toMatchObject({
+        task: { recording_id: outage, stage_version: before + 1 },
+        at: expect.any(Date),
+      });
+      // The waiting line once the wait is 15 minutes or more.
+      expect(lines("voice_stage_waiting")).toHaveLength(
+        RETRY_SECONDS.slice(0, n + 1).filter((w) => w >= WAITING_LINE_SECONDS)
+          .length,
+      );
+    }
+    expect(lines("voice_stage_waiting")[0]).toBe(
+      stageWaitingLine("transcribe", "network_error"),
+    );
+    // An older task is stale; the reaper leaves a try scheduled for later.
+    expect((await f.runTask(last() - 1)).body).toEqual({ status: "stale" });
+    const queued = f.tasks.queued.length;
+    expect((await reap()).status).toBe(200);
+    expect(f.tasks.queued).toHaveLength(queued);
+    expect(lines("voice_stage_failed")).toEqual([]);
+    // The schedule used up, the last try fails it with one line.
+    expect(await f.runTask(last())).toEqual({
+      status: 200,
+      body: { status: "failed" },
     });
-    // An outage: two retries print nothing; the third try ends the round
-    // and the recording waits, still transcribing, for a slow round.
+    expect(lines("voice_stage_failed")).toEqual([
+      stageFailedLine("transcribe", "network_error"),
+    ]);
+    // A worker that died mid-try (its lease expired) uses a slot.
+    f.provider.provider.transcribeTrack = transcribe;
+    const died = await finalized();
+    const crash = (attempts: number) =>
+      f.local.db.query(
+        sql`UPDATE voice_recordings SET attempts=${attempts},lease_id=gen_random_uuid(),lease_expires_at=now()-interval '1 second',next_attempt_at=now()-interval '20 minutes' WHERE id=${died}`,
+      );
+    await crash(2);
+    expect((await reap()).status).toBe(200);
+    expect(await row(died)).toMatchObject({ attempts: 3 });
+    expect(f.tasks.queued[last()]).toMatchObject({
+      task: { recording_id: died },
+      at: expect.any(Date),
+    });
+    expect(lines("voice_stage_waiting").at(-1)).toBe(
+      stageWaitingLine("transcribe", "stalled"),
+    );
+    // One that keeps dying fails as stalled once the schedule is used.
+    await crash(RETRY_SECONDS.length);
+    expect((await reap()).status).toBe(200);
+    expect(await row(died)).toMatchObject({ status: "failed" });
+    expect(lines("voice_stage_failed").at(-1)).toBe(
+      stageFailedLine("transcribe", "stalled"),
+    );
+    // The person's Retry makes a waiting try due now, as a person retry.
     f.provider.provider.transcribeTrack = async () => {
       throw new TranscriptionError("http_error", true, 503);
     };
-    const outage = await finalized();
-    for (let i = 0; i < 2; i++)
-      expect(await f.runTask(outage.task)).toEqual({
-        status: 503,
-        body: { status: "retry" },
-      });
-    expect((await f.runTask(outage.task)).body).toEqual({ status: "waiting" });
-    expect(printed.mock.calls.map(([line]) => String(line))).toContain(
-      stageWaitingLine("transcribe", "http_error"),
-    );
-    // A repeated delivery is skipped, and the reaper leaves it until due.
-    expect((await f.runTask(outage.task)).body).toEqual({ status: "waiting" });
-    const queued = f.tasks.queued.length;
-    expect((await reap()).status).toBe(200);
-    expect(f.tasks.queued.length).toBe(queued);
-    expect(
-      (await f.call(token, "GET", `/v1/recordings/${outage.id}`)).body.status,
-    ).toBe("transcribing");
-    // Due: requeued with its tries counted afresh.
-    await f.local.db.query(
-      sql`UPDATE voice_recordings SET retry_at=now()-interval '1 second' WHERE id=${outage.id}`,
-    );
-    expect((await reap()).status).toBe(200);
-    expect(f.tasks.queued.length).toBe(queued + 1);
-    expect(await f.runTask(queued)).toEqual({
-      status: 503,
-      body: { status: "retry" },
+    const waiting = await finalized();
+    expect((await f.runTask(last())).body).toEqual({ status: "retry" });
+    const retry = (id: string) =>
+      f.call(token, "POST", `/v1/recordings/${id}/retry`);
+    const before = f.tasks.queued.length;
+    expect(await retry(waiting)).toEqual({
+      status: 200,
+      body: { status: "transcribing" },
     });
-    expect(failedLines()).toEqual([]);
-    // The last round's last try fails it, with one line.
-    await f.local.db.query(
-      sql`UPDATE voice_recordings SET retry_round=${SLOW_RETRY_SECONDS.length},transcribe_attempts=${MAX_TRANSCRIBE_ATTEMPTS - 1} WHERE id=${outage.id}`,
-    );
-    expect((await f.runTask(queued)).body).toEqual({ status: "failed" });
-    expect(failedLines()).toEqual([
-      stageFailedLine("transcribe", "http_error"),
-    ]);
+    expect(f.tasks.queued).toHaveLength(before + 1);
+    expect(f.tasks.queued[last()]!.at).toBeUndefined();
+    expect(await row(waiting)).toMatchObject({ person_retries: 1, wait: 0 });
     f.provider.provider.transcribeTrack = transcribe;
-    // Tries already used (say, by failed publishes): the next delivery fails it.
-    const used = await finalized();
-    await f.local.db.query(
-      sql`UPDATE voice_recordings SET transcribe_attempts=${MAX_TRANSCRIBE_ATTEMPTS} WHERE id=${used.id}`,
-    );
-    expect((await f.runTask(used.task)).body).toEqual({ status: "failed" });
-    expect(failedLines().slice(1)).toEqual([
-      stageFailedLine("transcribe", "transcribe_attempts"),
-    ]);
-    const summarized = await finalized();
-    expect((await f.runTask(summarized.task)).body).toEqual({
+    expect((await f.runTask(last())).body).toEqual({
       status: "transcript_ready",
     });
-    await f.local.db.query(
-      sql`UPDATE voice_recordings SET summarize_attempts=${MAX_SUMMARIZE_ATTEMPTS} WHERE id=${summarized.id}`,
-    );
-    expect((await f.runTask(f.tasks.queued.length - 1)).body).toEqual({
-      status: "failed",
+    // Already due (its summary queued): Retry answers the status, does nothing.
+    expect(await retry(waiting)).toEqual({
+      status: 200,
+      body: { status: "transcript_ready" },
     });
-    expect(failedLines().slice(2)).toEqual([
-      stageFailedLine("summarize", "summary_attempts"),
-    ]);
-    // Lost with its tries used: the reaper fails it as stalled.
-    const lost = await finalized();
-    await f.local.db.query(
-      sql`UPDATE voice_recordings SET transcribe_attempts=${MAX_TRANSCRIBE_ATTEMPTS} WHERE id=${lost.id}`,
-    );
-    await f.local.db.query(
-      sql`UPDATE voice_recordings SET updated_at=now()-interval '1 hour',enqueued_at=NULL WHERE id=${lost.id}`,
-    );
-    expect((await reap()).status).toBe(200);
-    expect(failedLines().slice(3)).toEqual([
-      stageFailedLine("transcribe", "stalled"),
-    ]);
-    // Deleted mid-stage: the failure is not recorded, so no line.
+    expect(f.tasks.queued).toHaveLength(before + 2);
+    expect(await row(waiting)).toMatchObject({ person_retries: 1 });
+    // Deleted mid-try: the lease is lost, nothing is recorded, no line.
     const gone = await finalized();
     f.provider.provider.transcribeTrack = async () => {
-      await f.call(token, "DELETE", `/v1/recordings/${gone.id}`);
+      await f.call(token, "DELETE", `/v1/recordings/${gone}`);
       throw new TranscriptionError("blocked");
     };
-    expect((await f.runTask(gone.task)).body).toEqual({ status: "failed" });
-    expect(failedLines()).toHaveLength(4);
+    expect((await f.runTask(last())).body).toEqual({ status: "discarded" });
+    expect(lines("voice_stage_failed")).toHaveLength(2);
   } finally {
     printed.mockRestore();
     await f.local.dispose();
   }
 });
 
-test("a reap pass whose requeue cannot be enqueued still finishes the others and answers 503; a clean pass answers 200", async () => {
+test("the reaper enqueues an overdue stage again under its own name, saying so after an hour, and leaves one scheduled, running or just due; a pass whose enqueue fails finishes the others and answers 503", async () => {
   const f = await voiceFixture();
   const quiet = spyOn(console, "error").mockImplementation(() => {});
+  const printed = spyOn(console, "log").mockImplementation(() => {});
   try {
     const { token } = await f.account("voice-reap-enqueue");
-    // Two stages whose enqueue was lost an hour ago: none on record.
-    for (let i = 0; i < 2; i++) {
+    const stage = async (set: ReturnType<typeof sql>) => {
       const { id } = await f.upload(token, { mic });
       await f.call(token, "POST", `/v1/recordings/${id}/finalize`);
       await f.local.db.query(
-        sql`UPDATE voice_recordings SET updated_at=now()-interval '1 hour',enqueued_at=NULL WHERE id=${id}`,
+        sql`UPDATE voice_recordings SET ${set} WHERE id=${id}`,
       );
-    }
-    // A stage queued an hour ago and only waiting its turn (a backlog) is
-    // left to Cloud Tasks; one queued for 7 hours was lost and is requeued.
-    const waiting = await f.upload(token, { mic });
-    await f.call(token, "POST", `/v1/recordings/${waiting.id}/finalize`);
-    const dropped = await f.upload(token, { mic });
-    await f.call(token, "POST", `/v1/recordings/${dropped.id}/finalize`);
-    await f.local.db.query(
-      sql`UPDATE voice_recordings SET updated_at=now()-interval '1 hour',enqueued_at=now()-interval '1 hour' WHERE id=${waiting.id}`,
+      return id;
+    };
+    // Three whose enqueue or task was lost an hour ago.
+    const overdue = [];
+    for (let i = 0; i < 3; i++)
+      overdue.push(await stage(sql`next_attempt_at=now()-interval '1 hour'`));
+    // Due within the margin, scheduled for later, and running.
+    const fresh = await stage(
+      sql`next_attempt_at=now()-make_interval(secs=>${REAP_MARGIN_SECONDS - 30})`,
     );
-    await f.local.db.query(
-      sql`UPDATE voice_recordings SET updated_at=now()-interval '7 hours',enqueued_at=now()-interval '7 hours' WHERE id=${dropped.id}`,
+    const later = await stage(sql`next_attempt_at=now()+interval '1 hour'`);
+    const running = await stage(
+      sql`next_attempt_at=now()-interval '1 hour',lease_id=gen_random_uuid(),lease_expires_at=now()+interval '5 minutes'`,
     );
     const queued = f.tasks.queued.length;
     const enqueue = f.tasks.queue.enqueue;
     let refused = 0;
-    f.tasks.queue.enqueue = async (stage, task) => {
+    f.tasks.queue.enqueue = async (stage, task, options) => {
       if (refused++ === 0) throw new Error("fictional queue outage");
-      return enqueue(stage, task);
+      return enqueue(stage, task, options);
     };
     const reap = () =>
       f.worker(
@@ -1491,20 +1519,39 @@ test("a reap pass whose requeue cannot be enqueued still finishes the others and
       expired: 0,
       orphans: 0,
     });
-    expect(f.tasks.queued).toHaveLength(queued + 2);
-    expect(
-      f.tasks.queued.slice(queued).map((q) => q.task.recording_id),
-    ).not.toContain(waiting.id);
+    const requeued = f.tasks.queued.slice(queued);
+    expect(requeued).toHaveLength(2);
+    for (const { task } of requeued) {
+      expect(overdue).toContain(task.recording_id);
+      // The same name as the first enqueue: a duplicate Cloud Tasks refuses.
+      const first = f.tasks.queued.find(
+        (q) => q.task.recording_id === task.recording_id,
+      )!;
+      expect(task).toEqual(first.task);
+    }
     f.tasks.queue.enqueue = enqueue;
+    // A stage stays overdue until a try runs, so the next pass enqueues all
+    // three again, the refused one too, and never the others.
     const clean = await reap();
     expect(clean.status).toBe(200);
-    // The waiting one still is not; the refused one, its new version not
-    // on record, is requeued once ENQUEUE_GRACE_SECONDS pass.
+    expect((await clean.json()).requeued).toBe(3);
+    const again = f.tasks.queued
+      .slice(queued + 2)
+      .map((q) => q.task.recording_id);
+    expect(again.sort()).toEqual([...overdue].sort());
+    for (const id of [fresh, later, running])
+      expect(
+        f.tasks.queued.slice(queued).map((q) => q.task.recording_id),
+      ).not.toContain(id);
+    // Due an hour: each look says the stage is stuck.
     expect(
-      f.tasks.queued.slice(queued).map((q) => q.task.recording_id),
-    ).not.toContain(waiting.id);
+      printed.mock.calls
+        .map(([line]) => String(line))
+        .filter((line) => line.includes("voice_stage_overdue")),
+    ).toEqual(Array(6).fill(stageOverdueLine("transcribe")));
   } finally {
     quiet.mockRestore();
+    printed.mockRestore();
     await f.local.dispose();
   }
 });

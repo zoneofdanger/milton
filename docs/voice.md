@@ -45,8 +45,9 @@ client. Both services serve in production; which revisions serve is in
     `sync_seq` (unique per account), a `deleted_at` tombstone, `finalized_at` (when
     finalize accepted the audio: the `30d` clock) and `storage_cleared_at` (when every
     object and upload session was confirmed gone; a tombstone without it still owes
-    storage). Four partial indexes serve the reaper's scans (stalled stages, pending
-    clears, retention due, stale uploads), so none reads the whole table.
+    storage). Partial indexes serve the reaper's scans (pending clears, retention due,
+    stale uploads), so none reads the whole table; `voice_recordings_active_stage`
+    is unused since `0020`.
   - `voice_stt_jobs`: one speech-to-text job per recording track (`mic` or `system`).
   - `voice_people`, `voice_speakers`, `voice_segments`: named people, each recording's
     diarized speakers (`self`, `remote` or `unknown`; deleting a person clears only the
@@ -55,6 +56,10 @@ client. Both services serve in production; which revisions serve is in
   - `voice_chunks`: bounded transcript and summary chunks (at most 8,000 characters)
     with speaker names, searched through a generated `simple` text-search vector.
   - `voice_summaries`: summary versions, at most one current per recording.
+  - `0020` adds to `voice_recordings` a stage's one retry schedule, `attempts` (failed
+    tries without progress) and `next_attempt_at` (when its next try is due, served by
+    `voice_recordings_due`), and the person's own counts, `person_retries` and
+    `resummarize_requests`; `summarize_attempts` (`0019`) is unused.
   - `voice_reaper` (`0020`): one row (`singleton = 1`) holding where the orphan sweep
     stopped (`orphan_cursor`, an `audio/` object name or NULL). It names no account and
     holds nothing a person wrote.
@@ -129,14 +134,17 @@ statement timeout (its pool sets the same 30 s).
   orphans are reaped. A repeat answers the status it has.
 - `POST /v1/recordings/{id}/retry` (write, no body) is the person's Retry. A `failed`
   recording whose audio is still stored is admitted again as at finalize: its
-  automatic counts start afresh, it takes a new stage version and is queued (200
+  schedule starts afresh, it takes a new stage version and is queued (200
   `{"status":"transcribing"}`), or, as its failure gave its reserved seconds back and
   the quota is decided again, it waits in `quota_paused` (200
-  `{"status":"quota_paused"}`, its paused time starting anew). A `quota_paused` one has
-  its quota checked again, as a repeated finalize would. Other statuses answer 409
+  `{"status":"quota_paused"}`, its paused time starting anew). A stage waiting for its
+  next scheduled try (no live lease, due later) is made due now under a new stage
+  version and queued, its schedule kept (200 with its status). A stage running or
+  already due answers 200 with its status and changes nothing. A `quota_paused` one
+  has its quota checked again, as a repeated finalize would. Other statuses answer 409
   `not_retryable`; audio no longer stored, 409 `audio_gone`. At most 3 retries of a
-  failed recording start a transcription (429 `retry_limit`): each runs a whole
-  transcription again, up to 15 provider tries a track.
+  recording start or bring forward a try (429 `retry_limit`): each may run a whole
+  transcription again, up to 7 tries a stage.
 - `POST /v1/recordings/{id}/cancel` (before transcription) and `DELETE
 /v1/recordings/{id}` tombstone the recording: its words, speakers, summaries and
   chunks go at once, and unused reserved seconds go back. The tombstone keeps its
@@ -186,10 +194,13 @@ flight (about 96 MB each), about 1.4 GB at the peak by arithmetic, not measured.
 
 - `POST /internal/voice/tasks/transcribe` and `…/summarize` take
   `{user_id, recording_id, stage_version}` (task names `<recording>-<stage>-<version>`,
-  so a repeat enqueue is a no-op). A stage leases the recording for 960 s under its
+  so a repeat enqueue is a no-op: Cloud Tasks refuses a second task of one name, 409,
+  while it holds the first and for about an hour after). Every try of a stage is
+  enqueued under a version of its own. A try leases the recording for 960 s under its
   version; a task for an older version, a deleted recording or a closing account
-  answers 200 and does nothing, and a publish whose lease is no longer current is
-  discarded, so a late or duplicate delivery never overwrites newer work. A task body
+  answers 200 and does nothing, and a publish or release whose lease is no longer
+  current is discarded (200 `discarded`), so a late or duplicate delivery never
+  overwrites newer work. A task body
   that does not parse answers 200 (it never would on a retry) and prints one fixed line,
   `{"severity":"ERROR","message":"voice_task_invalid","stage":…}`, never its payload.
 - Transcribe reads each track and checks it is the file finalize recorded (its size
@@ -203,7 +214,7 @@ flight (about 96 MB each), about 1.4 GB at the peak by arithmetic, not measured.
   long has been run. Then it stitches each track's speakers.
   Each window's transcript is kept as it returns, under `stt-raw/` as JSON named by a
   hash of the track's bytes, the provider and the window's bounds, so a retry of the
-  same audio and window (after another window's failure, a failed publish, a slow round
+  same audio and window (after another window's failure, a failed publish, a later try
   or the person's Retry within the bucket's one day) reads it instead of paying again,
   costing no provider seconds and counting none; another recording, track, window or
   stored file never matches. These hold transcript text: a published transcript deletes
@@ -224,35 +235,36 @@ flight (about 96 MB each), about 1.4 GB at the peak by arithmetic, not measured.
   the recorded seconds, on what the provider counted and never more than reserved. With
   `delete_after_stt` the audio and windows are then deleted, and forgotten
   (`storage_cleared_at`) only once all deletes succeeded; otherwise the reaper retries.
-  Only errors that may pass later are retried: rate limits and 5xx, a dropped, reset or
-  refused connection to Vertex AI, Cloud Storage, Cloud Tasks or the metadata server
-  (recorded as `network_error`), a deadline (`timeout`), and a reply that could not be
-  read or parsed. They are tried 3 times a round, the first two answering 503 so Cloud
-  Tasks backs off (30 to 300 s). The third ends the round: the recording keeps its
-  status (`transcribing` or `summarizing`; no new status), records the code, and waits
-  for a slow round (`retry_round`, `retry_at`): 15 minutes, then 1, 4 and 12 hours
-  (`SLOW_RETRY_SECONDS`, about 17 hours in all, so an outage or a spent daily quota
-  can pass). The delivery answers 200 `waiting`, so Cloud Tasks drops it, and prints
+- **One retry schedule.** Only errors that may pass later are retried: rate limits
+  and 5xx, a dropped, reset or refused connection to Vertex AI, Cloud Storage, Cloud
+  Tasks or the metadata server (recorded as `network_error`), a deadline (`timeout`),
+  a reply that could not be read or parsed, and a failed publish (`publish_failed`).
+  Each error class that may pass says so in its own typed `retryable`. The recording
+  carries one counter for its current stage, `attempts`, and one due time,
+  `next_attempt_at`; nothing else decides when a stage runs. A try that fails on an
+  error that may pass and made no progress uses the next slot of `RETRY_SECONDS`
+  (30 s, 2 minutes, 15 minutes, 1, 4 and 12 hours: about 17.6 hours, so a blip, an
+  outage or a spent daily quota can pass): its next try is recorded under a new
+  stage version, due then, and enqueued with Cloud Tasks' `scheduleTime` at that
+  moment. The recording keeps its status (`transcribing` or `summarizing`; no new
+  status) and records the code. Once every slot is used it fails. A refused file, a
+  blocked reply or another 4xx fails at once. The worker answers 200 for every
+  outcome it recorded (done, retry, failed, discarded), so Cloud Tasks' own retries
+  (5 attempts, 30 to 300 s) cover only a worker that did not answer. A try that
+  enters a wait of 15 minutes or more (`WAITING_LINE_SECONDS`) prints
   `{"severity":"WARNING","message":"voice_stage_waiting","stage":…,"reason":…}` (2 in
-  2 hours page, [alerts](deploy/alerts.md)); the
-  reaper requeues it when due with the round's tries counted afresh, and a delivery
-  that arrives meanwhile is skipped. Only the last round's last try fails it. A refused
-  file, a blocked or truncated reply or another 4xx fails at once. Any error other than
-  the provider's or summarizer's own refusal or a refused file is logged by class and
-  code (`unexpected_error`). A failed publish is tried again the same way.
+  2 hours page, [alerts](deploy/alerts.md)). Any error other than the provider's or
+  summarizer's own refusal or a refused file is logged by class and code
+  (`unexpected_error`).
 - Summarize sends the transcript without bleed (none left: `summary_failed`), and
   publishes the title (unless the person set one), the TL;DR, the Markdown summary as
-  the current version, suggested speaker names, and chunks, tried in the same rounds.
-  Each stage counts its round's tries on the recording (`transcribe_attempts`,
-  `summarize_attempts`); a transcript published starts the summary's count and rounds
-  afresh.
+  the current version, suggested speaker names, and chunks, on the same schedule; a
+  transcript published starts the summary's schedule afresh.
 - A stage that ends failed for good prints one line on stdout: an error that is never
-  retried, or a retryable one on the last try of the last slow round, fails on that
-  delivery (through the release); a stage whose round's tries were already used by
-  deliveries that never answered (a worker that died, say on a file that runs it out of
-  memory) fails at the next delivery (`transcribe_attempts`, `summary_attempts`) and
-  gets no slow rounds, which only errors that may pass earn; the reaper fails a stalled
-  one the same way, as `stalled`. The line is
+  retried, or a retryable one once the schedule is used, fails on that delivery
+  (through the release); a worker that died mid-try (its lease expired) uses a slot
+  as `stalled` when the reaper finds it, so one that keeps dying (say on a file that
+  runs it out of memory) fails as `stalled` once the schedule is used. The line is
   `{"severity":"ERROR","message":"voice_stage_failed","stage":"transcribe"|"summarize","reason":…}`,
   `reason` being the fixed code the recording stores: never an account, recording, text
   or provider message. A retry, a discard and a silent call (`no_speech`) print none. The
@@ -260,15 +272,21 @@ flight (about 96 MB each), about 1.4 GB at the peak by arithmetic, not measured.
 - `POST /internal/voice/reap` (a Cloud Scheduler job sending `X-Voice-Worker-Secret`)
   does one bounded pass, each item on its own so one failure never ends it, and only
   for active accounts not being deleted (the purge owns those):
-  - requeues, under a new stage version, up to 50 stages Cloud Tasks lost: a lease past
-    its expiry (its worker died), a version whose enqueue is not on record 2 minutes
-    after it was set (`enqueued_at`, written when an enqueue succeeds or a delivery
-    answers retry; the enqueue runs right after the commit and gives up after 10 s), or
-    one queued 6 hours and never leased (2 dispatches at once and stages of at most 15
-    minutes clear a backlog of 48 in that time); and, under a new version too, stages
-    whose slow round is due (`retry_at`). A stage only waiting its turn in the queue, or
-    its slow round, is left alone. Every condition is rechecked under the row lock, and
-    a lost stage past its round's tries is failed;
+  - is the only backstop for a lost stage: it takes up to 50 stages due more than 2
+    minutes ago (`REAP_MARGIN_SECONDS`: every enqueue runs right after its commit and
+    gives up after 10 s) with no live lease, oldest due first, each rechecked under the
+    row lock. One whose lease expired (its worker died) uses a slot of the schedule
+    (`stalled`): its next try is recorded under a new version and enqueued, or it fails
+    once the schedule is used. One with no lease is enqueued again under the same name,
+    which Cloud Tasks refuses as a duplicate while it still holds the task (a backlog
+    makes no second run) and creates when the enqueue was lost; its due time moves to
+    now, so the next look is 2 minutes away and other overdue stages get their turn. A
+    stage scheduled for later or running is left alone. Worst-case recovery, with the
+    reaper every 5 minutes: a lost enqueue, about 7 minutes (2 + 5); a worker that died,
+    its lease (960 s) plus 5 minutes, about 21 minutes, before its next try is
+    scheduled; a task Cloud Tasks gave up on (5 deliveries the worker never answered,
+    about 8 minutes) is refused as a duplicate for about an hour after, so about 75
+    minutes (Cloud Tasks' documented name reuse, not observed here);
   - tombstones up to 50 uploads left in `uploading` over 24 hours;
   - clears up to 50 tombstones' storage (sessions ended, prefixes deleted, a listing
     empty) and sets `storage_cleared_at`;
@@ -313,7 +331,7 @@ three times the period's allowance (`fairUseGeminiSeconds`; a period of dual-tra
 calls legitimately costs twice, so the third share is headroom for retries), or with no
 allowance at all, no transcription starts: finalize and the person's Retry leave the
 recording in `quota_paused`, and every transcription try checks again before it
-spends, so a queued try, a Cloud Tasks retry or a slow round that finds the cap reached
+spends, so a queued try, a Cloud Tasks retry or a scheduled try that finds the cap reached
 moves the recording to `quota_paused` too (its reserved seconds back, its 60 days from
 then), for the person's Retry or a repeated finalize to admit again. Retries never
 spend without bound.
@@ -418,8 +436,7 @@ fetches, so they make no network or paid call.
     25 minutes (the model diarizes at most 30); tracks of at most about 484 MB; Gemini
     audio up to three times a period's quota (`fairUseGeminiSeconds`): a dual-track
     recording is transcribed twice, and the third share is headroom for retries;
-    summaries of at most 8,192 output tokens, tried
-    3 times before `summary_failed`.
+    summaries of at most 8,192 output tokens.
 - `flac`: checks an upload is FLAC as the Mac app records it (16 kHz, mono, 16-bit,
   at least one sample, a frame after the metadata) and reads its exact duration from
   STREAMINFO; anything else is refused by code (`not_flac`, `truncated`,

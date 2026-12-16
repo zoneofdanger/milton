@@ -30,16 +30,15 @@ import {
   sttRawPrefix,
   type GcsClient,
 } from "./gcs";
+import { WORKER_SECRET_HEADER, type TaskQueue } from "./tasks";
 import {
-  WORKER_SECRET_HEADER,
-  type Stage,
-  type StageTask,
-  type TaskQueue,
-} from "./tasks";
-import { MAX_TRANSCRIBE_ATTEMPTS, voiceWorkerStore, type Lease } from "./store";
+  OVERDUE_LINE_SECONDS,
+  voiceWorkerStore,
+  type Lease,
+  type NextTry,
+} from "./store";
 import { LeaseLostError, transcribeRecording } from "./transcribe";
 import { speakerName } from "./names";
-import { MAX_SUMMARIZE_ATTEMPTS } from "@milton/voice/types";
 
 export interface VoiceWorkerDeps {
   gcs: GcsClient;
@@ -102,18 +101,16 @@ const reply = (body: unknown, status = 200) =>
 
 /** Whether a stage error may pass on a later try: a rate limit, an outage,
  * a dropped connection, a deadline, or a reply that could not be read or
- * parsed. Never a refused file, a blocked or truncated reply, or a 4xx. */
+ * parsed. Never a refused file, a blocked or truncated reply, or a 4xx. Each
+ * error class that may pass says so in its own typed `retryable`. */
 const retryable = (error: unknown) =>
   networkFailure(error) ||
-  (error instanceof TranscriptionError && error.retryable) ||
-  (error instanceof GoogleError && error.retryable) ||
+  ((error instanceof TranscriptionError ||
+    error instanceof SummarizeError ||
+    error instanceof GoogleError) &&
+    error.retryable) ||
   (error instanceof StoreError &&
     (error.code === "store_unavailable" || error.code === "server_busy")) ||
-  (!(error instanceof FlacError) &&
-    typeof error === "object" &&
-    error !== null &&
-    "retryable" in error &&
-    error.retryable === true) ||
   (error instanceof Error && error.name === "TimeoutError");
 const errorCode = (error: unknown) =>
   networkFailure(error)
@@ -145,10 +142,16 @@ export const stageFailedLine = (
   });
 const logStageFailed = (stage: "transcribe" | "summarize", reason: string) =>
   console.log(stageFailedLine(stage, reason));
-/** The line printed when a stage's fast tries are used on an error that may
- * pass and it waits for a slow round (store.ts, SLOW_RETRY_SECONDS). A
- * WARNING, so it opens no alert; the stage-failed line follows only if the
- * last round fails too. Fixed codes only. */
+/** A stage whose next try is this far off prints the waiting line: the
+ * schedule's first two waits (30 s, 2 minutes; store.ts, RETRY_SECONDS) pass
+ * a blip unremarked, and from the third (15 minutes) an error has outlasted
+ * them. */
+export const WAITING_LINE_SECONDS = 15 * 60;
+/** The line printed when a stage enters a wait of WAITING_LINE_SECONDS or
+ * more for its next try, on an error that may pass or a worker that died
+ * mid-try (stalled). A WARNING; milton-voice-stage-waiting counts it and two
+ * in 2 hours page (docs/deploy/alerts.md). The stage-failed line follows
+ * only if the schedule is used up. Fixed codes only. */
 export const stageWaitingLine = (
   stage: "transcribe" | "summarize",
   reason: string,
@@ -158,6 +161,16 @@ export const stageWaitingLine = (
     message: "voice_stage_waiting",
     stage,
     reason,
+  });
+
+/** The line the reaper prints for each stage it enqueues again that has
+ * been due for OVERDUE_LINE_SECONDS or more (store.ts). A WARNING;
+ * milton-voice-stage-overdue counts it and pages. Fixed codes only. */
+export const stageOverdueLine = (stage: "transcribe" | "summarize") =>
+  JSON.stringify({
+    severity: "WARNING",
+    message: "voice_stage_overdue",
+    stage,
   });
 
 /** The line printed for a stage task whose body does not parse: a broken
@@ -208,12 +221,10 @@ export function createVoiceWorker(
     return parsed.success ? parsed.data : undefined;
   };
 
-  /** Queues a stage task and records that it was queued (enqueued_at), so
-   * the reaper leaves it to Cloud Tasks. */
-  async function enqueue(stage: Stage, task: StageTask) {
-    await deps.tasks.enqueue(stage, task);
-    await store.markEnqueued(task);
-  }
+  /** Queues a stage's next try, recorded first: a lost enqueue is queued
+   * again by the reaper once the try is overdue (store.ts, DUE). */
+  const enqueue = (next: NextTry) =>
+    deps.tasks.enqueue(next.stage, next.task, next.at ? { at: next.at } : {});
 
   /** Deletes a live recording's stored audio (every track and window under
    * its prefixes) and forgets it once confirmed gone. Errors reach the
@@ -253,38 +264,29 @@ export function createVoiceWorker(
     return reply({ status: "discarded" });
   }
 
-  /** Ends a try that threw. An error that may pass is tried again through
-   * Cloud Tasks (503) while the round has tries left, then waits for a slow
-   * round (200, so Cloud Tasks drops the task and the reaper requeues it
-   * when due), and fails only after the last round. Any other error fails
-   * at once. */
+  /** Ends a try that did not finish (store.ts, release): its next try is
+   * recorded and enqueued, or the stage fails. Every outcome recorded
+   * answers 200, so Cloud Tasks' own retries cover only a worker that did
+   * not answer. A lease lost meanwhile records nothing and is a discard. */
   async function stageEnded(
     lease: Lease,
     stage: "transcribe" | "summarize",
+    outcome: "continue" | "retry" | "failed",
     code: string,
-    mayPass: boolean,
-    uncountedSeconds = 0,
+    options = { uncountedSeconds: 0, progress: false },
   ) {
-    const failedStatus = stage === "transcribe" ? "failed" : "summary_failed";
-    const max =
-      stage === "transcribe" ? MAX_TRANSCRIBE_ATTEMPTS : MAX_SUMMARIZE_ATTEMPTS;
-    if (mayPass && lease.attempts < max) {
-      await store.release(lease, stage, "retry", code, uncountedSeconds);
-      return reply({ status: "retry" }, 503);
+    const end = await store.release(lease, stage, outcome, code, options);
+    if (!end) return discarded(lease);
+    if ("failed" in end) {
+      logStageFailed(stage, code);
+      return reply({
+        status: stage === "transcribe" ? "failed" : "summary_failed",
+      });
     }
-    const end = await store.release(
-      lease,
-      stage,
-      mayPass ? "exhausted" : "failed",
-      code,
-      uncountedSeconds,
-    );
-    if (end === "waiting") {
+    if (end.waitSeconds >= WAITING_LINE_SECONDS)
       console.log(stageWaitingLine(stage, code));
-      return reply({ status: "waiting" });
-    }
-    if (end === "failed") logStageFailed(stage, code);
-    return reply({ status: failedStatus });
+    await enqueue(end).catch((error) => logUnexpected("voice_enqueue", error));
+    return reply({ status: outcome === "continue" ? "continued" : "retry" });
   }
 
   /** Ends a stage that failed outside the provider (a publish): a database
@@ -296,7 +298,10 @@ export function createVoiceWorker(
     uncountedSeconds = 0,
   ) {
     logUnexpected("voice_publish", error);
-    return stageEnded(lease, stage, "publish_failed", true, uncountedSeconds);
+    return stageEnded(lease, stage, "retry", "publish_failed", {
+      uncountedSeconds,
+      progress: false,
+    });
   }
 
   async function transcribe(lease: Lease) {
@@ -352,9 +357,9 @@ export function createVoiceWorker(
       return stageEnded(
         lease,
         "transcribe",
+        retryable(error) ? "retry" : "failed",
         errorCode(error),
-        retryable(error),
-        uncounted.seconds,
+        { uncountedSeconds: uncounted.seconds, progress: false },
       );
     }
     let published;
@@ -374,11 +379,15 @@ export function createVoiceWorker(
     await deps.gcs
       .deletePrefix(sttRawPrefix(lease.userId, lease.recordingId))
       .catch((error) => logUnexpected("voice_clear_windows", error));
-    // A lost enqueue is requeued by the reaper (store.ts, STALLED).
-    await enqueue("summarize", {
-      user_id: lease.userId,
-      recording_id: lease.recordingId,
-      stage_version: published.stage_version,
+    // A lost enqueue is queued again by the reaper (store.ts, DUE).
+    await enqueue({
+      stage: "summarize",
+      task: {
+        user_id: lease.userId,
+        recording_id: lease.recordingId,
+        stage_version: published.stage_version,
+      },
+      waitSeconds: 0,
     }).catch((error) => logUnexpected("voice_enqueue", error));
     // Kept only until transcribed; a failed delete is retried by the reaper.
     if (published.recording.audio_retention === "delete_after_stt")
@@ -417,10 +426,17 @@ export function createVoiceWorker(
       // logged (its class and code only).
       if (!(error instanceof SummarizeError))
         logUnexpected("voice_summarize", error);
-      return stageEnded(lease, "summarize", errorCode(error), retryable(error));
+      return stageEnded(
+        lease,
+        "summarize",
+        retryable(error) ? "retry" : "failed",
+        errorCode(error),
+      );
     }
     if (summary === "silent") {
-      await store.release(lease, "summarize", "failed", "no_speech");
+      // A normal outcome: no stage-failed line.
+      if (!(await store.release(lease, "summarize", "failed", "no_speech")))
+        return discarded(lease);
       return reply({ status: "summary_failed" });
     }
     let published;
@@ -463,8 +479,9 @@ export function createVoiceWorker(
 
   /** One pass of upkeep, each kind bounded and each item on its own, so
    * one failure never ends the pass:
-   * - requeues stages whose lease expired, whose task or enqueue was lost,
-   *   or whose slow round is due, failing those past their round's tries;
+   * - takes up overdue stages: one whose worker died (lease expired) gets
+   *   its next try from the schedule, or fails once it is used up; one with
+   *   no lease is enqueued again;
    * - tombstones uploads abandoned over a day;
    * - clears tombstones' storage (sessions ended, objects deleted, checked
    *   empty) before marking it cleared;
@@ -489,12 +506,16 @@ export function createVoiceWorker(
     };
     let requeued = 0;
     await attempt("voice_reap", async () => {
-      for (const row of await store.stalled(REAP_BATCH))
+      for (const row of await store.due(REAP_BATCH))
         await attempt("voice_reap", async () => {
           const next = await store.reap(row);
           if (!next) return;
-          if (next.failed) return logStageFailed(next.failed, next.reason);
-          await enqueue(next.stage, next.task);
+          if ("failed" in next) return logStageFailed(next.failed, next.reason);
+          if (next.waitSeconds >= WAITING_LINE_SECONDS)
+            console.log(stageWaitingLine(next.stage, "stalled"));
+          if (next.overdueSeconds >= OVERDUE_LINE_SECONDS)
+            console.log(stageOverdueLine(next.stage));
+          await enqueue(next);
           requeued++;
         });
     });
@@ -660,10 +681,7 @@ export function createVoiceWorker(
       return reply({ status: "invalid" });
     }
     const acquired = await store.acquire(stage, task);
-    if ("skip" in acquired) {
-      if (acquired.failed) logStageFailed(stage, acquired.failed);
-      return reply({ status: acquired.skip });
-    }
+    if ("skip" in acquired) return reply({ status: acquired.skip });
     return stage === "transcribe"
       ? transcribe(acquired.lease)
       : summarize(acquired.lease);

@@ -287,9 +287,9 @@ export function createVoiceApi(config: VoiceApiConfig, deps: VoiceApiDeps) {
     }),
   );
 
-  /** Queues a stage version and records that it was queued. A failure is
-   * logged, never answered: the reaper requeues a version whose enqueue is
-   * not on record (store.ts, STALLED). */
+  /** Queues a stage version, recorded as due now. A failure is logged,
+   * never answered: the reaper enqueues it again once overdue (store.ts,
+   * DUE). */
   async function enqueue(
     access: Access,
     stage: Stage,
@@ -302,7 +302,6 @@ export function createVoiceApi(config: VoiceApiConfig, deps: VoiceApiDeps) {
         recording_id: id,
         stage_version: stageVersion,
       });
-      await storeFor(access).markEnqueued(id, stageVersion);
     } catch (error) {
       logUnexpected("voice_enqueue", error);
     }
@@ -510,14 +509,14 @@ export function createVoiceApi(config: VoiceApiConfig, deps: VoiceApiDeps) {
     }),
   );
 
-  // The person's Retry of a failed or paused recording.
+  // The person's Retry of a failed, paused or waiting recording.
   app.post(
     "/v1/recordings/:id/retry",
     route(async (c, access) => {
       const id = recordingId(c);
       const result = await storeFor(access).retry(id);
-      if (result.queued)
-        await enqueue(access, "transcribe", id, result.stage_version);
+      if (result.queued && result.stage)
+        await enqueue(access, result.stage, id, result.stage_version);
       return reply({ status: result.status });
     }),
   );

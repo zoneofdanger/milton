@@ -1,0 +1,10 @@
+{
+  "name": "milton-voice-stage-overdue",
+  "description": "milton-voice-worker stages the reaper found still overdue an hour or more after their try was due, with no live lease: one JSON line per stage per reap pass, {\"severity\":\"WARNING\",\"message\":\"voice_stage_overdue\",\"stage\":\"transcribe\"|\"summarize\"} (server/src/voice/worker.ts). Read by milton-voice-worker.",
+  "filter": "resource.type=\"cloud_run_revision\" AND resource.labels.service_name=\"milton-voice-worker\" AND jsonPayload.message=\"voice_stage_overdue\"",
+  "metricDescriptor": {
+    "metricKind": "DELTA",
+    "valueType": "INT64",
+    "unit": "1"
+  }
+}

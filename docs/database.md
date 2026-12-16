@@ -118,9 +118,8 @@ UPDATE(last_used_at)` on `connection_keys`, unused since the voice API stopped
     five states.
   - `020-voice-retries-roles.sql` (as `neondb_owner`, after `0020` and after 018, and
     rerun whenever 018 is): grants only, adding to 018's voice grants `UPDATE` on the
-    `0020` columns of `voice_recordings` (the automatic try counter and slow retry
-    rounds, when Cloud Tasks last took the stage, the person's Retry and re-summarize
-    counts) and on `voice_usage_reservations.period_key`, which a person's Retry
+    `0020` columns of `voice_recordings` (a stage's retry schedule, `attempts` and
+    `next_attempt_at`, and the person's Retry and re-summarize counts) and on `voice_usage_reservations.period_key`, which a person's Retry
     reserves against the period current then, and SELECT plus `UPDATE` of
     `orphan_cursor` and `updated_at` on the one-row `voice_reaper` (no INSERT or
     DELETE: `0020` inserts its row and revokes the legacy login). MCP and the app get
@@ -224,9 +223,10 @@ UPDATE(last_used_at)` on `connection_keys`, unused since the voice API stopped
   `^[a-z0-9_-]{2,32}$`; a stored key's nonce is 12 bytes. `voice_chunks.tsv` is a
   generated `simple` search vector with GIN indexes on it and on speaker names, and at
   most one summary per recording is current. Recordings carry `finalized_at` and
-  `storage_cleared_at`, with partial indexes for the reaper's scans (four in `0019`, two
-  more in `0020`: paused audio by finalize time, and `delete_after_stt` audio not yet
-  cleared); `0020` also indexes an account's open reservations by period
+  `storage_cleared_at`, with partial indexes for the reaper's scans (four in `0019`, of which
+  `voice_recordings_active_stage` is unused since `0020`; three more in `0020`: overdue
+  stages by due time, paused audio by finalize time, and `delete_after_stt` audio not
+  yet cleared); `0020` also indexes an account's open reservations by period
   (`voice_usage_reservations_open`, `settled_at IS NULL`), which the quota sums, since
   settled rows are kept; and
   `store_config.voice_enabled` (default false) is the voice purge's activation switch.
@@ -308,12 +308,12 @@ UPDATE(last_used_at)` on `connection_keys`, unused since the voice API stopped
   owner file `017-memo-roles.sql` restates the surviving memo table grants afterwards.
 - The voice release runs Drizzle `0019`, owner files `018` and `019`, then native
   `012`, in the order in [migrations](deploy/migrations.md#the-voice-release).
-- `0020_voice_retries` adds six `voice_recordings` columns with constant defaults or
-  NULL, so no row is rewritten: `transcribe_attempts` (the transcribe stage's automatic
-  tries in its round, beside `summarize_attempts`), `retry_round` and `retry_at` (slow
-  retry rounds used and the next one's time), `enqueued_at` (when Cloud Tasks last took
-  the current stage version), `person_retries` and `resummarize_requests` (the person's
-  own requests), a check that the four counters are non-negative, the two retention
+- `0020_voice_retries` adds four `voice_recordings` columns with constant or stable
+  defaults, so no row is rewritten: `attempts` and `next_attempt_at` (a stage's one
+  retry schedule: failed tries without progress, and when the next try is due; the
+  default stamps existing rows with the migration's time), `person_retries` and
+  `resummarize_requests` (the person's own requests), a check that the three counters
+  are non-negative, the reaper's `voice_recordings_due` index, the two retention
   indexes above and the open-reservations index, and creates the one-row
   `voice_reaper` table (where the orphan sweep stopped; it holds no account). Then
   owner file `020`, then the code

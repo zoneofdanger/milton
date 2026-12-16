@@ -153,10 +153,10 @@ export function fakeGcs() {
 }
 
 export function fakeTasks() {
-  const queued: { stage: Stage; task: StageTask }[] = [];
+  const queued: { stage: Stage; task: StageTask; at?: Date }[] = [];
   const queue: TaskQueue = {
-    async enqueue(stage, task) {
-      queued.push({ stage, task });
+    async enqueue(stage, task, { at } = {}) {
+      queued.push({ stage, task, ...(at ? { at } : {}) });
     },
   };
   return { queue, queued };

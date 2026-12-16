@@ -15,9 +15,15 @@ export interface StageTask {
 }
 
 export interface TaskQueue {
-  /** Queues one stage. A task already queued for this recording, stage and
-   * stage version is no error: its name is derived from them. */
-  enqueue(stage: Stage, task: StageTask): Promise<void>;
+  /** Queues one stage, delivered at `at` (Cloud Tasks' scheduleTime) or at
+   * once. A task already queued, or recently run, for this recording, stage
+   * and stage version is no error: its name is derived from them, and Cloud
+   * Tasks refuses a second task of one name (409). */
+  enqueue(
+    stage: Stage,
+    task: StageTask,
+    options?: { at?: Date },
+  ): Promise<void>;
 }
 
 /** The header Cloud Tasks deliveries carry the worker secret in: Cloud Tasks
@@ -42,7 +48,7 @@ export function cloudTasks(options: {
     throw new Error("invalid queue name");
   const doFetch = options.fetch ?? fetch;
   return {
-    async enqueue(stage, task) {
+    async enqueue(stage, task, { at } = {}) {
       const name = `${options.queue}/tasks/${task.recording_id}-${stage}-${task.stage_version}`;
       const response = await doFetch(
         `https://cloudtasks.googleapis.com/v2/${options.queue}/tasks`,
@@ -57,6 +63,7 @@ export function cloudTasks(options: {
           body: JSON.stringify({
             task: {
               name,
+              ...(at ? { scheduleTime: at.toISOString() } : {}),
               dispatchDeadline: DISPATCH_DEADLINE,
               httpRequest: {
                 url: `${options.workerUrl}/internal/voice/tasks/${stage}`,

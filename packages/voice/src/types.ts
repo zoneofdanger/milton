@@ -83,9 +83,6 @@ export function fairUseGeminiSeconds(allowanceSeconds: number): number {
 }
 /** Summary output cap (gemini-4-hydrogen maxOutputTokens). */
 export const SUMMARY_MAX_OUTPUT_TOKENS = 8_192;
-/** Summaries tried per recording before it is summary_failed; the transcript
- * stays readable meanwhile. */
-export const MAX_SUMMARIZE_ATTEMPTS = 3;
 /** Database bounds (0019 checks). */
 export const MAX_TITLE_CHARS = 200;
 export const MAX_NAME_CHARS = 100;

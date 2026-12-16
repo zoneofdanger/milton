@@ -758,12 +758,21 @@ test("a removal stands when storage can't be cleared, and the reaper finishes it
     f.gcs.faults.abort = false;
     expect(await column(removed.id, "storage_cleared_at")).toBeNull();
     expect(await column(removed.id, "upload_sessions")).not.toBeNull();
-    // Transcribed under 30d retention, finalized 31 days ago.
+    // Transcribed under 30d retention, finalized 31 days ago; plus a failed 30d recording.
     const old = await f.upload(token, { mic }, { audio_retention: "30d" });
     await f.call(token, "POST", `/v1/recordings/${old.id}/finalize`);
     await f.runTask(0);
     await f.local.db.query(
       sql`UPDATE voice_recordings SET finalized_at=now()-interval '31 days' WHERE id=${old.id}`,
+    );
+    const oldFailed = await f.upload(
+      token,
+      { mic },
+      { audio_retention: "30d" },
+    );
+    await f.call(token, "POST", `/v1/recordings/${oldFailed.id}/finalize`);
+    await f.local.db.query(
+      sql`UPDATE voice_recordings SET status='failed',finalized_at=now()-interval '31 days' WHERE id=${oldFailed.id}`,
     );
     // Paused over quota for a month: kept for the next period.
     await f.local.db.query(sql`UPDATE store_config SET trials_enabled=true`);
@@ -798,7 +807,7 @@ test("a removal stands when storage can't be cleared, and the reaper finishes it
       requeued: 0,
       abandoned: 1,
       cleared: 2,
-      retained: 1,
+      retained: 2,
       orphans: 1,
     });
     expect(await column(removed.id, "storage_cleared_at")).not.toBeNull();
@@ -807,6 +816,8 @@ test("a removal stands when storage can't be cleared, and the reaper finishes it
     expect(f.gcs.under(`staging/${userId}/${stale.id}/`)).toEqual([]);
     expect(await column(old.id, "audio_tracks")).toBeNull();
     expect(f.gcs.under(`audio/${userId}/${old.id}/`)).toEqual([]);
+    expect(await column(oldFailed.id, "audio_tracks")).toBeNull();
+    expect(f.gcs.under(`audio/${userId}/${oldFailed.id}/`)).toEqual([]);
     expect(await column(paused.id, "status")).toBe("quota_paused");
     expect(f.gcs.under(`audio/${userId}/${paused.id}/`)).toHaveLength(1);
     expect(f.gcs.objects.has(orphan)).toBe(false);

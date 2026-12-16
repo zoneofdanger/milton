@@ -1448,16 +1448,18 @@ export function voiceWorkerStore(db: StoreDatabase) {
       ).map((r) => ({ ...r, sessions: sessionUris(r.upload_sessions) }));
     },
 
-    /** Readable recordings whose audio is due to go: delete_after_stt ones
-     * a transcribe could not clear, and 30d ones 30 days past finalize. */
+    /** Recordings whose audio is due to go: readable delete_after_stt ones a
+     * transcribe could not clear, and readable or failed 30d ones 30 days
+     * past finalize. */
     async retentionDue(limit: number) {
       return db.query<{ user_id: string; id: string }>(
         sql`SELECT r.user_id,r.id FROM voice_recordings r
           JOIN users u ON u.id=r.user_id JOIN voice_accounts a ON a.user_id=r.user_id
           WHERE r.deleted_at IS NULL AND r.audio_tracks IS NOT NULL AND r.storage_cleared_at IS NULL
           AND r.audio_retention IN ('delete_after_stt','30d')
-          AND r.status IN ('transcript_ready','summarizing','ready','summary_failed')
-          AND (r.audio_retention='delete_after_stt' OR coalesce(r.finalized_at,r.recorded_at)<now()-interval '30 days')
+          AND ((r.audio_retention='delete_after_stt' AND r.status IN ('transcript_ready','summarizing','ready','summary_failed'))
+            OR (r.audio_retention='30d' AND r.status IN ('transcript_ready','summarizing','ready','summary_failed','failed')
+              AND coalesce(r.finalized_at,r.recorded_at)<now()-interval '30 days'))
           AND u.status='active' AND NOT coalesce(a.deleting,false)
           ORDER BY r.finalized_at NULLS FIRST LIMIT ${limit}`,
       );

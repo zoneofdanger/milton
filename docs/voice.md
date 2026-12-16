@@ -183,12 +183,12 @@ memory ([cloud](deploy/cloud.md#voice-services-planned)): a 4-hour track's sampl
   - tombstones up to 50 uploads left in `uploading` over 24 hours;
   - clears up to 50 tombstones' storage (sessions ended, prefixes deleted, a listing
     empty) and sets `storage_cleared_at`;
-  - deletes the audio of up to 50 readable recordings due under their retention:
-    `delete_after_stt` ones a transcribe could not clear, and `30d` ones 30 days after
-    `finalized_at`;
-  - lists up to 200 `audio/` objects and deletes those older than 10 minutes (a
-    finalize may still be committing) whose recording is not live on an active
-    account.
+  - deletes the audio of up to 50 recordings due under their retention: readable
+    `delete_after_stt` ones a transcribe could not clear, and readable or `failed` `30d`
+    ones 30 days after `finalized_at`;
+  - walks `audio/` pages (up to 50 pages of 1,000 objects, 200 deletes or 60 s per pass)
+    and deletes objects older than 10 minutes (a finalize may still be committing) whose
+    recording is not live on an active account.
     It never deletes `quota_paused` audio: that waits for the person's next period or
     their delete.
 - `POST /internal/voice/purge-user` `{operation_id, user_id, phase}`: deletion's

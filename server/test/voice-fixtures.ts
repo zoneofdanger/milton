@@ -93,15 +93,22 @@ export function fakeGcs() {
     async deleteObject(object) {
       objects.delete(object);
     },
-    async listObjects(prefix, { maxResults = 1000 } = {}) {
+    async listObjects(prefix, { maxResults = 1000, pageToken } = {}) {
+      const names = [...objects.keys()]
+        .filter((name) => name.startsWith(prefix))
+        .sort();
+      const start = pageToken ? Number(pageToken) : 0;
+      const slice = names.slice(start, start + maxResults);
+      const next =
+        start + slice.length < names.length
+          ? String(start + slice.length)
+          : undefined;
       return {
-        items: [...objects.keys()]
-          .filter((name) => name.startsWith(prefix))
-          .slice(0, maxResults)
-          .map((name) => ({
-            name,
-            updated: updated.get(name)!.toISOString(),
-          })),
+        items: slice.map((name) => ({
+          name,
+          updated: updated.get(name)!.toISOString(),
+        })),
+        ...(next ? { next } : {}),
       };
     },
     async deletePrefix(prefix) {

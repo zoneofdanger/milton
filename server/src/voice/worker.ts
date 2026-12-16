@@ -49,8 +49,12 @@ export const STAGE_TIMEOUT_MS = 840_000;
 export const POST_ERASE_SWEEPS = 5;
 /** Recordings one reap pass looks at, of each kind. */
 export const REAP_BATCH = 50;
-/** audio/ objects one reap pass checks for a live recording. */
-export const ORPHAN_BATCH = 200;
+/** audio/ objects one list page checks, pages walked, and orphans deleted in
+ * one reap pass. */
+export const ORPHAN_PAGE_SIZE = 1_000;
+export const ORPHAN_MAX_PAGES = 50;
+export const ORPHAN_DELETE_CAP = 200;
+export const ORPHAN_BUDGET_MS = 60_000;
 /** An audio/ object younger than this may belong to a finalize still
  * committing; the orphan sweep leaves it. */
 export const ORPHAN_GRACE_MS = 10 * 60 * 1000;
@@ -361,39 +365,56 @@ export function createVoiceWorker(
     return reply({ requeued, abandoned, cleared, retained, orphans });
   }
 
-  /** Deletes audio/{account}/{recording}/ objects older than the grace whose
-   * recording is not live on an active account (erased, tombstoned or never
-   * recorded), checking up to ORPHAN_BATCH objects a pass. */
+  /** Walks audio/{account}/{recording}/ pages (up to ORPHAN_MAX_PAGES pages,
+   * ORPHAN_DELETE_CAP deletes, or ORPHAN_BUDGET_MS) and deletes objects older
+   * than the grace whose recording is not live on an active account (erased,
+   * tombstoned or never recorded). */
   async function sweepOrphans() {
-    const { items } = await deps.gcs.listObjects("audio/", {
-      maxResults: ORPHAN_BATCH,
-    });
-    const cutoff = Date.now() - ORPHAN_GRACE_MS;
-    const found: { name: string; user_id: string; id: string }[] = [];
-    for (const item of items) {
-      const updated = item.updated ? Date.parse(item.updated) : NaN;
-      if (!(updated < cutoff)) continue;
-      const [, userId, recordingId] = item.name.split("/");
-      if (
-        !userId ||
-        !recordingId ||
-        !ACCOUNT_ID.test(userId) ||
-        !UUID.test(recordingId)
-      )
-        continue;
-      found.push({ name: item.name, user_id: userId, id: recordingId });
-    }
-    const live = await store.liveRecordings(
-      [...new Map(found.map((f) => [`${f.user_id}/${f.id}`, f])).values()].map(
-        ({ user_id, id }) => ({ user_id, id }),
-      ),
-    );
+    const started = Date.now();
+    const cutoff = started - ORPHAN_GRACE_MS;
     let deleted = 0;
-    for (const f of found)
-      if (!live.has(`${f.user_id}/${f.id}`)) {
-        await deps.gcs.deleteObject(f.name);
-        deleted++;
+    let pageToken: string | undefined;
+    for (let page = 0; page < ORPHAN_MAX_PAGES; page++) {
+      if (
+        deleted >= ORPHAN_DELETE_CAP ||
+        Date.now() - started >= ORPHAN_BUDGET_MS
+      )
+        break;
+      const { items, next } = await deps.gcs.listObjects("audio/", {
+        maxResults: ORPHAN_PAGE_SIZE,
+        ...(pageToken ? { pageToken } : {}),
+      });
+      const found: { name: string; user_id: string; id: string }[] = [];
+      for (const item of items) {
+        const updated = item.updated ? Date.parse(item.updated) : NaN;
+        if (!(updated < cutoff)) continue;
+        const [, userId, recordingId] = item.name.split("/");
+        if (
+          !userId ||
+          !recordingId ||
+          !ACCOUNT_ID.test(userId) ||
+          !UUID.test(recordingId)
+        )
+          continue;
+        found.push({ name: item.name, user_id: userId, id: recordingId });
       }
+      if (found.length) {
+        const live = await store.liveRecordings(
+          [
+            ...new Map(found.map((f) => [`${f.user_id}/${f.id}`, f])).values(),
+          ].map(({ user_id, id }) => ({ user_id, id })),
+        );
+        for (const f of found) {
+          if (deleted >= ORPHAN_DELETE_CAP) break;
+          if (!live.has(`${f.user_id}/${f.id}`)) {
+            await deps.gcs.deleteObject(f.name);
+            deleted++;
+          }
+        }
+      }
+      if (!next) break;
+      pageToken = next;
+    }
     return deleted;
   }
 

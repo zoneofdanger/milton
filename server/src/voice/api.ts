@@ -438,20 +438,19 @@ export function createVoiceApi(config: VoiceApiConfig, deps: VoiceApiDeps) {
   );
 
   /** Clears a removed recording's storage now: its sessions ended and
-   * every object under its prefixes deleted, then marked cleared. If any
-   * step fails the tombstone keeps what it owes and the reaper finishes
-   * it; the removal stands either way. */
+   * every object under its prefixes deleted. A stage that passed its lease
+   * check just before the removal may still write a window after this, so
+   * the tombstone keeps what it owes until the reaper clears it again once
+   * no such write can land, and only then is it confirmed
+   * (RECORDING_SETTLE_SECONDS); the removal stands either way. */
   async function clearStorage(access: Access, removed: RecordingRow) {
     try {
-      if (
-        await clearRecordingStorage(
-          deps.gcs,
-          access.userId,
-          removed.id,
-          sessionUris(removed.upload_sessions),
-        )
-      )
-        await storeFor(access).markStorageCleared(removed.id);
+      await clearRecordingStorage(
+        deps.gcs,
+        access.userId,
+        removed.id,
+        sessionUris(removed.upload_sessions),
+      );
     } catch (error) {
       logUnexpected("voice_clear_storage", error);
     }

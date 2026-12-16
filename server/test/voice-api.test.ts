@@ -21,6 +21,8 @@ import {
   WAITING_LINE_SECONDS,
 } from "../src/voice/worker";
 import {
+  ACCOUNT_SETTLE_SECONDS,
+  RECORDING_SETTLE_SECONDS,
   REAP_MARGIN_SECONDS,
   RETRY_SECONDS,
   SYNC_CONTENT_BATCH,
@@ -849,7 +851,15 @@ test("pre-erase stops publishing, ends uploads and empties storage; post-erase c
     await f.local.db.query(
       sql`UPDATE milton_app.lifecycle SET progress='writing-erased' WHERE operation_id=${operationId}::uuid`,
     );
+    // The sweep waits until no stage write that passed its lease check
+    // before the pre-erase can land: half a second is left here.
+    await f.local.db.query(
+      sql`INSERT INTO milton_app.voice_purge(operation_id,user_id,pre_erased_at)
+        VALUES(${operationId}::uuid,${userId},now()-make_interval(secs=>${ACCOUNT_SETTLE_SECONDS - 0.5}))`,
+    );
+    const started = performance.now();
     expect(await purge("post-erase")).toEqual({ remaining: 0 });
+    expect(performance.now() - started).toBeGreaterThanOrEqual(400);
   } finally {
     await f.local.dispose();
   }
@@ -1022,6 +1032,57 @@ test("a window transcribed once is kept until published: a retry re-uses it with
     expect(f.gcs.under(`stt-raw/${userId}/${removed.id}/`)).toHaveLength(1);
     await f.call(token, "DELETE", `/v1/recordings/${removed.id}`);
     expect(f.gcs.under(`stt-raw/${userId}/${removed.id}/`)).toEqual([]);
+  } finally {
+    await f.local.dispose();
+  }
+});
+
+test("a call that returns after its recording was deleted writes nothing, and the deletion is confirmed only once no such write can land", async () => {
+  const f = await voiceFixture();
+  try {
+    const { userId, token } = await f.account("voice-late-window");
+    const written: string[] = [];
+    const write = f.gcs.client.write;
+    f.gcs.client.write = async (object, bytes, options) => {
+      written.push(object);
+      return write(object, bytes, options);
+    };
+    const { id } = await f.upload(token, { mic });
+    await f.call(token, "POST", `/v1/recordings/${id}/finalize`);
+    // The person deletes the recording while its call is running.
+    const transcribe = f.provider.provider.transcribeTrack;
+    f.provider.provider.transcribeTrack = async (input) => {
+      const result = await transcribe(input);
+      await f.call(token, "DELETE", `/v1/recordings/${id}`);
+      return result;
+    };
+    expect((await f.runTask(0)).body).toEqual({ status: "discarded" });
+    expect(written.filter((o) => o.startsWith("stt-raw/"))).toEqual([]);
+    expect(f.gcs.under(`stt-raw/${userId}/${id}/`)).toEqual([]);
+    const cleared = async () =>
+      (
+        await f.local.db.query<{ at: Date | null }>(
+          sql`SELECT storage_cleared_at AS at FROM voice_recordings WHERE id=${id}`,
+        )
+      )[0]!.at;
+    const reap = async () =>
+      (await (
+        await f.worker(
+          new Request("http://worker.example/internal/voice/reap", {
+            method: "POST",
+            headers: { [WORKER_SECRET_HEADER]: WORKER_SECRET },
+          }),
+        )
+      ).json()) as { cleared: number };
+    // Confirmed gone only by a clear begun once no write that passed its
+    // check could still land.
+    expect(await cleared()).toBeNull();
+    expect((await reap()).cleared).toBe(0);
+    await f.local.db.query(
+      sql`UPDATE voice_recordings SET deleted_at=now()-make_interval(secs=>${RECORDING_SETTLE_SECONDS + 1}) WHERE id=${id}`,
+    );
+    expect((await reap()).cleared).toBe(1);
+    expect(await cleared()).not.toBeNull();
   } finally {
     await f.local.dispose();
   }
@@ -1290,6 +1351,10 @@ test("a removal stands when storage can't be cleared, and the reaper finishes it
     f.gcs.faults.abort = false;
     expect(await column(removed.id, "storage_cleared_at")).toBeNull();
     expect(await column(removed.id, "upload_sessions")).not.toBeNull();
+    // Cleared by the reaper once no stage write can still land.
+    await f.local.db.query(
+      sql`UPDATE voice_recordings SET deleted_at=now()-make_interval(secs=>${RECORDING_SETTLE_SECONDS + 1}) WHERE id=${removed.id}`,
+    );
     // Transcribed under 30d retention, finalized 31 days ago; plus a failed 30d recording.
     const old = await f.upload(token, { mic }, { audio_retention: "30d" });
     await f.call(token, "POST", `/v1/recordings/${old.id}/finalize`);
@@ -1350,24 +1415,33 @@ test("a removal stands when storage can't be cleared, and the reaper finishes it
     f.gcs.put(orphan, mic);
     f.gcs.put(fresh, mic);
     f.gcs.age(orphan, 11 * 60 * 1000);
-    const reaped = await f.worker(
-      new Request("http://worker.example/internal/voice/reap", {
-        method: "POST",
-        headers: { [WORKER_SECRET_HEADER]: WORKER_SECRET },
-      }),
-    );
+    const reap = () =>
+      f.worker(
+        new Request("http://worker.example/internal/voice/reap", {
+          method: "POST",
+          headers: { [WORKER_SECRET_HEADER]: WORKER_SECRET },
+        }),
+      );
+    const reaped = await reap();
     expect(reaped.status).toBe(200);
     expect(await reaped.json()).toEqual({
       requeued: 0,
       abandoned: 1,
-      cleared: 2,
+      cleared: 1,
       retained: 3,
       expired: 1,
       orphans: 1,
     });
     expect(await column(removed.id, "storage_cleared_at")).not.toBeNull();
     expect(f.gcs.under(`staging/${userId}/${removed.id}/`)).toEqual([]);
+    // The stale upload is tombstoned now and cleared on a pass once its
+    // settle time has passed.
     expect(await column(stale.id, "deleted_at")).not.toBeNull();
+    expect(f.gcs.under(`staging/${userId}/${stale.id}/`)).toHaveLength(1);
+    await f.local.db.query(
+      sql`UPDATE voice_recordings SET deleted_at=now()-make_interval(secs=>${RECORDING_SETTLE_SECONDS + 1}) WHERE id=${stale.id}`,
+    );
+    expect(await (await reap()).json()).toMatchObject({ cleared: 1 });
     expect(f.gcs.under(`staging/${userId}/${stale.id}/`)).toEqual([]);
     expect(await column(old.id, "audio_tracks")).toBeNull();
     expect(f.gcs.under(`audio/${userId}/${old.id}/`)).toEqual([]);

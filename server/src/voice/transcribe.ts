@@ -33,7 +33,11 @@ import {
 } from "@milton/voice/types";
 import { sttRawObject, sttResultObject, type GcsClient } from "./gcs";
 import { inPool } from "./pool";
-import type { AudioTrack, TranscriptResult } from "./store";
+import {
+  STT_WRITE_TIMEOUT_MS,
+  type AudioTrack,
+  type TranscriptResult,
+} from "./store";
 
 const SAMPLES_PER_MS = SAMPLE_RATE_HZ / 1000;
 /** Windows transcribed at once, both tracks' windows in one pool. A 4-hour
@@ -274,6 +278,22 @@ export async function transcribeRecording(
   const timeFor = (audioMs: number) =>
     deps.deadlineAt === undefined || now() + callMs(audioMs) <= deps.deadlineAt;
   type Track = (typeof planned)[number];
+  /** Every stt-raw/ write: the lease checked immediately before it, and the
+   * write given STT_WRITE_TIMEOUT_MS from before that check (store.ts), so
+   * one that passed the check lands, if at all, within the time a deletion
+   * waits for before it confirms the storage gone (ACCOUNT_SETTLE_SECONDS,
+   * RECORDING_SETTLE_SECONDS). */
+  const guardedWrite = async (
+    object: string,
+    bytes: Uint8Array,
+    options: { contentType?: string } = {},
+  ) => {
+    const limit = AbortSignal.timeout(STT_WRITE_TIMEOUT_MS);
+    const bounded = signal ? AbortSignal.any([signal, limit]) : limit;
+    await ensureActive();
+    bounded.throwIfAborted();
+    await deps.gcs.write(object, bytes, { ...options, signal: bounded });
+  };
   /** One provider call on a window (or a half of one), or its kept reply. */
   const call = async (
     track: Track,
@@ -315,17 +335,22 @@ export async function transcribeRecording(
           n,
           half,
         );
-    const keep = async (body: KeptWindow) => {
-      await deps.gcs.write(
-        kept,
-        new TextEncoder().encode(JSON.stringify(body)),
-        { signal, contentType: "application/json" },
+    /** A kept reply, written as a guarded write. A lost lease (the
+     * recording or account going) is thrown; any other failure only means
+     * a retry pays for the window again. */
+    const keep = (body: KeptWindow) =>
+      guardedWrite(kept, new TextEncoder().encode(JSON.stringify(body)), {
+        contentType: "application/json",
+      }).then(
+        () => true,
+        (error: unknown) => {
+          if (error instanceof LeaseLostError) throw error;
+          return false;
+        },
       );
-    };
     try {
-      if (!whole) {
-        await ensureActive();
-        await deps.gcs.write(
+      if (!whole)
+        await guardedWrite(
           object,
           encodeFlacVerbatim(
             track.pcm.subarray(
@@ -333,9 +358,7 @@ export async function transcribeRecording(
               w.endMs * SAMPLES_PER_MS,
             ),
           ),
-          { signal },
         );
-      }
       await ensureActive();
       let transcript;
       try {
@@ -355,24 +378,25 @@ export async function transcribeRecording(
           const seconds = (w.endMs - w.startMs) / 1000;
           track.spent += seconds;
           await deps.onProviderUsage?.(seconds);
-          if (!half) await keep({ v: 1, truncated: true }).catch(() => {});
+          if (!half) await keep({ v: 1, truncated: true });
         }
         throw error;
       }
       track.seconds += transcript.audioSeconds;
       track.spent += transcript.audioSeconds;
-      // Kept before anything else can fail, so a later failure (another
-      // window, a usage write, the publish) does not throw this one away. A
-      // failed write only means a retry pays for this window again.
-      await keep({
-        v: 1,
-        audioSeconds: transcript.audioSeconds,
-        utterances: transcript.utterances,
-      }).then(
-        () => deps.onWindowKept?.(),
-        () => {},
-      );
+      // Counted first (it never throws), so the paid seconds count even if
+      // the recording went away meanwhile. Then kept, before anything else
+      // can fail, so a later failure (another window, the publish) does not
+      // throw it away.
       await deps.onProviderUsage?.(transcript.audioSeconds);
+      if (
+        await keep({
+          v: 1,
+          audioSeconds: transcript.audioSeconds,
+          utterances: transcript.utterances,
+        })
+      )
+        deps.onWindowKept?.();
       return transcript.utterances;
     } finally {
       if (!whole) await deps.gcs.deleteObject(object).catch(() => {});

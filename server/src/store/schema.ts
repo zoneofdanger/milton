@@ -942,7 +942,7 @@ export const voiceSummaries = pgTable(
 );
 // Where the voice reaper's orphan sweep resumes (0020, docs/voice.md): one
 // row, made by the migration and updated by the voice worker each pass, so
-// the sweep walks the whole audio/ prefix over many passes instead of its
+// the sweep walks the whole bucket over many passes instead of its
 // first pages every time. orphan_cursor is the last object name a pass
 // examined (it names an account and recording), or NULL to start at the top.
 export const voiceReaper = pgTable(

@@ -125,6 +125,29 @@ export const REAP_MARGIN_SECONDS = 120;
  * 15 minutes ahead of it), or a task Cloud Tasks gave up on, whose name it
  * refuses for about an hour. */
 export const OVERDUE_LINE_SECONDS = 3600;
+/** Each stt-raw/ write a stage makes (a window's audio, its kept
+ * transcript) gets this long, counted from before the lease check that
+ * admits it (transcribe.ts), so nothing a stage writes can land long after a
+ * deletion it did not see. A 25-minute window is about 48 MB, which needs
+ * 2.4 MB/s to finish in time; Cloud Run reaches Cloud Storage in its own
+ * region far faster (not measured here). A write cut off by it is a
+ * retryable timeout. */
+export const STT_WRITE_TIMEOUT_MS = 20_000;
+/** How long after a deletion is on record a write that passed its lease
+ * check may still land: the write's own STT_WRITE_TIMEOUT_MS, plus 10 s for
+ * Cloud Storage to finish a request already sent (chosen, not measured).
+ * Account deletion: counted from voice_purge.pre_erased_at, recorded only
+ * after the account was marked deleting, so the post-erase sweep waits until
+ * then before it sweeps. */
+export const ACCOUNT_SETTLE_SECONDS = STT_WRITE_TIMEOUT_MS / 1000 + 10;
+/** The same for one recording's deletion, counted from its deleted_at, which
+ * is when the deletion's transaction began, not when it committed: that
+ * transaction is about a dozen statements, each ended by the voice login's
+ * 30 s statement timeout, so it commits within 360 s; with the write's 20 s
+ * and the 10 s to land, 390 s. Ten minutes rounds that up; the reaper
+ * confirms a deleted recording's storage gone only from a clear begun after
+ * it. */
+export const RECORDING_SETTLE_SECONDS = 600;
 /** Open recordings an account may hold of each kind: waiting for uploads
  * (each may hold two resumable sessions) and paused over quota (each keeps
  * up to two 4-hour tracks). Bounds storage one account can claim. */
@@ -708,17 +731,6 @@ export function voiceStore(db: StoreDatabase, userId: string) {
       return asRecording(row);
     },
 
-    /** Notes that a removed recording's storage is gone: its sessions ended
-     * and every object under its prefixes deleted. */
-    async markStorageCleared(id: string) {
-      await db.transaction(async (tx) => {
-        await lockVoiceAccount(tx, userId);
-        await tx.query(
-          sql`UPDATE voice_recordings SET upload_sessions=NULL,audio_tracks=NULL,storage_cleared_at=now(),updated_at=now() WHERE user_id=${userId} AND id=${id} AND deleted_at IS NOT NULL`,
-        );
-      });
-    },
-
     /** Finalizes verified tracks: over quota the recording waits in
      * quota_paused, its audio kept; otherwise its seconds are reserved and
      * it is queued for transcription. A recording already past this point
@@ -815,8 +827,8 @@ export function voiceStore(db: StoreDatabase, userId: string) {
 
     /** Tombstones a recording and removes its words, keeping only what a
      * sync needs to delete it too and the storage it still owes (its upload
-     * sessions and tracks), until markStorageCleared or the reaper clears
-     * it. Returns the recording as it was; undefined when it was already
+     * sessions and tracks), until the reaper confirms it cleared
+     * (pendingClears). Returns the recording as it was; undefined when it was already
      * gone. With `uploading`, only a recording not yet transcribed (a
      * cancel). */
     async remove(id: string, { uploading = false } = {}) {
@@ -1466,6 +1478,19 @@ export function voiceWorkerStore(db: StoreDatabase) {
         : row.progress === "writing-erased";
     },
 
+    /** How long the post-erase sweep must still wait (ms) before no write
+     * that passed a lease check before the account was marked deleting can
+     * land: until pre_erased_at plus ACCOUNT_SETTLE_SECONDS, or the whole
+     * of it when no pre-erase is on record. */
+    async purgeSettleMs(operationId: string) {
+      const row = (
+        await db.query<{ ms: number }>(
+          sql`SELECT greatest(0,extract(epoch FROM coalesce((SELECT pre_erased_at FROM milton_app.voice_purge WHERE operation_id=${operationId}::uuid),now())+make_interval(secs=>${ACCOUNT_SETTLE_SECONDS})-now())*1000)::int AS ms`,
+        )
+      )[0];
+      return Number(row?.ms ?? ACCOUNT_SETTLE_SECONDS * 1000);
+    },
+
     /** The purge's first step: marks the account deleting, so no stage
      * publishes and no request writes from here on, and returns the upload
      * sessions still open. The sessions stay recorded until
@@ -1610,7 +1635,9 @@ export function voiceWorkerStore(db: StoreDatabase) {
     },
 
     /** Tombstones whose storage is not yet confirmed gone, of active
-     * accounts not being deleted (a deletion's purge clears the rest). */
+     * accounts not being deleted (a deletion's purge clears the rest), each
+     * deleted over RECORDING_SETTLE_SECONDS ago: a clear begun after then
+     * leaves nothing a stage could still write. */
     async pendingClears(limit: number) {
       return (
         await db.query<{
@@ -1621,6 +1648,7 @@ export function voiceWorkerStore(db: StoreDatabase) {
           sql`SELECT r.user_id,r.id,r.upload_sessions FROM voice_recordings r
             JOIN users u ON u.id=r.user_id JOIN voice_accounts a ON a.user_id=r.user_id
             WHERE r.deleted_at IS NOT NULL AND r.storage_cleared_at IS NULL
+            AND r.deleted_at<now()-make_interval(secs=>${RECORDING_SETTLE_SECONDS})
             AND u.status='active' AND NOT coalesce(a.deleting,false)
             ORDER BY r.deleted_at LIMIT ${limit}`,
         )
@@ -1692,7 +1720,7 @@ export function voiceWorkerStore(db: StoreDatabase) {
       });
     },
 
-    /** Where the orphan sweep resumes: the last audio/ object name a pass
+    /** Where the orphan sweep resumes: the last object name a pass
      * examined, or null to start at the top (voice_reaper's one row). */
     async orphanCursor() {
       return (
@@ -1710,7 +1738,7 @@ export function voiceWorkerStore(db: StoreDatabase) {
     },
 
     /** Of the given recordings, the ones still live on an active account
-     * not being deleted: their audio/ objects are not orphans. */
+     * not being deleted: their objects are not orphans. */
     async liveRecordings(pairs: { user_id: string; id: string }[]) {
       if (!pairs.length) return new Set<string>();
       const rows = await db.query<{ user_id: string; id: string }>(

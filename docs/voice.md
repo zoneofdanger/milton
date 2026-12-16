@@ -61,8 +61,8 @@ client. Both services serve in production; which revisions serve is in
     `voice_recordings_due`), and the person's own counts, `person_retries` and
     `resummarize_requests`; `summarize_attempts` (`0019`) is unused.
   - `voice_reaper` (`0020`): one row (`singleton = 1`) holding where the orphan sweep
-    stopped (`orphan_cursor`, an `audio/` object name or NULL). It names no account and
-    holds nothing a person wrote.
+    stopped (`orphan_cursor`, an object name or NULL). It names no account and holds
+    nothing a person wrote.
 - `usage_calls` accepts `list_transcripts`, `search_transcripts` and `get_transcript`
   beside the existing tools.
 - `store_config.voice_enabled` (default false) is the owner's activation switch: set it
@@ -147,11 +147,13 @@ statement timeout (its pool sets the same 30 s).
   transcription again, up to 7 tries a stage.
 - `POST /v1/recordings/{id}/cancel` (before transcription) and `DELETE
 /v1/recordings/{id}` tombstone the recording: its words, speakers, summaries and
-  chunks go at once, and unused reserved seconds go back. The tombstone keeps its
-  upload sessions and tracks until its storage is cleared: every session ended, every
-  object under its prefixes deleted and a full listing empty; only then is
-  `storage_cleared_at` set. If Cloud Storage fails, the removal still answers 200 and
-  the reaper finishes the clear.
+  chunks go at once, and unused reserved seconds go back. Its storage is cleared at
+  once (every session ended, every object under its prefixes deleted), but a stage
+  that passed its lease check just before may still write a window, so the tombstone
+  keeps its upload sessions and tracks until the reaper clears it again at least 10
+  minutes after `deleted_at` (`RECORDING_SETTLE_SECONDS`, [deletion](#deletion)) and a
+  full listing is empty; only then is `storage_cleared_at` set. If Cloud Storage fails,
+  the removal still answers 200 and the reaper finishes the clear.
 - `GET /v1/sync?after_seq=&limit=` (1 to 50, default 20, at most 8 MiB) answers changes
   in order: each recording as it is, with its Markdown once readable, or
   `{id, sync_seq, deleted: true}`, then `next_seq` and `has_more`. Every change a
@@ -239,9 +241,12 @@ flight (about 96 MB each), about 1.4 GB at the peak by arithmetic, not measured.
   costing no provider seconds and counting none; another recording, track, window or
   stored file never matches. These hold transcript text: a published transcript deletes
   them, a recording's or account's deletion and retention clear them with its other
-  prefixes, a stage stopped because its recording went away clears them again once
-  nothing runs, and the bucket deletes any left after a day. Their contents are never
-  logged. Once every track is stitched it splits their utterances into turns, then tags mic
+  prefixes, the orphan sweep deletes any whose recording is not live, and the bucket
+  deletes any left after a day. Every `stt-raw/` write (a window's audio, a kept
+  transcript) checks the lease immediately before it and is given 20 s from before that
+  check (`STT_WRITE_TIMEOUT_MS`), so a write for a recording or account being deleted
+  either fails the check or ends within a bound the deletion waits out. Their contents
+  are never logged. Once every track is stitched it splits their utterances into turns, then tags mic
   bleed on each turn (`stt/energy-gate`), orders all turns by start time, and publishes
   speakers, segments and chunks in one transaction. Before every track
   read, window write and provider call it checks the lease still holds (recording
@@ -310,7 +315,8 @@ flight (about 96 MB each), about 1.4 GB at the peak by arithmetic, not measured.
     minutes (Cloud Tasks' documented name reuse, not observed here);
   - tombstones up to 50 uploads left in `uploading` over 24 hours;
   - clears up to 50 tombstones' storage (sessions ended, prefixes deleted, a listing
-    empty) and sets `storage_cleared_at`;
+    empty) and sets `storage_cleared_at`, only for tombstones deleted at least 10
+    minutes before (`RECORDING_SETTLE_SECONDS`), so nothing can be written after;
   - deletes the audio of up to 50 recordings due under their retention, one query per
     mode: `delete_after_stt` ones readable (a transcribe could not clear them) or
     `failed` 7 days ago (`FAILED_AUDIO_DAYS`, the person's window to Retry, which needs
@@ -320,9 +326,10 @@ flight (about 96 MB each), about 1.4 GB at the peak by arithmetic, not measured.
     `finalized_at` (`PAUSED_AUDIO_DAYS`: past the next monthly period with margin), then
     ends each `failed` with `quota_expired`, which a sync shows; meanwhile finalize and
     Retry answer 409 `audio_gone` for it;
-  - walks `audio/` pages from where the last pass stopped (up to 10 pages of 1,000
-    objects, 200 deletes or 60 s per pass) and deletes objects older than 10 minutes (a
-    finalize may still be committing) whose recording is not live on an active account.
+  - walks the bucket's pages (`audio/`, `staging/` and `stt-raw/`, in name order) from
+    where the last pass stopped (up to 10 pages of 1,000 objects, 200 deletes or 60 s
+    per pass) and deletes objects older than 10 minutes (a create or finalize may still
+    be committing) whose recording is not live on an active account.
     The last object name it examined is kept in `voice_reaper.orphan_cursor`, saved even
     when the pass threw, and the next pass lists from it; a walk that reaches the end
     clears it, so the next starts at the top. At one pass every 5 minutes that walks
@@ -380,8 +387,16 @@ spend without bound.
     10,000 a prefix a call; the first failed delete fails the call), and only then
     are the sessions forgotten.
     The erase refuses to run until this is on record.
-  - post-erase, once the rows are gone: up to 5 sweeps of those prefixes, answering
-    what remains; the deletion goes on only when nothing does.
+  - post-erase, once the rows are gone: it first waits until 30 s after the pre-erase
+    was recorded (`ACCOUNT_SETTLE_SECONDS`: a stage write that passed its lease check
+    before the account was marked deleting ends within its 20 s, plus 10 s for Cloud
+    Storage to finish a request already sent, chosen, not measured; a post-erase that
+    comes later waits nothing), then makes up to 5 sweeps of those prefixes, answering
+    what remains; the deletion goes on only when nothing does. So once an account's
+    deletion completes no object of it exists or can appear; a recording's deletion is
+    confirmed the same way, from a clear begun at least 10 minutes after `deleted_at`
+    (`RECORDING_SETTLE_SECONDS`: its deletion's transaction, about a dozen statements of
+    at most 30 s each, commits within 360 s, then the write's 20 s and 10 s to land).
 - `milton_app.voice_purge` (owner file `019-voice-purge.up.sql`) keeps, per deletion
   operation, the account id and when the pre-erase and the post-erase sweep finished,
   so a retry (the person's or `milton-finish`'s) resumes where it stopped. It cascades

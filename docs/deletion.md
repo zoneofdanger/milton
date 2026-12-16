@@ -39,7 +39,12 @@ covers:
   failure, the window to Retry; audio paused over quota goes after 60 days, and the
   recording then ends failed ([voice](voice.md#the-worker)). A long call's window
   transcripts, kept in storage so a retry does not pay again, go when its transcript is
-  stored, with the recording or account, or after one day at most.
+  stored, with the recording or account, or after one day at most. Once a deletion is
+  complete no voice object of it exists or can appear: a stage writes only after
+  checking its recording and account are still live, each write ending within 20 s of
+  that check, and the deletion confirms the storage gone only from a sweep begun after
+  any such write could land: 30 s after the account was marked deleting (the post-erase
+  waits that out), or 10 minutes after a recording was deleted ([voice](voice.md#deletion)).
 
 ## Forgetting and Delete all
 
@@ -111,7 +116,8 @@ covers:
   step after Stripe first asks the worker to pre-erase (mark the account's voice
   `deleting`, end every upload session, delete its stored audio), and the erase, after
   locking the account row, refuses to run until that is on record; after the erase, a
-  post-erase sweep must report nothing left before native cleanup. Each call names the
+  post-erase sweep, which first waits until 30 s after the pre-erase was recorded so
+  no stage write can still land, must report nothing left before native cleanup. Each call names the
   deletion, which the worker checks before acting. A purge that fails leaves the
   operation incomplete and retryable, and both steps run at most once per operation
   ([voice](voice.md#deletion)).

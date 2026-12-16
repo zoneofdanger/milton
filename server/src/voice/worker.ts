@@ -86,8 +86,8 @@ export const CLEANUP_STORAGE_MS = 40_000;
 export const POST_ERASE_SWEEPS = 5;
 /** Recordings one reap pass looks at, of each kind. */
 export const REAP_BATCH = 50;
-/** audio/ objects one list page checks, pages walked, and orphans deleted in
- * one reap pass. Each pass resumes where the last stopped (voice_reaper), so
+/** Objects one list page checks, pages walked, and orphans deleted in one
+ * reap pass. Each pass resumes where the last stopped (voice_reaper), so
  * 10 pages of 1,000 a pass, every 5 minutes, walk 2.88 million objects a
  * day: the whole bucket within a day up to that size, at most 10 list calls
  * and 10 queries a pass. */
@@ -100,8 +100,8 @@ export const ORPHAN_BUDGET_MS = 60_000;
  * release), which adds them in its own transaction: a connection blip passes
  * in that time, and the paid transcript is never thrown away for it. */
 export const USAGE_WRITE_TRIES = 3;
-/** An audio/ object younger than this may belong to a finalize still
- * committing; the orphan sweep leaves it. */
+/** An object younger than this may belong to a recording whose create or
+ * finalize is still committing; the orphan sweep leaves it. */
 export const ORPHAN_GRACE_MS = 10 * 60 * 1000;
 
 const ACCOUNT_ID = /^[A-Za-z0-9_-]{1,128}$/;
@@ -263,11 +263,12 @@ export function createVoiceWorker(
     return true;
   }
 
-  /** A stage stopped because its recording went away (deleted, or the
-   * account closing): a window kept while the removal cleared its storage
-   * would be left behind, so stt-raw/ is cleared again once nothing is
-   * running. A lease lost to another stage keeps its windows for that one.
-   * Errors are logged; the bucket's one-day rule is the last resort. */
+  /** A stage stopped because its lease no longer holds (the recording
+   * deleted, the account closing, or another stage took over). What it
+   * wrote is cleared by whatever removed the recording or account, after
+   * the time any write that passed its lease check can land
+   * (RECORDING_SETTLE_SECONDS, ACCOUNT_SETTLE_SECONDS); a lease lost to
+   * another stage leaves its windows for that one. */
   async function discarded(lease: Lease, uncountedSeconds = 0) {
     // Paid seconds whose usage write failed still count, the recording gone
     // or not (as recordProviderUsage counts them).
@@ -275,17 +276,6 @@ export function createVoiceWorker(
       await store
         .recordProviderUsage(lease, uncountedSeconds)
         .catch((error) => logUnexpected("voice_usage", error));
-    try {
-      const live = await store.liveRecordings([
-        { user_id: lease.userId, id: lease.recordingId },
-      ]);
-      if (!live.size)
-        await deps.gcs.deletePrefix(
-          sttRawPrefix(lease.userId, lease.recordingId),
-        );
-    } catch (error) {
-      logUnexpected("voice_clear_windows", error);
-    }
     return reply({ status: "discarded" });
   }
 
@@ -501,12 +491,22 @@ export function createVoiceWorker(
   /** pre-erase: the account is marked deleting, so no stage publishes and
    * no request writes; every tracked upload is ended (any failure fails the
    * call, the sessions kept for its retry); its objects are deleted; then
-   * the sessions are forgotten. post-erase (once its rows are gone): sweeps
+   * the sessions are forgotten. post-erase (once its rows are gone): waits
+   * until no stage write that passed its lease check before the account was
+   * marked deleting can still land (ACCOUNT_SETTLE_SECONDS after the
+   * pre-erase is on record; nothing once that has passed), then sweeps
    * until nothing is left, and says how much remains. */
-  async function purge(userId: string, phase: "pre-erase" | "post-erase") {
+  async function purge(
+    operationId: string,
+    userId: string,
+    phase: "pre-erase" | "post-erase",
+  ) {
     if (phase === "pre-erase") {
       const { sessions } = await store.markDeleting(userId);
       for (const uri of sessions) await deps.gcs.abortUploadSession(uri);
+    } else {
+      const wait = await store.purgeSettleMs(operationId);
+      if (wait > 0) await new Promise((done) => setTimeout(done, wait));
     }
     let remaining = 0;
     for (
@@ -535,7 +535,7 @@ export function createVoiceWorker(
    *   failed 7 days ago, 30d past finalize);
    * - deletes audio paused over quota for 60 days, then ends the recording
    *   failed (quota_expired);
-   * - deletes audio/ objects no live recording owns.
+   * - deletes objects (audio/, staging/, stt-raw/) no live recording owns.
    * If any step or item threw, the pass still finishes but answers 503
    * with its counts, so a reap that keeps failing stops the passes
    * milton-voice-reap-passes counts and pages (docs/deploy/alerts.md). */
@@ -619,8 +619,9 @@ export function createVoiceWorker(
     );
   }
 
-  /** Walks audio/{account}/{recording}/ pages from where the last pass
-   * stopped (up to ORPHAN_MAX_PAGES pages, ORPHAN_DELETE_CAP deletes, or
+  /** Walks the bucket's {prefix}/{account}/{recording}/ objects (audio/,
+   * staging/ and stt-raw/: every object the voice services write) from
+   * where the last pass stopped (up to ORPHAN_MAX_PAGES pages, ORPHAN_DELETE_CAP deletes, or
    * ORPHAN_BUDGET_MS) and deletes objects older than the grace whose
    * recording is not live on an active account (erased, tombstoned or never
    * recorded). Where it stopped is kept for the next pass; a walk that
@@ -644,7 +645,7 @@ export function createVoiceWorker(
           Date.now() - started >= ORPHAN_BUDGET_MS
         )
           break;
-        const { items, next } = await deps.gcs.listObjects("audio/", {
+        const { items, next } = await deps.gcs.listObjects("", {
           maxResults: ORPHAN_PAGE_SIZE,
           ...(from ? { startOffset: from } : {}),
           ...(pageToken ? { pageToken } : {}),
@@ -745,7 +746,7 @@ export function createVoiceWorker(
       ))
     )
       return reply({ error: "forbidden" }, 403);
-    return purge(input.user_id, input.phase);
+    return purge(input.operation_id, input.user_id, input.phase);
   });
   app.post("/internal/voice/reap", () => reap());
   app.notFound(() => reply({ error: "not_found" }, 404));

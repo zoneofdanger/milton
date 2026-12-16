@@ -9,7 +9,19 @@ struct MiltonVoiceApp: App {
     @State private var model: AppModel
 
     init() {
-        let m = AppModel()
+        // One copy per user: a second would run crash recovery on the first's live recording.
+        var lock: InstanceLock?
+        if let dir = try? RecoveryJournal.defaultDirectory() {
+            do {
+                lock = try InstanceLock.acquire(directory: dir)
+                if lock == nil {
+                    NSRunningApplication.runningApplications(withBundleIdentifier: "com.meetmilton.voice")
+                        .first { $0 != NSRunningApplication.current }?.activate()
+                    exit(0)
+                }
+            } catch { lock = nil }
+        }
+        let m = AppModel(instanceLock: lock)
         m.pill = FloatingPillController(model: m)
         _model = State(initialValue: m)
     }

@@ -3,7 +3,7 @@ import MiltonVoiceCore
 import SwiftUI
 
 /// The menu bar dropdown: start or stop, capture mode, permission health, upload and quota
-/// status, five recent recordings, and the ways out (library, folder, settings, quit).
+/// status, recordings held on this Mac with their actions, five recent recordings, and the ways out (library, folder, settings, quit).
 struct MenuBarView: View {
     @Bindable var model: AppModel
     @Environment(\.openWindow) private var openWindow
@@ -47,12 +47,12 @@ struct MenuBarView: View {
                     Text("\(q.remainingSeconds / 60) min left").font(Theme.mono(11)).foregroundStyle(Theme.muted)
                 }
             }
-            ForEach(model.paused, id: \.id) { r in
-                HStack {
-                    Text("Paused over quota").font(.caption).foregroundStyle(Theme.stampRed)
-                    Spacer()
-                    Button("Retry") { model.retry(r.id) }.controlSize(.small)
-                }
+            ForEach(model.attention, id: \.id) { r in
+                HeldRecordingRow(model: model, recording: r)
+            }
+            if !model.otherAccount.isEmpty {
+                Text("\(model.otherAccount.count) recording(s) from another account wait on this Mac.")
+                    .font(.caption).foregroundStyle(Theme.muted)
             }
             if let e = model.lastError {
                 Text(e).font(.caption).foregroundStyle(Theme.stampRed).lineLimit(3)

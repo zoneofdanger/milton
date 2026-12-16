@@ -19,6 +19,10 @@ final class AppModel {
     @ObservationIgnored private var capture: CaptureEngine?
     @ObservationIgnored private var session: RecordingSession?
     @ObservationIgnored private var background: Task<Void, Never>?
+    @ObservationIgnored private var countdown: Task<Void, Never>?
+    @ObservationIgnored private var silenceStopDeadline: Date?
+    /// Held for the life of the app: one running copy per user (MiltonVoiceApp).
+    @ObservationIgnored private let instanceLock: InstanceLock?
     @ObservationIgnored var pill: FloatingPillController?
 
     // MARK: Published state
@@ -34,32 +38,39 @@ final class AppModel {
     var micPermission: AVAuthorizationStatus = CapturePermissions.microphone
     var systemAudio: SystemAudioPermissionDetector.Verdict = .pending
     var signedIn: String?
+    /// The verified account (`Credential.accountKey`) recordings upload to.
+    var accountKey: String?
     var statusLine = "Idle"
     var lastError: String?
     var library: [RecoveryJournal.LibraryRow] = []
-    var local: [RecoveryJournal.Recording] = []
+    /// This account's recordings held on this Mac for the person: paused, stopped, damaged
+    /// or deleted on the server.
+    var attention: [RecoveryJournal.Recording] = []
+    /// Recordings that belong to another account: kept, never uploaded here.
+    var otherAccount: [RecoveryJournal.Recording] = []
     var settings: VoiceSettings?
     var byokKeys: [ByokKeyInfo] = []
     var transcriptsFolder: URL {
         didSet { UserDefaults.standard.set(transcriptsFolder.path, forKey: "transcriptsFolder"); rebuildSync() }
     }
 
-    var paused: [RecoveryJournal.Recording] { local.filter { $0.state == .quotaPaused } }
     var permissionProblem: String? {
         if micPermission == .denied || micPermission == .restricted { return "Microphone access is off." }
         if systemAudio == .systemAudioPermissionDenied { return "System audio recording is off: only your mic is heard." }
         return nil
     }
 
-    init() {
+    init(instanceLock: InstanceLock?) {
+        self.instanceLock = instanceLock
         let defaults = UserDefaults.standard
         captureMode = CaptureMode(rawValue: defaults.string(forKey: "captureMode") ?? "") ?? .dualTrack
         transcriptsFolder = defaults.string(forKey: "transcriptsFolder").map { URL(fileURLWithPath: $0, isDirectory: true) }
             ?? TranscriptSyncEngine.defaultRoot()
         let transport = URLSessionTransport()
         auth = AuthStore(keychain: SystemKeychainStore(), oauth: OAuthClient(transport: transport))
-        let base = defaults.string(forKey: "voiceAPIBaseURL").flatMap(URL.init(string:)) ?? VoiceAPIClient.defaultBaseURL
-        api = VoiceAPIClient(baseURL: base, transport: transport, auth: auth)
+        // A configured address is used only on meetmilton.com over HTTPS (loopback in debug).
+        api = VoiceAPIClient(baseURL: VoiceEndpoints.baseURL(configured: defaults.string(forKey: "voiceAPIBaseURL")),
+                             transport: transport, auth: auth)
         do {
             let j = try RecoveryJournal(directory: try RecoveryJournal.defaultDirectory())
             journal = j
@@ -80,9 +91,18 @@ final class AppModel {
         sync = TranscriptSyncEngine(journal: journal, api: api, root: transcriptsFolder)
     }
 
-    /// At launch: recover anything a crash left open, then upload, sync and refresh.
+    /// At launch: restore the sign-in, recover anything a crash left open, then upload, sync
+    /// and refresh.
     private func launch() async {
-        signedIn = (try? await auth.credential())?.summary
+        if let c = try? await auth.credential() {
+            if let key = c.accountKey {
+                _ = try? journal?.activateAccount(key)
+                accountKey = key
+                signedIn = c.summary
+            } else {
+                lastError = "Sign in to Milton again."
+            }
+        }
         await recoverAndUpload()
         background = Task { [weak self] in
             while !Task.isCancelled {
@@ -95,8 +115,20 @@ final class AppModel {
     func refreshLocal() {
         guard let journal else { return }
         library = (try? journal.library()) ?? []
-        local = (try? journal.recordings(in: [.sealed, .encoded, .uploading, .uploaded, .quotaPaused])) ?? []
+        let needing = (try? journal.recordings(in: RecordingState.needingPerson)) ?? []
+        let pending = (try? journal.recordings(in: RecordingState.pendingUpload)) ?? []
+        let mine = { (r: RecoveryJournal.Recording) in r.accountKey == nil || r.accountKey == self.accountKey }
+        attention = needing.filter(mine)
+        otherAccount = (needing + pending).filter { !mine($0) }
         micPermission = CapturePermissions.microphone
+    }
+
+    /// The credential can vanish under us (an expired grant): reflect it.
+    private func refreshAuthState() async {
+        if (try? await auth.credential()) == nil {
+            signedIn = nil
+            accountKey = nil
+        }
     }
 
     // MARK: Recording
@@ -115,7 +147,7 @@ final class AppModel {
             var created: RecordingSession?
             do {
                 _ = try CrashRecovery.recoverAll(journal)
-                let s = try RecordingSession(journal: journal, captureMode: captureMode)
+                let s = try RecordingSession(journal: journal, captureMode: captureMode, accountKey: signedIn == nil ? nil : accountKey)
                 created = s
                 let engine = CaptureEngine(session: s, onEvent: sink)
                 try engine.start()
@@ -124,7 +156,7 @@ final class AppModel {
                 isRecording = true
                 recordingStartedAt = Date()
                 systemAudio = .pending
-                silenceCountdown = nil
+                clearCountdown()
                 lastError = nil
                 pill?.show()
             } catch {
@@ -142,7 +174,7 @@ final class AppModel {
         guard isRecording, let engine = capture else { return }
         isRecording = false
         pill?.hide()
-        silenceCountdown = nil
+        clearCountdown()
         capture = nil
         session = nil
         do { _ = try engine.stop(reason: reason, trimAt: trimAt) } catch { lastError = "Stopping failed: \(error)" }
@@ -151,6 +183,29 @@ final class AppModel {
 
     func keepRecording() {
         capture?.keepRecording()
+        clearCountdown()
+    }
+
+    /// The 14-minute warning's countdown, ticking once a second toward its deadline.
+    private func startCountdown(_ remaining: Double?) {
+        guard let remaining else { return }
+        let deadline = Date().addingTimeInterval(remaining)
+        silenceStopDeadline = deadline
+        silenceCountdown = remaining
+        countdown?.cancel()
+        countdown = Task { [weak self] in
+            while !Task.isCancelled {
+                try? await Task.sleep(nanoseconds: 1_000_000_000)
+                guard let self, let d = self.silenceStopDeadline, !Task.isCancelled else { return }
+                self.silenceCountdown = max(0, d.timeIntervalSinceNow)
+            }
+        }
+    }
+
+    private func clearCountdown() {
+        countdown?.cancel()
+        countdown = nil
+        silenceStopDeadline = nil
         silenceCountdown = nil
     }
 
@@ -162,10 +217,10 @@ final class AppModel {
         case .error(let e): lastError = e
         case .silence(let e, let remaining):
             switch e {
-            case .warningStarted: silenceCountdown = remaining
-            case .warningCancelled: silenceCountdown = nil
+            case .warningStarted: startCountdown(remaining)
+            case .warningCancelled: clearCountdown()
             case .autoStop(_, let trimAt): stop(reason: "silence_auto_stop", trimAt: trimAt)
-            case .capReached: stop(reason: "four_hour_cap")
+            case .capReached: stop(reason: "four_hour_cap", trimAt: RecordingLimits.maxRecordingSeconds)
             }
         }
     }
@@ -177,6 +232,7 @@ final class AppModel {
         isRecording = false
         capture = nil
         session = nil
+        clearCountdown()
         pill?.hide()
     }
 
@@ -185,9 +241,9 @@ final class AppModel {
     func recoverAndUpload() async {
         if let journal, !isRecording { _ = try? CrashRecovery.recoverAll(journal) }
         refreshLocal()
-        guard signedIn != nil, let uploads else { return }
+        guard signedIn != nil, let accountKey, let uploads else { return }
         statusLine = "Uploading…"
-        let results = await uploads.processPending()
+        let results = await uploads.processPending(accountKey: accountKey)
         let kept = results.values.filter { if case .preserved = $0 { true } else { false } }.count
         statusLine = kept == 0 ? "Up to date" : "\(kept) waiting to upload"
         await syncNow()
@@ -199,15 +255,56 @@ final class AppModel {
             let r = try await sync.syncNow()
             if !r.conflicts.isEmpty { lastError = "Kept your edits; Milton's update saved beside them (\(r.conflicts.count))." }
         } catch { lastError = "Sync failed: \(Self.describe(error))" }
+        await refreshAuthState()
         refreshLocal()
     }
 
+    /// Retry on a held recording: finalize again (paused), resume (stopped), upload what is
+    /// there (damaged), or upload again under a new id (deleted on the server).
     func retry(_ localID: String) {
-        guard let uploads else { return }
+        guard let uploads, let accountKey else { lastError = "Sign in to upload."; return }
         Task {
-            let o = await uploads.retryQuotaPaused(localID)
-            if case .preserved(let why) = o { lastError = why == "quota_paused" ? "Still over this period's hours." : why }
+            let o = await uploads.retry(localID, accountKey: accountKey)
+            if case .preserved(let why) = o { lastError = why == "quota_paused" ? "Still over this period's hours." : "Not uploaded: \(why)" }
             await syncNow()
+        }
+    }
+
+    /// Shows a held recording's audio files in Finder.
+    func revealAudio(_ localID: String) {
+        guard let journal else { return }
+        let files = ((try? journal.localAudioFiles(localID)) ?? []).map { URL(fileURLWithPath: $0) }
+        if files.isEmpty { NSWorkspace.shared.open(journal.recordingDirectory(localID)) } else {
+            NSWorkspace.shared.activateFileViewerSelecting(files)
+        }
+    }
+
+    /// Deletes a held recording's audio from this Mac (the person confirmed it).
+    func discard(_ localID: String) {
+        guard let journal else { return }
+        do {
+            try journal.deleteLocalAudio(localID)
+            try journal.setState(localID, .discarded, reason: "discarded")
+        } catch { lastError = "Could not discard: \(Self.describe(error))" }
+        refreshLocal()
+    }
+
+    /// What a held recording is waiting for, in words.
+    static func status(_ r: RecoveryJournal.Recording) -> String {
+        switch r.state {
+        case .quotaPaused: "Paused: over this period's hours"
+        case .damaged: "Damaged by a crash" + (r.lastError.map { ": \($0)" } ?? "")
+        case .needsAttention: "Upload stopped" + (r.lastError.map { ": \($0)" } ?? "")
+        case .deletedOnServer: "Deleted on Milton; the audio is still on this Mac"
+        default: "Waiting to upload" + (r.lastError.map { " (\($0))" } ?? "")
+        }
+    }
+
+    static func retryLabel(_ r: RecoveryJournal.Recording) -> String {
+        switch r.state {
+        case .damaged: "Upload anyway"
+        case .deletedOnServer: "Upload again"
+        default: "Retry"
         }
     }
 
@@ -225,9 +322,7 @@ final class AppModel {
         Task {
             do {
                 try await auth.signInWithBrowser { url in Task { @MainActor in NSWorkspace.shared.open(url) } }
-                signedIn = (try? await auth.credential())?.summary
-                await recoverAndUpload()
-                await loadSettings()
+                await completeSignIn()
             } catch { lastError = Self.describe(error) }
         }
     }
@@ -236,10 +331,36 @@ final class AppModel {
         Task {
             do {
                 try await auth.signIn(connectionKey: connectionKey)
-                signedIn = (try? await auth.credential())?.summary
-                await recoverAndUpload()
-                await loadSettings()
+                await completeSignIn()
             } catch { lastError = Self.describe(error) }
+        }
+    }
+
+    /// Checks the new credential with `GET /v1/settings` before showing it as signed in: a
+    /// 401 or 403 (a bad, revoked or read-only credential) signs out again with the reason.
+    /// Then the journal moves to this account: another account's library and sync state are
+    /// cleared, and its recordings stay on this Mac, never uploaded here.
+    private func completeSignIn() async {
+        do {
+            guard let c = try await auth.credential(), let key = c.accountKey else {
+                throw VoiceError.auth("Milton did not say which account this is. Sign in again.")
+            }
+            do { settings = try await api.settings() } catch let e as VoiceAPIError where e.status == 401 || e.status == 403 {
+                throw e
+            } catch {
+                lastError = "Signed in, but Milton Voice could not be reached yet: \(Self.describe(error))"
+            }
+            if try journal?.activateAccount(key) == true { library = [] }
+            accountKey = key
+            signedIn = c.summary
+            await recoverAndUpload()
+            await loadSettings()
+        } catch {
+            try? await auth.signOut()
+            signedIn = nil
+            accountKey = nil
+            settings = nil
+            lastError = "Sign-in failed: \(Self.describe(error))"
         }
     }
 
@@ -247,8 +368,10 @@ final class AppModel {
         Task {
             try? await auth.signOut()
             signedIn = nil
+            accountKey = nil
             settings = nil
             byokKeys = []
+            refreshLocal()
         }
     }
 
@@ -260,6 +383,7 @@ final class AppModel {
             settings = try await api.settings()
             byokKeys = try await api.byokKeys().keys
         } catch { lastError = Self.describe(error) }
+        await refreshAuthState()
     }
 
     func update(_ change: SettingsChange) {

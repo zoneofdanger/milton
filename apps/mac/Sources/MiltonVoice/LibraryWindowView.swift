@@ -31,17 +31,27 @@ struct LibraryWindowView: View {
 
     var body: some View {
         NavigationSplitView {
-            List(rows, selection: $selection) { r in
-                VStack(alignment: .leading, spacing: 2) {
-                    Text(r.title ?? "Untitled recording").lineLimit(1).foregroundStyle(Theme.ink)
-                    HStack {
-                        Text(r.recordedAt.flatMap(ISO8601.date)?.formatted(date: .abbreviated, time: .shortened) ?? "")
-                        Spacer()
-                        Text(r.status ?? "").font(Theme.mono(10))
+            List(selection: $selection) {
+                if !model.attention.isEmpty || !model.otherAccount.isEmpty {
+                    Section("On this Mac") {
+                        ForEach(model.attention, id: \.id) { HeldRecordingRow(model: model, recording: $0) }
+                        ForEach(model.otherAccount, id: \.id) { HeldRecordingRow(model: model, recording: $0, otherAccount: true) }
                     }
-                    .font(.caption).foregroundStyle(Theme.muted)
                 }
-                .tag(r.id)
+                Section("Recordings") {
+                    ForEach(rows) { r in
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text(r.title ?? "Untitled recording").lineLimit(1).foregroundStyle(Theme.ink)
+                            HStack {
+                                Text(r.recordedAt.flatMap(ISO8601.date)?.formatted(date: .abbreviated, time: .shortened) ?? "")
+                                Spacer()
+                                Text(r.status ?? "").font(Theme.mono(10))
+                            }
+                            .font(.caption).foregroundStyle(Theme.muted)
+                        }
+                        .tag(r.id)
+                    }
+                }
             }
             .searchable(text: $search, placement: .sidebar, prompt: "Search titles")
             .toolbar {
@@ -69,7 +79,7 @@ struct RecordingDetailView: View {
     @State private var confirmDelete = false
     @State private var loading = true
 
-    var localPaused: RecoveryJournal.Recording? { model.paused.first { $0.serverID == id } }
+    var held: RecoveryJournal.Recording? { model.attention.first { $0.serverID == id } }
 
     var body: some View {
         ScrollView {
@@ -88,10 +98,7 @@ struct RecordingDetailView: View {
                         section("TL;DR") { Text(tldr) }
                     }
                     if let md = d.summary?.markdown {
-                        section("Summary") {
-                            Text((try? AttributedString(markdown: md, options: .init(interpretedSyntax: .inlineOnlyPreservingWhitespace))) ?? AttributedString(md))
-                                .textSelection(.enabled)
-                        }
+                        section("Summary") { Text(Self.inertMarkdown(md)).textSelection(.enabled) }
                     }
                     section("Speakers") { speakers(d) }
                     section("Transcript") { transcript(d) }
@@ -123,11 +130,22 @@ struct RecordingDetailView: View {
             Button("Reveal in Finder") { model.revealInFinder(id) }.disabled(model.fileURL(id) == nil)
             Button("Re-summarize") { Task { await model.resummarize(id); await load() } }
                 .disabled(!(d.status == "ready" || d.status == "summary_failed"))
-            if let p = localPaused { Button("Retry") { model.retry(p.id) } }
+            if let h = held { Button(AppModel.retryLabel(h)) { model.retry(h.id) } }
             Spacer()
             Button("Delete…", role: .destructive) { confirmDelete = true }
         }
         .controlSize(.small)
+    }
+
+    /// Inline Markdown from model output with every link removed: text from a transcript or
+    /// a summary must not become a clickable URL.
+    static func inertMarkdown(_ md: String) -> AttributedString {
+        var a = (try? AttributedString(markdown: md, options: .init(interpretedSyntax: .inlineOnlyPreservingWhitespace))) ?? AttributedString(md)
+        for run in a.runs where run.link != nil || run.imageURL != nil {
+            a[run.range].link = nil
+            a[run.range].imageURL = nil
+        }
+        return a
     }
 
     private func section<C: View>(_ title: String, @ViewBuilder _ content: () -> C) -> some View {

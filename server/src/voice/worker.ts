@@ -14,10 +14,7 @@ import {
   TranscriptionError,
   type TranscriptionProvider,
 } from "@milton/voice/stt/provider";
-import {
-  SummarizeError,
-  type SummarizeInput,
-} from "@milton/voice/summarize/gemini-summarize";
+import { SummarizeError } from "@milton/voice/summarize/gemini-summarize";
 import type { Summary } from "@milton/voice/types";
 import { bodyJson, boundRequest, loggedFront, rebuildRequest } from "../http";
 import { database, StoreError, type StoreBindings } from "../store";
@@ -277,29 +274,29 @@ export function createVoiceWorker(
   }
 
   async function summarize(lease: Lease) {
-    const content = await store.content(lease);
-    const input: SummarizeInput = {
-      speakers: content.speakers.map((s) => ({
-        id: s.id,
-        label: speakerName(s),
-        role: s.role,
-      })),
-      segments: content.segments.map((s) => ({
-        speakerId: s.speaker_id,
-        startMs: s.start_ms,
-        text: s.text,
-        bleedSuppressed: s.bleed_suppressed,
-      })),
-      signal: AbortSignal.timeout(STAGE_TIMEOUT_MS),
-    };
-    // A silent call: a normal outcome, so no stage-failed line.
-    if (!content.segments.some((s) => !s.bleed_suppressed)) {
-      await store.release(lease, "summarize", "failed", "no_speech");
-      return reply({ status: "summary_failed" });
-    }
-    let summary: Summary;
+    let summary: Summary | "silent";
     try {
-      summary = await deps.summarizer.summarize(input);
+      // Read inside the try, like the summarizer call: a database error
+      // here ends the stage the same way, releasing the lease, instead of
+      // answering 503 while still holding it.
+      const content = await store.content(lease);
+      // A silent call: a normal outcome, so no stage-failed line.
+      summary = !content.segments.some((s) => !s.bleed_suppressed)
+        ? "silent"
+        : await deps.summarizer.summarize({
+            speakers: content.speakers.map((s) => ({
+              id: s.id,
+              label: speakerName(s),
+              role: s.role,
+            })),
+            segments: content.segments.map((s) => ({
+              speakerId: s.speaker_id,
+              startMs: s.start_ms,
+              text: s.text,
+              bleedSuppressed: s.bleed_suppressed,
+            })),
+            signal: AbortSignal.timeout(STAGE_TIMEOUT_MS),
+          });
     } catch (error) {
       const again = retryable(error) && lease.attempts < MAX_SUMMARIZE_ATTEMPTS;
       // As in transcribe: anything but the summarizer's own refusal is
@@ -320,6 +317,10 @@ export function createVoiceWorker(
       return again
         ? reply({ status: "retry" }, 503)
         : reply({ status: "summary_failed" });
+    }
+    if (summary === "silent") {
+      await store.release(lease, "summarize", "failed", "no_speech");
+      return reply({ status: "summary_failed" });
     }
     let published;
     try {

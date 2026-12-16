@@ -847,6 +847,7 @@ test("each Gemini call counts as it returns, a deletion stops the next one, and 
 test("a summary that fails for good prints one stage-failed line; a silent call prints none", async () => {
   const f = await voiceFixture();
   const printed = spyOn(console, "log").mockImplementation(() => {});
+  const quiet = spyOn(console, "error").mockImplementation(() => {});
   const failedLines = () =>
     printed.mock.calls
       .map(([line]) => String(line))
@@ -869,6 +870,21 @@ test("a summary that fails for good prints one stage-failed line; a silent call 
     const spoken = await f.upload(token, { mic });
     await f.call(token, "POST", `/v1/recordings/${spoken.id}/finalize`);
     expect((await f.runTask(2)).body).toEqual({ status: "transcript_ready" });
+    // The transcript cannot be read (a database outage after the lease):
+    // the stage ends as a retry and lets its lease go.
+    const query = f.local.db.query;
+    f.local.db.query = async () => {
+      f.local.db.query = query;
+      throw new Error("fictional connection reset");
+    };
+    expect(await f.runTask(3)).toEqual({
+      status: 503,
+      body: { status: "retry" },
+    });
+    const [held] = await f.local.db.query<{ lease_id: string | null }>(
+      sql`SELECT lease_id FROM voice_recordings WHERE id=${spoken.id}`,
+    );
+    expect(held!.lease_id).toBeNull();
     f.summarizer.summarizer.summarize = async () => {
       throw new SummarizeError("blocked");
     };
@@ -879,6 +895,7 @@ test("a summary that fails for good prints one stage-failed line; a silent call 
     expect(failedLines()).toEqual([stageFailedLine("summarize", "blocked")]);
   } finally {
     printed.mockRestore();
+    quiet.mockRestore();
     await f.local.dispose();
   }
 });

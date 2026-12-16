@@ -14,6 +14,8 @@ final class FakeAuthServer: HTTPTransport, @unchecked Sendable {
     var delayNanos: UInt64 = 50_000_000
     /// When set, every refresh is refused with this error code.
     var refreshRefusal: String?
+    /// When set, every code exchange is refused with this error code.
+    var exchangeRefusal: String?
 
     /// The app's own configuration (`OAuthConfig.milton`: the voice resource and scopes), on
     /// this fake's address.
@@ -60,6 +62,8 @@ final class FakeAuthServer: HTTPTransport, @unchecked Sendable {
                 let rt = form["refresh_token"] ?? ""
                 guard rt == "rt-\(generation)", !spent.contains(rt) else { return (json(["error": "invalid_grant"]), http(url, 400)) }
                 spent.insert(rt)
+            } else if let exchangeRefusal {
+                return (json(["error": exchangeRefusal]), http(url, 400))
             } else if form["code"] != "code-fictional" { return (json(["error": "invalid_grant"]), http(url, 400)) }
             generation += 1
             return (json(["access_token": "at-\(generation)", "refresh_token": "rt-\(generation)", "expires_in": 3600,
@@ -213,6 +217,35 @@ final class AuthTests: XCTestCase {
         XCTAssertEqual(exchange["code_verifier"]?.count, 43)
         try await store.signInWithBrowser(open: open)
         XCTAssertEqual(server.registrations, 1, "the registered client is reused")
+    }
+
+    /// Each dynamic registration is a permanent row on the auth service, so the kept client
+    /// survives a Deny and a refused code; only the auth service saying it does not know the
+    /// client (`invalid_client`) makes the next sign-in register again.
+    func testKeptClientIsForgottenOnlyWhenTheAuthServiceRejectsIt() async throws {
+        let server = FakeAuthServer()
+        let keychain = InMemoryKeychainStore()
+        let store = AuthStore(keychain: keychain, oauth: OAuthClient(config: FakeAuthServer.config, transport: server))
+        let deny: @Sendable (URL) -> Void = { url in
+            let q = Dictionary(uniqueKeysWithValues: URLComponents(url: url, resolvingAgainstBaseURL: false)!.queryItems!.map { ($0.name, $0.value!) })
+            var redirect = URLComponents(string: q["redirect_uri"]!)!
+            redirect.queryItems = [URLQueryItem(name: "error", value: "access_denied"), URLQueryItem(name: "state", value: q["state"])]
+            let target = redirect.url!
+            Task.detached { _ = try? await URLSession(configuration: .ephemeral).data(from: target) }
+        }
+        do { try await store.signInWithBrowser(open: deny); XCTFail("a Deny signed in") } catch VoiceError.auth(let why) {
+            XCTAssertEqual(why, "Sign-in was denied.")
+        }
+        server.exchangeRefusal = "invalid_grant"
+        do { try await store.signInWithBrowser(open: Self.allowInBrowser); XCTFail("a refused code signed in") } catch {}
+        XCTAssertEqual(server.registrations, 1, "a Deny and a refused code keep the client")
+        server.exchangeRefusal = "invalid_client"
+        do { try await store.signInWithBrowser(open: Self.allowInBrowser); XCTFail("an unknown client signed in") } catch {}
+        XCTAssertEqual(server.registrations, 1)
+        server.exchangeRefusal = nil
+        try await store.signInWithBrowser(open: Self.allowInBrowser)
+        XCTAssertEqual(server.registrations, 2, "an unknown client is registered afresh")
+        XCTAssertNotNil(try stored(keychain))
     }
 
     /// Opens nothing: answers the authorize page at once with the code the fake accepts, on

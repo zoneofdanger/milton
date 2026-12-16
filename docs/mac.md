@@ -205,8 +205,10 @@ signed for distribution yet; the voice API it calls has been live since 2026-12-
   every refresh send the same resource. Discovery must name the issuer
   `https://auth.meetmilton.com/api/auth`, and every endpoint must be HTTPS on its origin.
   The registered client id is kept per issuer and resource and reused, so signing in again
-  registers no new client, and a client an earlier build registered for the MCP resource
-  is never reused; it is forgotten when a sign-in with it fails.
+  registers no new client, and a client registered for another resource is never reused.
+  Each registration is a permanent row on the auth service, so a kept client is forgotten
+  only when the auth service says it does not know it (`invalid_client` or
+  `unauthorized_client`); a Deny, a refused code, a timeout or a network error keeps it.
 - Signing in is by browser only: no connection key can be pasted, and the voice API
   accepts none. Allow on the auth service's "Sign in to Milton Voice" screen, which offers
   no permission choice, gives this app full control of Milton Voice: uploading

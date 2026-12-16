@@ -272,18 +272,35 @@ public struct OAuthClient: Sendable {
     }
 
     public enum TokenError: Error, Equatable {
+        /// The token endpoint refused with this OAuth error code (RFC 6749 §5.2).
+        case refused(String)
+        case http(Int)
+
         /// The grant cannot be used again (used, revoked, expired, or not for the voice
         /// resource): sign in again.
-        case invalidGrant
-        case http(Int)
+        public var endsGrant: Bool {
+            if case .refused(let code) = self { return OAuthClient.grantRefusals.contains(code) }
+            return false
+        }
+
+        /// The auth service does not know this client or will not let it use this grant type:
+        /// the only answers after which a kept client id is forgotten.
+        public var rejectsClient: Bool {
+            if case .refused(let code) = self { return OAuthClient.clientRefusals.contains(code) }
+            return false
+        }
     }
 
     /// Token-endpoint errors (RFC 6749 §5.2, RFC 8707 §2) after which this grant can never
     /// succeed, so the app signs out rather than retry: `invalid_grant` (spent or revoked),
     /// `invalid_client` and `unauthorized_client` (the client is gone or not allowed),
-    /// `invalid_scope`, and `invalid_target` (the grant is not for the voice resource, as an
-    /// earlier build's MCP grant is not).
+    /// `invalid_scope`, and `invalid_target` (the grant is not for the voice resource).
     static let grantRefusals: Set<String> = ["invalid_grant", "invalid_client", "unauthorized_client", "invalid_scope", "invalid_target"]
+
+    /// Errors that say the client itself is unknown or not allowed (RFC 6749 §4.1.2.1 and
+    /// §5.2). Each dynamic registration is a permanent row on the auth service, so a kept
+    /// client id is dropped only on these, never on a Deny, a timeout or a network error.
+    static let clientRefusals: Set<String> = ["invalid_client", "unauthorized_client"]
 
     private func token(_ items: [(String, String)], clientID: String, endpoint: String, now: Date) async throws -> OAuthTokens {
         guard let url = URL(string: endpoint) else { throw VoiceError.auth("bad token endpoint") }
@@ -295,7 +312,7 @@ public struct OAuthClient: Sendable {
         let (data, resp) = try await transport.send(req)
         guard resp.statusCode == 200 else {
             let code = (try? JSONSerialization.jsonObject(with: data) as? [String: Any])?["error"] as? String
-            throw code.map(Self.grantRefusals.contains) == true ? TokenError.invalidGrant : TokenError.http(resp.statusCode)
+            throw code.map(TokenError.refused) ?? TokenError.http(resp.statusCode)
         }
         let t = try Self.decoder.decode(TokenResponse.self, from: data)
         return OAuthTokens(accessToken: t.accessToken, refreshToken: t.refreshToken,
@@ -311,7 +328,7 @@ public struct OAuthClient: Sendable {
 
     /// Spends the single-use refresh token; the answer carries its rotated successor.
     public func refresh(_ tokens: OAuthTokens, now: Date = Date()) async throws -> OAuthTokens {
-        guard let rt = tokens.refreshToken else { throw TokenError.invalidGrant }
+        guard let rt = tokens.refreshToken else { throw TokenError.refused("invalid_grant") }
         var fresh = try await token([("grant_type", "refresh_token"), ("refresh_token", rt), ("client_id", tokens.clientID),
                                      ("resource", config.resource)],
                                     clientID: tokens.clientID, endpoint: tokens.tokenEndpoint, now: now)
@@ -660,7 +677,7 @@ public actor AuthStore: AuthProviding {
                     throw VoiceError.auth("Your Milton sign-in changed. Try again.")
                 }
                 return fresh
-            } catch OAuthClient.TokenError.invalidGrant {
+            } catch let e as OAuthClient.TokenError where e.endsGrant {
                 // The grant is gone: the person must sign in again. Network errors keep it.
                 if await self?.expireGrant(generation: generation) == true {
                     throw VoiceError.auth("Your Milton sign-in expired. Sign in again.")
@@ -743,7 +760,11 @@ public actor AuthStore: AuthProviding {
             let cb = try await server.waitForCallback()
             if superseded() { throw CancellationError() }
             guard cb.state == pkce.state else { throw VoiceError.auth("sign-in state did not match") }
-            guard let code = cb.code else { throw VoiceError.auth(cb.error == "access_denied" ? "Sign-in was denied." : "Sign-in did not finish.") }
+            guard let code = cb.code else {
+                // The authorize page says the client is unknown or not allowed only this way.
+                if let e = cb.error, OAuthClient.clientRefusals.contains(e) { throw OAuthClient.TokenError.refused(e) }
+                throw VoiceError.auth(cb.error == "access_denied" ? "Sign-in was denied." : "Sign-in did not finish.")
+            }
             let tokens = try await oauth.exchange(code: code, pkce: pkce, redirectURI: server.redirectURI, clientID: clientID, metadata: metadata, now: now())
             // Checked with nothing else on this actor until the tokens are kept.
             if superseded() { throw CancellationError() }
@@ -751,11 +772,17 @@ public actor AuthStore: AuthProviding {
         } catch is CancellationError {
             server.cancel()
             throw CancellationError()
+        } catch let e as OAuthClient.TokenError where e.rejectsClient {
+            server.cancel()
+            // The auth service no longer knows the kept client: forget it, so the next
+            // attempt registers afresh. Any other failure keeps it.
+            if cached != nil { try? keychain.delete(account: clientAccount) }
+            throw VoiceError.auth("Milton's sign-in did not recognise this app. Sign in again.")
+        } catch let e as OAuthClient.TokenError {
+            server.cancel()
+            throw VoiceError.auth("Sign-in did not finish (\(e)). Try again.")
         } catch {
             server.cancel()
-            // A kept client the service no longer knows would fail every sign-in: forget it,
-            // so the next attempt registers afresh.
-            if cached != nil { try? keychain.delete(account: clientAccount) }
             throw error
         }
     }

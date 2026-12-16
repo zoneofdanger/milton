@@ -165,8 +165,8 @@ final class AudioCoreTests: TempDirTestCase {
         let fh = try FileHandle(forWritingTo: url)
         try fh.truncate(atOffset: UInt64(CAFSegmentWriter.headerBytes + frames * 2))
         try fh.close()
-        try j.run("INSERT INTO segments(recording_id, track, seq, path, start_sample, state, frames_durable, frames_final, sha256) VALUES(?, 'mic', 0, ?, 0, 'sealed', ?, ?, 'sparse')",
-                  [.text(s.id), .text(url.path), .int(frames), .int(frames)])
+        try j.run("INSERT INTO segments(recording_id, track, seq, path, start_sample, state, frames_durable, frames_final, sha256) VALUES(?, 'mic', 0, ?, 0, 'sealed', ?, ?, ?)",
+                  [.text(s.id), .text(url.path), .int(frames), .int(frames), .text(try FileDigest.sha256Hex(url))])
         XCTAssertNil(try j.recording(s.id)?.trimAt)
         let r = try XCTUnwrap(Packager.encode(j, s.id).first)
         XCTAssertEqual(r.samples, 230_400_000)

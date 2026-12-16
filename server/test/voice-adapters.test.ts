@@ -313,7 +313,6 @@ test("each voice service refuses to start on a missing or malformed setting", ()
   const api = {
     NODE_ENV: "production",
     AUTH_ISSUER: "https://auth.fictional.example/api/auth",
-    MCP_RESOURCE: "https://mcp.fictional.example/mcp",
     VOICE_ORIGIN: "https://voice.fictional.example",
     VOICE_BUCKET: "fictional-voice-bucket",
     VOICE_TASKS_QUEUE:
@@ -327,7 +326,11 @@ test("each voice service refuses to start on a missing or malformed setting", ()
     VOICE_PURGE_SECRET: "p".repeat(40),
     VOICE_VERTEX_PROJECT: "fictional-proj",
   };
-  expect(voiceApiConfig(api).origin).toBe("https://voice.fictional.example");
+  // Its tokens' audience is its own origin, never MCP's.
+  expect(voiceApiConfig(api)).toMatchObject({
+    origin: "https://voice.fictional.example",
+    resource: "https://voice.fictional.example",
+  });
   expect(voiceWorkerConfig(worker).vertexProject).toBe("fictional-proj");
   const refused = (run: () => unknown) => {
     try {
@@ -355,7 +358,6 @@ test("each voice service refuses to start on a missing or malformed setting", ()
   }
   for (const bad of [
     { AUTH_ISSUER: "https://auth.fictional.example/api/auth/" },
-    { MCP_RESOURCE: "https://mcp.fictional.example/" },
     { VOICE_ORIGIN: "https://voice.fictional.example/app" },
     { VOICE_ORIGIN: "http://voice.fictional.example" },
   ])

@@ -53,22 +53,40 @@ function connectSteps(mcpUrl: string) {
   );
 }
 
-/** An AI client's access per device: its one approval's access, or each
- * access with the number of approvals (devices) holding it. */
+/** A client's access per device: its one approval's access, or each access
+ * with the number of approvals (devices) holding it. A Milton Voice approval
+ * is the Mac app's full control of Milton Voice. */
 export const accessSummary = ({
+  voice = 0,
   write,
   read,
 }: {
+  voice?: number;
   write: number;
   read: number;
 }) => {
-  if (write + read === 1) return write ? "Read and write" : "Read only";
+  const full = "Full control of Milton Voice";
+  if (voice + write + read === 1)
+    return voice ? full : write ? "Read and write" : "Read only";
   const on = (n: number) => `on ${n} ${n === 1 ? "device" : "devices"}`;
   return [
+    ...(voice ? [`${full} ${on(voice)}`] : []),
     ...(write ? [`Read and write ${on(write)}`] : []),
     ...(read ? [`Read only ${on(read)}`] : []),
   ].join(" · ");
 };
+
+/** What Connected AIs calls a client: Milton Voice for the Mac app's voice
+ * sign-in, else the client's host or id. */
+export const clientLabel = (c: {
+  client_id: string;
+  voice?: number;
+  write?: number;
+  read?: number;
+}) =>
+  c.voice && !c.write && !c.read
+    ? "Milton Voice"
+    : clientHost(c.client_id) || c.client_id;
 
 const retryForm = (csrfField: PageContext["csrfField"], op: Operation) => (
   <>
@@ -143,7 +161,7 @@ export function registerAssistantsRoutes(app: BrowserRouter) {
                   <li>
                     <p>
                       <strong>
-                        <bdi>{clientHost(c.client_id) || c.client_id}</bdi>
+                        <bdi>{clientLabel(c)}</bdi>
                       </strong>
                     </p>
                     <p>{accessSummary(c)}</p>

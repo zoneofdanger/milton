@@ -3,7 +3,7 @@ import type { Child } from "hono/jsx";
 import type { StaticAssets } from "@milton/theme/assets";
 import { classifyHost, isLoopbackHost } from "@better-auth/core/utils/host";
 import { isNativePrivateUseRedirectUri } from "@better-auth/core/utils/redirect-uri";
-import { APP_ORIGIN } from "./config.ts";
+import { APP_ORIGIN, VOICE_RESOURCE } from "./config.ts";
 
 // Both faces render on every page; preloading lets them arrive before first
 // paint under font-display: optional. Only the Latin JetBrains Mono is
@@ -377,6 +377,14 @@ export function redirectAddress(
   const host = url.host ? "//" + url.host : "";
   return { kind: "app", shown: url.protocol + host + url.pathname };
 }
+/** Whether a signed request is a Milton Voice sign-in, which gets its own
+ * screen and page title: native signs only requests that met the voice rule
+ * (provider-oauth.ts). */
+export const isVoiceRequest = (query: URLSearchParams) =>
+  query.getAll("resource").includes(VOICE_RESOURCE);
+/** The page title of a consent screen. */
+export const consentTitle = (query: URLSearchParams) =>
+  isVoiceRequest(query) ? "Sign in to Milton Voice" : "Connect an AI";
 export function Consent({
   query,
   address,
@@ -384,6 +392,8 @@ export function Consent({
   query: URLSearchParams;
   address: RedirectAddress;
 }) {
+  if (isVoiceRequest(query))
+    return <VoiceConsent query={query} address={address} />;
   const requested = (query.get("scope") ?? "").split(" ");
   const canWrite = requested.includes("milton:write");
   if (!requested.includes("milton:read"))
@@ -453,6 +463,44 @@ export function Consent({
         </div>
       </form>
       <p class="hint">{RESTART}</p>
+    </>
+  );
+}
+/** A Milton Voice sign-in: full control of the person's recordings, so no
+ * permission choice, and a warning that no AI ever needs it. The page title
+ * is its first sentence; Allow posts the request's own scopes. */
+function VoiceConsent({
+  query,
+  address,
+}: {
+  query: URLSearchParams;
+  address: RedirectAddress;
+}) {
+  return (
+    <>
+      <p>
+        The app{" "}
+        <strong class="identifier">
+          <bdi>{query.get("client_id") ?? "Unknown client"}</bdi>
+        </strong>{" "}
+        is asking for full control of Milton Voice: upload recordings, read
+        every call transcript, rename speakers, delete recordings, and change
+        your Voice settings, including whether your AIs may read transcripts.
+        Only the Milton Voice app on your Mac needs this; your AIs never do. If
+        an AI or a website asked you to approve this, choose Deny.
+      </p>
+      <AddressLine address={address} />
+      <form method="post" action="/form/consent">
+        <input type="hidden" name="oauth_query" value={query.toString()} />
+        <div class="actions">
+          <button name="accept" value="true" type="submit">
+            Allow Milton Voice
+          </button>
+          <button name="accept" value="false" type="submit" class="secondary">
+            Deny
+          </button>
+        </div>
+      </form>
     </>
   );
 }

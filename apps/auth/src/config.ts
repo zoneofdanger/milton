@@ -6,8 +6,12 @@ export const AUTH_ORIGIN = "https://auth.meetmilton.com";
 export const APP_ORIGIN = "https://app.meetmilton.com";
 export const ISSUER = `${AUTH_ORIGIN}/api/auth`;
 export const MCP_RESOURCE = "https://mcp.meetmilton.com/mcp";
+/** The voice API's resource: its origin exactly, with no trailing slash, as
+ * the Mac app and the voice API name it (docs/voice.md). */
+export const VOICE_RESOURCE = "https://voice.meetmilton.com";
 export const FRESH_SESSION_MS = 300_000;
-export const SCOPES = [
+/** What an AI may ask for at the MCP resource, and all discovery advertises. */
+export const MCP_SCOPES = [
   "openid",
   "profile",
   "email",
@@ -15,6 +19,9 @@ export const SCOPES = [
   "milton:read",
   "milton:write",
 ];
+/** Exactly what a Milton Voice sign-in asks for, and nothing else may. */
+export const VOICE_SCOPES = ["offline_access", "milton:voice"];
+export const SCOPES = [...MCP_SCOPES, "milton:voice"];
 const secret = z.string().min(32).max(512);
 const allowedMailFromAddress = z
   .email()

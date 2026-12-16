@@ -864,23 +864,17 @@ export function voiceStore(db: StoreDatabase, userId: string) {
       });
     },
 
-    /** Checks that the account is active and not being deleted, and that a
-     * read-only connection is allowed to read transcripts. */
-    async assertReadable(readOnly: boolean) {
+    /** Checks that the account is active and not being deleted. Only the
+     * person's own Mac app reads here, so the switch for AIs (which MCP's
+     * transcript tools enforce) does not apply. */
+    async assertReadable() {
       const row = (
-        await db.query<{ active: boolean; enabled: boolean }>(
-          sql`SELECT u.status='active' AND NOT coalesce(a.deleting,false) AS active,
-            coalesce(a.mcp_transcripts_enabled,true) AS enabled
+        await db.query<{ active: boolean }>(
+          sql`SELECT u.status='active' AND NOT coalesce(a.deleting,false) AS active
             FROM users u LEFT JOIN voice_accounts a ON a.user_id=u.id WHERE u.id=${userId}`,
         )
       )[0];
       if (!row?.active) throw accountUnavailable();
-      if (readOnly && !row.enabled)
-        throw new StoreError(
-          "transcripts_off",
-          "The person turned off AI access to their call transcripts in Milton Voice.",
-          403,
-        );
     },
 
     /** Changes since `afterSeq`, oldest first: each recording as it is now
@@ -888,12 +882,9 @@ export function voiceStore(db: StoreDatabase, userId: string) {
     async sync(
       afterSeq: number,
       limit: number,
-      {
-        maxBytes = 8 * 1024 * 1024,
-        readOnly = false,
-      }: { maxBytes?: number; readOnly?: boolean } = {},
+      { maxBytes = 8 * 1024 * 1024 }: { maxBytes?: number } = {},
     ) {
-      await store.assertReadable(readOnly);
+      await store.assertReadable();
       const rows = (
         await db.query(
           sql`SELECT ${RECORDING_COLUMNS} FROM voice_recordings WHERE user_id=${userId} AND sync_seq>${afterSeq} ORDER BY sync_seq LIMIT ${limit + 1}`,
@@ -947,11 +938,8 @@ export function voiceStore(db: StoreDatabase, userId: string) {
     },
 
     /** One recording with its speakers, current summary and segments. */
-    async detail(
-      id: string,
-      { readOnly = false }: { readOnly?: boolean } = {},
-    ) {
-      await store.assertReadable(readOnly);
+    async detail(id: string) {
+      await store.assertReadable();
       const row = await live(db, id);
       const content = await recordingContent(db, userId, id);
       return {

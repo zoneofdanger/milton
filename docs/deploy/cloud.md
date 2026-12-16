@@ -307,10 +307,10 @@ Live since 2026-12-16 ([voice](../voice.md); what serves now is in
 
 - **`milton-voice`** (`node server/dist/voice-api.js`, as `milton-voice@`) sits behind
   Google's external Application Load Balancer as `voice.meetmilton.com`, with ingress
-  internal-and-cloud-load-balancing like app and MCP, so every public request carries
-  the `X-Forwarded-For` pair the connection-key attempt limit keys on (its second-to-last
-  entry); without it every caller shares one limit. `allUsers` may invoke it; the API
-  checks the token or key itself. 512 MiB, 1 CPU, concurrency 40, 60 s, 0 to 3 instances.
+  internal-and-cloud-load-balancing like app and MCP. `allUsers` may invoke it; the API
+  checks the Milton Voice token itself (it takes no connection key, so it keeps no
+  per-caller attempt limit). Its `VOICE_ORIGIN` is also the token audience auth issues
+  for, `https://voice.meetmilton.com`; an `MCP_RESOURCE` left in its secret is unused. 512 MiB, 1 CPU, concurrency 40, 60 s, 0 to 3 instances.
 - **`milton-voice-worker`** (`node server/dist/voice-worker.js`, as
   `milton-voice-worker@`) is private, with concurrency 1, 4 GiB of memory, 2 CPUs and a
   900 s request timeout: a 4-hour call's two tracks of samples and four transcription

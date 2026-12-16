@@ -5,9 +5,10 @@ import { StoreError } from "../store/errors";
 import { validUrl, workerTarget } from "../config";
 
 export interface VoiceApiConfig extends StoreBindings {
-  /** The sign-in issuer whose tokens and connection keys it accepts. */
+  /** The sign-in issuer whose voice tokens it accepts. */
   issuer: string;
-  /** MCP's resource: the audience voice accepts, so one sign-in serves both. */
+  /** The voice resource, the only audience it accepts: its own origin with
+   * no trailing slash, as auth's VOICE_RESOURCE names it, never MCP's. */
   resource: string;
   /** The voice API's own public origin, whose Host it answers. */
   origin: string;
@@ -73,24 +74,20 @@ export function voiceApiConfig(env: NodeJS.ProcessEnv): VoiceApiConfig {
   const parse = (value: string | undefined) =>
     value && URL.canParse(value) ? new URL(value) : undefined;
   const issuer = parse(env.AUTH_ISSUER);
-  const resource = parse(env.MCP_RESOURCE);
   const origin = parse(env.VOICE_ORIGIN);
   if (
     !issuer ||
-    !resource ||
     !origin ||
     !validUrl(env, issuer) ||
-    !validUrl(env, resource) ||
     !validUrl(env, origin) ||
     issuer.href.endsWith("/") ||
-    resource.pathname !== "/mcp" ||
     origin.href !== origin.origin + "/"
   )
     throw refuse();
   return {
     ...shared(env),
     issuer: issuer.href,
-    resource: resource.href,
+    resource: origin.origin,
     origin: origin.origin,
   };
 }

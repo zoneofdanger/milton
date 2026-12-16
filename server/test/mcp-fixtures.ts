@@ -9,6 +9,8 @@ export const resource = origin + "/mcp";
 export async function tokenFixture(
   pg: Awaited<ReturnType<typeof localStore>>["pg"],
   target = resource,
+  // The scopes the verifier accepts; MCP's unless a test gives the voice API's.
+  scopes?: ReadonlySet<string>,
 ) {
   await pg.exec(`CREATE SCHEMA IF NOT EXISTS milton_guard;
   CREATE TABLE IF NOT EXISTS milton_guard.fixture_binding(reference text PRIMARY KEY,subject text,client_id text,active boolean DEFAULT true);
@@ -21,8 +23,9 @@ export async function tokenFixture(
     alg: "EdDSA",
   };
   return {
-    verify: createAccessTokenVerifier({ issuer, resource: target }, async () =>
-      Response.json({ keys: [jwk] }),
+    verify: createAccessTokenVerifier(
+      { issuer, resource: target, scopes },
+      async () => Response.json({ keys: [jwk] }),
     ),
     token: async (
       subject: string,

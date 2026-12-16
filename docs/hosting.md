@@ -94,7 +94,7 @@ are in [server/README.md](../server/README.md).
   missing or malformed `DATABASE_URL`, `VOICE_BUCKET`, `VOICE_TASKS_QUEUE`,
   `VOICE_TASKS_INVOKER`, `VOICE_WORKER_URL` (a `run.app` origin, or loopback outside
   production) or `VOICE_WORKER_SECRET` (32 to 512 characters); the API also needs
-  `AUTH_ISSUER`, `MCP_RESOURCE` and `VOICE_ORIGIN`, and the worker
+  `AUTH_ISSUER` and `VOICE_ORIGIN` (also its token audience), and the worker
   `VOICE_VERTEX_PROJECT` and `VOICE_PURGE_SECRET` (32 to 512 characters, not the worker
   secret); the worker's optional `VOICE_WORKER_SECRET_PREVIOUS`, set only during a
   rotation ([cloud](deploy/cloud.md)), is held to the same rules. Both reach Google APIs

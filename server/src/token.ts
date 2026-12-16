@@ -53,10 +53,19 @@ export type AccessTokenVerifier = (
   authorization: string | null,
 ) => Promise<VerifiedAccess>;
 
+/** The scopes a Milton Voice token holds, and all the voice API accepts. */
+export const voiceScopes: ReadonlySet<string> = new Set([
+  "offline_access",
+  "milton:voice",
+]);
+
+/** Verifies an access token for `resource` from `issuer` whose every scope is
+ * one of `scopes` (MCP's, `supportedScopes`, unless given). */
 export function createAccessTokenVerifier(
-  config: { issuer: string; resource: string },
+  config: { issuer: string; resource: string; scopes?: ReadonlySet<string> },
   fetchKeys?: (url: string, options: RequestInit) => Promise<Response>,
 ): AccessTokenVerifier {
+  const accepted = config.scopes ?? supportedScopes;
   const keys = createRemoteJWKSet(new URL(`${config.issuer}/jwks`), {
     cacheMaxAge: 600000,
     cooldownDuration: 30000,
@@ -107,7 +116,7 @@ export function createAccessTokenVerifier(
         claims.data.client_id !== claims.data.azp ||
         !scopes.length ||
         new Set(scopes).size !== scopes.length ||
-        scopes.some((s) => !supportedScopes.has(s)) ||
+        scopes.some((s) => !accepted.has(s)) ||
         (scopes.includes("milton:write") && !scopes.includes("milton:read"))
       )
         throw new AuthError(

@@ -1,19 +1,24 @@
 // Milton Voice on real PostgreSQL 18 logins: the voice API and worker as
 // milton_voice_runtime, the transcript tools as milton_mcp_runtime, native's
-// real tokens and connection keys, two accounts kept apart, and account
-// deletion's storage purge around the erase. Cloud Storage, Cloud Tasks and
+// real voice tokens from a Mac-shaped sign-in (and the AI credentials the
+// voice API refuses), two accounts kept apart, and account deletion's storage
+// purge around the erase. Cloud Storage, Cloud Tasks and
 // the models are in-process stand-ins (server/test/voice-fixtures.ts); no
 // request leaves the machine. Fictional people and words only.
 import assert from "node:assert/strict";
-import { randomUUID } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import { readFileSync } from "node:fs";
 import pg from "pg";
-import { ISSUER } from "../../../apps/auth/src/config";
+import {
+  AUTH_ORIGIN,
+  ISSUER,
+  VOICE_RESOURCE,
+} from "../../../apps/auth/src/config";
+import { connections } from "../../src/auth-lifecycle";
 import { lookupIdentityAccount } from "../../src/store";
 import { createConnectionKey } from "../../src/store/connection-keys";
 import { postgresDatabase } from "../../src/store/database";
-import { createAccessTokenVerifier } from "../../src/token";
-import { createVoiceApi } from "../../src/voice/api";
+import { createVoiceApi, voiceTokenVerifier } from "../../src/voice/api";
 import { voiceStore, voiceWorkerStore } from "../../src/voice/store";
 import { WORKER_SECRET_HEADER } from "../../src/voice/tasks";
 import { createVoiceWorker } from "../../src/voice/worker";
@@ -27,7 +32,7 @@ import {
   WORKER_SECRET,
 } from "../../test/voice-fixtures";
 import type { IntegrationStage } from "../../../scripts/integration-runner.mts";
-import type { ServerIntegrationContext } from "./context";
+import { secret, type ServerIntegrationContext } from "./context";
 import { freshAccount } from "./lifecycle-and-billing";
 
 const mic = toneFlac(2000, [[100, 900]]);
@@ -50,8 +55,8 @@ function voiceServices(ctx: ServerIntegrationContext) {
   const config = {
     DATABASE_URL: ctx.url("voice"),
     issuer: ISSUER,
-    resource: ctx.mcpConfig.resource,
-    origin: "https://voice.example.invalid",
+    resource: VOICE_RESOURCE,
+    origin: VOICE_RESOURCE,
     bucket: "fixture-voice-bucket",
     queue: "projects/fixture-project/locations/us-central1/queues/voice",
     workerUrl: "http://127.0.0.1:9",
@@ -61,7 +66,7 @@ function voiceServices(ctx: ServerIntegrationContext) {
   const api = createVoiceApi(config, {
     gcs: gcs.client,
     tasks: tasks.queue,
-    verify: createAccessTokenVerifier(config, async (input, init) =>
+    verify: voiceTokenVerifier(config, async (input, init) =>
       ctx.native.handler(new Request(input, init)),
     ),
   });
@@ -151,6 +156,82 @@ function voiceServices(ctx: ServerIntegrationContext) {
   return { gcs, tasks, api, worker, call, drain, record };
 }
 
+/** A Milton Voice sign-in by the person signed in to native in `jar`, sent
+ * exactly as the Mac app sends it: a public loopback client registers for the
+ * voice resource, asks for it alone, is allowed on the voice consent screen
+ * and exchanges its code. */
+async function voiceSignIn(
+  ctx: ServerIntegrationContext,
+  jar: Map<string, string>,
+) {
+  const { native, request } = ctx;
+  const registered = await request(
+    native.handler,
+    ISSUER + "/oauth2/register",
+    new Map(),
+    {
+      application_type: "native",
+      client_name: "Milton Voice for Mac",
+      grant_types: ["authorization_code", "refresh_token"],
+      redirect_uris: ["http://127.0.0.1:53124/callback"],
+      resources: [VOICE_RESOURCE],
+      response_types: ["code"],
+      scope: "offline_access milton:voice",
+      token_endpoint_auth_method: "none",
+    },
+  );
+  assert.equal(registered.status, 201, "the Mac app registers");
+  const clientId = ((await registered.json()) as { client_id: string })
+    .client_id;
+  const verifier = secret();
+  const redirect = "http://127.0.0.1:53125/callback";
+  const asked = await request(
+    native.handler,
+    ISSUER +
+      "/oauth2/authorize?" +
+      new URLSearchParams({
+        client_id: clientId,
+        redirect_uri: redirect,
+        response_type: "code",
+        scope: "offline_access milton:voice",
+        code_challenge: createHash("sha256")
+          .update(verifier)
+          .digest("base64url"),
+        code_challenge_method: "S256",
+        state: secret(),
+        resource: VOICE_RESOURCE,
+      }),
+    jar,
+  );
+  const consent = new URL(asked.headers.get("Location")!, AUTH_ORIGIN);
+  assert.equal(consent.pathname, "/consent", "a voice sign-in asks first");
+  const allowed = await request(
+    native.handler,
+    ISSUER + "/oauth2/consent",
+    jar,
+    { accept: true, oauth_query: consent.searchParams.toString() },
+  );
+  assert.equal(allowed.status, 200);
+  const back = new URL(((await allowed.json()) as { url: string }).url);
+  const exchanged = await request(
+    native.handler,
+    ISSUER + "/oauth2/token",
+    new Map(),
+    {
+      grant_type: "authorization_code",
+      code: back.searchParams.get("code")!,
+      redirect_uri: redirect,
+      client_id: clientId,
+      code_verifier: verifier,
+      resource: VOICE_RESOURCE,
+    },
+    true,
+  );
+  assert.equal(exchanged.status, 200, "the Mac app gets its voice token");
+  const { access_token } = (await exchanged.json()) as { access_token: string };
+  return { clientId, token: access_token };
+}
+
 /** A connection key for an account with a native identity, made as the app
  * makes one. */
 async function keyFor(
@@ -186,7 +267,7 @@ export const voiceStages: readonly IntegrationStage<ServerIntegrationContext>[] 
     {
       name: "voice-api-real-roles",
       description:
-        "voice on its own login: native JWTs and mk_ keys, a read connection refused writes, a recording uploaded, transcribed and summarized, read back over sync and the MCP transcript tools on the MCP login; a second account sees none of it; composite keys refuse cross-account rows; each login reaches only its own columns",
+        "voice on its own login: a Mac-shaped voice sign-in's token uploads a recording, transcribed and summarized, and reads it back over sync, while every AI credential (MCP tokens and mk_ keys) gets 401 and MCP refuses the voice token; the MCP transcript tools read it on the MCP login; a second account sees none of it; disconnecting Milton Voice ends its token; composite keys refuse cross-account rows; each login reaches only its own columns",
       dependsOn: ["mcp-readonly-grant"],
       run: async (ctx) => {
         await ctx.ensureAppServices();
@@ -201,31 +282,48 @@ export const voiceStages: readonly IntegrationStage<ServerIntegrationContext>[] 
         const voice = voiceServices(ctx);
         const writeKey = await keyFor(ctx, userId, subject, "read_write");
         const readKey = await keyFor(ctx, userId, subject, "read");
+        const mac = await voiceSignIn(ctx, ctx.authCookies);
 
-        // Both credentials MCP accepts; read connections cannot write.
-        const id = await voice.record(grant.access_token);
+        // The Mac app's token does everything; nothing an AI holds gets in.
+        const id = await voice.record(mac.token);
         assert.deepEqual(await voice.drain(), ["transcript_ready", "ready"]);
-        for (const access of [readGrant.access_token, readKey])
-          assert.equal(
-            (await voice.call(access, "DELETE", `/v1/recordings/${id}`)).status,
-            403,
-            "a read connection cannot delete",
-          );
-        const synced = await voice.call(readKey, "GET", "/v1/sync");
+        for (const access of [
+          grant.access_token,
+          readGrant.access_token,
+          writeKey,
+          readKey,
+        ]) {
+          for (const [method, path] of [
+            ["GET", "/v1/sync"],
+            ["GET", "/v1/settings"],
+            ["DELETE", `/v1/recordings/${id}`],
+          ] as const)
+            assert.equal(
+              (await voice.call(access, method, path)).status,
+              401,
+              `an AI's credential at ${method} ${path}`,
+            );
+        }
+        const synced = await voice.call(mac.token, "GET", "/v1/sync");
         assert.equal(synced.status, 200);
         assert.deepEqual(
           synced.body.items.map((i: { id: string }) => i.id),
           [id],
         );
         assert.match(synced.body.items[0].markdown, /Juniper budget/);
+        const settings = await voice.call(mac.token, "GET", "/v1/settings");
+        assert.equal(settings.body.account_id, userId);
+        assert(!("can_write" in settings.body));
         assert.equal(
           (
-            await voice.call(writeKey, "PATCH", "/v1/settings", {
+            await voice.call(mac.token, "PATCH", "/v1/settings", {
               default_audio_retention: "keep",
             })
           ).status,
           200,
         );
+        // And the voice token works nowhere an AI's would.
+        assert.equal((await rpc(mac.token, "tools/list")).status, 401);
 
         // The transcript tools on the MCP login, both connections.
         for (const access of [grant.access_token, readGrant.access_token]) {
@@ -274,21 +372,59 @@ export const voiceStages: readonly IntegrationStage<ServerIntegrationContext>[] 
           "get_transcript",
         ]);
 
-        // A second account, with its own native identity and key.
+        // A second account, signed in to native in its own browser, with its
+        // own voice sign-in and key.
+        await owner.query(
+          'DELETE FROM milton_auth."rateLimit"; DELETE FROM milton_guard.rate_bucket',
+        );
+        const otherJar = new Map<string, string>();
+        const otherEmail = "voice-b@example.com";
+        const otherPassword = "Fictional voice tenant password";
+        await ctx.request(
+          ctx.native.handler,
+          ISSUER + "/sign-up/email",
+          otherJar,
+          { email: otherEmail, password: otherPassword, name: "Fictional" },
+        );
+        await ctx.native.handler(
+          new Request(ctx.mail.findLast((m) => m.kind === "verify")!.url),
+        );
+        assert.equal(
+          (
+            await ctx.request(
+              ctx.native.handler,
+              ISSUER + "/sign-in/email",
+              otherJar,
+              { email: otherEmail, password: otherPassword },
+            )
+          ).status,
+          200,
+        );
         const other = (
           await authOwner.query<{ id: string }>(
-            `INSERT INTO milton_auth."user"(id,name,email,"emailVerified") VALUES('fictional-voice-tenant-b','Fictional','voice-b@example.com',true) RETURNING id`,
+            `SELECT id FROM milton_auth."user" WHERE email=$1`,
+            [otherEmail],
           )
         ).rows[0]!.id;
-        const otherUser = "m_00000000-0000-4000-8000-0000000000d2";
-        await owner.query("INSERT INTO users(id) VALUES($1)", [otherUser]);
-        await owner.query(
-          "INSERT INTO identities(provider,subject,user_id) VALUES($1,$2,$3)",
-          [ISSUER, other, otherUser],
-        );
+        // Its Milton account, if signing in did not already make one.
+        let otherUser = (
+          await owner.query<{ user_id: string }>(
+            "SELECT user_id FROM identities WHERE provider=$1 AND subject=$2",
+            [ISSUER, other],
+          )
+        ).rows[0]?.user_id;
+        if (!otherUser) {
+          otherUser = "m_00000000-0000-4000-8000-0000000000d2";
+          await owner.query("INSERT INTO users(id) VALUES($1)", [otherUser]);
+          await owner.query(
+            "INSERT INTO identities(provider,subject,user_id) VALUES($1,$2,$3)",
+            [ISSUER, other, otherUser],
+          );
+        }
         const otherKey = await keyFor(ctx, otherUser, other, "read_write");
+        const otherMac = await voiceSignIn(ctx, otherJar);
         assert.deepEqual(
-          (await voice.call(otherKey, "GET", "/v1/sync")).body.items,
+          (await voice.call(otherMac.token, "GET", "/v1/sync")).body.items,
           [],
         );
         for (const [method, path] of [
@@ -298,7 +434,7 @@ export const voiceStages: readonly IntegrationStage<ServerIntegrationContext>[] 
           ["POST", `/v1/recordings/${id}/retry`],
         ] as const)
           assert.equal(
-            (await voice.call(otherKey, method, path)).status,
+            (await voice.call(otherMac.token, method, path)).status,
             404,
             `the other account's ${method} ${path}`,
           );
@@ -444,6 +580,37 @@ export const voiceStages: readonly IntegrationStage<ServerIntegrationContext>[] 
         } finally {
           await voiceLogin.end();
         }
+        // Disconnecting Milton Voice on Connected AIs, as the app does, ends
+        // the Mac app's token at once; the other account's stays.
+        const row = (
+          await ctx.appPool.query(
+            "SELECT subject,sid,binding,incarnation,generation FROM milton_app.session WHERE subject=$1 ORDER BY created_at DESC LIMIT 1",
+            [subject],
+          )
+        ).rows[0];
+        assert(row, "the person's app session");
+        const user = { ...row, id: row.subject };
+        const listed = (await connections(config, user)).items.find(
+          (c) => c.client_id === mac.clientId,
+        );
+        assert(listed, "Connected AIs lists the voice sign-in");
+        assert.equal(
+          (
+            await ctx
+              .lifecycleFor(user, ctx.appCookies.get("__Host-milton-session")!)
+              .run("disconnect", randomUUID(), listed.reference)
+          ).operation.progress,
+          "complete",
+        );
+        assert.equal(
+          (await voice.call(mac.token, "GET", "/v1/sync")).status,
+          401,
+          "a disconnected voice token",
+        );
+        assert.equal(
+          (await voice.call(otherMac.token, "GET", "/v1/sync")).status,
+          200,
+        );
         await owner.query("DELETE FROM users WHERE id=$1", [otherUser]);
         await owner.query("DELETE FROM voice_recordings WHERE user_id=$1", [
           userId,
@@ -452,9 +619,8 @@ export const voiceStages: readonly IntegrationStage<ServerIntegrationContext>[] 
           "UPDATE connection_keys SET revoked_at=now() WHERE user_id=$1 AND name LIKE 'Fictional voice %'",
           [userId],
         );
-        await authOwner.query(`DELETE FROM milton_auth."user" WHERE id=$1`, [
-          other,
-        ]);
+        // The other person's native sign-in stays: removing a native user
+        // with a password takes an account deletion, which isn't this stage's.
       },
     },
     {

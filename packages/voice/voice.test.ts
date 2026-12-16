@@ -319,10 +319,10 @@ describe("energy gate", () => {
     );
     const tags = overlapTags(system);
     expect(tags.length).toBe(200);
-    expect(tags[49]).toBe(false);
-    expect(tags[50]).toBe(true);
-    expect(tags[109]).toBe(true); // 180 ms after the system went quiet
-    expect(tags[111]).toBe(false);
+    expect(tags[49]).toBe(0);
+    expect(tags[50]).toBe(1);
+    expect(tags[109]).toBe(1); // 180 ms after the system went quiet
+    expect(tags[111]).toBe(0);
     expect(
       tagBleed(
         [
@@ -334,7 +334,7 @@ describe("energy gate", () => {
       ),
     ).toEqual([true, false, false]);
     // Quiet system noise below -50 dBFS tags nothing.
-    expect(overlapTags(tone(1_000, -55)).some(Boolean)).toBe(false);
+    expect(overlapTags(tone(1_000, -55)).some((tag) => tag === 1)).toBe(false);
   });
 
   describe("turns", () => {

@@ -36,18 +36,20 @@ export const BLEED_MIN_SHARE = 0.5;
 export const WINDOW_OVERLAP_MS = 30_000;
 
 /** Frame energies in dBFS: 10 log10 of the mean square of samples scaled to
- * [-1, 1), floored at -120 for digital silence. */
+ * [-1, 1), floored at -120 for digital silence. A typed array: a 4-hour
+ * track has 720,000 frames of 20 ms. */
 export function frameDbfs(
   pcm: Int16Array,
   frameMs: number,
   sampleRate = SAMPLE_RATE_HZ,
-): number[] {
+): Float64Array {
   const size = Math.round((frameMs / 1000) * sampleRate);
-  const out: number[] = [];
-  for (let i = 0; i + size <= pcm.length; i += size) {
+  const out = new Float64Array(Math.floor(pcm.length / size));
+  for (let f = 0; f < out.length; f++) {
     let sum = 0;
-    for (let k = 0; k < size; k++) sum += (pcm[i + k]! / 32768) ** 2;
-    out.push(10 * Math.log10(sum / size + 1e-12));
+    for (let k = f * size, end = k + size; k < end; k++)
+      sum += (pcm[k]! / 32768) ** 2;
+    out[f] = 10 * Math.log10(sum / size + 1e-12);
   }
   return out;
 }
@@ -439,9 +441,10 @@ export function splitTurns(
   });
 }
 
-/** Per 20 ms frame of the system track, whether mic audio in that frame may
+/** Per 20 ms frame of the system track, 1 where mic audio in that frame may
  * be the call's own sound: system audio above the threshold in that frame or
- * in the lookback before it. */
+ * in the lookback before it; else 0. One byte a frame, held for the whole
+ * stage. */
 export function overlapTags(
   systemPcm: Int16Array,
   {
@@ -449,21 +452,23 @@ export function overlapTags(
     thresholdDbfs = BLEED_THRESHOLD_DBFS,
     lookbackMs = BLEED_LOOKBACK_MS,
   } = {},
-): boolean[] {
+): Uint8Array {
   const db = frameDbfs(systemPcm, BLEED_FRAME_MS, sampleRate);
   const lookback = Math.floor(lookbackMs / BLEED_FRAME_MS);
+  const tags = new Uint8Array(db.length);
   let lastActive = -Infinity;
-  return db.map((d, k) => {
-    if (d > thresholdDbfs) lastActive = k;
-    return k - lastActive <= lookback;
-  });
+  for (let k = 0; k < db.length; k++) {
+    if (db[k]! > thresholdDbfs) lastActive = k;
+    tags[k] = k - lastActive <= lookback ? 1 : 0;
+  }
+  return tags;
 }
 
 /** For each mic segment, whether it is bleed: at least minShare of its 20 ms
  * frames are tagged. Frames past the system track's end are untagged. */
 export function tagBleed(
   segments: readonly TimeRange[],
-  tags: readonly boolean[],
+  tags: Uint8Array,
   { minShare = BLEED_MIN_SHARE } = {},
 ): boolean[] {
   return segments.map(({ startMs, endMs }) => {

@@ -289,7 +289,7 @@ export async function transcribeRecording(
   const order = [...recording.tracks].sort((a, b) =>
     a.role === b.role ? 0 : a.role === "system" ? -1 : 1,
   );
-  let bleedTags: boolean[] | undefined;
+  let bleedTags: Uint8Array | undefined;
   const planned: {
     role: AudioTrack["role"];
     object: string;

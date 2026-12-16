@@ -18,7 +18,7 @@ import {
   SummarizeError,
   type SummarizeInput,
 } from "@milton/voice/summarize/gemini-summarize";
-import type { Summary } from "@milton/voice/types";
+import type { RecordingStatus, Summary } from "@milton/voice/types";
 import { bodyJson, boundRequest, loggedFront, rebuildRequest } from "../http";
 import { database, StoreError, type StoreBindings } from "../store";
 import { logUnexpected } from "../error-log";
@@ -33,6 +33,7 @@ import {
 import { WORKER_SECRET_HEADER, type TaskQueue } from "./tasks";
 import {
   OVERDUE_LINE_SECONDS,
+  READABLE,
   voiceWorkerStore,
   type Lease,
   type NextTry,
@@ -248,19 +249,20 @@ export function createVoiceWorker(
     deps.tasks.enqueue(next.stage, next.task, next.at ? { at: next.at } : {});
 
   /** Deletes a live recording's stored audio (every track and window under
-   * its prefixes) and forgets it once confirmed gone. Errors reach the
-   * caller; nothing is forgotten unless every delete succeeded. */
+   * its prefixes) and forgets it once confirmed gone, if it is still in a
+   * status the caller expects (clearAudio). Errors reach the caller;
+   * nothing is forgotten unless every delete succeeded. */
   async function dropAudio(
     userId: string,
     recordingId: string,
+    expected: readonly RecordingStatus[],
     signal?: AbortSignal,
   ) {
     let remaining = 0;
     for (const prefix of recordingPrefixes(userId, recordingId))
       remaining += (await deps.gcs.deletePrefix(prefix, { signal })).remaining;
     if (remaining !== 0) return false;
-    await store.clearAudio(userId, recordingId);
-    return true;
+    return store.clearAudio(userId, recordingId, expected);
   }
 
   /** A stage stopped because its lease no longer holds (the recording
@@ -427,8 +429,8 @@ export function createVoiceWorker(
       .catch((error) => logUnexpected("voice_clear_windows", error));
     // Kept only until transcribed; a failed delete is retried by the reaper.
     if (published.recording.audio_retention === "delete_after_stt")
-      await dropAudio(lease.userId, lease.recordingId, cleanup).catch((error) =>
-        logUnexpected("voice_clear_audio", error),
+      await dropAudio(lease.userId, lease.recordingId, READABLE, cleanup).catch(
+        (error) => logUnexpected("voice_clear_audio", error),
       );
     return reply({ status: "transcript_ready" });
   }
@@ -593,7 +595,8 @@ export function createVoiceWorker(
     await attempt("voice_reap_retention", async () => {
       for (const row of await store.retentionDue(REAP_BATCH))
         await attempt("voice_reap_retention", async () => {
-          if (await dropAudio(row.user_id, row.id)) retained++;
+          if (await dropAudio(row.user_id, row.id, [...READABLE, "failed"]))
+            retained++;
         });
     });
     let expired = 0;
@@ -603,7 +606,7 @@ export function createVoiceWorker(
           // The audio first: a recording ended with its audio still stored
           // would keep it. Until it is ended, a repeat pass finds it again.
           if (
-            (await dropAudio(row.user_id, row.id)) &&
+            (await dropAudio(row.user_id, row.id, ["quota_paused"])) &&
             (await store.expirePaused(row))
           )
             expired++;

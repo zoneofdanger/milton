@@ -21,6 +21,7 @@ import {
   WAITING_LINE_SECONDS,
 } from "../src/voice/worker";
 import {
+  voiceWorkerStore,
   ACCOUNT_SETTLE_SECONDS,
   RECORDING_SETTLE_SECONDS,
   REAP_MARGIN_SECONDS,
@@ -1386,6 +1387,16 @@ test("a removal stands when storage can't be cleared, and the reaper finishes it
     };
     const failedLong = await failedAt(8);
     const failedLately = await failedAt(6);
+    // Past its retention time a Retry is refused, as the reaper may be
+    // deleting its audio; and the reaper forgets audio only of a recording
+    // still in the status it expects.
+    expect(
+      await f.call(token, "POST", `/v1/recordings/${failedLong}/retry`),
+    ).toMatchObject({ status: 409, body: { error: "audio_gone" } });
+    expect(
+      await voiceWorkerStore(f.local.db).clearAudio(userId, old.id, ["failed"]),
+    ).toBe(false);
+    expect(await column(old.id, "audio_tracks")).not.toBeNull();
     // Paused over quota for a month: kept for the next period.
     await f.local.db.query(sql`UPDATE store_config SET trials_enabled=true`);
     await f.local.db.query(

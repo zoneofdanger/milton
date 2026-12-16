@@ -142,7 +142,10 @@ statement timeout (its pool sets the same 30 s).
   version and queued, its schedule kept (200 with its status). A stage running or
   already due answers 200 with its status and changes nothing. A `quota_paused` one
   has its quota checked again, as a repeated finalize would. Other statuses answer 409
-  `not_retryable`; audio no longer stored, 409 `audio_gone`. At most 3 retries of a
+  `not_retryable`; audio no longer stored, or past the time it is kept for a Retry
+  (failed under `delete_after_stt` 7 days ago, failed under `30d` 30 days past
+  finalize, paused 60 days past finalize; the reaper may be deleting it), 409
+  `audio_gone`. At most 3 retries of a
   recording start or bring forward a try (429 `retry_limit`): each may run a whole
   transcription again, up to 7 tries a stage.
 - `POST /v1/recordings/{id}/cancel` (before transcription) and `DELETE
@@ -322,7 +325,10 @@ flight (about 96 MB each), about 1.4 GB at the peak by arithmetic, not measured.
     mode: `delete_after_stt` ones readable (a transcribe could not clear them) or
     `failed` 7 days ago (`FAILED_AUDIO_DAYS`, the person's window to Retry, which needs
     the audio; a failed row's `updated_at` is when it failed), then readable or `failed`
-    `30d` ones 30 days after `finalized_at`;
+    `30d` ones 30 days after `finalized_at`. Retry refuses a failed one past that time
+    (`audio_gone`), and the audio is forgotten (`audio_tracks` cleared) only in the same
+    statement that checks the recording is still in a status the caller expects, so a
+    recording admitted again is never left transcribing with its audio forgotten;
   - deletes the audio of up to 50 recordings paused over quota 60 days after
     `finalized_at` (`PAUSED_AUDIO_DAYS`: past the next monthly period with margin), then
     ends each `failed` with `quota_expired`, which a sync shows; meanwhile finalize and

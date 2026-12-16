@@ -560,12 +560,14 @@ export function voiceStore(db: StoreDatabase, userId: string) {
     if (!row || row.deleted_at) throw notFound();
     return row;
   };
-  /** Refuses a recording paused past PAUSED_AUDIO_DAYS: the reaper is
-   * deleting its audio, so nothing may queue it meanwhile. */
+  /** Refuses a failed or paused recording past its retention time
+   * (PAST_RETENTION): the reaper may be deleting its audio, so nothing may
+   * queue it meanwhile. Each clock only moves forward (nothing changes a
+   * failed row, and finalized_at is set once), so once the reaper may take
+   * a recording, no Retry or finalize can admit it. */
   const refuseExpired = async (tx: StoreSession, row: RecordingRow) => {
-    if (row.status !== "quota_paused") return;
     const expired = await tx.query(
-      sql`SELECT 1 FROM voice_recordings WHERE user_id=${userId} AND id=${row.id} AND finalized_at<now()-make_interval(days=>${PAUSED_AUDIO_DAYS})`,
+      sql`SELECT 1 FROM voice_recordings r WHERE r.user_id=${userId} AND r.id=${row.id} AND ${PAST_RETENTION}`,
     );
     if (expired.length) throw audioGone();
   };
@@ -1430,13 +1432,24 @@ export function voiceWorkerStore(db: StoreDatabase) {
     },
 
     /** Forgets a live recording's audio once every object under its
-     * prefixes was confirmed deleted. */
-    async clearAudio(userId: string, recordingId: string) {
-      await db.transaction(async (tx) => {
-        if (!(await lockIfLive(tx, userId))) return;
-        await tx.query(
-          sql`UPDATE voice_recordings SET audio_tracks=NULL,storage_cleared_at=now(),updated_at=now() WHERE user_id=${userId} AND id=${recordingId} AND deleted_at IS NULL`,
+     * prefixes was confirmed deleted, only while it is in one of the
+     * statuses its caller expects, checked in the same statement: a
+     * recording admitted again meanwhile is never left transcribing with
+     * its audio forgotten. True when it was forgotten. */
+    async clearAudio(
+      userId: string,
+      recordingId: string,
+      expected: readonly RecordingStatus[],
+    ) {
+      return db.transaction(async (tx) => {
+        if (!(await lockIfLive(tx, userId))) return false;
+        const rows = await tx.query(
+          sql`UPDATE voice_recordings SET audio_tracks=NULL,storage_cleared_at=now(),updated_at=now() WHERE user_id=${userId} AND id=${recordingId} AND deleted_at IS NULL AND status IN (${sql.join(
+            expected.map((status) => sql`${status}`),
+            sql`,`,
+          )}) RETURNING 1`,
         );
+        return rows.length > 0;
       });
     },
 
@@ -1751,6 +1764,16 @@ export function voiceWorkerStore(db: StoreDatabase) {
     },
   };
 }
+
+/** A failed or paused recording, aliased r, past the time its audio is
+ * kept for a Retry: failed under delete_after_stt FAILED_AUDIO_DAYS ago,
+ * failed under 30d 30 days past finalize, or paused PAUSED_AUDIO_DAYS past
+ * finalize. The reaper deletes such audio (retentionDue, pausedExpired), so
+ * Retry and finalize refuse it (refuseExpired). */
+const PAST_RETENTION = sql`r.deleted_at IS NULL AND (
+  (r.status='failed' AND r.audio_retention='delete_after_stt' AND r.updated_at<now()-make_interval(days=>${FAILED_AUDIO_DAYS}))
+  OR (r.status='failed' AND r.audio_retention='30d' AND r.finalized_at<now()-interval '30 days')
+  OR (r.status='quota_paused' AND r.finalized_at<now()-make_interval(days=>${PAUSED_AUDIO_DAYS})))`;
 
 /** A stage the reaper takes up, for the recording aliased r: live, in a
  * stage, due over REAP_MARGIN_SECONDS ago, and with no live lease (none, or

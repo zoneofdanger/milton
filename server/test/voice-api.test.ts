@@ -443,6 +443,43 @@ test("over its allowance a recording waits in quota_paused with its audio kept",
   }
 });
 
+test("the fair-use cap allows twice the allowance with headroom, and stops any try at three times; the person's Retry waits the same way", async () => {
+  const f = await voiceFixture();
+  try {
+    const { userId, token } = await f.account("voice-fair-use");
+    const period = (await f.call(token, "GET", "/v1/settings")).body.quota
+      .period_key as string;
+    const spent = (seconds: number) =>
+      f.local.db.query(
+        sql`INSERT INTO voice_usage_periods(user_id,period_key,gemini_seconds) VALUES(${userId},${period},${seconds})
+          ON CONFLICT (user_id,period_key) DO UPDATE SET gemini_seconds=EXCLUDED.gemini_seconds`,
+      );
+    // A period of dual-track calls costs twice its recorded seconds: no cap.
+    await spent(2 * 18_000);
+    const { id } = await f.upload(token, { mic });
+    expect(
+      (await f.call(token, "POST", `/v1/recordings/${id}/finalize`)).body
+        .status,
+    ).toBe("transcribing");
+    // At three times, the queued try starts nothing and the call waits.
+    await spent(3 * 18_000);
+    expect((await f.runTask(0)).body).toEqual({ status: "quota_paused" });
+    expect(f.provider.calls).toEqual([]);
+    expect(
+      await f.local.db.query(
+        sql`SELECT r.status,v.reserved_seconds,v.settled_at IS NOT NULL AS settled FROM voice_recordings r JOIN voice_usage_reservations v ON v.recording_id=r.id WHERE r.id=${id}`,
+      ),
+    ).toEqual([{ status: "quota_paused", reserved_seconds: 0, settled: true }]);
+    const retry = () => f.call(token, "POST", `/v1/recordings/${id}/retry`);
+    expect((await retry()).body).toEqual({ status: "quota_paused" });
+    await spent(0);
+    expect((await retry()).body).toEqual({ status: "transcribing" });
+    expect((await f.runTask(1)).body).toEqual({ status: "transcript_ready" });
+  } finally {
+    await f.local.dispose();
+  }
+});
+
 test("the person's Retry starts a failed recording again or rechecks a paused one; re-summaries are counted apart from automatic tries", async () => {
   const f = await voiceFixture();
   try {

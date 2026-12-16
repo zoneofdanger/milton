@@ -316,6 +316,22 @@ export async function readQuota(
   };
 }
 
+/** Whether no transcription may start now: the account has no allowance, or
+ * the period's provider audio (retries and deleted recordings included) has
+ * reached the fair-use cap. Asked at finalize, at the person's Retry and
+ * before every transcription try, so retries never run past it. */
+async function atFairUseCap(tx: StoreSession, userId: string, quota: Quota) {
+  if (!quota.period_key) return true;
+  const spent = Number(
+    (
+      await tx.query<{ s: number | string }>(
+        sql`SELECT coalesce((SELECT gemini_seconds FROM voice_usage_periods WHERE user_id=${userId} AND period_key=${quota.period_key}),0) AS s`,
+      )
+    )[0]?.s ?? 0,
+  );
+  return spent >= fairUseGeminiSeconds(quota.allowed_seconds);
+}
+
 /** Rebuilds a recording's search chunks from its speakers' current names,
  * its segments and its current summary, in the caller's transaction. */
 export async function rebuildChunks(
@@ -513,21 +529,9 @@ export function voiceStore(db: StoreDatabase, userId: string) {
     const retried = row.status === "failed";
     const durationMs = Math.max(...audio.map((t) => t.duration_ms));
     const seconds = Math.ceil(durationMs / 1000);
-    // Provider audio this period, retries and deleted recordings
-    // included: at the fair-use cap new work waits like over quota.
-    const gemini = quota.period_key
-      ? Number(
-          (
-            await tx.query<{ s: number | string }>(
-              sql`SELECT coalesce((SELECT gemini_seconds FROM voice_usage_periods WHERE user_id=${userId} AND period_key=${quota.period_key}),0) AS s`,
-            )
-          )[0]?.s ?? 0,
-        )
-      : 0;
     if (
-      !quota.period_key ||
       quota.remaining_seconds < seconds ||
-      gemini >= fairUseGeminiSeconds(quota.allowed_seconds)
+      (await atFairUseCap(tx, userId, quota))
     ) {
       await touch(
         tx,
@@ -1160,8 +1164,8 @@ export function voiceWorkerStore(db: StoreDatabase) {
       task: { user_id: string; recording_id: string; stage_version: number },
     ): Promise<{ lease: Lease } | { skip: string; failed?: string }> {
       return db.transaction(async (tx) => {
-        if (!(await lockIfLive(tx, task.user_id)))
-          return { skip: "account_unavailable" };
+        const locked = await lockIfLive(tx, task.user_id);
+        if (!locked) return { skip: "account_unavailable" };
         const row = (
           await tx.query(
             sql`SELECT ${RECORDING_COLUMNS},(lease_expires_at IS NULL OR lease_expires_at<now()) AS free FROM voice_recordings WHERE user_id=${task.user_id} AND id=${task.recording_id} FOR UPDATE`,
@@ -1181,6 +1185,29 @@ export function voiceWorkerStore(db: StoreDatabase) {
         if (recording.retry_at !== null) return { skip: "waiting" };
         let attempts: number;
         if (stage === "transcribe") {
+          // At the fair-use cap (or with no allowance left) no try starts:
+          // the recording waits in quota_paused, its audio kept, as finalize
+          // and the person's Retry decide, and they admit it again. Its
+          // reservation goes back (admitting reserves anew) and its paused
+          // time starts now.
+          const quota = await readQuota(
+            tx,
+            task.user_id,
+            locked.testAccount,
+            locked.account.voice_test_enabled,
+          );
+          if (await atFairUseCap(tx, task.user_id, quota)) {
+            await tx.query(
+              sql`UPDATE voice_usage_reservations SET reserved_seconds=0,settled_at=now() WHERE recording_id=${task.recording_id} AND user_id=${task.user_id} AND settled_at IS NULL`,
+            );
+            await touch(
+              tx,
+              task.user_id,
+              task.recording_id,
+              sql`status='quota_paused',lease_id=NULL,lease_expires_at=NULL,enqueued_at=NULL,retry_at=NULL,retry_round=0,transcribe_attempts=0,error_code=NULL,finalized_at=now()`,
+            );
+            return { skip: "quota_paused" };
+          }
           // voice_stt_jobs.attempts keeps the lifetime count; the round's
           // tries are the recording's.
           await tx.query(

@@ -84,14 +84,17 @@ export const GEMINI_CHUNK_MAX_MS = 25 * 60 * 1000;
 /** Gemini audio input tokens per second (measured: 60 s of audio billed 1,500
  * AUDIO tokens), used to settle reservations on what the provider counted. */
 export const GEMINI_AUDIO_TOKENS_PER_SECOND = 25;
-/** Gemini transcribes each track: a dual-track period can use twice its
- * recorded seconds of provider audio. */
-export const FAIR_USE_GEMINI_SECONDS_PER_PERIOD = 2 * PAID_VOICE_SECONDS;
 /** The provider audio seconds a period may use beside its recorded allowance
- * (36,000 paid, 7,200 trial, 0 otherwise): at that cap new recordings wait in
- * quota_paused, so retries and re-runs never spend Gemini without bound. */
+ * (54,000 paid, 10,800 trial, 0 otherwise). Three times, not two: Gemini
+ * transcribes each track, so a period of dual-track calls legitimately costs
+ * twice its recorded seconds (a little more with the 30 s window overlaps),
+ * and a cap at exactly that would pause a heavy user on their first retry.
+ * The third share is headroom for retries and the person's Retry. At the cap
+ * a recording waits in quota_paused, its audio kept, and no transcription try
+ * starts (checked before every try, not only at finalize), so retries never
+ * spend Gemini without bound. */
 export function fairUseGeminiSeconds(allowanceSeconds: number): number {
-  return 2 * allowanceSeconds;
+  return 3 * allowanceSeconds;
 }
 /** Summary output cap (gemini-4-hydrogen maxOutputTokens). */
 export const SUMMARY_MAX_OUTPUT_TOKENS = 8_192;

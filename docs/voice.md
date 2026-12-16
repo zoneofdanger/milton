@@ -111,8 +111,8 @@ above its login's 30 s statement timeout (its pool sets the same 30 s).
   `staging/` to `audio/` are pinned to the generation it checked, so a later upload
   through a leftover session is never what is kept. Then it reserves the longest
   track's seconds, sets `finalized_at` and queues transcription; over the allowance, or
-  once the period's Gemini seconds reach the fair-use cap, the audio waits in
-  `quota_paused`. If the finalize fails because the account or recording is gone or
+  once the period's Gemini seconds reach the fair-use cap ([quota](#quota)), the audio
+  waits in `quota_paused`. If the finalize fails because the account or recording is gone or
   deleted, the copies are deleted; on a transient failure while still live, the copies
   stay so a concurrent finalize retry cannot lose its audio, and stale uploads and
   orphans are reaped. A repeat answers the status it has.
@@ -291,8 +291,14 @@ transcription settles them on what the provider counted, and deleting an unsettl
 recording returns them. Over the allowance a recording waits in `quota_paused` with
 its audio kept for up to 60 days, until the person's Retry or a repeated finalize
 finds room; then the reaper deletes the audio and fails it (`quota_expired`). Gemini
-seconds count per provider call; at twice the period's allowance
-(`fairUseGeminiSeconds`) new recordings wait in `quota_paused` too, so retries never
+seconds count per provider call (a window re-used from an earlier try counts none). At
+three times the period's allowance (`fairUseGeminiSeconds`; a period of dual-track
+calls legitimately costs twice, so the third share is headroom for retries), or with no
+allowance at all, no transcription starts: finalize and the person's Retry leave the
+recording in `quota_paused`, and every transcription try checks again before it
+spends, so a queued try, a Cloud Tasks retry or a slow round that finds the cap reached
+moves the recording to `quota_paused` too (its reserved seconds back, its 60 days from
+then), for the person's Retry or a repeated finalize to admit again. Retries never
 spend without bound.
 
 ## Deletion
@@ -381,8 +387,9 @@ and a stand-in for Cloud KMS, so they make no network or paid call.
     statuses get none (`voiceAllowance`).
   - Fair use: recordings of at most 4 hours; transcription windows of at most
     25 minutes (the model diarizes at most 30); tracks of at most about 484 MB; Gemini
-    audio up to twice a period's quota (`fairUseGeminiSeconds`), since a dual-track
-    recording is transcribed twice; summaries of at most 8,192 output tokens, tried
+    audio up to three times a period's quota (`fairUseGeminiSeconds`): a dual-track
+    recording is transcribed twice, and the third share is headroom for retries;
+    summaries of at most 8,192 output tokens, tried
     3 times before `summary_failed`.
 - `flac`: checks an upload is FLAC as the Mac app records it (16 kHz, mono, 16-bit,
   at least one sample, a frame after the metadata) and reads its exact duration from

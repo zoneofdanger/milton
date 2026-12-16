@@ -192,14 +192,19 @@ signed for distribution yet; the voice API it calls has been live since 2026-12-
 
 ## Sign-in
 
-- OAuth 2.0 with PKCE (S256) against `auth.meetmilton.com`: discovery, dynamic
-  registration as a native public client, the authorize page in the browser with
-  `resource=https://mcp.meetmilton.com/mcp` and scopes `openid milton:read milton:write`,
-  and a listener on `http://127.0.0.1:<port>/callback` that answers a callback with
-  another `state` 400 and keeps waiting. Discovery must name the issuer
+- The app has its own credential, for the voice resource, never the MCP credential AIs
+  hold. OAuth 2.0 with PKCE (S256) against `auth.meetmilton.com`: discovery, dynamic
+  registration as a native public client whose body names `"resources":
+  ["https://voice.meetmilton.com"]` (the auth service links a client to the voice resource
+  only when its registration asks), the authorize page in the browser with
+  `resource=https://voice.meetmilton.com` (no trailing slash) and scopes
+  `offline_access milton:voice`, and a listener on `http://127.0.0.1:<port>/callback` that
+  answers a callback with another `state` 400 and keeps waiting. The code exchange and
+  every refresh send the same resource. Discovery must name the issuer
   `https://auth.meetmilton.com/api/auth`, and every endpoint must be HTTPS on its origin.
-  The registered client id is kept per issuer and reused, so signing in again registers
-  no new client; it is forgotten when a sign-in with it fails. Or a pasted connection key
+  The registered client id is kept per issuer and resource and reused, so signing in again
+  registers no new client, and a client an earlier build registered for the MCP resource
+  is never reused; it is forgotten when a sign-in with it fails. Or a pasted connection key
   in Milton's exact format (`mk_`, a 22-character id, `_`, a 43-character secret), which
   must be Read and write.
 - One browser sign-in runs at a time: starting another, pasting a key or signing out

@@ -409,7 +409,7 @@ final class UploadTests: TempDirTestCase {
         switcher.auth = auth
         try await auth.signIn(tokens: OAuthTokens(
             accessToken: jwt("user-a"), refreshToken: "rt-1",
-            expiresAt: Date().addingTimeInterval(-10), scope: "openid milton:read milton:write",
+            expiresAt: Date().addingTimeInterval(-10), scope: "offline_access milton:voice",
             clientID: "client-1", tokenEndpoint: "https://auth.test/api/auth/oauth2/token"))
         let accountA = "account-a"
         try await auth.bindAccount(accountA, generation: await auth.authGeneration)

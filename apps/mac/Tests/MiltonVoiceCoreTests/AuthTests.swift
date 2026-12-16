@@ -8,14 +8,19 @@ final class FakeAuthServer: HTTPTransport, @unchecked Sendable {
     private(set) var tokenCalls = 0
     private(set) var registrations = 0
     private(set) var forms: [[String: String]] = []
+    private(set) var registrationBodies: [[String: Any]] = []
     private var generation = 1
     private var spent: Set<String> = []
     var delayNanos: UInt64 = 50_000_000
 
-    static let config = OAuthConfig(metadataURL: URL(string: "https://auth.test/.well-known/oauth-authorization-server/api/auth")!,
-                                    issuer: "https://auth.test/api/auth",
-                                    resource: "https://mcp.meetmilton.com/mcp", scopes: "openid milton:read milton:write",
-                                    clientName: "Milton Voice for Mac")
+    /// The app's own configuration (`OAuthConfig.milton`: the voice resource and scopes), on
+    /// this fake's address.
+    static let config: OAuthConfig = {
+        var c = OAuthConfig.milton
+        c.metadataURL = URL(string: "https://auth.test/.well-known/oauth-authorization-server/api/auth")!
+        c.issuer = "https://auth.test/api/auth"
+        return c
+    }()
     var metadata: [String: Any] = ["issuer": "https://auth.test/api/auth",
                                    "authorization_endpoint": "https://auth.test/api/auth/oauth2/authorize",
                                    "token_endpoint": "https://auth.test/api/auth/oauth2/token",
@@ -27,7 +32,8 @@ final class FakeAuthServer: HTTPTransport, @unchecked Sendable {
         case "/.well-known/oauth-authorization-server/api/auth":
             return (json(lock.withLock { metadata }), http(url, 200))
         case "/api/auth/oauth2/register":
-            lock.withLock { registrations += 1 }
+            let body = (try? JSONSerialization.jsonObject(with: request.httpBody ?? Data())) as? [String: Any] ?? [:]
+            lock.withLock { registrations += 1; registrationBodies.append(body) }
             return (json(["client_id": "client-fictional-1"]), http(url, 201))
         case "/api/auth/oauth2/token":
             // Let concurrent callers pile up; like a real server, it answers even if the
@@ -54,7 +60,7 @@ final class FakeAuthServer: HTTPTransport, @unchecked Sendable {
             } else if form["code"] != "code-fictional" { return (json(["error": "invalid_grant"]), http(url, 400)) }
             generation += 1
             return (json(["access_token": "at-\(generation)", "refresh_token": "rt-\(generation)", "expires_in": 3600,
-                          "token_type": "Bearer", "scope": "openid milton:read milton:write"]), http(url, 200))
+                          "token_type": "Bearer", "scope": "offline_access milton:voice"]), http(url, 200))
     }
 }
 
@@ -68,7 +74,7 @@ final class AuthTests: XCTestCase {
         try k.read(account: AuthStore.account).map { try JSONDecoder().decode(AuthStore.Stored.self, from: $0).credential }
     }
 
-    func testPKCEMatchesRFC7636AndAuthorizeURLAsksForTheMCPResource() throws {
+    func testPKCEMatchesRFC7636AndAuthorizeURLAsksForTheVoiceResource() throws {
         XCTAssertEqual(PKCE.challenge(for: "dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjXk"), "E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM")
         let p = PKCE.generate()
         XCTAssertEqual(p.verifier.count, 43)
@@ -76,8 +82,8 @@ final class AuthTests: XCTestCase {
         let meta = OAuthMetadata(issuer: nil, authorizationEndpoint: "https://auth.meetmilton.com/api/auth/oauth2/authorize", tokenEndpoint: "t", registrationEndpoint: nil)
         let url = try XCTUnwrap(OAuthClient(transport: FakeAuthServer()).authorizeURL(metadata: meta, clientID: "c", redirectURI: "http://127.0.0.1:5555/callback", pkce: p))
         let q = Dictionary(uniqueKeysWithValues: URLComponents(url: url, resolvingAgainstBaseURL: false)!.queryItems!.map { ($0.name, $0.value!) })
-        XCTAssertEqual(q["resource"], "https://mcp.meetmilton.com/mcp")
-        XCTAssertEqual(q["scope"], "openid milton:read milton:write")
+        XCTAssertEqual(q["resource"], "https://voice.meetmilton.com", "the voice origin, byte for byte")
+        XCTAssertEqual(q["scope"], "offline_access milton:voice")
         XCTAssertEqual(q["code_challenge_method"], "S256")
         XCTAssertEqual(q["redirect_uri"], "http://127.0.0.1:5555/callback")
         XCTAssertEqual(OAuthConfig.milton.metadataURL.host, "auth.meetmilton.com")
@@ -97,7 +103,7 @@ final class AuthTests: XCTestCase {
         XCTAssertEqual(Set(bearers), ["at-2"])
         XCTAssertEqual(server.tokenCalls, 1)
         XCTAssertEqual(server.forms.first?["grant_type"], "refresh_token")
-        XCTAssertEqual(server.forms.first?["resource"], "https://mcp.meetmilton.com/mcp")
+        XCTAssertEqual(server.forms.first?["resource"], "https://voice.meetmilton.com")
         guard case .oauth(let t) = try stored(keychain) else { return XCTFail("no oauth credential saved") }
         XCTAssertEqual(t.refreshToken, "rt-2")
         let refreshes = await store.refreshCount
@@ -175,16 +181,22 @@ final class AuthTests: XCTestCase {
     }
 
     /// The whole browser flow against the fake auth service, with the real loopback listener
-    /// on 127.0.0.1 receiving the redirect. A stray callback with another state is refused
-    /// and the sign-in still finishes; a second sign-in reuses the registered client.
+    /// on 127.0.0.1 receiving the redirect. Registration, the authorize page and the code
+    /// exchange all name the voice resource and `offline_access milton:voice`; a client kept
+    /// from a registration for the MCP resource is not reused. A stray callback with another
+    /// state is refused and the sign-in still finishes; a second sign-in reuses the client.
     func testBrowserSignInThroughLoopbackRedirect() async throws {
         let server = FakeAuthServer()
         let keychain = InMemoryKeychainStore()
+        let voice = "https://voice.meetmilton.com", scopes = "offline_access milton:voice"
+        try keychain.write(Data("client-for-mcp".utf8),
+                           account: AuthStore.clientAccount(issuer: FakeAuthServer.config.issuer, resource: "https://mcp.meetmilton.com/mcp"))
         let store = AuthStore(keychain: keychain, oauth: OAuthClient(config: FakeAuthServer.config, transport: server))
-        final class Statuses: @unchecked Sendable { var codes: [Int] = [] }
+        final class Statuses: @unchecked Sendable { var codes: [Int] = []; var authorize: [String: String] = [:] }
         let statuses = Statuses()
         let open: @Sendable (URL) -> Void = { url in
             let q = Dictionary(uniqueKeysWithValues: URLComponents(url: url, resolvingAgainstBaseURL: false)!.queryItems!.map { ($0.name, $0.value!) })
+            statuses.authorize = q
             var redirect = URLComponents(string: q["redirect_uri"]!)!
             redirect.queryItems = [URLQueryItem(name: "code", value: "code-stray"), URLQueryItem(name: "state", value: "not-the-state")]
             let stray = redirect.url!
@@ -200,10 +212,17 @@ final class AuthTests: XCTestCase {
         guard case .oauth(let t) = try stored(keychain) else { return XCTFail("not signed in") }
         XCTAssertEqual(statuses.codes, [400], "the stray callback was refused, not taken")
         XCTAssertEqual(t.accessToken, "at-2")
-        XCTAssertEqual(t.clientID, "client-fictional-1")
+        XCTAssertEqual(t.clientID, "client-fictional-1", "the client registered for the MCP resource is not reused")
+        let registration = try XCTUnwrap(server.registrationBodies.first)
+        XCTAssertEqual(registration["resources"] as? [String], [voice])
+        XCTAssertEqual(registration["scope"] as? String, scopes)
+        XCTAssertEqual((registration["redirect_uris"] as? [String])?.first?.hasPrefix("http://127.0.0.1:"), true)
+        XCTAssertEqual(statuses.authorize["resource"], voice)
+        XCTAssertEqual(statuses.authorize["scope"], scopes)
         let exchange = try XCTUnwrap(server.forms.first)
         XCTAssertEqual(exchange["grant_type"], "authorization_code")
         XCTAssertEqual(exchange["code"], "code-fictional")
+        XCTAssertEqual(exchange["resource"], voice)
         XCTAssertTrue(exchange["redirect_uri"]?.hasPrefix("http://127.0.0.1:") == true)
         XCTAssertEqual(exchange["code_verifier"]?.count, 43)
         try await store.signInWithBrowser(open: open)
@@ -380,7 +399,7 @@ final class AuthTests: XCTestCase {
         let jwt = fakeJWT(["iss": "https://auth.test/api/auth", "sub": "user-fictional-exp"])
         let spent = OAuthTokens(accessToken: jwt, refreshToken: "rt-spent",
                                 expiresAt: Date().addingTimeInterval(-10),
-                                scope: "openid milton:read milton:write", clientID: "client-fictional-1",
+                                scope: "offline_access milton:voice", clientID: "client-fictional-1",
                                 tokenEndpoint: "https://auth.test/api/auth/oauth2/token")
         let server = FakeAuthServer()
         // Spend rt-1 once so FakeAuthServer has a non-matching/spent token and returns invalid_grant for rt-spent.
@@ -398,7 +417,7 @@ final class AuthTests: XCTestCase {
 
         let live = OAuthTokens(accessToken: jwt, refreshToken: "rt-spent",
                                expiresAt: Date().addingTimeInterval(3600),
-                               scope: "openid milton:read milton:write", clientID: "client-fictional-1",
+                               scope: "offline_access milton:voice", clientID: "client-fictional-1",
                                tokenEndpoint: "https://auth.test/api/auth/oauth2/token")
         let kc2 = InMemoryKeychainStore()
         let s2 = AuthStore(keychain: kc2, oauth: OAuthClient(config: FakeAuthServer.config, transport: server))

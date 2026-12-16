@@ -169,13 +169,15 @@ public struct OAuthConfig: Sendable {
         self.clientName = clientName; self.allowLoopback = allowLoopback
     }
 
-    /// Milton's auth service (issuer `https://auth.meetmilton.com/api/auth`), the MCP resource
-    /// and the scopes the voice API needs to read and write.
+    /// Milton's auth service (issuer `https://auth.meetmilton.com/api/auth`) and the voice
+    /// resource: the voice origin exactly as the auth service and the voice API name it (no
+    /// trailing slash), with its one scope `milton:voice` and `offline_access` for a refresh
+    /// token. The MCP resource's credentials, which AIs hold, are never asked for.
     public static let milton = OAuthConfig(
         metadataURL: URL(string: "https://auth.meetmilton.com/.well-known/oauth-authorization-server/api/auth")!,
         issuer: "https://auth.meetmilton.com/api/auth",
-        resource: "https://mcp.meetmilton.com/mcp",
-        scopes: "openid milton:read milton:write",
+        resource: "https://voice.meetmilton.com",
+        scopes: "offline_access milton:voice",
         clientName: "Milton Voice for Mac")
 }
 
@@ -251,6 +253,8 @@ public struct OAuthClient: Sendable {
         }
     }
 
+    /// Registers a native public client for the voice resource: the auth service links a new
+    /// client to the voice resource only when its registration names it in `resources`.
     public func register(redirectURI: String, metadata: OAuthMetadata) async throws -> String {
         guard let endpoint = metadata.registrationEndpoint.flatMap(URL.init(string:)) else { throw VoiceError.auth("no registration endpoint") }
         var req = URLRequest(url: endpoint)
@@ -259,7 +263,7 @@ public struct OAuthClient: Sendable {
         let body: [String: Any] = [
             "client_name": config.clientName, "redirect_uris": [redirectURI], "application_type": "native",
             "grant_types": ["authorization_code", "refresh_token"], "response_types": ["code"],
-            "token_endpoint_auth_method": "none", "scope": config.scopes,
+            "token_endpoint_auth_method": "none", "scope": config.scopes, "resources": [config.resource],
         ]
         req.httpBody = try JSONSerialization.data(withJSONObject: body, options: [.sortedKeys])
         let (data, resp) = try await transport.send(req)
@@ -698,17 +702,22 @@ public actor AuthStore: AuthProviding {
 
     // MARK: Browser sign-in
 
-    /// The dynamically registered client for an issuer is kept (it is public, not a secret)
-    /// and reused, so signing in again does not register another client. The auth service
-    /// matches a loopback redirect ignoring its port (RFC 8252 §7.3).
-    static func clientAccount(_ issuer: String) -> String { "oauth-client:" + issuer }
+    /// The dynamically registered client for an issuer and resource is kept (it is public, not
+    /// a secret) and reused, so signing in again does not register another client. Keyed by
+    /// the resource too, because a client registered for another resource (the MCP resource,
+    /// as an earlier build did) is not linked to the voice resource and must never be reused.
+    /// A space separates the two: neither URL can contain one. The auth service matches a
+    /// loopback redirect ignoring its port (RFC 8252 §7.3).
+    static func clientAccount(issuer: String, resource: String) -> String { "oauth-client:\(issuer) \(resource)" }
+
+    private var clientAccount: String { Self.clientAccount(issuer: oauth.config.issuer, resource: oauth.config.resource) }
 
     private func cachedClientID() -> String? {
-        (try? keychain.read(account: Self.clientAccount(oauth.config.issuer))).flatMap { $0 }.map { String(decoding: $0, as: UTF8.self) }
+        (try? keychain.read(account: clientAccount)).flatMap { $0 }.map { String(decoding: $0, as: UTF8.self) }
     }
 
     /// The whole browser sign-in: loopback listener, discovery, dynamic registration (once per
-    /// issuer), the authorize page in the browser (`open`), the code exchange, then the
+    /// issuer and resource), the authorize page in the browser (`open`), the code exchange, then the
     /// Keychain. A newer browser sign-in cancels this one's listener; and if any sign-in,
     /// sign-out or newer browser sign-in happened while this one waited, its tokens are not
     /// kept (it throws `CancellationError`), so an old authorization never replaces a newer
@@ -730,7 +739,7 @@ public actor AuthStore: AuthProviding {
             let clientID: String
             if let cached { clientID = cached } else {
                 clientID = try await oauth.register(redirectURI: server.redirectURI, metadata: metadata)
-                try? keychain.write(Data(clientID.utf8), account: Self.clientAccount(oauth.config.issuer))
+                try? keychain.write(Data(clientID.utf8), account: clientAccount)
             }
             guard let url = oauth.authorizeURL(metadata: metadata, clientID: clientID, redirectURI: server.redirectURI, pkce: pkce) else {
                 throw VoiceError.auth("bad authorization endpoint")
@@ -751,7 +760,7 @@ public actor AuthStore: AuthProviding {
             server.cancel()
             // A kept client the service no longer knows would fail every sign-in: forget it,
             // so the next attempt registers afresh.
-            if cached != nil { try? keychain.delete(account: Self.clientAccount(oauth.config.issuer)) }
+            if cached != nil { try? keychain.delete(account: clientAccount) }
             throw error
         }
     }

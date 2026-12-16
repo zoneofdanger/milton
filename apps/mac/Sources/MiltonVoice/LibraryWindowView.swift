@@ -200,7 +200,7 @@ struct RecordingDetailView: View {
     @ViewBuilder private func transcript(_ d: RecordingDetail) -> some View {
         let names = Dictionary(uniqueKeysWithValues: d.speakers.map { ($0.id, $0.role == "self" ? "You" : $0.name) })
         LazyVStack(alignment: .leading, spacing: 4) {
-            ForEach(d.segments.filter { !$0.bleedSuppressed }, id: \.seq) { seg in
+            ForEach(d.segments, id: \.seq) { seg in
                 (Text("[\(clock(Double(seg.startMs) / 1000))] ").font(Theme.mono(11)).foregroundColor(Theme.muted)
                     + Text("\(seg.speakerId.flatMap { names[$0] } ?? "Speaker"): ").bold()
                     + Text(seg.text))

@@ -76,7 +76,7 @@ final class VoiceAPIClientTests: XCTestCase {
             "speakers": [["id": speaker, "name": "Speaker 2", "display_name": NSNull(), "raw_label": "speaker_2", "role": "remote",
                           "suggested_name": "Dana Whitfield", "suggestion_evidence": "Thanks, Dana."]],
             "summary": ["version": 1, "tldr": "Renewal moves to March.", "markdown": "- Renewal moves to March."],
-            "segments": [["seq": 0, "speaker_id": speaker, "start_ms": 0, "end_ms": 2_500, "text": "Thanks, Dana.", "bleed_suppressed": false]],
+            "segments": [["seq": 0, "speaker_id": speaker, "start_ms": 0, "end_ms": 2_500, "text": "Thanks, Dana."]],
         ]))])
         let d = try await client(t).recording(id)
         XCTAssertEqual(d.speakers[0].suggestedName, "Dana Whitfield")

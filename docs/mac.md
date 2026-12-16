@@ -55,7 +55,7 @@ signed for distribution yet; the voice API it calls has been live since 2026-12-
   time with Show more for older ones; search by title and the status filter query the
   journal, so they cover all of them. It shows one recording:
   TL;DR, summary, speakers with rename and Accept for a suggested name (with the quoted
-  evidence), the verbatim `[HH:MM:SS]` transcript without mic bleed, Copy Markdown, Reveal
+  evidence), the verbatim `[HH:MM:SS]` transcript as Milton sends it, Copy Markdown, Reveal
   in Finder, Re-summarize, Retry and Delete (confirmed). Retry acts on the audio this Mac
   still holds when it holds it; otherwise, for a recording Milton reports as `failed` or
   `quota_paused`, it calls `POST /v1/recordings/:id/retry` and says what came of it:

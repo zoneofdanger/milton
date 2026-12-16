@@ -100,7 +100,6 @@ public struct Segment: Decodable, Sendable, Equatable {
     public var startMs: Int64
     public var endMs: Int64
     public var text: String
-    public var bleedSuppressed: Bool
 }
 
 public struct RecordingDetail: Decodable, Sendable, Equatable {

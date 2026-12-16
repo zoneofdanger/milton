@@ -345,10 +345,9 @@ test("a recording goes from upload to a summarized transcript, syncs, renames, a
     const detail = await f.call(token, "GET", `/v1/recordings/${id}`);
     expect(detail.body.segments.length).toBeGreaterThan(0);
     expect(
-      detail.body.segments.filter(
-        (s: any) => s.bleed_suppressed || s.text === "Fictional echo",
-      ),
+      detail.body.segments.filter((s: any) => s.text === "Fictional echo"),
     ).toEqual([]);
+    expect(detail.body.segments[0]).not.toHaveProperty("bleed_suppressed");
     const remote = detail.body.speakers.find((s: any) => s.role === "remote");
     expect(remote).toMatchObject({
       suggested_name: "Dana Ortiz",

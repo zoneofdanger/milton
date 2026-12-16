@@ -177,8 +177,8 @@ statement timeout (its pool sets the same 30 s).
   transcripts (`mcp_transcripts_enabled`) does not touch the API: AIs reach transcripts
   only through MCP's tools, which enforce it, and the Mac app keeps syncing.
 - `GET /v1/recordings/{id}` gives the speakers, current summary and segments, leaving
-  out mic echoes of the system track (`bleed_suppressed`, which the Mac app hides; the
-  field stays, always false). The 4-hour cap bounds the rest.
+  out mic echoes of the system track (stored with `bleed_suppressed`, which the summary
+  reads; the response has no such field). The 4-hour cap bounds the rest.
   `PATCH /v1/recordings/{id}/speakers/{speaker}` names a speaker and rebuilds the
   recording's search chunks in the same transaction. `POST …/resummarize` queues a new
   summary (202) of a `ready` or `summary_failed` recording, at most 3 requests a

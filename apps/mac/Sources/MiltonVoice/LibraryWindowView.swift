@@ -2,31 +2,39 @@ import AppKit
 import MiltonVoiceCore
 import SwiftUI
 
-/// The library: recordings on the left (search and a status filter), one recording on the
-/// right with its TL;DR, summary, speakers and verbatim transcript.
+/// The library: recordings on the left (search and a status filter, queried from the journal
+/// a page at a time), one recording on the right with its TL;DR, summary, speakers and
+/// verbatim transcript.
 struct LibraryWindowView: View {
     @Bindable var model: AppModel
     @State private var selection: String?
     @State private var search = ""
     @State private var filter = Filter.all
+    @State private var limit = Self.pageSize
+    @State private var rows: [RecoveryJournal.LibraryRow] = []
+    @State private var total = 0
+
+    /// Rows loaded at a time: a list this long draws at once, and Show more loads the next
+    /// page, so a long history never hides recordings past a fixed cap.
+    static let pageSize = 200
 
     enum Filter: String, CaseIterable, Identifiable {
         case all = "All", ready = "Ready", processing = "Processing", paused = "Paused"
         var id: String { rawValue }
-        func matches(_ status: String?) -> Bool {
+        var statuses: [String]? {
             switch self {
-            case .all: true
-            case .ready: status == "ready" || status == "transcript_ready"
-            case .processing: ["uploading", "transcribing", "summarizing"].contains(status ?? "")
-            case .paused: status == "quota_paused"
+            case .all: nil
+            case .ready: ["ready", "transcript_ready"]
+            case .processing: ["uploading", "transcribing", "summarizing"]
+            case .paused: ["quota_paused"]
             }
         }
     }
 
-    var rows: [RecoveryJournal.LibraryRow] {
-        model.library.filter { r in
-            filter.matches(r.status) && (search.isEmpty || (r.title ?? "").localizedCaseInsensitiveContains(search))
-        }
+    private struct Query: Equatable { var search: String; var filter: Filter; var limit: Int; var revision: Int }
+
+    private func reload() {
+        (rows, total) = model.libraryPage(titleContains: search, statuses: filter.statuses, limit: limit)
     }
 
     var body: some View {
@@ -51,6 +59,10 @@ struct LibraryWindowView: View {
                         }
                         .tag(r.id)
                     }
+                    if rows.count < total {
+                        Button("Show more (\(total - rows.count) older)") { limit += Self.pageSize }
+                            .buttonStyle(.link)
+                    }
                 }
             }
             .searchable(text: $search, placement: .sidebar, prompt: "Search titles")
@@ -68,6 +80,9 @@ struct LibraryWindowView: View {
         .background(Theme.ground)
         .frame(minWidth: 760, minHeight: 480)
         .task { model.refreshLocal() }
+        .task(id: Query(search: search, filter: filter, limit: limit, revision: model.libraryRevision)) { reload() }
+        .onChange(of: search) { limit = Self.pageSize }
+        .onChange(of: filter) { limit = Self.pageSize }
     }
 }
 

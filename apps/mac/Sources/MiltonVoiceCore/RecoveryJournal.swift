@@ -713,16 +713,42 @@ public final class RecoveryJournal: @unchecked Sendable {
         return try query("SELECT sync_seq FROM library_items WHERE account=? AND recording_id=?", [.text(a), .text(id)]).first?.first?.int
     }
 
-    /// The active account's library, newest first.
-    public func library(includeDeleted: Bool = false, limit: Int = 500) throws -> [LibraryRow] {
-        let a = try activeSyncScope().account
+    /// The active account's library, newest first: every recording unless `limit` asks for a
+    /// page (from `offset`), narrowed to titles containing `titleContains` (ignoring ASCII
+    /// case) and to `statuses`. There is no built-in cap: the library window pages through.
+    public func library(includeDeleted: Bool = false, titleContains: String? = nil, statuses: [String]? = nil,
+                        limit: Int? = nil, offset: Int = 0) throws -> [LibraryRow] {
+        let (filter, args) = try libraryFilter(includeDeleted: includeDeleted, titleContains: titleContains, statuses: statuses)
         return try query("""
           SELECT recording_id, sync_seq, status, title, recorded_at, duration_ms, deleted FROM library_items
-          WHERE account=? \(includeDeleted ? "" : "AND deleted=0") ORDER BY recorded_at DESC LIMIT ?
-          """, [.text(a), .int(Int64(limit))]).map {
+          WHERE \(filter) ORDER BY recorded_at DESC, recording_id LIMIT ? OFFSET ?
+          """, args + [.int(Int64(limit ?? -1)), .int(Int64(offset))]).map {
             LibraryRow(id: $0[0].text!, syncSeq: $0[1].int!, status: $0[2].text, title: $0[3].text, recordedAt: $0[4].text,
                        durationMs: $0[5].int, deleted: $0[6].int == 1)
         }
+    }
+
+    /// How many recordings `library` would list with the same filters and no limit.
+    public func libraryCount(includeDeleted: Bool = false, titleContains: String? = nil, statuses: [String]? = nil) throws -> Int {
+        let (filter, args) = try libraryFilter(includeDeleted: includeDeleted, titleContains: titleContains, statuses: statuses)
+        return Int(try query("SELECT COUNT(*) FROM library_items WHERE \(filter)", args).first?.first?.int ?? 0)
+    }
+
+    private func libraryFilter(includeDeleted: Bool, titleContains: String?, statuses: [String]?) throws -> (String, [SQLValue]) {
+        var clauses = ["account=?"]
+        var args: [SQLValue] = [.text(try activeSyncScope().account)]
+        if !includeDeleted { clauses.append("deleted=0") }
+        if let t = titleContains, !t.isEmpty {
+            let escaped = t.replacingOccurrences(of: "\\", with: "\\\\").replacingOccurrences(of: "%", with: "\\%")
+                .replacingOccurrences(of: "_", with: "\\_")
+            clauses.append("title LIKE ? ESCAPE '\\'")
+            args.append(.text("%\(escaped)%"))
+        }
+        if let statuses {
+            clauses.append(statuses.isEmpty ? "0" : "status IN (\(statuses.map { _ in "?" }.joined(separator: ",")))")
+            args += statuses.map { .text($0) }
+        }
+        return (clauses.joined(separator: " AND "), args)
     }
 
     // MARK: Sync failures (per scope)

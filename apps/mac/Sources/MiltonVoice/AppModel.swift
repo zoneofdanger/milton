@@ -51,7 +51,10 @@ final class AppModel {
     var accountKey: String?
     var statusLine = "Idle"
     var lastError: String?
-    var library: [RecoveryJournal.LibraryRow] = []
+    /// The five newest recordings for the menu; the library window pages through the journal.
+    var recent: [RecoveryJournal.LibraryRow] = []
+    /// Bumped whenever the local state is re-read, so an open library window reloads its page.
+    var libraryRevision = 0
     /// This account's recordings held on this Mac for the person: paused, stopped, damaged
     /// or deleted on the server.
     var attention: [RecoveryJournal.Recording] = []
@@ -130,7 +133,8 @@ final class AppModel {
 
     func refreshLocal() {
         guard let journal else { return }
-        library = (try? journal.library()) ?? []
+        recent = (try? journal.library(limit: 5)) ?? []
+        libraryRevision &+= 1
         let needing = (try? journal.recordings(in: RecordingState.needingPerson)) ?? []
         let pending = (try? journal.recordings(in: RecordingState.pendingUpload)) ?? []
         unowned = (needing + pending).filter { $0.accountKey == nil }
@@ -490,6 +494,14 @@ final class AppModel {
     }
 
     // MARK: Library actions
+
+    /// One page of the active account's library, newest first, with how many match in all.
+    func libraryPage(titleContains: String, statuses: [String]?, limit: Int) -> (rows: [RecoveryJournal.LibraryRow], total: Int) {
+        guard let journal else { return ([], 0) }
+        let rows = (try? journal.library(titleContains: titleContains, statuses: statuses, limit: limit)) ?? []
+        let total = (try? journal.libraryCount(titleContains: titleContains, statuses: statuses)) ?? rows.count
+        return (rows, total)
+    }
 
     func detail(_ id: String) async -> RecordingDetail? {
         do { return try await api.recording(id) } catch {

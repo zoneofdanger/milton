@@ -53,6 +53,29 @@ final class JournalTests: TempDirTestCase {
         XCTAssertEqual(try RecoveryJournal(directory: tmp).lastSyncSeq(), 43)
     }
 
+    /// The library has no cap: past 500 recordings every one is listed, a page at a time, and
+    /// search and the status filter run in SQLite over all of them.
+    func testLibraryListsEveryRecordingAPageAtATime() throws {
+        let j = try RecoveryJournal(directory: tmp)
+        try j.activateAccount("account-a")
+        try j.transaction {
+            for i in 0..<600 {
+                try j.upsertLibrary(.init(id: String(format: "r%04d", i), syncSeq: Int64(i + 1), status: i % 2 == 0 ? "ready" : "quota_paused",
+                                          title: i == 7 ? "100%_done" : "Call \(i)", recordedAt: String(format: "2026-01-01T00:%02d:%02d.000Z", i / 60, i % 60),
+                                          durationMs: nil, deleted: false))
+            }
+        }
+        XCTAssertEqual(try j.library().count, 600)
+        XCTAssertEqual(try j.libraryCount(), 600)
+        let second = try j.library(limit: 200, offset: 200)
+        XCTAssertEqual(second.first?.id, "r0399", "newest first")
+        XCTAssertEqual(second.last?.id, "r0200")
+        XCTAssertEqual(try j.library(titleContains: "call 59").map(\.id), ["r0599", "r0598", "r0597", "r0596", "r0595", "r0594", "r0593", "r0592", "r0591", "r0590", "r0059"])
+        XCTAssertEqual(try j.library(titleContains: "%_").map(\.id), ["r0007"], "LIKE wildcards are searched for as text")
+        XCTAssertEqual(try j.libraryCount(statuses: ["quota_paused"]), 300)
+        XCTAssertEqual(try j.libraryCount(statuses: []), 0)
+    }
+
     /// A FLAC is journaled before it is made, and Discard sweeps the recording's whole folder,
     /// so audio an interrupted encode left behind never outlives the person's Discard.
     func testDiscardSweepsTheRecordingFolder() throws {

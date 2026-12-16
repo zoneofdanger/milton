@@ -51,7 +51,9 @@ signed for distribution yet; the voice API it calls has been live since 2026-12-
   never taking focus, remembering where it was dragged) shows a pulsing stamp-red light,
   the elapsed time, mic and system levels, the capture mode and Stop; during the silence
   warning it adds a countdown bar and Keep.
-- The library window lists recordings (search by title, filter by status) and shows one:
+- The library window lists every recording of the signed-in account, newest first, 200 at a
+  time with Show more for older ones; search by title and the status filter query the
+  journal, so they cover all of them. It shows one recording:
   TL;DR, summary, speakers with rename and Accept for a suggested name (with the quoted
   evidence), the verbatim `[HH:MM:SS]` transcript without mic bleed, Copy Markdown, Reveal
   in Finder, Re-summarize, Retry and Delete (confirmed). The summary's inline Markdown is

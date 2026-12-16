@@ -75,10 +75,10 @@ struct MenuBarView: View {
 
             Divider()
             Text("Recent").font(.caption).foregroundStyle(Theme.muted)
-            if model.library.isEmpty {
+            if model.recent.isEmpty {
                 Text("No recordings yet").font(.caption).foregroundStyle(Theme.muted)
             }
-            ForEach(model.library.prefix(5)) { r in
+            ForEach(model.recent) { r in
                 Button { openWindow(id: "library"); NSApp.activate(ignoringOtherApps: true) } label: {
                     HStack {
                         Text(r.title ?? "Untitled recording").lineLimit(1)

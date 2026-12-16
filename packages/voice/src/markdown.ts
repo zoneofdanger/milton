@@ -150,12 +150,16 @@ export interface ChunkInput {
   summaryMarkdown?: string | null;
 }
 
+/** Text made safe for Postgres text and jsonb: no NUL, and no lone surrogate
+ * (a cut can split a pair; the lone half becomes U+FFFD, keeping the length). */
+const clean = (text: string) => text.replaceAll("\u0000", "").toWellFormed();
+
 /** Splits text at whitespace into pieces of at most max characters; a word
  * longer than max is cut. */
 function pieces(text: string, max: number): string[] {
   const out: string[] = [];
   let current = "";
-  for (const word of text.split(/\s+/).filter(Boolean)) {
+  for (const word of clean(text).split(/\s+/).filter(Boolean)) {
     for (let w = word; w;) {
       const room = current ? max - current.length - 1 : max;
       if (w.length <= room) {
@@ -165,8 +169,8 @@ function pieces(text: string, max: number): string[] {
         out.push(current);
         current = "";
       } else {
-        out.push(w.slice(0, max));
-        w = w.slice(max);
+        out.push(clean(w.slice(0, max)));
+        w = clean(w.slice(max));
       }
     }
   }
@@ -196,11 +200,11 @@ export function buildSearchChunks(
   for (const s of input.segments) {
     const name = names.get(s.speakerId);
     if (s.bleedSuppressed || name === undefined) continue;
-    const prefix = `${name.replace(/\s+/g, " ").trim()}: `;
-    const text = s.text.replace(/\s+/g, " ").trim();
+    const prefix = `${clean(name).replace(/\s+/g, " ").trim()}: `;
+    const text = clean(s.text).replace(/\s+/g, " ").trim();
     if (!text) continue;
     for (const piece of pieces(text, Math.max(20, maxChars - prefix.length))) {
-      const line = (prefix + piece).slice(0, maxChars);
+      const line = clean((prefix + piece).slice(0, maxChars));
       if (open && open.content.length + 1 + line.length > maxChars) close();
       if (!open)
         open = {
@@ -223,7 +227,7 @@ export function buildSearchChunks(
   }
   close();
   index = 0;
-  const paragraphs = (input.summaryMarkdown ?? "")
+  const paragraphs = clean(input.summaryMarkdown ?? "")
     .split(/\n\s*\n/)
     .map((p) => p.trim())
     .filter(Boolean)

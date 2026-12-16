@@ -150,6 +150,9 @@ export function createCloudKmsClient(options: {
   keyName: string;
   accessToken: () => Promise<string>;
   fetch?: typeof fetch;
+  /** Per-call deadline (default 15 s), so a stalled KMS cannot hold a
+   * request or a task's lease. */
+  timeoutMs?: number;
 }): KmsClient {
   if (
     !/^projects\/[^/]+\/locations\/[^/]+\/keyRings\/[^/]+\/cryptoKeys\/[^/]+$/.test(
@@ -158,6 +161,7 @@ export function createCloudKmsClient(options: {
   )
     throw new Error("invalid Cloud KMS key name");
   const doFetch = options.fetch ?? fetch;
+  const timeoutMs = options.timeoutMs ?? 15_000;
   const call = async (
     verb: "encrypt" | "decrypt",
     body: Record<string, string>,
@@ -171,6 +175,7 @@ export function createCloudKmsClient(options: {
           "content-type": "application/json",
         },
         body: JSON.stringify(body),
+        signal: AbortSignal.timeout(timeoutMs),
       },
     );
     // The status alone: no response body reaches an error or a log.

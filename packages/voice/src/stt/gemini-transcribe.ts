@@ -78,11 +78,16 @@ function offsetMs(value: unknown): number | undefined {
   return Math.round(Number.parseFloat(value) * 1000);
 }
 
+/** Provider text made safe for Postgres text and jsonb: no NUL, no lone
+ * surrogate. */
+const clean = (text: string) => text.replaceAll("\u0000", "").toWellFormed();
+
 /** Text left after punctuation and spaces: a stray artifact has at most 2. */
 const meaningful = (text: string) => text.replace(/[^\p{L}\p{N}]/gu, "").length;
 
 /** Parses one generateContent response into utterances in whole-track time.
- * A response with no content is silence (no utterances). A part without word
+ * A blocked prompt, no candidate, a finish other than STOP or no AUDIO token
+ * count is refused; a STOP with no parts is silence (no utterances). A part without word
  * timestamps keeps its text, timed at the end of the utterance before it. An
  * utterance of at most 2 letters or digits outside every speech region is an
  * artifact and is dropped. */
@@ -101,15 +106,24 @@ export function parseTranscribeResponse(
   if (!json || typeof json !== "object")
     throw new TranscriptionError("malformed_response");
   const body = json as {
-    candidates?: { finishReason?: string; content?: { parts?: unknown } }[];
+    promptFeedback?: { blockReason?: unknown };
+    candidates?: unknown;
     usageMetadata?: {
       promptTokensDetails?: { modality?: string; tokenCount?: number }[];
     };
   };
-  const candidate = body.candidates?.[0];
+  if (body.promptFeedback?.blockReason)
+    throw new TranscriptionError("blocked", false);
+  if (!Array.isArray(body.candidates) || body.candidates.length === 0)
+    throw new TranscriptionError("malformed_response", true);
+  const candidate = body.candidates[0] as
+    { finishReason?: unknown; content?: { parts?: unknown } } | undefined;
   const finish = candidate?.finishReason;
-  if (finish === "MAX_TOKENS") throw new TranscriptionError("truncated");
-  if (finish && finish !== "STOP") throw new TranscriptionError("blocked");
+  if (finish === "MAX_TOKENS") throw new TranscriptionError("truncated", false);
+  if (typeof finish === "string" && finish !== "" && finish !== "STOP")
+    throw new TranscriptionError("blocked", false);
+  if (finish !== "STOP")
+    throw new TranscriptionError("malformed_response", true);
   const parts = candidate?.content?.parts ?? [];
   if (!Array.isArray(parts)) throw new TranscriptionError("malformed_response");
   const utterances: TranscribedUtterance[] = [];
@@ -119,7 +133,7 @@ export function parseTranscribeResponse(
     if (!t) continue;
     if (typeof t.text !== "string" || typeof t.speakerLabel !== "string")
       throw new TranscriptionError("malformed_response");
-    const text = t.text.trim();
+    const text = clean(t.text).trim();
     if (!text) continue;
     const words: TranscribedWord[] = [];
     for (const w of (Array.isArray(t.words) ? t.words : []) as RawWord[]) {
@@ -132,7 +146,7 @@ export function parseTranscribeResponse(
       )
         throw new TranscriptionError("malformed_response");
       words.push({
-        text: w.word,
+        text: clean(w.word),
         startMs: start + offset,
         endMs: Math.max(start, end) + offset,
       });
@@ -153,9 +167,18 @@ export function parseTranscribeResponse(
       words,
     });
   }
-  const audioTokens =
-    body.usageMetadata?.promptTokensDetails?.find((d) => d.modality === "AUDIO")
-      ?.tokenCount ?? 0;
+  // The audio Gemini counted settles the period's usage: a response without
+  // it cannot be billed or trusted, so it is retried.
+  const details = body.usageMetadata?.promptTokensDetails;
+  const audioTokens = Array.isArray(details)
+    ? details.find((d) => d?.modality === "AUDIO")?.tokenCount
+    : undefined;
+  if (
+    typeof audioTokens !== "number" ||
+    !Number.isFinite(audioTokens) ||
+    audioTokens <= 0
+  )
+    throw new TranscriptionError("malformed_response", true);
   return {
     utterances,
     audioSeconds: audioTokens / GEMINI_AUDIO_TOKENS_PER_SECOND,

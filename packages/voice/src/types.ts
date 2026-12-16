@@ -67,10 +67,16 @@ export const PAST_DUE_GRACE_MS = 3 * 24 * 60 * 60 * 1000;
 // Fair-use bounds, each tied to the constraint it protects.
 /** The Mac app's recording cap (4 hours); longer uploads are refused. */
 export const MAX_RECORDING_MS = 4 * 60 * 60 * 1000;
+/** The most samples a 4-hour track holds at 16 kHz; decodeFlac refuses a
+ * STREAMINFO claiming more before it allocates the PCM buffer. */
+export const MAX_TRACK_SAMPLES = (MAX_RECORDING_MS / 1000) * SAMPLE_RATE_HZ;
 /** The largest track a 4-hour recording can need: FLAC never exceeds 16 kHz
- * 16-bit mono PCM (32,000 bytes a second) by more than its frame headers, so
- * twice the PCM size is a safe bound on storage per track. */
-export const MAX_TRACK_BYTES = 2 * (MAX_RECORDING_MS / 1000) * 32_000;
+ * 16-bit mono PCM (32,000 bytes a second) by more than its frame headers
+ * (verbatim frames add under 1%), so 1.05 times the PCM size (about 483.84 MB)
+ * bounds storage per track. */
+export const MAX_TRACK_BYTES = Math.ceil(
+  (MAX_RECORDING_MS / 1000) * SAMPLE_RATE_HZ * (BITS_PER_SAMPLE / 8) * 1.05,
+);
 /** gemini-3.5-transcribe diarizes at most 30 minutes per request; windows stay
  * at 25 minutes or less, overlap included, to keep a margin. */
 export const GEMINI_DIARIZATION_LIMIT_MS = 30 * 60 * 1000;
@@ -81,6 +87,12 @@ export const GEMINI_AUDIO_TOKENS_PER_SECOND = 25;
 /** Gemini transcribes each track: a dual-track period can use twice its
  * recorded seconds of provider audio. */
 export const FAIR_USE_GEMINI_SECONDS_PER_PERIOD = 2 * PAID_VOICE_SECONDS;
+/** The provider audio seconds a period may use beside its recorded allowance
+ * (36,000 paid, 7,200 trial, 0 otherwise): at that cap new recordings wait in
+ * quota_paused, so retries and re-runs never spend Gemini without bound. */
+export function fairUseGeminiSeconds(allowanceSeconds: number): number {
+  return 2 * allowanceSeconds;
+}
 /** Summary output cap (gemini-4-hydrogen maxOutputTokens). */
 export const SUMMARY_MAX_OUTPUT_TOKENS = 8_192;
 /** Summaries tried per recording before it is summary_failed; the transcript

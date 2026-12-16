@@ -262,6 +262,17 @@ describe("energy gate", () => {
       ["speaker_1", "Agreed I'll send the draft"],
       ["speaker_3", "Hi sorry I'm late"],
     ]);
+    // An utterance across the cut is split at it by word, not lost.
+    const across = say(
+      "spk:0",
+      second!.ownedStartMs - 800,
+      "one two three four five",
+    );
+    const split = stitchSpeakers([
+      { window: first!, utterances: [across] },
+      { window: second!, utterances: [{ ...across, speakerLabel: "spk:9" }] },
+    ]);
+    expect(split.map((u) => u.text)).toEqual(["one two", "three four five"]);
   });
 
   test("mic speech during system audio, or within 200 ms after it, is tagged as bleed", () => {
@@ -385,13 +396,22 @@ describe("gemini-3.5-transcribe", () => {
         words: [{ text: "Ok.", startMs: 603_000, endMs: 603_200 }],
       },
     ]);
-    // Silence comes back with no content at all.
+    // Silence comes back with no parts, still counting its audio.
     expect(
-      parseTranscribeResponse(
-        { candidates: [{ finishReason: "STOP" }], usageMetadata: {} },
-        { offsetMs: 0, speechRegions: [] },
-      ),
-    ).toEqual({ utterances: [], audioSeconds: 0 });
+      parseTranscribeResponse(reply([], 25), {
+        offsetMs: 0,
+        speechRegions: [],
+      }),
+    ).toEqual({ utterances: [], audioSeconds: 1 });
+    // NUL and lone surrogates never reach Postgres.
+    const odd = part("spk:0", [["Hi\u0000\ud800", "0.100s", "0.300s"]]);
+    odd.audioTranscription.text = "Hi\u0000\ud800";
+    expect(
+      parseTranscribeResponse(reply([odd]), {
+        offsetMs: 0,
+        speechRegions: [{ startMs: 0, endMs: 1_000 }],
+      }).utterances[0]!.text,
+    ).toBe("Hi\ufffd");
   });
 
   test("refuses truncated, blocked and malformed replies", () => {
@@ -406,6 +426,14 @@ describe("gemini-3.5-transcribe", () => {
       "truncated",
     );
     expect(code({ candidates: [{ finishReason: "SAFETY" }] })).toBe("blocked");
+    expect(code({ promptFeedback: { blockReason: "OTHER" } })).toBe("blocked");
+    // No candidate, no finish reason, or no AUDIO count: retried, never
+    // read as silence.
+    expect(code({ candidates: [] })).toBe("malformed_response");
+    expect(code({ candidates: [{ content: { parts: [] } }] })).toBe(
+      "malformed_response",
+    );
+    expect(code(reply([], 0))).toBe("malformed_response");
     expect(code(null)).toBe("malformed_response");
     expect(code(reply([part("spk:0", [["Hello", "soon", "1.0s"]])]))).toBe(
       "malformed_response",
@@ -543,6 +571,8 @@ describe("gemini-4-hydrogen summaries", () => {
           tldr: "The team agreed to renew.",
           markdown: "## Decisions\n- Renew the contract",
           speaker_suggestions: [
+            // Not words the call holds: dropped.
+            { speaker_id: "b2", name: "Jordan", evidence: "I'm Jordan" },
             {
               speaker_id: "b2",
               name: "Maya",
@@ -556,6 +586,15 @@ describe("gemini-4-hydrogen summaries", () => {
         [{ text: "thinking...", thought: true }],
       ),
       speakers,
+      [
+        { speakerId: "a1", startMs: 0, text: "Thanks  for joining, maya." },
+        {
+          speakerId: "b2",
+          startMs: 9,
+          text: "I'm Jordan",
+          bleedSuppressed: true,
+        },
+      ],
     );
     expect(summary).toEqual({
       title: "Vendor renewal planning",
@@ -590,6 +629,17 @@ describe("gemini-4-hydrogen summaries", () => {
     expect(code({ candidates: [{ finishReason: "MAX_TOKENS" }] })).toBe(
       "truncated",
     );
+    expect(code({ promptFeedback: { blockReason: "SAFETY" } })).toBe("blocked");
+    const retryable = (json: unknown) => {
+      try {
+        parseSummaryResponse(json, speakers);
+      } catch (e) {
+        return (e as { retryable: boolean }).retryable;
+      }
+    };
+    expect(retryable(answer("not json"))).toBe(true);
+    expect(retryable(answer(""))).toBe(true);
+    expect(retryable({ candidates: [{ finishReason: "SAFETY" }] })).toBe(false);
   });
 
   test("calls v1 in locations/global with low thinking and 8,192 output tokens", async () => {
@@ -1012,5 +1062,25 @@ describe("flac codec", () => {
     expect(() => decodeFlac(file.slice(0, file.length - 30))).toThrow(
       FlacError,
     );
+    const refused = (bytes: Uint8Array) => {
+      try {
+        decodeFlac(bytes);
+      } catch (e) {
+        return (e as FlacError).code;
+      }
+    };
+    // Over 4 hours of samples: refused before any buffer is allocated.
+    expect(refused(flac({ samples: 4 * 3_600 * 16_000 + 1 }))).toBe(
+      "unsupported_format",
+    );
+    // Bytes after the last frame, a frame past the count, a non-16 kHz frame.
+    expect(refused(new Uint8Array([...file, 0]))).toBe("unsupported_format");
+    const window = encodeFlacVerbatim(decodeFlac(file).subarray(0, 4096 + 10));
+    const short = window.slice();
+    short[8 + 17] = short[8 + 17]! - 1; // STREAMINFO total samples low byte
+    expect(refused(short)).toBe("unsupported_format");
+    const rate = window.slice();
+    rate[42 + 2] = (rate[42 + 2]! & 0xf0) | 4; // 8 kHz rate code
+    expect(refused(rate)).toBe("unsupported_format");
   });
 });

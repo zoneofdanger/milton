@@ -5,7 +5,7 @@
 // the provider. Every frame's CRC-8 and CRC-16 is checked; anything outside
 // the format is refused with FlacError, never guessed at.
 import { FlacError, parseFlac } from "./flac.ts";
-import { BITS_PER_SAMPLE, SAMPLE_RATE_HZ } from "./types.ts";
+import { BITS_PER_SAMPLE, MAX_TRACK_SAMPLES, SAMPLE_RATE_HZ } from "./types.ts";
 
 const CRC8 = new Uint8Array(256);
 const CRC16 = new Uint16Array(256);
@@ -177,6 +177,10 @@ function subframe(bits: BitReader, size: number, depth: number): Int32Array {
  * parseFlac checks) to its samples. */
 export function decodeFlac(bytes: Uint8Array): Int16Array {
   const info = parseFlac(bytes);
+  // Refused before the buffer is allocated: a forged STREAMINFO can claim
+  // 2^36 samples.
+  if (info.totalSamples > MAX_TRACK_SAMPLES)
+    throw new FlacError("unsupported_format");
   const pcm = new Int16Array(info.totalSamples);
   const bits = new BitReader(bytes);
   bits.pos = info.audioOffset * 8;
@@ -208,9 +212,16 @@ export function decodeFlac(bytes: Uint8Array): Int16Array {
         : coded === "16"
           ? bits.read(16) + 1
           : coded;
-    if (rateCode === 12) bits.read(8);
-    else if (rateCode === 13 || rateCode === 14) bits.read(16);
-    else if (rateCode === 15) throw new FlacError("unsupported_format");
+    // Every frame must be 16 kHz: inherited from STREAMINFO (0), the 16 kHz
+    // code (5), or an explicit 16 kHz in kHz (12), Hz (13) or tens of Hz (14).
+    if (rateCode === 12) {
+      if (bits.read(8) !== 16) throw new FlacError("unsupported_format");
+    } else if (rateCode === 13) {
+      if (bits.read(16) !== 16_000) throw new FlacError("unsupported_format");
+    } else if (rateCode === 14) {
+      if (bits.read(16) !== 1_600) throw new FlacError("unsupported_format");
+    } else if (rateCode !== 0 && rateCode !== 5)
+      throw new FlacError("unsupported_format");
     const headerEnd = bits.bytePos;
     if (bits.read(8) !== crc8(bytes, start, headerEnd))
       throw new FlacError("no_audio_frames");
@@ -219,14 +230,18 @@ export function decodeFlac(bytes: Uint8Array): Int16Array {
     const footer = bits.bytePos;
     if (bits.read(16) !== crc16(bytes, start, footer))
       throw new FlacError("no_audio_frames");
-    const keep = Math.min(size, info.totalSamples - written);
-    for (let i = 0; i < keep; i++) {
+    // A frame past STREAMINFO's count is refused, never cut to fit.
+    if (written + size > info.totalSamples)
+      throw new FlacError("unsupported_format");
+    for (let i = 0; i < size; i++) {
       const v = samples[i]!;
       if (v < -32768 || v > 32767) throw new FlacError("unsupported_format");
       pcm[written + i] = v;
     }
-    written += keep;
+    written += size;
   }
+  // Nothing may follow the last frame: trailing frames or bytes are refused.
+  if (bits.bytePos !== bytes.length) throw new FlacError("unsupported_format");
   return pcm;
 }
 

@@ -170,7 +170,8 @@ const normalize = (word: string) =>
  * appearance. Each later window's label takes the track label whose words it
  * matched most often in the shared audio (same word, starts within
  * toleranceMs; at least minVotes, one to one); an unmatched label is a new
- * speaker. Each window keeps only the utterances it owns. */
+ * speaker. Each window keeps only the utterances it owns; one crossing a cut
+ * is split at it by word start, so no speech is lost or doubled. */
 export function stitchSpeakers(
   windows: readonly {
     window: TranscribeWindow;
@@ -221,14 +222,61 @@ export function stitchSpeakers(
     }
     const last = k === windows.length - 1;
     for (const u of utterances) {
-      if (u.startMs < w.ownedStartMs || (u.startMs >= w.ownedEndMs && !last))
-        continue;
+      let kept: TranscribedUtterance | undefined = u;
+      if (k > 0 && u.startMs < w.ownedStartMs) {
+        // Begun in the shared audio: the previous window kept only its words
+        // before the cut, so this window keeps the rest; without words, the
+        // side holding its midpoint keeps it whole.
+        if (u.endMs <= w.ownedStartMs) continue;
+        kept =
+          u.words.length > 0
+            ? suffix(
+                u,
+                (word) =>
+                  word.startMs >= w.ownedStartMs &&
+                  (last || word.startMs < w.ownedEndMs),
+              )
+            : (u.startMs + u.endMs) / 2 >= w.ownedStartMs
+              ? u
+              : undefined;
+      } else if (u.startMs >= w.ownedEndMs && !last) continue;
+      // Running past the cut: the next window owns the words after it.
+      if (
+        kept &&
+        !last &&
+        kept.startMs < w.ownedEndMs &&
+        kept.endMs > w.ownedEndMs
+      )
+        kept =
+          kept.words.length > 0
+            ? suffix(kept, (word) => word.startMs < w.ownedEndMs)
+            : (kept.startMs + kept.endMs) / 2 < w.ownedEndMs
+              ? kept
+              : undefined;
+      if (!kept) continue;
       if (!map.has(u.speakerLabel))
         map.set(u.speakerLabel, `speaker_${next++}`);
-      out.push({ ...u, speakerLabel: map.get(u.speakerLabel)! });
+      out.push({ ...kept, speakerLabel: map.get(u.speakerLabel)! });
     }
   }
   return out;
+}
+
+/** The utterance cut to the words that pass, its text and times rebuilt from
+ * them; undefined when none pass. */
+function suffix(
+  u: TranscribedUtterance,
+  keep: (word: TranscribedUtterance["words"][number]) => boolean,
+): TranscribedUtterance | undefined {
+  const words = u.words.filter(keep);
+  if (!words.length) return undefined;
+  return {
+    ...u,
+    words,
+    text: words.map((word) => word.text).join(" "),
+    startMs: words[0]!.startMs,
+    endMs: words.at(-1)!.endMs,
+  };
 }
 
 /** Per 20 ms frame of the system track, whether mic audio in that frame may

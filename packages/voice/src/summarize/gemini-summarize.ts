@@ -4,7 +4,7 @@
 // it is fenced and the model is told to treat it as data. The reply is
 // checked in code before anything is stored: a non-empty title and summary,
 // bounds the database enforces, and suggestions only for known, non-self
-// speakers. Fetch and the access token are injected.
+// speakers whose evidence the transcript holds. Fetch and the access token are injected.
 import {
   MAX_NAME_CHARS,
   MAX_SUGGESTION_EVIDENCE_CHARS,
@@ -110,41 +110,62 @@ export function summarizeRequestBody(input: SummarizeInput) {
   };
 }
 
+/** Text made safe for Postgres text and jsonb: no NUL, no lone surrogate (a
+ * slice can split a pair). */
+const clean = (value: string) => value.replaceAll("\u0000", "").toWellFormed();
+
 const oneLine = (value: string, max: number) =>
+  clean(
+    value
+      .replace(/[\p{Cc}\u2028\u2029]+/gu, " ")
+      .replace(/\s+/g, " ")
+      .trim()
+      .slice(0, max)
+      .trim(),
+  );
+
+/** Text compared for grounding: case, spacing and curly quotes ignored. */
+const grounding = (value: string) =>
   value
-    .replace(/[\p{Cc}\u2028\u2029]+/gu, " ")
+    .replace(/[\u2018\u2019\u201a\u201b\u2032]/g, "'")
+    .replace(/[\u201c\u201d\u201e\u201f\u2033]/g, '"')
     .replace(/\s+/g, " ")
     .trim()
-    .slice(0, max)
-    .trim();
+    .toLowerCase();
 
-/** Parses and checks a generateContent reply; thought parts are skipped. */
+/** Parses and checks a generateContent reply; thought parts are skipped. A
+ * speaker suggestion is kept only when its evidence is words the transcript
+ * holds (the non-bleed segments the model read); without segments, none is. */
 export function parseSummaryResponse(
   json: unknown,
   speakers: SummarizeInput["speakers"],
+  segments?: SummarizeInput["segments"],
 ): Summary {
   const body = json as {
+    promptFeedback?: { blockReason?: unknown };
     candidates?: {
       finishReason?: string;
       content?: { parts?: { text?: unknown; thought?: unknown }[] };
     }[];
   } | null;
+  if (body?.promptFeedback?.blockReason)
+    throw new SummarizeError("blocked", false);
   const candidate = body?.candidates?.[0];
   if (candidate?.finishReason === "MAX_TOKENS")
-    throw new SummarizeError("truncated");
+    throw new SummarizeError("truncated", false);
   if (candidate?.finishReason && candidate.finishReason !== "STOP")
-    throw new SummarizeError("blocked");
+    throw new SummarizeError("blocked", false);
   const text = (candidate?.content?.parts ?? [])
     .filter((p) => !p.thought && typeof p.text === "string")
     .map((p) => p.text as string)
     .join("")
     .trim();
-  if (!text) throw new SummarizeError("empty_response");
+  if (!text) throw new SummarizeError("empty_response", true);
   let raw: Record<string, unknown>;
   try {
     raw = JSON.parse(text.replace(/^```(?:json)?\s*|\s*```$/g, ""));
   } catch {
-    throw new SummarizeError("malformed_response");
+    throw new SummarizeError("malformed_response", true);
   }
   if (
     !raw ||
@@ -155,13 +176,20 @@ export function parseSummaryResponse(
     (raw.speaker_suggestions !== undefined &&
       !Array.isArray(raw.speaker_suggestions))
   )
-    throw new SummarizeError("malformed_response");
+    throw new SummarizeError("malformed_response", true);
   const title = oneLine(raw.title, MAX_TITLE_CHARS);
   const tldr = oneLine(raw.tldr, MAX_TLDR_CHARS);
-  const markdown = raw.markdown.trim();
-  if (!title || !tldr || !markdown) throw new SummarizeError("empty_response");
+  const markdown = clean(raw.markdown.trim());
+  if (!title || !tldr || !markdown)
+    throw new SummarizeError("empty_response", true);
   if (Buffer.byteLength(markdown, "utf8") > MAX_SUMMARY_MARKDOWN_BYTES)
-    throw new SummarizeError("malformed_response");
+    throw new SummarizeError("malformed_response", true);
+  const transcript = grounding(
+    (segments ?? [])
+      .filter((s) => !s.bleedSuppressed)
+      .map((s) => s.text)
+      .join("\n"),
+  );
   const remote = new Set(
     speakers.filter((s) => s.role !== "self").map((s) => s.id),
   );
@@ -181,6 +209,7 @@ export function parseSummaryResponse(
     const name = oneLine(s.name, MAX_NAME_CHARS + 1);
     const evidence = oneLine(s.evidence, MAX_SUGGESTION_EVIDENCE_CHARS);
     if (!name || name.length > MAX_NAME_CHARS || !evidence) continue;
+    if (!transcript.includes(grounding(evidence))) continue;
     suggested.add(s.speaker_id);
     speakerSuggestions.push({ speakerId: s.speaker_id, name, evidence });
   }
@@ -217,9 +246,9 @@ export function createGeminiSummarizer(options: GeminiSummarizeOptions) {
       try {
         json = await response.json();
       } catch {
-        throw new SummarizeError("malformed_response");
+        throw new SummarizeError("malformed_response", true);
       }
-      return parseSummaryResponse(json, input.speakers);
+      return parseSummaryResponse(json, input.speakers, input.segments);
     },
   };
 }

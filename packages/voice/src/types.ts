@@ -124,7 +124,6 @@ export interface Speaker {
   rawLabel: string;
   displayName: string | null;
   role: SpeakerRole;
-  personId: string | null;
 }
 
 export interface Segment {

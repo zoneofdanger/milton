@@ -129,10 +129,7 @@ const createInput = z
     },
     { message: "dual_track sends mic and system; mic_only sends mic" },
   );
-const renameInput = z.strictObject({
-  display_name: line(100).nullable(),
-  person_id: z.string().regex(RECORDING_ID).nullable().optional(),
-});
+const renameInput = z.strictObject({ display_name: line(100).nullable() });
 const settingsInput = z.strictObject({
   default_audio_retention: z.enum(AUDIO_RETENTIONS).optional(),
   mcp_transcripts_enabled: z.boolean().optional(),

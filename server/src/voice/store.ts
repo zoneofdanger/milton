@@ -378,7 +378,6 @@ export type SpeakerRow = {
   suggested_name: string | null;
   suggestion_evidence: string | null;
   role: SpeakerRole;
-  person_id: string | null;
 };
 export type SegmentRow = {
   speaker_id: string;
@@ -419,7 +418,7 @@ export async function recordingContents(
   const ids = sql`ANY(${sql.param(recordingIds)}::uuid[])`;
   const [speakers, segments, summaries] = [
     await db.query<SpeakerRow & { recording_id: string }>(
-      sql`SELECT recording_id,id,raw_label,display_name,suggested_name,suggestion_evidence,role,person_id FROM voice_speakers WHERE user_id=${userId} AND recording_id=${ids} ORDER BY recording_id,raw_label`,
+      sql`SELECT recording_id,id,raw_label,display_name,suggested_name,suggestion_evidence,role FROM voice_speakers WHERE user_id=${userId} AND recording_id=${ids} ORDER BY recording_id,raw_label`,
     ),
     await db.query<SegmentRow & { recording_id: string }>(
       sql`SELECT recording_id,speaker_id,seq,start_ms,end_ms,text,bleed_suppressed FROM voice_segments WHERE user_id=${userId} AND recording_id=${ids} ORDER BY recording_id,seq`,
@@ -820,27 +819,19 @@ export function voiceStore(db: StoreDatabase, userId: string) {
       });
     },
 
-    /** Names a speaker (and optionally links a person), re-indexes the
-     * recording's search chunks with the new name in the same transaction,
-     * and shows the change to sync. */
+    /** Names a speaker, re-indexes the recording's search chunks with the
+     * new name in the same transaction, and shows the change to sync. */
     async renameSpeaker(
       id: string,
       speakerId: string,
-      change: { display_name: string | null; person_id?: string | null },
+      change: { display_name: string | null },
     ) {
       return db.transaction(async (tx) => {
         await lockVoiceAccount(tx, userId);
         const row = await live(tx, id, true);
         if (!READABLE.includes(row.status)) throw notFound();
-        if (change.person_id) {
-          const person = await tx.query(
-            sql`SELECT 1 FROM voice_people WHERE user_id=${userId} AND id=${change.person_id}`,
-          );
-          if (!person.length)
-            throw new StoreError("not_found", "No such person.", 404);
-        }
         const updated = await tx.query(
-          sql`UPDATE voice_speakers SET display_name=${change.display_name}${change.person_id === undefined ? sql`` : sql`,person_id=${change.person_id}`} WHERE user_id=${userId} AND recording_id=${id} AND id=${speakerId} RETURNING id`,
+          sql`UPDATE voice_speakers SET display_name=${change.display_name} WHERE user_id=${userId} AND recording_id=${id} AND id=${speakerId} RETURNING id`,
         );
         if (!updated.length)
           throw new StoreError("not_found", "No such speaker.", 404);
@@ -986,7 +977,6 @@ export function voiceStore(db: StoreDatabase, userId: string) {
           display_name: s.display_name,
           raw_label: s.raw_label,
           role: s.role,
-          person_id: s.person_id,
           suggested_name: s.suggested_name,
           suggestion_evidence: s.suggestion_evidence,
         })),

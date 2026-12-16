@@ -84,7 +84,6 @@ public struct Speaker: Decodable, Sendable, Equatable, Identifiable {
     public var displayName: String?
     public var rawLabel: String?
     public var role: String
-    public var personId: String?
     public var suggestedName: String?
     public var suggestionEvidence: String?
 }
@@ -121,17 +120,16 @@ public struct RecordingDetail: Decodable, Sendable, Equatable {
     public var segments: [Segment]
 }
 
-/// `PATCH /v1/recordings/{id}/speakers/{speaker}`: `display_name` is sent even when null
-/// (null clears the name); `person_id` only when set.
+/// `PATCH /v1/recordings/{id}/speakers/{speaker}`: the server accepts exactly
+/// `{"display_name": string or null}`, so `display_name` is sent even when null (null clears
+/// the name) and nothing else is.
 public struct SpeakerRename: Encodable, Sendable, Equatable {
     public var displayName: String?
-    public var personId: String??
-    public init(displayName: String?, personId: String?? = .none) { self.displayName = displayName; self.personId = personId }
-    enum CodingKeys: String, CodingKey { case displayName = "display_name", personId = "person_id" }
+    public init(displayName: String?) { self.displayName = displayName }
+    enum CodingKeys: String, CodingKey { case displayName = "display_name" }
     public func encode(to encoder: Encoder) throws {
         var c = encoder.container(keyedBy: CodingKeys.self)
         try c.encode(displayName, forKey: .displayName)
-        if case .some(let p) = personId { try c.encode(p, forKey: .personId) }
     }
 }
 

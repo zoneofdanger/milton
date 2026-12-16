@@ -74,7 +74,7 @@ final class VoiceAPIClientTests: XCTestCase {
             "id": id, "sync_seq": 4, "status": "ready", "title": "Vendor sync", "title_source": "ai", "capture_mode": "dual_track",
             "space": NSNull(), "audio_retention": "keep", "recorded_at": "2026-12-15T17:05:00.000Z", "duration_ms": 61_000, "error_code": NSNull(),
             "speakers": [["id": speaker, "name": "Speaker 2", "display_name": NSNull(), "raw_label": "speaker_2", "role": "remote",
-                          "person_id": NSNull(), "suggested_name": "Dana Whitfield", "suggestion_evidence": "Thanks, Dana."]],
+                          "suggested_name": "Dana Whitfield", "suggestion_evidence": "Thanks, Dana."]],
             "summary": ["version": 1, "tldr": "Renewal moves to March.", "markdown": "- Renewal moves to March."],
             "segments": [["seq": 0, "speaker_id": speaker, "start_ms": 0, "end_ms": 2_500, "text": "Thanks, Dana.", "bleed_suppressed": false]],
         ]))])
@@ -86,16 +86,14 @@ final class VoiceAPIClientTests: XCTestCase {
     }
 
     func testRenameSendsDisplayNameEvenWhenNull() async throws {
-        let t = ScriptedTransport([(200, [:], json(["sync_seq": 5])), (200, [:], json(["sync_seq": 6])), (200, [:], json(["sync_seq": 7]))])
+        let t = ScriptedTransport([(200, [:], json(["sync_seq": 5])), (200, [:], json(["sync_seq": 6]))])
         let c = client(t)
         let r = try await c.renameSpeaker(recording: id, speaker: speaker, SpeakerRename(displayName: "Dana Whitfield"))
         XCTAssertEqual(r.syncSeq, 5)
         _ = try await c.renameSpeaker(recording: id, speaker: speaker, SpeakerRename(displayName: nil))
-        _ = try await c.renameSpeaker(recording: id, speaker: speaker, SpeakerRename(displayName: "Dana", personId: .some(nil)))
         XCTAssertEqual(t.requests[0].httpMethod, "PATCH")
         XCTAssertEqual(t.requests[0].url?.path, "/v1/recordings/\(id)/speakers/\(speaker)")
-        XCTAssertEqual(t.requests.map(body), [#"{"display_name":"Dana Whitfield"}"#, #"{"display_name":null}"#,
-                                               #"{"display_name":"Dana","person_id":null}"#])
+        XCTAssertEqual(t.requests.map(body), [#"{"display_name":"Dana Whitfield"}"#, #"{"display_name":null}"#])
     }
 
     /// Settings without the removed own-provider fields decode; PATCH sends only what changed.

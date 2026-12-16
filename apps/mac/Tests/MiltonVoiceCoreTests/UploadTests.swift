@@ -137,7 +137,44 @@ final class UploadTests: TempDirTestCase {
     }
 
     func testUnacceptedFinalizeStatusKeepsLocalAudio() async throws {
-        try await assertPreserved(.status("failed"), expect: "finalize status failed", state: .needsAttention)
+        try await assertPreserved(.status("failed"), expect: "failed", state: .needsAttention)
+    }
+
+    /// Finalize answered `failed` (say its first answer was lost and transcription then
+    /// failed): Retry asks Milton to transcribe its copy again instead of asking finalize,
+    /// which would only answer `failed` again, and the local audio goes only once finalize
+    /// says Milton holds it. When Milton no longer has the audio, the intact copy on this Mac
+    /// is offered as Upload again, which sends it as a new recording.
+    func testRetryOfARecordingMiltonFailedAsksMiltonToRetry() async throws {
+        let j = try RecoveryJournal(directory: tmp)
+        let backend = FakeVoiceBackend()
+        backend.finalizeMode = .status("failed")
+        let manager = makeManager(j, backend)
+        let s = try makeSealedRecording(j, seconds: 1)
+        let held = await manager.process(s.id)
+        XCTAssertEqual(held, .preserved("failed"))
+        XCTAssertEqual(try j.recording(s.id)?.state, .needsAttention)
+        backend.retryAnswer = (200, ["status": "transcribing"])
+        backend.finalizeMode = .status("transcribing")
+        let retried = await manager.retry(s.id, accountKey: "key:a")
+        XCTAssertEqual(retried, .finalizedAndDeleted(status: "transcribing"))
+        XCTAssertEqual(backend.log.filter { $0.hasPrefix("retry") || $0.hasPrefix("finalize") },
+                       ["finalize -> 200 failed", "retry -> 200 transcribing", "finalize -> 200 transcribing"])
+        XCTAssertEqual(try j.localAudioFiles(s.id), [])
+
+        let gone = try makeSealedRecording(j, seconds: 1)
+        backend.finalizeMode = .status("failed")
+        _ = await manager.process(gone.id)
+        backend.retryAnswer = (409, ["error": "audio_gone", "message": "Gone."])
+        let o = await manager.retry(gone.id, accountKey: "key:a")
+        XCTAssertEqual(o, .preserved("audio_gone"))
+        XCTAssertEqual(try j.recording(gone.id)?.state, .deletedOnServer)
+        XCTAssertEqual(try j.recording(gone.id)?.lastError, UploadManager.audioGoneReason)
+        XCTAssertEqual(try j.localAudioFiles(gone.id).count, 2, "kept")
+        backend.finalizeMode = .status("transcribing")
+        let again = await manager.retry(gone.id, accountKey: "key:a")
+        XCTAssertEqual(again, .finalizedAndDeleted(status: "transcribing"))
+        XCTAssertNotEqual(try j.recording(gone.id)?.serverID, gone.id, "a new recording")
     }
 
     /// Local audio is deleted only when finalize answers for this recording's own id.

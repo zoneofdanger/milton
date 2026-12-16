@@ -495,13 +495,14 @@ public final class RecoveryJournal: @unchecked Sendable {
     }
 
     /// A refusal retrying cannot fix: held for the person, remembering where to resume.
+    /// `serverStatus` is what Milton holds it as, when that decides what Retry does (`failed`).
     /// Throws `stateChanged` unless the recording was still on its way to the server.
-    public func holdForAttention(_ id: String, error: String) throws {
+    public func holdForAttention(_ id: String, error: String, serverStatus: String? = nil) throws {
         let n = try change("""
           UPDATE recordings SET resume_state=CASE WHEN state='quota_paused' THEN 'uploaded' ELSE state END,
-            state='needs_attention', last_error=?, updated_at=?
+            state='needs_attention', last_error=?, server_status=?, updated_at=?
           WHERE id=? AND state IN ('sealed','encoded','uploading','uploaded','quota_paused')
-          """, [.text(error), .real(Date().timeIntervalSince1970), .text(id)])
+          """, [.text(error), .opt(serverStatus), .real(Date().timeIntervalSince1970), .text(id)])
         guard n == 1 else { throw VoiceError.stateChanged(id) }
     }
 

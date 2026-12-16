@@ -345,13 +345,22 @@ final class AppModel {
         refreshLocal()
     }
 
-    /// Retry on a held recording: finalize again (paused), resume (stopped), upload what is
-    /// there (damaged), or upload again under a new id (deleted on the server).
+    /// Retry on a held recording: finalize again (paused), ask Milton to transcribe its copy
+    /// again (failed there), resume (stopped), upload what is there (damaged), or upload again
+    /// under a new id (deleted on the server, or its audio gone there).
     func retry(_ localID: String) {
         guard let uploads, let accountKey else { lastError = "Sign in to upload."; return }
         Task {
             let o = await uploads.retry(localID, accountKey: accountKey)
-            if case .preserved(let why) = o { lastError = why == "quota_paused" ? "Still over this period's hours." : "Not uploaded: \(why)" }
+            if case .preserved(let why) = o {
+                lastError = switch why {
+                case "quota_paused": ServerRetryOutcome.stillQuotaPaused.message
+                case "failed": "Transcription failed on Milton again. Try Retry later."
+                case "audio_gone": "Milton no longer has this recording's audio. Choose Upload again to send this Mac's copy as a new recording."
+                case "retry_limit": ServerRetryOutcome.retryLimit.message
+                default: "Not uploaded: \(why)"
+                }
+            }
             await syncNow()
         }
     }
@@ -400,7 +409,10 @@ final class AppModel {
         case .quotaPaused: "Paused: over this period's hours"
         case .damaged: (r.sealedReason == "capture_failed" ? "Recording stopped early"
             : r.sealedReason == "packaging" ? "Audio missing or changed" : "Damaged by a crash") + (r.lastError.map { ": \($0)" } ?? "")
+        case .needsAttention where r.serverStatus == "failed": "Transcription failed on Milton" + (r.lastError.map { " (\($0))" } ?? "")
         case .needsAttention: "Upload stopped" + (r.lastError.map { ": \($0)" } ?? "")
+        case .deletedOnServer where r.lastError == UploadManager.audioGoneReason:
+            "Milton no longer has its audio; this Mac's copy can be uploaded again as a new recording"
         case .deletedOnServer: "Deleted on Milton; the audio is still on this Mac"
         case .discarding: "Could not be deleted from this Mac yet" + (r.lastError.map { ": \($0)" } ?? "")
         default: "Waiting to upload" + (r.lastError.map { " (\($0))" } ?? "")

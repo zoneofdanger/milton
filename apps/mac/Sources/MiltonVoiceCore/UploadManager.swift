@@ -86,7 +86,10 @@ public actor UploadManager {
         guard running[id] == nil else { return .preserved("already uploading") }
         do {
             switch rec.state {
-            case .quotaPaused: return await process(id, expectedAccountKey: accountKey, finalizePaused: true)
+            case .quotaPaused: return await process(id, expectedAccountKey: accountKey, ask: .finalizePaused)
+            case .needsAttention where rec.serverStatus == "failed" && rec.finalizeAttempted:
+                // Milton holds it as failed: finalize would only answer `failed` again.
+                return await process(id, expectedAccountKey: accountKey, ask: .retryOnServer)
             case .needsAttention: try journal.resumeFromAttention(id)
             case .deletedOnServer: try journal.reassignForReupload(id)
             case .damaged: _ = try CrashRecovery.recover(journal, id, acceptDamage: true)
@@ -118,20 +121,34 @@ public actor UploadManager {
         return failed
     }
 
+    /// What the person's Retry asks of a drive beyond the upload itself.
+    enum Ask: Sendable {
+        case upload
+        /// Paused over quota: ask finalize again.
+        case finalizePaused
+        /// Finalize answered `failed`: ask Milton to transcribe its copy again
+        /// (`POST /v1/recordings/:id/retry`).
+        case retryOnServer
+    }
+
     /// Drives one recording as far as it can go now, pinned to its owning account throughout
     /// so an account switch mid-upload never sends one person's audio to another's account.
-    /// `finalizePaused`: the person's Retry on a recording paused over quota asks finalize
-    /// again. One drive per recording runs at a time.
-    public func process(_ id: String, expectedAccountKey: String? = nil, finalizePaused: Bool = false) async -> Outcome {
+    /// One drive per recording runs at a time.
+    public func process(_ id: String, expectedAccountKey: String? = nil) async -> Outcome {
+        await process(id, expectedAccountKey: expectedAccountKey, ask: .upload)
+    }
+
+    private func process(_ id: String, expectedAccountKey: String?, ask: Ask) async -> Outcome {
         guard running[id] == nil else { return .preserved("already uploading") }
-        let task = Task { await self.drive(id, expectedAccountKey: expectedAccountKey, finalizePaused: finalizePaused) }
+        let task = Task { await self.drive(id, expectedAccountKey: expectedAccountKey, ask: ask) }
         running[id] = task
         let outcome = await task.value
         running[id] = nil
         return outcome
     }
 
-    private func drive(_ id: String, expectedAccountKey: String?, finalizePaused: Bool) async -> Outcome {
+    private func drive(_ id: String, expectedAccountKey: String?, ask: Ask) async -> Outcome {
+        var ask = ask
         var reassigned = false
         var reencoded = false
         for _ in 0..<10 {
@@ -158,8 +175,11 @@ public actor UploadManager {
                 case .uploaded:
                     return try await finalize(rec, accountKey: owner)
                 case .quotaPaused:
-                    guard finalizePaused else { return .preserved("quota_paused") }
+                    guard ask == .finalizePaused else { return .preserved("quota_paused") }
                     return try await finalize(rec, accountKey: owner)
+                case .needsAttention where ask == .retryOnServer:
+                    ask = .upload // once: then finalize confirms what Milton holds
+                    if let held = try await retryOnServer(rec, accountKey: owner) { return held }
                 case .finalized:
                     return .finalizedAndDeleted(status: rec.serverStatus ?? "")
                 case .recording, .discarded, .discarding, .damaged, .needsAttention, .deletedOnServer:
@@ -420,7 +440,55 @@ public actor UploadManager {
             try journal.setState(rec.id, .quotaPaused, from: [.uploaded, .quotaPaused], serverStatus: response.status)
             return .preserved("quota_paused")
         }
+        if response.status == "failed" {
+            // Retry then asks Milton to transcribe its copy again (`retryOnServer`).
+            try journal.holdForAttention(rec.id, error: "transcription failed on Milton", serverStatus: "failed")
+            return .preserved("failed")
+        }
         try journal.holdForAttention(rec.id, error: "finalize status \(response.status)")
         return .preserved("finalize status \(response.status)")
+    }
+
+    /// Why a recording waits as deleted on the server when Milton no longer has its audio
+    /// but this Mac's copy is intact: Upload again sends it as a new recording.
+    public static let audioGoneReason = "Milton no longer has its audio"
+
+    /// The person's Retry on a recording finalize answered `failed`. Milton transcribing it
+    /// again (or no longer holding it as failed) returns nil, and the drive asks finalize,
+    /// which deletes this Mac's copy only once it answers that Milton holds the audio.
+    /// Otherwise the outcome to show: still paused, audio gone (Upload again offered when
+    /// this Mac's audio is intact), or retried too often.
+    private func retryOnServer(_ rec: RecoveryJournal.Recording, accountKey: String?) async throws -> Outcome? {
+        if let accountKey, !(await api.isActiveAccount(accountKey)) { throw VoiceError.accountChanged }
+        switch await api.retryRecording(rec.serverID, accountKey: accountKey) {
+        case .transcribing, .notRetryable:
+            try journal.setState(rec.id, .uploaded, from: [.needsAttention])
+            return nil
+        case .stillQuotaPaused:
+            try journal.setState(rec.id, .quotaPaused, from: [.needsAttention], serverStatus: "quota_paused")
+            return .preserved("quota_paused")
+        case .audioGone:
+            guard Self.localAudioIntact(journal, rec.id) else {
+                try journal.setError(rec.id, "\(Self.audioGoneReason), and the audio on this Mac changed")
+                return .preserved("audio_gone")
+            }
+            try journal.setState(rec.id, .deletedOnServer, from: [.needsAttention], error: Self.audioGoneReason)
+            return .preserved("audio_gone")
+        case .retryLimit:
+            try journal.setError(rec.id, "retried too many times")
+            return .preserved("retry_limit")
+        case .failed(let why):
+            return .preserved(why)
+        }
+    }
+
+    /// This Mac still holds the audio it would upload: every FLAC with its journaled size
+    /// and SHA-256, or else every segment intact (it is encoded again from them).
+    static func localAudioIntact(_ journal: RecoveryJournal, _ id: String) -> Bool {
+        let rows = ((try? journal.uploads(id)) ?? []).filter { $0.state != "deleted" }
+        let flacs = !rows.isEmpty && rows.allSatisfy { r in
+            (try? FileDigest.fileDigests(URL(fileURLWithPath: r.flacPath))).map { $0.bytes == r.flacBytes && $0.sha256 == r.sha256 } == true
+        }
+        return flacs || segmentsIntact(journal, id)
     }
 }

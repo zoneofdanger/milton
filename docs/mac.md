@@ -37,9 +37,10 @@ signed for distribution yet; the voice API it calls has been live since 2026-12-
   crash recovery waits for it too; a failed start leaves no files), Dual track or Mic only, a permission banner with Open System Settings, upload and quota
   status, the recordings held on this Mac, five recent recordings, Open Library (⌘L),
   Open `~/Transcripts`, Settings (⌘,) and Quit.
-- A recording held on this Mac (paused over quota, upload stopped, damaged, or deleted on
-  Milton) shows what it waits for and offers Retry (Upload anyway when damaged,
-  Upload again when deleted on Milton), Reveal Audio and Discard, which asks first because
+- A recording held on this Mac (paused over quota, upload stopped, transcription failed on
+  Milton, damaged, or deleted on Milton or its audio gone there) shows what it waits for and
+  offers Retry (Upload anyway when damaged, Upload again when deleted on Milton or its
+  audio is gone there), Reveal Audio and Discard, which asks first because
   the audio is the only copy and then deletes the recording's whole folder (segments,
   FLACs and anything an interrupted step left). Discard and Delete everywhere journal the
   intent first: if a file cannot be removed, the recording stays listed as not yet deleted
@@ -179,6 +180,15 @@ signed for distribution yet; the voice API it calls has been live since 2026-12-
   the recording as it is; a refusal retrying cannot fix (another 4xx, such as
   `invalid_flac` or a CRC mismatch, `failed`, or a failed check) is held
   as needing attention for Retry; `200 quota_paused` waits for Retry.
+- When finalize answers `200 failed` (Milton holds the audio but could not transcribe it),
+  the recording is held as "Transcription failed on Milton" with its audio kept. Retry then
+  calls `POST /v1/recordings/:id/retry` instead of asking finalize again, which would only
+  answer `failed`: `200 transcribing` (or `quota_paused`) goes back to finalize, which
+  deletes the local audio once it answers an accepted status. `409 audio_gone` with the
+  audio on this Mac still matching its checksums marks the recording deleted on Milton
+  ("Milton no longer has its audio"), so Retry becomes Upload again and sends this Mac's
+  copy as a new recording. `409 not_retryable` asks finalize again; `429 retry_limit` keeps
+  it held and says so.
 - Every change of a recording's state names the states it expects, in the journal's own
   `UPDATE … WHERE state IN (…)`, so a step that finishes after a network call never
   overwrites what a Discard, a Delete or a sync did meanwhile; that step stops instead.

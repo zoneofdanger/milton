@@ -68,6 +68,8 @@ final class FakeVoiceBackend: HTTPTransport, @unchecked Sendable {
     private(set) var statusProbes = 0
     private(set) var injectedDisconnects = 0
     var finalizeMode: FinalizeMode = .status("transcribing")
+    /// How `POST /v1/recordings/:id/retry` answers: a status and its body.
+    var retryAnswer: (Int, [String: String]) = (404, ["error": "not_found"])
     /// The account `GET /v1/settings` names.
     var settingsAccountID = "6f1d2c3b-4a5e-4f60-8172-839405162738"
     /// Per bearer, the account `GET /v1/settings` names instead.
@@ -141,6 +143,11 @@ final class FakeVoiceBackend: HTTPTransport, @unchecked Sendable {
             }
             note("create \(id) -> 201")
             return (json(["recording_id": id, "upload_sessions": out, "remaining_seconds": 3600]), http(url, 201))
+        }
+        if method == "POST", path.hasPrefix("/v1/recordings/"), path.hasSuffix("/retry") {
+            let (status, body) = retryAnswer
+            note("retry -> \(status) \(body["status"] ?? body["error"] ?? "")")
+            return (json(body), http(url, status))
         }
         if method == "POST", path.hasPrefix("/v1/recordings/"), path.hasSuffix("/finalize") {
             let id = String(path.dropFirst("/v1/recordings/".count).dropLast("/finalize".count))

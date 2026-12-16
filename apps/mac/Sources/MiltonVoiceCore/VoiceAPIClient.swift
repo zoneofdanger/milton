@@ -341,10 +341,10 @@ public struct VoiceAPIClient: Sendable {
     }
 
     /// The person's Retry on a recording the server holds as `failed` or `quota_paused`.
-    public func retryRecording(_ id: String) async -> ServerRetryOutcome {
+    public func retryRecording(_ id: String, accountKey: String? = nil) async -> ServerRetryOutcome {
         struct Status: Decodable { var status: String }
         do {
-            let s: Status = try await call("POST", "v1/recordings/\(try Self.checkID(id))/retry")
+            let s: Status = try await call("POST", "v1/recordings/\(try Self.checkID(id))/retry", accountKey: accountKey)
             return s.status == "quota_paused" ? .stillQuotaPaused : .transcribing
         } catch let e as VoiceAPIError {
             switch (e.status, e.code) {

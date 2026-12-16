@@ -60,6 +60,8 @@ planted=(
   packages/theme/public/fonts/fictional.key
   packages/forwarded-client/.dev.vars
   packages/runtime/.dev.vars
+  packages/voice/.dev.vars
+  packages/voice/src/secrets.json
   # Files of a kind a line names, which only a "# Never" line keeps out: hidden, a test,
   # or under a hidden, key, pem, node_modules or dist directory.
   packages/forwarded-client/.local.ts

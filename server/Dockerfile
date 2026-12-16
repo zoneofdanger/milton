@@ -6,6 +6,7 @@ COPY server/package.json server/package.json
 COPY packages/theme/package.json packages/theme/package.json
 COPY packages/forwarded-client/package.json packages/forwarded-client/package.json
 COPY packages/runtime/package.json packages/runtime/package.json
+COPY packages/voice/package.json packages/voice/package.json
 COPY apps/site/package.json apps/site/package.json
 COPY apps/auth/package.json apps/auth/package.json
 RUN bun install --frozen-lockfile --filter @milton/server

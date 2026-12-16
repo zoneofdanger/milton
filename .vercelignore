@@ -15,6 +15,9 @@
 !/packages/runtime
 /packages/runtime/*
 !/packages/runtime/package.json
+!/packages/voice
+/packages/voice/*
+!/packages/voice/package.json
 !/server
 /server/*
 !/server/package.json

@@ -1,0 +1,268 @@
+// Deterministic signal checks around speech-to-text, all on 16-bit mono PCM:
+// - the energy gate: a provider hallucinates words on pure digital silence (a
+//   muted mic), so a track or window with no speech region is never sent, and
+//   stray artifacts outside every region are dropped;
+// - the window planner: gemini-3.5-transcribe diarizes at most 30 minutes per
+//   request, so longer tracks are cut at silence into overlapping windows;
+// - the speaker stitcher: labels restart in every window, so each window's
+//   labels are matched to the track's through the words both heard;
+// - the bleed tagger: the mic picks up the call's own audio, so mic speech the
+//   system track overlapped is tagged.
+// Thresholds are the ones Phase 0 measured (docs/voice.md).
+import {
+  GEMINI_CHUNK_MAX_MS,
+  SAMPLE_RATE_HZ,
+  type TimeRange,
+} from "../types.ts";
+import type { TranscribedUtterance } from "./provider.ts";
+
+/** Gate: 30 ms frames; speech when 10 or more frames in a row (300 ms) are
+ * above -40 dBFS. */
+export const GATE_FRAME_MS = 30;
+export const GATE_THRESHOLD_DBFS = -40;
+export const GATE_MIN_FRAMES = 10;
+/** Overlap tagging: 20 ms frames; system audio above -50 dBFS tags the mic in
+ * that frame and the next 200 ms (acoustic delay and reverb). */
+export const BLEED_FRAME_MS = 20;
+export const BLEED_THRESHOLD_DBFS = -50;
+export const BLEED_LOOKBACK_MS = 200;
+/** A mic segment is bleed when at least half its frames are tagged. */
+export const BLEED_MIN_SHARE = 0.5;
+/** Words both windows heard, used to match labels, come from this much audio
+ * before each cut. */
+export const WINDOW_OVERLAP_MS = 30_000;
+
+/** Frame energies in dBFS: 10 log10 of the mean square of samples scaled to
+ * [-1, 1), floored at -120 for digital silence. */
+export function frameDbfs(
+  pcm: Int16Array,
+  frameMs: number,
+  sampleRate = SAMPLE_RATE_HZ,
+): number[] {
+  const size = Math.round((frameMs / 1000) * sampleRate);
+  const out: number[] = [];
+  for (let i = 0; i + size <= pcm.length; i += size) {
+    let sum = 0;
+    for (let k = 0; k < size; k++) sum += (pcm[i + k]! / 32768) ** 2;
+    out.push(10 * Math.log10(sum / size + 1e-12));
+  }
+  return out;
+}
+
+export interface GateResult {
+  /** Speech regions, in milliseconds from the start of the PCM. */
+  regions: TimeRange[];
+  peakDbfs: number;
+  hasSpeech: boolean;
+}
+
+/** The energy gate over a track or window. */
+export function detectSpeech(
+  pcm: Int16Array,
+  {
+    sampleRate = SAMPLE_RATE_HZ,
+    thresholdDbfs = GATE_THRESHOLD_DBFS,
+    minFrames = GATE_MIN_FRAMES,
+  } = {},
+): GateResult {
+  const db = frameDbfs(pcm, GATE_FRAME_MS, sampleRate);
+  const regions: TimeRange[] = [];
+  let run = 0;
+  for (let i = 0; i <= db.length; i++) {
+    if (i < db.length && db[i]! > thresholdDbfs) {
+      run++;
+      continue;
+    }
+    if (run >= minFrames)
+      regions.push({
+        startMs: (i - run) * GATE_FRAME_MS,
+        endMs: i * GATE_FRAME_MS,
+      });
+    run = 0;
+  }
+  // A loop, not Math.max(...db): a 4-hour track has 480,000 frames.
+  const peakDbfs = db.reduce((peak, d) => (d > peak ? d : peak), -120);
+  return { regions, peakDbfs, hasSpeech: regions.length > 0 };
+}
+
+/** Whether a range touches a speech region, allowing tolerance for
+ * timestamp error at either side. */
+export function overlapsSpeech(
+  range: TimeRange,
+  regions: readonly TimeRange[],
+  toleranceMs = 500,
+): boolean {
+  return regions.some(
+    (r) =>
+      range.startMs <= r.endMs + toleranceMs &&
+      range.endMs >= r.startMs - toleranceMs,
+  );
+}
+
+/** One request's audio: [startMs, endMs). It owns the utterances that start in
+ * [ownedStartMs, ownedEndMs); the audio before ownedStartMs is shared with the
+ * previous window, for stitching. */
+export interface TranscribeWindow extends TimeRange {
+  ownedStartMs: number;
+  ownedEndMs: number;
+  hasSpeech: boolean;
+}
+
+/** Cuts a track into windows of at most maxWindowMs (overlap included), each
+ * cut in the middle of the latest silence that keeps the window within
+ * bounds, or at the bound when speech never pauses. A window with no speech
+ * region is marked, so it is never sent. */
+export function planWindows(
+  durationMs: number,
+  regions: readonly TimeRange[],
+  { maxWindowMs = GEMINI_CHUNK_MAX_MS, overlapMs = WINDOW_OVERLAP_MS } = {},
+): TranscribeWindow[] {
+  if (overlapMs * 2 >= maxWindowMs)
+    throw new Error("overlap must be under half the window");
+  const sorted = [...regions].sort((a, b) => a.startMs - b.startMs);
+  const gaps: number[] = [];
+  let speechEnd = 0;
+  for (const r of sorted) {
+    if (r.startMs > speechEnd)
+      gaps.push(Math.floor((speechEnd + r.startMs) / 2));
+    speechEnd = Math.max(speechEnd, r.endMs);
+  }
+  if (durationMs > speechEnd)
+    gaps.push(Math.floor((speechEnd + durationMs) / 2));
+  const windows: TranscribeWindow[] = [];
+  let owned = 0;
+  while (true) {
+    const start = owned === 0 ? 0 : owned - overlapMs;
+    if (durationMs - start <= maxWindowMs) {
+      windows.push(window(start, durationMs, owned, durationMs, sorted));
+      return windows;
+    }
+    const limit = start + maxWindowMs;
+    const cut =
+      gaps.filter((g) => g > owned + maxWindowMs / 2 && g <= limit).at(-1) ??
+      limit;
+    windows.push(window(start, cut, owned, cut, sorted));
+    owned = cut;
+  }
+}
+
+function window(
+  startMs: number,
+  endMs: number,
+  ownedStartMs: number,
+  ownedEndMs: number,
+  regions: readonly TimeRange[],
+): TranscribeWindow {
+  return {
+    startMs,
+    endMs,
+    ownedStartMs,
+    ownedEndMs,
+    hasSpeech: overlapsSpeech({ startMs, endMs }, regions, 0),
+  };
+}
+
+const normalize = (word: string) =>
+  word.toLowerCase().replace(/[^\p{L}\p{N}']/gu, "");
+
+/** Joins per-window transcripts into one, with labels that hold across the
+ * track. Window 0's labels become speaker_1, speaker_2, ... in order of first
+ * appearance. Each later window's label takes the track label whose words it
+ * matched most often in the shared audio (same word, starts within
+ * toleranceMs; at least minVotes, one to one); an unmatched label is a new
+ * speaker. Each window keeps only the utterances it owns. */
+export function stitchSpeakers(
+  windows: readonly {
+    window: TranscribeWindow;
+    utterances: readonly TranscribedUtterance[];
+  }[],
+  { toleranceMs = 250, minVotes = 2 } = {},
+): TranscribedUtterance[] {
+  const out: TranscribedUtterance[] = [];
+  let next = 1;
+  for (const [k, { window: w, utterances }] of windows.entries()) {
+    const map = new Map<string, string>();
+    if (k > 0) {
+      const shared = (u: { startMs: number }) =>
+        u.startMs >= w.startMs && u.startMs < w.ownedStartMs;
+      const heard = out.flatMap((u) =>
+        u.words
+          .filter(shared)
+          .map((word) => ({ ...word, label: u.speakerLabel })),
+      );
+      const votes = new Map<string, number>();
+      for (const u of utterances)
+        for (const word of u.words.filter(shared)) {
+          const text = normalize(word.text);
+          if (!text) continue;
+          let best: (typeof heard)[number] | undefined;
+          for (const h of heard)
+            if (
+              normalize(h.text) === text &&
+              Math.abs(h.startMs - word.startMs) <= toleranceMs &&
+              (!best ||
+                Math.abs(h.startMs - word.startMs) <
+                  Math.abs(best.startMs - word.startMs))
+            )
+              best = h;
+          if (!best) continue;
+          const key = `${u.speakerLabel}\u0000${best.label}`;
+          votes.set(key, (votes.get(key) ?? 0) + 1);
+        }
+      const taken = new Set<string>();
+      for (const [key, n] of [...votes].sort(
+        (a, b) => b[1] - a[1] || (a[0] < b[0] ? -1 : 1),
+      )) {
+        const [local, global] = key.split("\u0000") as [string, string];
+        if (n < minVotes || map.has(local) || taken.has(global)) continue;
+        map.set(local, global);
+        taken.add(global);
+      }
+    }
+    const last = k === windows.length - 1;
+    for (const u of utterances) {
+      if (u.startMs < w.ownedStartMs || (u.startMs >= w.ownedEndMs && !last))
+        continue;
+      if (!map.has(u.speakerLabel))
+        map.set(u.speakerLabel, `speaker_${next++}`);
+      out.push({ ...u, speakerLabel: map.get(u.speakerLabel)! });
+    }
+  }
+  return out;
+}
+
+/** Per 20 ms frame of the system track, whether mic audio in that frame may
+ * be the call's own sound: system audio above the threshold in that frame or
+ * in the lookback before it. */
+export function overlapTags(
+  systemPcm: Int16Array,
+  {
+    sampleRate = SAMPLE_RATE_HZ,
+    thresholdDbfs = BLEED_THRESHOLD_DBFS,
+    lookbackMs = BLEED_LOOKBACK_MS,
+  } = {},
+): boolean[] {
+  const db = frameDbfs(systemPcm, BLEED_FRAME_MS, sampleRate);
+  const lookback = Math.floor(lookbackMs / BLEED_FRAME_MS);
+  let lastActive = -Infinity;
+  return db.map((d, k) => {
+    if (d > thresholdDbfs) lastActive = k;
+    return k - lastActive <= lookback;
+  });
+}
+
+/** For each mic segment, whether it is bleed: at least minShare of its 20 ms
+ * frames are tagged. Frames past the system track's end are untagged. */
+export function tagBleed(
+  segments: readonly TimeRange[],
+  tags: readonly boolean[],
+  { minShare = BLEED_MIN_SHARE } = {},
+): boolean[] {
+  return segments.map(({ startMs, endMs }) => {
+    const first = Math.floor(startMs / BLEED_FRAME_MS);
+    const end = Math.max(first + 1, Math.ceil(endMs / BLEED_FRAME_MS));
+    let tagged = 0;
+    for (let k = first; k < end; k++) if (tags[k]) tagged++;
+    return tagged / (end - first) >= minShare;
+  });
+}

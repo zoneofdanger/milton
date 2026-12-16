@@ -1,0 +1,204 @@
+// Shared voice domain types and limits. The enums mirror the CHECK constraints
+// of Drizzle 0019 (server/src/store/schema.ts); a value outside them is refused
+// by the database too.
+
+export const RECORDING_STATUSES = [
+  "uploading",
+  "quota_paused",
+  "byok_key_error",
+  "transcribing",
+  "transcript_ready",
+  "summarizing",
+  "ready",
+  "summary_failed",
+  "failed",
+] as const;
+export type RecordingStatus = (typeof RECORDING_STATUSES)[number];
+
+export const STT_JOB_STATUSES = [
+  "queued",
+  "submitting",
+  "ambiguous",
+  "processing",
+  "completed",
+  "deleted",
+  "failed",
+] as const;
+export type SttJobStatus = (typeof STT_JOB_STATUSES)[number];
+
+export const CAPTURE_MODES = ["dual_track", "mic_only"] as const;
+export type CaptureMode = (typeof CAPTURE_MODES)[number];
+
+export const AUDIO_RETENTIONS = ["keep", "30d", "delete_after_stt"] as const;
+export type AudioRetention = (typeof AUDIO_RETENTIONS)[number];
+
+/** mic is the person (always self); system is everyone else on the call. */
+export const TRACK_ROLES = ["mic", "system"] as const;
+export type TrackRole = (typeof TRACK_ROLES)[number];
+
+export const SPEAKER_ROLES = ["self", "remote", "unknown"] as const;
+export type SpeakerRole = (typeof SPEAKER_ROLES)[number];
+
+export const CHUNK_KINDS = ["transcript", "summary"] as const;
+export type ChunkKind = (typeof CHUNK_KINDS)[number];
+
+export const TITLE_SOURCES = ["ai", "user"] as const;
+export type TitleSource = (typeof TITLE_SOURCES)[number];
+
+/** A provider id, as voice_byok_keys.provider and voice_stt_jobs.provider check it. */
+export const PROVIDER_ID_PATTERN = /^[a-z0-9_-]{2,32}$/;
+
+// Audio format the Mac app uploads (Core Audio FLAC): 16 kHz, mono, 16-bit.
+export const SAMPLE_RATE_HZ = 16_000;
+export const CHANNELS = 1;
+export const BITS_PER_SAMPLE = 16;
+
+// Quotas, in recorded seconds (docs/voice.md). A recording's seconds count
+// once, whatever its number of tracks.
+/** Paid plan: 5.0 recorded hours per Stripe billing period. */
+export const PAID_VOICE_SECONDS = 18_000;
+/** Cardless trial: 1.0 recorded hour for the trial's lifetime. */
+export const TRIAL_VOICE_SECONDS = 3_600;
+/** Fictional test accounts get none unless the owner sets voice_test_enabled. */
+export const TEST_ACCOUNT_VOICE_SECONDS = 0;
+/** past_due keeps the paid allowance this long after the period starts. */
+export const PAST_DUE_GRACE_MS = 3 * 24 * 60 * 60 * 1000;
+
+// Fair-use bounds, each tied to the constraint it protects.
+/** The Mac app's recording cap (4 hours); longer uploads are refused. */
+export const MAX_RECORDING_MS = 4 * 60 * 60 * 1000;
+/** The largest track a 4-hour recording can need: FLAC never exceeds 16 kHz
+ * 16-bit mono PCM (32,000 bytes a second) by more than its frame headers, so
+ * twice the PCM size is a safe bound on storage per track. */
+export const MAX_TRACK_BYTES = 2 * (MAX_RECORDING_MS / 1000) * 32_000;
+/** gemini-3.5-transcribe diarizes at most 30 minutes per request; windows stay
+ * at 25 minutes or less, overlap included, to keep a margin. */
+export const GEMINI_DIARIZATION_LIMIT_MS = 30 * 60 * 1000;
+export const GEMINI_CHUNK_MAX_MS = 25 * 60 * 1000;
+/** Gemini audio input tokens per second (measured: 60 s of audio billed 1,500
+ * AUDIO tokens), used to settle reservations on what the provider counted. */
+export const GEMINI_AUDIO_TOKENS_PER_SECOND = 25;
+/** Gemini transcribes each track: a dual-track period can use twice its
+ * recorded seconds of provider audio. */
+export const FAIR_USE_GEMINI_SECONDS_PER_PERIOD = 2 * PAID_VOICE_SECONDS;
+/** Summary output cap (gemini-4-hydrogen maxOutputTokens). */
+export const SUMMARY_MAX_OUTPUT_TOKENS = 8_192;
+/** Summaries tried per recording before it is summary_failed; the transcript
+ * stays readable meanwhile. */
+export const MAX_SUMMARIZE_ATTEMPTS = 3;
+/** Database bounds (0019 checks). */
+export const MAX_TITLE_CHARS = 200;
+export const MAX_NAME_CHARS = 100;
+export const MAX_SUGGESTION_EVIDENCE_CHARS = 500;
+export const MAX_CHUNK_CHARS = 8_000;
+export const MAX_SUMMARY_MARKDOWN_BYTES = 262_144;
+
+export interface Recording {
+  id: string;
+  title: string | null;
+  titleSource: TitleSource | null;
+  captureMode: CaptureMode;
+  audioRetention: AudioRetention;
+  status: RecordingStatus;
+  syncSeq: number;
+  recordedAt: Date;
+  durationMs: number | null;
+  space: string | null;
+  deletedAt: Date | null;
+}
+
+export interface Speaker {
+  id: string;
+  recordingId: string;
+  rawLabel: string;
+  displayName: string | null;
+  role: SpeakerRole;
+  personId: string | null;
+}
+
+export interface Segment {
+  speakerId: string;
+  seq: number;
+  startMs: number;
+  endMs: number;
+  text: string;
+  bleedSuppressed: boolean;
+}
+
+export interface Chunk {
+  kind: ChunkKind;
+  chunkIndex: number;
+  startMs: number | null;
+  endMs: number | null;
+  speakerIds: string[];
+  speakerNames: string[];
+  content: string;
+}
+
+export interface SpeakerSuggestion {
+  speakerId: string;
+  name: string;
+  evidence: string;
+}
+
+export interface Summary {
+  title: string;
+  tldr: string;
+  markdown: string;
+  speakerSuggestions: SpeakerSuggestion[];
+}
+
+/** One change a sync reports: the recording as it is now, or its tombstone. */
+export interface SyncChange {
+  recordingId: string;
+  syncSeq: number;
+  deleted: boolean;
+}
+
+/** A time range in milliseconds from the start of a track. */
+export interface TimeRange {
+  startMs: number;
+  endMs: number;
+}
+
+export interface VoiceAllowanceInput {
+  /** Stripe's subscription status as stored; null means no subscription yet. */
+  subscriptionStatus: string | null;
+  currentPeriodStart: Date | null;
+  testAccount: boolean;
+  voiceTestEnabled: boolean;
+  now: Date;
+}
+
+export interface VoiceAllowance {
+  seconds: number;
+  /** voice_usage_periods.period_key: "trial", or "p:" and the period start. */
+  periodKey: string | null;
+}
+
+/** The recorded seconds an account may use now and the period they count
+ * against. Paid (active, or past_due within the grace after the period
+ * starts): 5 hours per Stripe period. Trial (trialing or no status yet): one
+ * hour for the trial's lifetime. Test accounts: none unless voice_test_enabled.
+ * Anything else: none. */
+export function voiceAllowance(input: VoiceAllowanceInput): VoiceAllowance {
+  const none = { seconds: 0, periodKey: null };
+  if (input.testAccount && !input.voiceTestEnabled)
+    return { seconds: TEST_ACCOUNT_VOICE_SECONDS, periodKey: null };
+  const status = input.subscriptionStatus;
+  const start = input.currentPeriodStart;
+  const paid =
+    start !== null &&
+    (status === "active" ||
+      (status === "past_due" &&
+        input.now.getTime() - start.getTime() <= PAST_DUE_GRACE_MS));
+  if (paid) return { seconds: PAID_VOICE_SECONDS, periodKey: periodKey(start) };
+  if (status === null || status === "trialing")
+    return { seconds: TRIAL_VOICE_SECONDS, periodKey: "trial" };
+  return none;
+}
+
+/** The usage period key for a Stripe period start. */
+export function periodKey(currentPeriodStart: Date): string {
+  return `p:${currentPeriodStart.toISOString()}`;
+}

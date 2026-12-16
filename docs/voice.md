@@ -1,8 +1,9 @@
 ---
 name: voice
-description: Milton Voice v0 as built so far: the voice tables and who may touch them, the voice purge record, and what account deletion removes
+description: Milton Voice v0 as built so far: the voice tables and who may touch them, the voice purge record, deletion, and the @milton/voice package
 type: behaviour
 covers:
+  - packages/voice/**
   - server/migrations/018-voice-roles.sql
   - server/migrations/019-voice-purge.up.sql
   - apps/auth/migrations/012-voice-auth-grants.up.sql
@@ -13,7 +14,8 @@ covers:
 Milton Voice records a call on the Mac, transcribes it and summarizes it, and lets the
 person's AIs search the transcripts. Written memos and `get_report` do not change: no
 spoken words reach a report. This file describes what is built; the services, the Mac
-app and the transcript tools come later.
+app and the transcript tools come later. The `@milton/voice` package holds the pieces
+they will share.
 
 ## Tables
 
@@ -68,3 +70,63 @@ app and the transcript tools come later.
   sweep finished. It cascades from the lifecycle operation, not from `users`, so the
   sweep can still find the account's storage after its rows are gone. The lifecycle's
   five progress states do not change.
+
+## The voice package
+
+`packages/voice` (`@milton/voice`) is source only, with no runtime dependencies; no
+service imports it yet. Its tests (`voice.test.ts`) use fictional people, fake fetches
+and a stand-in for Cloud KMS, so they make no network or paid call.
+
+- `types`: the enums the 0019 checks allow, and the limits, each beside its reason:
+  - Quotas count recorded seconds, once per recording whatever its tracks: 5.0 hours
+    (18,000 s) per Stripe billing period on the paid plan, while `active` or within
+    3 days of the period's start when `past_due`; 1.0 hour (3,600 s) for a trial's
+    lifetime (`trialing`, or no subscription yet); none for a test account unless the
+    owner sets `voice_test_enabled`; none otherwise (`voiceAllowance`).
+  - Fair use: recordings of at most 4 hours; transcription windows of at most
+    25 minutes (the model diarizes at most 30); Gemini audio up to twice a period's
+    quota, since a dual-track recording is transcribed twice; summaries of at most
+    8,192 output tokens, tried 3 times before `summary_failed`.
+- `flac`: checks an upload is FLAC as the Mac app records it (16 kHz, mono, 16-bit,
+  at least one sample, a frame after the metadata) and reads its exact duration from
+  STREAMINFO; anything else is refused by code (`not_flac`, `truncated`,
+  `no_streaminfo`, `unsupported_format`, `no_samples`, `no_audio_frames`).
+- `stt/provider`: the `TranscriptionProvider` interface (one track in, timed diarized
+  utterances and billed audio seconds out) and a registry of providers by id, so a
+  person's own provider can be added beside the default without changing callers.
+- `stt/energy-gate`, on 16-bit PCM:
+  - Speech is 300 ms or more of 30 ms frames above −40 dBFS; a track without it is
+    never sent to a provider.
+  - Tracks over 25 minutes are planned as windows of at most 25 minutes with
+    30 seconds of overlap, cut at the latest pause after half a window, or at the
+    bound when speech never pauses. Each window owns the time up to the middle of its
+    overlap with the next.
+  - Speaker labels, which restart in each window, are matched one to one across
+    windows by the words both windows heard (two or more agreeing), then renamed
+    `speaker_1`, `speaker_2` and so on in order of first speech.
+  - Mic speech is bleed when at least half of it falls in 20 ms frames where the
+    system track is above −50 dBFS, or within 200 ms after; bleed stays in the
+    transcript rows but out of the Markdown, the chunks and the summary.
+- `stt/gemini-transcribe`: the default provider, `gemini-3.5-transcribe` through
+  Vertex AI's `v1beta1` API in `locations/global`, asking for verbatim, diarized text
+  with word timestamps from a `gs://` file or inline FLAC. Times are shifted to the
+  whole track; one- and two-character fragments outside detected speech are dropped;
+  billed seconds come from the AUDIO tokens (25 a second). A reply cut short
+  (`MAX_TOKENS`) or blocked is refused, a silent one is empty, and 429 and 5xx errors
+  are marked retryable. Errors carry the HTTP status, never the reply's text.
+- `summarize/gemini-summarize`: `gemini-4-hydrogen` through Vertex AI's `v1` API in
+  `locations/global`, with low thinking and JSON output: a title, a one-line TL;DR, a
+  Markdown summary and suggested names for remote speakers, each kept only with the
+  words that justify it. The transcript is sent as fenced data the model is told not
+  to follow, and every field is checked against the 0019 bounds before it is kept.
+- `crypto/byok`: a person's own provider key is sealed with a fresh 256-bit data key
+  (AES-256-GCM, 96-bit nonce) that Cloud KMS wraps; both layers bind the account,
+  provider and key version as additional authenticated data, so a row copied to
+  another account, provider or version does not open. Only the last 4 characters are
+  shown. The Cloud KMS adapter calls the REST `encrypt` and `decrypt` methods.
+- `markdown`: the file a recording syncs to, `YYYY/MM/YYYY-MM-DD-HHmm-<id>.md` in the
+  person's time zone, where `<id>` is the first 8 characters of the recording id, so a
+  retitled recording keeps its file: YAML frontmatter, the title, the TL;DR and
+  summary, then one `[HH:MM:SS] **Name:** text` line per utterance, escaped as plain
+  text. It also packs transcript lines and summary paragraphs into the bounded
+  `voice_chunks` rows.

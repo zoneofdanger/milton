@@ -21,6 +21,9 @@ final class AppModel {
     @ObservationIgnored private var background: Task<Void, Never>?
     @ObservationIgnored private var countdown: Task<Void, Never>?
     @ObservationIgnored private var silenceStopDeadline: Date?
+    /// Recordings whose capture failed: marked `damaged` before any crash recovery runs, in
+    /// case the journal refused that mark when capture stopped.
+    @ObservationIgnored private var failedCaptures: Set<String> = []
     /// Held for the life of the app: one running copy per user (MiltonVoiceApp).
     @ObservationIgnored private let instanceLock: InstanceLock?
     @ObservationIgnored var pill: FloatingPillController?
@@ -143,9 +146,6 @@ final class AppModel {
 
     func start() {
         guard !isRecording, let journal else { return }
-        let sink: @Sendable (CaptureEngine.Event) -> Void = { [weak self] event in
-            Task { @MainActor in self?.handle(event) }
-        }
         Task {
             if CapturePermissions.microphone == .notDetermined { _ = await CapturePermissions.requestMicrophone() }
             micPermission = CapturePermissions.microphone
@@ -155,7 +155,10 @@ final class AppModel {
                 _ = try CrashRecovery.recoverAll(journal)
                 let s = try RecordingSession(journal: journal, captureMode: captureMode, accountKey: signedIn == nil ? nil : accountKey)
                 created = s
-                let engine = CaptureEngine(session: s, onEvent: sink)
+                let id = s.id
+                let engine = CaptureEngine(session: s) { [weak self] event in
+                    Task { @MainActor in self?.handle(event, recording: id) }
+                }
                 try engine.start()
                 session = s
                 capture = engine
@@ -215,12 +218,20 @@ final class AppModel {
         silenceCountdown = nil
     }
 
-    private func handle(_ event: CaptureEngine.Event) {
+    /// Events from the capture of `recording`; one from an earlier capture changes nothing.
+    private func handle(_ event: CaptureEngine.Event, recording: String) {
+        guard session?.id == recording else {
+            if case .failed = event { failedCaptures.insert(recording) }
+            return
+        }
         switch event {
         case .levels(let l): levels = l
         case .permission(let v): systemAudio = v
         case .routeChange: break
-        case .error(let e): lastError = e
+        case .failed(let why):
+            failedCaptures.insert(recording)
+            stop(reason: "capture_failed")
+            lastError = "Recording stopped: \(why). What was recorded is kept on this Mac; choose Upload anyway or Discard."
         case .silence(let e, let remaining):
             switch e {
             case .warningStarted: startCountdown(remaining)
@@ -245,7 +256,16 @@ final class AppModel {
     // MARK: Upload and sync
 
     func recoverAndUpload() async {
-        if let journal, !isRecording { _ = try? CrashRecovery.recoverAll(journal) }
+        if let journal, !isRecording {
+            // A failed capture is never sealed as whole by crash recovery.
+            for id in failedCaptures {
+                let marked = try? journal.run("""
+                  UPDATE recordings SET state='damaged', sealed_reason='capture_failed', updated_at=? WHERE id=? AND state IN ('recording','sealed')
+                  """, [.real(Date().timeIntervalSince1970), .text(id)])
+                if marked != nil { failedCaptures.remove(id) }
+            }
+            _ = try? CrashRecovery.recoverAll(journal)
+        }
         refreshLocal()
         guard signedIn != nil, let accountKey, let uploads else { return }
         statusLine = "Uploading…"
@@ -305,7 +325,8 @@ final class AppModel {
     static func status(_ r: RecoveryJournal.Recording) -> String {
         switch r.state {
         case .quotaPaused: "Paused: over this period's hours"
-        case .damaged: "Damaged by a crash" + (r.lastError.map { ": \($0)" } ?? "")
+        case .damaged: (r.sealedReason == "capture_failed" ? "Recording stopped early"
+            : r.sealedReason == "packaging" ? "Audio missing or changed" : "Damaged by a crash") + (r.lastError.map { ": \($0)" } ?? "")
         case .needsAttention: "Upload stopped" + (r.lastError.map { ": \($0)" } ?? "")
         case .deletedOnServer: "Deleted on Milton; the audio is still on this Mac"
         default: "Waiting to upload" + (r.lastError.map { " (\($0))" } ?? "")

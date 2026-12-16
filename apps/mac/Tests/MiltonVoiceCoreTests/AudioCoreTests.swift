@@ -222,6 +222,45 @@ final class AudioCoreTests: TempDirTestCase {
         XCTAssertEqual(try j.segments(s.id).map(\.state), ["sealed", "sealed"])
         XCTAssertTrue(s.sealed)
     }
+
+    /// A write that fails mid-recording (the recording's folder stops taking new files, as on
+    /// a full disk) stops capture once, keeps what was written, and marks the recording
+    /// damaged, instead of leaving it running while buffers are dropped.
+    func testCaptureFailureStopsTheRecordingAndMarksItDamaged() throws {
+        let j = try RecoveryJournal(directory: tmp.appendingPathComponent("j"))
+        let s = try RecordingSession(journal: j, captureMode: .micOnly, segmentSeconds: 1)
+        final class Failures: @unchecked Sendable { let lock = NSLock(); var reasons: [String] = [] }
+        let failures = Failures()
+        let engine = CaptureEngine(session: s) { e in
+            if case .failed(let why) = e { failures.lock.withLock { failures.reasons.append(why) } }
+        }
+        let fmt = AVAudioFormat(standardFormatWithSampleRate: 16_000, channels: 1)!
+        try engine.prepareForTesting(micFormat: fmt, systemFormat: nil)
+        func second() -> AVAudioPCMBuffer {
+            let b = AVAudioPCMBuffer(pcmFormat: fmt, frameCapacity: 16_000)!
+            b.frameLength = 16_000
+            for i in 0..<16_000 { b.floatChannelData![0][i] = 0.3 * sin(Float(i) * 0.17) }
+            return b
+        }
+        engine.deliverForTesting(track: "mic", second(), hostTime: HostClock.now)
+        engine.drainForTesting()
+        try FileManager.default.setAttributes([.posixPermissions: 0o500], ofItemAtPath: s.directory.path)
+        defer { try? FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: s.directory.path) }
+        for _ in 0..<3 { engine.deliverForTesting(track: "mic", second(), hostTime: HostClock.now) }
+        engine.drainForTesting()
+        engine.drainForTesting() // the end the failure queued behind them
+        XCTAssertEqual(failures.lock.withLock { failures.reasons.count }, 1, "reported once")
+        XCTAssertTrue(failures.lock.withLock { failures.reasons.first?.hasPrefix("mic") } == true)
+        XCTAssertTrue(s.sealed, "nothing more is accepted")
+        let rec = try XCTUnwrap(j.recording(s.id))
+        XCTAssertEqual(rec.state, .damaged)
+        XCTAssertEqual(rec.sealedReason, "capture_failed")
+        let first = try XCTUnwrap(j.segments(s.id).first)
+        XCTAssertEqual(first.state, "sealed")
+        XCTAssertTrue(FileManager.default.fileExists(atPath: first.path), "what was written is kept")
+        _ = try engine.stop(reason: "user_stop")
+        XCTAssertEqual(try j.recording(s.id)?.state, .damaged, "a later Stop never seals it as whole")
+    }
 }
 
 /// Simulated drift: true host time of each track's samples integrates 1/(fs * (1 + ppm(t))).

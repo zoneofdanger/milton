@@ -3,6 +3,7 @@ import AudioToolbox
 import CoreAudio
 import Darwin
 import Foundation
+import os
 
 // MARK: - Denied system-audio permission detector
 
@@ -279,7 +280,10 @@ public final class CaptureEngine: @unchecked Sendable {
         case silence(SilenceDetector.Event, secondsUntilStop: Double?)
         case permission(SystemAudioPermissionDetector.Verdict)
         case routeChange(String)
-        case error(String)
+        /// Capture could not go on (a write, the journal, a conversion or a device rebuild
+        /// failed): the inputs stop, what was written is kept and the recording is marked
+        /// `damaged`. Sent once.
+        case failed(String)
     }
 
     /// 30 s of samples: the most either silence FIFO holds while its partner stalls.
@@ -313,6 +317,12 @@ public final class CaptureEngine: @unchecked Sendable {
     private var startedAt: Double?
     private var capSignalled = false
     private var checkpointTimer: DispatchSourceTimer?
+    /// Set when a write or conversion failed: nothing more is written, since a partial write
+    /// could shift every later sample.
+    private var writeFailed = false
+    // Shared by every queue.
+    /// Why capture failed, once it has.
+    private let failure = OSAllocatedUnfairLock<String?>(initialState: nil)
     private let onEvent: @Sendable (Event) -> Void
 
     public init(session: RecordingSession, onEvent: @escaping @Sendable (Event) -> Void) {
@@ -446,12 +456,12 @@ public final class CaptureEngine: @unchecked Sendable {
     /// new hardware format and a new tap come in, the next mic buffer anchors the new clock,
     /// and the engine starts again.
     private func rebuildMicLocked() {
-        guard !stopped, !session.sealed else { return }
+        guard !stopped, !session.sealed, failure.withLock({ $0 }) == nil else { return }
         if micTapInstalled { engine.inputNode.removeTap(onBus: 0); micTapInstalled = false }
         engine.stop()
         engineRunning = false
         let fmt = engine.inputNode.outputFormat(forBus: 0)
-        guard fmt.sampleRate > 0, fmt.channelCount > 0 else { onEvent(.error("mic: no input device after the change")); return }
+        guard fmt.sampleRate > 0, fmt.channelCount > 0 else { failCapture("mic: no input device after the change"); return }
         do {
             let conv = try TrackConverter(inputFormat: fmt)
             work.sync {
@@ -464,14 +474,14 @@ public final class CaptureEngine: @unchecked Sendable {
             try engine.start()
             engineRunning = true
         } catch {
-            onEvent(.error("mic: restart after a device change failed: \(error)"))
+            failCapture("mic: restart after a device change failed: \(error)")
         }
     }
 
     // MARK: Samples (work queue)
 
     private func ingest(track: String, _ buf: AVAudioPCMBuffer, hostTime: UInt64) {
-        guard !session.sealed else { return }
+        guard !session.sealed, !writeFailed else { return }
         do {
             if track == "system", let ch = buf.floatChannelData {
                 let before = permission.verdict
@@ -498,8 +508,23 @@ public final class CaptureEngine: @unchecked Sendable {
             if now - lastLevelsAt > 0.05 { lastLevelsAt = now; onEvent(.levels(levels)) }
             runSilenceDetector()
         } catch {
-            onEvent(.error("\(track): \(error)"))
+            writeFailed = true
+            failCapture("\(track): \(error)")
         }
+    }
+
+    /// Stops capture for good after a failure, from any queue: the event goes out once, the
+    /// inputs stop, and on `work`, after what it already holds, the recording ends `damaged`.
+    func failCapture(_ reason: String) {
+        let first = failure.withLock { f -> Bool in
+            guard f == nil else { return false }
+            f = reason
+            return true
+        }
+        guard first else { return }
+        onEvent(.failed(reason))
+        lifecycle.async { [self] in teardownLocked() }
+        work.async { [self] in _ = try? endLocked(reason: "capture_failed", trimAt: nil) }
     }
 
     /// Feeds the shared detector aligned frames; a track not captured, or stalled while the
@@ -525,7 +550,11 @@ public final class CaptureEngine: @unchecked Sendable {
     /// Once a second: the durability point, and the 4-hour cap by the clock and by samples,
     /// which hold even when a stalled track keeps the detector from advancing.
     private func tick() {
-        do { try session.checkpoint() } catch { onEvent(.error("checkpoint: \(error)")) }
+        guard !writeFailed, failure.withLock({ $0 }) == nil else { return }
+        do { try session.checkpoint() } catch {
+            writeFailed = true
+            return failCapture("checkpoint: \(error)")
+        }
         guard !capSignalled, let t0 = startedAt else { return }
         let cap = silence.config.maxDuration
         let frames = session.tracks.map { session.frames($0) }.max() ?? 0
@@ -535,13 +564,32 @@ public final class CaptureEngine: @unchecked Sendable {
         }
     }
 
-    /// The converter's held-back tail, written to its track.
+    /// The converter's held-back tail, written to its track (work queue).
     private func drainConverter(_ track: String) {
-        guard let c = track == "mic" ? micConverter : sysConverter else { return }
+        guard !writeFailed, let c = track == "mic" ? micConverter : sysConverter else { return }
         do {
             let tail = try c.flush()
             if !tail.isEmpty { try session.append(track: track, samples: PCM.toInt16(tail)) }
-        } catch { onEvent(.error("\(track) flush: \(error)")) }
+        } catch {
+            writeFailed = true
+            failCapture("\(track) flush: \(error)")
+        }
+    }
+
+    /// Ends the recording (work queue): the converters' tails written, then sealed; or, once
+    /// capture has failed, sealed as far as the disk allows and marked `damaged`, so nothing
+    /// presents it as whole. Idempotent.
+    private func endLocked(reason: String, trimAt: Double?) throws -> RecordingSession.SealReport {
+        drainConverter("mic")
+        drainConverter("system")
+        return try sealLocked(reason: reason, trimAt: trimAt)
+    }
+
+    /// Seals, or after a failure ends the recording damaged. Safe off the work queue (the
+    /// session locks itself).
+    private func sealLocked(reason: String, trimAt: Double?) throws -> RecordingSession.SealReport {
+        if let why = failure.withLock({ $0 }) { return try session.fail(reason: "capture_failed", error: why) }
+        return try session.sealAll(reason: reason, trimAt: trimAt)
     }
 
     /// "Keep recording" on the 14-minute warning.
@@ -571,11 +619,7 @@ public final class CaptureEngine: @unchecked Sendable {
     /// to the 4-hour limit.
     public func stop(reason: String, trimAt: Double? = nil) throws -> RecordingSession.SealReport {
         lifecycle.sync { teardownLocked() }
-        return try work.sync {
-            drainConverter("mic")
-            drainConverter("system")
-            return try session.sealAll(reason: reason, trimAt: trimAt)
-        }
+        return try work.sync { try endLocked(reason: reason, trimAt: trimAt) }
     }
 
     /// The `willSleep` path, local only (no network call): stop the inputs first, give the
@@ -589,13 +633,9 @@ public final class CaptureEngine: @unchecked Sendable {
         let drained = DispatchSemaphore(value: 0)
         work.async { drained.signal() }
         guard drained.wait(timeout: .now() + drainBudget) == .success else {
-            return try session.sealAll(reason: "will_sleep")
+            return try sealLocked(reason: "will_sleep", trimAt: nil)
         }
-        return try work.sync {
-            drainConverter("mic")
-            drainConverter("system")
-            return try session.sealAll(reason: "will_sleep")
-        }
+        return try work.sync { try endLocked(reason: "will_sleep", trimAt: nil) }
     }
 
     // MARK: Tests
@@ -616,6 +656,9 @@ public final class CaptureEngine: @unchecked Sendable {
         guard let copy = PCM.copy(buf) else { return }
         work.async { self.ingest(track: track, copy, hostTime: hostTime) }
     }
+
+    /// Waits until the capture queue has handled everything given to it so far.
+    func drainForTesting() { work.sync {} }
 }
 
 /// Microphone and system-audio permission state, read without prompting.

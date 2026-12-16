@@ -111,6 +111,25 @@ public final class RecordingSession: @unchecked Sendable {
         public var framesPerTrack: [String: Int64]
     }
 
+    /// Ends a recording whose capture failed: each open segment sealed as far as the disk
+    /// allows, nothing more accepted, and the recording marked `damaged` (unless it has
+    /// already moved past `sealed`), so it is never packaged as whole. Idempotent.
+    @discardableResult
+    public func fail(reason: String, error: String) throws -> SealReport {
+        let t0 = monotonicSeconds()
+        lock.lock(); defer { lock.unlock() }
+        var n = 0, fs = 0
+        for t in captureMode.tracks {
+            if let w = writers[t], (try? sealCurrent(t)) != nil { n += 1; fs += w.fullFsyncCount }
+        }
+        _sealed = true
+        try journal.run("""
+          UPDATE recordings SET state='damaged', sealed_reason=?, last_error=?, updated_at=?
+          WHERE id=? AND state IN ('recording','sealed')
+          """, [.text(reason), .text(error), .real(Date().timeIntervalSince1970), .text(id)])
+        return SealReport(seconds: monotonicSeconds() - t0, segmentsSealed: n, fullFsyncs: fs, framesPerTrack: totals)
+    }
+
     /// Local-only seal: F_FULLFSYNC, patch the CAF headers, commit the journal. Makes no
     /// network call, so it is safe inside `willSleep`. Idempotent.
     @discardableResult

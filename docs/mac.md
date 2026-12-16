@@ -36,8 +36,8 @@ signed for distribution yet; the voice API it calls has been live since 2026-12-
   track or Mic only, a permission banner with Open System Settings, upload and quota
   status, the recordings held on this Mac, five recent recordings, Open Library (⌘L),
   Open `~/Transcripts`, Settings (⌘,) and Quit.
-- A recording held on this Mac (paused over quota, upload stopped, damaged by a crash, or
-  deleted on Milton) shows what it waits for and offers Retry (Upload anyway when damaged,
+- A recording held on this Mac (paused over quota, upload stopped, damaged, or deleted on
+  Milton) shows what it waits for and offers Retry (Upload anyway when damaged,
   Upload again when deleted on Milton), Reveal Audio and Discard, which asks first because
   the audio is the only copy and then deletes the recording's whole folder (segments,
   FLACs and anything an interrupted step left). Another account's recordings are listed,
@@ -69,6 +69,10 @@ signed for distribution yet; the voice API it calls has been live since 2026-12-
 - Every device and engine change (start, stop, the sleep seal, a configuration change,
   ending the probe) runs on one serial queue; samples are copied out of the device buffer
   inside its callback and converted and written on a second serial queue.
+- A capture failure (a write, the journal, a conversion or a device rebuild fails) stops
+  the recording at once rather than dropping buffers: the inputs stop, each segment is
+  sealed as far as the disk allows, and the recording is marked `damaged` ("Recording
+  stopped early" and the reason) for the person to Upload anyway or Discard.
 - An engine configuration change (a new input device or format) is journaled, the old tap
   and converter are replaced by ones for the new format (the old tail written), the next
   buffer anchors the new clock, and the engine restarts.

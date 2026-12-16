@@ -134,6 +134,20 @@ export const stageFailedLine = (
   });
 const logStageFailed = (stage: "transcribe" | "summarize", reason: string) =>
   console.log(stageFailedLine(stage, reason));
+/** The line printed when a stage's fast tries are used on an error that may
+ * pass and it waits for a slow round (store.ts, SLOW_RETRY_SECONDS). A
+ * WARNING, so it opens no alert; the stage-failed line follows only if the
+ * last round fails too. Fixed codes only. */
+export const stageWaitingLine = (
+  stage: "transcribe" | "summarize",
+  reason: string,
+) =>
+  JSON.stringify({
+    severity: "WARNING",
+    message: "voice_stage_waiting",
+    stage,
+    reason,
+  });
 
 /** The line printed for a stage task whose body does not parse: a broken
  * task shape (an enqueue and the worker disagreeing), which would otherwise
@@ -202,18 +216,47 @@ export function createVoiceWorker(
     return true;
   }
 
-  /** Ends a stage that failed outside the provider (a publish), letting
-   * Cloud Tasks try again. */
+  /** Ends a try that threw. An error that may pass is tried again through
+   * Cloud Tasks (503) while the round has tries left, then waits for a slow
+   * round (200, so Cloud Tasks drops the task and the reaper requeues it
+   * when due), and fails only after the last round. Any other error fails
+   * at once. */
+  async function stageEnded(
+    lease: Lease,
+    stage: "transcribe" | "summarize",
+    code: string,
+    mayPass: boolean,
+  ) {
+    const failedStatus = stage === "transcribe" ? "failed" : "summary_failed";
+    const max =
+      stage === "transcribe" ? MAX_TRANSCRIBE_ATTEMPTS : MAX_SUMMARIZE_ATTEMPTS;
+    if (mayPass && lease.attempts < max) {
+      await store.release(lease, stage, "retry", code);
+      return reply({ status: "retry" }, 503);
+    }
+    const end = await store.release(
+      lease,
+      stage,
+      mayPass ? "exhausted" : "failed",
+      code,
+    );
+    if (end === "waiting") {
+      console.log(stageWaitingLine(stage, code));
+      return reply({ status: "waiting" });
+    }
+    if (end === "failed") logStageFailed(stage, code);
+    return reply({ status: failedStatus });
+  }
+
+  /** Ends a stage that failed outside the provider (a publish): a database
+   * that may answer later, so tried again like a provider outage. */
   async function publishFailed(
     lease: Lease,
     stage: "transcribe" | "summarize",
     error: unknown,
   ) {
     logUnexpected("voice_publish", error);
-    await store
-      .release(lease, stage, "retry", "publish_failed")
-      .catch(() => {});
-    return reply({ status: "retry" }, 503);
+    return stageEnded(lease, stage, "publish_failed", true);
   }
 
   async function transcribe(lease: Lease) {
@@ -241,29 +284,19 @@ export function createVoiceWorker(
       // Deleted, closing or taken over meanwhile: nothing more to do.
       if (error instanceof LeaseLostError)
         return reply({ status: "discarded" });
-      // Only what may pass later is tried again; a refused file, a blocked
-      // or truncated reply or a 4xx fails at once.
-      const again =
-        retryable(error) && lease.attempts < MAX_TRANSCRIBE_ATTEMPTS;
       if (
         !(error instanceof TranscriptionError) &&
         !(error instanceof FlacError)
       )
         logUnexpected("voice_transcribe", error);
-      const code = errorCode(error);
-      if (
-        (await store.release(
-          lease,
-          "transcribe",
-          again ? "retry" : "failed",
-          code,
-        )) &&
-        !again
-      )
-        logStageFailed("transcribe", code);
-      return again
-        ? reply({ status: "retry" }, 503)
-        : reply({ status: "failed" });
+      // Only what may pass later is tried again; a refused file, a blocked
+      // or truncated reply or a 4xx fails at once.
+      return stageEnded(
+        lease,
+        "transcribe",
+        errorCode(error),
+        retryable(error),
+      );
     }
     let published;
     try {
@@ -312,25 +345,11 @@ export function createVoiceWorker(
             signal: AbortSignal.timeout(STAGE_TIMEOUT_MS),
           });
     } catch (error) {
-      const again = retryable(error) && lease.attempts < MAX_SUMMARIZE_ATTEMPTS;
       // As in transcribe: anything but the summarizer's own refusal is
       // logged (its class and code only).
       if (!(error instanceof SummarizeError))
         logUnexpected("voice_summarize", error);
-      const code = errorCode(error);
-      if (
-        (await store.release(
-          lease,
-          "summarize",
-          again ? "retry" : "failed",
-          code,
-        )) &&
-        !again
-      )
-        logStageFailed("summarize", code);
-      return again
-        ? reply({ status: "retry" }, 503)
-        : reply({ status: "summary_failed" });
+      return stageEnded(lease, "summarize", errorCode(error), retryable(error));
     }
     if (summary === "silent") {
       await store.release(lease, "summarize", "failed", "no_speech");
@@ -376,8 +395,8 @@ export function createVoiceWorker(
 
   /** One pass of upkeep, each kind bounded and each item on its own, so
    * one failure never ends the pass:
-   * - requeues stages whose lease expired or that were never leased,
-   *   failing those past their attempts;
+   * - requeues stages whose lease expired, whose task or enqueue was lost,
+   *   or whose slow round is due, failing those past their round's tries;
    * - tombstones uploads abandoned over a day;
    * - clears tombstones' storage (sessions ended, objects deleted, checked
    *   empty) before marking it cleared;

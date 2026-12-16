@@ -185,18 +185,31 @@ memory ([cloud](deploy/cloud.md#voice-services)): a 4-hour track's samples
   Only errors that may pass later are retried: rate limits and 5xx, a dropped, reset or
   refused connection to Vertex AI, Cloud Storage, Cloud Tasks or the metadata server
   (recorded as `network_error`), a deadline (`timeout`), and a reply that could not be
-  read or parsed. They are retried 3 times in all, with 503 so Cloud Tasks backs off; a
-  refused file, a blocked or truncated reply or another 4xx fails at once. Any error
-  other than the provider's or summarizer's own refusal or a refused file is logged by
-  class and code (`unexpected_error`). A failed publish releases the lease for a retry.
+  read or parsed. They are tried 3 times a round, the first two answering 503 so Cloud
+  Tasks backs off (30 to 300 s). The third ends the round: the recording keeps its
+  status (`transcribing` or `summarizing`; no new status), records the code, and waits
+  for a slow round (`retry_round`, `retry_at`): 15 minutes, then 1, 4 and 12 hours
+  (`SLOW_RETRY_SECONDS`, about 17 hours in all, so an outage or a spent daily quota
+  can pass). The delivery answers 200 `waiting`, so Cloud Tasks drops it, and prints
+  `{"severity":"WARNING","message":"voice_stage_waiting","stage":…,"reason":…}`; the
+  reaper requeues it when due with the round's tries counted afresh, and a delivery
+  that arrives meanwhile is skipped. Only the last round's last try fails it. A refused
+  file, a blocked or truncated reply or another 4xx fails at once. Any error other than
+  the provider's or summarizer's own refusal or a refused file is logged by class and
+  code (`unexpected_error`). A failed publish is tried again the same way.
 - Summarize sends the transcript without bleed (none left: `summary_failed`), and
   publishes the title (unless the person set one), the TL;DR, the Markdown summary as
-  the current version, suggested speaker names, and chunks, retried 3 times.
+  the current version, suggested speaker names, and chunks, tried in the same rounds.
+  Each stage counts its round's tries on the recording (`transcribe_attempts`,
+  `summarize_attempts`); a transcript published starts the summary's count and rounds
+  afresh.
 - A stage that ends failed for good prints one line on stdout: an error that is never
-  retried, or a retryable one on the last try, fails on that delivery (through the
-  release); a stage whose tries were already used (say, by failed publishes) fails at the
-  next delivery (`transcribe_attempts`, `summary_attempts`); the reaper fails a stalled
-  one as `stalled`. The line is
+  retried, or a retryable one on the last try of the last slow round, fails on that
+  delivery (through the release); a stage whose round's tries were already used by
+  deliveries that never answered (a worker that died, say on a file that runs it out of
+  memory) fails at the next delivery (`transcribe_attempts`, `summary_attempts`) and
+  gets no slow rounds, which only errors that may pass earn; the reaper fails a stalled
+  one the same way, as `stalled`. The line is
   `{"severity":"ERROR","message":"voice_stage_failed","stage":"transcribe"|"summarize","reason":…}`,
   `reason` being the fixed code the recording stores: never an account, recording, text
   or provider message. A retry, a discard and a silent call (`no_speech`) print none. The
@@ -209,9 +222,10 @@ memory ([cloud](deploy/cloud.md#voice-services)): a 4-hour track's samples
     after it was set (`enqueued_at`, written when an enqueue succeeds or a delivery
     answers retry; the enqueue runs right after the commit and gives up after 10 s), or
     one queued 6 hours and never leased (2 dispatches at once and stages of at most 15
-    minutes clear a backlog of 48 in that time). A stage only waiting its turn in the
-    queue is left alone. Every condition is rechecked under the row lock, and stages
-    past their tries are failed;
+    minutes clear a backlog of 48 in that time); and, under a new version too, stages
+    whose slow round is due (`retry_at`). A stage only waiting its turn in the queue, or
+    its slow round, is left alone. Every condition is rechecked under the row lock, and
+    a lost stage past its round's tries is failed;
   - tombstones up to 50 uploads left in `uploading` over 24 hours;
   - clears up to 50 tombstones' storage (sessions ended, prefixes deleted, a listing
     empty) and sets `storage_cleared_at`;

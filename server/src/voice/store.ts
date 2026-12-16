@@ -60,6 +60,9 @@ export interface RecordingRow {
   stage_version: number;
   lease_id: string | null;
   summarize_attempts: number;
+  transcribe_attempts: number;
+  retry_round: number;
+  retry_at: Date | null;
   audio_tracks: AudioTrack[] | null;
   upload_sessions: UploadSession[] | null;
   duration_ms: number | null;
@@ -78,9 +81,18 @@ export interface Quota {
   period_key: string | null;
 }
 
-/** Transcription tried this many times (Cloud Tasks retries and reaped
- * leases together) before the recording is failed. */
+/** Transcription tried this many times in a round (Cloud Tasks retries and
+ * reaped leases together) before the round ends: in a slow round while the
+ * error may pass (SLOW_RETRY_SECONDS), failed otherwise. */
 export const MAX_TRANSCRIBE_ATTEMPTS = 3;
+/** The waits before each slow round, once a stage's fast tries are used on
+ * an error that may pass (an outage, a rate limit, a dropped connection):
+ * 15 minutes, 1, 4 and 12 hours. Cloud Tasks' own backoff (30 to 300 s)
+ * spans only minutes, while a provider outage or a spent daily quota lasts
+ * hours; these reach about 17 hours, past a quota day's reset, before the
+ * recording is failed for the person to retry. Each round runs the stage's
+ * full tries again, so the total stays bounded. */
+export const SLOW_RETRY_SECONDS = [900, 3600, 4 * 3600, 12 * 3600] as const;
 /** A stage's lease: Cloud Run's 900 s request timeout plus a margin, so a
  * lease outlives the request holding it. */
 export const LEASE_SECONDS = 960;
@@ -111,7 +123,7 @@ export const READABLE: readonly RecordingStatus[] = [
 ];
 
 const RECORDING_COLUMN_NAMES =
-  "id,user_id,sync_seq,title,title_source,capture_mode,space,audio_retention,status,stage_version,lease_id,summarize_attempts,audio_tracks,upload_sessions,duration_ms,recorded_at,error_code,deleted_at,finalized_at,storage_cleared_at,updated_at";
+  "id,user_id,sync_seq,title,title_source,capture_mode,space,audio_retention,status,stage_version,lease_id,summarize_attempts,transcribe_attempts,retry_round,retry_at,audio_tracks,upload_sessions,duration_ms,recorded_at,error_code,deleted_at,finalized_at,storage_cleared_at,updated_at";
 const RECORDING_COLUMNS = sql.raw(RECORDING_COLUMN_NAMES);
 /** The same columns of voice_recordings aliased r, beside a join. */
 const R_COLUMNS = sql.raw(
@@ -124,6 +136,9 @@ const asRecording = (row: Record<string, unknown>): RecordingRow => ({
   sync_seq: Number(row.sync_seq),
   stage_version: Number(row.stage_version),
   summarize_attempts: Number(row.summarize_attempts),
+  transcribe_attempts: Number(row.transcribe_attempts),
+  retry_round: Number(row.retry_round),
+  retry_at: row.retry_at ? new Date(row.retry_at as string) : null,
   duration_ms: row.duration_ms === null ? null : Number(row.duration_ms),
   recorded_at: new Date(row.recorded_at as string),
   updated_at: new Date(row.updated_at as string),
@@ -148,7 +163,7 @@ const sameTracks = (a: UploadSession[] | null, b: UploadSession[]) => {
 };
 /** What a tombstone keeps: its id, sync sequence and what storage it still
  * owes (upload_sessions, audio_tracks) until storage_cleared_at is set. */
-const TOMBSTONE = sql`deleted_at=now(),storage_cleared_at=NULL,title=NULL,title_source=NULL,space=NULL,time_anchors=NULL,lease_id=NULL,lease_expires_at=NULL,stage_version=stage_version+1,enqueued_at=NULL`;
+const TOMBSTONE = sql`deleted_at=now(),storage_cleared_at=NULL,title=NULL,title_source=NULL,space=NULL,time_anchors=NULL,lease_id=NULL,lease_expires_at=NULL,stage_version=stage_version+1,enqueued_at=NULL,retry_at=NULL`;
 
 export const notFound = () =>
   new StoreError("not_found", "No such recording.", 404);
@@ -1067,12 +1082,16 @@ export function voiceWorkerStore(db: StoreDatabase) {
             : ["transcript_ready", "summarizing"];
         if (!expected.includes(recording.status)) return { skip: "stale" };
         if (row.free !== true) return { skip: "leased" };
+        // Waiting for a slow round: the reaper requeues it when due.
+        if (recording.retry_at !== null) return { skip: "waiting" };
         let attempts: number;
         if (stage === "transcribe") {
-          const jobs = await tx.query<{ attempts: number }>(
-            sql`UPDATE voice_stt_jobs SET attempts=attempts+1,status='processing',updated_at=now() WHERE user_id=${task.user_id} AND recording_id=${task.recording_id} RETURNING attempts`,
+          // voice_stt_jobs.attempts keeps the lifetime count; the round's
+          // tries are the recording's.
+          await tx.query(
+            sql`UPDATE voice_stt_jobs SET attempts=attempts+1,status='processing',updated_at=now() WHERE user_id=${task.user_id} AND recording_id=${task.recording_id}`,
           );
-          attempts = Math.max(0, ...jobs.map((j) => Number(j.attempts)));
+          attempts = recording.transcribe_attempts + 1;
           if (attempts > MAX_TRANSCRIBE_ATTEMPTS) {
             await failTranscription(tx, task.user_id, task.recording_id);
             return { skip: "failed", failed: "transcribe_attempts" };
@@ -1098,7 +1117,7 @@ export function voiceWorkerStore(db: StoreDatabase) {
             sql`status='summarizing'`,
           );
         await tx.query(
-          sql`UPDATE voice_recordings SET lease_id=${leaseId},lease_expires_at=now()+make_interval(secs=>${LEASE_SECONDS}),updated_at=now()${stage === "summarize" ? sql`,summarize_attempts=summarize_attempts+1` : sql``} WHERE user_id=${task.user_id} AND id=${task.recording_id}`,
+          sql`UPDATE voice_recordings SET lease_id=${leaseId},lease_expires_at=now()+make_interval(secs=>${LEASE_SECONDS}),updated_at=now(),${stage === "summarize" ? sql`summarize_attempts=summarize_attempts+1` : sql`transcribe_attempts=transcribe_attempts+1`} WHERE user_id=${task.user_id} AND id=${task.recording_id}`,
         );
         return {
           lease: {
@@ -1175,7 +1194,7 @@ export function voiceWorkerStore(db: StoreDatabase) {
           tx,
           lease.userId,
           lease.recordingId,
-          sql`status='transcript_ready',stage_version=${stage},lease_id=NULL,lease_expires_at=NULL,enqueued_at=NULL,error_code=NULL`,
+          sql`status='transcript_ready',stage_version=${stage},lease_id=NULL,lease_expires_at=NULL,enqueued_at=NULL,error_code=NULL,retry_round=0,retry_at=NULL,summarize_attempts=0`,
         );
         return { stage_version: stage, recording: row };
       });
@@ -1241,17 +1260,28 @@ export function voiceWorkerStore(db: StoreDatabase) {
     async release(
       lease: Lease,
       stage: "transcribe" | "summarize",
-      outcome: "retry" | "failed",
+      outcome: "retry" | "exhausted" | "failed",
       code: string,
-    ) {
+    ): Promise<"retry" | "waiting" | "failed" | null> {
       return db.transaction(async (tx) => {
-        if (!(await lockIfLive(tx, lease.userId))) return false;
-        if (!(await fenced(tx, lease))) return false;
+        if (!(await lockIfLive(tx, lease.userId))) return null;
+        const row = await fenced(tx, lease);
+        if (!row) return null;
         if (outcome === "retry") {
           await tx.query(
             sql`UPDATE voice_recordings SET lease_id=NULL,lease_expires_at=NULL,enqueued_at=now(),error_code=${code},updated_at=now() WHERE user_id=${lease.userId} AND id=${lease.recordingId}`,
           );
-          return true;
+          return "retry";
+        }
+        // Fast tries used on an error that may pass: wait for the next slow
+        // round, status unchanged (nothing for a sync to show), its tries
+        // counted afresh.
+        const wait = SLOW_RETRY_SECONDS[row.retry_round];
+        if (outcome === "exhausted" && wait !== undefined) {
+          await tx.query(
+            sql`UPDATE voice_recordings SET lease_id=NULL,lease_expires_at=NULL,enqueued_at=NULL,retry_round=retry_round+1,retry_at=now()+make_interval(secs=>${wait}),${stage === "transcribe" ? sql`transcribe_attempts=0` : sql`summarize_attempts=0`},error_code=${code},updated_at=now() WHERE user_id=${lease.userId} AND id=${lease.recordingId}`,
+          );
+          return "waiting";
         }
         if (stage === "transcribe")
           await failTranscription(tx, lease.userId, lease.recordingId, code);
@@ -1262,7 +1292,7 @@ export function voiceWorkerStore(db: StoreDatabase) {
             lease.recordingId,
             sql`status='summary_failed',lease_id=NULL,lease_expires_at=NULL,error_code=${code}`,
           );
-        return true;
+        return "failed";
       });
     },
 
@@ -1405,8 +1435,8 @@ export function voiceWorkerStore(db: StoreDatabase) {
         ORDER BY r.updated_at LIMIT ${limit}`);
     },
 
-    /** Requeues one stalled stage under a new version, or fails it once its
-     * attempts are used. Answers what to enqueue, or which stage it failed
+    /** Requeues one stalled stage under a new version (a slow round now due
+     * among them), or fails it once its round's tries are used. Answers what to enqueue, or which stage it failed
      * and the code recorded, or null when it left the row alone. */
     async reap(row: { user_id: string; id: string; stage_version: number }) {
       return db.transaction(async (tx) => {
@@ -1422,18 +1452,20 @@ export function voiceWorkerStore(db: StoreDatabase) {
         const recording = asRecording(current);
         const stage =
           recording.status === "transcribing" ? "transcribe" : "summarize";
-        if (stage === "transcribe") {
-          const jobs = await tx.query<{ attempts: number }>(
-            sql`SELECT attempts FROM voice_stt_jobs WHERE user_id=${row.user_id} AND recording_id=${row.id}`,
-          );
-          if (
-            Math.max(0, ...jobs.map((j) => Number(j.attempts))) >=
-            MAX_TRANSCRIBE_ATTEMPTS
-          ) {
-            await failTranscription(tx, row.user_id, row.id, "stalled");
-            return { failed: "transcribe" as const, reason: "stalled" };
-          }
-        } else if (recording.summarize_attempts >= MAX_SUMMARIZE_ATTEMPTS) {
+        // A lease or task lost after the round's last try fails the stage:
+        // a stage that keeps dying (a file that runs the worker out of
+        // memory) is not given slow rounds, which only errors that may
+        // pass earn. A slow round now due had its tries reset when it began
+        // to wait, so it is requeued.
+        const used =
+          stage === "transcribe"
+            ? recording.transcribe_attempts >= MAX_TRANSCRIBE_ATTEMPTS
+            : recording.summarize_attempts >= MAX_SUMMARIZE_ATTEMPTS;
+        if (used && stage === "transcribe") {
+          await failTranscription(tx, row.user_id, row.id, "stalled");
+          return { failed: "transcribe" as const, reason: "stalled" };
+        }
+        if (used) {
           await touch(
             tx,
             row.user_id,
@@ -1444,7 +1476,7 @@ export function voiceWorkerStore(db: StoreDatabase) {
         }
         const version = recording.stage_version + 1;
         await tx.query(
-          sql`UPDATE voice_recordings SET stage_version=${version},lease_id=NULL,lease_expires_at=NULL,enqueued_at=NULL,updated_at=now() WHERE user_id=${row.user_id} AND id=${row.id}`,
+          sql`UPDATE voice_recordings SET stage_version=${version},lease_id=NULL,lease_expires_at=NULL,enqueued_at=NULL,retry_at=NULL,updated_at=now() WHERE user_id=${row.user_id} AND id=${row.id}`,
         );
         return {
           stage: stage as "transcribe" | "summarize",
@@ -1543,13 +1575,15 @@ export function voiceWorkerStore(db: StoreDatabase) {
 
 /** A stage the reaper may requeue, for the recording aliased r: live, in a
  * stage, and either leased past its expiry (its worker died), or not leased
- * and either never known to be queued for ENQUEUE_GRACE_SECONDS (the enqueue
- * was lost) or queued for QUEUED_WAIT_SECONDS (the task was). A stage only
- * waiting its turn in the queue is left to Cloud Tasks. */
+ * and either due for its slow round (retry_at), or, not waiting for one,
+ * never known to be queued for ENQUEUE_GRACE_SECONDS (the enqueue was lost)
+ * or queued for QUEUED_WAIT_SECONDS (the task was). A stage only waiting its
+ * turn in the queue, or its slow round, is left alone. */
 const STALLED = sql`r.deleted_at IS NULL AND r.status IN ('transcribing','transcript_ready','summarizing')
   AND ((r.lease_id IS NOT NULL AND r.lease_expires_at<now())
-    OR (r.lease_id IS NULL AND r.enqueued_at IS NULL AND r.updated_at<now()-make_interval(secs=>${ENQUEUE_GRACE_SECONDS}))
-    OR (r.lease_id IS NULL AND r.enqueued_at<now()-make_interval(secs=>${QUEUED_WAIT_SECONDS})))`;
+    OR (r.lease_id IS NULL AND r.retry_at<=now())
+    OR (r.lease_id IS NULL AND r.retry_at IS NULL AND r.enqueued_at IS NULL AND r.updated_at<now()-make_interval(secs=>${ENQUEUE_GRACE_SECONDS}))
+    OR (r.lease_id IS NULL AND r.retry_at IS NULL AND r.enqueued_at<now()-make_interval(secs=>${QUEUED_WAIT_SECONDS})))`;
 export type VoiceWorkerStore = ReturnType<typeof voiceWorkerStore>;
 
 /** Records that the enqueue of a recording's stage version succeeded, if

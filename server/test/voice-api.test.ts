@@ -14,7 +14,12 @@ import {
   createVoiceWorker,
   invalidTaskLine,
   stageFailedLine,
+  stageWaitingLine,
 } from "../src/voice/worker";
+import {
+  MAX_TRANSCRIBE_ATTEMPTS,
+  SLOW_RETRY_SECONDS,
+} from "../src/voice/store";
 import { transcribeRecording } from "../src/voice/transcribe";
 import { SummarizeError } from "@milton/voice/summarize/gemini-summarize";
 import { MAX_SUMMARIZE_ATTEMPTS } from "@milton/voice/types";
@@ -993,7 +998,7 @@ test("a removal stands when storage can't be cleared, and the reaper finishes it
   }
 });
 
-test("a retry prints no stage-failed line; the last try, used tries and the reaper print one each; a stage whose recording went away prints none", async () => {
+test("a retry or a slow round's wait prints no stage-failed line; the last round's last try, used tries and the reaper print one each; a stage whose recording went away prints none", async () => {
   const f = await voiceFixture();
   const printed = spyOn(console, "log").mockImplementation(() => {});
   const failedLines = () =>
@@ -1028,7 +1033,8 @@ test("a retry prints no stage-failed line; the last try, used tries and the reap
       status: 503,
       body: { status: "retry" },
     });
-    // An outage: two retries print nothing, the third and last try fails.
+    // An outage: two retries print nothing; the third try ends the round
+    // and the recording waits, still transcribing, for a slow round.
     f.provider.provider.transcribeTrack = async () => {
       throw new TranscriptionError("http_error", true, 503);
     };
@@ -1038,8 +1044,34 @@ test("a retry prints no stage-failed line; the last try, used tries and the reap
         status: 503,
         body: { status: "retry" },
       });
+    expect((await f.runTask(outage.task)).body).toEqual({ status: "waiting" });
+    expect(printed.mock.calls.map(([line]) => String(line))).toContain(
+      stageWaitingLine("transcribe", "http_error"),
+    );
+    // A repeated delivery is skipped, and the reaper leaves it until due.
+    expect((await f.runTask(outage.task)).body).toEqual({ status: "waiting" });
+    const queued = f.tasks.queued.length;
+    expect((await reap()).status).toBe(200);
+    expect(f.tasks.queued.length).toBe(queued);
+    expect(
+      (await f.call(token, "GET", `/v1/recordings/${outage.id}`)).body.status,
+    ).toBe("transcribing");
+    // Due: requeued with its tries counted afresh.
+    await f.local.db.query(
+      sql`UPDATE voice_recordings SET retry_at=now()-interval '1 second' WHERE id=${outage.id}`,
+    );
+    expect((await reap()).status).toBe(200);
+    expect(f.tasks.queued.length).toBe(queued + 1);
+    expect(await f.runTask(queued)).toEqual({
+      status: 503,
+      body: { status: "retry" },
+    });
     expect(failedLines()).toEqual([]);
-    expect((await f.runTask(outage.task)).body).toEqual({ status: "failed" });
+    // The last round's last try fails it, with one line.
+    await f.local.db.query(
+      sql`UPDATE voice_recordings SET retry_round=${SLOW_RETRY_SECONDS.length},transcribe_attempts=${MAX_TRANSCRIBE_ATTEMPTS - 1} WHERE id=${outage.id}`,
+    );
+    expect((await f.runTask(queued)).body).toEqual({ status: "failed" });
     expect(failedLines()).toEqual([
       stageFailedLine("transcribe", "http_error"),
     ]);
@@ -1047,7 +1079,7 @@ test("a retry prints no stage-failed line; the last try, used tries and the reap
     // Tries already used (say, by failed publishes): the next delivery fails it.
     const used = await finalized();
     await f.local.db.query(
-      sql`UPDATE voice_stt_jobs SET attempts=3 WHERE recording_id=${used.id}`,
+      sql`UPDATE voice_recordings SET transcribe_attempts=${MAX_TRANSCRIBE_ATTEMPTS} WHERE id=${used.id}`,
     );
     expect((await f.runTask(used.task)).body).toEqual({ status: "failed" });
     expect(failedLines().slice(1)).toEqual([
@@ -1069,7 +1101,7 @@ test("a retry prints no stage-failed line; the last try, used tries and the reap
     // Lost with its tries used: the reaper fails it as stalled.
     const lost = await finalized();
     await f.local.db.query(
-      sql`UPDATE voice_stt_jobs SET attempts=3 WHERE recording_id=${lost.id}`,
+      sql`UPDATE voice_recordings SET transcribe_attempts=${MAX_TRANSCRIBE_ATTEMPTS} WHERE id=${lost.id}`,
     );
     await f.local.db.query(
       sql`UPDATE voice_recordings SET updated_at=now()-interval '1 hour',enqueued_at=NULL WHERE id=${lost.id}`,

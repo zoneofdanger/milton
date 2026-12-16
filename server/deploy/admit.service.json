@@ -23,7 +23,7 @@
         "timeoutSeconds": 30,
         "containers": [
           {
-            "image": "us-east4-docker.pkg.dev/milton-510506/milton/runtime@sha256:1baa9ef155a65166598de203c2946b78f374cc40401d1ab9315d54ea5e046bc4",
+            "image": "us-east4-docker.pkg.dev/milton-510506/milton/runtime@sha256:ef156f69c9ba0f235387bb68a6ae316b80d08114392106101671f33354d1f0e0",
             "ports": [
               {
                 "containerPort": 8080
@@ -69,7 +69,7 @@
               "secretName": "milton-admit-env",
               "items": [
                 {
-                  "key": "2",
+                  "key": "3",
                   "path": ".env"
                 }
               ]

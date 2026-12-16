@@ -445,6 +445,37 @@ test("the MCP host answers OpenAI's domain challenge with the bare token, never 
   expect((await challenge("POST", "*/*")).status).toBe(405);
 });
 
+test("the MCP host answers Muse's domain challenge with the bare line, never a redirect", async () => {
+  const { createMcpApp } = await import("../src/index");
+  const app = createMcpApp({
+    issuer,
+    resource: "https://mcp.example/mcp",
+    appOrigin,
+  });
+  const token =
+    "5574745c69dfe4258a427b9fa5e49adebbe622929b1890a32051067af500554a";
+  const challenge = (method: string, accept: string, path = token) =>
+    app(
+      new Request("https://mcp.example/.well-known/muse-challenge/" + path, {
+        method,
+        headers: { Host: "mcp.example", Accept: accept },
+      }),
+    );
+  for (const accept of ["*/*", "text/html,application/xhtml+xml,*/*;q=0.8"]) {
+    const reply = await challenge("GET", accept);
+    expect(reply.status).toBe(200);
+    expect(reply.headers.get("Content-Type")).toBe("text/plain; charset=utf-8");
+    expect(await reply.text()).toBe("muse-challenge=" + token);
+  }
+  const head = await challenge("HEAD", "*/*");
+  expect(head.status).toBe(200);
+  expect(head.headers.get("Content-Type")).toBe("text/plain; charset=utf-8");
+  expect(await head.text()).toBe("");
+  expect((await challenge("POST", "*/*")).status).toBe(405);
+  // Only Milton's own token answers; no one else can claim the host.
+  expect((await challenge("GET", "*/*", "0".repeat(64))).status).not.toBe(200);
+});
+
 test("an unexpected error shows a browser page PC LOAD LETTER and answers everything else with the same JSON", async () => {
   // The host check runs before every route; a throwing Host read reaches onError.
   const failing = (path: string, init: RequestInit) => {

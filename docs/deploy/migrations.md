@@ -19,7 +19,7 @@ are in [serving](serving.md); applied one-time migrations are recorded in
 
 - **Snapshot first** (a Neon snapshot, plus a private `pg_dump` checkpoint before each
   step), record its name, and rehearse on a throwaway Neon branch or disposable database
-  (`server/scripts/check-auth-integration.ts` applies the migrations on PostgreSQL 18; PR
+  (`server/scripts/check-auth-integration.ts` applies the migrations on PostgreSQL 19; PR
   CI runs it as `integration`).
 - Run one migrator at a time, and open no other owner session while a migration runs (one
   migrator is the operator's rule: the Drizzle runner takes no advisory lock, and the
@@ -267,7 +267,8 @@ restore needs Peter's go.
   call.
 - Scheduled snapshots (Peter, 2026-11-08): production is snapshotted daily at 11:00 UTC
   (3–4 a.m. Pacific) and each scheduled snapshot is deleted after 14 days
-  (`retention_seconds: 1209600`; `get_snapshot_schedule` on `br-muddy-mode-b88xfprl`). Neon
+  (`retention_seconds: 1209600`; `get_snapshot_schedule` on `br-hidden-bird-amepp9uk`,
+  matching the retired PG 18 branch `br-muddy-mode-b88xfprl`). Neon
   bills snapshots at $0.09/GB-month; with a database of about 39 MB, 14 full copies would be
   about 0.55 GB, under $0.05 a month.
 - Manual snapshots (the pre-migration ones from 2026-11-01 onward) are kept until deleted and

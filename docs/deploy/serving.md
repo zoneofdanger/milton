@@ -10,27 +10,44 @@ covers:
 
 Rewritten in place by the session running each release, never appended to; the
 release's record goes in [history](../history.md). How to release and roll back:
-[releases](releases.md). As of 2026-12-10 17:27Z (after `6fb77268`: one short setup
-prompt, standing line first in setup, no paste ask without a mail tool, on
-`milton-*-setup-6fb7726`; auth stays on `milton-auth-renewal-49f5fef`).
+[releases](releases.md). As of 2026-12-15 19:02Z (after migrating production Neon
+PostgreSQL from 18 to 19 onto project `delicate-bar-06632826`, endpoint
+`ep-quiet-sound-am9hyagh`: `milton-app-pg19-20261215`, `milton-mcp-pg19-20261215`,
+`milton-admit-00039-p8g`, and `milton-auth-pg19-20261215`, same images as #290 and
+`49f5feff`).
 
 ## Services
 
-- **App, MCP, admission, daily check, finish job:** `milton-app-setup-6fb7726`,
-  `milton-mcp-setup-6fb7726`, `milton-admit-00036-7kf` and jobs `milton-e2e-daily` and
+- **App, MCP, admission, daily check, finish job:** `milton-app-pg19-20261215`,
+  `milton-mcp-pg19-20261215`, `milton-admit-00039-p8g` and jobs `milton-e2e-daily` and
   `milton-finish`, all on image
+  `sha256:ef156f69c9ba0f235387bb68a6ae316b80d08114392106101671f33354d1f0e0` (main at
+  `7483a444`, #290, tagged `runtime:server-version-7483a44`: MCP server info reports
+  version `1.0.0`, the one root `server.json` states, where it said `0.0.0`; PostgreSQL 19
+  cutover updated only the pinned secret versions to `milton-app-env:5`,
+  `milton-mcp-env:5`, and `milton-admit-env:3`, with no schema or code change; amd64
+  manifest, which Cloud Run shows, `sha256:30b70373…`; Node v26.14.0). **Rollback:** do not
+  route traffic back to pre-2026-12-15 revisions (`milton-*-version-7483a44` and earlier),
+  which still pin the PG 18 secret versions (`env:4`/`env:2`) pointing at the frozen PG 18
+  project; to roll back code while staying on PG 19, deploy the target image with the PG 19
+  secret versions (`milton-app-env:5`, `milton-mcp-env:5`, `milton-admit-env:3`). Earlier
+  code targets on PG 18 (historical): app
+  and MCP to `milton-app-muse-c75a0a3` and `milton-mcp-muse-c75a0a3`, admit to
+  `milton-admit-00037-znt`, and both jobs (`milton-e2e-daily` and `milton-finish`) to
+  image `sha256:8c7cdc3f11be9b3a30ae2bb678debfdfaf3f4a7549b15bbc438dfe2965722e86` (main
+  at `c75a0a3f`, #287, tagged `runtime:server-muse-c75a0a3`; amd64 `sha256:08f980ff…`),
+  with no schema step. It brings back version `0.0.0` in server info. Below that, app
+  and MCP to `milton-app-setup-6fb7726` and `milton-mcp-setup-6fb7726`, admit to
+  `milton-admit-00036-7kf`, and both jobs to image
   `sha256:1baa9ef155a65166598de203c2946b78f374cc40401d1ab9315d54ea5e046bc4` (main at
-  `6fb77268`, tagged `runtime:server-setup-6fb7726`: one 22-word `SETUP_PROMPT` without
-  mail or paste mentions, reordered `setupScript` with standing line first and pasting
-  only as an optional head start, updated empty TPS page copy, dead empty branch removed
-  from Connected AIs; no schema step, no secret change, and no MCP tool, argument or
-  receipt change; amd64 manifest, which Cloud Run shows, `sha256:a683aefb…`; Node
-  v26.14.0). **Rollback:** code only, app and MCP to `milton-app-finish-7e6d7b3` and
-  `milton-mcp-finish-7e6d7b3`, admit to `milton-admit-00035-gfr`, and both jobs
-  (`milton-e2e-daily` and `milton-finish`) to image
+  `6fb77268`, tagged `runtime:server-setup-6fb7726`; amd64 `sha256:a683aefb…`), with no
+  schema step. It brings back the 308 on Muse's challenge path, so a repeat of Muse's
+  domain check would fail. Below that, app and MCP to `milton-app-finish-7e6d7b3` and
+  `milton-mcp-finish-7e6d7b3`, admit to `milton-admit-00035-gfr`, and both jobs to image
   `sha256:76b495ce4ed338df5c0345f2490c139f6782e393b81c72a6474319710891b061` (main at
   `7e6d7b3e`, tagged `runtime:server-finish-7e6d7b3`, #278; amd64 `sha256:d246aaad…`),
-  with no schema step: served setup text and empty-page copy only. Below that, app and
+  with no schema step. It brings back the 146-word setup prompt, the paste ask in setup
+  and the earlier empty TPS page copy. Below that, app and
   MCP to `milton-app-audit-49f5fef` and
   `milton-mcp-audit-49f5fef`, admit to `milton-admit-00034-zs8` and `milton-e2e-daily` to
   image `sha256:384aeb2340c1a15dbb655226c142d3e4b93334d8c3ce1514ed8b45fcb35e7271` (main at
@@ -117,13 +134,17 @@ prompt, standing line first in setup, no paste ask without a mail tool, on
   `sha256:370e09df97c17ed790da17ededef9a6563e6c1e6ca8d988e478f72ee04b19037` (#124). Below that, `milton-*-tweaks-bab745d`, `milton-admit-00015-cwp` and image
   `sha256:cbc0e41cd1aad421937dbb9d45a72ad7dbeefb725db6e866e8243973ead11d04` (#121). The
   degraded pre-#121 (`6b7a679`) rollback target is retired; fix forward below #121.
-- **Auth and its jobs:** `milton-auth-renewal-49f5fef`, `milton-auth-mail` and
+- **Auth and its jobs:** `milton-auth-pg19-20261215`, `milton-auth-mail` and
   `milton-auth-maint` on image
   `sha256:b215ac5503a9710a63a0513b4430eb4a93f059f5c72d583eeafb5dcde6863aae` (main at
   `49f5feff`, tagged `runtime:auth-renewal-49f5fef`; amd64 `sha256:7df6604b…`; Node
   v26.14.0), with `milton-auth` and `milton-auth-mail` pinned to `milton-auth-env` version
-  `3` (Cloudflare Turnstile keys for `auth.meetmilton.com`, managed widget sitekey
-  `0x4AAAAAAGmsO0HoM70p2OwY`). Code rollback, service and both jobs together:
+  `4` (PG 19 `AUTH_DATABASE_URL` + Cloudflare Turnstile keys for `auth.meetmilton.com`,
+  managed widget sitekey `0x4AAAAAAGmsO0HoM70p2OwY`) and `milton-auth-maint` pinned to
+  `milton-auth-owner-url` version `2`. **Rollback:** pre-2026-12-15 revisions
+  (`milton-auth-renewal-49f5fef` and earlier) still pin `milton-auth-env:3` (PG 18); to
+  roll back auth code on PG 19, deploy the target image with `milton-auth-env:4` and
+  `milton-auth-owner-url:2`. Earlier code targets (historical):
   `milton-auth-signup-ff2ca27` and image
   `sha256:1833c086a2414f560d07a0d506d5b9831540e61f00a8765244c1cb2f4fbcd12f` (main at
   `ff2ca27b`, tagged `runtime:auth-signup-ff2ca27`; amd64 `sha256:7c5ee013…`), with no
@@ -192,13 +213,13 @@ prompt, standing line first in setup, no paste ask without a mail tool, on
   approved Turnstile and DNS check paragraph on `/privacy`).
   Rollback: Vercel's previous production deployment, which stops automatic publishing until
   undone ([releases](releases.md#rollback)).
-- **Secrets:** app `milton-app-env` 4 / `milton-app-key` 2, MCP `milton-mcp-env` 4 /
-  `milton-mcp-key` 2 and auth `milton-auth-env` 3 / `milton-auth-key` 1 (`milton-auth-env`
-  version 2 preserved for Turnstile-off rollback; app and MCP still mount a volume for env
-  version 3 beside 4). Admission `milton-admit-env` 2 / `milton-admit-key` 2
-  (admit.service.json), and `milton-finish` reads the same two at the same versions, as
+- **Secrets:** app `milton-app-env` 5 / `milton-app-key` 2, MCP `milton-mcp-env` 5 /
+  `milton-mcp-key` 2 and auth `milton-auth-env` 4 / `milton-auth-key` 1 (previous PG 18
+  versions `app-env` 4, `mcp-env` 4, `auth-env` 3/2 preserved enabled for historical
+  revisions). Admission `milton-admit-env` 3 / `milton-admit-key` 2
+  (`admit.service.json`), and `milton-finish` reads the same two at the same versions, as
   `milton-admit@`; `milton-e2e-daily` `milton-e2e-account` 1; `milton-auth-maint`
-  `milton-auth-owner-url` 1.
+  `milton-auth-owner-url` 2.
 - **Schedules and settings:** `milton-e2e-daily` at `7 2,14 * * *` UTC; `milton-finish` at
   `5,20,35,50 * * * *` UTC since 2026-12-10 (one task, no retries, 300 s);
   `milton-auth-maint`
@@ -242,32 +263,13 @@ prompt, standing line first in setup, no paste ask without a mail tool, on
 
 ## Snapshots to keep
 
-- `snap-holy-cloud-b8jmn8q3` (`before-0012-memos-pr76`): the newest copy of the old writing
-  tables, old receipts and guide roles since `snap-mute-water-b85o19c9` was deleted, and so
-  the restore point for going below [the floor](#the-floor). The scheduled snapshots that
-  still hold them are older and expire by 2026-11-23; older manual ones lose more.
-- `snap-lingering-rice-b8pg8kxw` (`before-0014-drop-source-hash-pr82`): the only copy of
-  `save_requests.source_hash`.
-- `snap-dry-block-b8hc81mt` (`before-0015-memo-evidence-pr109`, 2026-11-12 02:16:00Z): the
-  schema before 0015 (additive, so the code rollback does not need it).
-- `snap-curly-water-b8d140f8` (`before-0016-loosen-checks-pr119`, 2026-11-12 19:39:21Z):
-  the schema before 0016 (it only loosens checks, so no code rollback needs it).
-- `snap-round-shape-b8ndkdn2` (`before-009-approvals-per-client-pr152`, 2026-11-18
-  18:53:19Z): the schema before native 009 (one function changed, no data).
-- `snap-icy-violet-b8pu7936` (`before-0017-request-rules-pr168`, 2026-11-19 00:22:00Z):
-  the schema before 0017 (one added check, no data changed, so no code rollback needs it).
-- `snap-purple-bird-b87bp9ou` (`before-010-safe-cleanup-json-pr233`, 2026-12-07
-  20:43:13Z): the schema before native 010 (one function replaced, no data changed, so no
-  code rollback needs it).
-- `snap-rapid-mountain-b878mygj` (`before-0018-drop-retired-writing-pr251`, 2026-12-08
-  04:40:37Z): the pre-`0018` schema with the 5 retired legacy tables (0 real-user rows) and
-  6 retired columns, and the restore point if ever rolling below `#249`.
-- `snap-old-waterfall-b89urmfr` (`before-011-sliding-approval-pr256`, 2026-12-09
-  05:01:20Z): the schema before native 011 (one function replaced, no data changed, so no
-  code rollback needs it).
-- `snap-fancy-hat-b8j5ls14` (pre-cutover, 2026-11-07): excluded from recovery; restoring it
-  is Peter's decision ([migrations](migrations.md#database-recovery)).
-- Other manual pre-migration snapshots are kept until deleted; scheduled ones last 14 days.
+- `snap-weathered-lake-amzruufz` (`baseline-pg19-2026-12-15`, 2026-12-15 19:37:56Z, on
+  `delicate-bar-06632826` / `br-hidden-bird-amepp9uk`): baseline manual snapshot taken on
+  PostgreSQL 19 immediately before deleting the retired PG 18 project.
+- Manual pre-migration snapshots on `delicate-bar-06632826` are kept until deleted;
+  scheduled daily snapshots (11:00 UTC) last 14 days. Pre-PG-19 snapshots on the retired
+  project `gentle-flower-39594008` were removed when that project was deleted on 2026-12-15
+  ([history](../history.md)).
 
 ## Open, not yet observed
 
@@ -330,3 +332,9 @@ prompt, standing line first in setup, no paste ask without a mail tool, on
 - `6fb77268` onboarding on real clients: first setup on an empty account (with and without
   a mail tool) and second-AI setup via `/agents.md` step 5 (tracked in TODO #8), plus
   visual inspection of the updated empty TPS page in a browser.
+- Muse's connector platform calling a tool: on 2026-12-10 its "Verify file" check of the
+  #287 challenge passed, and its client document signed in as both
+  [Muse reviewer accounts](e2e.md#the-muse-reviewer-accounts), got consent and a token,
+  and listed both tools. After #290 the first account's sign-in check was run again and
+  Muse's listing reads "Milton 1.0.0". No `get_report` or `create_memo` call from Muse
+  has been seen, and its review of the listing has not happened.

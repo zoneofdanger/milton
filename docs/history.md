@@ -23,6 +23,181 @@ Earlier records are in git history: the last runbook holding them is at commit 4
 (`git show 492b96a:server/deploy/README.md`), and the runbook's later versions are in
 `git log -p server/deploy/README.md` until 2026-11-10, when this file began.
 
+## 2026-12-15: Retire old PG 18 Neon project (`gentle-flower-39594008`)
+
+- **Cleanup after #292, with Peter's "do #2", "get rid of it now safely" and "go" in T3
+  Code on 2026-12-15 PST.** Renamed `delicate-bar-06632826` from `milton-pg19` to `milton`
+  and `gentle-flower-39594008` to `milton-pg18-archive`; took baseline manual snapshot
+  `snap-weathered-lake-amzruufz` (`baseline-pg19-2026-12-15`, `19:37:56Z`) on PG 19;
+  confirmed `gentle-flower-39594008` remained `idle` with zero activity since `19:00:42Z`;
+  deleted `gentle-flower-39594008` (along with the disabled `neon_auth` schema and
+  pre-PG-19 snapshots; Neon retains a 7-day `recover_project` window); disabled
+  `milton-auth-owner-url:1` (the `*-env` PG 18 versions remain enabled because Cloud Run
+  keeps them as unmounted `spec.volumes` entries on the live revisions); confirmed app,
+  MCP and auth `/health` / `/api/auth/ok` 200 and 0 open alerts. Also applied the three
+  monitoring policy documentation updates from #292 (`monitoring.ts --apply`, 0 create, 3
+  update, 15 unchanged, 0 delete).
+
+## 2026-12-15: Neon PostgreSQL 18 to 19 migration (`milton-*-pg19-20261215`, `delicate-bar-06632826`)
+
+- **Database migration (no code or schema change), with Peter's "i want to do it now, help
+  me do it safely" and "go" (records/CI PR) in T3 Code on 2026-12-15 PST.** Neon locks each
+  project to its creation major version, so Milton moved from PG 18.7 (`gentle-flower-39594008`,
+  branch `br-muddy-mode-b88xfprl`, endpoint `ep-curly-cherry-b8l7hc8f`) to a new PG 19.0
+  project (`delicate-bar-06632826`, `milton-pg19`, `aws-us-east-1`, branch
+  `br-hidden-bird-amepp9uk`, endpoint `ep-quiet-sound-am9hyagh`, 1–4 CU autoscaling,
+  `suspend_timeout_seconds: -1`, 24 h PITR, daily 11:00 UTC snapshots retained 14 days).
+  The disabled `neon_auth` schema was excluded (`--exclude-schema=neon_auth`) and remains
+  retained on the archived, suspended PG 18 project.
+- **Pre-cutover rehearsal and checks:**
+  - Installed local `postgresql@19` (19.0) and passed both integration suites against PG 19
+    (`server/scripts/check-auth-integration.ts` and `apps/auth` 32/32 groups, exit 0).
+  - Created all 9 `milton_*` roles in SQL (matching Neon's branch role list 1:1, zero
+    `neon_superuser` memberships, fresh 44-char passwords for runtime logins and
+    `milton_auth_delegate`).
+  - Rehearsed `pg_dump -Fc --exclude-schema=neon_auth` → filtered `--single-transaction
+--exit-on-error` `pg_restore` (temporarily granting `INHERIT TRUE` on `milton_app_owner`
+    and `milton_auth_owner` to `neondb_owner` during restore so schema/function ownership
+    preserved without `-O`, and filtering only Neon's two internal `cloud_admin` default
+    ACL TOC lines), applied `007-role-timeouts.up.sql`, restarted compute, and minted new
+    numeric Secret Manager versions (`milton-app-env:5`, `milton-mcp-env:5`,
+    `milton-admit-env:3`, `milton-auth-env:4`, `milton-auth-owner-url:2`), verifying all
+    non-DB keys byte-identical and `check-runtime-role.ts` `ok` for `app`, `mcp` and `admit`.
+- **Cutover (`18:58Z` to `19:02:21Z`, ~4-minute write-freeze):**
+  - Paused all four Cloud Scheduler triggers (`milton-auth-mail-minutely`,
+    `milton-auth-maint-15min`, `milton-finish`, `milton-e2e-daily`), set ingress on
+    `milton-app`, `milton-mcp` and `milton-auth` to `internal`, confirmed all three public
+    endpoints returned 404, 0 running job executions, and 0 active connections on PG 18.
+  - Took manual pre-cutover snapshot `snap-odd-rain-b8yd3yov`
+    (`before-pg19-cutover-2026-12-15`, `18:58:29Z`), recreated a clean `milton` DB on PG 19,
+    ran the final dump/restore (`443 KB`) + `007-role-timeouts.up.sql`, verified **exact
+    row-count parity across all 42 tables**, restarted PG 19 compute, and passed
+    `check-runtime-role.ts` (`ok` for `app`, `mcp`, `admit`).
+  - Rolled out `milton-admit-00039-p8g` (`milton-admit-env:3`),
+    `milton-app-pg19-20261215` (`milton-app-env:5`), `milton-mcp-pg19-20261215`
+    (`milton-mcp-env:5`), `milton-auth-pg19-20261215` (`milton-auth-env:4`), and updated
+    jobs `milton-finish`, `milton-auth-mail` and `milton-auth-maint` (`milton-auth-owner-url:2`);
+    restored public ingress (`internal-and-cloud-load-balancing`) and resumed all four
+    schedulers at `19:02:21Z` (same container images as #290 and `49f5feff`, all `minScale=1`).
+- **Live verification and gate:**
+  - All 10 canonical HTTP probes passed (`app` `/health` & `/` 200, `mcp` `/health` 200 &
+    `/mcp` 401, `auth` `/api/auth/ok`, `/login`, `/signup`, `/forgot-password` 200 &
+    `/reset-password` 400, `admit` 403) plus `probe-forms.ts` (`PASS`).
+  - Manual runs passed: `milton-e2e-daily` (exit 0), `milton-finish` (`found=0`, exit 0),
+    `milton-auth-maint` (`auth_expiry_cleanup`, `overlapped=False`, `removed=2`, exit 0),
+    and `milton-auth-mail` (`auth_mail_pass`, exit 0).
+  - Gate checked at `19:12:07Z`: 0 alerts open or opened since `19:02:21Z`.
+  - Old PG 18 endpoint `ep-curly-cherry-b8l7hc8f` switched to `suspend_timeout_seconds: 300`
+    and confirmed `idle` (suspended at `19:08:02Z`, zero connections since `19:00:42Z`).
+
+## 2026-12-10: MCP server info reports version 1.0.0 (`milton-*-version-7483a44`, PR #290)
+
+- **#290 (`7483a444`), server, with Peter's "go" (open the PR) and "Merge and release"
+  (merging #290 once CI was green, the server release, the gate, reading the live
+  version, this records PR and running Muse's sign-in check again) in T3 Code on
+  2026-12-10 PST; server image from main `c75a0a3f` -> `7483a444`.** The MCP server's
+  server info said version `0.0.0`, which Muse's connector platform shows to reviewers
+  as "Milton 0.0.0". #290 sets it to `1.0.0`, the version root `server.json` states,
+  and the SDK protocol test now reads `server.json` so the two cannot drift. No schema
+  change, no secret change, and no MCP tool, argument or receipt change. Auth and the
+  site are unchanged. In between, #288 and #289 changed only docs and
+  `admit.service.json`'s recorded digest.
+- **Review and checks:** a builder session (Claude Code, Opus 5.5) wrote it; the
+  coordinating session, which did not, read the diff, reran the four checks on
+  `90c7b69e` (`check-types`, `bun test` 335 pass, `format:check`, `agent-docs check`, all
+  exit 0) and saw the new assertion fail with the source set to `9.9.9`. CI passed on
+  #290 (`checks`, `integration`, `images`). No separate cold review: one constant. The
+  merge commit's tree equals `90c7b69e`'s.
+- **Deploy** (server image, [releases](deploy/releases.md)):
+  - Server image `sha256:ef156f69c9ba0f235387bb68a6ae316b80d08114392106101671f33354d1f0e0`
+    (amd64 `sha256:30b703732d09d7229117ec1651989c2bb2edf1d9bbf29db3a64bd74ca6ba8fcf`; Node
+    v26.14.0, user `node`, fails closed without secrets, `name:"Milton",version:"1.0.0"`
+    in `server/dist/cloud-run.js`), tagged `runtime:server-version-7483a44`, built from a
+    clean `git archive` of `7483a444`.
+  - Admission `milton-admit-00038-5q9` from `admit.service.json` at `22:56:06Z`
+    (`--dry-run` first; unauthenticated POST 403).
+  - Staged `milton-app-version-7483a44` and `milton-mcp-version-7483a44` with
+    `--no-traffic` at `22:56:37Z` (both `Ready`; env `3` beside `4`, key `2`, unchanged);
+    moved 100% of traffic on the app at `22:57:00Z` and on MCP at `22:57:07Z`; moved
+    `milton-e2e-daily` and `milton-finish` to the image by `22:57:19Z` with no execution
+    running.
+  - Manual runs passed: `milton-finish-dgqw7` (exit 0, `lifecycle_finish`, `found=0`,
+    `finished=0`, `failed=0`), `milton-e2e-daily-ck58w` (exit 0, `done`), and
+    `probe-forms.ts` (`PASS: form post reached the sign-in check (403)`).
+- **Live checks:** an `initialize` on `mcp.meetmilton.com/mcp` with the test account's
+  connection key answers server info `Milton` `1.0.0`, protocol `2025-11-25`; app
+  `/health` and `/` 200, HTTP redirect 308; MCP `/health` 200, unauthenticated POST
+  `/mcp` 401, CORS preflight 200, direct `run.app` 404 on app and MCP; auth
+  `/api/auth/ok` 200; admit unauthenticated POST 403; OpenAI's challenge 200; Muse's
+  challenge 200 with the exact line, another token 308. Muse's listing kept its stored
+  copy on "Refresh" (no request reached MCP), so the first
+  [reviewer account](deploy/e2e.md#the-muse-reviewer-accounts)'s sign-in check was run
+  again; it passed, and the listing then read "Milton 1.0.0", both tools, listed
+  3:01 PM PST.
+- **Gate** at `23:08:18Z`: clean, exit 0 with 0 alerts open or opened since `22:56:06Z`,
+  0 `ERROR`+ logs or 5xx across Cloud Run services and jobs, and 0 requests on older app,
+  MCP or admission revisions after `22:58:10Z`. The first scheduled `milton-finish` run on
+  the new image (`milton-finish-krdn9` at `23:05:07Z`) succeeded (`1 / 1`).
+- **Rollback:** code only: `milton-app-muse-c75a0a3`, `milton-mcp-muse-c75a0a3`,
+  `milton-admit-00037-znt`, and both jobs (`milton-e2e-daily` and `milton-finish`) to
+  image `sha256:8c7cdc3f…`, with no schema step ([serving](deploy/serving.md)). It
+  brings back version `0.0.0` in server info.
+- **Not yet observed:** a `get_report` or `create_memo` call from Muse, and Muse's
+  review of the listing. Whether Muse re-reads server info on its own after a later
+  release is unknown; its "Refresh" did not.
+
+## 2026-12-10: The MCP host answers Muse's domain challenge (`milton-*-muse-c75a0a3`, PR #287)
+
+- **#287 (`c75a0a3f`), server, with Peter's "Merge and release" (merging #287 once CI was
+  green, the server release, the live check and pressing Muse's "Verify file") in T3 Code
+  on 2026-12-10 PST; server image from main `6fb77268` -> `c75a0a3f`.** Muse's connector
+  platform proves control of the MCP host by fetching
+  `/.well-known/muse-challenge/<token>`, which must answer 200 with only the line
+  `muse-challenge=<token>` as plain text, with no sign-in and no redirect. The MCP host's
+  catch-all sent that path to the app host with a 308. #287 adds the route beside
+  OpenAI's challenge (#261): `GET` and `HEAD` answer 200 `text/plain; charset=utf-8` with
+  `Cache-Control: no-store`, other methods 405, and only Milton's one token answers. No
+  schema change, no secret change, and no MCP tool, argument or receipt change. Auth and
+  the site are unchanged.
+- **Review and checks:** a builder session (Claude Code, Opus 5.5) wrote it; the
+  coordinating session, which did not, read the diff and reran the four checks on
+  `179f100f` (`check-types`, `bun test` 335 pass, `format:check`, `agent-docs check`, all
+  exit 0). CI passed on #287 (`checks`, `integration`, `images`). No separate cold
+  review: one route copying #261's shape. The merge commit's tree equals `179f100f`'s.
+- **Deploy** (server image, [releases](deploy/releases.md)):
+  - Server image `sha256:8c7cdc3f11be9b3a30ae2bb678debfdfaf3f4a7549b15bbc438dfe2965722e86`
+    (amd64 `sha256:08f980ffa2ef8bf1e7d4e038b172271ab7ffaa9bbd09742ddf07e1a2bc1969a3`; Node
+    v26.14.0, user `node`, fails closed without secrets, the route and token present in
+    `server/dist/cloud-run.js`), tagged `runtime:server-muse-c75a0a3`, built from a clean
+    `git archive` of `c75a0a3f`.
+  - Admission `milton-admit-00037-znt` from `admit.service.json` at `19:44:21Z`
+    (`--dry-run` first; unauthenticated POST 403).
+  - Staged `milton-app-muse-c75a0a3` and `milton-mcp-muse-c75a0a3` with `--no-traffic`
+    at `19:45:11Z` (env `3` beside `4`, key `2`, unchanged); moved 100% of traffic on the
+    app at `19:45:43Z` and on MCP at `19:45:49Z`; moved `milton-e2e-daily` and
+    `milton-finish` to the image by `19:46:21Z` with no execution running.
+  - Manual runs passed: `milton-finish-wrqwr` (exit 0, `lifecycle_finish`, `found=0`,
+    `finished=0`, `failed=0`), `milton-e2e-daily-6lkwq` (exit 0), and `probe-forms.ts`
+    (`PASS: form post reached the sign-in check (403)`).
+- **Live checks:** the challenge URL on `mcp.meetmilton.com` answers `GET` 200
+  `text/plain; charset=utf-8`, `no-store`, with the exact line, and `HEAD` 200; another
+  token under the prefix still gets the 308; OpenAI's challenge 200; app `/health` and
+  `/` 200, HTTP redirect 308; MCP `/health` 200, unauthenticated POST `/mcp` 401, CORS
+  preflight 200, direct `run.app` 404; auth `/api/auth/ok` 200; admit unauthenticated
+  POST 403. Muse's "Verify file" then passed in its portal (11:47 AM PST).
+- **Gate** at `19:56:47Z`: clean, exit 0 with 0 alerts open or opened since `19:44:21Z`,
+  0 `ERROR`+ logs or 5xx across Cloud Run services and jobs, and 0 requests on older app,
+  MCP or admission revisions after `19:47:00Z`. The first scheduled `milton-finish` run on
+  the new image (`milton-finish-9p9mr` at `19:50:06Z`) succeeded (`1 / 1`).
+- **Rollback:** code only: `milton-app-setup-6fb7726`, `milton-mcp-setup-6fb7726`,
+  `milton-admit-00036-7kf`, and both jobs (`milton-e2e-daily` and `milton-finish`) to
+  image `sha256:1baa9ef1…`, with no schema step ([serving](deploy/serving.md)). It
+  brings back the 308 on the challenge path, so a repeat of Muse's check would fail.
+- **Not yet observed:** Muse's client signing in through consent to a token and listing
+  both tools (an authorize request naming its client document reached the sign-in
+  page), and Muse's review of the listing. Muse's challenge expires on 2026-12-17; a new
+  challenge after that means a new token and another release.
+
 ## 2026-12-10: One short setup prompt, standing line first, no paste ask (`milton-*-setup-6fb7726`, commit `6fb77268`)
 
 - **`6fb77268`, server and site, with Peter's "go" (the spec), "Merge agent/revisit-onboarding-setup-prompt into main, push main..." (direct fast-forward merge while GitHub's PR creation API returned HTTP 500s) and "go" (Cloud Run server release) in T3 Code on 2026-12-10 PST; server image from main `7e6d7b3e` -> `6fb77268`.**

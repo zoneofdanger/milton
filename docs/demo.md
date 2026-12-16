@@ -270,7 +270,7 @@ Code's partial redraws, so the input box never appeared.
 ## Email demo video
 
 `scripts/demo/render-video.ts` renders the 29.5 s Office Space coworker-email comparison
-video (`apps/site/public/milton-demo-16x9.mp4`, 1920×1080 30 fps H.264) from the real
+video (1920×1080 30 fps H.264; rendered on demand, not committed to `apps/site/public/`) from the real
 Bill and Peter outputs in `apps/site/src/data/try-it.json` (with Office Space recipient
 names and the same plain-draft em dashes noted in [site](site.md)). It serves the HTML
 scenes with the theme fonts from `packages/theme/public/fonts/`, captures every frame via

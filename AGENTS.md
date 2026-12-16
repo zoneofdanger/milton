@@ -28,8 +28,7 @@ the backlog. The concept files indexed below hold everything else.
   history rewrites need Peter's explicit approval; follow
   [publishing](docs/agents/publishing.md).
 - Paid model or provider calls need Peter's approval.
-- Never `git add -A`, `reset --hard`, `stash`, `clean` or `rebase`. Never drop or migrate
-  the retained `neon_auth` schema.
+- Never `git add -A`, `reset --hard`, `stash`, `clean` or `rebase`.
 
 ## Concepts
 

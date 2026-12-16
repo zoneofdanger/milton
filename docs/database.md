@@ -41,8 +41,6 @@ production order and snapshots are in [migrations](deploy/migrations.md).
   project setting). Product rehearsals use a disposable PostgreSQL database and
   fictional identities; build work does not read private writing. Verified production
   source-schema and metadata reconciliation remains a separate owner gate.
-- The managed `neon_auth` schema and its data are retained, disabled, and never dropped
-  or migrated.
 
 ## Runtime roles
 
@@ -242,7 +240,7 @@ updated_at)`). Neither runtime can update a memo's words (a replace deletes the 
   bootstrap manifest in one place (verifying `server/drizzle/meta/_journal.json` matches
   every `server/drizzle/*.sql` file and filtering `server/migrations/` to `.sql` files)
   for both the single-session PGlite test (`server/test/deletion-inventory.test.ts`) and
-  the multi-role PostgreSQL 18 integration suite (`server/scripts/integration/context.ts`).
+  the multi-role PostgreSQL 19 integration suite (`server/scripts/integration/context.ts`).
 - **PGlite role-guard contract:** `server/drizzle/` migrations must not contain unguarded
   grants to Cloud Run login roles (`milton_app_runtime`, `milton_mcp_runtime`,
   `milton_auth_runtime`). `server/test/local-store.ts` and standalone Drizzle tests

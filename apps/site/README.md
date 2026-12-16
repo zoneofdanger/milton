@@ -36,13 +36,14 @@ fallback. The prompt requires approval before saving and preserves existing pref
 ## Hosting
 
 Vercel project `milton-site` serves `meetmilton.com`.
-`meetmilton.com` redirects to `www.meetmilton.com` with HTTP 308. Cloudflare DNS
-records point to Vercel with proxying disabled. Use the target returned by
-Vercel's domain configuration for this project.
+Both `meetmilton.com` and `milton-site.vercel.app` redirect to `www.meetmilton.com`
+with HTTP 308. Cloudflare DNS records point to Vercel with proxying disabled. Use
+the target returned by Vercel's domain configuration for this project.
 
-Project settings: Astro framework, root directory `apps/site`, build command
-`bun run build`, output directory `dist`, and Node.js 26.x. This static site does
-not need the Vercel Astro adapter.
+Project settings: Astro framework, root directory `apps/site`, install command
+`bun install --frozen-lockfile`, build command `bun run build`, output directory
+`dist`, Node.js 26.x, and pull-request comments disabled. This static site does not
+need the Vercel Astro adapter.
 
 The site pins TypeScript 6 because `astro check` does not support the root
 workspace's TypeScript 7 yet.
@@ -50,8 +51,9 @@ workspace's TypeScript 7 yet.
 Production publishes from main only. The Vercel project is linked to the GitHub
 repository `zoneofdanger/milton` with `main` as the production branch: every push to
 main builds and publishes the site, whatever it touches (an ignored-build-step command
-was tried on 2026-11-03 and failed: git is not available to that step on this project,
-so every push builds; a build takes about a minute). A branch can only produce a preview: build one with
+was tried on 2026-11-03 and failed because `.vercelignore`'s leading `/*` strips
+`.git` before that step runs; a cached build takes a few seconds). A branch can only
+produce a preview: build one with
 `vercel deploy --project milton-site --scope zoneofdanger` (never `--prod`) from the
 repository root, which uploads only what `.vercelignore` keeps
 ([site](../../docs/site.md#build-and-publish)). Never promote a branch build; land it and let the push publish.

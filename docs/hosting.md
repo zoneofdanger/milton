@@ -162,6 +162,9 @@ are in [server/README.md](../server/README.md).
 - `GET` and `HEAD` `/.well-known/openai-apps-challenge` answer on both hosts with only
   OpenAI's domain-verification token as `text/plain`, so OpenAI's plugin directory can
   verify the MCP host; other methods get 405.
+- `GET` and `HEAD` `/.well-known/muse-challenge/<token>`, for Muse's one token only, answer
+  on both hosts with only the line `muse-challenge=<token>` as `text/plain`, so Muse's
+  connector directory can verify the MCP host; other methods get 405.
 - `/mcp/` on the MCP host is a plain 404: the endpoint's one URL is `/mcp`, the
   resource tokens are bound to, and an MCP POST is never redirected to the app host.
 - Any other path on the MCP host redirects to the app host with a 308.
@@ -216,7 +219,7 @@ All under `server/scripts/`.
 - `check-mcp.ts` holds the SDK client check `mcp-protocol.test.ts` runs ([mcp](mcp.md)).
 - `check-auth-integration.ts` bundles `auth-integration.ts` (and its modular stage files
   under `server/scripts/integration/`) with production minification and linked source maps,
-  and executes it under Node 26 (`--enable-source-maps`) and PostgreSQL 18, mocking only
+  and executes it under Node 26 (`--enable-source-maps`) and PostgreSQL 19, mocking only
   external boundaries. It forwards `--list` (prints the 51 stage names before Postgres
   bootstrap) and `--filter <substring>` (runs matching stages with their prerequisites,
   exiting 1 on 0 matches), and reports failures with stage name, source-mapped stack trace,

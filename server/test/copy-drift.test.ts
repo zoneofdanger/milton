@@ -533,8 +533,22 @@ test("robots.txt points at www's sitemap, and sitemap.xml lists every indexable 
   expect(locs).not.toContain("https://www.meetmilton.com/lab");
 
   const vercel = JSON.parse(read("apps/site/vercel.json")) as {
+    trailingSlash?: boolean;
     headers: { source: string; headers: { key: string; value: string }[] }[];
   };
+  expect(vercel.trailingSlash).toBe(false);
+  const globalHeaders = vercel.headers.find(
+    (entry) => entry.source === "/(.*)",
+  )?.headers;
+  const csp = globalHeaders?.find(
+    (h) => h.key === "Content-Security-Policy",
+  )?.value;
+  expect(csp).toContain("default-src 'self'");
+  expect(csp).toContain("'wasm-unsafe-eval'");
+  expect(csp).toContain("frame-ancestors 'none'");
+  expect(
+    globalHeaders?.find((h) => h.key === "Permissions-Policy")?.value,
+  ).toBe("camera=(), microphone=(), geolocation=()");
   const headerOf = (source: string) =>
     vercel.headers
       .find((entry) => entry.source === source)

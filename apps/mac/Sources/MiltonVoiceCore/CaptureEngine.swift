@@ -706,21 +706,37 @@ public final class CaptureEngine: @unchecked Sendable {
         return try work.sync { try endLocked(reason: reason, trimAt: trimAt) }
     }
 
-    /// The `willSleep` path, local only (no network call): stop the inputs first, give the
-    /// capture queue a bounded moment to drain what it already holds, then flush the
-    /// converters and seal with F_FULLFSYNC on that queue. If it is still busy after
-    /// `drainBudget`, seal from here; anything it writes later is dropped.
-    public func sealForSleep(stopBudget: Double = 0.2, drainBudget: Double = 0.025) throws -> RecordingSession.SealReport {
+    /// The `willSleep` path, local only (no network call): stop the inputs, let the capture
+    /// queue write what it already holds, then flush the converters' tails and seal with
+    /// F_FULLFSYNC on that queue. Sealed as whole only when all of that finished; if the
+    /// inputs would not stop or the queue is still busy after its budget, the recording is
+    /// ended as far as the disk allows and marked damaged (`sleep_interrupted`), so it is never
+    /// presented as whole.
+    ///
+    /// The budgets: this runs inside `NSWorkspace.willSleepNotification` on the main thread.
+    /// macOS documents no deadline for that notification; the one it documents for sleep is
+    /// IOKit's: a client that does not acknowledge `kIOMessageSystemWillSleep` delays sleep by
+    /// at most 30 s, and then the Mac sleeps anyway (Apple QA1340). So 0.2 s to stop the
+    /// inputs (removing a tap and stopping a device return within milliseconds) and 2 s to
+    /// drain stay far inside that. The queue normally drains in milliseconds; 2 s covers a
+    /// checkpoint's F_FULLFSYNC on a slow or busy disk, and a queue busy longer than that is
+    /// stuck, not draining.
+    public func sealForSleep(stopBudget: Double = 0.2, drainBudget: Double = 2) throws -> RecordingSession.SealReport {
         let inputsStopped = DispatchSemaphore(value: 0)
         lifecycle.async { [self] in teardownLocked(); inputsStopped.signal() }
-        _ = inputsStopped.wait(timeout: .now() + stopBudget)
+        guard inputsStopped.wait(timeout: .now() + stopBudget) == .success else {
+            return try session.fail(reason: Self.sleepInterrupted, error: "the Mac went to sleep before capture had stopped")
+        }
         let drained = DispatchSemaphore(value: 0)
         work.async { drained.signal() }
         guard drained.wait(timeout: .now() + drainBudget) == .success else {
-            return try sealLocked(reason: "will_sleep", trimAt: nil)
+            return try session.fail(reason: Self.sleepInterrupted, error: "the Mac went to sleep before the last audio was written")
         }
         return try work.sync { try endLocked(reason: "will_sleep", trimAt: nil) }
     }
+
+    /// The sealed reason of a recording the Mac's sleep cut short.
+    public static let sleepInterrupted = "sleep_interrupted"
 
     // MARK: Tests
 
@@ -733,6 +749,11 @@ public final class CaptureEngine: @unchecked Sendable {
             sysConverter = sys
             permission.probeAvailable = false
         }
+    }
+
+    /// Keeps the capture queue busy until `release` is signalled, as a stalled disk write does.
+    func occupyCaptureQueueForTesting(until release: DispatchSemaphore) {
+        work.async { release.wait() }
     }
 
     /// Hands a buffer to the capture queue exactly as a device callback does.

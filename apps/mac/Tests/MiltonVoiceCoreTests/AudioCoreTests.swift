@@ -250,6 +250,29 @@ final class AudioCoreTests: TempDirTestCase {
         XCTAssertTrue(s.sealed)
     }
 
+    /// A sleep seal whose capture queue cannot drain in time (a stalled disk write holds it)
+    /// does not seal the recording as whole: what is on disk is kept and it is marked damaged,
+    /// with the reason, for the person to upload anyway or discard.
+    func testSleepSealThatCannotDrainMarksTheRecordingDamaged() throws {
+        let j = try RecoveryJournal(directory: tmp.appendingPathComponent("j"))
+        let s = try RecordingSession(journal: j, captureMode: .micOnly)
+        let engine = CaptureEngine(session: s) { _ in }
+        let fmt = AVAudioFormat(standardFormatWithSampleRate: 48_000, channels: 1)!
+        try engine.prepareForTesting(micFormat: fmt, systemFormat: nil)
+        let release = DispatchSemaphore(value: 0)
+        engine.occupyCaptureQueueForTesting(until: release)
+        let buf = AVAudioPCMBuffer(pcmFormat: fmt, frameCapacity: 4_800)!
+        buf.frameLength = 4_800
+        engine.deliverForTesting(track: "mic", buf, hostTime: HostClock.now) // queued behind the stall
+        _ = try engine.sealForSleep(drainBudget: 0.05)
+        release.signal()
+        let r = try XCTUnwrap(j.recording(s.id))
+        XCTAssertEqual(r.state, .damaged)
+        XCTAssertEqual(r.sealedReason, CaptureEngine.sleepInterrupted)
+        XCTAssertEqual(r.lastError, "the Mac went to sleep before the last audio was written")
+        XCTAssertTrue(s.sealed)
+    }
+
     /// A write that fails mid-recording (the recording's folder stops taking new files, as on
     /// a full disk) stops capture once, keeps what was written, and marks the recording
     /// damaged, instead of leaving it running while buffers are dropped.

@@ -145,9 +145,14 @@ signed for distribution yet; the voice API it calls has been live since 2026-12-
   migrated: a journal with another schema was written by a different build, and the app
   says so and leaves it (and every recording folder) exactly as it is, recording nothing
   until the person moves the folder aside.
-- On sleep (`NSWorkspace.willSleepNotification`) the inputs stop first, the capture queue
-  gets at most 25 ms to drain what it holds, the converters' tails are written and the
-  open segments sealed locally, with no network call. At launch and on wake, crash
+- On sleep (`NSWorkspace.willSleepNotification`) the inputs stop first (within 0.2 s),
+  the capture queue gets up to 2 s to write what it holds, the converters' tails are
+  written and the open segments sealed locally, with no network call. Only then is the
+  recording sealed as whole; if the inputs would not stop or the queue is still busy, what
+  is on disk is sealed and the recording is marked damaged ("Cut short when the Mac
+  slept"), for Upload anyway or Discard. macOS documents no deadline for that
+  notification; the 30 s it allows an IOKit client to acknowledge sleep (QA1340) is the
+  bound these budgets stay well inside. At launch and on wake, crash
   recovery seals whatever a crash left open (dropping a torn trailing frame), then each
   recording is trimmed and encoded, its encode proved lossless, and its upload resumed.
 - Crash recovery first checks every segment without changing a file. A missing segment,

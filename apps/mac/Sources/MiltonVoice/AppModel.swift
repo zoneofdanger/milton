@@ -293,7 +293,9 @@ final class AppModel {
     /// `willSleep`: seal the open segments locally (F_FULLFSYNC, no network) right now.
     private func sealForSleep() {
         guard isRecording, let engine = capture else { return }
-        _ = try? engine.sealForSleep()
+        do { _ = try engine.sealForSleep() } catch {
+            lastError = "The recording could not be saved as the Mac went to sleep: \(Self.describe(error)). Milton Voice checks it after waking."
+        }
         isRecording = false
         capture = nil
         session = nil
@@ -421,6 +423,7 @@ final class AppModel {
         switch r.state {
         case .quotaPaused: "Paused: over this period's hours"
         case .damaged: (r.sealedReason == "capture_failed" ? "Recording stopped early"
+            : r.sealedReason == CaptureEngine.sleepInterrupted ? "Cut short when the Mac slept"
             : r.sealedReason == "packaging" ? "Audio missing or changed" : "Damaged by a crash") + (r.lastError.map { ": \($0)" } ?? "")
         case .needsAttention where r.serverStatus == "failed": "Transcription failed on Milton" + (r.lastError.map { " (\($0))" } ?? "")
         case .needsAttention: "Upload stopped" + (r.lastError.map { ": \($0)" } ?? "")

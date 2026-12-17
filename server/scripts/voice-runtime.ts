@@ -133,7 +133,7 @@ export function serviceSettings(service: unknown, policy: unknown) {
 
 /** A Cloud Run service's origins: its status.url and each URL its
  * run.googleapis.com/urls annotation lists (a JSON array, as a string). */
-export function serviceOrigins(service: unknown): string[] {
+function serviceOrigins(service: unknown): string[] {
   const s = obj(service);
   let listed: unknown = obj(obj(s.metadata).annotations)[
     "run.googleapis.com/urls"
@@ -234,17 +234,25 @@ export function drift(desired: VoiceRuntime, live: Described): string[] {
   const retention =
     softDelete.retentionDurationSeconds ??
     softDelete.retention_duration_seconds;
-  const { deleteAfterDays: _rules, ...settings } = desired.bucket;
-  compare(`bucket ${desired.bucket.name}`, settings, {
-    name: bucket.name,
-    softDeleteRetentionSeconds:
-      retention === undefined ? undefined : Number(retention),
-    publicAccessPrevention:
-      bucket.public_access_prevention ?? iam.publicAccessPrevention,
-    uniformBucketLevelAccess:
-      bucket.uniform_bucket_level_access ??
-      obj(iam.uniformBucketLevelAccess).enabled,
-  });
+  // The bucket is described by its name, so its name is not compared: these
+  // three settings here, its lifecycle rules below.
+  compare(
+    `bucket ${desired.bucket.name}`,
+    {
+      softDeleteRetentionSeconds: desired.bucket.softDeleteRetentionSeconds,
+      publicAccessPrevention: desired.bucket.publicAccessPrevention,
+      uniformBucketLevelAccess: desired.bucket.uniformBucketLevelAccess,
+    },
+    {
+      softDeleteRetentionSeconds:
+        retention === undefined ? undefined : Number(retention),
+      publicAccessPrevention:
+        bucket.public_access_prevention ?? iam.publicAccessPrevention,
+      uniformBucketLevelAccess:
+        bucket.uniform_bucket_level_access ??
+        obj(iam.uniformBucketLevelAccess).enabled,
+    },
+  );
   const ruleList =
     (obj(bucket.lifecycle_config ?? bucket.lifecycle).rule as
       Json[] | undefined) ?? [];

@@ -33,7 +33,11 @@ const MEMO_SETTINGS_META: RouteMeta = {
   },
 };
 
-const retryDeletionPage = (ctx: PageContext, op: Operation) =>
+/** A deletion not yet complete. 503 when a step failed; 202 when it is
+ * only still finishing (its voice purge waiting for writes in flight to
+ * settle, or more to delete than one call does), which is expected and so
+ * no 5xx: the next attempt goes on. */
+const retryDeletionPage = (ctx: PageContext, op: Operation, status = 503) =>
   page(
     "Finish account deletion",
     <>
@@ -61,7 +65,7 @@ const retryDeletionPage = (ctx: PageContext, op: Operation) =>
         .
       </p>
     </>,
-    503,
+    status,
   );
 
 const memoSettingsBack = (ctx: PageContext, done: keyof typeof MEMO_NOTICES) =>
@@ -173,7 +177,7 @@ export function registerAccountRoutes(app: BrowserRouter) {
           form.get("operation") ?? "",
         );
         if (failed || operation.progress !== "complete")
-          return retryDeletionPage(ctx, operation);
+          return retryDeletionPage(ctx, operation, failed ? 503 : 202);
         await removeSession(config, token);
         writeCookie(cookieName(config, "session"), "", 0);
         writeCookie(ctx.csrfName, "", 0);

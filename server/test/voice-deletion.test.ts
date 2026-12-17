@@ -39,16 +39,16 @@ async function voiceDeletion() {
   );
   // Every purge call, with whether the account's row still existed then.
   const calls: { phase: string; account: number }[] = [];
-  const state = { down: false };
+  const state = { down: false, settling: false };
   const voicePurge: VoicePurgeConfig = {
     url: "http://127.0.0.1:9",
     secret: PURGE_SECRET,
     async fetch(input, init) {
       if (state.down) throw new TypeError("fictional network failure");
       const { phase } = JSON.parse(String(init.body)) as { phase: string };
-      // The settle wait (ACCOUNT_SETTLE_SECONDS) taken as already passed;
-      // voice-api.test.ts checks the wait itself.
-      if (phase === "pre-erase")
+      // The settle wait (ACCOUNT_SETTLE_SECONDS) taken as already passed,
+      // unless the test is settling; voice-api.test.ts checks the wait.
+      if (phase === "pre-erase" && !state.settling)
         await local.db.query(
           sql`UPDATE voice_accounts SET writes_settle_at=now()-interval '1 minute' WHERE user_id=${userId}`,
         );
@@ -171,6 +171,41 @@ test("a voice purge that fails stops the deletion before anything is erased; a r
     expect(gcs.objects.size).toBe(0);
   } finally {
     quiet.mockRestore();
+    await fixture.dispose();
+  }
+}, 30000);
+
+test("a deletion whose voice writes are still settling is still finishing, not failed: 202 and no ERROR-level line", async () => {
+  const { fixture, gcs, calls, state, send, purgeRow } = await voiceDeletion();
+  const errors = spyOn(console, "error");
+  const others = [spyOn(console, "warn"), spyOn(console, "log")];
+  try {
+    const before = await fixture.remains();
+    const operation = operationIn(await (await send("/account/delete")).text());
+    const confirm = { operation, confirm: "delete my account" };
+    // An upload is open, so the pre-erase waits for writes in flight.
+    state.settling = true;
+    const waiting = await send("/account/delete", confirm);
+    expect(waiting.status).toBe(202);
+    expect(await waiting.text()).toContain("Account deletion is incomplete.");
+    expect(errors).not.toHaveBeenCalled();
+    for (const spy of others)
+      for (const [line] of spy.mock.calls)
+        expect(String(line)).not.toMatch(/ERROR|unexpected_error/);
+    expect(await purgeRow()).toEqual({ pre: false, purged: false });
+    expect((await fixture.remains()).account).toBe(before.account);
+    state.settling = false;
+    expect((await send("/account/delete", confirm)).status).toBe(200);
+    expect(calls.map((c) => c.phase)).toEqual([
+      "pre-erase",
+      "pre-erase",
+      "post-erase",
+    ]);
+    expect(await purgeRow()).toEqual({ pre: true, purged: true });
+    expect(gcs.objects.size).toBe(0);
+  } finally {
+    errors.mockRestore();
+    for (const spy of others) spy.mockRestore();
     await fixture.dispose();
   }
 }, 30000);

@@ -497,26 +497,32 @@ spend without bound.
     (`ACCOUNT_SETTLE_SECONDS`: the longest such write, a stage's `stt-raw/` write of
     20 s or a finalize request's copies into `audio/`, bounded by the voice API's 60 s
     request timeout, plus 10 s for Cloud Storage to finish a request already sent;
-    chosen, not measured), and the call answers 503 `purge_unfinished` until then; a
-    later call deletes again whatever landed. With nothing in flight it is 0 and the
+    chosen, not measured), and the call answers 200 `{"finished":false}` until then;
+    a later call deletes again whatever landed. With nothing in flight it is 0 and the
     call finishes at once. The erase refuses to run until this is on record.
   - post-erase, once the rows are gone: nothing can still land, so it makes up to 5
-    sweeps of those prefixes at once and answers what remains; the deletion goes on
-    only when nothing does. So once an account's deletion completes no object of it
+    sweeps of those prefixes at once and answers what remains (`{"remaining":n}`); the
+    deletion goes on only when nothing does. So once an account's deletion completes no object of it
     exists or can appear; a recording's deletion is confirmed the same way, from a
     clear begun at least 10 minutes after `deleted_at` (`RECORDING_SETTLE_SECONDS`: its
     deletion's transaction, about a dozen statements of at most 30 s each, commits
     within 360 s, then the write's 20 s and 10 s to land).
   - No call sleeps. Everything one call does, its storage calls and database
     statements (each statement's timeout cut to what is left), ends within 20 s
-    (`PURGE_BUDGET_MS`); one that runs out answers 503 `purge_unfinished`, keeping
-    what it did, and is retried. The app waits at most 30 s for an answer
+    (`PURGE_BUDGET_MS`); one that runs out answers `{"finished":false}`, keeping what
+    it did, and is retried. The app waits at most 30 s for an answer
     (`PURGE_TIMEOUT_MS`), so a person's request (milton-app's 60 s timeout) holds both
     calls, and advancing an operation starts no purge call that could end after its
     caller's deadline: 50 s into a person's request, 280 s into a `milton-finish` run
     (task timeout 300 s), which starts no operation after 200 s (one operation is
     Stripe's calls, about 20 s, and two purge calls of 30 s). A deletion stopped this
     way is not finished and its next attempt goes on.
+  - Not finished is expected, not a fault: the worker answers it 200 (a 5xx from the
+    purge route means something is wrong), and the app and `milton-finish` leave the
+    deletion incomplete but not failed, logging nothing: the person gets the "Finish
+    account deletion" page with 202, and the job counts it neither finished nor failed.
+    One that stays unfinished pages through `lifecycle_stalled` once it is 24 hours old
+    ([deletion](deletion.md#finishing-what-stalled)).
   - The last backstop is the orphan sweep: an object of a deleted account that still
     appeared (a Cloud Storage request that outlived its bound) is found within a day by
     the reaper's walk of the bucket and deleted.

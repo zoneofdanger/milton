@@ -164,6 +164,10 @@ Peter's go, in this order:
 7. **The worker** (`milton-voice-worker`, its own secret mounts), tagged with
    `--no-traffic`, checked, then traffic moved. Note the UTC time: the release gate
    counts from it. Watch one reap pass answer 200 in its request log (every 5 minutes).
+   From here until step 9 the serving app, admission and `milton-finish` cannot read
+   the new worker's "not finished" answer (200 `{"finished":false}`): they stop such a
+   deletion as unavailable and log `unexpected_error`, failing closed, and its next
+   attempt goes on. A deletion with nothing in flight finishes as before.
 8. **The voice API** (`milton-voice`), the same way. This closes the hole: no AI's
    token or connection key reaches the voice API from then on (`/v1/sync` answers 401
    to both). Check its `VOICE_ORIGIN` is `https://voice.meetmilton.com`, the audience
@@ -172,7 +176,8 @@ Peter's go, in this order:
 9. **Admission, app and MCP**, then **`milton-e2e-daily` and `milton-finish`**, on the
    same image, as [the server image](#server-image-app-mcp-admission-and-the-jobs)
    steps 2 to 5 give. The app's Connected AIs names Milton Voice; the app, admission
-   and the finish job bound each purge call by the run's deadline. MCP's tool list and
+   and the finish job bound each purge call by the run's deadline and treat "not
+   finished" as still finishing, logging nothing. MCP's tool list and
    arguments are unchanged (only `search_transcripts`' wording), so the
    [tools-change order](#when-mcps-tools-change) is not needed.
 10. **The auth image** (service and both jobs,
@@ -212,8 +217,11 @@ restore only, which loses every write since ([migrations](migrations.md#database
   image accepts MCP's tokens); connection keys answer 503, as from step 5; Milton Voice
   tokens are refused (an audience it does not know), so the Mac app signs out.
 - **App, admission and `milton-finish`**: the old purge client waits up to 120 seconds
-  and treats the new worker's 503 `purge_unfinished` as unavailable, so a deletion
-  retries until it finishes, as before; Connected AIs no longer names Milton Voice.
+  and cannot read the new worker's `{"finished":false}`, so it stops that deletion as
+  unavailable (an `unexpected_error` line each time, failing closed) and it retries
+  until it finishes, as before; Connected AIs no longer names Milton Voice. The new
+  client reads the old worker's `{"remaining":n}` answers, so a worker rollback alone
+  needs nothing.
 - **MCP**: search reads every matching passage again, as before this release.
 - **Auth**, service and both jobs together: Mac voice tokens expire within the hour and
   their refreshes are refused, so the Mac app signs out; the voice resource row it

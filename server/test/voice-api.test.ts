@@ -968,7 +968,7 @@ test("pre-erase stops publishing, ends uploads and empties storage; post-erase c
             }),
           }),
         )
-      ).json()) as { remaining?: number; error?: string };
+      ).json()) as { remaining?: number; finished?: false; error?: string };
     // A large account: more recordings than one batch deletes, each with
     // a speaker and a transcript.
     await f.local.db.query(
@@ -994,7 +994,7 @@ test("pre-erase stops publishing, ends uploads and empties storage; post-erase c
     expect(await purge("post-erase")).toEqual({ error: "forbidden" });
     // An upload was open: the call does its work but is not finished until
     // a write that passed its check before the marking could no longer land.
-    expect(await purge("pre-erase")).toEqual({ error: "purge_unfinished" });
+    expect(await purge("pre-erase")).toEqual({ finished: false });
     await f.local.db.query(
       sql`UPDATE voice_accounts SET writes_settle_at=now()-interval '1 second' WHERE user_id=${userId}`,
     );

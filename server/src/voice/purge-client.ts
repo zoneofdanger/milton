@@ -12,11 +12,13 @@ import { StoreError } from "../store/errors";
 import { metadataIdToken } from "./google";
 
 export type PurgePhase = "pre-erase" | "post-erase";
+/** finished: false is an expected answer, not a failure: the phase goes on
+ * at the deletion's next attempt. */
 export type VoicePurge = (
   operationId: string,
   userId: string,
   phase: PurgePhase,
-) => Promise<{ remaining: number }>;
+) => Promise<{ finished: boolean }>;
 
 /** Purge calls, the ID token's fetch included, end within this: the worker
  * does everything a call does within PURGE_BUDGET_MS (20 s, worker.ts), and
@@ -29,13 +31,23 @@ export type VoicePurge = (
  * (the person's or milton-finish's) continues from what is left. */
 export const PURGE_TIMEOUT_MS = 30_000;
 
-/** The refusal of a purge that did not finish: the deletion goes on later. */
+/** A purge call that failed (no answer, an error status, a body it cannot
+ * read): something is wrong, and the deletion stops until it is retried. */
 export const purgeUnavailable = () =>
   new StoreError(
     "voice_purge_unavailable",
     "Voice storage could not be cleared yet. Try again.",
   );
-const answer = z.object({ remaining: z.number().int().min(0) });
+/** The worker's two answers, both 200: `{ finished: false }`, the call did
+ * what it could and the phase goes on at the next attempt (rows left, a
+ * write that may still land, its budget spent); or `{ remaining }`, the
+ * objects of the account its sweep left, where 0 means the phase is done.
+ * An app revision before `finished` existed cannot read the first, so it
+ * stops the deletion rather than go on (docs/deploy/releases.md). */
+const answer = z.union([
+  z.object({ finished: z.literal(false) }),
+  z.object({ remaining: z.number().int().min(0) }),
+]);
 
 // One client per configuration, so its ID token is reused until it expires.
 const clients = new WeakMap<VoicePurgeConfig, VoicePurge>();
@@ -78,7 +90,9 @@ export function voicePurgeClient(config: VoicePurgeConfig): VoicePurge {
     }
     const parsed = answer.safeParse(await response.json().catch(() => null));
     if (!parsed.success) throw purgeUnavailable();
-    return parsed.data;
+    return {
+      finished: "remaining" in parsed.data && parsed.data.remaining === 0,
+    };
   };
   clients.set(config, client);
   return client;

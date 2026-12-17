@@ -493,7 +493,8 @@ final class TrackReader {
     private var left: Int64 = 0
     private var placeEnd: Int64 = 0
 
-    init(_ sources: [Source]) { self.sources = sources.sorted { $0.startSample < $1.startSample } }
+    /// `sources` in the journal's order (by sequence number, which is start order).
+    init(_ sources: [Source]) { self.sources = sources }
     deinit { try? fh?.close() }
 
     /// Up to `n` samples; empty at the end of the track.
@@ -510,7 +511,8 @@ final class TrackReader {
                 if next.startSample > position { silence = next.startSample - position; continue }
                 sources.removeFirst()
                 var end = next.frames.map { next.startSample + $0 } ?? Int64.max
-                if let following = sources.first { end = min(end, following.startSample) }
+                // The next source that starts later (an empty one may share this start).
+                if let following = sources.first(where: { $0.startSample > next.startSample }) { end = min(end, following.startSample) }
                 guard end > position else { continue } // its whole place is already read
                 let h = try FileHandle(forReadingFrom: next.url)
                 let skip = position - next.startSample // 0 unless the journal overlaps two places

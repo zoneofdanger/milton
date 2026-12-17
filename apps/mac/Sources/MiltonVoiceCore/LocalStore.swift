@@ -215,11 +215,6 @@ public actor LocalStore {
         return (try? FileProbe.exists(folder.path)) == false ? [] : [folder]
     }
 
-    /// The local recording a server id names, if this Mac holds one.
-    public func recording(serverID: String) throws -> RecoveryJournal.Recording? {
-        try journal.recording(serverID: serverID)
-    }
-
     /// What Delete everywhere came to, for the control the person used.
     public enum DeleteOutcome: Sendable, Equatable {
         /// Deleted on Milton (or already gone there), and this Mac's copy with it.

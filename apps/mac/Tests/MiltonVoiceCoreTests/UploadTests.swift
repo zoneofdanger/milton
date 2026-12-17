@@ -414,7 +414,7 @@ final class UploadTests: TempDirTestCase {
         let o1 = await manager.process(s1.id, accountKey: "key:a")
         XCTAssertEqual(o1, .preserved("changed meanwhile"))
         XCTAssertEqual(try j.recording(s1.id)?.state, .discarded)
-        XCTAssertEqual(try j.uploads(s1.id).map(\.state), ["deleted"])
+        XCTAssertEqual(try j.uploads(s1.id), [], "its upload rows, session URL included, are gone")
 
         final class Pending: @unchecked Sendable { var discard: Task<Bool, Error>? }
         let pending = Pending()

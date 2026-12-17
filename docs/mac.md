@@ -227,10 +227,12 @@ signed for distribution yet; the voice API it calls has been live since 2026-12-
   their confirmed offsets, each FLAC's size, SHA-256 and CRC32C, and per account and
   transcripts folder the sync cursor, manifest and failed items. It holds no token or key.
   Once a recording's audio is gone (finalized, or discarded), every file first, its
-  segment, anchor and device-restart rows are deleted in the transaction that records it,
-  so the journal does not grow with every recording ever made; the recording row and its
-  upload rows stay. Packaging reads anchors and device restarts through indexes on the
-  recording (and track and sample index).
+  segment, anchor, device-restart and upload rows are deleted in one transaction, so the
+  journal does not grow with every recording ever made and keeps no upload session URL
+  (the capability to write to that session) after it is done; the recording row stays.
+  Packaging reads anchors and device restarts through indexes on the recording (and track
+  and sample index), and the status line's and upload pass's queries by state through one
+  on `recordings(state, created_at)`.
 - The journal has one schema, created whole in a new file and recorded there by its
   SHA-256, so any change to the schema is a different schema. Until launch nothing is
   migrated: a journal with another schema was written by a different build, and the app
@@ -408,8 +410,9 @@ signed for distribution yet; the voice API it calls has been live since 2026-12-
   briefly locked) and few enough that one bad item never stalls the rest for long. A systemic storage error (unwritable folder,
   read-only volume, out of space, or SQLite failure) stops the page immediately and never
   skips items.
-- Each item's bookkeeping (library row, manifest, failed tries) is committed without a disk
-  barrier of its own (`synchronous=NORMAL` for that commit only); the page's cursor commit,
+- Each item's bookkeeping (library row, manifest, failed tries) is one transaction, after
+  its file is written (or its failure noted, the library row still recorded), committed
+  without a disk barrier of its own (`synchronous=NORMAL` for that commit only); the page's cursor commit,
   at `synchronous=FULL`, makes the whole page durable with one barrier, and a page cut
   short by a crash is applied again from the cursor. Capture and upload commits are always
   `FULL`.

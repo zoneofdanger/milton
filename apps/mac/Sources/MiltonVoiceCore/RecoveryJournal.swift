@@ -203,7 +203,7 @@ public final class RecoveryJournal: @unchecked Sendable {
       recording_id TEXT NOT NULL REFERENCES recordings(id), track TEXT NOT NULL,
       flac_path TEXT NOT NULL, flac_bytes INTEGER NOT NULL, flac_sha256 TEXT NOT NULL, crc32c TEXT NOT NULL,
       upload_url TEXT, confirmed_offset INTEGER NOT NULL DEFAULT 0,
-      state TEXT NOT NULL CHECK (state IN ('pending','in_progress','uploaded','deleted')),
+      state TEXT NOT NULL CHECK (state IN ('pending','in_progress','uploaded')),
       PRIMARY KEY(recording_id, track));
     CREATE TABLE sync_cursors(
       account TEXT NOT NULL, root TEXT NOT NULL, last_seq INTEGER NOT NULL DEFAULT 0,
@@ -229,6 +229,7 @@ public final class RecoveryJournal: @unchecked Sendable {
       PRIMARY KEY(account, recording_id));
     CREATE INDEX library_items_newest ON library_items(account, deleted, recorded_at DESC, recording_id);
     CREATE INDEX anchors_by_track ON anchors(recording_id, track, sample_index);
+    CREATE INDEX recordings_by_state ON recordings(state, created_at);
     CREATE INDEX route_changes_by_recording ON route_changes(recording_id);
     """
 
@@ -667,7 +668,7 @@ public final class RecoveryJournal: @unchecked Sendable {
               WHERE id=? AND state IN ('sealed','encoded','uploading','uploaded','quota_paused','deleted_on_server','needs_attention')
               """, [.text(newID), .real(Date().timeIntervalSince1970), .text(id)])
             guard n == 1 else { throw VoiceError.stateChanged(id) }
-            try run("UPDATE uploads SET upload_url=NULL, confirmed_offset=0, state='pending' WHERE recording_id=? AND state<>'deleted'", [.text(id)])
+            try run("UPDATE uploads SET upload_url=NULL, confirmed_offset=0, state='pending' WHERE recording_id=?", [.text(id)])
         }
         return newID
     }
@@ -762,19 +763,19 @@ public final class RecoveryJournal: @unchecked Sendable {
     }
 
     /// Deletes a recording's audio (segments, FLACs and its whole folder, so nothing an
-    /// interrupted step wrote stays behind) and marks it so in the journal. Only once every
-    /// file is gone, and in the same transaction, its segment, anchor and route-change rows
-    /// are deleted: nothing reads them without the audio, and kept they would grow the journal
-    /// by every recording ever made (an hour adds 360 anchors per track).
+    /// interrupted step wrote stays behind). Only once every file is gone, and in one
+    /// transaction, its segment, anchor, route-change and upload rows are deleted: nothing
+    /// reads them without the audio, kept they would grow the journal by every recording ever
+    /// made (an hour adds 360 anchors per track), and an upload row holds its session URL,
+    /// which is the capability to write to it.
     public func deleteLocalAudio(_ id: String) throws {
         for path in try localAudioFiles(id) { try FileManager.default.removeItem(atPath: path) }
         let dir = recordingDirectory(id)
         if FileManager.default.fileExists(atPath: dir.path) { try FileManager.default.removeItem(at: dir) }
         try transaction {
-            for table in ["segments", "anchors", "route_changes"] {
+            for table in ["segments", "anchors", "route_changes", "uploads"] {
                 try run("DELETE FROM \(table) WHERE recording_id=?", [.text(id)])
             }
-            try run("UPDATE uploads SET state='deleted' WHERE recording_id=?", [.text(id)])
         }
     }
 

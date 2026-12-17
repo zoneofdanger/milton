@@ -284,7 +284,7 @@ public actor UploadManager {
     // MARK: Steps
 
     private func register(_ rec: RecoveryJournal.Recording, accountKey: String?) async throws {
-        let rows = try journal.uploads(rec.id).filter { $0.state != "deleted" }
+        let rows = try journal.uploads(rec.id)
         guard !rows.isEmpty else { throw VoiceError.verification("nothing to upload") }
         let mode = try journal.recording(rec.id)?.captureMode ?? rec.captureMode
         let request = CreateRecordingRequest(
@@ -515,7 +515,7 @@ public actor UploadManager {
     /// This Mac still holds the audio it would upload: every FLAC with its journaled size
     /// and SHA-256, or else every segment intact (it is encoded again from them).
     static func localAudioIntact(_ journal: RecoveryJournal, _ id: String) -> Bool {
-        let rows = ((try? journal.uploads(id)) ?? []).filter { $0.state != "deleted" }
+        let rows = (try? journal.uploads(id)) ?? []
         let flacs = !rows.isEmpty && rows.allSatisfy { r in
             (try? FileDigest.fileDigests(URL(fileURLWithPath: r.flacPath))).map { $0.bytes == r.flacBytes && $0.sha256 == r.sha256 } == true
         }

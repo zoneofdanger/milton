@@ -125,7 +125,9 @@ covers:
   until no write in flight before the marking can still land (`ACCOUNT_SETTLE_SECONDS`
   after the marking, and at once when nothing was in flight); after the erase, a post-erase sweep must report nothing
   left before native cleanup. No call waits inside a request: each ends within its
-  caller's timeout or answers not finished, and the next attempt goes on. Each call names the
+  caller's timeout or answers not finished, and the next attempt goes on; a pre-erase
+  that ends past its caller's deadline (`APP_ADVANCE_MS` into a person's request) leaves
+  the erase to the next attempt the same way. Each call names the
   deletion, which the worker checks before acting. Not finished (writes still settling,
   more to delete than one call does, objects left after a sweep) is expected; a
   call that ran out of its budget after deleting something is called again at once

@@ -508,6 +508,10 @@ export async function advanceOperation(
       !(await voicePreErase(config, op, deadlinePurge(config, deadlineAt)))
     )
       return read();
+    // A pre-erase that ended near the caller's deadline leaves no time for
+    // the erase and the cleanup after it: not finished, and the next attempt
+    // (milton-finish, or the person's retry) goes on from here.
+    if (Date.now() >= deadlineAt) return read();
     let writingErased = false;
     await database(config).withConnection((connection) =>
       connection.transaction(async (tx) => {

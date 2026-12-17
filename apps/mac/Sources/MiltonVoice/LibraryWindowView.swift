@@ -46,10 +46,12 @@ struct LibraryWindowView: View {
     var body: some View {
         NavigationSplitView {
             List(selection: $selection) {
-                if !model.onThisMac.isEmpty || !model.otherAccount.isEmpty || !model.stillOnMilton.isEmpty || !model.outcomes.isEmpty {
+                if !model.onThisMac.isEmpty || !model.otherAccount.isEmpty || !model.stillOnMilton.isEmpty
+                    || !model.unreadableStillOnMilton.isEmpty || !model.outcomes.isEmpty {
                     Section("On this Mac") {
                         ForEach(model.outcomes) { OutcomeRow(model: model, outcome: $0) }
                         ForEach(model.stillOnMilton) { StillOnMiltonRow(model: model, item: $0) }
+                        ForEach(model.unreadableStillOnMilton) { UnreadableStillOnMiltonRow(model: model, item: $0) }
                         ForEach(model.onThisMac, id: \.id) { HeldRecordingRow(model: model, recording: $0) }
                         ForEach(model.otherAccount, id: \.id) { HeldRecordingRow(model: model, recording: $0, otherAccount: true) }
                     }

@@ -93,6 +93,10 @@ public actor LocalStore {
         /// That account's recordings the person chose to delete everywhere that Milton has
         /// not confirmed deleting (`StillOnMilton`), oldest first.
         public var stillOnMilton: [StillOnMilton] = []
+        /// Notes of such a deletion that cannot be read, whatever their account: listed by
+        /// key until dismissed, never dropped (each is the only record that a deletion on
+        /// Milton is unconfirmed).
+        public var unreadableStillOnMilton: [UnreadableStillOnMilton] = []
 
         /// What the menu's upload status says once no upload pass is running. It counts every
         /// recording on this Mac that is not yet safely on Milton, due or not, so nothing
@@ -130,8 +134,10 @@ public actor LocalStore {
             try journal.parkedSyncItems(minAttempts: TranscriptSyncEngine.maxItemAttempts,
                                         in: .init(account: $0, root: journal.syncRoot() ?? "")).count
         } ?? 0
+        let notes = try stillOnMilton()
+        s.unreadableStillOnMilton = notes.unreadable
         if let shown {
-            for item in try stillOnMilton() where item.account == shown {
+            for item in notes.readable where item.account == shown {
                 // A tombstone sync brought: deleted on Milton after all (say on the web). Its
                 // note goes; if that write fails, it is simply not listed and goes next time.
                 if try journal.libraryRow(item.serverID, account: shown)?.deleted == true {
@@ -274,16 +280,32 @@ public actor LocalStore {
         public var id: String { serverID }
     }
 
-    static let stillOnMiltonKey = "still_on_milton:"
-
-    private func stillOnMilton() throws -> [StillOnMilton] {
-        try journal.meta(withPrefix: Self.stillOnMiltonKey).values
-            .compactMap { try? JSONDecoder().decode(StillOnMilton.self, from: Data($0.utf8)) }
-            .sorted { $0.triedAt < $1.triedAt }
+    /// A `StillOnMilton` note that cannot be decoded (damaged, or written in another shape):
+    /// its account and details are unknown, so it is listed by the recording id its key
+    /// names, for the person to check on Milton and Dismiss.
+    public struct UnreadableStillOnMilton: Sendable, Equatable, Identifiable {
+        /// The recording on Milton its key names.
+        public var serverID: String
+        public var id: String { serverID }
     }
 
-    /// The person's Dismiss on a "still on Milton" entry: it is no longer listed (Milton
-    /// keeps the recording).
+    static let stillOnMiltonKey = "still_on_milton:"
+
+    /// Every note, oldest first; one that cannot be decoded is returned as unreadable, never
+    /// dropped.
+    private func stillOnMilton() throws -> (readable: [StillOnMilton], unreadable: [UnreadableStillOnMilton]) {
+        var readable: [StillOnMilton] = []
+        var unreadable: [UnreadableStillOnMilton] = []
+        for (key, value) in try journal.meta(withPrefix: Self.stillOnMiltonKey) {
+            if let entry = try? JSONDecoder().decode(StillOnMilton.self, from: Data(value.utf8)) { readable.append(entry) } else {
+                unreadable.append(UnreadableStillOnMilton(serverID: String(key.dropFirst(Self.stillOnMiltonKey.count))))
+            }
+        }
+        return (readable.sorted { $0.triedAt < $1.triedAt }, unreadable.sorted { $0.serverID < $1.serverID })
+    }
+
+    /// The person's Dismiss on a "still on Milton" entry, readable or not: it is no longer
+    /// listed (Milton keeps the recording).
     public func dismissStillOnMilton(_ serverID: String) throws {
         try journal.deleteMeta(Self.stillOnMiltonKey + serverID)
     }

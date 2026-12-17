@@ -172,6 +172,28 @@ struct StillOnMiltonRow: View {
     }
 }
 
+/// A note of a Delete everywhere Milton has not confirmed that cannot be read
+/// (`LocalStore.UnreadableStillOnMilton`): its account and details are lost, so it names the
+/// recording by id for the person to check on Milton, with Dismiss.
+struct UnreadableStillOnMiltonRow: View {
+    @Bindable var model: AppModel
+    let item: LocalStore.UnreadableStillOnMilton
+    private var key: String { "milton:\(item.serverID)" }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 4) {
+            Text("A Delete everywhere may not be confirmed on Milton, but this Mac's note of it cannot be read (recording "
+                + "\(item.serverID)). Check your recordings on Milton, then Dismiss.")
+                .font(.caption).foregroundStyle(Theme.stampRed).lineLimit(4)
+            Button("Dismiss") { model.perform(key, title: "Recording") { await model.dismissStillOnMilton(item.serverID) } }
+                .font(.caption.weight(.semibold))
+                .controlSize(.small)
+                .disabled(model.isBusy(key))
+            ActionNote(result: model.notes[key])
+        }
+    }
+}
+
 /// What an action came to after the row or detail it was pressed in went away
 /// (`AppModel.outcomes`), until the person dismisses it.
 struct OutcomeRow: View {

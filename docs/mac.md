@@ -128,8 +128,10 @@ signed for distribution yet; the voice API it calls has been live since 2026-12-
   It is listed under On this Mac and in the menu as not confirmed on Milton, with why (a
   failure writes its reason there; an account change that stopped it says so), Delete on
   Milton again (as the account it was chosen for) and Dismiss, until Milton confirms the
-  deletion (or answers 404), a sync brings its tombstone, or the person dismisses it. If
-  the note cannot be written, nothing is deleted and it says so. Delete is made for the account shown when the person
+  deletion (or answers 404), a sync brings its tombstone, or the person dismisses it. A
+  note that cannot be read back (damaged, or in another shape) is never dropped: it is
+  listed, whatever the account, by the recording id its key names, saying to check
+  Milton, with Dismiss. If the note cannot be written, nothing is deleted and it says so. Delete is made for the account shown when the person
   chose it: if another account has signed in by the time the request would go out, nothing
   is sent (another account's 404 would only say it has no such recording) and it says so.
   A deletion Milton confirmed whose transcript sync wrote is still in place says "Deleted

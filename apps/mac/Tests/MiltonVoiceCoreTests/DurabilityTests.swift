@@ -754,6 +754,14 @@ final class LocalStoreTests: TempDirTestCase {
         try await store.dismissStillOnMilton(onlyOnMilton)
         s = try await store.snapshot()
         XCTAssertEqual(s.stillOnMilton, [])
+
+        // A note that cannot be read is listed by its key, never dropped, until dismissed.
+        try j.setMeta(LocalStore.stillOnMiltonKey + onlyOnMilton, "{not json")
+        s = try await store.snapshot()
+        XCTAssertEqual(s.unreadableStillOnMilton.map(\.serverID), [onlyOnMilton])
+        try await store.dismissStillOnMilton(onlyOnMilton)
+        s = try await store.snapshot()
+        XCTAssertEqual(s.unreadableStillOnMilton, [])
     }
 
     /// Delete everywhere notes its intent before it touches anything: while the DELETE is in

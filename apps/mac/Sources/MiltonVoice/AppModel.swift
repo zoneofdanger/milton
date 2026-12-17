@@ -149,6 +149,8 @@ final class AppModel {
     /// confirmed deleting (`LocalStore.StillOnMilton`), kept in the journal from before the
     /// deletion starts until Milton confirms it, a sync shows it deleted, or it is dismissed.
     var stillOnMilton: [LocalStore.StillOnMilton] = []
+    /// Notes of such deletions that cannot be read (`Snapshot.unreadableStillOnMilton`).
+    var unreadableStillOnMilton: [LocalStore.UnreadableStillOnMilton] = []
     var settings: VoiceSettings?
 
     // MARK: What the person's actions came to
@@ -339,6 +341,7 @@ final class AppModel {
             askToAddUnowned = s.askToAddUnowned
             parkedTranscripts = s.parkedTranscripts
             stillOnMilton = s.stillOnMilton
+            unreadableStillOnMilton = s.unreadableStillOnMilton
             problems[.recordings] = nil
         } catch {
             problems[.recordings] = "Could not read the recordings on this Mac: \(Self.describe(error)). What is listed may be out of date."

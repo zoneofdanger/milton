@@ -306,11 +306,14 @@ const OPEN = sql`(u.status='active' AND NOT coalesce(a.deleting,false) AND NOT $
 
 /** The lock every voice writer takes first: the active account's users row,
  * then its voice_accounts row (made on first use). Refuses a closed account
- * or one whose deletion has begun. The deletion is read by the statement
- * after the users lock, not the one taking it: under READ COMMITTED a
- * statement's subqueries read its snapshot, taken before a lock it waited
- * for, so a writer queued behind the request confirming the deletion (it
- * holds the users row while it writes the lifecycle row) would miss it. */
+ * or one whose deletion has begun. The deletion is read by the statements
+ * after the users lock (the insert, so a confirmed deletion makes no row, and
+ * the select), not the one taking it: under READ COMMITTED a statement's
+ * subqueries read its snapshot, taken before a lock it waited for, so a
+ * writer queued behind the request confirming the deletion (it holds the
+ * users row while it writes the lifecycle row) would miss it. A pending row
+ * from before 2026-12-09, confirmed without the users lock
+ * (auth-lifecycle.ts), can still pass; the pre-erase covers it. */
 export async function lockVoiceAccount(
   tx: StoreSession,
   userId: string,
@@ -322,7 +325,7 @@ export async function lockVoiceAccount(
   )[0];
   if (!user?.active) throw accountUnavailable();
   await tx.query(
-    sql`INSERT INTO voice_accounts(user_id) VALUES(${userId}) ON CONFLICT DO NOTHING`,
+    sql`INSERT INTO voice_accounts(user_id) SELECT ${userId}::text WHERE NOT ${deletionBegun(userId)} ON CONFLICT DO NOTHING`,
   );
   const account = (
     await tx.query<AccountRow & { confirmed: boolean }>(

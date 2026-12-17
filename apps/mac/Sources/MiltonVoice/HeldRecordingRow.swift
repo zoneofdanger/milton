@@ -61,8 +61,28 @@ struct HeldRecordingRow: View {
         }
         .confirmationDialog("Discard this recording's audio from this Mac?", isPresented: $confirmDiscard) {
             Button("Discard", role: .destructive) { model.discard(recording.id) }
+            if canDeleteEverywhere {
+                Button("Delete everywhere", role: .destructive) { Task { await model.delete(recording.serverID) } }
+            }
         } message: {
-            Text("Milton never received this audio. Discarding deletes the only copy.")
+            Text(discardMessage)
+        }
+    }
+
+    /// Milton may hold a copy, and it is the signed-in account's: Delete everywhere removes it
+    /// there too.
+    private var canDeleteEverywhere: Bool {
+        recording.miltonCopy == .mayHave && !otherAccount && !unowned && model.accountKey != nil
+    }
+
+    /// What Discard does to the copies there are (`Recording.miltonCopy`).
+    private var discardMessage: String {
+        switch recording.miltonCopy {
+        case .none: "Milton never received this audio. Discarding deletes the only copy."
+        case .gone: "Milton no longer has this audio. Discarding deletes the only copy."
+        case .mayHave where canDeleteEverywhere:
+            "Milton may have this audio too. Discard removes only this Mac's copy; Delete everywhere also removes it from Milton."
+        case .mayHave: "Milton may have this audio too. Discard removes only this Mac's copy."
         }
     }
 }

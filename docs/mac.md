@@ -40,9 +40,13 @@ signed for distribution yet; the voice API it calls has been live since 2026-12-
 - A recording held on this Mac (paused over quota, upload stopped, transcription failed on
   Milton, damaged, or deleted on Milton or its audio gone there) shows what it waits for and
   offers Retry (Upload anyway when damaged, Upload again when deleted on Milton or its
-  audio is gone there), Reveal Audio and Discard, which asks first because
-  the audio is the only copy and then deletes the recording's whole folder (segments,
-  FLACs and anything an interrupted step left). Discard and Delete everywhere journal the
+  audio is gone there), Reveal Audio and Discard, which asks first and then deletes the
+  recording's whole folder (segments, FLACs and anything an interrupted step left). The
+  question says what is true of the other copies (`Recording.miltonCopy`): the only copy
+  when the upload never completed or Milton deleted it; otherwise (every byte uploaded,
+  finalize asked, paused over quota, failed on Milton) Milton may have it too, so Discard
+  removes only this Mac's copy, and for the signed-in account's recording the question
+  also offers Delete everywhere. Discard and Delete everywhere journal the
   intent first: if a file cannot be removed, the recording stays listed as not yet deleted
   from this Mac, with the reason, Delete again and Reveal Audio, nothing about it uploads,
   and every pass tries the deletion again. Another account's recordings are listed,

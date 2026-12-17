@@ -80,6 +80,32 @@ final class JournalTests: TempDirTestCase {
         XCTAssertEqual(try j.localAudioFiles(s.id), [])
     }
 
+    /// Discard removes only this Mac's files, so what it says depends on whether Milton has a
+    /// copy: none until an upload completed, maybe once every byte went up or finalize was
+    /// asked (paused over quota, failed there), and none again once Milton deleted it. Driven
+    /// through the journal steps the uploader takes.
+    func testDiscardKnowsWhetherMiltonMayHaveACopy() throws {
+        let j = try RecoveryJournal(directory: tmp.appendingPathComponent("j"))
+        let s = try makeSealedRecording(j, seconds: 1)
+        func copy() throws -> RecoveryJournal.Recording.MiltonCopy { try XCTUnwrap(j.recording(s.id)).miltonCopy }
+        XCTAssertEqual(try copy(), .none, "sealed, never uploaded")
+        try j.setState(s.id, .encoded, from: [.sealed])
+        try j.holdForAttention(s.id, error: "refused before any byte went up")
+        XCTAssertEqual(try copy(), .none, "held before uploading")
+        try j.resumeFromAttention(s.id)
+        try j.setState(s.id, .uploading, from: [.encoded])
+        XCTAssertEqual(try copy(), .mayHave, "bytes on their way to Milton")
+        try j.setState(s.id, .uploaded, from: [.uploading])
+        try j.holdForAttention(s.id, error: "a check failed after the upload")
+        XCTAssertEqual(try copy(), .mayHave, "held after every byte went up")
+        try j.resumeFromAttention(s.id)
+        try j.markFinalizeAttempted(s.id)
+        try j.setState(s.id, .quotaPaused, from: [.uploaded])
+        XCTAssertEqual(try copy(), .mayHave, "paused over quota: Milton holds it")
+        try j.setState(s.id, .deletedOnServer, from: [.quotaPaused])
+        XCTAssertEqual(try copy(), .gone, "deleted on Milton: this Mac's is the only copy")
+    }
+
     /// A Discard whose files cannot all be removed is never forgotten: the recording stays
     /// listed as discarding with the reason, never uploads, and a later pass deletes it once
     /// the files can go.

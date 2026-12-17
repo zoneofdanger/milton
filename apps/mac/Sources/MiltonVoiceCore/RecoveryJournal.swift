@@ -415,9 +415,31 @@ public final class RecoveryJournal: @unchecked Sendable {
         public var finalizeAttempted: Bool
         public var attempts: Int
         public var nextAttemptAt: Double?
+        /// Where a recording held for attention stopped, and resumes on Retry.
+        public var resumeState: RecordingState?
+
+        /// Whether Milton has, or may have, a copy of this recording's audio: what Discard,
+        /// which removes only this Mac's files, can truthfully say about them.
+        public enum MiltonCopy: Sendable, Equatable {
+            /// The upload never completed: this Mac's audio is the only copy.
+            case none
+            /// Milton had it and deleted it, or no longer has its audio: this Mac's is the only copy.
+            case gone
+            /// Milton holds it (paused over quota, or failed there) or may (every byte was
+            /// uploaded, or finalize was asked and its answer may have been lost).
+            case mayHave
+        }
+
+        public var miltonCopy: MiltonCopy {
+            if state == .deletedOnServer { return .gone }
+            if finalizeAttempted || state == .quotaPaused || serverStatus == "failed" { return .mayHave }
+            if state == .uploading || state == .uploaded { return .mayHave }
+            if state == .needsAttention, resumeState == .uploading || resumeState == .uploaded { return .mayHave }
+            return .none
+        }
     }
 
-    static let recordingColumns = "id, server_id, state, capture_mode, recorded_at, start_host_seconds, title, space, audio_retention, trim_at, sealed_reason, last_error, server_status, created_at, account_key, finalize_attempted, attempts, next_attempt_at"
+    static let recordingColumns = "id, server_id, state, capture_mode, recorded_at, start_host_seconds, title, space, audio_retention, trim_at, sealed_reason, last_error, server_status, created_at, account_key, finalize_attempted, attempts, next_attempt_at, resume_state"
 
     private func recording(_ r: [SQLValue]) -> Recording {
         Recording(id: r[0].text!, serverID: r[1].text!, state: RecordingState(rawValue: r[2].text!) ?? .sealed,
@@ -426,7 +448,7 @@ public final class RecoveryJournal: @unchecked Sendable {
                   audioRetention: r[8].text.flatMap(AudioRetention.init(rawValue:)), trimAt: r[9].real,
                   sealedReason: r[10].text, lastError: r[11].text, serverStatus: r[12].text, createdAt: r[13].real ?? 0,
                   directory: recordingDirectory(r[0].text!), accountKey: r[14].text, finalizeAttempted: r[15].int == 1,
-                  attempts: Int(r[16].int ?? 0), nextAttemptAt: r[17].real)
+                  attempts: Int(r[16].int ?? 0), nextAttemptAt: r[17].real, resumeState: r[18].text.flatMap(RecordingState.init(rawValue:)))
     }
 
     public func recordingDirectory(_ id: String) -> URL {

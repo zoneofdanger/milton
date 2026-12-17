@@ -399,7 +399,8 @@ async function purgePhase(
     if (!answer.more || call >= PURGE_CALLS_PER_PHASE) return false;
   }
 }
-/** Voice's pre-erase, once per deletion: the worker marks the account
+/** Voice's pre-erase, called until finished and then recorded, once per
+ * deletion: the worker marks the account
  * deleting (no voice write or stage publish lands after it), ends its open
  * uploads and deletes its stored audio and rows, and is finished only once
  * no write in flight before the marking can still land (purgePhase). Whether

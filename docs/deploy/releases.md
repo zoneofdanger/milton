@@ -155,35 +155,42 @@ Peter's go, in this order:
    grants on the new columns and `voice_reaper`, and it takes back the login's
    `connection_keys` grants.
 5. **The native auth migrator**, applying `013-voice-drop-key-status` (the voice login
-   loses `connection_key_status`). From step 4 until step 8 the serving voice API
+   loses `connection_key_status`). From step 4 until step 9 the serving voice API
    answers a connection key with 503 instead of a refusal (not observed); no released
-   client sends one, and an MCP token still works there until step 8.
-6. **The role audit**, `MILTON_SERVICE=voice` ([migrations](migrations.md#the-runners)):
-   `ok`, or stop. It now requires 020's grants and refuses a voice login that can read
-   `connection_keys` or execute `connection_key_status`. App and MCP grants are
-   unchanged.
-7. **The worker** (`milton-voice-worker`, its own secret mounts), tagged with
+   client sends one, and an MCP token still works there until step 9.
+6. **The role audit**, `MILTON_SERVICE=voice` then `MILTON_SERVICE=mcp`
+   ([migrations](migrations.md#the-runners)): `ok` for both, or stop. It now requires
+   020's grants and refuses a voice login that can read `connection_keys`, execute
+   `connection_key_status`, set `voice_test_enabled` or read a Stripe customer, and an
+   MCP login that can write a voice table or read an operational voice column. App and
+   MCP grants are unchanged; owner files 018 to 020 make none of those.
+7. **Admission, app and MCP**, then **`milton-e2e-daily` and `milton-finish`**, on the
+   same image, as [the server image](#server-image-app-mcp-admission-and-the-jobs)
+   steps 2 to 5 give. Note the UTC time: the release gate counts from it. They call
+   the purge before the worker moves because the new purge client reads the old
+   worker's answers (`{"remaining":n}`, 0 meaning done), while the old client cannot
+   read the new worker's `{"finished":false}`. The app, admission and the finish job
+   bound each purge call by 30 seconds and the run's deadline, and treat "not
+   finished" as still finishing, logging nothing. Until step 8 the old worker has no
+   budget of its own: on an account too large to clear in 30 seconds the new client
+   stops waiting and the deletion stops as unavailable, failing closed, and its next
+   attempt goes on from what the old worker deleted (not observed). The app's Connected
+   AIs names Milton Voice. MCP's tool list and arguments are unchanged (only
+   `search_transcripts`' wording), so the
+   [tools-change order](#when-mcps-tools-change) is not needed.
+8. **The worker** (`milton-voice-worker`, its own secret mounts), tagged with
    `--no-traffic`, checked, then traffic moved. Its maximum instances go from 3 to 4
    (`--max-instances=4`, as `voice-runtime.json` now says: the queue's 2 dispatches, a
    reap pass and a purge call at once): step 1's drift check prints
    `milton-voice-worker: maxInstances is 3, the file says 4`, the one line expected
-   there, which this step settles. Note the UTC time: the release gate counts from it. Watch one reap pass answer 200 in its request log (every 5 minutes).
-   From here until step 9 the serving app, admission and `milton-finish` cannot read
-   the new worker's "not finished" answer (200 `{"finished":false}`): they stop such a
-   deletion as unavailable and log `unexpected_error`, failing closed, and its next
-   attempt goes on. A deletion with nothing in flight finishes as before.
-8. **The voice API** (`milton-voice`), the same way. This closes the hole: no AI's
+   there, which this step settles. Watch one reap pass answer 200 in its request log
+   (every 5 minutes).
+9. **The voice API** (`milton-voice`), the same way. This closes the hole: no AI's
    token or connection key reaches the voice API from then on (`/v1/sync` answers 401
    to both). Check its `VOICE_ORIGIN` is `https://voice.meetmilton.com`, the audience
-   auth issues; its `MCP_RESOURCE` is no longer read. Until step 10 (the auth image) nothing can sign in
-   to it, as the only Mac build asking for MCP's resource was never released.
-9. **Admission, app and MCP**, then **`milton-e2e-daily` and `milton-finish`**, on the
-   same image, as [the server image](#server-image-app-mcp-admission-and-the-jobs)
-   steps 2 to 5 give. The app's Connected AIs names Milton Voice; the app, admission
-   and the finish job bound each purge call by the run's deadline and treat "not
-   finished" as still finishing, logging nothing. MCP's tool list and
-   arguments are unchanged (only `search_transcripts`' wording), so the
-   [tools-change order](#when-mcps-tools-change) is not needed.
+   auth issues; its `MCP_RESOURCE` is no longer read. Until step 10 (the auth image)
+   nothing can sign in to it, as the only Mac build asking for MCP's resource was never
+   released.
 10. **The auth image** (service and both jobs,
     [below](#auth-image-the-service-and-both-jobs)): the voice resource, its
     loopback-only rule and its consent screen. Additive for AIs: discovery still lists
@@ -205,23 +212,28 @@ Peter's go, in this order:
 **What a rollback of each does.** No schema step is rolled back; the snapshot is for a
 restore only, which loses every write since ([migrations](migrations.md#database-recovery)).
 
+Roll back in the reverse of the deploy order: the worker before the callers, so no
+old purge client meets the new worker's answers.
+
 - **Worker** to `milton-voice-worker-alerts-e7f5db8`: it runs on the new schema. It
   never moves `status_changed_at`, so a recording whose status it changes keeps its
   earlier clock, and after a roll forward its failed-audio (7-day) or paused (60-day)
   rule can delete that audio sooner than it would have. Audio the new worker claimed
   but had not finished deleting stays in the bucket until the new worker returns (the
   old orphan sweep leaves live recordings alone). Its purge has no settle wait, so a
-  write in flight at a deletion can land after the purge, as before this release. It
-  prints neither WARNING line, so the waiting and overdue conditions cannot fire.
+  write in flight at a deletion can land after the purge, as before this release, and
+  a purge of a large account can outlast the new client's 30 seconds, as before step 8.
+  It prints neither WARNING line, so the waiting and overdue conditions cannot fire.
 - **Voice API** to `milton-voice-alerts-e7f5db8`: the hole reopens for AI tokens (the old
   image accepts MCP's tokens); connection keys answer 503, as from step 5; Milton Voice
   tokens are refused (an audience it does not know), so the Mac app signs out.
-- **App, admission and `milton-finish`**: the old purge client waits up to 120 seconds
-  and cannot read the new worker's `{"finished":false}`, so it stops that deletion as
+- **App, admission and `milton-finish`**, after the worker: the old purge client waits
+  up to 120 seconds for the old worker's `{"remaining":n}`, as before this release;
+  Connected AIs no longer names Milton Voice. Rolled back while the new worker serves,
+  the old client cannot read its `{"finished":false}`, so it stops that deletion as
   unavailable (an `unexpected_error` line each time, failing closed) and it retries
-  until it finishes, as before; Connected AIs no longer names Milton Voice. The new
-  client reads the old worker's `{"remaining":n}` answers, so a worker rollback alone
-  needs nothing.
+  until it finishes. The new client reads the old worker's `{"remaining":n}` answers,
+  so a worker rollback alone needs nothing.
 - **MCP**: search reads every matching passage again, as before this release.
 - **Auth**, service and both jobs together: Mac voice tokens expire within the hour and
   their refreshes are refused, so the Mac app signs out; the voice resource row it

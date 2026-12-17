@@ -302,10 +302,14 @@ once its windows end (detached, not left for the collector).
     twice; keeping one where none was is progress, as a kept transcript is. A reply the
     model refused (`blocked`) keeps a marker too, so a Retry within the bucket's one
     day fails it again without paying. A paid reply that could not be read
-    (`malformed_response`) keeps a count of such replies for that window and audio; it
-    is tried again like any error that may pass, and the `UNREADABLE_TRIES`th fails the
-    recording, not retried, so a window unreadable every time costs at most that many
-    paid calls (and one more for each Retry while the count is kept). The count is not progress. Known limit: one blocked window fails the whole
+    (`malformed_response`) keeps a count of such replies for that window and audio. The
+    try's next is due after `RETRY_SECONDS[count - 1]` (the highest count a window
+    reached in it), whether or not it kept other windows, so the window's calls are
+    spaced the same in a short call and a long one (0 s, 30 s, 2.5 min, 17.5 min, about
+    77 min); the count is not progress, so the try uses a slot unless it kept new
+    windows. The `UNREADABLE_TRIES`th fails the recording, not retried, so a window
+    unreadable every time costs at most that many paid calls (and one more for each
+    Retry while the count is kept). Known limit: one blocked window fails the whole
     recording; publishing around a gap is not built, as a transcript silently missing
     minutes is worse than a failure the person sees (no blocked reply has been seen).
   - **Kept windows.** Each window's transcript is kept as it returns, under `stt-raw/`

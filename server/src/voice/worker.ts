@@ -413,8 +413,16 @@ export function createVoiceWorker(
     outcome: "continue" | "retry" | "failed",
     code: string,
     progress = false,
+    unreadable = 0,
   ) {
-    const end = await store.release(lease, stage, outcome, code, progress);
+    const end = await store.release(
+      lease,
+      stage,
+      outcome,
+      code,
+      progress,
+      unreadable,
+    );
     if (!end) return discarded();
     if ("failed" in end) {
       logStageFailed(stage, code);
@@ -448,6 +456,9 @@ export function createVoiceWorker(
     const tracks = lease.recording.audio_tracks ?? [];
     // Windows newly paid for and kept in this try: its progress.
     let kept = 0;
+    // The highest count of unreadable replies a window reached in this try:
+    // the wait before the next (store.ts, release).
+    let unreadable = 0;
     const now = deps.now ?? Date.now;
     const countUsage = async (seconds: number) => {
       for (let tries = 1; ; tries++)
@@ -476,6 +487,8 @@ export function createVoiceWorker(
           deadlineAt: now() + STAGE_TIMEOUT_MS,
           now,
           onWindowKept: () => void kept++,
+          onUnreadable: (count) =>
+            void (unreadable = Math.max(unreadable, count)),
           verifyActive: () => store.leaseActive(lease),
           onProviderUsage: countUsage,
           ...(deps.windowConcurrency
@@ -493,7 +506,8 @@ export function createVoiceWorker(
       // Deleted, closing or taken over meanwhile: nothing more to do.
       if (error instanceof LeaseLostError) return discarded();
       // New windows kept waive the retry slot (store.ts, release); a window
-      // unreadable every time is bounded by its own count (UNREADABLE_TRIES).
+      // unreadable every time is bounded by its own count (UNREADABLE_TRIES),
+      // which also sets the wait.
       const progress = kept > 0;
       // Out of time: not a failure. With new windows kept the next try is
       // due at once; with none, the try is spent like an error's.
@@ -519,6 +533,7 @@ export function createVoiceWorker(
         retryable(error) ? "retry" : "failed",
         errorCode(error),
         progress,
+        unreadable,
       );
     }
     let published;

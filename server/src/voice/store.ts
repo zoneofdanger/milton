@@ -1444,7 +1444,12 @@ export function voiceWorkerStore(db: StoreDatabase) {
      * new windows and stopped at its deadline): the next try is due now, no
      * slot used. `retry` (an error that may pass): due RETRY_SECONDS[0] later
      * if it kept new windows, no slot used; otherwise due after the next slot
-     * of the schedule, or failed once every slot is used. `failed`:
+     * of the schedule, or failed once every slot is used. A retry whose try
+     * met an unreadable reply (`unreadable`, the highest count a window
+     * reached: transcribe.ts, UNREADABLE_TRIES) is due after
+     * RETRY_SECONDS[count - 1] instead, with or without new windows kept, so
+     * that window's calls are spaced alike in a short call and a long one;
+     * whether it uses a slot is decided as above. `failed`:
      * transcription fails (its seconds go back) or the summary fails, the
      * transcript staying readable (failStage, whose status it returns). A next try takes a new stage version, so
      * its task has a name of its own and any older task is stale. Null, with nothing recorded, when the lease no longer holds or
@@ -1455,6 +1460,7 @@ export function voiceWorkerStore(db: StoreDatabase) {
       outcome: "continue" | "retry" | "failed",
       code: string,
       progress = false,
+      unreadable = 0,
     ): Promise<NextTry | { failed: RecordingStatus } | null> {
       return db.transaction(async (tx) => {
         if (!(await lockIfLive(tx, lease.userId))) return null;
@@ -1462,11 +1468,29 @@ export function voiceWorkerStore(db: StoreDatabase) {
         if (!row) return null;
         if (outcome === "continue")
           return scheduleNext(tx, stage, row, 0, false, null);
+        const unreadableWait =
+          unreadable > 0
+            ? RETRY_SECONDS[Math.min(unreadable, RETRY_SECONDS.length) - 1]
+            : undefined;
         if (outcome === "retry" && progress)
-          return scheduleNext(tx, stage, row, RETRY_SECONDS[0], false, code);
+          return scheduleNext(
+            tx,
+            stage,
+            row,
+            unreadableWait ?? RETRY_SECONDS[0],
+            false,
+            code,
+          );
         const wait = RETRY_SECONDS[row.attempts];
         if (outcome === "retry" && wait !== undefined)
-          return scheduleNext(tx, stage, row, wait, true, code);
+          return scheduleNext(
+            tx,
+            stage,
+            row,
+            unreadableWait ?? wait,
+            true,
+            code,
+          );
         return {
           failed: await failStage(
             tx,

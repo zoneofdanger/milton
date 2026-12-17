@@ -2214,6 +2214,64 @@ test("a window whose paid reply cannot be read fails after UNREADABLE_TRIES call
   }
 });
 
+test("in a long call a window unreadable every try waits by its own count, as in a short one, while the windows beside it are kept", async () => {
+  const f = await voiceFixture();
+  const quiet = spyOn(console, "log").mockImplementation(() => {});
+  try {
+    const { token } = await f.account("voice-unreadable-long");
+    const transcribe = f.provider.provider.transcribeTrack;
+    // Twenty minutes of speech: three windows, sent together. The first is
+    // unreadable every time; the second meets an outage on its first call.
+    let outage = true;
+    f.provider.provider.transcribeTrack = async (input) => {
+      if (input.offsetMs === 0)
+        throw new TranscriptionError(
+          "malformed_response",
+          true,
+          undefined,
+          true,
+        );
+      if (input.offsetMs > 0 && input.offsetMs < 600_000 && outage) {
+        outage = false;
+        throw new TranscriptionError("http_error", true, 503);
+      }
+      return transcribe(input);
+    };
+    const long = toneFlac(1_200_000, [[100, 1_199_900]]);
+    const { id } = await f.upload(token, { mic: long });
+    await f.call(token, "POST", `/v1/recordings/${id}/finalize`);
+    const tries = [];
+    for (let n = 0; n < UNREADABLE_TRIES; n++) {
+      const sent = f.provider.calls.length;
+      const { body } = await f.runTask(f.tasks.queued.length - 1);
+      const [row] = await f.local.db.query<{ attempts: number; wait: number }>(
+        sql`SELECT attempts,round(extract(epoch FROM next_attempt_at-now()))::int AS wait FROM voice_recordings WHERE id=${id}`,
+      );
+      tries.push({
+        status: body.status,
+        // Windows newly kept: the try's progress.
+        kept: f.provider.calls.length - sent,
+        attempts: row!.attempts,
+        ...(body.status === "retry" ? { wait: row!.wait } : {}),
+      });
+    }
+    // The fake records only calls that returned. The first two tries keep a
+    // window each and use no slot, yet wait 30 s and then 2 min; the rest
+    // keep nothing and use a slot each; the fifth unreadable reply fails it.
+    expect(f.provider.calls).toHaveLength(2);
+    expect(tries).toEqual([
+      { status: "retry", kept: 1, attempts: 0, wait: RETRY_SECONDS[0] },
+      { status: "retry", kept: 1, attempts: 0, wait: RETRY_SECONDS[1] },
+      { status: "retry", kept: 0, attempts: 1, wait: RETRY_SECONDS[2] },
+      { status: "retry", kept: 0, attempts: 2, wait: RETRY_SECONDS[3] },
+      { status: "failed", kept: 0, attempts: 2 },
+    ]);
+  } finally {
+    quiet.mockRestore();
+    await f.local.dispose();
+  }
+});
+
 test("a usage write that keeps failing loses no transcript, only its count, and logs one line naming nothing", async () => {
   const f = await voiceFixture();
   const quiet = spyOn(console, "error").mockImplementation(() => {});

@@ -558,8 +558,15 @@ export async function advanceOperation(
       const row = await voicePurgeRow(config, op);
       if (!row.storage_purged_at) {
         const purge = deadlinePurge(config, deadlineAt);
-        // Writing erased without a pre-erase (the purge was configured
-        // later): run it now, so both steps are on record.
+        // Writing erased with no pre-erase on record: only the callers
+        // before this release make that, when, configured for the purge,
+        // they treat a deletion erased without one (its account never used
+        // voice) as needing it, record its voice_purge row at this step and
+        // their pre-erase call fails. Run it now, so both steps are on
+        // record (voice_purge's check refuses the sweep's record without
+        // it). Nothing here makes that state: once those callers are gone
+        // and no such deletion is left, this, the worker's admission of it
+        // (verifyPurgeOperation) and markDeleting's no-account answer can go.
         if (!(await voicePreErase(config, op, purge))) return read();
         // Objects left (more than the calls this attempt makes delete, or
         // written meanwhile): not finished, as above; the next attempt sweeps

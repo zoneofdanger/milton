@@ -29,6 +29,7 @@ import {
 } from "../scripts/voice-runtime";
 import {
   ERASE_MS,
+  MIN_AGE_MINUTES,
   RUN_DEADLINE_MS,
   STRIPE_STEP_MS,
   TASK_TIMEOUT_MS,
@@ -119,6 +120,10 @@ test("milton-finish's constants are the declared job's, and one run fits a voice
   expect(TURN_MS).toBe(15 * 60_000);
   // A run ends before the next begins.
   expect(TASK_TIMEOUT_MS).toBeLessThan(TURN_MS);
+  // The job takes up a deletion only once it is older than the time a
+  // voice write that passed its check before the confirmation can take to
+  // land, which the pre-erase's settle wait leans on.
+  expect(MIN_AGE_MINUTES * 60).toBeGreaterThan(ACCOUNT_SETTLE_SECONDS);
   // A call's budget covers the pre-erase's wait for writes in flight, and
   // the worker's request outlasts the call.
   expect(PURGE_BUDGET_MS).toBeGreaterThan(ACCOUNT_SETTLE_SECONDS * 1000);

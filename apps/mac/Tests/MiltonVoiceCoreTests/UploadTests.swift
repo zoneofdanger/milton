@@ -311,6 +311,10 @@ final class UploadTests: TempDirTestCase {
         guard case .finalizedKeepingLocal(status: "transcribing", _) = o2 else { return XCTFail("\(o2)") }
         XCTAssertEqual(try j.recording(second.id)?.state, .finalized)
         XCTAssertEqual(try j.recordingsAwaitingAudioRemoval().map(\.id), [second.id])
+        // Found from the audio rows by id, never by walking every finalized recording.
+        let plan = try j.query("EXPLAIN QUERY PLAN " + RecoveryJournal.awaitingAudioRemovalSQL).compactMap { $0.last?.text }
+        XCTAssertFalse(plan.contains { $0.contains("recordings_by_state") || $0.hasPrefix("SCAN recordings") }, "\(plan)")
+        XCTAssertTrue(plan.contains { $0.hasPrefix("SEARCH recordings USING INDEX sqlite_autoindex_recordings_1 (id=?)") }, "\(plan)")
         XCTAssertTrue(try j.recording(second.id)?.lastError?.hasPrefix(RecoveryJournal.acceptedAudioLeft) == true)
         feed.serve(SyncItem(id: second.id, syncSeq: 2, deleted: true))
         let r = try await sync.syncNow()

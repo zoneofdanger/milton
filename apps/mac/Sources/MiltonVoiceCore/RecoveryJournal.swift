@@ -643,13 +643,21 @@ public final class RecoveryJournal: @unchecked Sendable {
     /// Recordings Milton accepted whose local audio is not all removed yet: `finalized` with
     /// segment or upload rows left, which go only once every file is gone (`deleteLocalAudio`).
     public func recordingsAwaitingAudioRemoval() throws -> [Recording] {
-        try query("""
-          SELECT \(Self.recordingColumns) FROM recordings WHERE state='finalized'
-            AND (EXISTS (SELECT 1 FROM segments s WHERE s.recording_id=recordings.id)
-                 OR EXISTS (SELECT 1 FROM uploads u WHERE u.recording_id=recordings.id))
-          ORDER BY created_at
-          """).map(recording)
+        try query(Self.awaitingAudioRemovalSQL).map(recording)
     }
+
+    /// Driven from the audio rows, which exist only while a recording's files are on this
+    /// Mac, never from the `finalized` rows, which grow with every recording ever made and
+    /// are read on every snapshot and upload pass. `CROSS JOIN` fixes that order: with
+    /// `id IN (…)` SQLite's planner walks `recordings_by_state` instead (checked with
+    /// `EXPLAIN QUERY PLAN` in UploadTests).
+    static let awaitingAudioRemovalSQL = """
+      SELECT \(recordingColumns)
+      FROM (SELECT recording_id FROM segments UNION SELECT recording_id FROM uploads) AS audio
+      CROSS JOIN recordings ON recordings.id = audio.recording_id
+      WHERE recordings.state='finalized'
+      ORDER BY recordings.created_at
+      """
 
     /// Removes the local audio of a recording Milton accepted (`markAccepted`) that is still
     /// on this Mac. Returns false, touching nothing, unless the recording is `finalized` with

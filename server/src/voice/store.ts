@@ -90,8 +90,7 @@ export interface Quota {
  * outage or a spent daily quota, about 17.6 hours in all, before the person
  * is asked to retry. Seven tries at most, so the total stays bounded. */
 export const RETRY_SECONDS = [30, 120, 900, 3600, 4 * 3600, 12 * 3600] as const;
-/** Retries the person may make of one recording (of a failed one, or of one
- * waiting for its next try). Each may run a whole transcription again, up to
+/** Retries the person may make of one failed recording. Each may run a whole transcription again, up to
  * 7 tries a stage (RETRY_SECONDS), so 3 bounds one recording at four full
  * runs; the fair-use cap bounds the account. */
 export const MAX_PERSON_RETRIES = 3;
@@ -840,12 +839,12 @@ export function voiceStore(db: StoreDatabase, userId: string) {
     /** The person's Retry (POST …/retry). A failed recording whose audio is
      * still stored is admitted again as at finalize, its schedule afresh: a
      * failure gave its reserved seconds back, so the quota is decided again
-     * and it may wait in quota_paused. A stage waiting for its next scheduled
-     * try (no live lease, due later) is made due now under a new version, its
-     * schedule kept. Each of those counts against MAX_PERSON_RETRIES, a
-     * failed one whether it is queued or paused. A stage
-     * running or already due is left as it is and answers its status. A
-     * paused one has its quota checked again, as a repeated finalize would. */
+     * and it may wait in quota_paused. That counts against
+     * MAX_PERSON_RETRIES, whether it is queued or paused. A recording in a
+     * stage (running, due or waiting for its next scheduled try) answers its
+     * status and changes nothing: its schedule runs on its own, and the Mac
+     * app offers Retry only on a failed recording. A paused one has its quota
+     * checked again, as a repeated finalize would. */
     async retry(id: string): Promise<{
       status: RecordingStatus;
       stage_version: number;
@@ -855,32 +854,12 @@ export function voiceStore(db: StoreDatabase, userId: string) {
       return db.transaction(async (tx) => {
         const { account, testAccount } = await lockVoiceAccount(tx, userId);
         const row = await live(tx, id, true);
-        const stage = stageOf(row.status);
-        if (stage) {
-          // Times compared in the database, under the row lock.
-          const waiting = (
-            await tx.query<{ waiting: boolean }>(
-              sql`SELECT (lease_expires_at IS NULL OR lease_expires_at<now()) AND next_attempt_at>now() AS waiting FROM voice_recordings WHERE user_id=${userId} AND id=${id}`,
-            )
-          )[0]?.waiting;
-          if (!waiting)
-            return {
-              status: row.status,
-              stage_version: row.stage_version,
-              queued: false,
-            };
-          if (row.person_retries >= MAX_PERSON_RETRIES) throw retryLimit();
-          const version = row.stage_version + 1;
-          await tx.query(
-            sql`UPDATE voice_recordings SET stage_version=${version},lease_id=NULL,lease_expires_at=NULL,next_attempt_at=now(),person_retries=person_retries+1,updated_at=now() WHERE user_id=${userId} AND id=${id}`,
-          );
+        if (stageOf(row.status))
           return {
             status: row.status,
-            stage_version: version,
-            queued: true,
-            stage,
+            stage_version: row.stage_version,
+            queued: false,
           };
-        }
         if (row.status !== "failed" && row.status !== "quota_paused")
           throw conflict(
             "not_retryable",

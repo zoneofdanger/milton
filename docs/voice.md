@@ -172,17 +172,16 @@ statement timeout (its pool sets the same 30 s).
   the quota is decided again, it waits in `quota_paused` (200
   `{"status":"quota_paused"}`, its paused time starting as it enters `quota_paused`;
   past the paused cap, 429
-  `too_many_pending`, still failed). A stage waiting for its
-  next scheduled try (no live lease, due later) is made due now under a new stage
-  version and queued, its schedule kept (200 with its status). A stage running or
-  already due answers 200 with its status and changes nothing. A `quota_paused` one
+  `too_many_pending`, still failed). A recording in a stage (running, due, or waiting
+  for its next scheduled try) answers 200 with its status and changes nothing: its
+  schedule runs on its own, and the Mac app offers Retry only on a failed recording. A
+  `quota_paused` one
   has its quota checked again, as a repeated finalize would. Other statuses answer 409
   `not_retryable`; audio no longer stored, or past the time it is kept for a Retry
   (failed under `delete_after_stt` 7 days ago, failed under `30d` 30 days past
   finalize, paused 60 days ago; the reaper may be deleting it), 409
   `audio_gone`. At most 3 retries of a
-  recording take it out of `failed` (queued or paused alike) or bring forward a try
-  (429 `retry_limit`): each may run a whole transcription again, up to 7 tries a
+  recording take it out of `failed` (queued or paused alike) (429 `retry_limit`): each may run a whole transcription again, up to 7 tries a
   stage. Rechecking a paused one counts none.
 - `POST /v1/recordings/{id}/cancel` (before transcription) and `DELETE
 /v1/recordings/{id}` tombstone the recording: its words, speakers, summaries and

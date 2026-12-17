@@ -1992,7 +1992,7 @@ test("the orphan sweep resumes where the last pass stopped, even one out of time
   }
 });
 
-test("one retry schedule: each retryable failure answers 200 and waits its slot under a new version, the waiting line from 15 minutes, the last slot failing with one line; a worker that died uses a slot; the person's Retry brings a wait forward", async () => {
+test("one retry schedule: each retryable failure answers 200 and waits its slot under a new version, the waiting line from 15 minutes, the last slot failing with one line; a worker that died uses a slot; the person's Retry leaves a waiting stage alone", async () => {
   const f = await voiceFixture();
   const printed = spyOn(console, "log").mockImplementation(() => {});
   const lines = (message: string) =>
@@ -2101,7 +2101,8 @@ test("one retry schedule: each retryable failure answers 200 and waits its slot 
     expect(lines("voice_stage_failed").at(-1)).toBe(
       stageFailedLine("transcribe", "stalled"),
     );
-    // The person's Retry makes a waiting try due now, as a person retry.
+    // The person's Retry on a stage waiting for its next try answers its
+    // status and changes nothing: the schedule runs on its own.
     f.provider.provider.transcribeTrack = async () => {
       throw new TranscriptionError("http_error", true, 503);
     };
@@ -2110,24 +2111,18 @@ test("one retry schedule: each retryable failure answers 200 and waits its slot 
     const retry = (id: string) =>
       f.call(token, "POST", `/v1/recordings/${id}/retry`);
     const before = f.tasks.queued.length;
+    const scheduled = await row(waiting);
+    expect(scheduled.wait).toBeGreaterThan(0);
     expect(await retry(waiting)).toEqual({
       status: 200,
       body: { status: "transcribing" },
     });
-    expect(f.tasks.queued).toHaveLength(before + 1);
-    expect(f.tasks.queued[last()]!.at).toBeUndefined();
-    expect(await row(waiting)).toMatchObject({ person_retries: 1, wait: 0 });
+    expect(f.tasks.queued).toHaveLength(before);
+    expect(await row(waiting)).toMatchObject({
+      version: scheduled.version,
+      person_retries: 0,
+    });
     f.provider.provider.transcribeTrack = transcribe;
-    expect((await f.runTask(last())).body).toEqual({
-      status: "transcript_ready",
-    });
-    // Already due (its summary queued): Retry answers the status, does nothing.
-    expect(await retry(waiting)).toEqual({
-      status: 200,
-      body: { status: "transcript_ready" },
-    });
-    expect(f.tasks.queued).toHaveLength(before + 2);
-    expect(await row(waiting)).toMatchObject({ person_retries: 1 });
     // Deleted mid-try: the lease is lost, nothing is recorded, no line.
     const gone = await finalized();
     f.provider.provider.transcribeTrack = async () => {

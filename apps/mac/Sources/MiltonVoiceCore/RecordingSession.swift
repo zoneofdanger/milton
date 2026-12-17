@@ -47,16 +47,14 @@ public final class RecordingSession: @unchecked Sendable {
     public var tracks: [String] { captureMode.tracks }
 
     public init(journal: RecoveryJournal, id: String = UUID().uuidString.lowercased(), captureMode: CaptureMode = .dualTrack,
-                recordedAt: Date = Date(), startHostSeconds: Double = HostClock.seconds(HostClock.now),
-                retention: AudioRetention? = nil, segmentSeconds: Double = 30, accountKey: String? = nil) throws {
+                recordedAt: Date = Date(), retention: AudioRetention? = nil, segmentSeconds: Double = 30, accountKey: String? = nil) throws {
         self.id = id
         self.captureMode = captureMode
         self.journal = journal
         directory = journal.recordingDirectory(id)
         segmentFrames = Int64(segmentSeconds * PCM.sampleRate)
         try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
-        try journal.insertRecording(id: id, captureMode: captureMode, recordedAt: recordedAt, startHostSeconds: startHostSeconds,
-                                    retention: retention, accountKey: accountKey)
+        try journal.insertRecording(id: id, captureMode: captureMode, recordedAt: recordedAt, retention: retention, accountKey: accountKey)
         journal.beginWriting(id)
         for t in captureMode.tracks { seqs[t] = -1; totals[t] = 0 }
     }

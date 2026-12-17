@@ -70,7 +70,7 @@ final class UploadTests: TempDirTestCase {
         let j = try RecoveryJournal(directory: tmp)
         let backend = FakeVoiceBackend()
         let s = try makeSealedRecording(j, seconds: 2, mode: .dualTrack)
-        try s.addAnchor(track: "mic", sampleIndex: 0, hostTime: HostClock.ticks(seconds: try j.recording(s.id)!.startHostSeconds))
+        try s.addAnchor(track: "mic", sampleIndex: 0, hostTime: HostClock.now)
         _ = await makeManager(j, backend).process(s.id)
         let body = try XCTUnwrap(backend.created.first)
         XCTAssertEqual(Set(body.keys), ["recording_id", "capture_mode", "recorded_at", "tracks"],

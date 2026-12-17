@@ -178,7 +178,7 @@ public final class RecoveryJournal: @unchecked Sendable {
       state TEXT NOT NULL CHECK (state IN ('recording','sealed','encoded','uploading','uploaded','finalized','quota_paused','discarded',
                                            'discarding','damaged','needs_attention','deleted_on_server')),
       capture_mode TEXT NOT NULL CHECK (capture_mode IN ('dual_track','mic_only')),
-      recorded_at TEXT NOT NULL, start_host_seconds REAL NOT NULL,
+      recorded_at TEXT NOT NULL,
       title TEXT, space TEXT, audio_retention TEXT,
       trim_at REAL, sealed_reason TEXT, last_error TEXT, server_status TEXT,
       account_key TEXT,
@@ -432,7 +432,6 @@ public final class RecoveryJournal: @unchecked Sendable {
         public var state: RecordingState
         public var captureMode: CaptureMode
         public var recordedAt: String
-        public var startHostSeconds: Double
         public var title: String?
         public var space: String?
         public var audioRetention: AudioRetention?
@@ -470,16 +469,16 @@ public final class RecoveryJournal: @unchecked Sendable {
         }
     }
 
-    static let recordingColumns = "id, server_id, state, capture_mode, recorded_at, start_host_seconds, title, space, audio_retention, trim_at, sealed_reason, last_error, server_status, created_at, account_key, finalize_attempted, attempts, next_attempt_at, resume_state"
+    static let recordingColumns = "id, server_id, state, capture_mode, recorded_at, title, space, audio_retention, trim_at, sealed_reason, last_error, server_status, created_at, account_key, finalize_attempted, attempts, next_attempt_at, resume_state"
 
     private func recording(_ r: [SQLValue]) -> Recording {
         Recording(id: r[0].text!, serverID: r[1].text!, state: RecordingState(rawValue: r[2].text!) ?? .sealed,
                   captureMode: CaptureMode(rawValue: r[3].text!) ?? .micOnly, recordedAt: r[4].text!,
-                  startHostSeconds: r[5].real ?? 0, title: r[6].text, space: r[7].text,
-                  audioRetention: r[8].text.flatMap(AudioRetention.init(rawValue:)), trimAt: r[9].real,
-                  sealedReason: r[10].text, lastError: r[11].text, serverStatus: r[12].text, createdAt: r[13].real ?? 0,
-                  directory: recordingDirectory(r[0].text!), accountKey: r[14].text, finalizeAttempted: r[15].int == 1,
-                  attempts: Int(r[16].int ?? 0), nextAttemptAt: r[17].real, resumeState: r[18].text.flatMap(RecordingState.init(rawValue:)))
+                  title: r[5].text, space: r[6].text,
+                  audioRetention: r[7].text.flatMap(AudioRetention.init(rawValue:)), trimAt: r[8].real,
+                  sealedReason: r[9].text, lastError: r[10].text, serverStatus: r[11].text, createdAt: r[12].real ?? 0,
+                  directory: recordingDirectory(r[0].text!), accountKey: r[13].text, finalizeAttempted: r[14].int == 1,
+                  attempts: Int(r[15].int ?? 0), nextAttemptAt: r[16].real, resumeState: r[17].text.flatMap(RecordingState.init(rawValue:)))
     }
 
     public func recordingDirectory(_ id: String) -> URL {
@@ -488,15 +487,15 @@ public final class RecoveryJournal: @unchecked Sendable {
 
     /// `accountKey` is the account signed in when recording started; nil (signed out) keeps
     /// it on this Mac until the person adds it to an account.
-    public func insertRecording(id: String, captureMode: CaptureMode, recordedAt: Date, startHostSeconds: Double,
+    public func insertRecording(id: String, captureMode: CaptureMode, recordedAt: Date,
                                 title: String? = nil, space: String? = nil, retention: AudioRetention? = nil,
                                 accountKey: String? = nil) throws {
         let now = Date().timeIntervalSince1970
         try run("""
-          INSERT INTO recordings(id, server_id, created_at, updated_at, state, capture_mode, recorded_at, start_host_seconds, title, space, audio_retention, account_key)
-          VALUES(?,?,?,?, 'recording', ?,?,?,?,?,?,?)
+          INSERT INTO recordings(id, server_id, created_at, updated_at, state, capture_mode, recorded_at, title, space, audio_retention, account_key)
+          VALUES(?,?,?,?, 'recording', ?,?,?,?,?,?)
           """, [.text(id), .text(id), .real(now), .real(now), .text(captureMode.rawValue), .text(ISO8601.string(recordedAt)),
-                .real(startHostSeconds), .opt(title), .opt(space), .opt(retention?.rawValue), .opt(accountKey)])
+                .opt(title), .opt(space), .opt(retention?.rawValue), .opt(accountKey)])
     }
 
     public func recording(_ id: String) throws -> Recording? {

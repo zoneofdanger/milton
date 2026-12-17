@@ -8,9 +8,24 @@ final class TranscriptSyncTests: TempDirTestCase {
     let fixedNow = Date(timeIntervalSince1970: 1_797_440_000) // 2026-12-16 11:53:20 in New York
     let newYork = TimeZone(identifier: "America/New_York")!
 
-    func engine(_ j: RecoveryJournal, api: VoiceAPIClient? = nil) -> TranscriptSyncEngine {
-        let now = fixedNow
-        return TranscriptSyncEngine(journal: j, api: api, root: root, timeZone: newYork, now: { now })
+    /// Milton's sync feed for the engines made without an api of their own.
+    let feed = SyncFeed()
+
+    /// An engine made as the app makes one (`TranscriptSyncEngine.make`), for `root`; with no
+    /// `api`, it reads `feed`. A journal with no account yet is given one, as sync runs only
+    /// for an account.
+    func engine(_ j: RecoveryJournal, api: VoiceAPIClient? = nil, root: URL? = nil, now: Date? = nil) throws -> TranscriptSyncEngine {
+        if try j.activeAccountKey() == nil { try j.activateAccount("key:a") }
+        let at = now ?? fixedNow
+        return try TranscriptSyncEngine.make(journal: j, api: api ?? VoiceAPIClient(baseURL: URL(string: "https://voice.test")!,
+                                                                               transport: feed, auth: StaticAuth()),
+                                             root: root ?? self.root, timeZone: newYork, now: { at })
+    }
+
+    /// One change from Milton, through the app's way in: a sync pass whose page holds `item`.
+    func sync(_ e: TranscriptSyncEngine, _ item: SyncItem) async throws -> TranscriptSyncEngine.Report {
+        feed.serve(item)
+        return try await e.syncNow()
     }
 
     func item(_ seq: Int64, _ md: String) -> SyncItem {
@@ -25,14 +40,14 @@ final class TranscriptSyncTests: TempDirTestCase {
         XCTAssertEqual(TranscriptSyncEngine.relativePath(recordedAt: ISO8601.date(recordedAt)!, recordingID: "ABCDEF12-0000", timeZone: TimeZone(identifier: "UTC")!),
                        "2026/12/2026-12-15-1705-abcdef12.md")
         let j = try RecoveryJournal(directory: tmp.appendingPathComponent("j"))
-        let e = engine(j)
-        let r1 = try await e.apply(item(1, "# Vendor sync\n\nFirst.\n"))
+        let e = try engine(j)
+        let r1 = try await sync(e, item(1, "# Vendor sync\n\nFirst.\n"))
         XCTAssertEqual(r1.written, 1)
         XCTAssertEqual(try read(file), "# Vendor sync\n\nFirst.\n")
         // A retitle and new summary keep the file name; an unmodified file is replaced.
         var retitled = item(2, "# Renewal call\n\nSecond.\n")
         retitled.title = "Renewal call"
-        let r2 = try await e.apply(retitled)
+        let r2 = try await sync(e, retitled)
         XCTAssertEqual(r2.written, 1)
         XCTAssertEqual(try read(file), "# Renewal call\n\nSecond.\n")
         XCTAssertEqual(try names(file.deletingLastPathComponent()), ["2026-12-15-1205-abcdef12.md"], "no temp or conflict files left")
@@ -45,16 +60,16 @@ final class TranscriptSyncTests: TempDirTestCase {
 
     func testLocalEditIsPreservedAndServerUpdateGoesToConflictFiles() async throws {
         let j = try RecoveryJournal(directory: tmp.appendingPathComponent("j"))
-        let e = engine(j)
-        _ = try await e.apply(item(1, "server v1\n"))
+        let e = try engine(j)
+        _ = try await sync(e, item(1, "server v1\n"))
         try "server v1\nmy own notes\n".write(to: file, atomically: true, encoding: .utf8)
-        let r = try await e.apply(item(2, "server v2\n"))
+        let r = try await sync(e, item(2, "server v2\n"))
         XCTAssertEqual(r.conflicts, ["2026/12/2026-12-15-1205-abcdef12.conflict-20261216-115320.md"])
         XCTAssertEqual(try read(file), "server v1\nmy own notes\n", "the person's file is untouched")
         let conflict = file.deletingLastPathComponent().appendingPathComponent("2026-12-15-1205-abcdef12.conflict-20261216-115320.md")
         XCTAssertEqual(try read(conflict), "server v2\n")
         // Another update in the same second never overwrites the earlier conflict file.
-        let r3 = try await e.apply(item(3, "server v3\n"))
+        let r3 = try await sync(e, item(3, "server v3\n"))
         XCTAssertEqual(r3.conflicts, ["2026/12/2026-12-15-1205-abcdef12.conflict-20261216-115320-2.md"])
         XCTAssertEqual(try read(conflict), "server v2\n")
         XCTAssertEqual(try read(file), "server v1\nmy own notes\n")
@@ -63,9 +78,9 @@ final class TranscriptSyncTests: TempDirTestCase {
 
     func testUnmodifiedTombstoneMovesToTrash() async throws {
         let j = try RecoveryJournal(directory: tmp.appendingPathComponent("j"))
-        let e = engine(j)
-        _ = try await e.apply(item(1, "server v1\n"))
-        let r = try await e.apply(SyncItem(id: id, syncSeq: 2, deleted: true))
+        let e = try engine(j)
+        _ = try await sync(e, item(1, "server v1\n"))
+        let r = try await sync(e, SyncItem(id: id, syncSeq: 2, deleted: true))
         XCTAssertEqual(r.trashed, [".trash/2026-12-15-1205-abcdef12.md"])
         XCTAssertFalse(FileManager.default.fileExists(atPath: file.path))
         XCTAssertEqual(try read(root.appendingPathComponent(".trash/2026-12-15-1205-abcdef12.md")), "server v1\n")
@@ -77,10 +92,10 @@ final class TranscriptSyncTests: TempDirTestCase {
 
     func testEditedTombstoneIsLeftAndFlagged() async throws {
         let j = try RecoveryJournal(directory: tmp.appendingPathComponent("j"))
-        let e = engine(j)
-        _ = try await e.apply(item(1, "server v1\n"))
+        let e = try engine(j)
+        _ = try await sync(e, item(1, "server v1\n"))
         try "edited by me\n".write(to: file, atomically: true, encoding: .utf8)
-        let r = try await e.apply(SyncItem(id: id, syncSeq: 2, deleted: true))
+        let r = try await sync(e, SyncItem(id: id, syncSeq: 2, deleted: true))
         XCTAssertEqual(r.keptLocalEdits, ["2026/12/2026-12-15-1205-abcdef12.md"])
         XCTAssertEqual(try read(file), "edited by me\n")
         XCTAssertFalse(FileManager.default.fileExists(atPath: root.appendingPathComponent(".trash").path))
@@ -91,11 +106,11 @@ final class TranscriptSyncTests: TempDirTestCase {
     /// trashed as unedited: the file goes back in place, flagged as the person's edit.
     func testASaveJustBeforeTheTombstoneMoveStaysInPlace() async throws {
         let j = try RecoveryJournal(directory: tmp.appendingPathComponent("j"))
-        let e = engine(j)
-        _ = try await e.apply(item(1, "server v1\n"))
+        let e = try engine(j)
+        _ = try await sync(e, item(1, "server v1\n"))
         let path = file.path
         await e.setBeforeReplaceForTesting { _ in try? "edited just now\n".write(toFile: path, atomically: true, encoding: .utf8) }
-        let r = try await e.apply(SyncItem(id: id, syncSeq: 2, deleted: true))
+        let r = try await sync(e, SyncItem(id: id, syncSeq: 2, deleted: true))
         XCTAssertEqual(r.keptLocalEdits, ["2026/12/2026-12-15-1205-abcdef12.md"])
         XCTAssertEqual(r.trashed, [])
         XCTAssertEqual(try read(file), "edited just now\n")
@@ -111,7 +126,7 @@ final class TranscriptSyncTests: TempDirTestCase {
         try Packager.encode(j, s.id)
         try j.run("UPDATE uploads SET upload_url='https://storage.test/upload?upload_id=old', confirmed_offset=262144, state='in_progress' WHERE recording_id=?", [.text(s.id)])
         try j.setState(s.id, .uploading, from: [.encoded])
-        let r = try await engine(j).apply(SyncItem(id: s.id, syncSeq: 3, deleted: true))
+        let r = try await sync(try engine(j), SyncItem(id: s.id, syncSeq: 3, deleted: true))
         XCTAssertEqual(r.reuploads, [s.id])
         let rec = try XCTUnwrap(j.recording(s.id))
         XCTAssertNotEqual(rec.serverID, s.id)
@@ -123,7 +138,7 @@ final class TranscriptSyncTests: TempDirTestCase {
         // tombstone never re-uploads it: the audio waits as deleted_on_server.
         try j.markFinalizeAttempted(s.id)
         try j.setState(s.id, .quotaPaused, from: [.encoded])
-        let r2 = try await engine(j).apply(SyncItem(id: rec.serverID, syncSeq: 4, deleted: true))
+        let r2 = try await sync(try engine(j), SyncItem(id: rec.serverID, syncSeq: 4, deleted: true))
         XCTAssertEqual(r2.reuploads, [])
         XCTAssertEqual(r2.heldDeletedOnServer, [s.id])
         XCTAssertEqual(try j.recording(s.id)?.state, .deletedOnServer)
@@ -131,7 +146,7 @@ final class TranscriptSyncTests: TempDirTestCase {
         XCTAssertEqual(try j.localAudioFiles(s.id).count, 2)
         // A finalized recording's tombstone (deleted elsewhere) changes nothing locally.
         try j.setState(s.id, .finalized, from: [.deletedOnServer])
-        let r3 = try await engine(j).apply(SyncItem(id: rec.serverID, syncSeq: 5, deleted: true))
+        let r3 = try await sync(try engine(j), SyncItem(id: rec.serverID, syncSeq: 5, deleted: true))
         XCTAssertEqual(r3.reuploads, [])
         XCTAssertEqual(r3.heldDeletedOnServer, [])
     }
@@ -142,11 +157,11 @@ final class TranscriptSyncTests: TempDirTestCase {
     /// conflict file and reported. Nothing they saved is lost.
     func testASaveJustBeforeTheReplaceIsKeptBesideIt() async throws {
         let j = try RecoveryJournal(directory: tmp.appendingPathComponent("j"))
-        let e = engine(j)
-        _ = try await e.apply(item(1, "server v1\n"))
+        let e = try engine(j)
+        _ = try await sync(e, item(1, "server v1\n"))
         let path = file.path
         await e.setBeforeReplaceForTesting { _ in try? "server v1\nmine, saved just now\n".write(toFile: path, atomically: true, encoding: .utf8) }
-        let r = try await e.apply(item(2, "server v2\n"))
+        let r = try await sync(e, item(2, "server v2\n"))
         await e.setBeforeReplaceForTesting(nil)
         let kept = "2026/12/2026-12-15-1205-abcdef12.conflict-20261216-115320.md"
         XCTAssertEqual(r.displacedEdits, [kept])
@@ -166,7 +181,7 @@ final class TranscriptSyncTests: TempDirTestCase {
         let page2: [String: Any] = ["next_seq": 2, "has_more": false, "items": [Any]()]
         let t = ScriptedTransport([(200, [:], json(page1)), (200, [:], json(page2)), (200, [:], json(page2))])
         let api = VoiceAPIClient(baseURL: URL(string: "https://voice.test")!, transport: t, auth: StaticAuth())
-        let e = engine(j, api: api)
+        let e = try engine(j, api: api)
         let r = try await e.syncNow(pageSize: 2)
         XCTAssertEqual(r.written, 1)
         XCTAssertEqual(r.pages, 2)
@@ -192,7 +207,7 @@ final class TranscriptSyncTests: TempDirTestCase {
         }
         let t = ScriptedTransport([(200, [:], json(page)), (200, [:], json(page))])
         let api = VoiceAPIClient(baseURL: URL(string: "https://voice.test")!, transport: Slow(inner: t), auth: StaticAuth())
-        let e = engine(j, api: api)
+        let e = try engine(j, api: api)
         async let a = e.syncNow()
         async let b = e.syncNow()
         let (ra, rb) = try await (a, b)
@@ -201,7 +216,7 @@ final class TranscriptSyncTests: TempDirTestCase {
         XCTAssertEqual(try j.lastSyncSeq(), 2)
 
         let elsewhere = tmp.appendingPathComponent("Elsewhere")
-        let moved = TranscriptSyncEngine(journal: j, api: api, root: elsewhere, timeZone: newYork, now: { Date() })
+        let moved = try engine(j, api: api, root: elsewhere, now: Date())
         let r = try await moved.syncNow()
         XCTAssertEqual(r.written, 1)
         XCTAssertEqual(t.requests.last?.url?.query, "after_seq=0&limit=50")
@@ -242,12 +257,12 @@ final class TranscriptSyncTests: TempDirTestCase {
     /// and the person's Sync Now writes it once the cause is fixed.
     func testBadStaleAndFailingItemsNeverWedgeTheRest() async throws {
         let j = try RecoveryJournal(directory: tmp.appendingPathComponent("j"))
-        let e = engine(j)
-        _ = try await e.apply(item(5, "v5\n"))
-        let stale = try await e.apply(item(4, "v4\n"))
+        let e = try engine(j)
+        _ = try await sync(e, item(5, "v5\n"))
+        let stale = try await sync(e, item(4, "v4\n"))
         XCTAssertEqual(stale.unchanged, 1)
         XCTAssertEqual(try read(file), "v5\n")
-        let bad = try await e.apply(SyncItem(id: "../../etc/x", syncSeq: 6, deleted: false, markdown: "x"))
+        let bad = try await sync(e, SyncItem(id: "../../etc/x", syncSeq: 6, deleted: false, markdown: "x"))
         XCTAssertEqual(bad.skipped, ["../../etc/x"])
 
         // 2025's folder cannot be made (a file is in the way): that item fails; 2026's applies.
@@ -262,7 +277,7 @@ final class TranscriptSyncTests: TempDirTestCase {
         // Five passes, then two Sync Nows of a replay and a caught-up page each.
         let t = ScriptedTransport(Array(repeating: (200, [:], json(page)), count: TranscriptSyncEngine.maxItemAttempts)
             + Array(repeating: [(200, [:], json(page)), (200, [:], json(caughtUp))], count: 2).flatMap { $0 })
-        let synced = engine(j, api: VoiceAPIClient(baseURL: URL(string: "https://voice.test")!, transport: t, auth: StaticAuth()))
+        let synced = try engine(j, api: VoiceAPIClient(baseURL: URL(string: "https://voice.test")!, transport: t, auth: StaticAuth()))
         let first = try await synced.syncNow()
         XCTAssertEqual(first.failed, [poison])
         XCTAssertEqual(first.written, 1, "the item after it still applied")
@@ -288,6 +303,7 @@ final class TranscriptSyncTests: TempDirTestCase {
     /// every parked item has come by, instead of walking every page up to the cursor.
     func testSyncNowReplaysOnlyUntilEveryParkedItemHasComeBy() async throws {
         let j = try RecoveryJournal(directory: tmp.appendingPathComponent("j"))
+        try j.activateAccount("key:a")
         _ = try j.activateSyncRoot(root.standardizedFileURL.path)
         let scope = try j.activeSyncScope()
         try j.setLastSyncSeq(100, in: scope)
@@ -302,7 +318,7 @@ final class TranscriptSyncTests: TempDirTestCase {
         ]]
         let caughtUp: [String: Any] = ["next_seq": 100, "has_more": false, "items": [Any]()]
         let t = ScriptedTransport([(200, [:], json(replay)), (200, [:], json(caughtUp))])
-        let e = engine(j, api: VoiceAPIClient(baseURL: URL(string: "https://voice.test")!, transport: t, auth: StaticAuth()))
+        let e = try engine(j, api: VoiceAPIClient(baseURL: URL(string: "https://voice.test")!, transport: t, auth: StaticAuth()))
         let r = try await e.syncNow(pageSize: 2, retryParked: true)
         XCTAssertEqual(r.written, 1, "the parked item, and only it")
         XCTAssertEqual(t.requests.map { $0.url!.query! }, ["after_seq=6&limit=2", "after_seq=100&limit=2"],
@@ -330,7 +346,7 @@ final class TranscriptSyncTests: TempDirTestCase {
         }
         let api = VoiceAPIClient(baseURL: URL(string: "https://voice.meetmilton.com")!,
                                  transport: SwitchDuringFetch(j: j, body: json(page)), auth: StaticAuth())
-        let synced = engine(j, api: api)
+        let synced = try engine(j, api: api)
         let r = try await synced.syncNow()
         XCTAssertEqual(r.written, 0)
         XCTAssertEqual(try j.lastSyncSeq(), 0, "account B's reset cursor stays at 0")
@@ -353,7 +369,7 @@ final class TranscriptSyncTests: TempDirTestCase {
         let api2 = VoiceAPIClient(baseURL: URL(string: "https://voice.meetmilton.com")!,
                                   transport: SwitchFolderDuringFetch(j: j2, other: otherFolder, body: json(page)),
                                   auth: StaticAuth())
-        let synced2 = engine(j2, api: api2)
+        let synced2 = try engine(j2, api: api2)
         let r2 = try await synced2.syncNow()
         XCTAssertEqual(r2.written, 0)
         XCTAssertEqual(try j2.lastSyncSeq(), 0, "new folder's reset cursor stays at 0")
@@ -372,7 +388,7 @@ final class TranscriptSyncTests: TempDirTestCase {
         }
         let hanging = HangingTransport()
         let api3 = VoiceAPIClient(baseURL: URL(string: "https://voice.meetmilton.com")!, transport: hanging, auth: StaticAuth())
-        let synced3 = engine(j3, api: api3)
+        let synced3 = try engine(j3, api: api3)
         let inFlight = Task { try await synced3.syncNow() }
         XCTAssertEqual(hanging.started.wait(timeout: .now() + 2), .success)
         synced3.invalidate()
@@ -395,7 +411,7 @@ final class TranscriptSyncTests: TempDirTestCase {
         ]]
         let api = VoiceAPIClient(baseURL: URL(string: "https://voice.meetmilton.com")!,
                                  transport: ScriptedTransport([(200, [:], json(page))]), auth: StaticAuth())
-        let synced = engine(j, api: api)
+        let synced = try engine(j, api: api)
         do {
             _ = try await synced.syncNow()
             XCTFail("expected unwritable folder to throw")
@@ -411,7 +427,7 @@ final class TranscriptSyncTests: TempDirTestCase {
         try FileManager.default.setAttributes([.posixPermissions: 0o555], ofItemAtPath: month.path)
         defer { try? FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: month.path) }
         let t2 = ScriptedTransport(Array(repeating: (200, [:], json(page)), count: TranscriptSyncEngine.maxItemAttempts + 2))
-        let synced2 = engine(j, api: VoiceAPIClient(baseURL: URL(string: "https://voice.meetmilton.com")!,
+        let synced2 = try engine(j, api: VoiceAPIClient(baseURL: URL(string: "https://voice.meetmilton.com")!,
                                                     transport: t2, auth: StaticAuth()))
         for _ in 0..<(TranscriptSyncEngine.maxItemAttempts + 1) {
             do {

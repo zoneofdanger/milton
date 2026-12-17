@@ -51,6 +51,32 @@ final class ScriptedTransport: HTTPTransport, @unchecked Sendable {
     }
 }
 
+/// Milton's `GET /v1/sync` for tests: each request answers the next item queued with
+/// `serve` (or nothing new), as one page whose next cursor is the newest seen.
+final class SyncFeed: HTTPTransport, @unchecked Sendable {
+    private let lock = NSLock()
+    private var queued: [SyncItem] = []
+    func serve(_ item: SyncItem) { lock.withLock { queued.append(item) } }
+
+    func send(_ request: URLRequest) async throws -> (Data, HTTPURLResponse) {
+        let after = URLComponents(url: request.url!, resolvingAgainstBaseURL: false)?.queryItems?
+            .first { $0.name == "after_seq" }?.value.flatMap { Int64($0) } ?? 0
+        let items: [SyncItem] = lock.withLock { defer { queued.removeAll() }; return queued }
+        var page: [[String: Any]] = []
+        for i in items {
+            var o: [String: Any] = ["id": i.id, "sync_seq": i.syncSeq, "deleted": i.deleted]
+            o["status"] = i.status
+            o["title"] = i.title
+            o["recorded_at"] = i.recordedAt
+            o["duration_ms"] = i.durationMs
+            o["markdown"] = i.markdown
+            page.append(o)
+        }
+        let next = max(after, items.map(\.syncSeq).max() ?? after)
+        return (json(["items": page, "next_seq": next, "has_more": false]), http(request.url, 200))
+    }
+}
+
 /// In-process stand-in for the voice API and Cloud Storage's resumable upload protocol,
 /// checking what finalize checks (object present, size, CRC32C, 16 kHz mono 16-bit FLAC).
 /// No sockets: `swift test` never reaches a real server.

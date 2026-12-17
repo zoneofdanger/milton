@@ -220,8 +220,7 @@ public actor LocalStore {
 
     /// A transcript sync for `root`, made the active folder first.
     public func syncEngine(root: URL) throws -> TranscriptSyncEngine {
-        try journal.activateSyncRoot(root.standardizedFileURL.path)
-        return TranscriptSyncEngine(journal: journal, api: api, root: root, activateRootOnStart: false)
+        try TranscriptSyncEngine.make(journal: journal, api: api, root: root)
     }
 
     /// The person's answer to adding the recordings made while signed out: all of them, or

@@ -50,7 +50,6 @@ public actor TranscriptSyncEngine {
     private let api: VoiceAPIClient?
     public let root: URL
     private let timeZone: TimeZone
-    private let activateRootOnStart: Bool
     private let now: @Sendable () -> Date
     private var running: Task<Report, Error>?
     private let invalidated = OSAllocatedUnfairLock(initialState: false)
@@ -68,14 +67,22 @@ public actor TranscriptSyncEngine {
         FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Transcripts", isDirectory: true)
     }
 
-    public init(journal: RecoveryJournal, api: VoiceAPIClient?, root: URL = TranscriptSyncEngine.defaultRoot(),
-                timeZone: TimeZone = .current, activateRootOnStart: Bool = true,
-                now: @escaping @Sendable () -> Date = { Date() }) {
+    /// The one way to make a sync engine: `root` becomes the journal's active transcripts
+    /// folder first, and the engine works only for as long as that folder and the journal's
+    /// active account stay the ones in use now. An engine never makes its folder active
+    /// itself, so one made for a folder since replaced never takes it back.
+    public static func make(journal: RecoveryJournal, api: VoiceAPIClient?, root: URL,
+                            timeZone: TimeZone = .current, now: @escaping @Sendable () -> Date = { Date() }) throws -> TranscriptSyncEngine {
+        try journal.activateSyncRoot(root.standardizedFileURL.path)
+        return TranscriptSyncEngine(journal: journal, api: api, root: root, timeZone: timeZone, now: now)
+    }
+
+    private init(journal: RecoveryJournal, api: VoiceAPIClient?, root: URL, timeZone: TimeZone,
+                 now: @escaping @Sendable () -> Date) {
         self.journal = journal
         self.api = api
         self.root = root
         self.timeZone = timeZone
-        self.activateRootOnStart = activateRootOnStart
         self.now = now
     }
 
@@ -152,7 +159,6 @@ public actor TranscriptSyncEngine {
             throw VoiceError.io("Transcripts folder is not writable")
         }
         guard !isInvalidated, !Task.isCancelled else { return Report() }
-        if activateRootOnStart { try journal.activateSyncRoot(syncRoot) }
         let activeAccount = try journal.activeAccountKey()
         let scope = RecoveryJournal.SyncScope(account: activeAccount ?? "", root: syncRoot)
         func stillValid() throws -> Bool {
@@ -268,32 +274,21 @@ public actor TranscriptSyncEngine {
         try journal.withoutCommitBarrier { try journal.ifSyncScope(scope, body) }
     }
 
-    /// Applies one change (public so tests and recovery can drive it without the network).
-    public func apply(_ item: SyncItem) throws -> Report {
-        var r = Report()
-        try apply(item, into: &r, scope: nil)
-        return r
-    }
-
     private func apply(_ item: SyncItem, into report: inout Report,
-                       scope: RecoveryJournal.SyncScope?) throws {
+                       scope: RecoveryJournal.SyncScope) throws {
         // The id names a file path and a journal row: only a lowercase UUID is accepted.
         guard VoiceAPIClient.isRecordingID(item.id) else { report.skipped.append(item.id); return }
         // Never go back: an item no newer than what was applied for this recording is stale.
         if let m = try journal.manifest(item.id, in: scope), item.syncSeq <= m.syncSeq { report.unchanged += 1; return }
         let row = RecoveryJournal.LibraryRow(id: item.id, syncSeq: item.syncSeq, status: item.deleted ? "deleted" : item.status,
                                              title: item.title, recordedAt: item.recordedAt, durationMs: item.durationMs, deleted: item.deleted)
-        if let scope {
-            guard !isInvalidated, !Task.isCancelled else { throw VoiceError.accountChanged }
-            let ok = try bookkeep(scope) {
-                if item.syncSeq > (try journal.librarySyncSeq(item.id, account: scope.account) ?? 0) {
-                    try journal.upsertLibrary(row, account: scope.account)
-                }
+        guard !isInvalidated, !Task.isCancelled else { throw VoiceError.accountChanged }
+        let ok = try bookkeep(scope) {
+            if item.syncSeq > (try journal.librarySyncSeq(item.id, account: scope.account) ?? 0) {
+                try journal.upsertLibrary(row, account: scope.account)
             }
-            guard ok else { throw VoiceError.accountChanged }
-        } else if item.syncSeq > (try journal.librarySyncSeq(item.id) ?? 0) {
-            try journal.upsertLibrary(row)
         }
+        guard ok else { throw VoiceError.accountChanged }
         if item.deleted { return try tombstone(item, into: &report, scope: scope) }
         guard let markdown = item.markdown else { return }
         try write(markdown, item, into: &report, scope: scope)

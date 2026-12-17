@@ -12,14 +12,16 @@ const REFRESH_MS = 5 * 60_000;
 export class GoogleError extends Error {
   readonly code: string;
   readonly status: number | undefined;
-  /** True when the same call may succeed later (rate limit, outage). */
+  /** True when the same call may succeed later: no status, 408 (the request
+   * timed out at the server), 429 (a rate limit) or 5xx (an outage). */
   readonly retryable: boolean;
   constructor(code: string, status?: number) {
     super(`${code}${status ? `_${status}` : ""}`);
     this.name = "GoogleError";
     this.code = code;
     this.status = status;
-    this.retryable = status === undefined || status === 429 || status >= 500;
+    this.retryable =
+      status === undefined || status === 408 || status === 429 || status >= 500;
   }
 }
 

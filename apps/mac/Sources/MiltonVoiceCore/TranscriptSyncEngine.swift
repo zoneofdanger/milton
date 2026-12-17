@@ -53,6 +53,11 @@ public actor TranscriptSyncEngine {
         public var pages = 0
         /// Items the pages brought, applied or not.
         public var items = 0
+        /// The run went through to its end for the account and folder it started under. False
+        /// when it stopped part way without an error (the account or folder changed, or it was
+        /// cancelled or replaced): what Milton holds may not have been fetched, so the app never
+        /// reports it as synced.
+        public var complete = false
         public init() {}
 
         /// Nothing in the journal or the folder changed: no item came, and no leftover file
@@ -73,6 +78,7 @@ public actor TranscriptSyncEngine {
             displacedEdits += o.displacedEdits
             pages += o.pages
             items += o.items
+            complete = o.complete // whether the last pass went through
         }
     }
 
@@ -214,6 +220,8 @@ public actor TranscriptSyncEngine {
             askedRetryParked = false
             report.add(try await run(pageSize: pageSize, retryParked: parked))
         }
+        // Stopped with a call still waiting for its pass: that caller's change was not fetched.
+        if askedAgain { report.complete = false }
         return report
     }
 
@@ -367,6 +375,7 @@ public actor TranscriptSyncEngine {
             if page.nextSeq > cursor { cursor = page.nextSeq } else { break }
             if !page.hasMore || page.items.isEmpty || hold != nil { break }
         }
+        report.complete = true
         return report
     }
 

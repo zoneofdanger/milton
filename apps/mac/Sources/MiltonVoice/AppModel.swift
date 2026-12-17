@@ -732,47 +732,59 @@ final class AppModel {
         }
     }
 
-    /// Transcript sync in the background: a failure is shown in the menu and Settings; where
-    /// it kept an edit of the person's is listed until they dismiss it (`noteKeptEdits`).
+    /// What one sync came to (`syncNow`).
+    struct SyncRun {
+        /// What to tell the person; nil when none could be asked for (signed out, or no account
+        /// Milton confirmed).
+        var result: ActionResult?
+        /// Its pass went through to the end for the account still shown
+        /// (`TranscriptSyncEngine.Report.complete`), so the journal holds what Milton had then.
+        var completed = false
+    }
+
+    /// Transcript sync for the active account: a failure is shown in the menu and Settings;
+    /// where it kept an edit of the person's is listed until they dismiss it (`noteKeptEdits`).
+    /// `retryParked`: the person's Sync Now, which tries transcripts that failed for good again.
     /// `background`: the idle pass's sync, which has just read the journal itself
-    /// (`recoverAndUpload`), so a sync that touched nothing reads nothing again; a sync
-    /// after a person's action always reads. Returns whether a sync ran: one that did not
-    /// (signed out, no confirmed account, no sync engine) read nothing.
+    /// (`recoverAndUpload`), so a sync that touched nothing (or none that could run) reads
+    /// nothing again; any other reads the journal once after, whatever it came to.
+    /// Nothing that did not run, could not be built or stopped part way is ever said as done.
     @discardableResult
-    func syncNow(background: Bool = false) async -> Bool {
-        let result = await runSync(retryParked: false, background: background)
-        problems[.sync] = result?.failed == true ? result?.message : nil
-        return result != nil
-    }
-
-    /// The person's Sync Now: transcripts that failed for good are tried again too, and what
-    /// it came to is shown beside the button.
-    /// `account`: the account shown when it was pressed; a sync of another is not this one's.
-    func syncNowPressed(account: String?) async -> ActionResult {
-        guard signedIn != nil, let account else { return .failed("Sign in, and let Milton confirm the account, to sync.") }
-        guard account == accountKey else { return .failed("Not synced: \(LocalStore.accountChangedReason).") }
-        let result = await runSync(retryParked: true) ?? .ok
-        problems[.sync] = result.failed ? result.message : nil
-        return result
-    }
-
-    /// What the sync came to; nil when none could run (nothing was read).
-    private func runSync(retryParked: Bool, background: Bool = false) async -> ActionResult? {
-        guard signedIn != nil, accountKey != nil, let sync else { return nil }
-        let pass: Result<TranscriptSyncEngine.Report, Error>
-        do { pass = .success(try await sync.syncNow(retryParked: retryParked)) } catch { pass = .failure(error) }
-        // One read after the pass, on success and failure alike (except a background pass
-        // that touched nothing, read just before it): an account change here reads that
-        // account's library itself (`showAuthState`).
+    func syncNow(retryParked: Bool = false, background: Bool = false) async -> SyncRun {
+        guard signedIn != nil, let account = accountKey else {
+            if !background { await refreshLocal() }
+            return SyncRun()
+        }
+        // An engine that could not be made before (say a journal error) is made by the sync
+        // that needs it, so transcripts never stop syncing until a relaunch.
+        if sync == nil { await rebuildSync() }
+        let pass: Result<TranscriptSyncEngine.Report, Error>?
+        if let sync {
+            do { pass = .success(try await sync.syncNow(retryParked: retryParked)) } catch { pass = .failure(error) }
+        } else { pass = nil }
+        // One read after, on success and failure alike (except a background sync that read
+        // nothing new): an account change here reads that account's library itself
+        // (`showAuthState`).
         await refreshAuthState()
-        if !(background && (try? pass.get())?.touchedNothing == true) { await refreshLocal() }
+        let report = try? pass?.get()
+        if !(background && (report?.touchedNothing ?? true)) { await refreshLocal() }
+        if let report { noteKeptEdits(report) }
+        // A sync for an account no longer shown says nothing about the one shown now.
+        guard accountKey == account else { return SyncRun(result: .failed("Not synced: \(LocalStore.accountChangedReason).")) }
         // Milton moved a recording on, which may change the quota shown: read it again (the
         // account check no longer reads it every pass).
-        if let r = try? pass.get(), !r.touchedNothing { _ = await loadSettings() }
+        if let report, !report.touchedNothing { _ = await loadSettings() }
         let result: ActionResult
-        do {
-            let r = try pass.get()
-            noteKeptEdits(r)
+        switch pass {
+        case nil:
+            // Not made again either: why is under `problems[.folder]` when the build failed.
+            let why = problems[.folder] ?? "transcript sync could not start"
+            result = .failed("Not synced (\(why)). Choose Sync Now in Settings to try again.")
+        case .success(let r) where !r.complete:
+            // Stopped part way without an error (replaced by a folder or account change):
+            // nothing to show as this account's sync problem.
+            return SyncRun(result: .failed("Not synced: the transcripts folder or account changed while it ran. Choose Sync Now again."))
+        case .success(let r):
             if parkedTranscripts > 0 {
                 result = .failed("\(parkedTranscripts) transcript(s) could not be saved in the transcripts folder. Fix the "
                     + "problem, then choose Sync Now in Settings to try them again.")
@@ -787,12 +799,25 @@ final class AppModel {
             } else {
                 result = .ok
             }
-        } catch VoiceError.signedOut(let why) {
+        case .failure(VoiceError.signedOut(let why)):
             result = .failed(why)
-        } catch VoiceError.transcriptsFolderUnsupported {
+        case .failure(VoiceError.transcriptsFolderUnsupported):
             result = .failed(VoiceError.transcriptsFolderUnsupported.description)
-        } catch { result = .failed("Sync failed: \(Self.describe(error))") }
-        return result
+        case .failure(let error):
+            result = .failed("Sync failed: \(Self.describe(error))")
+        }
+        problems[.sync] = result.failed ? result.message : nil
+        return SyncRun(result: result, completed: report?.complete == true)
+    }
+
+    /// The person's Sync Now: transcripts that failed for good are tried again too, and what
+    /// it came to is shown beside the button.
+    /// `account`: the account shown when it was pressed; a sync of another is not this one's.
+    func syncNowPressed(account: String?) async -> ActionResult {
+        guard signedIn != nil, let account else { return .failed("Sign in, and let Milton confirm the account, to sync.") }
+        guard account == accountKey else { return .failed("Not synced: \(LocalStore.accountChangedReason).") }
+        // No result: none could be asked for after all, never "synced".
+        return await syncNow(retryParked: true).result ?? .failed("Not synced: sign in, and let Milton confirm the account.")
     }
 
     /// Where a sync kept the person's own edits (`TranscriptSyncEngine.Report`): a save
@@ -1062,7 +1087,9 @@ final class AppModel {
 
     /// Reads the confirmed account's settings; what went wrong is returned for Settings.
     func loadSettings() async -> ActionResult {
-        guard signedIn != nil, let account = accountKey else { return .ok } // only a confirmed account's
+        guard signedIn != nil, let account = accountKey else {
+            return .failed("Sign in, and let Milton confirm the account, to see its settings.") // not read
+        }
         do {
             let s = try await api.settings(for: .account(account))
             settings = s.accountId == accountKey ? s : nil // only the confirmed account's
@@ -1203,9 +1230,7 @@ final class AppModel {
                         _ deletion: () async -> LocalStore.DeleteOutcome) async -> ActionResult {
         let outcome = await deletion()
         await refreshAuthState()
-        // A sync reads the journal after it; one that cannot run leaves the list as the
-        // deletion left it, read here.
-        if await !syncNow() { await refreshLocal() }
+        await syncNow() // reads the journal after it, whatever it came to
         let listed = stillOnMilton.contains(where: entry) ? " It stays listed until Milton confirms the deletion." : ""
         switch outcome {
         case .deleted(let ids):

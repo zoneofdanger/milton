@@ -402,6 +402,9 @@ only in its own state.
 - Cursor, manifest and failed items belong to one account and folder. Switching either
   cancels any running sync and starts the new pair's once the old run has stopped; a pair
   never synced starts from the beginning, and switching back carries on.
+- A sync engine that could not be made is made by the next sync that needs it. A sync that
+  could not run, or stopped part way (`Report.complete` false), says so and never reads as
+  done.
 - Each recording has one file, `YYYY/MM/YYYY-MM-DD-HHmm-<first 8 of its id>.md` in the
   Mac's time zone when first written, so a retitle keeps it, written via a temp file,
   `fsync` and `rename()`.

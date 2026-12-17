@@ -287,6 +287,12 @@ final class TranscriptSyncTests: TempDirTestCase {
         XCTAssertEqual(try j.query("PRAGMA synchronous").first?.first?.int, 2, "capture and upload commits are FULL again")
         let idle = try await e.syncNow(pageSize: 2)
         XCTAssertTrue(idle.touchedNothing, "no item came: the idle pass reads the journal no second time")
+        XCTAssertTrue(r.complete && idle.complete)
+        // A run that stops without fetching (here an engine replaced) is never a complete one,
+        // so the app does not report it as synced.
+        e.invalidate()
+        let stopped = try await e.syncNow(pageSize: 2)
+        XCTAssertFalse(stopped.complete)
         XCTAssertEqual(t.requests.map { $0.url!.query! }, ["after_seq=0&limit=2", "after_seq=2&limit=2", "after_seq=2&limit=2"])
     }
 

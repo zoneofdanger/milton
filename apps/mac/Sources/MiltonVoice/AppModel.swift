@@ -874,6 +874,9 @@ final class AppModel {
         guard let account = accountKey else { return .failed("Not renamed: sign in first.") }
         do {
             _ = try await api.renameSpeaker(recording: recording, speaker: speaker, SpeakerRename(displayName: name), account: account)
+            // Milton keeps the new name as a new version of the recording (a new sync_seq): sync
+            // so the library, the open detail and the transcripts folder show it now.
+            await syncNow()
             return .ok
         } catch {
             await refreshAuthState()

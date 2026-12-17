@@ -122,7 +122,8 @@ signed for distribution yet; the voice API it calls has been live since 2026-12-
   on Milton, or retried too many times. The summary's inline Markdown is
   rendered with every link removed, so model or transcript text never becomes a clickable
   URL. The open recording follows the journal: when a sync brings a newer version of it
-  (its transcript or summary arrived, it was renamed) its detail loads again, and when it
+  (its transcript or summary arrived, it was renamed; a rename here syncs as soon as
+  Milton accepts it) its detail loads again, and when it
   is deleted (here, on the web or elsewhere), the account changes or the person signs out,
   it closes.
 - Settings: sign in with Milton (in the browser), sign out; the

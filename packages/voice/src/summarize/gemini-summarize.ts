@@ -27,12 +27,11 @@ const MAX_TLDR_CHARS = 1_000;
 
 export interface SummarizeInput {
   speakers: readonly { id: string; label: string; role: SpeakerRole }[];
-  /** In time order. Bleed-suppressed segments are left out of the prompt. */
+  /** In time order. */
   segments: readonly {
     speakerId: string;
     startMs: number;
     text: string;
-    bleedSuppressed?: boolean;
   }[];
   signal?: AbortSignal;
 }
@@ -84,7 +83,7 @@ Reply with one JSON object and nothing else:
 export function summaryPrompt(input: SummarizeInput): string {
   const known = new Map(input.speakers.map((s) => [s.id, s]));
   const lines = input.segments
-    .filter((s) => !s.bleedSuppressed && known.has(s.speakerId))
+    .filter((s) => known.has(s.speakerId))
     .map((s) => {
       const speaker = known.get(s.speakerId)!;
       const text = s.text.replace(/\s+/g, " ").trim();
@@ -137,7 +136,7 @@ const grounding = (value: string) =>
 
 /** Parses and checks a generateContent reply; thought parts are skipped. A
  * speaker suggestion is kept only when its evidence is words the transcript
- * holds (the non-bleed segments the model read); without segments, none is. */
+ * holds (the segments the model read); without segments, none is. */
 export function parseSummaryResponse(
   json: unknown,
   speakers: SummarizeInput["speakers"],
@@ -193,12 +192,7 @@ export function parseSummaryResponse(
     throw new SummarizeError("empty_response", true);
   if (Buffer.byteLength(markdown, "utf8") > MAX_SUMMARY_MARKDOWN_BYTES)
     throw new SummarizeError("malformed_response", true);
-  const transcript = grounding(
-    (segments ?? [])
-      .filter((s) => !s.bleedSuppressed)
-      .map((s) => s.text)
-      .join("\n"),
-  );
+  const transcript = grounding((segments ?? []).map((s) => s.text).join("\n"));
   const remote = new Set(
     speakers.filter((s) => s.role !== "self").map((s) => s.id),
   );

@@ -458,7 +458,6 @@ export async function rebuildChunks(
       startMs: s.start_ms,
       endMs: s.end_ms,
       text: s.text,
-      bleedSuppressed: s.bleed_suppressed,
     })),
     summaryMarkdown: summary?.markdown ?? null,
   });
@@ -491,7 +490,6 @@ export type SegmentRow = {
   start_ms: number;
   end_ms: number;
   text: string;
-  bleed_suppressed: boolean;
 };
 export type SummaryRow = {
   version: number;
@@ -525,7 +523,9 @@ export async function recordingContents(
       sql`SELECT recording_id,id,raw_label,display_name,suggested_name,suggestion_evidence,role FROM voice_speakers WHERE user_id=${userId} AND recording_id=${ids} ORDER BY recording_id,raw_label`,
     ),
     await db.query<SegmentRow & { recording_id: string }>(
-      sql`SELECT recording_id,speaker_id,seq,start_ms,end_ms,text,bleed_suppressed FROM voice_segments WHERE user_id=${userId} AND recording_id=${ids} ORDER BY recording_id,seq`,
+      // Mic echoes of the system track: publish stores none now, but rows
+      // stored before stay until a later clean-up (TODO.md #50).
+      sql`SELECT recording_id,speaker_id,seq,start_ms,end_ms,text FROM voice_segments WHERE user_id=${userId} AND recording_id=${ids} AND NOT bleed_suppressed ORDER BY recording_id,seq`,
     ),
     await db.query<SummaryRow & { recording_id: string }>(
       // The newest version: a publish leaves one row, but a recording
@@ -573,7 +573,6 @@ export function renderRecordingWith(
       startMs: s.start_ms,
       endMs: s.end_ms,
       text: s.text,
-      bleedSuppressed: s.bleed_suppressed,
     })),
     summary: summary
       ? { tldr: summary.tldr ?? "", markdown: summary.markdown }
@@ -1097,19 +1096,15 @@ export function voiceStore(db: StoreDatabase, userId: string) {
               markdown: inertMarkdown(content.summary.markdown),
             }
           : null,
-        // Mic echoes of the system track are left out: the Mac app hides
-        // them, and they only add size. What is left is bounded by the
-        // 4-hour recording cap (MAX_RECORDING_MS): even a turn every 2 s is
-        // 7,200 segments, about 1 to 2 MB, by arithmetic.
-        segments: content.segments
-          .filter((s) => !s.bleed_suppressed)
-          .map((s) => ({
-            seq: s.seq,
-            speaker_id: s.speaker_id,
-            start_ms: s.start_ms,
-            end_ms: s.end_ms,
-            text: s.text,
-          })),
+        // Bounded by the 4-hour recording cap (MAX_RECORDING_MS): even a
+        // turn every 2 s is 7,200 segments, about 1 to 2 MB, by arithmetic.
+        segments: content.segments.map((s) => ({
+          seq: s.seq,
+          speaker_id: s.speaker_id,
+          start_ms: s.start_ms,
+          end_ms: s.end_ms,
+          text: s.text,
+        })),
       };
     },
 
@@ -1342,10 +1337,14 @@ export function voiceWorkerStore(db: StoreDatabase) {
           await tx.query(sql`INSERT INTO voice_speakers(id,user_id,recording_id,raw_label,role)
             SELECT x.id,${lease.userId},${lease.recordingId}::uuid,x.raw_label,x.role
             FROM jsonb_to_recordset(${JSON.stringify(result.speakers.map((s) => ({ id: ids.get(s.key), raw_label: s.raw_label, role: s.role })))}::jsonb) AS x(id uuid,raw_label text,role text)`);
-        const segments = result.segments.filter((s) => s.text.trim());
+        // A mic echo of the system track is not stored: every reader would
+        // leave it out, as the system track holds the same words.
+        const segments = result.segments.filter(
+          (s) => !s.bleed_suppressed && s.text.trim(),
+        );
         if (segments.length)
-          await tx.query(sql`INSERT INTO voice_segments(user_id,recording_id,speaker_id,seq,start_ms,end_ms,text,bleed_suppressed)
-            SELECT ${lease.userId},${lease.recordingId}::uuid,x.speaker_id,x.seq,x.start_ms,x.end_ms,x.text,x.bleed_suppressed
+          await tx.query(sql`INSERT INTO voice_segments(user_id,recording_id,speaker_id,seq,start_ms,end_ms,text)
+            SELECT ${lease.userId},${lease.recordingId}::uuid,x.speaker_id,x.seq,x.start_ms,x.end_ms,x.text
             FROM jsonb_to_recordset(${JSON.stringify(
               segments.map((s, seq) => {
                 // The start clamped to the track, then the end to that
@@ -1357,10 +1356,9 @@ export function voiceWorkerStore(db: StoreDatabase) {
                   start_ms: start,
                   end_ms: Math.max(start, Math.round(s.end_ms)),
                   text: s.text,
-                  bleed_suppressed: s.bleed_suppressed,
                 };
               }),
-            )}::jsonb) AS x(speaker_id uuid,seq int,start_ms int,end_ms int,text text,bleed_suppressed boolean)`);
+            )}::jsonb) AS x(speaker_id uuid,seq int,start_ms int,end_ms int,text text)`);
         await rebuildChunks(tx, lease.userId, lease.recordingId);
         const reservation = (
           await tx.query<{ period_key: string; reserved_seconds: number }>(

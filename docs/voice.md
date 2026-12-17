@@ -661,8 +661,8 @@ tests use fictional people and fake fetches, so they make no network or paid cal
     one-speaker track may return one run across the other party's turns. One without
     words is never split; nothing sent or counted changes.
   - Mic speech is bleed when at least `BLEED_MIN_SHARE` of a turn is under system-track
-    sound (or within `BLEED_LOOKBACK_MS` after). Bleed stays in the rows but out of the
-    Markdown, chunks and summary.
+    sound (or within `BLEED_LOOKBACK_MS` after). Bleed is not stored; rows stored
+    before are left out in SQL wherever segments are read (TODO.md #50).
 - **`stt/gemini-transcribe`**: `gemini-3.5-transcribe` on Vertex AI (`v1beta1`,
   `locations/global`), verbatim and diarized with word timestamps, from a `gs://` file.
   - Billed seconds come from the AUDIO tokens; one- and two-character fragments outside

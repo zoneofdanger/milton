@@ -364,7 +364,8 @@ test("a recording goes from upload to a summarized transcript, syncs, renames, a
     expect(item.markdown).toContain("Fictional mic words about lunch.");
     expect(item.markdown).toContain("Ridgeway budget");
 
-    // A mic echo of the system track is stored but not sent in detail.
+    // A mic echo stored before publish stopped storing them is not sent in
+    // detail.
     await f.local.db.query(
       sql`INSERT INTO voice_segments(user_id,recording_id,speaker_id,seq,start_ms,end_ms,text,bleed_suppressed)
         SELECT user_id,recording_id,speaker_id,1000,start_ms,end_ms,'Fictional echo',true
@@ -2989,6 +2990,40 @@ test("a call returned as one part per track is stored as alternating turns, blee
   ]);
   // Splitting changes no billing: one 12 s track billed.
   expect(result.billed_seconds).toBe(12);
+});
+
+test("publish stores no mic echo of the system track", async () => {
+  const f = await voiceFixture();
+  try {
+    const { userId, token } = await f.account("voice-echo");
+    const line = "Fictional quarterly numbers look fine.";
+    // The mic hears the remote line while the system track plays it.
+    f.provider.provider.transcribeTrack = async (input) => ({
+      provider: "gemini",
+      model: "fixture-transcribe",
+      audioSeconds: input.durationMs / 1000,
+      utterances: [
+        {
+          speakerLabel: "A",
+          startMs: 200,
+          endMs: 1600,
+          text: line,
+          words: [],
+        },
+      ],
+    });
+    const both = toneFlac(2000, [[100, 1800]]);
+    const { id } = await f.upload(token, { mic: both, system: both });
+    await f.call(token, "POST", `/v1/recordings/${id}/finalize`);
+    expect((await f.runTask(0)).body).toEqual({ status: "transcript_ready" });
+    expect(
+      await f.local.db.query(
+        sql`SELECT s.role,g.text FROM voice_segments g JOIN voice_speakers s ON s.id=g.speaker_id WHERE g.user_id=${userId} AND g.recording_id=${id}`,
+      ),
+    ).toEqual([{ role: "remote", text: line }]);
+  } finally {
+    await f.local.dispose();
+  }
 });
 
 test("after a long pause a window sends the 30 s before the cut spliced to the next speech, and its times map back to the track, those ending on the splice before the pause", async () => {

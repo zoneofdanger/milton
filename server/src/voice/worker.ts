@@ -535,7 +535,7 @@ export function createVoiceWorker(
       // answering 503 while still holding it.
       const content = await store.content(lease);
       // A silent call: a normal outcome, so no stage-failed line.
-      summary = !content.segments.some((s) => !s.bleed_suppressed)
+      summary = !content.segments.length
         ? "silent"
         : await deps.summarizer.summarize({
             speakers: content.speakers.map((s) => ({
@@ -547,7 +547,6 @@ export function createVoiceWorker(
               speakerId: s.speaker_id,
               startMs: s.start_ms,
               text: s.text,
-              bleedSuppressed: s.bleed_suppressed,
             })),
             signal: AbortSignal.timeout(STAGE_TIMEOUT_MS),
           });

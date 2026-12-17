@@ -144,6 +144,8 @@ sheet, report, AI) and plain text on security screens and anything an AI reads.
       - Map speakers to short tags in the summary prompt.
       - Decide the voice API's memory or concurrency: 512 MiB at concurrency 40 against
         sync pages of 8 MiB each.
+      - Delete the stored `bleed_suppressed` segments and drop the column in a later
+        migration (publish stores none since the hardening release).
 
 ## Agents find and set up Milton
 

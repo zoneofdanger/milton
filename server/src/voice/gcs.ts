@@ -151,10 +151,11 @@ export interface GcsClient {
   deleteObject(object: string, options?: CallOptions): Promise<void>;
   /** Deletes up to DELETE_PREFIX_LIMIT objects under `prefix` and says how
    * many remain (0 only once a full listing finds none). `signal` stops it
-   * between calls and aborts those in flight. */
+   * between calls and aborts those in flight; `onDeleted` is told of each
+   * delete as it lands, so a caller stopped part-way knows it got somewhere. */
   deletePrefix(
     prefix: string,
-    options?: CallOptions,
+    options?: CallOptions & { onDeleted?: () => void },
   ): Promise<{ deleted: number; remaining: number }>;
   /** One page of objects under `prefix`, in name order, with when each last
    * changed; from `startOffset` (that name or any after it) when given. */
@@ -394,7 +395,7 @@ export function cloudStorage(options: {
       });
       await response.body?.cancel();
     },
-    async deletePrefix(prefix, { signal } = {}) {
+    async deletePrefix(prefix, { signal, onDeleted } = {}) {
       if (!prefix.endsWith("/") || prefix.split("/").length < 3)
         throw new Error("prefix must name an account or recording");
       let deleted = 0;
@@ -414,9 +415,10 @@ export function cloudStorage(options: {
         // The first failed delete starts no more and is thrown once those
         // in flight finish, so a caller never counts a prefix cleared unless
         // every delete succeeded.
-        await inPool(batch.length, DELETE_CONCURRENCY, (n) =>
-          client.deleteObject(batch[n]!.name, { signal }),
-        );
+        await inPool(batch.length, DELETE_CONCURRENCY, async (n) => {
+          await client.deleteObject(batch[n]!.name, { signal });
+          onDeleted?.();
+        });
         deleted += batch.length;
         page = next;
       } while (page && deleted < DELETE_PREFIX_LIMIT);

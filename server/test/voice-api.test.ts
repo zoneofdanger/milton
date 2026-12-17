@@ -1054,6 +1054,7 @@ test("pre-erase stops publishing, ends uploads and empties storage; post-erase c
     // other error, is a fault.
     const printed = spyOn(console, "log").mockImplementation(() => {});
     const logged = spyOn(console, "error").mockImplementation(() => {});
+    const deletePrefix = f.gcs.client.deletePrefix;
     const slow = spyOn(f.gcs.client, "deletePrefix");
     const cancelled = spyOn(f.local.db, "transaction");
     const timeout = () => new DOMException("slow", "TimeoutError");
@@ -1082,7 +1083,24 @@ test("pre-erase stops publishing, ends uploads and empties storage; post-erase c
       expect(await status()).toBeGreaterThanOrEqual(500);
       cancelled.mockRejectedValueOnce(cancel());
       expect(await status()).toBeGreaterThanOrEqual(500);
+      // Out of time having deleted nothing: plain not finished, so the
+      // caller stops rather than call again at once.
       slow.mockImplementationOnce(async () => {
+        spent();
+        throw timeout();
+      });
+      expect(await purge("post-erase")).toEqual({ finished: false });
+      setSystemTime();
+      cancelled.mockImplementationOnce(async () => {
+        spent();
+        throw cancel();
+      });
+      expect(await purge("post-erase")).toEqual({ finished: false });
+      setSystemTime();
+      // Out of time after deleting something: another call would go on.
+      f.gcs.put(`audio/${userId}/${late}/part-again.flac`, mic);
+      slow.mockImplementationOnce(async (_prefix, options) => {
+        await deletePrefix.call(f.gcs.client, `audio/${userId}/`, options);
         spent();
         throw timeout();
       });
@@ -1091,20 +1109,12 @@ test("pre-erase stops publishing, ends uploads and empties storage; post-erase c
         more: true,
       });
       setSystemTime();
-      cancelled.mockImplementationOnce(async () => {
-        spent();
-        throw cancel();
-      });
-      expect(await purge("post-erase")).toEqual({
-        finished: false,
-        more: true,
-      });
-      setSystemTime();
+      expect(f.gcs.under(`audio/${userId}/`)).toHaveLength(0);
       const lines = printed.mock.calls
         .map(([line]) => String(line))
         .filter((line) => line.includes("voice_purge"));
       expect(lines.map((line) => JSON.parse(line))).toEqual(
-        Array(2).fill({
+        Array(3).fill({
           severity: "WARNING",
           message: "voice_purge_out_of_time",
           phase: "post-erase",

@@ -128,8 +128,9 @@ covers:
   caller's timeout or answers not finished, and the next attempt goes on. Each call names the
   deletion, which the worker checks before acting. Not finished (writes still settling,
   more to delete than one call does, objects left after a sweep) is expected; a
-  pre-erase that ran out of its budget with work left is called again at once while the
-  caller's deadline allows ([voice](voice.md#deletion)). Not finished leaves the
+  pre-erase that ran out of its budget after deleting something is called again at once
+  while the caller's deadline allows, up to a few calls an attempt
+  ([voice](voice.md#deletion)). Not finished leaves the
   deletion incomplete but not failed, the retry page answers 202 instead of 503, and
   neither the app nor `milton-finish` logs an error for it. A purge that fails (no
   answer, a 5xx, an answer it cannot read) leaves the operation incomplete and

@@ -369,15 +369,25 @@ function deadlinePurge(config: AdvanceConfig, deadlineAt: number): VoicePurge {
     return purge(...args);
   };
 }
+/** Purge calls one phase makes in one advance, at most. A call that
+ * answers `more` (it deleted something and has work left) is followed by
+ * another, which deadlinePurge already bounds by the caller's deadline; this
+ * bounds it again, so a worker that keeps answering `more` with little done
+ * cannot hold a milton-finish run on one operation: 4 calls of at most
+ * PURGE_TIMEOUT_MS are 2 minutes of the run's RUN_DEADLINE_MS, and at about
+ * 6,000 objects a call (PURGE_BUDGET_MS, worker.ts) a large account still
+ * finishes in a few runs. */
+export const PURGE_CALLS_PER_PHASE = 4;
 /** Voice's pre-erase, once per deletion: the worker marks the account
  * deleting (no voice write or stage publish lands after it), ends its open
  * uploads and deletes its stored audio and rows, and is finished only once
  * no write in flight before the marking can still land. A call that ran out
- * of its budget with work left (`more`) is followed by another while the
- * caller's deadline leaves room for one (deadlinePurge), so a large account
- * takes one milton-finish run rather than one per run; waiting for writes
- * to settle, or a worker with no instance free, ends the attempt. Whether
- * it is recorded. */
+ * of its budget after deleting something (`more`) is followed by another
+ * while the caller's deadline leaves room for one (deadlinePurge), up to
+ * PURGE_CALLS_PER_PHASE, so a large account takes one milton-finish run or a
+ * few rather than one per 20 s slice; any other not-finished answer (writes
+ * settling, a call that ran out having deleted nothing, a worker with no
+ * instance free) ends the attempt. Whether it is recorded. */
 async function voicePreErase(
   config: AdvanceConfig,
   op: Operation,
@@ -385,10 +395,10 @@ async function voicePreErase(
 ) {
   const row = await voicePurgeRow(config, op);
   if (row.pre_erased_at) return true;
-  for (;;) {
+  for (let call = 1; ; call++) {
     const answer = await purge(op.operation_id, row.user_id, "pre-erase");
     if (answer.finished) break;
-    if (!answer.more) return false;
+    if (!answer.more || call >= PURGE_CALLS_PER_PHASE) return false;
   }
   await database(config).query(
     sql`UPDATE milton_app.voice_purge SET pre_erased_at=now() WHERE operation_id=${op.operation_id}::uuid AND pre_erased_at IS NULL`,

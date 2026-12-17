@@ -557,13 +557,15 @@ spend without bound.
     `APP_ADVANCE_MS` into a person's request, `RUN_DEADLINE_MS` into a `milton-finish`
     run (under its `TASK_TIMEOUT_MS`), which starts no operation after `BUDGET_MS`
     (room for one operation: Stripe's calls and two purge calls). A pre-erase that ran
-    out of its budget with work left answers `{"finished":false,"more":true}` (objects
-    left, `{"remaining":n}`, is read the same way), and its caller calls again at once
-    while its deadline leaves room for another call, so a large account finishes in one
-    `milton-finish` run rather than one 20 s slice per run; waiting for writes to settle
-    (`{"finished":false}` alone) or a 429 ends the attempt, as another call could only
-    wait, and so does an answer without `more` from a worker before this release. A
-    deletion stopped this way is not finished and its next attempt goes on.
+    out of its budget after deleting something (objects or rows) answers
+    `{"finished":false,"more":true}` (objects left, `{"remaining":n}`, is read the same
+    way), and its caller calls again at once while its deadline leaves room for another
+    call, up to `PURGE_CALLS_PER_PHASE` calls in one advance, so a large account finishes
+    in one `milton-finish` run or a few rather than one slice per run. One that ran out
+    having deleted nothing (a storage call that hung, a database too slow) answers
+    `{"finished":false}` alone, as waiting for writes to settle does; that, or a 429,
+    ends the attempt, as another call at once could only wait or hang again. A deletion
+    stopped this way is not finished and its next attempt goes on.
   - Not finished is expected, not a fault: the worker answers it 200 (a 5xx from the
     purge route means something is wrong), and Cloud Run's 429, no worker instance free,
     is read the same way, as the worker did nothing; the app and `milton-finish` leave the

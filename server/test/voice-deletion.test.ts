@@ -7,6 +7,7 @@ import { expect, spyOn, test } from "bun:test";
 import { sql } from "drizzle-orm";
 import { appFor, browser, deletionFixture, operationIn } from "./auth-fixtures";
 import type { VoicePurgeConfig } from "../src/config";
+import { PURGE_CALLS_PER_PHASE } from "../src/auth-lifecycle";
 import { createVoiceWorker } from "../src/voice/worker";
 import { voiceStore } from "../src/voice/store";
 import {
@@ -156,18 +157,21 @@ test("account deletion purges voice storage around the erase and records both st
   }
 }, 30000);
 
-test("a pre-erase that ran out of budget with work left is called again at once, so one attempt finishes", async () => {
+test("a pre-erase that ran out of budget with work left is called again at once, up to its cap, and the next attempt goes on", async () => {
   const { fixture, calls, state, send, purgeRow } = await voiceDeletion();
   try {
-    state.outOfBudget = 2;
+    state.outOfBudget = PURGE_CALLS_PER_PHASE + 1;
     const operation = operationIn(await (await send("/account/delete")).text());
-    const done = await send("/account/delete", {
-      operation,
-      confirm: "delete my account",
-    });
+    const confirm = { operation, confirm: "delete my account" };
+    const first = await send("/account/delete", confirm);
+    expect(first.status).toBe(202);
+    expect(calls.map((c) => c.phase)).toEqual(
+      Array(PURGE_CALLS_PER_PHASE).fill("pre-erase"),
+    );
+    calls.length = 0;
+    const done = await send("/account/delete", confirm);
     expect(done.status).toBe(200);
     expect(calls.map((c) => c.phase)).toEqual([
-      "pre-erase",
       "pre-erase",
       "pre-erase",
       "post-erase",

@@ -125,7 +125,7 @@ export function fakeGcs() {
         ...(next ? { next } : {}),
       };
     },
-    async deletePrefix(prefix, { signal } = {}) {
+    async deletePrefix(prefix, { signal, onDeleted } = {}) {
       // Stopped by its signal before each delete, as the real client's
       // calls are.
       let deleted = 0;
@@ -134,6 +134,7 @@ export function fakeGcs() {
           signal?.throwIfAborted();
           objects.delete(name);
           deleted++;
+          onDeleted?.();
         }
       return {
         deleted,

@@ -588,8 +588,9 @@ export function createVoiceWorker(
    * call, the sessions kept for its retry); its objects are deleted; then
    * the sessions are forgotten and its recordings deleted in batches
    * (PURGE_ROW_BATCH). It answers not finished, keeping what it did: 200
-   * { finished: false, more: true } when its budget ran out with work left
-   * (another call may go on at once); 200 { finished: false } while a write
+   * { finished: false, more: true } when its budget ran out after it deleted
+   * something (another call may go on at once); 200 { finished: false } when
+   * it ran out having deleted nothing, or while a write
    * that passed its check before the marking could still land (store.ts,
    * markDeleting; a call before then can only sweep again); and
    * { remaining: n } when objects were left. Its caller records the
@@ -609,11 +610,20 @@ export function createVoiceWorker(
     const budget = AbortSignal.timeout(PURGE_BUDGET_MS);
     const left = () => deadline - Date.now();
     const unfinished = () => reply({ finished: false });
-    // Out of time with work left: `more` says another call now would go on
-    // with it, as waiting for writes to settle would not.
+    // Objects and rows this call deleted.
+    let progress = 0;
+    const deleted = () => void progress++;
+    // Out of time: `more` says another call now would go on with the work,
+    // which only a call that deleted something shows. One that deleted
+    // nothing (a storage call that hung, a database too slow) answers plain
+    // not finished, as waiting for writes to settle does, so its caller
+    // stops rather than call again at once, and the deletion's next attempt
+    // tries again.
     const outOfBudget = () => {
       console.log(purgeOutOfTimeLine(phase));
-      return reply({ finished: false, more: true });
+      return reply(
+        progress > 0 ? { finished: false, more: true } : { finished: false },
+      );
     };
     try {
       // Only a deletion of this account at this phase's step: anything else
@@ -640,8 +650,12 @@ export function createVoiceWorker(
       ) {
         remaining = 0;
         for (const prefix of accountPrefixes(userId))
-          remaining += (await deps.gcs.deletePrefix(prefix, { signal: budget }))
-            .remaining;
+          remaining += (
+            await deps.gcs.deletePrefix(prefix, {
+              signal: budget,
+              onDeleted: deleted,
+            })
+          ).remaining;
         if (remaining === 0) break;
       }
       if (phase === "pre-erase") {
@@ -649,12 +663,13 @@ export function createVoiceWorker(
         // A batch short of full was the last.
         for (;;) {
           if (left() <= 0) return outOfBudget();
-          const deleted = await store.deleteRecordings(
+          const rows = await store.deleteRecordings(
             userId,
             PURGE_ROW_BATCH,
             deadline,
           );
-          if (deleted < PURGE_ROW_BATCH) break;
+          progress += rows;
+          if (rows < PURGE_ROW_BATCH) break;
         }
         // Writes that passed their check before the marking may still land:
         // not finished until they cannot (the next call sweeps after them).

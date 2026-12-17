@@ -100,8 +100,16 @@ const obj = (v: unknown): Json =>
 
 /** A Cloud Run service (knative Service, as `run services describe` gives it)
  * and its IAM policy in the file's shape. Instance bounds may sit on the
- * service or on its revision template; Cloud Run's defaults fill what is
- * absent (min 0, ingress all). */
+ * service (run.googleapis.com/*Scale) or on its revision template
+ * (autoscaling.knative.dev/*Scale), and both may be present: production
+ * carries a service maxScale of 100 beside a revision maxScale of 3. The
+ * bounds compared are the ones binding the serving revision, by Cloud Run's
+ * documented rules (docs.cloud.google.com/run/docs/configuring/min-instances,
+ * "Use both service-level and revision-level minimum or maximum instances"):
+ * the lowest maximum wins, the highest minimum wins, and a maximum caps the
+ * minimum. The service minimum is split across revisions by traffic; the
+ * whole of it is counted here, as one revision serves all traffic. Cloud
+ * Run's defaults fill what is absent (min 0, ingress all). */
 export function serviceSettings(service: unknown, policy: unknown) {
   const s = obj(service);
   const annotations = obj(obj(s.metadata).annotations);
@@ -110,9 +118,20 @@ export function serviceSettings(service: unknown, policy: unknown) {
   const spec = obj(template.spec);
   const container = obj((spec.containers as unknown[] | undefined)?.[0]);
   const limits = obj(obj(container.resources).limits);
-  const scale = (key: "minScale" | "maxScale") =>
-    annotations[`run.googleapis.com/${key}`] ??
-    revision[`autoscaling.knative.dev/${key}`];
+  // Each bound present, as a number: the service's, then the revision's.
+  const scales = (key: "minScale" | "maxScale") =>
+    [
+      annotations[`run.googleapis.com/${key}`],
+      revision[`autoscaling.knative.dev/${key}`],
+    ]
+      .filter((v) => v != null)
+      .map(Number);
+  const maxes = scales("maxScale");
+  const maxInstances = maxes.length ? Math.min(...maxes) : undefined;
+  const minInstances = Math.min(
+    Math.max(0, ...scales("minScale")),
+    maxInstances ?? Infinity,
+  );
   const invokers = ((obj(policy).bindings as Json[] | undefined) ?? [])
     .filter((b) => obj(b).role === "roles/run.invoker")
     .flatMap((b) => (obj(b).members as string[] | undefined) ?? [])
@@ -124,9 +143,8 @@ export function serviceSettings(service: unknown, policy: unknown) {
     concurrency: spec.containerConcurrency,
     timeoutSeconds: spec.timeoutSeconds,
     ingress: annotations["run.googleapis.com/ingress"] ?? "all",
-    minInstances: Number(scale("minScale") ?? 0),
-    maxInstances:
-      scale("maxScale") === undefined ? undefined : Number(scale("maxScale")),
+    minInstances,
+    maxInstances,
     invokers,
   };
 }

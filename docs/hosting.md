@@ -236,7 +236,10 @@ All under `server/scripts/`.
 - `monitoring.ts` plans production alerts from `server/deploy/monitoring/` and, with
   `--apply`, upserts them; dry run by default.
 - `voice-runtime.ts` compares `server/deploy/voice-runtime.json` (the voice services'
-  instance, timeout, concurrency, ingress and invoker settings, the `milton-voice`
+  instance, timeout, concurrency, ingress and invoker settings, the instance bounds
+  being those binding the serving revision when both the service and its revision
+  template set them (the lowest maximum, the highest minimum capped by it, as Cloud
+  Run's min-instances page documents), the `milton-voice`
   queue's dispatch cap and retries, the `milton-voice-reap` job, whose target and
   audience may be any URL the worker's `run.googleapis.com/urls` annotation lists, and
   the bucket's lifecycle rules, which may condition only on age and prefix, soft delete

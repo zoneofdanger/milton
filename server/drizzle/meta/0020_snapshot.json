@@ -2087,6 +2087,22 @@
           "concurrently": false,
           "method": "btree",
           "with": {}
+        },
+        "voice_recordings_audio_claimed": {
+          "name": "voice_recordings_audio_claimed",
+          "columns": [
+            {
+              "expression": "updated_at",
+              "isExpression": false,
+              "asc": true,
+              "nulls": "last"
+            }
+          ],
+          "isUnique": false,
+          "where": "\"voice_recordings\".\"deleted_at\" IS NULL AND \"voice_recordings\".\"audio_tracks\" IS NULL AND \"voice_recordings\".\"storage_cleared_at\" IS NULL AND \"voice_recordings\".\"status\" <> 'uploading'",
+          "concurrently": false,
+          "method": "btree",
+          "with": {}
         }
       },
       "foreignKeys": {

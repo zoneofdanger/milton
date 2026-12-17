@@ -830,7 +830,9 @@ export function voiceStore(db: StoreDatabase, userId: string) {
         await refuseExpired(tx, row);
         const audio = tracks ?? row.audio_tracks;
         if (!audio?.length)
-          throw conflict("upload_incomplete", "The upload is not complete.");
+          throw row.status === "quota_paused"
+            ? audioGone()
+            : conflict("upload_incomplete", "The upload is not complete.");
         return admit(tx, row, audio, quota);
       });
     },
@@ -1508,25 +1510,47 @@ export function voiceWorkerStore(db: StoreDatabase) {
       });
     },
 
-    /** Forgets a live recording's audio once every object under its
-     * prefixes was confirmed deleted, only while it is in one of the
-     * statuses its caller expects, checked in the same statement: a
-     * recording admitted again meanwhile is never left transcribing with
-     * its audio forgotten. True when it was forgotten. */
-    async clearAudio(
-      userId: string,
-      recordingId: string,
-      expected: readonly RecordingStatus[],
-    ) {
+    /** Claims a live recording's audio for deletion, under the account
+     * lock, if it is due (AUDIO_DUE): its tracks are forgotten first, so from
+     * this commit a Retry or finalize answers audio_gone and nothing can
+     * admit it while its objects are deleted. A recording paused past its
+     * time also ends failed (quota_expired) here, as a sync shows. Then the
+     * caller deletes its objects and records them gone (audioCleared); until
+     * then storage_cleared_at stays NULL and the reaper finds it again
+     * (claimedAudio). True when claimed. */
+    async claimAudio(userId: string, recordingId: string) {
       return db.transaction(async (tx) => {
         if (!(await lockIfLive(tx, userId))) return false;
-        const rows = await tx.query(
-          sql`UPDATE voice_recordings SET audio_tracks=NULL,storage_cleared_at=now(),updated_at=now() WHERE user_id=${userId} AND id=${recordingId} AND deleted_at IS NULL AND status IN (${sql.join(
-            expected.map((status) => sql`${status}`),
-            sql`,`,
-          )}) RETURNING 1`,
+        const row = (
+          await tx.query<{ status: RecordingStatus }>(
+            sql`SELECT r.status FROM voice_recordings r WHERE r.user_id=${userId} AND r.id=${recordingId}
+              AND r.deleted_at IS NULL AND r.audio_tracks IS NOT NULL AND ${AUDIO_DUE} FOR UPDATE`,
+          )
+        )[0];
+        if (!row) return false;
+        if (row.status === "quota_paused")
+          await touch(
+            tx,
+            userId,
+            recordingId,
+            sql`${setStatus("failed")},error_code='quota_expired',audio_tracks=NULL,storage_cleared_at=NULL`,
+          );
+        else
+          await tx.query(
+            sql`UPDATE voice_recordings SET audio_tracks=NULL,storage_cleared_at=NULL,updated_at=now() WHERE user_id=${userId} AND id=${recordingId}`,
+          );
+        return true;
+      });
+    },
+
+    /** Records a claimed recording's objects confirmed deleted. */
+    async audioCleared(userId: string, recordingId: string) {
+      await db.transaction(async (tx) => {
+        if (!(await lockIfLive(tx, userId))) return;
+        await tx.query(
+          sql`UPDATE voice_recordings SET storage_cleared_at=now(),updated_at=now() WHERE user_id=${userId} AND id=${recordingId}
+            AND deleted_at IS NULL AND audio_tracks IS NULL AND storage_cleared_at IS NULL`,
         );
-        return rows.length > 0;
       });
     },
 
@@ -1793,69 +1817,40 @@ export function voiceWorkerStore(db: StoreDatabase) {
       ).map((r) => ({ ...r, sessions: sessionUris(r.upload_sessions) }));
     },
 
-    /** Recordings whose audio is due to go under its retention, each mode
-     * its own query so each walks its partial index in order and stops at
-     * the limit: delete_after_stt audio a transcribe could not clear
-     * (readable) or of a recording failed FAILED_AUDIO_DAYS ago, then 30d
-     * audio of a readable or failed recording 30 days past finalize. */
-    async retentionDue(limit: number) {
-      const afterStt = await db.query<{ user_id: string; id: string }>(
-        sql`SELECT r.user_id,r.id FROM voice_recordings r
-          JOIN users u ON u.id=r.user_id JOIN voice_accounts a ON a.user_id=r.user_id
-          WHERE r.deleted_at IS NULL AND r.audio_tracks IS NOT NULL AND r.storage_cleared_at IS NULL
-          AND r.audio_retention='delete_after_stt'
-          AND (r.status IN ('transcript_ready','summarizing','ready','summary_failed')
-            OR (r.status='failed' AND r.status_changed_at<now()-make_interval(days=>${FAILED_AUDIO_DAYS})))
-          AND u.status='active' AND NOT coalesce(a.deleting,false)
-          ORDER BY r.status_changed_at LIMIT ${limit}`,
-      );
-      const thirtyDays = await db.query<{ user_id: string; id: string }>(
-        sql`SELECT r.user_id,r.id FROM voice_recordings r
-          JOIN users u ON u.id=r.user_id JOIN voice_accounts a ON a.user_id=r.user_id
-          WHERE r.deleted_at IS NULL AND r.audio_tracks IS NOT NULL AND r.storage_cleared_at IS NULL
-          AND r.audio_retention='30d'
-          AND r.status IN ('transcript_ready','summarizing','ready','summary_failed','failed')
-          AND r.finalized_at<now()-interval '30 days'
-          AND u.status='active' AND NOT coalesce(a.deleting,false)
-          ORDER BY r.finalized_at LIMIT ${limit - afterStt.length}`,
-      );
-      return [...afterStt, ...thirtyDays];
+    /** Recordings whose audio is due to go (AUDIO_DUE), each rule its own
+     * query so each walks its partial index in order and stops at the
+     * limit: delete_after_stt audio a transcribe could not clear (readable)
+     * or of a recording failed FAILED_AUDIO_DAYS ago, 30d audio of a
+     * readable or failed recording 30 days past finalize, then audio paused
+     * PAUSED_AUDIO_DAYS ago. Each is claimed (claimAudio) before any delete. */
+    async audioDue(limit: number) {
+      const due = [];
+      for (const [rule, order] of [
+        [AFTER_STT_DUE, sql`r.status_changed_at`],
+        [THIRTY_DAYS_DUE, sql`r.finalized_at`],
+        [PAUSED_DUE, sql`r.status_changed_at`],
+      ] as const) {
+        if (due.length >= limit) break;
+        due.push(
+          ...(await db.query<{ user_id: string; id: string }>(
+            sql`SELECT r.user_id,r.id FROM users u JOIN voice_accounts a ON a.user_id=u.id JOIN voice_recordings r ON r.user_id=u.id
+              WHERE r.deleted_at IS NULL AND r.audio_tracks IS NOT NULL AND r.storage_cleared_at IS NULL AND ${rule}
+              AND u.status='active' AND NOT coalesce(a.deleting,false)
+              ORDER BY ${order} LIMIT ${limit - due.length}`,
+          )),
+        );
+      }
+      return due;
     },
 
-    /** Recordings paused over quota PAUSED_AUDIO_DAYS ago, of
-     * active accounts not being deleted: their audio goes, then expirePaused
-     * ends them. */
-    async pausedExpired(limit: number) {
+    /** Recordings whose audio was claimed (claimAudio) but not yet recorded
+     * gone: a delete that failed or a pass that stopped between the two. */
+    async claimedAudio(limit: number) {
       return db.query<{ user_id: string; id: string }>(
-        sql`SELECT r.user_id,r.id FROM voice_recordings r
-          JOIN users u ON u.id=r.user_id JOIN voice_accounts a ON a.user_id=r.user_id
-          WHERE r.deleted_at IS NULL AND r.status='quota_paused'
-          AND r.status_changed_at<now()-make_interval(days=>${PAUSED_AUDIO_DAYS})
-          AND u.status='active' AND NOT coalesce(a.deleting,false)
-          ORDER BY r.status_changed_at LIMIT ${limit}`,
+        sql`SELECT r.user_id,r.id FROM users u JOIN voice_accounts a ON a.user_id=u.id JOIN voice_recordings r ON r.user_id=u.id
+          WHERE ${CLAIMED} AND u.status='active' AND NOT coalesce(a.deleting,false)
+          ORDER BY r.updated_at LIMIT ${limit}`,
       );
-    },
-
-    /** Ends a recording paused past PAUSED_AUDIO_DAYS whose audio is gone:
-     * failed with quota_expired, as a sync shows it. False when it moved on
-     * or its audio is still recorded. */
-    async expirePaused(row: { user_id: string; id: string }) {
-      return db.transaction(async (tx) => {
-        if (!(await lockIfLive(tx, row.user_id))) return false;
-        const current = await tx.query(
-          sql`SELECT 1 FROM voice_recordings WHERE user_id=${row.user_id} AND id=${row.id} AND deleted_at IS NULL
-            AND status='quota_paused' AND audio_tracks IS NULL
-            AND status_changed_at<now()-make_interval(days=>${PAUSED_AUDIO_DAYS}) FOR UPDATE`,
-        );
-        if (!current.length) return false;
-        await touch(
-          tx,
-          row.user_id,
-          row.id,
-          sql`${setStatus("failed")},error_code='quota_expired'`,
-        );
-        return true;
-      });
     },
 
     /** Where the orphan sweep resumes: the last object name a pass
@@ -1890,11 +1885,27 @@ export function voiceWorkerStore(db: StoreDatabase) {
   };
 }
 
+/** The rules under which a live recording's audio goes, each for the
+ * recording aliased r. delete_after_stt: once transcribed (readable), or
+ * FAILED_AUDIO_DAYS after it failed. 30d: 30 days past finalize, readable or
+ * failed. Paused over quota: PAUSED_AUDIO_DAYS after it was paused. */
+const AFTER_STT_DUE = sql`r.audio_retention='delete_after_stt' AND (r.status IN ('transcript_ready','summarizing','ready','summary_failed')
+  OR (r.status='failed' AND r.status_changed_at<now()-make_interval(days=>${FAILED_AUDIO_DAYS})))`;
+const THIRTY_DAYS_DUE = sql`r.audio_retention='30d' AND r.status IN ('transcript_ready','summarizing','ready','summary_failed','failed')
+  AND r.finalized_at<now()-interval '30 days'`;
+const PAUSED_DUE = sql`r.status='quota_paused' AND r.status_changed_at<now()-make_interval(days=>${PAUSED_AUDIO_DAYS})`;
+const AUDIO_DUE = sql`((${AFTER_STT_DUE}) OR (${THIRTY_DAYS_DUE}) OR (${PAUSED_DUE}))`;
+/** A live recording, aliased r, whose audio was claimed and not yet
+ * confirmed gone: only a claim leaves a finalized recording with no tracks
+ * and storage_cleared_at NULL (voice_recordings_audio_claimed, 0020). */
+const CLAIMED = sql`r.deleted_at IS NULL AND r.audio_tracks IS NULL AND r.storage_cleared_at IS NULL AND r.status <> 'uploading'`;
+
 /** A failed or paused recording, aliased r, past the time its audio is
  * kept for a Retry: failed under delete_after_stt FAILED_AUDIO_DAYS ago,
- * failed under 30d 30 days past finalize, or paused PAUSED_AUDIO_DAYS past
- * finalize. The reaper deletes such audio (retentionDue, pausedExpired), so
- * Retry and finalize refuse it (refuseExpired). */
+ * failed under 30d 30 days past finalize, or paused PAUSED_AUDIO_DAYS ago.
+ * The reaper may be about to claim such audio (claimAudio), so Retry and
+ * finalize refuse it (refuseExpired): its clock, not the reaper's timing,
+ * decides. */
 const PAST_RETENTION = sql`r.deleted_at IS NULL AND (
   (r.status='failed' AND r.audio_retention='delete_after_stt' AND r.status_changed_at<now()-make_interval(days=>${FAILED_AUDIO_DAYS}))
   OR (r.status='failed' AND r.audio_retention='30d' AND r.finalized_at<now()-interval '30 days')

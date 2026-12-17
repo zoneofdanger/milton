@@ -1630,15 +1630,10 @@ test("a removal stands when storage can't be cleared, and the reaper finishes it
     const failedLong = await failedAt(8);
     const failedLately = await failedAt(6);
     // Past its retention time a Retry is refused, as the reaper may be
-    // deleting its audio; and the reaper forgets audio only of a recording
-    // still in the status it expects.
+    // deleting its audio.
     expect(
       await f.call(token, "POST", `/v1/recordings/${failedLong}/retry`),
     ).toMatchObject({ status: 409, body: { error: "audio_gone" } });
-    expect(
-      await voiceWorkerStore(f.local.db).clearAudio(userId, old.id, ["failed"]),
-    ).toBe(false);
-    expect(await column(old.id, "audio_tracks")).not.toBeNull();
     // An upload left for over a day (made before the trial below, which
     // holds 2 paused recordings at most).
     const stale = await f.upload(token, { mic });
@@ -1677,14 +1672,37 @@ test("a removal stands when storage can't be cleared, and the reaper finishes it
           headers: { [WORKER_SECRET_HEADER]: WORKER_SECRET },
         }),
       );
+    // The reaper claims audio in the database before deleting any: a Retry
+    // that lands while its objects go (its clock reset here, as if it were
+    // listed a moment before the Retry was allowed) finds it gone and is not
+    // admitted with its audio deleted.
+    const deletePrefix = f.gcs.client.deletePrefix;
+    let raced: unknown;
+    const racing = spyOn(f.gcs.client, "deletePrefix").mockImplementation(
+      async (prefix, options) => {
+        if (raced === undefined && prefix.includes(failedLong)) {
+          await f.local.db.query(
+            sql`UPDATE voice_recordings SET status_changed_at=now() WHERE id=${failedLong}`,
+          );
+          raced = await f.call(
+            token,
+            "POST",
+            `/v1/recordings/${failedLong}/retry`,
+          );
+        }
+        return deletePrefix.call(f.gcs.client, prefix, options);
+      },
+    );
     const reaped = await reap();
+    racing.mockRestore();
+    expect(raced).toMatchObject({ status: 409, body: { error: "audio_gone" } });
+    expect(await column(failedLong, "status")).toBe("failed");
     expect(reaped.status).toBe(200);
     expect(await reaped.json()).toEqual({
       requeued: 0,
       abandoned: 1,
       cleared: 1,
-      retained: 3,
-      expired: 1,
+      retained: 4,
       orphans: 1,
     });
     expect(await column(removed.id, "storage_cleared_at")).not.toBeNull();
@@ -2039,7 +2057,6 @@ test("stages waiting behind a busy worker keep their versions and task names acr
       abandoned: 0,
       cleared: 0,
       retained: 0,
-      expired: 0,
       orphans: 0,
     });
     f.tasks.queue.enqueue = enqueue;

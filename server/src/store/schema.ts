@@ -691,6 +691,13 @@ export const voiceRecordings = pgTable(
       .where(
         sql`${t.deletedAt} IS NULL AND ${t.audioTracks} IS NOT NULL AND ${t.storageClearedAt} IS NULL AND ${t.audioRetention} = 'delete_after_stt'`,
       ),
+    // Audio the reaper claimed and has not yet confirmed gone (0020): a
+    // claim whose deletes failed, found again on the next pass.
+    index("voice_recordings_audio_claimed")
+      .on(t.updatedAt)
+      .where(
+        sql`${t.deletedAt} IS NULL AND ${t.audioTracks} IS NULL AND ${t.storageClearedAt} IS NULL AND ${t.status} <> 'uploading'`,
+      ),
     check(
       "voice_recordings_title",
       sql`(${t.title} IS NULL OR char_length(${t.title}) BETWEEN 1 AND 200) AND (${t.titleSource} IS NULL OR ${t.titleSource} IN ('ai','user'))`,

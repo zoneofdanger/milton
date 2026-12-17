@@ -35,7 +35,6 @@ import { inPool } from "./pool";
 import { WORKER_SECRET_HEADER, type TaskQueue } from "./tasks";
 import {
   OVERDUE_LINE_SECONDS,
-  READABLE,
   voiceWorkerStore,
   type Lease,
   type NextTry,
@@ -310,21 +309,32 @@ export function createVoiceWorker(
       ...(signal ? { signal } : {}),
     });
 
-  /** Deletes a live recording's stored audio (every track and window under
-   * its prefixes) and forgets it once confirmed gone, if it is still in a
-   * status the caller expects (clearAudio). Errors reach the caller;
-   * nothing is forgotten unless every delete succeeded. */
+  /** Deletes a live recording's stored audio if it is due (store.ts,
+   * AUDIO_DUE): claimed in the database first, so nothing admits it again
+   * while its objects go, then every object under its prefixes deleted, then
+   * recorded gone. A claim whose deletes fail stays claimed, and the
+   * reaper finishes it (clearClaimed). Errors reach the caller. True when
+   * claimed and cleared. */
   async function dropAudio(
     userId: string,
     recordingId: string,
-    expected: readonly RecordingStatus[],
+    signal?: AbortSignal,
+  ) {
+    if (!(await store.claimAudio(userId, recordingId))) return false;
+    return clearClaimed(userId, recordingId, signal);
+  }
+  /** Deletes a claimed recording's objects and records them gone. */
+  async function clearClaimed(
+    userId: string,
+    recordingId: string,
     signal?: AbortSignal,
   ) {
     let remaining = 0;
     for (const prefix of recordingPrefixes(userId, recordingId))
       remaining += (await deps.gcs.deletePrefix(prefix, { signal })).remaining;
     if (remaining !== 0) return false;
-    return store.clearAudio(userId, recordingId, expected);
+    await store.audioCleared(userId, recordingId);
+    return true;
   }
 
   /** A stage stopped because its lease no longer holds (the recording
@@ -472,8 +482,8 @@ export function createVoiceWorker(
       .catch((error) => logUnexpected("voice_clear_windows", error));
     // Kept only until transcribed; a failed delete is retried by the reaper.
     if (published.recording.audio_retention === "delete_after_stt")
-      await dropAudio(lease.userId, lease.recordingId, READABLE, cleanup).catch(
-        (error) => logUnexpected("voice_clear_audio", error),
+      await dropAudio(lease.userId, lease.recordingId, cleanup).catch((error) =>
+        logUnexpected("voice_clear_audio", error),
       );
     return reply({ status: "transcript_ready" });
   }
@@ -613,9 +623,9 @@ export function createVoiceWorker(
    * - clears tombstones' storage (sessions ended, objects deleted, checked
    *   empty) before marking it cleared;
    * - deletes audio due under its retention (delete_after_stt left over or
-   *   failed 7 days ago, 30d past finalize);
-   * - deletes audio paused over quota for 60 days, then ends the recording
-   *   failed (quota_expired);
+   *   failed 7 days ago, 30d past finalize, paused over quota for 60 days,
+   *   which ends the recording failed, quota_expired), each claimed in the
+   *   database before its objects go, and finishes claims a pass left;
    * - deletes objects (audio/, staging/, stt-raw/) no live recording owns.
    * If any step or item threw, the pass still finishes but answers 503
    * with its counts, so a reap that keeps failing stops the passes
@@ -680,30 +690,13 @@ export function createVoiceWorker(
     });
     let retained = 0;
     await attempt("voice_reap_retention", async () => {
-      for (const row of await store.retentionDue(REAP_BATCH))
+      for (const row of await store.audioDue(REAP_BATCH))
         await attempt("voice_reap_retention", async () => {
-          if (
-            await dropAudio(
-              row.user_id,
-              row.id,
-              [...READABLE, "failed"],
-              budget,
-            )
-          )
-            retained++;
+          if (await dropAudio(row.user_id, row.id, budget)) retained++;
         });
-    });
-    let expired = 0;
-    await attempt("voice_reap_paused", async () => {
-      for (const row of await store.pausedExpired(REAP_BATCH))
-        await attempt("voice_reap_paused", async () => {
-          // The audio first: a recording ended with its audio still stored
-          // would keep it. Until it is ended, a repeat pass finds it again.
-          if (
-            (await dropAudio(row.user_id, row.id, ["quota_paused"], budget)) &&
-            (await store.expirePaused(row))
-          )
-            expired++;
+      for (const row of await store.claimedAudio(REAP_BATCH))
+        await attempt("voice_reap_retention", async () => {
+          if (await clearClaimed(row.user_id, row.id, budget)) retained++;
         });
     });
     let orphans = 0;
@@ -715,7 +708,7 @@ export function createVoiceWorker(
       logUnexpected("voice_reap_orphans", error);
     }
     return reply(
-      { requeued, abandoned, cleared, retained, expired, orphans },
+      { requeued, abandoned, cleared, retained, orphans },
       failed ? 503 : 200,
     );
   }

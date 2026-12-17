@@ -50,8 +50,9 @@ client. Both services serve in production; which revisions serve is in
     7-day failed and 60-day paused rules, moved only by a status change, so a rename, a
     lease or a re-finalize that keeps it paused leaves it; existing rows start at the
     migration) and `storage_cleared_at` (when every
-    object and upload session was confirmed gone; a tombstone without it still owes
-    storage). Partial indexes serve the reaper's scans (pending clears, retention due,
+    object and upload session was confirmed gone; a tombstone, or a live recording
+    whose audio was claimed for deletion, without it still owes storage). Partial
+    indexes serve the reaper's scans (pending clears, retention due, claimed audio,
     stale uploads), so none reads the whole table; `voice_recordings_active_stage`
     is unused since `0020`. `voice_recordings_pending` (`0020`, `(user_id, status)` over
     uploads and paused recordings) serves the counts create and finalize take under the
@@ -306,8 +307,9 @@ again for its pieces, checked against the hash it was planned from.
   is an undercount of that call's Gemini seconds: the count is the fair-use cap's soft
   limit and a record of provider spend, and billing does not read it. Publishing settles only
   the recorded seconds, on what the provider counted and never more than reserved. With
-  `delete_after_stt` the audio and windows are then deleted, and forgotten
-  (`storage_cleared_at`) only once all deletes succeeded; otherwise the reaper retries.
+  `delete_after_stt` the audio is then claimed, deleted with the windows, and recorded
+  gone (`storage_cleared_at`) only once all deletes succeeded; otherwise the reaper
+  finishes it.
 - **One retry schedule.** Only errors that may pass later are retried: rate limits
   and 5xx, a dropped, reset or refused connection to Vertex AI, Cloud Storage, Cloud
   Tasks or the metadata server (recorded as `network_error`), a deadline (`timeout`),
@@ -378,17 +380,19 @@ again for its pieces, checked against the hash it was planned from.
     empty) and sets `storage_cleared_at`, only for tombstones deleted at least 10
     minutes before (`RECORDING_SETTLE_SECONDS`), so nothing can be written after;
   - deletes the audio of up to 50 recordings due under their retention, one query per
-    mode: `delete_after_stt` ones readable (a transcribe could not clear them) or
+    rule: `delete_after_stt` ones readable (a transcribe could not clear them) or
     `failed` 7 days ago (`FAILED_AUDIO_DAYS`, the person's window to Retry, which needs
-    the audio; `status_changed_at` is when it failed), then readable or `failed`
-    `30d` ones 30 days after `finalized_at`. Retry refuses a failed one past that time
-    (`audio_gone`), and the audio is forgotten (`audio_tracks` cleared) only in the same
-    statement that checks the recording is still in a status the caller expects, so a
-    recording admitted again is never left transcribing with its audio forgotten;
-  - deletes the audio of up to 50 recordings paused over quota 60 days ago
-    (`status_changed_at`, `PAUSED_AUDIO_DAYS`: past the next monthly period with margin), then
-    ends each `failed` with `quota_expired`, which a sync shows; meanwhile finalize and
-    Retry answer 409 `audio_gone` for it;
+    the audio; `status_changed_at` is when it failed), readable or `failed` `30d` ones
+    30 days after `finalized_at`, then ones paused over quota 60 days ago
+    (`status_changed_at`, `PAUSED_AUDIO_DAYS`: past the next monthly period with
+    margin). Retry and finalize refuse one past its time (`audio_gone`). Each is first
+    claimed in the database, under the account lock and only if still due: its
+    `audio_tracks` are cleared (a paused one also ends `failed` with `quota_expired`,
+    which a sync shows), so from then a Retry or finalize answers 409 `audio_gone`
+    and nothing admits it while its objects go. Then its objects are deleted, and only
+    then is `storage_cleared_at` set. A claim whose deletes failed keeps
+    `storage_cleared_at` empty and is finished by a later pass
+    (`voice_recordings_audio_claimed`);
   - walks the bucket's pages (`audio/`, `staging/` and `stt-raw/`, in name order) from
     where the last pass stopped (up to 10 pages of 1,000 objects, 200 deletes or 60 s
     per pass) and deletes objects older than 10 minutes (a create or finalize may still

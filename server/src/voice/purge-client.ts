@@ -18,8 +18,9 @@ export type VoicePurge = (
   phase: PurgePhase,
 ) => Promise<{ remaining: number }>;
 
-/** Purge calls wait at most this long: the worker does everything a call
- * does within PURGE_BUDGET_MS (20 s, worker.ts), and the other 10 s cover
+/** Purge calls, the ID token's fetch included, end within this: the worker
+ * does everything a call does within PURGE_BUDGET_MS (20 s, worker.ts), and
+ * the other 10 s cover
  * the statement running when that ends, the ID token and the reply. Sized
  * from the shortest caller, milton-app's 60 s request, which may make two
  * (advanceOperation starts one only when it can end inside the caller's
@@ -50,6 +51,9 @@ export function voicePurgeClient(config: VoicePurgeConfig): VoicePurge {
       authorization: `Bearer ${config.secret}`,
       "content-type": "application/json",
     };
+    // One deadline for the whole call, so a slow ID token shortens the
+    // request rather than adding to it.
+    const deadline = Date.now() + PURGE_TIMEOUT_MS;
     let response: Response;
     try {
       if (google)
@@ -57,7 +61,7 @@ export function voicePurgeClient(config: VoicePurgeConfig): VoicePurge {
       response = await doFetch(`${config.url}/internal/voice/purge-user`, {
         method: "POST",
         redirect: "error",
-        signal: AbortSignal.timeout(PURGE_TIMEOUT_MS),
+        signal: AbortSignal.timeout(Math.max(1, deadline - Date.now())),
         headers,
         body: JSON.stringify({
           operation_id: operationId,

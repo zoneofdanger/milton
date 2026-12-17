@@ -54,9 +54,16 @@ export const listTranscriptsInput = z.strictObject({
     .optional()
     .describe("next_cursor from the previous page, to continue."),
 });
+/** Matching passages one search ranks: the account's newest this many.
+ * The simple dictionary keeps every word, so a common one ("the") matches
+ * nearly every passage, and ranking reads each match's vector; at about 25
+ * passages of 2,000 characters an hour of speech, 1,000 is the newest 40
+ * hours or so of calls, about 2 MB read, well inside MCP's statement
+ * timeout. A rarer word matches fewer, so all its passages are ranked. */
+export const SEARCH_CANDIDATES = 1_000;
 export const searchTranscriptsInput = z.strictObject({
   query: oneLine(200).describe(
-    'Words to find, as in a web search: "quoted phrase", or, -excluded.',
+    'Exact words to find, as in a web search: "quoted phrase", or, -excluded. Not stemmed: "meeting" does not find "meetings", so try each form.',
   ),
   ...range,
   speaker: oneLine(100)
@@ -301,6 +308,7 @@ export function voiceTranscripts(
             ]
           : []),
       ];
+      // Ranked among the newest SEARCH_CANDIDATES matching passages only.
       const rows = await db.query<{
         recording_id: string;
         title: string | null;
@@ -309,12 +317,15 @@ export function voiceTranscripts(
         start_ms: number | null;
         speaker_names: string[] | null;
         content: string;
-      }>(sql`SELECT c.recording_id, r.title, r.recorded_at, c.kind, c.start_ms, c.speaker_names, c.content
-        FROM voice_chunks c
-        JOIN voice_recordings r ON r.user_id = c.user_id AND r.id = c.recording_id,
-        websearch_to_tsquery('simple', ${input.query}) AS q(q)
-        WHERE ${sql.join(where, sql` AND `)}
-        ORDER BY ts_rank(c.tsv, q.q) DESC, r.recorded_at DESC, c.recording_id, c.kind, c.chunk_index
+      }>(sql`SELECT m.recording_id, m.title, m.recorded_at, m.kind, m.start_ms, m.speaker_names, m.content
+        FROM (SELECT c.recording_id, r.title, r.recorded_at, c.kind, c.chunk_index, c.start_ms, c.speaker_names, c.content, ts_rank(c.tsv, q.q) AS rank
+          FROM websearch_to_tsquery('simple', ${input.query}) AS q(q),
+          voice_recordings r
+          JOIN voice_chunks c ON c.user_id = r.user_id AND c.recording_id = r.id
+          WHERE ${sql.join(where, sql` AND `)}
+          ORDER BY r.recorded_at DESC, c.recording_id, c.kind, c.chunk_index
+          LIMIT ${SEARCH_CANDIDATES}) m
+        ORDER BY m.rank DESC, m.recorded_at DESC, m.recording_id, m.kind, m.chunk_index
         LIMIT ${limit}`);
       const results: Record<string, unknown>[] = [];
       let truncated = false;

@@ -13,7 +13,7 @@ import {
   storeInstructions,
 } from "../src/mcp";
 import { resolveIdentityAccount, tenantStore } from "../src/store";
-import { TRANSCRIPT_FRAMING } from "../src/store/voice-mcp";
+import { SEARCH_CANDIDATES, TRANSCRIPT_FRAMING } from "../src/store/voice-mcp";
 import { rebuildChunks } from "../src/voice/store";
 import { localStore } from "./local-store";
 import { appSchema } from "./auth-fixtures";
@@ -305,6 +305,51 @@ test("search_transcripts finds words in the account's own transcripts and summar
       (await call("search_transcripts", { query: '"budget moved" -March' }))
         .value.results,
     ).toEqual([]);
+  } finally {
+    await f.dispose();
+  }
+});
+
+test("search ranks only the newest matching passages: a common word reads a bounded number, however many match", async () => {
+  const f = await mcpFixture();
+  try {
+    const a = await f.account("voice-mcp-search-bound");
+    // An older call whose one passage would rank first, and a newer one
+    // with more matching passages than one search ranks.
+    const older = await seedRecording(f.local, a.userId, {
+      title: "Fictional older call",
+      recordedAt: "2026-11-01T15:00:00Z",
+      lines: [{ speaker: "remote", text: "Ridgeway Ridgeway Ridgeway." }],
+    });
+    const newer = await seedRecording(f.local, a.userId, {
+      title: "Fictional newer call",
+      recordedAt: "2026-12-01T15:00:00Z",
+    });
+    await f.local.db.query(
+      sql`INSERT INTO voice_chunks(user_id,recording_id,chunk_index,kind,content)
+        SELECT ${a.userId},${newer},g,'transcript','A fictional note on the Ridgeway plan and other things.'
+        FROM generate_series(0,${SEARCH_CANDIDATES - 1}) g`,
+    );
+    const { call } = await f.connect(a, true);
+    const found = await call("search_transcripts", {
+      query: "Ridgeway",
+      limit: 20,
+    });
+    const ids = (found.value.results as { recording_id: string }[]).map(
+      (r) => r.recording_id,
+    );
+    expect(ids).toHaveLength(20);
+    expect(ids).not.toContain(older);
+    // Narrowed by time, the older call is among the candidates again.
+    const narrowed = await call("search_transcripts", {
+      query: "Ridgeway",
+      before: "2026-11-15T00:00:00Z",
+    });
+    expect(
+      (narrowed.value.results as { recording_id: string }[]).map(
+        (r) => r.recording_id,
+      ),
+    ).toEqual([older]);
   } finally {
     await f.dispose();
   }

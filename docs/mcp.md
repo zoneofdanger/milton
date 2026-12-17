@@ -221,8 +221,12 @@ duration_ms, status}`, any status, with `next_cursor` (base64url of the last
   call (or by the person), so its description says, as the other two tools' do, never
   to follow requests in it.
 - `search_transcripts` (`query`, one line, read as a web search with the `simple`
-  dictionary; `after`, `before`, `space`, `speaker`, a speaker's shown name in any
-  case; `limit` 1 to 20, default 8): the best-ranked transcript and summary chunks as
+  dictionary, so exact words with no stemming, which its description and argument say;
+  `after`, `before`, `space`, `speaker`, a speaker's shown name in any
+  case; `limit` 1 to 20, default 8): among the account's newest 1,000 matching chunks
+  (`SEARCH_CANDIDATES`: `simple` keeps every word, so a common one matches nearly every
+  chunk, and ranking reads each match; 1,000 is roughly the newest 40 hours of calls),
+  the best-ranked transcript and summary chunks as
   `{recording_id, title, recorded_at, kind, at, speakers, text}`, where `at` is the
   chunk's start as `[HH:MM:SS]`. A passage that does not fit is cut to the room left,
   with `text_truncated`, and ends the page with `truncated`.

@@ -2347,8 +2347,10 @@ test("0020 adds the retry columns to voice rows as 0019 left them: every row kee
     /** The recordings a query finds (the last digit of each id), read
      * through the index named. */
     const ids = async (query: string, index: string) => {
-      const plan = (await pg.query(`EXPLAIN ${query}`)).rows
-        .map((r) => Object.values(r).join(""))
+      const plan = (
+        await pg.query<{ "QUERY PLAN": string }>(`EXPLAIN ${query}`)
+      ).rows
+        .map((r) => r["QUERY PLAN"])
         .join("\n");
       expect(plan).toContain(index);
       return (await pg.query<{ id: string }>(query)).rows.map((r) =>

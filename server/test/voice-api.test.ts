@@ -1918,7 +1918,9 @@ test("a removal stands when storage can't be cleared, and the reaper finishes it
     await f.local.db.query(
       sql`UPDATE voice_recordings SET deleted_at=now()-make_interval(secs=>${RECORDING_SETTLE_SECONDS + 1}) WHERE id=${removed.id}`,
     );
-    // Transcribed under 30d retention, finalized 31 days ago; plus a failed 30d recording.
+    // Transcribed under 30d retention, finalized 31 days ago; plus two
+    // failed 30d recordings finalized as long ago, one failed 8 days ago and
+    // one just now (it waited paused): that one keeps its days to Retry.
     const old = await f.upload(token, { mic }, { audio_retention: "30d" });
     await f.call(token, "POST", `/v1/recordings/${old.id}/finalize`);
     await f.runTask(0);
@@ -1932,7 +1934,16 @@ test("a removal stands when storage can't be cleared, and the reaper finishes it
     );
     await f.call(token, "POST", `/v1/recordings/${oldFailed.id}/finalize`);
     await f.local.db.query(
-      sql`UPDATE voice_recordings SET status='failed',finalized_at=now()-interval '31 days' WHERE id=${oldFailed.id}`,
+      sql`UPDATE voice_recordings SET status='failed',finalized_at=now()-interval '31 days',status_changed_at=now()-interval '8 days' WHERE id=${oldFailed.id}`,
+    );
+    const lateFailed = await f.upload(
+      token,
+      { mic },
+      { audio_retention: "30d" },
+    );
+    await f.call(token, "POST", `/v1/recordings/${lateFailed.id}/finalize`);
+    await f.local.db.query(
+      sql`UPDATE voice_recordings SET status='failed',finalized_at=now()-interval '31 days',status_changed_at=now() WHERE id=${lateFailed.id}`,
     );
     // Failed under delete_after_stt: kept 7 days for the person's Retry.
     const failedAt = async (days: number) => {
@@ -2045,6 +2056,11 @@ test("a removal stands when storage can't be cleared, and the reaper finishes it
     expect(f.gcs.under(`audio/${userId}/${old.id}/`)).toEqual([]);
     expect(await column(oldFailed.id, "audio_tracks")).toBeNull();
     expect(f.gcs.under(`audio/${userId}/${oldFailed.id}/`)).toEqual([]);
+    expect(f.gcs.under(`audio/${userId}/${lateFailed.id}/`)).toHaveLength(1);
+    expect(
+      (await f.call(token, "POST", `/v1/recordings/${lateFailed.id}/retry`))
+        .status,
+    ).toBe(200);
     expect(await column(paused.id, "status")).toBe("quota_paused");
     expect(f.gcs.under(`audio/${userId}/${paused.id}/`)).toHaveLength(1);
     expect(await column(failedLong, "audio_tracks")).toBeNull();

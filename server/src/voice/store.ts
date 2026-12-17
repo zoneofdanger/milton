@@ -1823,8 +1823,9 @@ export function voiceWorkerStore(db: StoreDatabase) {
     /** Recordings whose audio is due to go (AUDIO_DUE), each rule its own
      * query so each walks its partial index in order and stops at the
      * limit: delete_after_stt audio a transcribe could not clear (readable)
-     * or of a recording failed FAILED_AUDIO_DAYS ago, 30d audio of a
-     * readable or failed recording 30 days past finalize, then audio paused
+     * or of a recording failed FAILED_AUDIO_DAYS ago, 30d audio 30 days past
+     * finalize (of a failed recording, also FAILED_AUDIO_DAYS past failing),
+     * then audio paused
      * PAUSED_AUDIO_DAYS ago. Each is claimed (claimAudio) before any delete. */
     async audioDue(limit: number) {
       const due = [];
@@ -1889,12 +1890,15 @@ export function voiceWorkerStore(db: StoreDatabase) {
 
 /** The rules under which a live recording's audio goes, each for the
  * recording aliased r. delete_after_stt: once transcribed (readable), or
- * FAILED_AUDIO_DAYS after it failed. 30d: 30 days past finalize, readable or
- * failed. Paused over quota: PAUSED_AUDIO_DAYS after it was paused. */
+ * FAILED_AUDIO_DAYS after it failed. 30d: 30 days past finalize, readable;
+ * failed, also FAILED_AUDIO_DAYS after it failed, so one that waited paused
+ * past its 30 days and failed later still has its days to Retry. Paused over
+ * quota: PAUSED_AUDIO_DAYS after it was paused. */
 const AFTER_STT_DUE = sql`r.audio_retention='delete_after_stt' AND (r.status IN ('transcript_ready','summarizing','ready','summary_failed')
   OR (r.status='failed' AND r.status_changed_at<now()-make_interval(days=>${FAILED_AUDIO_DAYS})))`;
-const THIRTY_DAYS_DUE = sql`r.audio_retention='30d' AND r.status IN ('transcript_ready','summarizing','ready','summary_failed','failed')
-  AND r.finalized_at<now()-interval '30 days'`;
+const THIRTY_DAYS_DUE = sql`r.audio_retention='30d' AND r.finalized_at<now()-interval '30 days'
+  AND (r.status IN ('transcript_ready','summarizing','ready','summary_failed')
+    OR (r.status='failed' AND r.status_changed_at<now()-make_interval(days=>${FAILED_AUDIO_DAYS})))`;
 const PAUSED_DUE = sql`r.status='quota_paused' AND r.status_changed_at<now()-make_interval(days=>${PAUSED_AUDIO_DAYS})`;
 const AUDIO_DUE = sql`((${AFTER_STT_DUE}) OR (${THIRTY_DAYS_DUE}) OR (${PAUSED_DUE}))`;
 /** A live recording, aliased r, whose audio was claimed and not yet
@@ -1904,13 +1908,14 @@ const CLAIMED = sql`r.deleted_at IS NULL AND r.audio_tracks IS NULL AND r.storag
 
 /** A failed or paused recording, aliased r, past the time its audio is
  * kept for a Retry: failed under delete_after_stt FAILED_AUDIO_DAYS ago,
- * failed under 30d 30 days past finalize, or paused PAUSED_AUDIO_DAYS ago.
+ * failed under 30d FAILED_AUDIO_DAYS ago and 30 days past finalize, or
+ * paused PAUSED_AUDIO_DAYS ago.
  * The reaper may be about to claim such audio (claimAudio), so Retry and
  * finalize refuse it (refuseExpired): its clock, not the reaper's timing,
  * decides. */
 const PAST_RETENTION = sql`r.deleted_at IS NULL AND (
   (r.status='failed' AND r.audio_retention='delete_after_stt' AND r.status_changed_at<now()-make_interval(days=>${FAILED_AUDIO_DAYS}))
-  OR (r.status='failed' AND r.audio_retention='30d' AND r.finalized_at<now()-interval '30 days')
+  OR (r.status='failed' AND r.audio_retention='30d' AND r.finalized_at<now()-interval '30 days' AND r.status_changed_at<now()-make_interval(days=>${FAILED_AUDIO_DAYS}))
   OR (r.status='quota_paused' AND r.status_changed_at<now()-make_interval(days=>${PAUSED_AUDIO_DAYS})))`;
 
 /** A stage the reaper takes up, for the recording aliased r: live, in a

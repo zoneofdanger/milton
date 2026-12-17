@@ -180,8 +180,8 @@ statement timeout (its pool sets the same 30 s).
   `quota_paused` one
   has its quota checked again, as a repeated finalize would. Other statuses answer 409
   `not_retryable`; audio no longer stored, or past the time it is kept for a Retry
-  (failed under `delete_after_stt` 7 days ago, failed under `30d` 30 days past
-  finalize, paused 60 days ago; the reaper may be deleting it), 409
+  (failed under `delete_after_stt` 7 days ago, failed under `30d` 7 days ago and 30
+  days past finalize, paused 60 days ago; the reaper may be deleting it), 409
   `audio_gone`. At most 3 retries take a
   recording out of `failed`, queued or paused alike (a fourth is 429 `retry_limit`):
   each may run a whole transcription again, up to 7 tries a stage. Rechecking a paused one counts none.
@@ -434,8 +434,10 @@ once its windows end (detached, not left for the collector).
   - deletes the audio of up to 50 recordings due under their retention, one query per
     rule: `delete_after_stt` ones readable (a transcribe could not clear them) or
     `failed` 7 days ago (`FAILED_AUDIO_DAYS`, the person's window to Retry, which needs
-    the audio; `status_changed_at` is when it failed), readable or `failed` `30d` ones
-    30 days after `finalized_at`, then ones paused over quota 60 days ago
+    the audio; `status_changed_at` is when it failed), readable `30d` ones 30 days after
+    `finalized_at` and `failed` ones once also 7 days past failing (so one that waited
+    paused past its 30 days and then failed still has its days to Retry), then ones
+    paused over quota 60 days ago
     (`status_changed_at`, `PAUSED_AUDIO_DAYS`: past the next monthly period with
     margin). Retry and finalize refuse one past its time (`audio_gone`). Each is first
     claimed in the database, under the account lock and only if still due: its

@@ -1415,7 +1415,7 @@ export function voiceWorkerStore(db: StoreDatabase) {
       recordingContent(db, lease.userId, lease.recordingId),
 
     /** Stores a summary under its lease as the current one, retitles the
-     * recording unless the person titled it, keeps speaker suggestions,
+     * recording unless the person titled it, replaces speaker suggestions,
      * re-indexes chunks and marks it ready. False when the lease no longer
      * holds. */
     async publishSummary(
@@ -1451,6 +1451,11 @@ export function voiceWorkerStore(db: StoreDatabase) {
         await tx.query(sql`INSERT INTO voice_summaries(user_id,recording_id,version,model,markdown,structured_json)
           VALUES(${lease.userId},${lease.recordingId},${Number(next.v)},${model},${summary.markdown},
             ${JSON.stringify({ title: summary.title, tldr: summary.tldr, speaker_suggestions: summary.speakerSuggestions })}::jsonb)`);
+        // The new summary's suggestions replace the old ones: a speaker it
+        // does not name keeps none from an earlier summary.
+        await tx.query(
+          sql`UPDATE voice_speakers SET suggested_name=NULL,suggestion_evidence=NULL WHERE user_id=${lease.userId} AND recording_id=${lease.recordingId} AND (suggested_name IS NOT NULL OR suggestion_evidence IS NOT NULL)`,
+        );
         for (const s of summary.speakerSuggestions)
           await tx.query(
             sql`UPDATE voice_speakers SET suggested_name=${s.name},suggestion_evidence=${s.evidence} WHERE user_id=${lease.userId} AND recording_id=${lease.recordingId} AND id=${s.speakerId}`,

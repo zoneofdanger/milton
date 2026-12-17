@@ -20,8 +20,10 @@ import os
 ///   accepted under that id is never deleted: if finalize was never asked (the Mac was offline
 ///   over a day and the server reaped the stale upload) it uploads again under a new id;
 ///   if finalize was asked it is kept as `deleted_on_server` for the person to review.
-/// - Concurrent `syncNow()` calls share one run, so pages never interleave; an item older
-///   than what was applied for its recording, or with a malformed id, is skipped; one item
+/// - One run at a time: a `syncNow()` made while one runs makes it pass once more and shares
+///   its result, so pages never interleave and the caller's change is fetched; an item older
+///   than what was applied for its recording (or than its deletion), or with a malformed id,
+///   is skipped; one item
 ///   that keeps failing is retried a few times and then parked, so it never wedges the rest.
 ///   A parked item stays in the journal: the person's Sync Now (`retryParked`) fetches it
 ///   again and applies it once whatever blocked it is fixed.
@@ -44,6 +46,21 @@ public actor TranscriptSyncEngine {
         public var displacedEdits: [String] = []
         public var pages = 0
         public init() {}
+
+        /// Two passes of one run as one report.
+        mutating func add(_ o: Report) {
+            written += o.written
+            unchanged += o.unchanged
+            conflicts += o.conflicts
+            trashed += o.trashed
+            keptLocalEdits += o.keptLocalEdits
+            reuploads += o.reuploads
+            heldDeletedOnServer += o.heldDeletedOnServer
+            skipped += o.skipped
+            failed = o.failed // what is still failing after the last pass
+            displacedEdits += o.displacedEdits
+            pages += o.pages
+        }
     }
 
     private let journal: RecoveryJournal
@@ -55,7 +72,16 @@ public actor TranscriptSyncEngine {
     public nonisolated var unownedExecutor: UnownedSerialExecutor { queue.asUnownedSerialExecutor() }
     private let timeZone: TimeZone
     private let now: @Sendable () -> Date
+    /// The one run in flight. A run is never started while another runs: a call made
+    /// meanwhile asks it to pass once more (`askedAgain`) and waits for it.
     private var running: Task<Report, Error>?
+    /// Which run `running` is, so only that run clears it.
+    private var runNumber = 0
+    /// A call arrived while the run was in flight: it passes once more before finishing, so
+    /// the caller's change (a rename, a delete) is fetched even if the run was past its last
+    /// page. `askedRetryParked`: one of those calls was the person's Sync Now.
+    private var askedAgain = false
+    private var askedRetryParked = false
     private let invalidated = OSAllocatedUnfairLock(initialState: false)
     /// How files are renamed into and out of place (`FileMoves.system` in the app).
     private let moves: FileMoves
@@ -108,34 +134,66 @@ public actor TranscriptSyncEngine {
         invalidated.withLock { $0 }
     }
 
-    /// Cancels an in-flight sync pass (used on account switch or folder change).
-    public func cancel() {
-        running?.cancel()
+    /// Cancels an in-flight sync run (used on account switch or folder change, after
+    /// `invalidate`, so the cancelled run writes nothing more) and returns once it has
+    /// stopped. An invalidated run stops between items, so one may still be finishing a file
+    /// when this is called; the engine replacing this one, which may write the same folder
+    /// (and settles files left beside its transcripts), starts only after this returns.
+    public func cancel() async {
+        let run = running
+        run?.cancel()
         running = nil
+        askedAgain = false
+        askedRetryParked = false
+        _ = try? await run?.value
     }
 
     /// Pages through every change since the saved cursor. The saved cursor advances only past
-    /// items fully applied (or parked); applying an item twice changes nothing. A call made
-    /// while a sync runs joins it. `retryParked` (the person's Sync Now) first fetches the
-    /// parked items again from just before the oldest, without moving the saved cursor back,
-    /// so a transcript that failed for good earlier is written once the problem is fixed.
+    /// items fully applied (or parked); applying an item twice changes nothing. Exactly one
+    /// run at a time: a call made while a run is in flight never starts another, it asks that
+    /// run to pass once more (from the cursor it has reached) and waits for it, so what the
+    /// caller just changed on Milton is fetched whatever page the run was on. `retryParked`
+    /// (the person's Sync Now) first fetches the parked items again from just before the
+    /// oldest, without moving the saved cursor back, so a transcript that failed for good
+    /// earlier is written once the problem is fixed; asked of a run in flight, its extra pass
+    /// does that.
     @discardableResult
     public func syncNow(pageSize: Int = 50, retryParked: Bool = false) async throws -> Report {
-        if let running, !running.isCancelled {
-            if retryParked {
-                _ = try? await running.value // then a run of its own that retries
-            } else {
-                do { return try await running.value } catch is CancellationError where isInvalidated || running.isCancelled { return Report() }
-            }
+        if let running {
+            askedAgain = true
+            if retryParked { askedRetryParked = true }
+            do { return try await running.value } catch is CancellationError where isInvalidated || running.isCancelled { return Report() }
         }
-        let task = Task { try await self.run(pageSize: pageSize, retryParked: retryParked) }
+        runNumber += 1
+        let number = runNumber
+        let task = Task { try await self.passes(number, pageSize: pageSize, retryParked: retryParked) }
         running = task
-        defer { if running == task { running = nil } }
         do {
             return try await task.value
         } catch is CancellationError where isInvalidated || task.isCancelled {
             return Report()
         }
+    }
+
+    /// One run: a pass, then one more for as long as a call asked for it meanwhile. It stops
+    /// being the run in flight in the same step as it last finds no call waiting, with no
+    /// suspension between, so no call can join it after its last pass.
+    private func passes(_ number: Int, pageSize: Int, retryParked: Bool) async throws -> Report {
+        defer {
+            if runNumber == number {
+                running = nil
+                askedAgain = false
+                askedRetryParked = false
+            }
+        }
+        var report = try await run(pageSize: pageSize, retryParked: retryParked)
+        while askedAgain, !isInvalidated, !Task.isCancelled {
+            let parked = askedRetryParked
+            askedAgain = false
+            askedRetryParked = false
+            report.add(try await run(pageSize: pageSize, retryParked: parked))
+        }
+        return report
     }
 
     static let systemicErrnos: Set<Int32> = [EACCES, EPERM, EROFS, ENOSPC, EDQUOT, EIO, ENXIO, ENODEV]
@@ -293,8 +351,14 @@ public actor TranscriptSyncEngine {
                        scope: RecoveryJournal.SyncScope) throws -> RecoveryJournal.ManifestRow? {
         // The id names a file path and a journal row: only a lowercase UUID is accepted.
         guard VoiceAPIClient.isRecordingID(item.id) else { report.skipped.append(item.id); return nil }
-        // Never go back: an item no newer than what was applied for this recording is stale.
+        // Never go back: an item no newer than what was applied for this recording is stale,
+        // and so is one older than a deletion of it the library holds (a tombstone leaves no
+        // manifest when sync never wrote its file, and a deleted recording never comes back).
         if let m = try journal.manifest(item.id, in: scope), item.syncSeq <= m.syncSeq { report.unchanged += 1; return nil }
+        if let lib = try journal.libraryRow(item.id, account: scope.account), lib.deleted, item.syncSeq < lib.syncSeq {
+            report.unchanged += 1
+            return nil
+        }
         guard !isInvalidated, !Task.isCancelled else { throw VoiceError.accountChanged }
         if item.deleted { return try tombstone(item, into: &report, scope: scope) }
         guard let markdown = item.markdown else { return nil }

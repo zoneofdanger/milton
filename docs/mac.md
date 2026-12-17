@@ -534,10 +534,14 @@ signed for distribution yet; the voice API it calls has been live since 2026-12-
 
 ## Transcript sync
 
-- `GET /v1/sync` is paged from a saved cursor, which moves only past items applied. Calls
-  made while a sync runs join it, so pages never interleave. Before fetching, the engine
-  verifies the transcripts folder is writable. An item whose id is not a lowercase UUID is
-  skipped, and one no newer than what was applied for its recording is stale and ignored.
+- `GET /v1/sync` is paged from a saved cursor, which moves only past items applied. One
+  run at a time, so pages never interleave: a call made while a run is in flight asks it
+  to pass once more from the cursor it has reached and shares its result, so what the
+  caller just changed on Milton (a rename, a delete) is fetched whatever page the run was
+  on. Before fetching, the engine verifies the transcripts folder is writable. An item
+  whose id is not a lowercase UUID is skipped, and one no newer than what was applied for
+  its recording, or older than a deletion of it the library holds, is stale and ignored,
+  so an older item never brings a deleted recording's transcript back.
   A per-item error holds the cursor just before it while the rest of the page still applies;
   after five failed tries it is parked: the cursor moves past it, but it stays listed in
   the journal and the app says how many could not be saved. Sync Now in Settings fetches
@@ -558,7 +562,8 @@ signed for distribution yet; the voice API it calls has been live since 2026-12-
 - The cursor, manifest and failed items belong to one account and transcripts folder, and
   the cached library to one account; switching never clears another's. Choosing another
   folder or switching accounts invalidates and cancels any running sync, so a stale page
-  never writes into the new pair. A folder or account never synced starts from the
+  never writes into the new pair, and the new pair's sync starts only once the old run
+  has stopped (it may be finishing one file), so two never write one folder at once. A folder or account never synced starts from the
   beginning; switching back carries on where that pair left off, so a recording deleted
   on Milton meanwhile still has its unmodified file moved to `.trash`.
 - Each recording has one file, `YYYY/MM/YYYY-MM-DD-HHmm-<first 8 of its id>.md` in the

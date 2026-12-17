@@ -18,6 +18,8 @@ final class AppModel {
     let api: VoiceAPIClient
     private var uploads: UploadManager? { store?.uploads }
     private(set) var sync: TranscriptSyncEngine?
+    /// The replaced sync engines' stops, chained (`rebuildSync`).
+    private var stopping: Task<Void, Never>?
     /// Bumped on every change of folder or account, so a sync engine made for an older one is dropped.
     @ObservationIgnored private var syncGeneration = 0
     /// Sign-in and Milton's account check, as `AccountSession` runs them (with the journal
@@ -258,11 +260,17 @@ final class AppModel {
         if let previous = sync {
             previous.invalidate()
             sync = nil
-            Task { await previous.cancel() }
+            let prior = stopping
+            stopping = Task { await prior?.value; await previous.cancel() }
         }
         guard let store else { return }
         syncGeneration += 1
         let generation = syncGeneration
+        // The engines replaced stop first: an invalidated run may still be finishing one file,
+        // and the new engine may write the same folder and settles files left beside its
+        // transcripts, so two engines never write one folder at once.
+        await stopping?.value
+        guard generation == syncGeneration else { return }
         do {
             let engine = try await store.syncEngine(root: transcriptsFolder)
             if generation == syncGeneration {

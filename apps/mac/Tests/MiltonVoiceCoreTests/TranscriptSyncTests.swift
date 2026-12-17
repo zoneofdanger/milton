@@ -221,8 +221,9 @@ final class TranscriptSyncTests: TempDirTestCase {
         XCTAssertEqual(t.requests.map { $0.url!.query! }, ["after_seq=0&limit=2", "after_seq=2&limit=2", "after_seq=2&limit=2"])
     }
 
-    /// Two syncs at once share one run (no interleaved pages); a new transcripts folder
-    /// starts the cursor over so every transcript is written into it.
+    /// Two syncs at once share one run (no interleaved pages): the second makes it pass once
+    /// more rather than start its own. A new transcripts folder starts the cursor over so
+    /// every transcript is written into it.
     func testConcurrentSyncsShareOneRunAndANewFolderStartsOver() async throws {
         let j = try RecoveryJournal(directory: tmp.appendingPathComponent("j"))
         let page: [String: Any] = ["next_seq": 2, "has_more": false, "items": [
@@ -235,14 +236,15 @@ final class TranscriptSyncTests: TempDirTestCase {
                 return try await inner.send(r)
             }
         }
-        let t = ScriptedTransport([(200, [:], json(page)), (200, [:], json(page))])
+        let t = ScriptedTransport([(200, [:], json(page)), (200, [:], json(page)), (200, [:], json(page))])
         let api = VoiceAPIClient(baseURL: URL(string: "https://voice.test")!, transport: Slow(inner: t), auth: StaticAuth())
         let e = try engine(j, api: api)
         async let a = e.syncNow()
         async let b = e.syncNow()
         let (ra, rb) = try await (a, b)
         XCTAssertEqual(ra, rb)
-        XCTAssertEqual(t.requests.count, 1, "one run, one page")
+        XCTAssertEqual(t.requests.map { $0.url!.query! }, ["after_seq=0&limit=50", "after_seq=2&limit=50"],
+                       "one run, passing once more for the second call, from where it reached")
         XCTAssertEqual(try j.lastSyncSeq(), 2)
 
         let elsewhere = tmp.appendingPathComponent("Elsewhere")
@@ -251,6 +253,60 @@ final class TranscriptSyncTests: TempDirTestCase {
         XCTAssertEqual(r.written, 1)
         XCTAssertEqual(t.requests.last?.url?.query, "after_seq=0&limit=50")
         XCTAssertTrue(FileManager.default.fileExists(atPath: elsewhere.appendingPathComponent("2026/12/2026-12-15-1205-abcdef12.md").path))
+    }
+
+    /// A sync asked for while a run is past its last fetch (here: a rename just made on Milton)
+    /// is never answered with that run's result: the run passes once more and the change is
+    /// applied before either call returns. No second run starts beside the first. And an item
+    /// older than the deletion of its recording never brings its transcript back, though sync
+    /// never wrote that transcript's file (so no manifest marks it deleted).
+    func testACallJoiningARunGetsItsChangeAndAnOlderItemNeverUndoesADeletion() async throws {
+        let j = try RecoveryJournal(directory: tmp.appendingPathComponent("j"))
+        actor Gate {
+            var waiting: CheckedContinuation<Void, Never>?, isOpen = false
+            func wait() async { if !isOpen { await withCheckedContinuation { waiting = $0 } } }
+            func open() { isOpen = true; waiting?.resume(); waiting = nil }
+        }
+        /// The first page is answered (empty) as soon as it is asked for, then held until the
+        /// test opens `release`: the run is past its fetch while the second call arrives.
+        final class HeldFirstPage: HTTPTransport, @unchecked Sendable {
+            let feed: SyncFeed, fetched = Gate(), release = Gate()
+            let lock = NSLock()
+            var count = 0
+            init(_ feed: SyncFeed) { self.feed = feed }
+            func send(_ request: URLRequest) async throws -> (Data, HTTPURLResponse) {
+                let answer = try await feed.send(request)
+                if lock.withLock({ count += 1; return count }) == 1 {
+                    await fetched.open()
+                    await release.wait()
+                }
+                return answer
+            }
+        }
+        let feed = SyncFeed()
+        let held = HeldFirstPage(feed)
+        let e = try engine(j, api: VoiceAPIClient(baseURL: URL(string: "https://voice.test")!, transport: held, auth: StaticAuth()))
+        let first = Task { try await e.syncNow() }
+        await held.fetched.wait()
+        feed.serve(item(3, "renamed\n")) // changed on Milton after the run fetched its page
+        let second = Task { try await e.syncNow() }
+        try await Task.sleep(nanoseconds: 50_000_000) // the second call has joined the run
+        await held.release.open()
+        let (r1, r2) = try await (first.value, second.value)
+        XCTAssertEqual(r2.written, 1, "the joining call's change is applied before it returns")
+        XCTAssertEqual(r1, r2, "one run")
+        XCTAssertEqual(held.lock.withLock { held.count }, 2, "one more pass, never a second run beside it")
+        XCTAssertEqual(try read(file), "renamed\n")
+
+        let other = "0badf00d-0000-4000-8000-000000000000"
+        feed.serve(SyncItem(id: other, syncSeq: 10, deleted: true)) // sync never wrote its file
+        _ = try await e.syncNow()
+        XCTAssertNil(try j.manifest(other))
+        feed.serve(SyncItem(id: other, syncSeq: 9, deleted: false, status: "ready", recordedAt: recordedAt, markdown: "old\n"))
+        let late = try await e.syncNow()
+        XCTAssertEqual(late.written, 0)
+        XCTAssertEqual(late.unchanged, 1, "older than its deletion: stale")
+        XCTAssertFalse(FileManager.default.fileExists(atPath: root.appendingPathComponent("2026/12/2026-12-15-1205-0badf00d.md").path))
     }
 
     /// Each account keeps its own cursor and manifest per folder: a recording deleted on Milton

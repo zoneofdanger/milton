@@ -124,7 +124,11 @@ statement timeout (its pool sets the same 30 s).
   optional CRC32C), each at most about 484 MB (1.05 times 4 hours of 16 kHz 16-bit
   PCM). `dual_track` sends `mic` and `system`, `mic_only` sends `mic`. It answers 201
   with one Cloud Storage resumable upload URL per track (made outside any transaction)
-  and the seconds left. A retry with the same id and the same capture mode and tracks
+  and the seconds left. The URL declares the track's size, but nothing relies on Cloud
+  Storage holding it to that size: whoever holds the URL (the person's Mac app, or
+  anyone it leaked to) may upload more under `staging/`. Such
+  an upload is never kept: finalize refuses a size other than the declared one, and
+  the bucket's one-day rule deletes it, so the exposure is a day of storage cost. A retry with the same id and the same capture mode and tracks
   gets the same URLs; one declaring anything else is 409 `recording_exists`. When two
   retries race, the first to record its sessions wins and the other's are ended, as are
   sessions made for a recording gone or moved on meanwhile. It refuses an account with

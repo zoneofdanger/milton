@@ -109,8 +109,11 @@ export interface CallOptions {
 export interface GcsClient {
   /** gs://bucket/object, for a provider that reads the bucket itself. */
   uri(object: string): string;
-  /** A resumable upload session for exactly `size` bytes; the returned URI is
-   * the upload's only credential. */
+  /** A resumable upload session that declares `size` bytes; the returned URI
+   * is the upload's only credential. Nothing here relies on Cloud Storage
+   * holding the session to that size (x-upload-content-length): a holder of
+   * the URI may upload more, which finalize refuses (its declared size) and
+   * the bucket's one-day rule on staging/ deletes (docs/voice.md). */
   createUploadSession(
     object: string,
     options: { size: number; crc32c?: string },

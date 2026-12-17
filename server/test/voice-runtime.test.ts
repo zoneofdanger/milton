@@ -92,6 +92,7 @@ const service = (
   service: {
     status: {
       url,
+      latestCreatedRevisionName: "fictional-00002",
       latestReadyRevisionName: "fictional-00002",
       traffic: [
         { revisionName: "fictional-00002", percent: 100, latestRevision: true },
@@ -208,6 +209,7 @@ test("the drift check names each setting production does not hold, and never a v
   ];
   // Deployed with --no-traffic and the move forgotten: the revision before
   // still serves everything.
+  workerLive.status.latestCreatedRevisionName = "fictional-00003";
   workerLive.status.latestReadyRevisionName = "fictional-00003";
   const lines = drift(settings, changed);
   expect(lines).toEqual([
@@ -230,6 +232,15 @@ test("the drift check names each setting production does not hold, and never a v
   expect(drift(settings, elsewhere)).toEqual([
     'scheduler milton-voice-reap: target is "another host", the file says "milton-voice-worker"',
     "scheduler milton-voice-reap: OIDC audience is not milton-voice-worker's URL",
+  ]);
+  // A new revision that failed to start: the one before stays ready and
+  // serves everything, while the settings read are the failed one's.
+  const failed = live();
+  (
+    failed.services["milton-voice"]!.service as any
+  ).status.latestCreatedRevisionName = "fictional-00003";
+  expect(drift(settings, failed)).toEqual([
+    "milton-voice: the latest revision is not ready",
   ]);
   expect(lines.join("\n")).not.toContain("secret");
   // The invoker check disabled on the worker opens it to anyone, though its

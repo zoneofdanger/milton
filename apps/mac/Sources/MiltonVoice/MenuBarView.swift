@@ -80,9 +80,7 @@ struct MenuBarView: View {
                     : "\(model.otherAccount.count) recording(s) from another account wait on this Mac.")
                     .font(.caption).foregroundStyle(Theme.muted)
             }
-            if let e = model.lastError {
-                Text(e).font(.caption).foregroundStyle(Theme.stampRed).lineLimit(3)
-            }
+            ForEach(model.notices, id: \.self) { Text($0).font(.caption).foregroundStyle(Theme.stampRed).lineLimit(3) }
 
             Divider()
             Text("Recent").font(.caption).foregroundStyle(Theme.muted)

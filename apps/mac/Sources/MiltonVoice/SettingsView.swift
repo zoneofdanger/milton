@@ -66,13 +66,12 @@ struct SettingsView: View {
             } else if model.accountKey != nil, let failed = notes[.recordings] {
                 Section("Recordings") { ActionNote(result: failed) }
             }
-            if let e = model.lastError {
-                Text(e).font(.caption).foregroundStyle(Theme.stampRed)
-            }
+            ForEach(model.notices, id: \.self) { Text($0).font(.caption).foregroundStyle(Theme.stampRed) }
         }
         .formStyle(.grouped)
         .frame(width: 520)
         .task(id: model.accountKey) {
+            notes[.transcripts] = nil // about the previous account's sync
             let result = await model.loadSettings()
             notes[.recordings] = result.failed ? result : nil
         }

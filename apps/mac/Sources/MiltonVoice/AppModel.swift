@@ -77,7 +77,7 @@ final class AppModel {
     var statusLine: String {
         if savingForQuit { return "Saving the recording…" }
         guard let snapshot else { return unavailable == nil ? "Opening…" : "Recordings unavailable" }
-        if uploadPasses > 0 { return "Uploading…" }
+        if uploadPasses > 0, !snapshot.waiting.isEmpty { return "Uploading…" }
         if let uploadFailure { return "Not uploading: \(uploadFailure)" }
         return snapshot.uploadStatus(signedIn: signedIn != nil)
     }
@@ -88,7 +88,16 @@ final class AppModel {
     /// Why the last upload pass could not even list what to upload.
     private var uploadFailure: String?
     private var savingForQuit = false
+    /// The last thing that went wrong with a recording itself (it could not start, stop or
+    /// be saved): true of that recording whatever happens after, so it stays until the next
+    /// recording starts.
     var lastError: String?
+    /// Background work that went wrong, by where it came from. Each pass sets its own entry,
+    /// and clears it the next time it succeeds, so nothing shown is out of date.
+    enum Problem: CaseIterable { case recordings, recovery, discards, signIn, account, folder, sync }
+    private(set) var problems: [Problem: String] = [:]
+    /// What the menu and Settings list under the status, most lasting first.
+    var notices: [String] { ([lastError] + Problem.allCases.map { problems[$0] }).compactMap { $0 } }
     /// The five newest recordings for the menu; the library window pages through the journal.
     var recent: [RecoveryJournal.LibraryRow] = []
     /// Bumped whenever the local state is re-read, so an open library window reloads its page.
@@ -168,9 +177,12 @@ final class AppModel {
         let generation = syncGeneration
         do {
             let engine = try await store.syncEngine(root: transcriptsFolder)
-            if generation == syncGeneration { sync = engine } else { engine.invalidate() }
+            if generation == syncGeneration {
+                sync = engine
+                problems[.folder] = nil
+            } else { engine.invalidate() }
         } catch {
-            lastError = "Could not switch transcript sync to this folder: \(Self.describe(error))"
+            problems[.folder] = "Could not switch transcript sync to this folder: \(Self.describe(error))"
         }
     }
 
@@ -186,7 +198,7 @@ final class AppModel {
         }
         if let id = await account.state().accountKey, let store {
             do { try await store.activateAccount(id) } catch {
-                lastError = "Could not switch to this account: \(Self.describe(error))"
+                problems[.account] = "Could not switch to this account: \(Self.describe(error))"
             }
         }
         await rebuildSync()
@@ -220,8 +232,9 @@ final class AppModel {
             unowned = s.unowned
             askToAddUnowned = s.askToAddUnowned
             parkedTranscripts = s.parkedTranscripts
+            problems[.recordings] = nil
         } catch {
-            lastError = "Could not read the recordings on this Mac: \(Self.describe(error)). What is listed may be out of date."
+            problems[.recordings] = "Could not read the recordings on this Mac: \(Self.describe(error)). What is listed may be out of date."
         }
         libraryRevision &+= 1
     }
@@ -232,7 +245,7 @@ final class AppModel {
         let wasSignedIn = signedIn != nil
         await showAuthState()
         if signedIn == nil {
-            if wasSignedIn, let why = await auth.signedOutReason { lastError = why }
+            if wasSignedIn, let why = await auth.signedOutReason { problems[.signIn] = why }
             settings = nil
         }
     }
@@ -242,8 +255,11 @@ final class AppModel {
     private func showAuthState() async {
         let state = await account.state()
         signedIn = state.signedIn ? "Signed in with Milton" : nil
+        if signedIn != nil { problems[.signIn] = nil } // why the last sign-in ended
         if state.accountKey != accountKey {
             accountKey = state.accountKey
+            problems[.sync] = nil // the previous account's sync
+            lastError = nil // its advice was about the previous account's recordings; each row keeps its own status
             // Another account's (or no account's) settings and quota are never shown.
             if settings?.accountId != accountKey { settings = nil }
             if accountKey != nil { await rebuildSync() } // that account's own sync state
@@ -268,7 +284,7 @@ final class AppModel {
                 // Any pass in flight finishes first, then one more: nothing a crash left open
                 // is mixed up with this recording, and no pass sees it.
                 guard await recoverLeftOpen() else {
-                    lastError = "Recording did not start: \(lastError ?? "recordings left open could not be checked")"
+                    lastError = "Recording did not start: \(problems[.recovery] ?? "recordings left open could not be checked")"
                     return
                 }
                 guard !isQuitting else { return } // the app is ending: nothing new starts
@@ -442,12 +458,12 @@ final class AppModel {
             // Discards whose files would not go: try again, and say so while any remain.
             do {
                 let stuck = try await uploads.finishPendingDiscards()
-                if let why = stuck.values.first {
-                    lastError = "\(stuck.count) discarded recording(s) could not be deleted from this Mac (\(why)). "
+                problems[.discards] = stuck.values.first.map {
+                    "\(stuck.count) discarded recording(s) could not be deleted from this Mac (\($0)). "
                         + "Milton Voice keeps trying; Reveal Audio shows the files."
                 }
             } catch {
-                lastError = "Could not check for discarded recordings still on this Mac: \(Self.describe(error))"
+                problems[.discards] = "Could not check for discarded recordings still on this Mac: \(Self.describe(error))"
             }
         }
         await refreshLocal()
@@ -460,8 +476,7 @@ final class AppModel {
             try await uploads.processPending(accountKey: accountKey)
             uploadFailure = nil
         } catch {
-            uploadFailure = Self.describe(error)
-            lastError = "Could not read which recordings to upload: \(Self.describe(error))"
+            uploadFailure = Self.describe(error) // shown as the upload status
         }
         uploadPasses -= 1
         await refreshAuthState()
@@ -479,23 +494,26 @@ final class AppModel {
         guard let store else { return false }
         do {
             for id in try await store.recoverLeftOpen(failedCaptures: Set(failedCaptures.keys)) { failedCaptures[id] = nil }
+            problems[.recovery] = nil
             return true
         } catch {
-            lastError = "Could not check recordings left open on this Mac: \(Self.describe(error))"
+            problems[.recovery] = "Could not check recordings left open on this Mac: \(Self.describe(error))"
             return false
         }
     }
 
     /// Transcript sync in the background: what it came to is shown in the menu and Settings.
     func syncNow() async {
-        if let message = await runSync(retryParked: false).message { lastError = message }
+        problems[.sync] = await runSync(retryParked: false).message
     }
 
     /// The person's Sync Now: transcripts that failed for good are tried again too, and what
     /// it came to is shown beside the button.
     func syncNowPressed() async -> ActionResult {
         guard signedIn != nil, accountKey != nil else { return .failed("Sign in, and let Milton confirm the account, to sync.") }
-        return await runSync(retryParked: true)
+        let result = await runSync(retryParked: true)
+        problems[.sync] = result.failed ? result.message : nil
+        return result
     }
 
     private func runSync(retryParked: Bool) async -> ActionResult {
@@ -688,7 +706,7 @@ final class AppModel {
             problem = "Could not switch to this account: \(Self.describe(error))"
         }
         await refreshAuthState()
-        if let problem { lastError = problem }
+        problems[.account] = problem
         return problem
     }
 
@@ -740,7 +758,7 @@ final class AppModel {
     func libraryPage(titleContains: String, statuses: [String]?, limit: Int) async -> (rows: [RecoveryJournal.LibraryRow], total: Int) {
         guard let store else { return ([], 0) }
         do { return try await store.libraryPage(titleContains: titleContains, statuses: statuses, limit: limit) } catch {
-            lastError = "Could not read the library: \(Self.describe(error))"
+            problems[.recordings] = "Could not read the library: \(Self.describe(error))"
             return ([], 0)
         }
     }

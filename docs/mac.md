@@ -37,7 +37,7 @@ signed for distribution yet; the voice API it calls has been live since 2026-12-
 - A menu bar item (`LSUIElement`, no Dock icon) opens a dropdown: Start or Stop (Start
   shows Starting… and takes no second click until capture runs or fails to start, and
   crash recovery waits for it too; a failed start leaves no files), Dual track or Mic only, a permission banner with Open System Settings, upload status
-  (Uploading… while a pass runs; otherwise it counts every recording on this Mac not yet
+  (Uploading… while a pass runs and something waits to upload; otherwise it counts every recording on this Mac not yet
   safely on Milton, due now or backing off after a failure: how many wait to upload, are
   held, were made while signed out or are another account's, and All recordings uploaded
   only when none is left; signed out or waiting for Milton to confirm the account, it says
@@ -118,8 +118,13 @@ signed for distribution yet; the voice API it calls has been live since 2026-12-
   rename; the menu's add-recordings question and Open `~/Transcripts`; Settings' sign-in,
   sign-out, Open, Sync Now and each setting) says what came of it beside the control used:
   nothing when it simply worked, a note, or in stamp red why it did not happen. A view's
-  buttons are off while one of its actions runs. Background passes report in the menu's and
-  Settings' shared error line.
+  buttons are off while one of its actions runs.
+- Under the status, the menu and Settings list what is still wrong: the last problem with a
+  recording itself (it could not start, stop or be saved; kept until the next recording
+  starts or the account changes), and each background problem by where it came from
+  (reading the recordings, checking ones left open, deleting discarded files, why Milton
+  ended the sign-in, confirming the account, the transcripts folder, transcript sync).
+  Each pass clears its own the next time it succeeds, so nothing listed is out of date.
 - Colors come from the Carbon Copy theme (`packages/theme/base.css`), light and dark;
   timers and metadata are monospaced.
 

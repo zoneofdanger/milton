@@ -1579,9 +1579,10 @@ export function voiceWorkerStore(db: StoreDatabase) {
     },
 
     /** The purge's first step: marks the account deleting, so no stage
-     * publishes and no request writes from here on, and returns the upload
-     * sessions still open and how long (ms) until no write that passed its
-     * check before the marking can still land. That time is recorded once,
+     * publishes and no request writes from here on, records when no write
+     * that passed its check before the marking can still land (settleMs
+     * reads it), and returns the upload sessions still open. That time is
+     * recorded once,
      * at the first marking (writes_settle_at): ACCOUNT_SETTLE_SECONDS from
      * then if anything could have been in flight (a lease recorded, an
      * upload not yet finalized, or a recording changed within that time),
@@ -1596,25 +1597,22 @@ export function voiceWorkerStore(db: StoreDatabase) {
         const user = await tx.query(
           sql`SELECT 1 FROM users WHERE id=${userId} FOR NO KEY UPDATE`,
         );
-        if (!user.length) return { sessions: [] as string[], settleMs: 0 };
+        if (!user.length) return { sessions: [] as string[] };
         await tx.query(
           sql`INSERT INTO voice_accounts(user_id,deleting) VALUES(${userId},true) ON CONFLICT DO NOTHING`,
         );
         await tx.query(
           sql`SELECT 1 FROM voice_accounts WHERE user_id=${userId} FOR UPDATE`,
         );
-        const settle = (
-          await tx.query<{ ms: number }>(
-            sql`UPDATE voice_accounts SET deleting=true,updated_at=now(),
+        await tx.query(
+          sql`UPDATE voice_accounts SET deleting=true,updated_at=now(),
               writes_settle_at=coalesce(writes_settle_at,now()+CASE WHEN EXISTS(
                 SELECT 1 FROM voice_recordings WHERE user_id=${userId} AND (lease_id IS NOT NULL
                   OR (status='uploading' AND deleted_at IS NULL)
                   OR updated_at>now()-make_interval(secs=>${ACCOUNT_SETTLE_SECONDS})))
                 THEN make_interval(secs=>${ACCOUNT_SETTLE_SECONDS}) ELSE interval '0' END)
-              WHERE user_id=${userId}
-              RETURNING greatest(0,ceil(extract(epoch FROM writes_settle_at-now())*1000))::int AS ms`,
-          )
-        )[0];
+              WHERE user_id=${userId}`,
+        );
         const rows = await tx.query<{
           upload_sessions: UploadSession[] | null;
         }>(
@@ -1625,7 +1623,6 @@ export function voiceWorkerStore(db: StoreDatabase) {
         );
         return {
           sessions: rows.flatMap((r) => sessionUris(r.upload_sessions)),
-          settleMs: Number(settle?.ms ?? 0),
         };
       });
     },

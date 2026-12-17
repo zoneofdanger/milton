@@ -35,6 +35,7 @@ import {
   type TimeRange,
 } from "@milton/voice/types";
 import { sttRawObject, sttResultObject, type GcsClient } from "./gcs";
+import { GoogleError } from "./google";
 import { inPool } from "./pool";
 import { logUnexpected } from "../error-log";
 import {
@@ -97,27 +98,41 @@ const keptWindow = z.union([
 ]);
 type KeptWindow = z.infer<typeof keptWindow>;
 
-/** A window's kept transcript, or undefined when there is none or it cannot
- * be read (gone to the bucket's one-day rule meanwhile, or damaged): then the
- * window is transcribed again, paid again, so a failed read is logged (its
- * class and code only; never its text). */
+/** A window's kept transcript, or undefined when there is none: not found
+ * (never kept, or gone to the bucket's one-day rule meanwhile), or found
+ * damaged, which a retry would find again (logged by class only; never its
+ * text). Then the window is transcribed again, paid again. Any other
+ * failure to read it (an outage, a deadline) is thrown and ends the try as
+ * such, so a passing storage error never pays for a window twice. */
 async function readKept(
   gcs: GcsClient,
   object: string,
   signal: AbortSignal | undefined,
 ) {
+  let bytes;
   try {
     if (!(await gcs.head(object, { signal }))) return undefined;
-    const bytes = await gcs.read(object, { signal });
-    const parsed = keptWindow.safeParse(
-      JSON.parse(new TextDecoder().decode(bytes)),
-    );
-    return parsed.success ? parsed.data : undefined;
+    bytes = await gcs.read(object, { signal });
+  } catch (error) {
+    if (error instanceof GoogleError && error.status === 404) return undefined;
+    throw error;
+  }
+  let parsed;
+  try {
+    parsed = keptWindow.safeParse(JSON.parse(new TextDecoder().decode(bytes)));
   } catch (error) {
     logUnexpected("voice_read_window", error);
     return undefined;
   }
+  if (!parsed.success) logUnexpected("voice_read_window", parsed.error);
+  return parsed.success ? parsed.data : undefined;
 }
+
+/** How long a window's own copy may take to delete when the window ends: one
+ * metadata call, which otherwise holds the window's place in the pool for
+ * up to a storage call's 60 s (GCS_CALL_TIMEOUT_MS). A copy left behind goes
+ * with stt-raw/ at publish, the bucket's one-day rule or the orphan sweep. */
+const WINDOW_COPY_DELETE_MS = 10_000;
 
 /** What a window sends and how its reply's times map back. A window
  * without a skip is one range of the track, sent with its offset, so the
@@ -282,6 +297,11 @@ export async function transcribeRecording(
     if (deps.verifyActive && !(await deps.verifyActive()))
       throw new LeaseLostError();
   };
+  /** A call stopped by the stage's own deadline: its time running out. */
+  const stopped = (error: unknown) =>
+    deps.signal?.aborted === true &&
+    error instanceof Error &&
+    (error.name === "TimeoutError" || error.name === "AbortError");
   // Each track is read, checked and decoded in turn, the system track first
   // (its bleed tags come from its samples), and then every window of both
   // tracks goes through one pool. Memory, against the worker's 4 GiB: a
@@ -332,9 +352,14 @@ export async function transcribeRecording(
     await ensureActive();
     // The bytes finalize verified, or nothing: checked before decoding. The
     // file is let go once decoded, before the next track is read.
-    let flac: Uint8Array | undefined = await deps.gcs.read(track.object, {
-      signal: deps.signal,
-    });
+    let flac: Uint8Array | undefined;
+    try {
+      flac = await deps.gcs.read(track.object, { signal: deps.signal });
+    } catch (error) {
+      // The stage's time running out while a track is read: not a failure.
+      if (stopped(error)) throw new DeadlineError();
+      throw error;
+    }
     if (flac.byteLength !== track.bytes) throw new FlacError("truncated");
     if (parseFlac(flac).durationMs !== track.duration_ms)
       throw new FlacError("unsupported_format");
@@ -536,9 +561,18 @@ export async function transcribeRecording(
         deps.onWindowKept?.();
       return utterances;
     } finally {
-      // A copy left behind is cleared with stt-raw/ at publish, by the
-      // bucket's one-day rule, or by the orphan sweep.
-      if (!whole) await deps.gcs.deleteObject(object).catch(() => {});
+      // Bounded by the stage and WINDOW_COPY_DELETE_MS; a copy left behind is
+      // cleared with stt-raw/ at publish, by the bucket's one-day rule, or by
+      // the orphan sweep.
+      if (!whole)
+        await deps.gcs
+          .deleteObject(object, {
+            signal: AbortSignal.any([
+              ...(signal ? [signal] : []),
+              AbortSignal.timeout(WINDOW_COPY_DELETE_MS),
+            ]),
+          })
+          .catch(() => {});
     }
   };
   /** One planned window. A reply cut off at the provider's output limit
@@ -608,12 +642,7 @@ export async function transcribeRecording(
   } catch (error) {
     // Calls stopped by the stage's deadline are its time running out, not a
     // failure: what finished is kept.
-    if (
-      signal?.aborted &&
-      error instanceof Error &&
-      (error.name === "TimeoutError" || error.name === "AbortError")
-    )
-      throw new DeadlineError();
+    if (stopped(error)) throw new DeadlineError();
     throw error;
   }
   if (!pooled.complete) throw new DeadlineError();

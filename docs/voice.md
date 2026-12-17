@@ -291,9 +291,14 @@ again for its pieces, checked against the hash it was planned from.
   transcript) checks the lease immediately before it and is given 20 s from before that
   check (`STT_WRITE_TIMEOUT_MS`), so a write for a recording or account being deleted
   either fails the check or ends within a bound the deletion waits out. Their contents
-  are never logged; a kept transcript that cannot be written or read means a retry pays
-  for its window again, so that failure is logged by class and code
-  (`voice_keep_window`, `voice_read_window`). Once every track is stitched it splits
+  are never logged; a kept transcript that cannot be written, or is found damaged, means a
+  retry pays for its window again, so that failure is logged by class and code
+  (`voice_keep_window`, `voice_read_window`). Only a kept transcript not found is
+  transcribed again; any other failure to read one (an outage, the stage's deadline)
+  ends the try as that error, so a passing storage error never pays twice. A window's
+  own audio copy is deleted as the window ends, bounded by the stage and 10 s
+  (`WINDOW_COPY_DELETE_MS`), and a stage whose time runs out while it reads a track
+  ends as `deadline`, not as a storage error. Once every track is stitched it splits
   their utterances into turns, then tags mic
   bleed on each turn (`stt/energy-gate`), orders all turns by start time, and publishes
   speakers, segments and chunks in one transaction. Before every track

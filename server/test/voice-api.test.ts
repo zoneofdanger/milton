@@ -37,6 +37,7 @@ import { transcribeRecording } from "../src/voice/transcribe";
 import { SummarizeError } from "@milton/voice/summarize/gemini-summarize";
 import { createGeminiTranscriptionProvider } from "@milton/voice/stt/gemini-transcribe";
 import { WORKER_SECRET_HEADER } from "../src/voice/tasks";
+import { GoogleError } from "../src/voice/google";
 import type { VoiceApiConfig } from "../src/voice/config";
 import { localStore } from "./local-store";
 import { appSchema } from "./auth-fixtures";
@@ -1229,9 +1230,20 @@ test("a window transcribed once is kept until published: a retry re-uses it with
       expect.stringMatching(/\/system-0-[0-9a-f]{32}\.json$/),
     ]);
     expect(await gemini()).toBe(2);
+    // An outage reading the kept window ends the try for later: the window
+    // is never paid for again because its copy could not be read.
+    const read = f.gcs.client.read;
+    f.gcs.client.read = async (object, options) => {
+      if (object.startsWith("stt-raw/"))
+        throw new GoogleError("storage_error", 503);
+      return read(object, options);
+    };
+    expect((await f.runTask(1)).body).toEqual({ status: "retry" });
+    f.gcs.client.read = read;
+    expect(f.provider.calls.map((c) => c.trackRole)).toEqual(["system"]);
     // The retry pays for the mic only, and counts only it.
     f.provider.provider.transcribeTrack = transcribe;
-    expect((await f.runTask(1)).body).toEqual({ status: "transcript_ready" });
+    expect((await f.runTask(2)).body).toEqual({ status: "transcript_ready" });
     expect(f.provider.calls.map((c) => c.trackRole)).toEqual(["system", "mic"]);
     expect(await gemini()).toBe(4);
     const [segments] = await f.local.db.query<{ n: number }>(

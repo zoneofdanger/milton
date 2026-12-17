@@ -53,22 +53,53 @@ function connectSteps(mcpUrl: string) {
   );
 }
 
-/** An AI client's access per device: its one approval's access, or each
- * access with the number of approvals (devices) holding it. */
+/** A client's access per device: its one approval's access, or each access
+ * with the number of approvals (devices) holding it. A Milton Voice approval
+ * is the Mac app's full control of Milton Voice. */
 export const accessSummary = ({
+  voice = 0,
   write,
   read,
 }: {
+  voice?: number;
   write: number;
   read: number;
 }) => {
-  if (write + read === 1) return write ? "Read and write" : "Read only";
+  const full = "Full control of Milton Voice";
+  if (voice + write + read === 1)
+    return voice ? full : write ? "Read and write" : "Read only";
   const on = (n: number) => `on ${n} ${n === 1 ? "device" : "devices"}`;
   return [
+    ...(voice ? [`${full} ${on(voice)}`] : []),
     ...(write ? [`Read and write ${on(write)}`] : []),
     ...(read ? [`Read only ${on(read)}`] : []),
   ].join(" · ");
 };
+
+/** Characters of a client id shown to tell Milton Voice clients apart: enough
+ * that two registered ids rarely share them, short enough to read aloud. */
+const CLIENT_ID_SUFFIX = 6;
+const isVoiceClient = (c: { voice?: number; write?: number; read?: number }) =>
+  Boolean(c.voice && !c.write && !c.read);
+
+/** What Connected AIs calls a client: Milton Voice for the Mac app's voice
+ * sign-in, else the client's host or id. When the list holds more than one
+ * Milton Voice client (`voiceClients`), each also shows the end of its
+ * client id, so the person can tell which one they disconnect. */
+export const clientLabel = (
+  c: {
+    client_id: string;
+    voice?: number;
+    write?: number;
+    read?: number;
+  },
+  voiceClients = 1,
+) =>
+  isVoiceClient(c)
+    ? voiceClients > 1
+      ? `Milton Voice (…${c.client_id.slice(-CLIENT_ID_SUFFIX)})`
+      : "Milton Voice"
+    : clientHost(c.client_id) || c.client_id;
 
 const retryForm = (csrfField: PageContext["csrfField"], op: Operation) => (
   <>
@@ -143,7 +174,9 @@ export function registerAssistantsRoutes(app: BrowserRouter) {
                   <li>
                     <p>
                       <strong>
-                        <bdi>{clientHost(c.client_id) || c.client_id}</bdi>
+                        <bdi>
+                          {clientLabel(c, listed.filter(isVoiceClient).length)}
+                        </bdi>
                       </strong>
                     </p>
                     <p>{accessSummary(c)}</p>

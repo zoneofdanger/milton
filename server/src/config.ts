@@ -15,9 +15,6 @@ export interface RuntimeConfig extends StoreBindings {
   supportEmail?: string;
   /** Stripe, for the app service only; unset means billing answers 503. */
   billing?: BillingConfig;
-  /** The voice worker's purge, for account deletion; unset, deletion refuses
-   * any account that may hold voice storage. */
-  voicePurge?: VoicePurgeConfig;
 }
 /** The admission service's settings (MILTON_SERVICE=admit): the database, the
  * issuer whose accounts it admits, the bearer auth sends, the trial-eligibility
@@ -31,8 +28,8 @@ export interface AdmitConfig extends StoreBindings {
   /** The voice worker's purge, for milton-finish's deletions. */
   voicePurge?: VoicePurgeConfig;
 }
-/** Where account deletion asks the voice worker to purge an account's voice
- * storage (VOICE_WORKER_URL, VOICE_PURGE_SECRET: its own secret, never the
+/** Where milton-finish asks the voice worker to purge a deleted account's
+ * voice storage (VOICE_WORKER_URL, VOICE_PURGE_SECRET: its own secret, never the
  * worker's task secret, so neither caller can act as the other). */
 export interface VoicePurgeConfig {
   url: string;
@@ -122,9 +119,10 @@ export function workerTarget(
   return null;
 }
 
-// Both unset leaves the purge off, as before voice; account deletion then
-// refuses any account that may hold voice storage (auth-lifecycle.ts). Either
-// set means both must be valid, or startup fails. Values are never logged.
+// Both unset leaves the purge off, as before voice; milton-finish then
+// refuses to erase any account that may hold voice storage
+// (auth-lifecycle.ts). Either set means both must be valid, or startup fails.
+// Values are never logged.
 export function voicePurgeConfig(
   env: NodeJS.ProcessEnv,
 ): VoicePurgeConfig | undefined {
@@ -220,7 +218,6 @@ export function runtimeConfig(
       "Milton's server configuration is unavailable.",
     );
   const billing = billingConfig(env);
-  const voicePurge = voicePurgeConfig(env);
   return {
     ...config,
     oidc: {
@@ -230,7 +227,6 @@ export function runtimeConfig(
     trialFingerprintKey: env.MILTON_TRIAL_FINGERPRINT_KEY,
     ...(support === undefined ? {} : { supportEmail: support }),
     ...(billing ? { billing } : {}),
-    ...(voicePurge ? { voicePurge } : {}),
   };
 }
 

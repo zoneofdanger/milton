@@ -1,51 +1,44 @@
-// milton-voice: the API the Mac app (and any client of the person's) uses to
-// upload recordings and read and change transcripts (docs/voice.md). It
-// accepts what MCP accepts, checked the same way: a sign-in token for MCP's
-// resource, its native binding read live in the account statement, or a
-// connection key. milton:read (a read key) reads; milton:write (a read_write
-// key) also changes.
+// milton-voice: the API the Mac app uses to upload recordings and read and
+// change transcripts (docs/voice.md). It accepts only a Milton Voice token:
+// one for its own resource holding milton:voice, which auth issues only to an
+// app on the person's computer after its own consent screen, its native
+// binding read live in the account statement as MCP reads its own. No AI's
+// token or connection key reaches it.
 import { Hono, type Context } from "hono";
 import { hostHeaderValidationResponse } from "@modelcontextprotocol/server";
 import { z } from "zod";
 import { FlacError, parseFlac } from "@milton/voice/flac";
-import { ByokError, sealKey, type KmsClient } from "@milton/voice/crypto/byok";
 import {
   AUDIO_RETENTIONS,
+  BITS_PER_SAMPLE,
   CAPTURE_MODES,
   MAX_RECORDING_MS,
   MAX_TRACK_BYTES,
-  PROVIDER_ID_PATTERN,
+  SAMPLE_RATE_HZ,
   TRACK_ROLES,
+  UUID,
   type TrackRole,
 } from "@milton/voice/types";
-import {
-  connectionKeyAccount,
-  lookupIdentityAccount,
-  parseConnectionKey,
-  StoreError,
-} from "../store";
+import { lookupIdentityAccount, StoreError } from "../store";
 import {
   AuthError,
   createAccessTokenVerifier,
+  voiceScopes,
   type AccessTokenVerifier,
 } from "../token";
 import { bindingStatus, checkBinding, unavailable } from "../auth-authority";
-import {
-  KeyAttemptsLimited,
-  keyAttemptSource,
-  keyLookupGate,
-} from "../handler";
 import { bodyJson, boundRequest, loggedFront, rebuildRequest } from "../http";
 import { database } from "../store";
 import { logUnexpected } from "../error-log";
-import type { VoiceApiConfig } from "./config";
+import { API_REQUEST_TIMEOUT_MS, type VoiceApiConfig } from "./config";
 import {
   audioObject,
   clearRecordingStorage,
+  stoppedByBudget,
   stagingObject,
   type GcsClient,
 } from "./gcs";
-import type { TaskQueue } from "./tasks";
+import type { Stage, TaskQueue } from "./tasks";
 import {
   sessionUris,
   voiceStore,
@@ -57,21 +50,36 @@ import {
 export interface VoiceApiDeps {
   gcs: GcsClient;
   tasks: TaskQueue;
-  /** Cloud KMS (encrypt only); unset, provider keys cannot be added. */
-  kms?: KmsClient;
   verify?: AccessTokenVerifier;
+  /** CLEANUP_TIMEOUT_MS, shortened by tests. */
+  cleanupTimeoutMs?: number;
 }
 
-/** Providers a person's own speech-to-text key may be used with. None in v0:
- * transcription runs on Gemini; keys can be stored ahead of a provider. */
-export const BYOK_STT_PROVIDERS: readonly string[] = [];
+/** How long the storage clean-up after a request's commit may hold its
+ * answer (a removal's clear, finalize's deletes of its staged copies). It is
+ * best effort: the reaper clears a tombstone's storage again, and staging/'s
+ * one-day rule or the orphan sweep takes a staged copy left behind. Unbounded,
+ * one stalled call would wait GCS_CALL_TIMEOUT_MS (60 s), as long as the
+ * request's own timeout and the Mac's, which would then show a committed
+ * change as failed. A healthy clear of a recording's few objects takes well
+ * under a second. */
+export const CLEANUP_TIMEOUT_MS = 5_000;
 
 /** How much of an upload finalize reads to check its FLAC header. */
 export const HEADER_BYTES = 65_536;
+/** The most bytes a track as long as its header says can take: its metadata,
+ * which must fit in the HEADER_BYTES finalize reads (parseFlac needs a frame
+ * after it there), plus 16 kHz mono 16-bit PCM (32,000 bytes a second) times
+ * 1.05 for frame headers, the margin MAX_TRACK_BYTES uses (verbatim frames
+ * add under 1%; an encoder never stores more than verbatim). A 1 s header on
+ * a 484 MB file is refused instead of reserving 1 s and failing in decode. */
+export const maxTrackBytes = (durationMs: number) =>
+  HEADER_BYTES +
+  Math.ceil(
+    ((durationMs * SAMPLE_RATE_HZ * (BITS_PER_SAMPLE / 8)) / 1000) * 1.05,
+  );
 const BODY_BYTES = 65_536;
 
-const RECORDING_ID =
-  /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
 /** One line of text: trimmed, no control or bidirectional characters. */
 const line = (max: number) =>
   z
@@ -86,21 +94,12 @@ const line = (max: number) =>
     );
 const createInput = z
   .strictObject({
-    recording_id: z.string().regex(RECORDING_ID),
+    recording_id: z.string().regex(UUID),
     capture_mode: z.enum(CAPTURE_MODES),
     recorded_at: z.iso.datetime({ offset: true }),
     title: line(200).optional(),
     space: line(100).optional(),
     audio_retention: z.enum(AUDIO_RETENTIONS).optional(),
-    time_anchors: z
-      .array(
-        z.strictObject({
-          track_ms: z.int().min(0).max(MAX_RECORDING_MS),
-          wall_time: z.iso.datetime({ offset: true }),
-        }),
-      )
-      .max(2_000)
-      .optional(),
     tracks: z
       .array(
         z.strictObject({
@@ -124,21 +123,11 @@ const createInput = z
     },
     { message: "dual_track sends mic and system; mic_only sends mic" },
   );
-const renameInput = z.strictObject({
-  display_name: line(100).nullable(),
-  person_id: z.string().regex(RECORDING_ID).nullable().optional(),
-});
+const renameInput = z.strictObject({ display_name: line(100).nullable() });
 const settingsInput = z.strictObject({
   default_audio_retention: z.enum(AUDIO_RETENTIONS).optional(),
   mcp_transcripts_enabled: z.boolean().optional(),
-  byok_stt_provider: z
-    .string()
-    .regex(PROVIDER_ID_PATTERN)
-    .nullable()
-    .optional(),
-  byok_stt_model: line(128).nullable().optional(),
 });
-const keyInput = z.strictObject({ api_key: z.string().min(1).max(4096) });
 
 const reply = (body: unknown, status = 200, headers: HeadersInit = {}) =>
   Response.json(body, {
@@ -149,43 +138,33 @@ const refusal = (code: string, message: string, status: number) =>
   new StoreError(code, message, status);
 const invalidInput = (message = "The request is malformed.") =>
   refusal("invalid_input", message, 400);
-const invalidKey = () =>
-  new AuthError("invalid_token", "Sign in to Milton again.", 401);
 
-type Access = { userId: string; write: boolean };
+type Access = { userId: string };
+
+/** The voice API's token check: signed by auth for this resource, every
+ * scope a voice one. */
+export function voiceTokenVerifier(
+  config: Pick<VoiceApiConfig, "issuer" | "resource">,
+  fetchKeys?: Parameters<typeof createAccessTokenVerifier>[1],
+) {
+  return createAccessTokenVerifier(
+    { issuer: config.issuer, resource: config.resource, scopes: voiceScopes },
+    fetchKeys,
+  );
+}
 
 export function createVoiceApi(config: VoiceApiConfig, deps: VoiceApiDeps) {
-  const verify = deps.verify ?? createAccessTokenVerifier(config);
-  const keyLookup = keyLookupGate();
+  const verify = deps.verify ?? voiceTokenVerifier(config);
+  /** One deadline for all of a request's post-commit clean-up. */
+  const cleanupSignal = () =>
+    AbortSignal.timeout(deps.cleanupTimeoutMs ?? CLEANUP_TIMEOUT_MS);
 
-  /** Who is calling, refusing unless they may `need`. */
-  async function authenticate(
-    request: Request,
-    need: "read" | "write",
-  ): Promise<Access> {
-    const authorization = request.headers.get("Authorization");
-    const forbidden = () =>
-      new AuthError(
-        "insufficient_scope",
-        need === "write"
-          ? "This connection can only read. Connect with Read and write to change recordings."
-          : "This connection can't read Milton.",
-        403,
-      );
-    if (authorization !== null && /^Bearer mk_/i.test(authorization)) {
-      const parsed = parseConnectionKey(authorization.slice(7));
-      if (!parsed) throw invalidKey();
-      const key = await keyLookup(keyAttemptSource(request), async () => {
-        const found = await connectionKeyAccount(config, parsed);
-        return found.ok ? { ok: true as const, value: found } : found;
-      });
-      if (!key) throw invalidKey();
-      const write = key.scope === "read_write";
-      if (need === "write" && !write) throw forbidden();
-      return { userId: key.auth.userId, write };
-    }
-    const identity = await verify(authorization);
-    const scopes = identity.scope.split(" ");
+  /** Whose account is calling. Only a voice token for this resource whose
+   * every scope is a voice one passes the verifier (401 otherwise, a
+   * connection key included); it must hold milton:voice, and its approval
+   * must be live, so a disconnect or a security change ends it at once. */
+  async function authenticate(request: Request): Promise<Access> {
+    const identity = await verify(request.headers.get("Authorization"));
     const auth = await lookupIdentityAccount(
       config,
       { provider: identity.issuer, subject: identity.subject },
@@ -193,57 +172,61 @@ export function createVoiceApi(config: VoiceApiConfig, deps: VoiceApiDeps) {
         value: bindingStatus(config, identity),
         admit(status) {
           checkBinding(status, identity);
-          if (!scopes.includes("milton:read")) throw forbidden();
-          if (need === "write" && !scopes.includes("milton:write"))
-            throw forbidden();
+          if (!identity.scope.split(" ").includes("milton:voice"))
+            throw new AuthError(
+              "insufficient_scope",
+              "Sign in to Milton Voice again.",
+              403,
+            );
         },
         outage: unavailable,
       },
     );
-    return { userId: auth.userId, write: scopes.includes("milton:write") };
+    return { userId: auth.userId };
   }
 
+  /** A route's JSON body. The front below already read it, bounded to
+   * BODY_BYTES, before authentication, so it is read once. */
   async function body<T>(request: Request, schema: z.ZodType<T>): Promise<T> {
-    const bounded = await boundRequest(request, BODY_BYTES);
-    if (bounded instanceof Response)
-      throw refusal("request_too_large", "The request is too large.", 413);
-    const parsed = schema.safeParse(bodyJson(await bounded.arrayBuffer()));
+    const parsed = schema.safeParse(bodyJson(await request.arrayBuffer()));
     if (!parsed.success) throw invalidInput();
     return parsed.data;
   }
 
   const app = new Hono();
   const route =
-    (
-      need: "read" | "write",
-      work: (c: Context, access: Access) => Promise<Response>,
-    ) =>
+    (work: (c: Context, access: Access) => Promise<Response>) =>
     async (c: Context) =>
-      work(c, await authenticate(c.req.raw, need));
+      work(c, await authenticate(c.req.raw));
   const recordingId = (c: Context) => {
     const id = c.req.param("id") ?? "";
-    if (!RECORDING_ID.test(id))
-      throw refusal("not_found", "No such recording.", 404);
+    if (!UUID.test(id)) throw refusal("not_found", "No such recording.", 404);
     return id;
   };
   const storeFor = (access: Access) =>
     voiceStore(database(config), access.userId);
 
-  app.onError((error) => {
+  app.onError((error, c) => {
     if (error instanceof AuthError || error instanceof StoreError) {
       const headers: Record<string, string> = {};
+      // The shared refusals' wording is for an AI; here the Mac app signs
+      // in again. A request with no credential gets a bare challenge, with
+      // no error (RFC 6750 section 3.1), as MCP's does, and its body says
+      // `unauthorized` rather than a token error.
+      const signIn = error instanceof AuthError && error.status === 401;
+      const bare =
+        error.status === 401 && c.req.header("Authorization") === undefined;
       if (error.status === 401)
-        headers["WWW-Authenticate"] = `Bearer error="invalid_token"`;
+        headers["WWW-Authenticate"] = bare
+          ? `Bearer scope="milton:voice"`
+          : `Bearer error="invalid_token", scope="milton:voice"`;
       if (error.code === "insufficient_scope")
         headers["WWW-Authenticate"] =
-          `Bearer error="insufficient_scope", scope="milton:read milton:write"`;
-      if (error instanceof KeyAttemptsLimited)
-        headers["Retry-After"] = String(error.retryAfter);
-      if (error.code === "server_busy") headers["Retry-After"] = "1";
+          `Bearer error="insufficient_scope", scope="milton:voice"`;
       return reply(
         {
-          error: error.code,
-          message: error.message,
+          error: bare ? "unauthorized" : error.code,
+          message: signIn ? "Sign in to Milton Voice again." : error.message,
           ...(error instanceof StoreError ? error.details : {}),
         },
         error.status,
@@ -264,7 +247,7 @@ export function createVoiceApi(config: VoiceApiConfig, deps: VoiceApiDeps) {
 
   app.post(
     "/v1/recordings",
-    route("write", async (c, access) => {
+    route(async (c, access) => {
       const input = await body(c.req.raw, createInput);
       const store = storeFor(access);
       const declared: UploadSession[] = input.tracks.map((t) => ({
@@ -280,7 +263,6 @@ export function createVoiceApi(config: VoiceApiConfig, deps: VoiceApiDeps) {
         title: input.title,
         space: input.space,
         audio_retention: input.audio_retention,
-        time_anchors: input.time_anchors,
         tracks: declared,
       });
       // A retry reuses the sessions made before; otherwise one per track,
@@ -327,21 +309,50 @@ export function createVoiceApi(config: VoiceApiConfig, deps: VoiceApiDeps) {
     }),
   );
 
-  /** Ends sessions no row will track, best effort: a session left open
-   * can only write its staging object, which expires in a day and which
-   * finalize reads only at the generation it checked. */
+  /** Queues a stage version, recorded as due now. A failure is logged,
+   * never answered: the reaper enqueues it again once overdue (store.ts,
+   * DUE). */
+  async function enqueue(
+    access: Access,
+    stage: Stage,
+    id: string,
+    stageVersion: number,
+  ) {
+    try {
+      await deps.tasks.enqueue(stage, {
+        user_id: access.userId,
+        recording_id: id,
+        stage_version: stageVersion,
+      });
+    } catch (error) {
+      logUnexpected("voice_enqueue", error);
+    }
+  }
+
+  /** Ends sessions no row will track, best effort and within the clean-up
+   * deadline: a session left open can only write its staging object, which
+   * expires in a day and which finalize reads only at the generation it
+   * checked. */
   async function endSessions(sessions: UploadSession[]) {
+    const signal = cleanupSignal();
     for (const uri of sessionUris(sessions))
-      await deps.gcs
-        .abortUploadSession(uri)
-        .catch((error) => logUnexpected("voice_abort_session", error));
+      await deps.gcs.abortUploadSession(uri, { signal }).catch((error) => {
+        if (!stoppedByBudget(error, signal.aborted))
+          logUnexpected("voice_abort_session", error);
+      });
   }
 
   app.post(
     "/v1/recordings/:id/finalize",
-    route("write", async (c, access) => {
+    route(async (c, access) => {
       const id = recordingId(c);
       const store = storeFor(access);
+      // Every storage call below ends inside the request's own timeout, so
+      // no copy into audio/ lands later than API_REQUEST_TIMEOUT_MS after
+      // the account check: account deletion waits that long
+      // (ACCOUNT_SETTLE_SECONDS). The server's request timeout alone would
+      // not stop this handler.
+      const signal = AbortSignal.timeout(API_REQUEST_TIMEOUT_MS);
       // Live, on an open account, before any storage call.
       const row = await store.finalizable(id);
       let tracks: AudioTrack[] | null = null;
@@ -359,7 +370,7 @@ export function createVoiceApi(config: VoiceApiConfig, deps: VoiceApiDeps) {
           );
         tracks = [];
         for (const s of sessions) {
-          const head = await deps.gcs.head(s.object);
+          const head = await deps.gcs.head(s.object, { signal });
           if (!head)
             throw new StoreError(
               "upload_incomplete",
@@ -387,6 +398,7 @@ export function createVoiceApi(config: VoiceApiConfig, deps: VoiceApiDeps) {
             durationMs = parseFlac(
               await deps.gcs.readRange(s.object, 0, HEADER_BYTES, {
                 generation: head.generation,
+                signal,
               }),
             ).durationMs;
           } catch (error) {
@@ -401,6 +413,11 @@ export function createVoiceApi(config: VoiceApiConfig, deps: VoiceApiDeps) {
           }
           if (durationMs > MAX_RECORDING_MS)
             throw bad("too_long", "Recordings are at most 4 hours.");
+          if (head.size > maxTrackBytes(durationMs))
+            throw bad(
+              "invalid_upload",
+              "The uploaded track is larger than its length allows.",
+            );
           tracks.push({
             role: s.role as TrackRole,
             object: audioObject(access.userId, id, s.role as TrackRole),
@@ -414,6 +431,7 @@ export function createVoiceApi(config: VoiceApiConfig, deps: VoiceApiDeps) {
           const to = audioObject(access.userId, id, s.role);
           await deps.gcs.copy(s.object, to, {
             sourceGeneration: generations.get(s.object),
+            signal,
           });
           copied.push(to);
         }
@@ -434,23 +452,26 @@ export function createVoiceApi(config: VoiceApiConfig, deps: VoiceApiDeps) {
             .recording(id)
             .then((now) => !now || now.deleted_at !== null)
             .catch(() => false));
-        if (gone)
+        if (gone) {
+          const cleanup = cleanupSignal();
           for (const object of copied)
-            await deps.gcs.deleteObject(object).catch(() => {});
+            await deps.gcs
+              .deleteObject(object, { signal: cleanup })
+              .catch(() => {});
+        }
         throw error;
       }
       if (result.queued)
-        await deps.tasks
-          .enqueue("transcribe", {
-            user_id: access.userId,
-            recording_id: id,
-            stage_version: result.stage_version,
-          })
-          // The reaper requeues a stage that was never leased.
-          .catch((error) => logUnexpected("voice_enqueue", error));
-      if (tracks)
+        await enqueue(access, "transcribe", id, result.stage_version);
+      // The staged copies: one left behind expires with staging/'s one-day
+      // rule, or the orphan sweep takes it.
+      if (tracks) {
+        const cleanup = cleanupSignal();
         for (const s of row.upload_sessions ?? [])
-          await deps.gcs.deleteObject(s.object).catch(() => {});
+          await deps.gcs
+            .deleteObject(s.object, { signal: cleanup })
+            .catch(() => {});
+      }
       return reply({
         recording_id: id,
         status: result.status,
@@ -460,28 +481,31 @@ export function createVoiceApi(config: VoiceApiConfig, deps: VoiceApiDeps) {
   );
 
   /** Clears a removed recording's storage now: its sessions ended and
-   * every object under its prefixes deleted, then marked cleared. If any
-   * step fails the tombstone keeps what it owes and the reaper finishes
-   * it; the removal stands either way. */
+   * every object under its prefixes deleted. A stage that passed its lease
+   * check just before the removal may still write a window after this, so
+   * the tombstone keeps what it owes until the reaper clears it again once
+   * no such write can land, and only then is it confirmed
+   * (RECORDING_SETTLE_SECONDS); the removal stands either way. Stopped by
+   * the clean-up deadline it logs nothing: the reaper finishes it. */
   async function clearStorage(access: Access, removed: RecordingRow) {
+    const signal = cleanupSignal();
     try {
-      if (
-        await clearRecordingStorage(
-          deps.gcs,
-          access.userId,
-          removed.id,
-          sessionUris(removed.upload_sessions),
-        )
-      )
-        await storeFor(access).markStorageCleared(removed.id);
+      await clearRecordingStorage(
+        deps.gcs,
+        access.userId,
+        removed.id,
+        sessionUris(removed.upload_sessions),
+        { signal },
+      );
     } catch (error) {
-      logUnexpected("voice_clear_storage", error);
+      if (!stoppedByBudget(error, signal.aborted))
+        logUnexpected("voice_clear_storage", error);
     }
   }
 
   app.post(
     "/v1/recordings/:id/cancel",
-    route("write", async (c, access) => {
+    route(async (c, access) => {
       const id = recordingId(c);
       const removed = await storeFor(access).remove(id, { uploading: true });
       if (removed) await clearStorage(access, removed);
@@ -491,7 +515,7 @@ export function createVoiceApi(config: VoiceApiConfig, deps: VoiceApiDeps) {
 
   app.delete(
     "/v1/recordings/:id",
-    route("write", async (c, access) => {
+    route(async (c, access) => {
       const id = recordingId(c);
       const removed = await storeFor(access).remove(id);
       if (removed) await clearStorage(access, removed);
@@ -501,135 +525,76 @@ export function createVoiceApi(config: VoiceApiConfig, deps: VoiceApiDeps) {
 
   app.get(
     "/v1/sync",
-    route("read", async (c, access) => {
+    route(async (c, access) => {
       const after = c.req.query("after_seq") ?? "0";
       const limit = c.req.query("limit") ?? "20";
       if (!/^\d{1,15}$/.test(after) || !/^\d{1,2}$/.test(limit))
         throw invalidInput();
       const n = Number(limit);
       if (n < 1 || n > 50) throw invalidInput("limit is 1 to 50.");
-      return reply(
-        await storeFor(access).sync(Number(after), n, {
-          readOnly: !access.write,
-        }),
-      );
+      return reply(await storeFor(access).sync(Number(after), n));
     }),
   );
 
   app.get(
     "/v1/recordings/:id",
-    route("read", async (c, access) =>
-      reply(
-        await storeFor(access).detail(recordingId(c), {
-          readOnly: !access.write,
-        }),
-      ),
+    route(async (c, access) =>
+      reply(await storeFor(access).detail(recordingId(c))),
     ),
   );
 
   app.patch(
     "/v1/recordings/:id/speakers/:speakerId",
-    route("write", async (c, access) => {
+    route(async (c, access) => {
       const id = recordingId(c);
       const speakerId = c.req.param("speakerId") ?? "";
-      if (!RECORDING_ID.test(speakerId))
+      if (!UUID.test(speakerId))
         throw refusal("not_found", "No such speaker.", 404);
       const change = await body(c.req.raw, renameInput);
       return reply(await storeFor(access).renameSpeaker(id, speakerId, change));
     }),
   );
 
+  // The person's Retry of a failed, paused or waiting recording.
+  app.post(
+    "/v1/recordings/:id/retry",
+    route(async (c, access) => {
+      const id = recordingId(c);
+      const result = await storeFor(access).retry(id);
+      if (result.queued)
+        await enqueue(access, "transcribe", id, result.stage_version);
+      return reply({ status: result.status });
+    }),
+  );
+
   app.post(
     "/v1/recordings/:id/resummarize",
-    route("write", async (c, access) => {
+    route(async (c, access) => {
       const id = recordingId(c);
       const { stage_version } = await storeFor(access).resummarize(id);
-      await deps.tasks
-        .enqueue("summarize", {
-          user_id: access.userId,
-          recording_id: id,
-          stage_version,
-        })
-        .catch((error) => logUnexpected("voice_enqueue", error));
+      await enqueue(access, "summarize", id, stage_version);
       return reply({ recording_id: id, status: "summarizing" }, 202);
     }),
   );
 
+  /** Settings with whose account they are: the owner of the Mac app's
+   * local recordings. */
+  const settingsReply = (access: Access, settings: object) =>
+    reply({ account_id: access.userId, ...settings });
   app.get(
     "/v1/settings",
-    route("read", async (_c, access) =>
-      reply(await storeFor(access).settings()),
+    route(async (_c, access) =>
+      settingsReply(access, await storeFor(access).settings()),
     ),
   );
   app.patch(
     "/v1/settings",
-    route("write", async (c, access) => {
+    route(async (c, access) => {
       const change = await body(c.req.raw, settingsInput);
-      if (
-        change.byok_stt_provider &&
-        !BYOK_STT_PROVIDERS.includes(change.byok_stt_provider)
-      )
-        throw refusal(
-          "byok_provider_unsupported",
-          "Transcription with that provider is not available yet.",
-          422,
-        );
-      return reply(await storeFor(access).updateSettings(change));
-    }),
-  );
-
-  app.get(
-    "/v1/byok-keys",
-    route("read", async (_c, access) =>
-      reply({ keys: await storeFor(access).byokKeys() }),
-    ),
-  );
-  const providerParam = (c: Context) => {
-    const provider = c.req.param("provider") ?? "";
-    if (!PROVIDER_ID_PATTERN.test(provider)) throw invalidInput();
-    return provider;
-  };
-  app.put(
-    "/v1/byok-keys/:provider",
-    route("write", async (c, access) => {
-      const provider = providerParam(c);
-      const { api_key } = await body(c.req.raw, keyInput);
-      const kms = deps.kms;
-      if (!kms)
-        throw refusal(
-          "byok_unavailable",
-          "Provider keys can't be stored yet.",
-          503,
-        );
-      try {
-        const saved = await storeFor(access).saveByokKey(
-          provider,
-          (keyVersion) =>
-            sealKey(
-              kms,
-              { userId: access.userId, provider, keyVersion },
-              api_key,
-            ),
-        );
-        return reply(saved, 201);
-      } catch (error) {
-        if (error instanceof ByokError && error.code === "invalid_key")
-          throw refusal(
-            "invalid_key",
-            "That doesn't look like a provider key.",
-            422,
-          );
-        throw error;
-      }
-    }),
-  );
-  app.delete(
-    "/v1/byok-keys/:provider",
-    route("write", async (c, access) => {
-      const provider = providerParam(c);
-      const revoked = await storeFor(access).revokeByokKey(provider);
-      if (!revoked) throw refusal("not_found", "No such key.", 404);
-      return reply({ provider, revoked: true });
+      return settingsReply(
+        access,
+        await storeFor(access).updateSettings(change),
+      );
     }),
   );
 

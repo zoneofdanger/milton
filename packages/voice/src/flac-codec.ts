@@ -5,7 +5,17 @@
 // the provider. Every frame's CRC-8 and CRC-16 is checked; anything outside
 // the format is refused with FlacError, never guessed at.
 import { FlacError, parseFlac } from "./flac.ts";
-import { BITS_PER_SAMPLE, MAX_TRACK_SAMPLES, SAMPLE_RATE_HZ } from "./types.ts";
+import {
+  BITS_PER_SAMPLE,
+  MAX_TRACK_BYTES,
+  MAX_TRACK_SAMPLES,
+  SAMPLE_RATE_HZ,
+} from "./types.ts";
+
+/** A bit position rounded up to the next byte. Plain arithmetic: `& ~7`
+ * works in 32-bit integers and turns negative from 2^31 bits (256 MiB),
+ * which a 4-hour track (up to MAX_TRACK_BYTES, about 484 MB) passes. */
+export const alignedBits = (pos: number) => Math.ceil(pos / 8) * 8;
 
 const CRC8 = new Uint8Array(256);
 const CRC16 = new Uint16Array(256);
@@ -31,6 +41,10 @@ const crc16 = (b: Uint8Array, from: number, to: number) => {
   return c;
 };
 
+/** Reads bits MSB first. Positions are plain numbers; `>>> 3` and `& 7`
+ * on them are exact below 2^32 bits (512 MiB), which decodeFlac keeps by
+ * refusing a file over MAX_TRACK_BYTES (`>>>` is unsigned 32-bit, and `& 7`
+ * keeps the low bits whatever the high ones). */
 class BitReader {
   pos = 0;
   private readonly b: Uint8Array;
@@ -78,7 +92,7 @@ class BitReader {
     }
   }
   align() {
-    this.pos = (this.pos + 7) & ~7;
+    this.pos = alignedBits(this.pos);
   }
 }
 
@@ -121,16 +135,25 @@ function residual(
   }
 }
 
-function subframe(bits: BitReader, size: number, depth: number): Int32Array {
+/** Decodes one subframe of `size` samples into s[0..size) and returns s.
+ * `s` and `coefs` are the caller's scratch, reused for every frame: a new
+ * array per subframe would be tens of thousands of arrays a track (about
+ * 920 MB of garbage over a 4-hour one) for the collector to catch up with. */
+function subframe(
+  bits: BitReader,
+  size: number,
+  depth: number,
+  s: Int32Array,
+  coefs: Int32Array,
+): Int32Array {
   if (bits.read(1) !== 0) throw new FlacError("unsupported_format");
   const type = bits.read(6);
   let wasted = 0;
   if (bits.read(1)) wasted = bits.unary() + 1;
   const bps = depth - wasted;
   if (bps <= 0) throw new FlacError("unsupported_format");
-  const s = new Int32Array(size);
   if (type === 0) {
-    s.fill(bits.signed(bps));
+    s.fill(bits.signed(bps), 0, size);
   } else if (type === 1) {
     for (let i = 0; i < size; i++) s[i] = bits.signed(bps);
   } else if (type >= 8 && type <= 12) {
@@ -159,8 +182,7 @@ function subframe(bits: BitReader, size: number, depth: number): Int32Array {
     if (precision === 16) throw new FlacError("unsupported_format");
     const shift = bits.signed(5);
     if (shift < 0) throw new FlacError("unsupported_format");
-    const coefs: number[] = [];
-    for (let i = 0; i < order; i++) coefs.push(bits.signed(precision));
+    for (let i = 0; i < order; i++) coefs[i] = bits.signed(precision);
     residual(bits, s, order, size);
     const scale = 2 ** shift;
     for (let i = order; i < size; i++) {
@@ -176,12 +198,19 @@ function subframe(bits: BitReader, size: number, depth: number): Int32Array {
 /** Decodes a whole FLAC file the Mac app recorded (16 kHz mono 16-bit, as
  * parseFlac checks) to its samples. */
 export function decodeFlac(bytes: Uint8Array): Int16Array {
+  // Bit positions stay under 2^32 (BitReader).
+  if (bytes.length > MAX_TRACK_BYTES) throw new FlacError("unsupported_format");
   const info = parseFlac(bytes);
   // Refused before the buffer is allocated: a forged STREAMINFO can claim
   // 2^36 samples.
   if (info.totalSamples > MAX_TRACK_SAMPLES)
     throw new FlacError("unsupported_format");
   const pcm = new Int16Array(info.totalSamples);
+  // Scratch for every subframe, sized from STREAMINFO's largest block and
+  // grown only for a frame that claims more (at most 65,536 samples); LPC
+  // orders run to 32.
+  let scratch = new Int32Array(info.maxBlockSize);
+  const coefs = new Int32Array(32);
   const bits = new BitReader(bytes);
   bits.pos = info.audioOffset * 8;
   let written = 0;
@@ -225,7 +254,8 @@ export function decodeFlac(bytes: Uint8Array): Int16Array {
     const headerEnd = bits.bytePos;
     if (bits.read(8) !== crc8(bytes, start, headerEnd))
       throw new FlacError("no_audio_frames");
-    const samples = subframe(bits, size, BITS_PER_SAMPLE);
+    if (size > scratch.length) scratch = new Int32Array(size);
+    const samples = subframe(bits, size, BITS_PER_SAMPLE, scratch, coefs);
     bits.align();
     const footer = bits.bytePos;
     if (bits.read(16) !== crc16(bytes, start, footer))
@@ -246,14 +276,28 @@ export function decodeFlac(bytes: Uint8Array): Int16Array {
 }
 
 const BLOCK = 4096;
+/** Bytes of a frame number coded as UTF-8 (at most 4 here: a 4-hour track
+ * has 56,250 frames of 4,096 samples). */
+const frameNumberBytes = (f: number) =>
+  f < 0x80 ? 1 : f < 0x800 ? 2 : f < 0x10000 ? 3 : 4;
 
 /** A FLAC file holding `pcm` uncompressed (verbatim subframes), 16 kHz mono
- * 16-bit, for sending one window of a long track to a provider. */
+ * 16-bit, for sending one window of a long track to a provider. The buffer is
+ * sized exactly, so it is returned as allocated: a 10-minute window is about
+ * 19 MB, and a trimming copy would hold two of them at once. */
 export function encodeFlacVerbatim(pcm: Int16Array): Uint8Array {
   if (pcm.length === 0) throw new FlacError("no_samples");
   const frames = Math.ceil(pcm.length / BLOCK);
-  // Header (at most 2 + 2 + 6 + 2 + 1), subframe header, samples, CRC-16.
-  const out = new Uint8Array(42 + frames * (14 + 1 + 2 + BLOCK * 2));
+  // The 42-byte marker and STREAMINFO, then per frame: sync, block size and
+  // rate, channels and depth (4 bytes), the frame number, an explicit size
+  // for the short last frame (2), CRC-8 (1), the subframe header (1), the
+  // samples, CRC-16 (2).
+  let size = 42;
+  for (let f = 0; f < frames; f++) {
+    const n = Math.min(BLOCK, pcm.length - f * BLOCK);
+    size += 4 + frameNumberBytes(f) + (n === BLOCK ? 0 : 2) + 2 + n * 2 + 2;
+  }
+  const out = new Uint8Array(size);
   out.set([0x66, 0x4c, 0x61, 0x43, 0x80, 0, 0, 34], 0);
   const minBlock = Math.max(16, Math.min(BLOCK, pcm.length));
   const info = new Uint8Array(34);
@@ -304,5 +348,6 @@ export function encodeFlacVerbatim(pcm: Int16Array): Uint8Array {
     out[at++] = c >> 8;
     out[at++] = c & 0xff;
   }
-  return out.slice(0, at);
+  if (at !== out.length) throw new Error("verbatim FLAC size mismatch");
+  return out;
 }

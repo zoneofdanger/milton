@@ -75,7 +75,10 @@ const MINIMUMS: [RegExp, { duration: number; window: number }][] = [
   [/^milton-finish: ≥ 1 stalled operation/, { duration: 0, window: 3600 }],
   [/^milton-finish: ≥ 2 failed/, { duration: 0, window: 2700 }],
   [/^milton-finish: no execution for 45 min/, { duration: 2700, window: 0 }],
-  [/^milton-voice queue: never empty for 1 h/, { duration: 3600, window: 300 }],
+  [
+    /^milton-voice-worker: ≥ 1 stage overdue an hour/,
+    { duration: 0, window: 900 },
+  ],
   [
     /^milton-voice-worker: no reap pass for 30 min/,
     { duration: 1800, window: 300 },
@@ -83,6 +86,10 @@ const MINIMUMS: [RegExp, { duration: number; window: number }][] = [
   [
     /^milton-voice-worker: ≥ 1 failed stage in 1 h/,
     { duration: 0, window: 3600 },
+  ],
+  [
+    /^milton-voice-worker: ≥ 2 waiting stages in 2 h/,
+    { duration: 0, window: 7200 },
   ],
 ];
 
@@ -115,6 +122,11 @@ test("page policies email only the ops channel, once per incident, and auto-clos
     expect(p.documentation?.mimeType).toBe("text/markdown");
     expect(p.documentation?.content).toContain("Check first");
     expect(p.documentation?.content).toContain("Reason:");
+    // The API refuses documentation over 8,192 characters or 10,240 UTF-8
+    // bytes, whichever is smaller (AlertPolicy.Documentation.content).
+    const content = p.documentation!.content;
+    expect([...content].length).toBeLessThanOrEqual(8192);
+    expect(Buffer.byteLength(content)).toBeLessThanOrEqual(10_240);
   }
 });
 
@@ -356,8 +368,9 @@ test("the finish job's stalled line pages through its log metric, and its failed
   );
 });
 
-test("the voice services share the error, startup and gate signals, and the worker pages on a failed stage, a stuck queue or a missed reap", async () => {
-  const { stageFailedLine } = await import("../src/voice/worker.ts");
+test("the voice services share the error, startup and gate signals, and the worker pages on a failed stage, waiting stages, an overdue stage or a missed reap", async () => {
+  const { stageFailedLine, stageOverdueLine, stageWaitingLine } =
+    await import("../src/voice/worker.ts");
   const defs = loadDefinitions();
   const metric = (name: string) =>
     defs.find((d) => d.kind === "metric" && d.key === name)!.body as {
@@ -404,6 +417,25 @@ test("the voice services share the error, startup and gate signals, and the work
     'resource.type="cloud_run_revision" AND resource.labels.service_name="milton-voice-worker"' +
       ` AND jsonPayload.message="${line.message}"`,
   );
+  const waitingLine = JSON.parse(
+    stageWaitingLine("transcribe", "rate_limited"),
+  ) as Record<string, string>;
+  expect(waitingLine.message).toBe("voice_stage_waiting");
+  expect(metric("milton-voice-stage-waiting").filter).toBe(
+    'resource.type="cloud_run_revision" AND resource.labels.service_name="milton-voice-worker"' +
+      ` AND jsonPayload.message="${waitingLine.message}"`,
+  );
+  expect(
+    JSON.parse(stageOverdueLine("summarize")) as Record<string, string>,
+  ).toEqual({
+    severity: "WARNING",
+    message: "voice_stage_overdue",
+    stage: "summarize",
+  });
+  expect(metric("milton-voice-stage-overdue").filter).toBe(
+    'resource.type="cloud_run_revision" AND resource.labels.service_name="milton-voice-worker"' +
+      ' AND jsonPayload.message="voice_stage_overdue"',
+  );
   expect(metric("milton-voice-reap-passes").filter).toContain(
     'httpRequest.requestUrl:"/internal/voice/reap" AND httpRequest.status=200',
   );
@@ -420,31 +452,33 @@ test("the voice services share the error, startup and gate signals, and the work
     const c = worker.conditions.find((x) => x.displayName === name)!;
     return (c.conditionThreshold ?? c.conditionAbsent) as unknown as Spec;
   };
-  // Never empty for an hour: every 5-minute window's minimum depth is at
-  // least 1 for 60 minutes, so one sample after a gap cannot page.
-  const queue = spec("milton-voice queue: never empty for 1 h");
-  expect(queue.filter).toContain('resource.labels.queue_id = "milton-voice"');
+  // Any overdue line in a quarter hour pages: the reaper repeats it every
+  // pass while the stage stays stuck.
+  const overdue = spec("milton-voice-worker: ≥ 1 stage overdue an hour");
+  expect(overdue.filter).toContain("user/milton-voice-stage-overdue");
   expect([
-    queue.aggregations[0]!.perSeriesAligner,
-    queue.aggregations[0]!.alignmentPeriod,
-    queue.comparison,
-    queue.thresholdValue,
-    queue.duration,
-    queue.evaluationMissingData,
-  ]).toEqual([
-    "ALIGN_MIN",
-    "300s",
-    "COMPARISON_GT",
-    0,
-    "3600s",
-    "EVALUATION_MISSING_DATA_INACTIVE",
-  ]);
+    overdue.aggregations[0]!.perSeriesAligner,
+    overdue.aggregations[0]!.alignmentPeriod,
+    overdue.comparison,
+    overdue.thresholdValue,
+    overdue.duration,
+  ]).toEqual(["ALIGN_DELTA", "900s", "COMPARISON_GT", 0, "0s"]);
   const failed = spec("milton-voice-worker: ≥ 1 failed stage in 1 h");
   expect(failed.filter).toContain("user/milton-voice-stage-failed");
   expect([failed.comparison, failed.thresholdValue]).toEqual([
     "COMPARISON_GT",
     0,
   ]);
+  // Two or more waiting lines summed over 2 hours.
+  const waiting = spec("milton-voice-worker: ≥ 2 waiting stages in 2 h");
+  expect(waiting.filter).toContain("user/milton-voice-stage-waiting");
+  expect([
+    waiting.aggregations[0]!.perSeriesAligner,
+    waiting.aggregations[0]!.alignmentPeriod,
+    waiting.comparison,
+    waiting.thresholdValue,
+    waiting.duration,
+  ]).toEqual(["ALIGN_DELTA", "7200s", "COMPARISON_GT", 1, "0s"]);
   // Fewer than 1 pass in every 5-minute window for 30 minutes, an empty
   // window counting as none, whether or not the log metric writes zeros.
   const reap = spec("milton-voice-worker: no reap pass for 30 min");

@@ -2,16 +2,15 @@
 // audio lives, and where the worker writes provider windows. Every object name
 // is built here from an account id, a recording id and a track role, never
 // from a caller's text, under one of three prefixes the bucket's lifecycle
-// rules know: staging/ (1-day TTL), audio/ and stt-raw/ (1-day TTL).
-import type { TrackRole } from "@milton/voice/types";
+// rules know: staging/ (1-day TTL), audio/ and stt-raw/ (1-day TTL: provider
+// windows and the transcript each returned).
+import { ACCOUNT_ID, UUID, type TrackRole } from "@milton/voice/types";
 import { GoogleError, type Fetch } from "./google";
+import { inPool } from "./pool";
 
-const ACCOUNT_ID = /^[A-Za-z0-9_-]{1,128}$/;
-const RECORDING_ID =
-  /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
 const checked = (userId: string, recordingId?: string) => {
   if (!ACCOUNT_ID.test(userId)) throw new Error("invalid account id");
-  if (recordingId !== undefined && !RECORDING_ID.test(recordingId))
+  if (recordingId !== undefined && !UUID.test(recordingId))
     throw new Error("invalid recording id");
 };
 
@@ -33,20 +32,66 @@ export function audioObject(
   checked(userId, recordingId);
   return `audio/${userId}/${recordingId}/${role}.flac`;
 }
-/** One provider window of a long track, deleted once transcribed. */
-export function sttRawObject(
+/** A window's name in stt-raw/: its index in the track's plan, and for a
+ * piece of a window split after a cut-off reply (transcribe.ts), the piece's
+ * number, from 1. */
+const windowName = (role: TrackRole, window: number, part?: number) => {
+  if (!Number.isInteger(window) || window < 0)
+    throw new Error("invalid window");
+  if (part !== undefined && (!Number.isInteger(part) || part < 1))
+    throw new Error("invalid window part");
+  return `${role}-${window}${part ? `.${part}` : ""}`;
+};
+/** A window's object in stt-raw/. `key` hashes the track's bytes, the
+ * provider and the window's bounds, so another recording, track, window or
+ * stored file never matches, and a piece never shares its parent's name
+ * (pieces of each split are numbered from 1 again). */
+const windowObject = (
   userId: string,
   recordingId: string,
   role: TrackRole,
   window: number,
-) {
+  key: string,
+  part: number | undefined,
+  extension: "flac" | "json",
+) => {
   checked(userId, recordingId);
-  return `stt-raw/${userId}/${recordingId}/${role}-${window}.flac`;
+  if (!/^[0-9a-f]{32}$/.test(key)) throw new Error("invalid window key");
+  return `stt-raw/${userId}/${recordingId}/${windowName(role, window, part)}-${key}.${extension}`;
+};
+/** One provider window of a long track, deleted once transcribed. */
+export const sttRawObject = (
+  userId: string,
+  recordingId: string,
+  role: TrackRole,
+  window: number,
+  key: string,
+  part?: number,
+) => windowObject(userId, recordingId, role, window, key, part, "flac");
+/** One window's transcript as the provider returned it, kept so a retry of
+ * the same audio and window re-uses it instead of paying again. It holds
+ * transcript text: removed once the transcript is published, with the
+ * recording's or account's storage, and by the bucket's one-day rule. */
+export const sttResultObject = (
+  userId: string,
+  recordingId: string,
+  role: TrackRole,
+  window: number,
+  key: string,
+  part?: number,
+) => windowObject(userId, recordingId, role, window, key, part, "json");
+/** Every stt-raw/ object of one recording: its windows and their results. */
+export function sttRawPrefix(userId: string, recordingId: string) {
+  checked(userId, recordingId);
+  return `stt-raw/${userId}/${recordingId}/`;
 }
+/** The bucket's top-level prefixes, each {prefix}/{account}/{recording}/:
+ * every object the voice services write is under one. */
+export const VOICE_PREFIXES = ["staging", "audio", "stt-raw"] as const;
 /** Every prefix holding one account's objects. */
 export function accountPrefixes(userId: string) {
   checked(userId);
-  return [`staging/${userId}/`, `audio/${userId}/`, `stt-raw/${userId}/`];
+  return VOICE_PREFIXES.map((prefix) => `${prefix}/${userId}/`);
 }
 /** Every prefix holding one recording's objects. */
 export function recordingPrefixes(userId: string, recordingId: string) {
@@ -64,8 +109,9 @@ export interface GcsObject {
   generation: string;
 }
 
-/** Per-call options: a caller's signal, and for reads and copies the
- * generation they must see. Every call also has its own deadline. */
+/** Per-call options: a caller's signal (reads and copies also take the
+ * generation they must see, in their own options). Every call also has its
+ * own deadline. */
 export interface CallOptions {
   signal?: AbortSignal;
 }
@@ -73,8 +119,11 @@ export interface CallOptions {
 export interface GcsClient {
   /** gs://bucket/object, for a provider that reads the bucket itself. */
   uri(object: string): string;
-  /** A resumable upload session for exactly `size` bytes; the returned URI is
-   * the upload's only credential. */
+  /** A resumable upload session that declares `size` bytes; the returned URI
+   * is the upload's only credential. Nothing here relies on Cloud Storage
+   * holding the session to that size (x-upload-content-length): a holder of
+   * the URI may upload more, which finalize refuses (its declared size) and
+   * the bucket's one-day rule on staging/ deletes (docs/voice.md). */
   createUploadSession(
     object: string,
     options: { size: number; crc32c?: string },
@@ -92,11 +141,14 @@ export interface GcsClient {
     end: number,
     options?: CallOptions & { generation?: string },
   ): Promise<Uint8Array>;
+  /** The whole object, in a buffer of its own that the caller owns and may
+   * free (transcribe.ts frees a track's file once it is decoded). */
   read(object: string, options?: CallOptions): Promise<Uint8Array>;
+  /** Stores an object, as audio/flac unless another type is named. */
   write(
     object: string,
     bytes: Uint8Array,
-    options?: CallOptions,
+    options?: CallOptions & { contentType?: string },
   ): Promise<void>;
   /** Copies `from` to `to`; with sourceGeneration, only that generation. */
   copy(
@@ -106,16 +158,23 @@ export interface GcsClient {
   ): Promise<void>;
   /** Deletes one object; a missing one is no error. */
   deleteObject(object: string, options?: CallOptions): Promise<void>;
-  /** Deletes up to `limit` objects under `prefix` and says how many remain
-   * (0 only once a full listing finds none). */
+  /** Deletes up to DELETE_PREFIX_LIMIT objects under `prefix` and says how
+   * many remain (0 only once a full listing finds none). `signal` stops it
+   * between calls and aborts those in flight; `onDeleted` is told of each
+   * delete as it lands, so a caller stopped part-way knows it got somewhere. */
   deletePrefix(
     prefix: string,
-    limit?: number,
+    options?: CallOptions & { onDeleted?: () => void },
   ): Promise<{ deleted: number; remaining: number }>;
-  /** One page of objects under `prefix`, with when each last changed. */
+  /** One page of objects under `prefix`, in name order, with when each last
+   * changed; from `startOffset` (that name or any after it) when given. */
   listObjects(
     prefix: string,
-    options?: CallOptions & { maxResults?: number; pageToken?: string },
+    options?: CallOptions & {
+      maxResults?: number;
+      pageToken?: string;
+      startOffset?: string;
+    },
   ): Promise<{ items: { name: string; updated?: string }[]; next?: string }>;
 }
 
@@ -127,6 +186,18 @@ const deadline = (signal: AbortSignal | undefined, ms: number) =>
   signal
     ? AbortSignal.any([signal, AbortSignal.timeout(ms)])
     : AbortSignal.timeout(ms);
+
+/** Deletes one prefix clear runs at once. One at a time, at roughly 50 ms a
+ * delete (typical, not measured here), 10,000 objects take over 8 minutes;
+ * 16 at once take about 30 s. Cloud Storage
+ * advises ramping past about 1,000 writes a second per bucket gradually, and
+ * 16 in flight stays well under that. */
+export const DELETE_CONCURRENCY = 16;
+/** Objects one prefix clear deletes before it reports what remains: about
+ * 30 s at DELETE_CONCURRENCY (above), so a reap item, a cleanup or one pass
+ * of a purge ends within its own deadline. A caller that finds some left
+ * calls again (the purge's next pass, the reaper's next pass). */
+export const DELETE_PREFIX_LIMIT = 10_000;
 
 const API = "https://storage.googleapis.com";
 /** Upload sessions may only be resumed at Cloud Storage itself. */
@@ -168,14 +239,21 @@ export function cloudStorage(options: {
     {
       maxResults = 1000,
       pageToken,
+      startOffset,
       signal,
-    }: { maxResults?: number; pageToken?: string; signal?: AbortSignal } = {},
+    }: {
+      maxResults?: number;
+      pageToken?: string;
+      startOffset?: string;
+      signal?: AbortSignal;
+    } = {},
   ) => {
     const query = new URLSearchParams({
       prefix,
       maxResults: String(maxResults),
       fields: "items(name,updated),nextPageToken",
       ...(pageToken ? { pageToken } : {}),
+      ...(startOffset ? { startOffset } : {}),
     });
     const body = (await (
       await call(`${API}/storage/v1/b/${bucket}/o?${query}`, { signal })
@@ -274,8 +352,10 @@ export function cloudStorage(options: {
         `${API}/upload/storage/v1/b/${bucket}/o?uploadType=media&name=${encodeURIComponent(object)}`,
         {
           method: "POST",
-          headers: { "content-type": "audio/flac" },
-          body: new Blob([bytes as Uint8Array<ArrayBuffer>]),
+          headers: { "content-type": options.contentType ?? "audio/flac" },
+          // The bytes themselves, not a Blob of them: a Blob copies a
+          // window's 19 MB once more while it uploads.
+          body: bytes as Uint8Array<ArrayBuffer>,
           signal: options.signal,
         },
       );
@@ -285,6 +365,9 @@ export function cloudStorage(options: {
       // A rewrite inside one bucket and storage class finishes in one call;
       // a large or cross-class one returns a token to continue with. Pinned
       // to a generation, a later upload to `from` is never what is copied.
+      // A track is at most MAX_TRACK_BYTES (484 MB), so even a rewrite that
+      // moved only 8 MB a call would finish in 61; the cap only ends a
+      // service that keeps answering "not done".
       let token: string | undefined;
       for (let round = 0; round < 64; round++) {
         const query = new URLSearchParams();
@@ -320,26 +403,42 @@ export function cloudStorage(options: {
       });
       await response.body?.cancel();
     },
-    async deletePrefix(prefix, limit = 10_000) {
+    async deletePrefix(prefix, { signal, onDeleted } = {}) {
       if (!prefix.endsWith("/") || prefix.split("/").length < 3)
         throw new Error("prefix must name an account or recording");
       let deleted = 0;
       let page: string | undefined;
+      let first = true;
       do {
-        const { items, next } = await listPage(prefix, { pageToken: page });
-        for (const { name } of items) {
-          if (deleted >= limit) break;
-          await client.deleteObject(name);
-          deleted++;
-        }
+        const { items, next } = await listPage(prefix, {
+          pageToken: page,
+          signal,
+        });
+        // A first listing that is empty and ends there: nothing to delete
+        // and nothing to check again.
+        if (first && !items.length && !next)
+          return { deleted: 0, remaining: 0 };
+        first = false;
+        const batch = items.slice(0, DELETE_PREFIX_LIMIT - deleted);
+        // The first failed delete starts no more and is thrown once those
+        // in flight finish, so a caller never counts a prefix cleared unless
+        // every delete succeeded.
+        await inPool(batch.length, DELETE_CONCURRENCY, async (n) => {
+          await client.deleteObject(batch[n]!.name, { signal });
+          onDeleted?.();
+        });
+        deleted += batch.length;
         page = next;
-      } while (page && deleted < limit);
+      } while (page && deleted < DELETE_PREFIX_LIMIT);
       // Empty only when a listing followed to its end finds nothing: a page
       // can come back empty while later pages still hold objects.
       let remaining = 0;
       page = undefined;
       do {
-        const { items, next } = await listPage(prefix, { pageToken: page });
+        const { items, next } = await listPage(prefix, {
+          pageToken: page,
+          signal,
+        });
         remaining += items.length;
         page = next;
       } while (remaining === 0 && page);
@@ -350,6 +449,17 @@ export function cloudStorage(options: {
   return client;
 }
 
+/** Whether `error` is a call stopped because its budget ran out, rather
+ * than a fault: a timed-out or aborted call once the budget is `spent`.
+ * With budget left the same errors are faults: a metadata token's own 5 s
+ * timeout (google.ts), for one. */
+export const stoppedByBudget = (error: unknown, spent: boolean) =>
+  spent &&
+  typeof error === "object" &&
+  error !== null &&
+  "name" in error &&
+  (error.name === "TimeoutError" || error.name === "AbortError");
+
 /** Clears one removed recording's storage: ends every upload session it
  * tracked, then deletes every object under its prefixes. True only when a
  * full listing then finds none; any failed call throws, so the caller keeps
@@ -359,10 +469,11 @@ export async function clearRecordingStorage(
   userId: string,
   recordingId: string,
   sessionUris: readonly string[],
+  options: CallOptions = {},
 ) {
-  for (const uri of sessionUris) await gcs.abortUploadSession(uri);
+  for (const uri of sessionUris) await gcs.abortUploadSession(uri, options);
   let remaining = 0;
   for (const prefix of recordingPrefixes(userId, recordingId))
-    remaining += (await gcs.deletePrefix(prefix)).remaining;
+    remaining += (await gcs.deletePrefix(prefix, options)).remaining;
   return remaining === 0;
 }

@@ -927,7 +927,8 @@ export const oauthMultiGrantStages: readonly IntegrationStage<AuthIntegrationCon
           });
           assert.equal(web.status, 400);
           // An https-only registration is web, byte for byte as before but for
-          // its new client ID and issue time.
+          // its new client ID and issue time, and milton:voice, which native
+          // stores on every registration but only a voice sign-in may ask for.
           const https = await register({
             redirect_uris: ["https://assistant.example.invalid/callback"],
           });
@@ -942,7 +943,7 @@ export const oauthMultiGrantStages: readonly IntegrationStage<AuthIntegrationCon
             JSON.stringify(rest),
             JSON.stringify({
               scope:
-                "openid offline_access milton:read profile email milton:write",
+                "openid offline_access milton:read profile email milton:write milton:voice",
               client_name: "Fictional native assistant",
               redirect_uris: ["https://assistant.example.invalid/callback"],
               token_endpoint_auth_method: "none",

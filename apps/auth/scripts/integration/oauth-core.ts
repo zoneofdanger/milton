@@ -1932,4 +1932,233 @@ export const oauthCoreStages: readonly IntegrationStage<AuthIntegrationContext>[
         }
       },
     },
+    {
+      name: "voice-resource-loopback-app-only",
+      description:
+        "the voice resource reaches only a client that registered for it, asking for it alone from 127.0.0.1 on any port; discovery never lists milton:voice; an MCP client, an MCP refresh and a document client cannot reach it; a voice token reaches neither MCP's binding nor UserInfo",
+      run: async (ctx) => {
+        await ctx.ensureSignedInPerson();
+        const assistant = await ctx.ensureAssistant();
+        const service = await ctx.ensureService();
+        const { call, authorize, mcpPool } = ctx;
+        const voice = "https://voice.meetmilton.com";
+        const mcp = "https://mcp.meetmilton.com/mcp";
+        const rawToken = (body: Record<string, string>) =>
+          service.handler(
+            new Request(ISSUER + "/oauth2/token", {
+              method: "POST",
+              headers: { "content-type": "application/x-www-form-urlencoded" },
+              body: new URLSearchParams(body),
+            }),
+            TEST_PEER,
+          );
+        const errorOf = async (r: Response) => {
+          const at = r.headers.get("location");
+          if (at) return new URL(at, AUTH_ORIGIN).searchParams.get("error");
+          return ((await r.json()) as { error?: string }).error;
+        };
+        const ask = (
+          clientId: string,
+          redirect: string,
+          scope: string,
+          resource: string,
+          verifier = secret(),
+        ) =>
+          call(
+            "/oauth2/authorize?" +
+              new URLSearchParams({
+                client_id: clientId,
+                redirect_uri: redirect,
+                response_type: "code",
+                scope,
+                code_challenge: createHash("sha256")
+                  .update(verifier)
+                  .digest("base64url"),
+                code_challenge_method: "S256",
+                state: secret(),
+                resource,
+              }),
+          );
+
+        // Discovery lists only the MCP scopes.
+        for (const path of [
+          "/.well-known/oauth-authorization-server",
+          "/.well-known/openid-configuration",
+        ])
+          assert.deepEqual(
+            (
+              (await (await call(path)).json()) as {
+                scopes_supported: string[];
+              }
+            ).scopes_supported,
+            [
+              "openid",
+              "profile",
+              "email",
+              "offline_access",
+              "milton:read",
+              "milton:write",
+            ],
+            path,
+          );
+
+        // A client registered for MCP alone cannot ask for voice, and its MCP
+        // grant cannot be refreshed into a voice token.
+        assert.equal(
+          await errorOf(
+            await ask(
+              assistant.client_id,
+              "https://assistant.example.invalid/callback",
+              "offline_access milton:voice",
+              voice,
+            ),
+          ),
+          "invalid_target",
+        );
+        const mcpGrant = await authorize(
+          assistant,
+          "openid offline_access milton:read milton:write",
+          mcp,
+        );
+        const widened = await rawToken({
+          grant_type: "refresh_token",
+          refresh_token: mcpGrant.refresh_token!,
+          client_id: assistant.client_id,
+          client_secret: assistant.client_secret,
+          resource: voice,
+        });
+        assert.equal(widened.status, 400);
+        assert.equal(await errorOf(widened), "invalid_target");
+        // Nor can a document client, which is linked to MCP only.
+        const document = await ctx.documentClient("voice-ask");
+        assert.equal(
+          await errorOf(
+            await ask(
+              document,
+              "https://documents.example.invalid/callback",
+              "offline_access milton:voice",
+              voice,
+            ),
+          ),
+          "invalid_target",
+        );
+
+        // The Mac app, exactly as it registers, signs in and refreshes, on
+        // another port than it registered.
+        const registered = await call("/oauth2/register", {
+          application_type: "native",
+          client_name: "Milton Voice for Mac",
+          grant_types: ["authorization_code", "refresh_token"],
+          redirect_uris: ["http://127.0.0.1:53124/callback"],
+          resources: [voice],
+          response_types: ["code"],
+          scope: "offline_access milton:voice",
+          token_endpoint_auth_method: "none",
+        });
+        assert.equal(registered.status, 201);
+        const mac = (await registered.json()) as {
+          client_id: string;
+          resources: string[];
+        };
+        assert(mac.resources.includes(voice));
+        // A Mac client asking for anything more, or for MCP with
+        // milton:voice, is refused before any code.
+        for (const [scope, resource] of [
+          ["openid offline_access milton:voice", voice],
+          ["offline_access milton:voice", mcp],
+        ] as const)
+          assert.equal(
+            (
+              await ask(
+                mac.client_id,
+                "http://127.0.0.1:61001/callback",
+                scope,
+                resource,
+              )
+            ).status,
+            400,
+            `${scope} for ${resource}`,
+          );
+        const verifier = secret();
+        const redirect = "http://127.0.0.1:61000/callback";
+        const asked = await ask(
+          mac.client_id,
+          redirect,
+          "offline_access milton:voice",
+          voice,
+          verifier,
+        );
+        const consent = new URL(asked.headers.get("location")!, AUTH_ORIGIN);
+        assert.equal(consent.pathname, "/consent");
+        assert.equal(
+          consent.searchParams.get("scope"),
+          "offline_access milton:voice",
+        );
+        // Allow posts no scope: the request's own.
+        const allowed = await call("/oauth2/consent", {
+          accept: true,
+          oauth_query: consent.searchParams.toString(),
+        });
+        assert.equal(allowed.status, 200);
+        const back = new URL(((await allowed.json()) as { url: string }).url);
+        assert.equal(back.origin + back.pathname, redirect);
+        const exchanged = await rawToken({
+          grant_type: "authorization_code",
+          code: back.searchParams.get("code")!,
+          redirect_uri: redirect,
+          client_id: mac.client_id,
+          code_verifier: verifier,
+          resource: voice,
+        });
+        assert.equal(exchanged.status, 200);
+        const grant = (await exchanged.json()) as {
+          access_token: string;
+          refresh_token?: string;
+          id_token?: string;
+          scope: string;
+        };
+        assert(grant.refresh_token, "a voice sign-in's refresh token");
+        assert.equal(grant.id_token, undefined);
+        const claims = decodeJwt(grant.access_token);
+        assert.equal(claims.aud, voice);
+        assert.equal(claims.scope, "offline_access milton:voice");
+        assert.equal(claims.iss, ISSUER);
+        const status = (resource: string) =>
+          mcpPool
+            .query(
+              "select milton_guard.binding_status($1,$2,$3,$4,$5) as binding",
+              [
+                claims.miltonBinding,
+                claims.sub,
+                mac.client_id,
+                ["milton:voice"],
+                [resource],
+              ],
+            )
+            .then((r) => r.rows[0].binding);
+        assert(await status(voice), "the voice API's check passes");
+        assert.equal(await status(mcp), null, "MCP's check refuses it");
+        const userinfo = await service.handler(
+          new Request(ISSUER + "/oauth2/userinfo", {
+            headers: { authorization: "Bearer " + grant.access_token },
+          }),
+          TEST_PEER,
+        );
+        assert.notEqual(userinfo.status, 200, "UserInfo refuses it");
+        await userinfo.body?.cancel();
+        const rotated = await rawToken({
+          grant_type: "refresh_token",
+          refresh_token: grant.refresh_token,
+          client_id: mac.client_id,
+          resource: voice,
+        });
+        assert.equal(rotated.status, 200);
+        assert.equal(
+          decodeJwt(
+            ((await rotated.json()) as { access_token: string }).access_token,
+          ).aud,
+          voice,
+        );
+      },
+    },
   ];

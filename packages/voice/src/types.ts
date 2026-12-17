@@ -2,10 +2,17 @@
 // of Drizzle 0019 (server/src/store/schema.ts); a value outside them is refused
 // by the database too.
 
+/** A recording's id, and any voice uuid a request or task names: the
+ * canonical lowercase form, as the Mac app makes it and Postgres prints it. */
+export const UUID =
+  /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
+/** An account id as voice object names and tasks accept it (users.id):
+ * nothing that could step out of a bucket prefix. */
+export const ACCOUNT_ID = /^[A-Za-z0-9_-]{1,128}$/;
+
 export const RECORDING_STATUSES = [
   "uploading",
   "quota_paused",
-  "byok_key_error",
   "transcribing",
   "transcript_ready",
   "summarizing",
@@ -14,17 +21,6 @@ export const RECORDING_STATUSES = [
   "failed",
 ] as const;
 export type RecordingStatus = (typeof RECORDING_STATUSES)[number];
-
-export const STT_JOB_STATUSES = [
-  "queued",
-  "submitting",
-  "ambiguous",
-  "processing",
-  "completed",
-  "deleted",
-  "failed",
-] as const;
-export type SttJobStatus = (typeof STT_JOB_STATUSES)[number];
 
 export const CAPTURE_MODES = ["dual_track", "mic_only"] as const;
 export type CaptureMode = (typeof CAPTURE_MODES)[number];
@@ -41,12 +37,6 @@ export type SpeakerRole = (typeof SPEAKER_ROLES)[number];
 
 export const CHUNK_KINDS = ["transcript", "summary"] as const;
 export type ChunkKind = (typeof CHUNK_KINDS)[number];
-
-export const TITLE_SOURCES = ["ai", "user"] as const;
-export type TitleSource = (typeof TITLE_SOURCES)[number];
-
-/** A provider id, as voice_byok_keys.provider and voice_stt_jobs.provider check it. */
-export const PROVIDER_ID_PATTERN = /^[a-z0-9_-]{2,32}$/;
 
 // Audio format the Mac app uploads (Core Audio FLAC): 16 kHz, mono, 16-bit.
 export const SAMPLE_RATE_HZ = 16_000;
@@ -77,27 +67,47 @@ export const MAX_TRACK_SAMPLES = (MAX_RECORDING_MS / 1000) * SAMPLE_RATE_HZ;
 export const MAX_TRACK_BYTES = Math.ceil(
   (MAX_RECORDING_MS / 1000) * SAMPLE_RATE_HZ * (BITS_PER_SAMPLE / 8) * 1.05,
 );
-/** gemini-3.5-transcribe diarizes at most 30 minutes per request; windows stay
- * at 25 minutes or less, overlap included, to keep a margin. */
-export const GEMINI_DIARIZATION_LIMIT_MS = 30 * 60 * 1000;
-export const GEMINI_CHUNK_MAX_MS = 25 * 60 * 1000;
+/** Longest audio one transcription request sends, overlap included: 10
+ * minutes. gemini-3.5-transcribe diarizes at most 30 minutes a request, but
+ * the reply is the limit that matters: at about 2,250 output tokens a minute
+ * of fast speech (150 words, each with two timestamps), 25 minutes is 56k to
+ * 70k tokens, which a stage could start only in its first 285 s
+ * (transcribe.ts, callMs: 405 s of its 690 s) and which, cut off at the
+ * model's output limit, is paid for twice. Ten minutes is about 22,500
+ * tokens, may start until 510 s into a stage (callMs: 180 s), and a cut-off
+ * one wastes 10 minutes, not 25. The cost is overlap: each window after the
+ * first sends the 30 s before its cut again (WINDOW_OVERLAP_MS), so a window
+ * cut at its bound sends 30 s in 10 minutes again (5 percent) where one of
+ * 25 minutes sent 30 s in 25 (2 percent): about 3 percent more audio sent
+ * and counted for a long call. */
+export const GEMINI_CHUNK_MAX_MS = 10 * 60 * 1000;
 /** Gemini audio input tokens per second (measured: 60 s of audio billed 1,500
  * AUDIO tokens), used to settle reservations on what the provider counted. */
 export const GEMINI_AUDIO_TOKENS_PER_SECOND = 25;
-/** Gemini transcribes each track: a dual-track period can use twice its
- * recorded seconds of provider audio. */
-export const FAIR_USE_GEMINI_SECONDS_PER_PERIOD = 2 * PAID_VOICE_SECONDS;
 /** The provider audio seconds a period may use beside its recorded allowance
- * (36,000 paid, 7,200 trial, 0 otherwise): at that cap new recordings wait in
- * quota_paused, so retries and re-runs never spend Gemini without bound. */
+ * (54,000 paid, 10,800 trial, 0 otherwise). Three times, not two: Gemini
+ * transcribes each track, so a period of dual-track calls legitimately costs
+ * twice its recorded seconds (a little more with the 30 s window overlaps),
+ * and a cap at exactly that would pause a heavy user on their first retry.
+ * The third share is headroom for retries and the person's Retry. At the cap
+ * a recording waits in quota_paused, its audio kept, and no transcription try
+ * starts (checked before every try, not only at finalize), so retries never
+ * spend Gemini without bound. */
 export function fairUseGeminiSeconds(allowanceSeconds: number): number {
-  return 2 * allowanceSeconds;
+  return 3 * allowanceSeconds;
 }
-/** Summary output cap (gemini-4-hydrogen maxOutputTokens). */
+/** Summary output cap (gemini-4-hydrogen maxOutputTokens). Gemini's
+ * documentation (read 2026-12-16) counts thinking tokens against it; it gives
+ * no output limit for this model, so it is not raised (docs/voice.md, "Long
+ * calls"). */
 export const SUMMARY_MAX_OUTPUT_TOKENS = 8_192;
-/** Summaries tried per recording before it is summary_failed; the transcript
- * stays readable meanwhile. */
-export const MAX_SUMMARIZE_ATTEMPTS = 3;
+/** The summary's Markdown is asked to stay within this many words, however
+ * long the call: at about 1.5 tokens a word with its Markdown, about 900
+ * tokens, and the title, the two or three sentences of tldr, a few speaker
+ * suggestions and the JSON around them well under 1,000 more, so over 6,000
+ * of SUMMARY_MAX_OUTPUT_TOKENS stay for the model's low thinking. A bound
+ * the model is told, not one the code enforces. */
+export const SUMMARY_MAX_WORDS = 600;
 /** Database bounds (0019 checks). */
 export const MAX_TITLE_CHARS = 200;
 export const MAX_NAME_CHARS = 100;
@@ -105,44 +115,11 @@ export const MAX_SUGGESTION_EVIDENCE_CHARS = 500;
 export const MAX_CHUNK_CHARS = 8_000;
 export const MAX_SUMMARY_MARKDOWN_BYTES = 262_144;
 
-export interface Recording {
-  id: string;
-  title: string | null;
-  titleSource: TitleSource | null;
-  captureMode: CaptureMode;
-  audioRetention: AudioRetention;
-  status: RecordingStatus;
-  syncSeq: number;
-  recordedAt: Date;
-  durationMs: number | null;
-  space: string | null;
-  deletedAt: Date | null;
-}
-
-export interface Speaker {
-  id: string;
-  recordingId: string;
-  rawLabel: string;
-  displayName: string | null;
-  role: SpeakerRole;
-  personId: string | null;
-}
-
-export interface Segment {
-  speakerId: string;
-  seq: number;
-  startMs: number;
-  endMs: number;
-  text: string;
-  bleedSuppressed: boolean;
-}
-
 export interface Chunk {
   kind: ChunkKind;
   chunkIndex: number;
   startMs: number | null;
   endMs: number | null;
-  speakerIds: string[];
   speakerNames: string[];
   content: string;
 }
@@ -158,13 +135,6 @@ export interface Summary {
   tldr: string;
   markdown: string;
   speakerSuggestions: SpeakerSuggestion[];
-}
-
-/** One change a sync reports: the recording as it is now, or its tombstone. */
-export interface SyncChange {
-  recordingId: string;
-  syncSeq: number;
-  deleted: boolean;
 }
 
 /** A time range in milliseconds from the start of a track. */

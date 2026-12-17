@@ -1,10 +1,10 @@
-import type { SQL } from "drizzle-orm";
+import { sql, type SQL } from "drizzle-orm";
 import {
   verifiedDatabaseOptions,
   type VerifiedDatabaseOptions,
 } from "@milton/runtime/database-url";
 import { StoreError } from "./errors";
-import { logUnexpected } from "../error-log";
+import { attachErrorReason, errorReason, logUnexpected } from "../error-log";
 import { Pool, type PoolClient } from "pg";
 import { PgDialect } from "drizzle-orm/pg-core";
 
@@ -16,6 +16,21 @@ export interface StoreSession {
 export interface StoreDatabase extends StoreSession {
   transaction<T>(work: (tx: StoreSession) => Promise<T>): Promise<T>;
   withConnection<T>(work: (db: StoreDatabase) => Promise<T>): Promise<T>;
+}
+
+/** Runs `work`'s reads in one read-only REPEATABLE READ transaction, so they
+ * all see one snapshot: a write committed between two of them (a deletion,
+ * a new summary) is seen by neither, never by one alone. */
+export function readSnapshot<T>(
+  db: StoreDatabase,
+  work: (tx: StoreSession) => Promise<T>,
+): Promise<T> {
+  return db.transaction(async (tx) => {
+    await tx.query(
+      sql`SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY`,
+    );
+    return work(tx);
+  });
 }
 
 /** How long a connection may sit idle and still be handed out. The pool's idle
@@ -264,12 +279,27 @@ export function databaseFailure(error: unknown): StoreError {
     }
     error = "cause" in error ? error.cause : undefined;
   }
+  const sqlState =
+    typeof logged === "object" && logged !== null && "code" in logged
+      ? String(logged.code)
+      : "";
   logUnexpected("store", logged);
-  return new StoreError(
+  const failure = new StoreError(
     "store_unavailable",
     "The memo store is unavailable. Try again.",
   );
+  if (/^2[23][0-9A-Z]{3}$/.test(sqlState))
+    return attachErrorReason(failure, DATA_REJECTED);
+  return failure;
 }
+
+const DATA_REJECTED = "data_rejected";
+/** Whether `error` is a statement the database refused for its data
+ * (SQLSTATE class 22, a data exception, or 23, an integrity constraint,
+ * beyond the two mapped to their own codes), as databaseFailure mapped it:
+ * the same statement would be refused again. */
+export const dataRejected = (error: unknown) =>
+  error instanceof StoreError && errorReason(error) === DATA_REJECTED;
 
 /** `db`, whatever its adapter, with every database failure mapped through
  * databaseFailure: its own queries, its transactions' and connections' queries,

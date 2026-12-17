@@ -181,6 +181,25 @@ to, so it runs in this order, after a snapshot:
    it refuses with nothing recorded; run it again after.
 5. Once the voice login has its password, the role audit with `MILTON_SERVICE=voice`.
 
+The voice hardening release (`0020`) has one runbook, with its services and rollback:
+[releases](releases.md#the-voice-hardening-release-0020). Its schema steps, all before
+any new code serves:
+
+1. A snapshot, then, as `neondb_owner`,
+   `SELECT default_version FROM pg_available_extensions WHERE name = 'btree_gin'`: one
+   row, or stop (Neon lists the extension; this has not been checked on Milton's
+   project).
+2. Drizzle `0020_voice_retries` as `neondb_owner`: additive but for replacing
+   `voice_chunks`' search index, which no code names; traffic may stay open. It creates
+   `btree_gin`.
+3. Owner file `020-voice-retries-roles.sql` as `neondb_owner`, which also revokes the
+   voice login's `connection_keys` grants.
+4. The native auth migrator, which applies `013-voice-drop-key-status`.
+5. The role audit with `MILTON_SERVICE=voice`, which now also requires 020's grants and
+   refuses a voice login that can read `connection_keys` or execute
+   `connection_key_status`, then with `MILTON_SERVICE=mcp`: `ok` for both before the code
+   release, as for every grant change.
+
 ## Neon lessons
 
 - **Neon drops connect-time limits.** Its proxy and pooler drop the

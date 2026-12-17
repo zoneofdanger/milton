@@ -1,17 +1,11 @@
-// The speech-to-text seam. Milton's default provider is Vertex AI
-// gemini-3.5-transcribe (gemini-transcribe.ts); a person's own provider key
-// (voice_byok_keys) selects another registered under its id, so adding one
-// (Deepgram, ElevenLabs, OpenAI, Speechmatics, gemini-transcribe-1, ...) is a
-// new module and a registry entry, with no schema change.
-import {
-  PROVIDER_ID_PATTERN,
-  type TimeRange,
-  type TrackRole,
-} from "../types.ts";
+// The speech-to-text seam: one track in, timed diarized utterances and billed
+// audio seconds out. Milton's only provider is Vertex AI
+// gemini-3.5-transcribe (gemini-transcribe.ts); another would be a new module
+// behind the same interface.
+import type { TimeRange, TrackRole } from "../types.ts";
 
-/** Where a track's audio is: a Cloud Storage object, or the bytes themselves. */
-export type AudioSource =
-  { kind: "gcs"; uri: string } | { kind: "inline"; data: Uint8Array };
+/** Where a track's audio is: a Cloud Storage object the provider reads. */
+export type AudioSource = { uri: string };
 
 export interface TranscribeTrackInput {
   audio: AudioSource;
@@ -51,25 +45,18 @@ export interface TrackTranscript {
 }
 
 export interface TranscriptionProvider {
-  /** Matches PROVIDER_ID_PATTERN, as stored in voice_stt_jobs.provider. */
+  /** Names the provider in a stored window's key (transcribe.ts). */
   readonly id: string;
-  /** Longest audio one request may carry, if the provider has a limit. */
-  readonly maxRequestMs?: number;
   transcribeTrack(input: TranscribeTrackInput): Promise<TrackTranscript>;
 }
 
-/** Builds a provider from a person's decrypted key, for BYOK providers. */
-export type ProviderFactory = (credentials: {
-  apiKey: string;
-}) => TranscriptionProvider;
-
 export type TranscriptionErrorCode =
-  | "unknown_provider"
   | "invalid_input"
   | "too_long"
   | "http_error"
   | "malformed_response"
-  | "truncated"
+  /** The reply stopped at the model's output limit (MAX_TOKENS). */
+  | "cut_off"
   | "blocked";
 
 export class TranscriptionError extends Error {
@@ -77,58 +64,37 @@ export class TranscriptionError extends Error {
   /** True when the same request may succeed later (rate limit, outage). */
   readonly retryable: boolean;
   readonly status: number | undefined;
+  /** True when the provider's successful reply arrived and was then found
+   * wanting (cut off, blocked, unreadable): the provider bills it. */
+  readonly replied: boolean;
   constructor(
     code: TranscriptionErrorCode,
     retryable = false,
     status?: number,
+    replied = false,
   ) {
     super(`transcription_${code}${status ? `_${status}` : ""}`);
     this.name = "TranscriptionError";
     this.code = code;
     this.retryable = retryable;
     this.status = status;
+    this.replied = replied;
   }
 }
 
-/** Providers by id: ready ones (Milton's own credentials) and factories for
- * providers that need the person's key. One id names one provider. */
-export class TranscriptionProviderRegistry {
-  readonly #ready = new Map<string, TranscriptionProvider>();
-  readonly #factories = new Map<string, ProviderFactory>();
-
-  register(provider: TranscriptionProvider): this {
-    this.#claim(provider.id);
-    this.#ready.set(provider.id, provider);
-    return this;
-  }
-
-  registerFactory(id: string, factory: ProviderFactory): this {
-    this.#claim(id);
-    this.#factories.set(id, factory);
-    return this;
-  }
-
-  /** The provider for id: a ready one, or one built from the person's key. */
-  resolve(id: string, credentials?: { apiKey: string }): TranscriptionProvider {
-    const ready = this.#ready.get(id);
-    if (ready) return ready;
-    const factory = this.#factories.get(id);
-    if (factory && credentials) {
-      const provider = factory(credentials);
-      if (provider.id !== id) throw new TranscriptionError("unknown_provider");
-      return provider;
-    }
-    throw new TranscriptionError("unknown_provider");
-  }
-
-  ids(): string[] {
-    return [...this.#ready.keys(), ...this.#factories.keys()].sort();
-  }
-
-  #claim(id: string) {
-    if (!PROVIDER_ID_PATTERN.test(id))
-      throw new Error(`invalid provider id: ${id}`);
-    if (this.#ready.has(id) || this.#factories.has(id))
-      throw new Error(`provider already registered: ${id}`);
+/** A successful reply's body stopped by a deadline or abort while it was
+ * read: the provider billed it. It keeps the abort's name, so callers
+ * still see the deadline. */
+export class ReplyAbortedError extends Error {
+  readonly replied = true;
+  constructor(cause: Error) {
+    super(cause.message, { cause });
+    this.name = cause.name;
   }
 }
+
+/** Whether a provider call's error came after its successful reply arrived,
+ * so the call was paid for. */
+export const replyArrived = (error: unknown) =>
+  (error instanceof TranscriptionError && error.replied) ||
+  error instanceof ReplyAbortedError;

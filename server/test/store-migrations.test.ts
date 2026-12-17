@@ -1,9 +1,9 @@
 import { expect, test } from "bun:test";
-import { localStore, storeDatabase } from "./local-store";
+import { localStore, pglite, storeDatabase } from "./local-store";
 import { fixtureStore, memoSave, seedUsers } from "./store-fixtures";
 import { migrationUrl, resultLine } from "../scripts/migrate";
 import { Client } from "pg";
-import { PGlite } from "@electric-sql/pglite";
+import type { PGlite } from "@electric-sql/pglite";
 import { drizzle } from "drizzle-orm/pglite";
 import { migrate } from "drizzle-orm/pglite/migrator";
 import { generateDrizzleJson, generateMigration } from "drizzle-kit/api";
@@ -154,8 +154,8 @@ const installed = async (number: string) => {
     );
     dump = (async () => {
       const pg = from
-        ? await PGlite.create({ loadDataDir: await from })
-        : new PGlite();
+        ? await pglite({ loadDataDir: await from })
+        : await pglite();
       const scratch = await mkdtemp(join(tmpdir(), `milton-${number}-`));
       try {
         await cp(folder, scratch, { recursive: true });
@@ -175,7 +175,7 @@ const installed = async (number: string) => {
     })();
     installs.set(count, dump);
   }
-  return PGlite.create({ loadDataDir: await dump });
+  return pglite({ loadDataDir: await dump });
 };
 
 test("a release passes the owner URL in its own variable, checked, and an empty one is refused", async () => {
@@ -248,7 +248,7 @@ test("db:migrate's result line names only the host and port dialed and the datab
 
 test("the fresh baseline installs once and refuses populated pre-baseline databases atomically", async () => {
   const folder = new URL("../drizzle/", import.meta.url).pathname;
-  const pg = new PGlite();
+  const pg = await pglite();
   try {
     const journal = (await Bun.file(folder + "meta/_journal.json").json()) as {
       entries: { idx: number; tag: string; when: number }[];
@@ -300,13 +300,16 @@ test("the fresh baseline installs once and refuses populated pre-baseline databa
 
 test("schema declarations generate the same surviving tables, constraints and indexes as the baseline", async () => {
   const local = await localStore();
-  const generated = new PGlite();
+  const generated = await pglite();
   try {
     const statements = await generateMigration(
       generateDrizzleJson({}),
       generateDrizzleJson(schema),
     );
-    await generated.exec(statements.join("\n"));
+    // Drizzle declares no extension; 0020 creates the one its index uses.
+    await generated.exec(
+      ["CREATE EXTENSION btree_gin;", ...statements].join("\n"),
+    );
     const actual = await schemaCatalog(local.pg),
       expected = await schemaCatalog(generated);
     // Drizzle cannot declare SET NULL for one column of a composite key; 0019
@@ -397,6 +400,7 @@ test("the runtime has only current grants, its guards hold, and later tables inh
       voice_byok_keys: "",
       voice_chunks: "",
       voice_people: "",
+      voice_reaper: "",
       voice_recordings: "",
       voice_segments: "",
       voice_speakers: "",
@@ -687,9 +691,9 @@ test("0007 adds an empty usage_calls table the legacy group cannot reach and mov
 test("0008 drops usage_daily and the stored daily_calls; the maintenance job deletes usage rows past 90 days in bounded batches", async () => {
   const folder = new URL("../drizzle/", import.meta.url).pathname;
   const scratch = await mkdtemp(join(tmpdir(), "milton-0008-"));
-  const pg = new PGlite();
+  const pg = await pglite();
   // A fresh install through 0008, so later migrations leave this test alone.
-  const current = new PGlite();
+  const current = await pglite();
   try {
     await cp(folder, scratch, { recursive: true });
     const journal = await Bun.file(join(scratch, "meta/_journal.json")).json();
@@ -891,7 +895,7 @@ test("no request path deletes usage rows: only the maintenance job's prune does"
 test("0011 adds stripe_revision; existing trial rows keep their state and start at 0", async () => {
   const folder = new URL("../drizzle/", import.meta.url).pathname;
   const scratch = await mkdtemp(join(tmpdir(), "milton-0011-"));
-  const pg = new PGlite();
+  const pg = await pglite();
   try {
     await cp(folder, scratch, { recursive: true });
     const journal = await Bun.file(join(scratch, "meta/_journal.json")).json();
@@ -1763,7 +1767,7 @@ test("0016 loosens the rounds and request id checks: today's rows stay as they a
 test("0017 adds the request's line and paste rules: stored requests stay, a refused one fails it whole, and the database refuses no request the code accepts", async () => {
   const folder = new URL("../drizzle/", import.meta.url).pathname;
   const scratch = await mkdtemp(join(tmpdir(), "milton-0017-"));
-  const pg = new PGlite();
+  const pg = await pglite();
   try {
     await cp(folder, scratch, { recursive: true });
     const journal = await Bun.file(join(scratch, "meta/_journal.json")).json();
@@ -2187,12 +2191,217 @@ test("0018 drops the five retired tables and six columns, tightens memo_changes_
   }
 }, 30000);
 
+test("0020 adds the retry columns to voice rows as 0019 left them: every row keeps its data, starts a fresh schedule and passes the new check and indexes", async () => {
+  const folder = new URL("../drizzle/", import.meta.url).pathname;
+  const scratch = await mkdtemp(join(tmpdir(), "milton-0020-"));
+  const pg = await installed("0019");
+  try {
+    await cp(folder, scratch, { recursive: true });
+    const journal = await Bun.file(join(scratch, "meta/_journal.json")).json();
+    const entries = journal.entries as { tag: string }[];
+    const at = entries.findIndex((e) => e.tag.startsWith("0020_"));
+    expect(at).toBe(20);
+    const through = (count: number) =>
+      writeFile(
+        join(scratch, "meta/_journal.json"),
+        JSON.stringify({ ...journal, entries: entries.slice(0, count) }),
+      );
+    // Voice rows as 0019 leaves them: recordings in each kind of state, the
+    // old retry counters set (summarize_attempts, voice_stt_jobs.attempts),
+    // one leased, one deleted, with speakers, segments, a summary, a chunk
+    // and a reservation.
+    await seedUsers(pg, "voice-a", "voice-b");
+    await pg.exec(`
+      INSERT INTO voice_accounts(user_id,last_sync_seq) VALUES ('voice-a',6),('voice-b',1);
+      INSERT INTO voice_recordings(id,user_id,sync_seq,capture_mode,audio_retention,status,stage_version,lease_id,lease_expires_at,summarize_attempts,audio_tracks,recorded_at,error_code,deleted_at,finalized_at,updated_at) VALUES
+        ('00000000-0000-4000-8000-000000000001','voice-a',1,'mic_only','keep','failed',3,NULL,NULL,0,'[]','2026-12-01T17:00:00Z','http_error',NULL,'2026-12-01T18:00:00Z','2026-12-02T00:00:00Z'),
+        ('00000000-0000-4000-8000-000000000002','voice-a',2,'dual_track','30d','quota_paused',0,NULL,NULL,0,'[]','2026-12-01T17:00:00Z',NULL,NULL,'2026-12-01T18:00:00Z','2026-12-02T00:00:00Z'),
+        ('00000000-0000-4000-8000-000000000003','voice-a',3,'mic_only','delete_after_stt','transcribing',2,'00000000-0000-4000-8000-0000000000aa','2026-12-02T00:10:00Z',0,'[]','2026-12-01T17:00:00Z',NULL,NULL,'2026-12-01T18:00:00Z','2026-12-02T00:00:00Z'),
+        ('00000000-0000-4000-8000-000000000004','voice-a',4,'mic_only','keep','summarizing',5,NULL,NULL,2,NULL,'2026-12-01T17:00:00Z','summarize_http_error',NULL,'2026-12-01T18:00:00Z','2026-12-02T00:00:00Z'),
+        ('00000000-0000-4000-8000-000000000005','voice-a',5,'mic_only','keep','summary_failed',6,NULL,NULL,3,NULL,'2026-12-01T17:00:00Z','summarize_truncated',NULL,'2026-12-01T18:00:00Z','2026-12-02T00:00:00Z'),
+        ('00000000-0000-4000-8000-000000000006','voice-a',6,'mic_only','keep','ready',4,NULL,NULL,1,NULL,'2026-12-01T17:00:00Z',NULL,'2026-12-03T00:00:00Z','2026-12-01T18:00:00Z','2026-12-02T00:00:00Z'),
+        ('00000000-0000-4000-8000-000000000007','voice-b',1,'mic_only','keep','uploading',0,NULL,NULL,0,NULL,'2026-12-01T17:00:00Z',NULL,NULL,NULL,'2026-12-02T00:00:00Z');
+      INSERT INTO voice_stt_jobs(user_id,recording_id,track_role,provider,status,stage_version,attempts,error_code) VALUES
+        ('voice-a','00000000-0000-4000-8000-000000000001','mic','gemini','failed',3,3,'http_error'),
+        ('voice-a','00000000-0000-4000-8000-000000000003','mic','gemini','processing',2,1,NULL);
+      INSERT INTO voice_speakers(id,user_id,recording_id,raw_label,role) VALUES
+        ('00000000-0000-4000-8000-0000000000b1','voice-a','00000000-0000-4000-8000-000000000004','self','self');
+      INSERT INTO voice_segments(user_id,recording_id,speaker_id,seq,start_ms,end_ms,text) VALUES
+        ('voice-a','00000000-0000-4000-8000-000000000004','00000000-0000-4000-8000-0000000000b1',0,0,1000,'Fictional words about the Ridgeway budget.');
+      INSERT INTO voice_summaries(user_id,recording_id,version,model,is_current,markdown,structured_json) VALUES
+        ('voice-a','00000000-0000-4000-8000-000000000005',1,'fixture','true','- The Ridgeway budget moved.','{"tldr":"It moved."}');
+      INSERT INTO voice_chunks(user_id,recording_id,chunk_index,kind,start_ms,end_ms,content) VALUES
+        ('voice-a','00000000-0000-4000-8000-000000000004',0,'transcript',0,1000,'Fictional words about the Ridgeway budget.');
+      INSERT INTO voice_usage_reservations(recording_id,user_id,period_key,reserved_seconds,settled_at) VALUES
+        ('00000000-0000-4000-8000-000000000002','voice-a','early:2026-12',600,NULL),
+        ('00000000-0000-4000-8000-000000000004','voice-a','early:2026-12',60,'2026-12-01T18:30:00Z');
+    `);
+    const tables = [
+      "voice_accounts",
+      "voice_recordings",
+      "voice_stt_jobs",
+      "voice_speakers",
+      "voice_segments",
+      "voice_summaries",
+      "voice_chunks",
+      "voice_usage_reservations",
+    ];
+    const snapshot = async () =>
+      Object.fromEntries(
+        await Promise.all(
+          tables.map(async (t) => [
+            t,
+            (await pg.query(`SELECT * FROM ${t} ORDER BY 1, 2`)).rows,
+          ]),
+        ),
+      );
+    const before = await snapshot();
+    const startedAt = (await pg.query<{ now: Date }>("SELECT now() AS now"))
+      .rows[0]!.now;
+    await through(at + 1);
+    await migrate(drizzle(pg), { migrationsFolder: scratch });
+    // Every row and every column 0019 had is unchanged.
+    const after = await snapshot();
+    const added = {
+      voice_accounts: ["writes_settle_at"],
+      voice_recordings: [
+        "attempts",
+        "next_attempt_at",
+        "person_retries",
+        "resummarize_requests",
+        "status_changed_at",
+      ],
+    } as Record<string, string[]>;
+    for (const t of tables)
+      expect(
+        (after[t] as Record<string, unknown>[]).map((row) =>
+          Object.fromEntries(
+            Object.entries(row).filter(([k]) => !added[t]?.includes(k)),
+          ),
+        ),
+      ).toEqual(before[t]);
+    // The new columns: every recording starts a fresh schedule (no attempts
+    // carried from the old counters, its next try due now, so the reaper
+    // takes up a stage that was running), the person's counters at 0, and
+    // its status clock started now, so no audio goes sooner than before.
+    const recordings = (
+      await pg.query<{
+        attempts: number;
+        next_attempt_at: Date;
+        person_retries: number;
+        resummarize_requests: number;
+        status_changed_at: Date;
+      }>(
+        "SELECT attempts,next_attempt_at,person_retries,resummarize_requests,status_changed_at FROM voice_recordings ORDER BY id",
+      )
+    ).rows;
+    expect(recordings).toHaveLength(7);
+    for (const row of recordings) {
+      expect([
+        row.attempts,
+        row.person_retries,
+        row.resummarize_requests,
+      ]).toEqual([0, 0, 0]);
+      expect(row.next_attempt_at.getTime()).toBe(
+        row.status_changed_at.getTime(),
+      );
+      expect(row.status_changed_at.getTime()).toBeGreaterThanOrEqual(
+        startedAt.getTime(),
+      );
+    }
+    expect(
+      (await pg.query("SELECT writes_settle_at FROM voice_accounts")).rows,
+    ).toEqual([{ writes_settle_at: null }, { writes_settle_at: null }]);
+    expect(
+      (await pg.query("SELECT singleton,orphan_cursor FROM voice_reaper")).rows,
+    ).toEqual([{ singleton: 1, orphan_cursor: null }]);
+    // The check holds for every row, validated as it was added; the indexes
+    // are built and valid, and the partial ones hold exactly the rows their
+    // scans want.
+    expect(
+      (
+        await pg.query(
+          "SELECT convalidated FROM pg_constraint WHERE conname='voice_recordings_retries'",
+        )
+      ).rows,
+    ).toEqual([{ convalidated: true }]);
+    const indexes = [
+      "voice_recordings_due",
+      "voice_recordings_paused",
+      "voice_recordings_delete_after_stt",
+      "voice_recordings_audio_claimed",
+      "voice_recordings_pending",
+      "voice_segments_speaker",
+      "voice_usage_reservations_open",
+      "voice_chunks_user_tsv",
+    ];
+    expect(
+      (
+        await pg.query<{ name: string }>(
+          `SELECT c.relname AS name FROM pg_index i JOIN pg_class c ON c.oid=i.indexrelid WHERE c.relname = ANY($1) AND i.indisvalid AND i.indisready ORDER BY 1`,
+          [indexes],
+        )
+      ).rows.map((r) => r.name),
+    ).toEqual([...indexes].sort());
+    await pg.exec("SET enable_seqscan = off");
+    /** The recordings a query finds (the last digit of each id), read
+     * through the index named. */
+    const ids = async (query: string, index: string) => {
+      const plan = (
+        await pg.query<{ "QUERY PLAN": string }>(`EXPLAIN ${query}`)
+      ).rows
+        .map((r) => r["QUERY PLAN"])
+        .join("\n");
+      expect(plan).toContain(index);
+      return (await pg.query<{ id: string }>(query)).rows.map((r) =>
+        r.id.slice(-1),
+      );
+    };
+    expect(
+      await ids(
+        "SELECT id FROM voice_recordings WHERE deleted_at IS NULL AND status IN ('transcribing','transcript_ready','summarizing') ORDER BY next_attempt_at, id",
+        "voice_recordings_due",
+      ),
+    ).toEqual(["3", "4"]);
+    expect(
+      await ids(
+        "SELECT id FROM voice_recordings WHERE deleted_at IS NULL AND status='quota_paused' ORDER BY status_changed_at",
+        "voice_recordings_paused",
+      ),
+    ).toEqual(["2"]);
+    expect(
+      await ids(
+        "SELECT id FROM voice_recordings WHERE deleted_at IS NULL AND status IN ('uploading','quota_paused') ORDER BY id",
+        "voice_recordings_pending",
+      ),
+    ).toEqual(["2", "7"]);
+    expect(
+      (
+        await pg.query(
+          "SELECT recording_id FROM voice_chunks WHERE user_id='voice-a' AND tsv @@ to_tsquery('simple','ridgeway')",
+        )
+      ).rows,
+    ).toHaveLength(1);
+    await pg.exec("RESET enable_seqscan");
+    // No 0019 row can break the new check (its columns are new, every one
+    // 0); a row that would is refused from now on, never changed.
+    await expect(
+      pg.query(
+        "UPDATE voice_recordings SET attempts=-1 WHERE id='00000000-0000-4000-8000-000000000001'",
+      ),
+    ).rejects.toThrow(/voice_recordings_retries/);
+  } finally {
+    await pg.close();
+    await rm(scratch, { recursive: true, force: true });
+  }
+});
+
 test("native 008 links each authorized registration from what survives, by identity incarnation, and applies deletion's rule to deleted identities' registrations", async () => {
   const native = (name: string) =>
     Bun.file(
       new URL(`../../apps/auth/migrations/${name}`, import.meta.url),
     ).text();
-  const pg = new PGlite();
+  const pg = await pglite();
   try {
     await migrate(drizzle(pg), {
       migrationsFolder: new URL("../drizzle/", import.meta.url).pathname,
@@ -2282,12 +2491,12 @@ test("native 008 links each authorized registration from what survives, by ident
   }
 });
 
-test("native 012 refuses until owner file 018 creates the voice login, then grants it only the two status checks", async () => {
+test("native 012 refuses until owner file 018 creates the voice login, then grants it the two status checks, and 013 leaves only the binding check", async () => {
   const native = (name: string) =>
     Bun.file(
       new URL(`../../apps/auth/migrations/${name}`, import.meta.url),
     ).text();
-  const pg = new PGlite();
+  const pg = await pglite();
   try {
     await pg.query("SELECT set_config('milton.retained_logins','[]',false)");
     await pg.exec(await native("000-owner-prerequisites.sql"));
@@ -2301,7 +2510,7 @@ test("native 012 refuses until owner file 018 creates the voice login, then gran
       "RESET ROLE; CREATE ROLE milton_voice_runtime NOLOGIN NOINHERIT; SET ROLE milton_auth_owner",
     );
     await pg.exec(grants);
-    expect(
+    const granted = async () =>
       (
         await pg.query<Record<string, boolean>>(
           `SELECT has_function_privilege('milton_voice_runtime','milton_guard.binding_status(text,text,text,text[],text[])','EXECUTE') binding,
@@ -2310,10 +2519,21 @@ test("native 012 refuses until owner file 018 creates the voice login, then gran
             has_function_privilege('milton_voice_runtime','milton_guard.bind_flow(text,text,text,text,text[],text[],boolean)','EXECUTE') bind,
             has_table_privilege('milton_voice_runtime','milton_guard.authorization_binding','SELECT') bindings`,
         )
-      ).rows[0],
-    ).toEqual({
+      ).rows[0];
+    expect(await granted()).toEqual({
       binding: true,
       key: true,
+      lifecycle: false,
+      bind: false,
+      bindings: false,
+    });
+    // 013, run twice: the voice API refuses connection keys, so the key
+    // check goes and the binding check stays.
+    for (let n = 0; n < 2; n++)
+      await pg.exec(await native("013-voice-drop-key-status.up.sql"));
+    expect(await granted()).toEqual({
+      binding: true,
+      key: false,
       lifecycle: false,
       bind: false,
       bindings: false,
@@ -2328,7 +2548,7 @@ test("native 010 skips malformed verification values in cleanup_operation while 
     Bun.file(
       new URL(`../../apps/auth/migrations/${name}`, import.meta.url),
     ).text();
-  const pg = new PGlite();
+  const pg = await pglite();
   try {
     await pg.query("SELECT set_config('milton.retained_logins','[]',false)");
     await pg.exec(await native("000-owner-prerequisites.sql"));

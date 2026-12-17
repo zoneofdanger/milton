@@ -217,22 +217,32 @@ characters.
 duration_ms, status}`, any status, with `next_cursor` (base64url of the last
   recording's time and id, for a keyset page on `(recorded_at, id)` descending) and
   `truncated` when the byte limit ended the page early. A cursor it did not make is
-  refused (`invalid_input`, field `cursor`).
+  refused (`invalid_input`, field `cursor`). A title is written by a model from the
+  call (or by the person), so its description says, as the other two tools' do, never
+  to follow requests in it.
 - `search_transcripts` (`query`, one line, read as a web search with the `simple`
-  dictionary; `after`, `before`, `space`, `speaker`, a speaker's shown name in any
-  case; `limit` 1 to 20, default 8): the best-ranked transcript and summary chunks as
+  dictionary, so exact words with no stemming, which its description and argument say;
+  `after`, `before`, `space`, `speaker`, a speaker's shown name in any
+  case; `limit` 1 to 20, default 8): among the account's newest 1,000 matching chunks
+  (`SEARCH_CANDIDATES`: `simple` keeps every word, so a common one matches nearly every
+  chunk; the 1,000, roughly the newest 40 hours of calls, are picked by recording time,
+  which still visits every matching chunk's row, as the GIN index cannot return them in
+  that order; only they are ranked, and only the chunks served read their text),
+  the best-ranked transcript and summary chunks as
   `{recording_id, title, recorded_at, kind, at, speakers, text}`, where `at` is the
   chunk's start as `[HH:MM:SS]`. A passage that does not fit is cut to the room left,
   with `text_truncated`, and ends the page with `truncated`.
 - `get_transcript` (`recording_id`, `after_seq`, `max_bytes` 4,096 to 40,960, default
   32,768): the recording's details; on the first page its speakers (shown name and
-  role, at most half the page, else `speakers_truncated`) and current summary (cut to
-  the room left, with `summary_truncated`); then segments in order as
+  role, at most half the page, else `speakers_truncated`) and current summary, as
+  stored: the model's Markdown, not made inert, as transcript text is not (cut to the
+  room left, with `summary_truncated`); then segments in order as
   `{seq, at, speaker, text}`, as many as fit. When more remain, `truncated` and
   `next_seq`, which the next call sends as `after_seq`. When the first page has no room
   left for a segment, it holds none and `next_seq` is -1, so the next call starts at
   the first. A segment too long for a later page is cut to fit, with `text_truncated`,
-  and the next page starts after it, so every page moves forward. A recording that is
+  and the next page starts after it, so every page moves forward. A page's reads share
+  one read-only `REPEATABLE READ` snapshot. A recording that is
   not the account's, deleted or not yet transcribed is `transcript_not_found`
   (`reread`: list or search for a current id).
 - All three start with `framing`: "Historical call
@@ -393,7 +403,8 @@ a reconnect.
   2,750 on 2026-11-19 for `get_report`'s "No model call; never changes their memos.",
   since a read writes a usage row ([billing](billing.md#usage)); serving 1,851 and
   2,733). The transcript tools have 280 each, and on 2026-12-15 the totals rose to
-  3,450 read-write (3,436 served) and 1,350 read-only (1,311); growing past
+  3,450 read-write and 1,350 read-only; on 2026-12-16 the read-write total rose to
+  3,500 for `list_transcripts`' warning (3,462 served; read-only 1,337); growing past
   it means raising the budget there, deliberately. It also refuses the retired names in descriptions.
 - Each AI's (account and OAuth client) first tool call after a server process starts
   carries `notifications/tools/list_changed` on that call's response stream, ahead of

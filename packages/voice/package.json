@@ -11,8 +11,7 @@
     "./stt/provider": "./src/stt/provider.ts",
     "./stt/energy-gate": "./src/stt/energy-gate.ts",
     "./stt/gemini-transcribe": "./src/stt/gemini-transcribe.ts",
-    "./summarize/gemini-summarize": "./src/summarize/gemini-summarize.ts",
-    "./crypto/byok": "./src/crypto/byok.ts"
+    "./summarize/gemini-summarize": "./src/summarize/gemini-summarize.ts"
   },
   "scripts": {
     "check-types": "tsc --noEmit"

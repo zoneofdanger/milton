@@ -1,9 +1,8 @@
 // Stand-ins for the voice services' outside calls: Cloud Storage, Cloud
-// Tasks, Cloud KMS, the transcription provider and the summarizer. No network
-// call and no paid call; fictional people and words only.
+// Tasks, the transcription provider and the summarizer. No network call and
+// no paid call; fictional people and words only.
 import { randomUUID } from "node:crypto";
 import { encodeFlacVerbatim } from "@milton/voice/flac-codec";
-import type { KmsClient } from "@milton/voice/crypto/byok";
 import type {
   TranscribeTrackInput,
   TranscriptionProvider,
@@ -12,7 +11,12 @@ import type { Summary } from "@milton/voice/types";
 import type { SummarizeInput } from "@milton/voice/summarize/gemini-summarize";
 import { UPLOAD_SESSION_PREFIX, type GcsClient } from "../src/voice/gcs";
 import { GoogleError } from "../src/voice/google";
-import type { Stage, StageTask, TaskQueue } from "../src/voice/tasks";
+import {
+  taskName,
+  type Stage,
+  type StageTask,
+  type TaskQueue,
+} from "../src/voice/tasks";
 
 export const WORKER_SECRET = "fictional-voice-worker-secret-0123456789";
 export const PURGE_SECRET = "fictional-voice-purge-secret-9876543210ab";
@@ -43,8 +47,18 @@ export function fakeGcs() {
     string,
     { object: string; size: number; aborted: boolean }
   >();
-  /** Set to make every abort fail, as an outage would. */
-  const faults = { abort: false };
+  /** Set to make every abort fail, as an outage would; `stall` makes every
+   * delete and abort never answer, ending only when its signal aborts, as a
+   * stalled fetch does. */
+  const faults = { abort: false, stall: false };
+  const stalled = (signal?: AbortSignal) =>
+    new Promise<never>((_, reject) => {
+      signal?.throwIfAborted();
+      signal?.addEventListener("abort", () => reject(signal.reason));
+    });
+  /** Objects one deletePrefix call deletes before it reports what remains
+   * (the real client's DELETE_PREFIX_LIMIT); set lower to leave some. */
+  const limits = { deletePrefix: Number.POSITIVE_INFINITY };
   const client: GcsClient = {
     uri: (object) => `gs://fixture-voice-bucket/${object}`,
     async createUploadSession(object, { size }) {
@@ -52,7 +66,8 @@ export function fakeGcs() {
       sessions.set(uri, { object, size, aborted: false });
       return uri;
     },
-    async abortUploadSession(uri) {
+    async abortUploadSession(uri, { signal } = {}) {
+      if (faults.stall) await stalled(signal);
       if (faults.abort) throw new GoogleError("storage_error", 503);
       const session = sessions.get(uri);
       if (session) session.aborted = true;
@@ -75,7 +90,8 @@ export function fakeGcs() {
     async read(object) {
       const bytes = objects.get(object);
       if (!bytes) throw new GoogleError("storage_error", 404);
-      return bytes;
+      // The caller owns what it reads (GcsClient.read), as from a response.
+      return bytes.slice();
     },
     async write(object, bytes) {
       put(object, bytes);
@@ -90,12 +106,19 @@ export function fakeGcs() {
         throw new GoogleError("storage_error", 412);
       put(to, bytes);
     },
-    async deleteObject(object) {
+    async deleteObject(object, { signal } = {}) {
+      if (faults.stall) await stalled(signal);
       objects.delete(object);
     },
-    async listObjects(prefix, { maxResults = 1000, pageToken } = {}) {
+    async listObjects(
+      prefix,
+      { maxResults = 1000, pageToken, startOffset } = {},
+    ) {
       const names = [...objects.keys()]
-        .filter((name) => name.startsWith(prefix))
+        .filter(
+          (name) =>
+            name.startsWith(prefix) && (!startOffset || name >= startOffset),
+        )
         .sort();
       const start = pageToken ? Number(pageToken) : 0;
       const slice = names.slice(start, start + maxResults);
@@ -111,12 +134,17 @@ export function fakeGcs() {
         ...(next ? { next } : {}),
       };
     },
-    async deletePrefix(prefix) {
+    async deletePrefix(prefix, { signal, onDeleted } = {}) {
+      // Stopped by its signal before each delete, as the real client's
+      // calls are.
+      if (faults.stall) await stalled(signal);
       let deleted = 0;
-      for (const name of [...objects.keys()])
-        if (name.startsWith(prefix)) {
+      for (const name of [...objects.keys()].sort())
+        if (name.startsWith(prefix) && deleted < limits.deletePrefix) {
+          signal?.throwIfAborted();
           objects.delete(name);
           deleted++;
+          onDeleted?.();
         }
       return {
         deleted,
@@ -130,6 +158,7 @@ export function fakeGcs() {
     objects,
     sessions,
     faults,
+    limits,
     /** Backdates an object, as one written before the reaper's grace. */
     age(object: string, ms: number) {
       updated.set(object, new Date(Date.now() - ms));
@@ -147,11 +176,21 @@ export function fakeGcs() {
   };
 }
 
+/** Every task created, with the name Cloud Tasks gives it. A name already
+ * used is refused (false) and queues nothing, as Cloud Tasks answers 409 for
+ * a name it holds or held recently. */
 export function fakeTasks() {
-  const queued: { stage: Stage; task: StageTask }[] = [];
+  const queued: { stage: Stage; task: StageTask; at?: Date; name: string }[] =
+    [];
+  // Kept apart from `queued`, which a caller may drain as tasks run.
+  const names = new Set<string>();
   const queue: TaskQueue = {
-    async enqueue(stage, task) {
-      queued.push({ stage, task });
+    async enqueue(stage, task, { at, round } = {}) {
+      const name = taskName(stage, task, round);
+      if (names.has(name)) return false;
+      names.add(name);
+      queued.push({ stage, task, ...(at ? { at } : {}), name });
+      return true;
     },
   };
   return { queue, queued };
@@ -200,18 +239,3 @@ export function fakeSummarizer(make: (input: SummarizeInput) => Summary) {
     },
   };
 }
-
-/** A stand-in for Cloud KMS: XOR with a fixed byte, bound to its AAD. */
-export const fakeKms: KmsClient = {
-  async encrypt(plaintext, aad) {
-    return new Uint8Array([
-      ...aad.slice(0, 4),
-      ...plaintext.map((b) => b ^ 0x5a),
-    ]);
-  },
-  async decrypt(ciphertext, aad) {
-    if (ciphertext.slice(0, 4).some((b, i) => b !== aad[i]))
-      throw new Error("aad mismatch");
-    return ciphertext.slice(4).map((b) => b ^ 0x5a);
-  },
-};

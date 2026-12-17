@@ -2,12 +2,11 @@
 // API on its own login (milton_voice_runtime), with its 60 s request timeout,
 // strictly above the 30 s statement timeout that login carries.
 import { refuseStartup, serveCloudRun } from "@milton/runtime/cloud-run";
-import { createCloudKmsClient } from "@milton/voice/crypto/byok";
 import { loadEnvironment } from "../environment";
 import { unexpectedLine } from "../error-log";
 import { closeDatabasePools, validateDatabaseUrl } from "../store/database";
 import { createVoiceApp } from "./api";
-import { voiceApiConfig } from "./config";
+import { API_REQUEST_TIMEOUT_MS, voiceApiConfig } from "./config";
 import { cloudStorage } from "./gcs";
 import { metadataAccessToken } from "./google";
 import { cloudTasks } from "./tasks";
@@ -35,12 +34,9 @@ try {
         invoker: config.invoker,
         accessToken,
       }),
-      ...(config.kmsKey
-        ? { kms: createCloudKmsClient({ keyName: config.kmsKey, accessToken }) }
-        : {}),
     }),
     port,
-    requestTimeoutMs: 60_000,
+    requestTimeoutMs: API_REQUEST_TIMEOUT_MS,
     refusalTimeoutMs: 2_000,
     formatListenError: (error) => unexpectedLine("startup", error, "listen"),
     onListeningError: (error, refuse) => {

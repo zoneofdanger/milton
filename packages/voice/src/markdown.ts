@@ -1,7 +1,12 @@
 // The Markdown file a recording syncs to (~/Transcripts/YYYY/MM/...) and the
 // bounded search chunks stored in voice_chunks. Both are deterministic: the
 // same recording renders byte for byte the same, so a sync can compare files.
-import { MAX_CHUNK_CHARS, type CaptureMode, type Chunk } from "./types.ts";
+import {
+  MAX_CHUNK_CHARS,
+  UUID,
+  type CaptureMode,
+  type Chunk,
+} from "./types.ts";
 
 /** HH:MM:SS from milliseconds, rounded down; hours may pass 99. */
 export function timestamp(ms: number): string {
@@ -19,17 +24,59 @@ export function yamlString(value: string): string {
     .replaceAll("\u0085", "\\u0085");
 }
 
-/** Inline Markdown with no markup of its own: one line, with the characters
- * that start emphasis, code, links or HTML escaped. */
-export function escapeInline(value: string): string {
+/** U+2060 WORD JOINER: invisible, and accepted by no GFM autolink rule. */
+const JOINER = "\u2060";
+
+/** Text in which no GitHub-flavored renderer finds a bare link: a word
+ * joiner goes inside each `://` (so `https://…`, `ftp://…`), between a
+ * `www` that starts a word and its `.`, and before each `@` (an email, and
+ * `mailto:` or `xmpp:` addresses). A backslash escape is not enough: renderers
+ * that look for these after parsing (remark-gfm and its kin) see the escaped
+ * character again and link it. A joiner already there stops another, so a
+ * second pass changes nothing. The text reads the same; a search for the
+ * exact address in the rendered file no longer matches. */
+export function unlinkable(value: string): string {
   return value
-    .replace(/[\p{Cc}\u2028\u2029]+/gu, " ")
-    .replace(/\s+/g, " ")
-    .trim()
-    .replace(/[\\`*_[\]<>#|]/g, (c) => `\\${c}`);
+    .replace(/:(?=\\?\/\\?\/)/g, `:${JOINER}`)
+    .replace(/(?<![\p{L}\p{N}_])(www)(?=\\?\.)/giu, `$1${JOINER}`)
+    .replace(/(?<![\u2060\\])(\\?)@/g, `${JOINER}$1@`);
 }
 
-const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
+/** Inline Markdown with no markup of its own: one line, with the characters
+ * that start emphasis, code, links or HTML escaped, and no bare link
+ * (unlinkable). */
+export function escapeInline(value: string): string {
+  return unlinkable(
+    value
+      .replace(/[\p{Cc}\u2028\u2029]+/gu, " ")
+      .replace(/\s+/g, " ")
+      .trim()
+      .replace(/[\\`*_[\]<>#|]/g, (c) => `\\${c}`),
+  );
+}
+
+/** An AI-written summary made inert: its headings, lists, emphasis, quotes
+ * and code stay, but nothing in it can link, load or run once the file is
+ * opened in another app (speech can put `![](https://…)` in a summary). Each
+ * character that starts a link, image or reference definition (`[`, `]`) or
+ * raw HTML or an `<autolink>` (`<`) is escaped with a backslash, which
+ * renders as that character; bare URLs, `www.` hosts and emails get a word
+ * joiner (unlinkable). A backslash pair already there is kept as it is, so a
+ * second pass changes nothing: a summary stored inert renders the same.
+ * Inside code a backslash shows, which costs only looks. */
+export function inertMarkdown(value: string): string {
+  let out = "";
+  for (let i = 0; i < value.length; i++) {
+    const c = value[i]!;
+    if (c === "\\" && i + 1 < value.length) {
+      out += c + value[i + 1];
+      i++;
+      continue;
+    }
+    out += c === "[" || c === "]" || c === "<" ? `\\${c}` : c;
+  }
+  return unlinkable(out);
+}
 
 function dateParts(at: Date, timeZone: string) {
   const parts = Object.fromEntries(
@@ -81,7 +128,6 @@ export interface RenderSegment {
   startMs: number;
   endMs: number;
   text: string;
-  bleedSuppressed?: boolean;
 }
 
 export interface RenderInput {
@@ -94,8 +140,7 @@ export interface RenderInput {
     space?: string | null;
   };
   speakers: readonly RenderSpeaker[];
-  /** In time order. Bleed-suppressed segments are left out: the system track
-   * holds the same words. */
+  /** In time order. */
   segments: readonly RenderSegment[];
   summary?: { tldr: string; markdown: string } | null;
 }
@@ -107,9 +152,7 @@ const UNTITLED = "Untitled recording";
 export function renderRecordingMarkdown(input: RenderInput): string {
   const { recording } = input;
   const names = new Map(input.speakers.map((s) => [s.id, s.name]));
-  const segments = input.segments.filter(
-    (s) => !s.bleedSuppressed && names.has(s.speakerId),
-  );
+  const segments = input.segments.filter((s) => names.has(s.speakerId));
   const spoke = [...new Set(segments.map((s) => names.get(s.speakerId)!))];
   const title = recording.title?.trim() || UNTITLED;
   const front = [
@@ -129,7 +172,7 @@ export function renderRecordingMarkdown(input: RenderInput): string {
     body.push(
       `> ${escapeInline(input.summary.tldr)}`,
       "## Summary",
-      input.summary.markdown.trim(),
+      inertMarkdown(input.summary.markdown.trim()),
     );
   }
   body.push(
@@ -178,8 +221,8 @@ function pieces(text: string, max: number): string[] {
   return out;
 }
 
-/** Search chunks for voice_chunks: transcript lines ("Name: text", bleed left
- * out) packed up to maxChars each with their time span and speakers, then the
+/** Search chunks for voice_chunks: transcript lines ("Name: text")
+ * packed up to maxChars each with their time span and speakers, then the
  * summary's paragraphs packed the same way, untimed. Each kind counts its
  * chunk_index from 0. */
 export function buildSearchChunks(
@@ -192,14 +235,18 @@ export function buildSearchChunks(
   const names = new Map(input.speakers.map((s) => [s.id, s.name]));
   const chunks: Chunk[] = [];
   let open: Chunk | undefined;
+  // The open chunk's speakers by id, so two speakers sharing a name are
+  // both listed.
+  let openIds = new Set<string>();
   const close = () => {
     if (open) chunks.push(open);
     open = undefined;
+    openIds = new Set();
   };
   let index = 0;
   for (const s of input.segments) {
     const name = names.get(s.speakerId);
-    if (s.bleedSuppressed || name === undefined) continue;
+    if (name === undefined) continue;
     const prefix = `${clean(name).replace(/\s+/g, " ").trim()}: `;
     const text = clean(s.text).replace(/\s+/g, " ").trim();
     if (!text) continue;
@@ -212,15 +259,14 @@ export function buildSearchChunks(
           chunkIndex: index++,
           startMs: s.startMs,
           endMs: s.endMs,
-          speakerIds: [],
           speakerNames: [],
           content: line,
         };
       else open.content += `\n${line}`;
       open.startMs = Math.min(open.startMs!, s.startMs);
       open.endMs = Math.max(open.endMs!, s.endMs);
-      if (!open.speakerIds.includes(s.speakerId)) {
-        open.speakerIds.push(s.speakerId);
+      if (!openIds.has(s.speakerId)) {
+        openIds.add(s.speakerId);
         open.speakerNames.push(name);
       }
     }
@@ -240,7 +286,6 @@ export function buildSearchChunks(
         chunkIndex: index++,
         startMs: null,
         endMs: null,
-        speakerIds: [],
         speakerNames: [],
         content: p,
       };

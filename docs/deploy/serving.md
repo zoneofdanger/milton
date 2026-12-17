@@ -397,7 +397,7 @@ true; MCP unchanged on `milton-mcp-voice-143303d`, auth on `milton-auth-pg19-202
   no AI has called one.
 - Voice with the Mac app (#295): production has only seen a script upload two 53 s
   synthetic tracks. Not seen: the app's sign-in, a real call, a long call's latency (a
-  4-hour track, the 25-minute windows), the monthly cap being reached, a failed
+  4-hour track and its windows), the monthly cap being reached, a failed
   transcription's retry, the reap job doing real work, and `~/Transcripts` sync.
 - Turn splitting (#298) on real calls: one synthetic two-track call came back as nine
   alternating turns with punctuation kept. Its 300 ms and 2 s thresholds are chosen,

@@ -4,11 +4,13 @@ import { connect } from "node:net";
 import { join } from "node:path";
 import * as oidc from "openid-client";
 import { AUTH_ORIGIN, ISSUER } from "../../../apps/auth/src/config";
+import { advanceOperation } from "../../src/auth-lifecycle";
 import { hash } from "../../src/auth-oidc";
 import { lookupIdentityAccount } from "../../src/store";
 import { createConnectionKey } from "../../src/store/connection-keys";
 import { backgroundSettled, postgresDatabase } from "../../src/store/database";
 import { readSecrets } from "../e2e";
+import { finishPurge, RUN_DEADLINE_MS } from "../finish";
 import {
   browser,
   CheckError,
@@ -673,7 +675,7 @@ export const loopbackHttpStages: readonly IntegrationStage<ServerIntegrationCont
               [recording, alder.marker],
             ],
             [
-              "INSERT INTO voice_summaries(user_id,recording_id,version,is_current,markdown) VALUES($1,$2,1,true,$3)",
+              "INSERT INTO voice_summaries(user_id,recording_id,version,markdown) VALUES($1,$2,1,$3)",
               [recording, alder.marker],
             ],
           ] as const)
@@ -1037,38 +1039,49 @@ export const loopbackHttpStages: readonly IntegrationStage<ServerIntegrationCont
               confirm.html,
             )![1]!;
           const operation = field("operation");
-          // The account holds voice rows, so its deletion requires the voice
-          // purge: a stand-in worker that reports nothing left
-          // (voice-deletion-purge runs the real one).
-          const phases: string[] = [];
-          lb.appConfig.voicePurge = {
-            url: "http://127.0.0.1:9",
-            secret: "fictional-voice-purge-secret-0123456789",
-            fetch: async (_input, init) => {
-              phases.push(
-                (JSON.parse(String(init.body)) as { phase: string }).phase,
-              );
-              return Response.json({ remaining: 0 });
+          // The account holds voice rows, so the app's request ends Stripe
+          // and stops; milton-finish's step purges through a stand-in worker
+          // that reports nothing left (voice-deletion-purge runs the real
+          // one), then erases.
+          const started = await deleting.follow(
+            PRODUCTION.app + "/account/delete",
+            {
+              csrf: field("csrf"),
+              operation,
+              confirm: "delete my account",
             },
-          };
-          try {
-            const deleted = await deleting.follow(
-              PRODUCTION.app + "/account/delete",
+          );
+          assert.equal(started.status, 202, "the app's request stops");
+          const phases: string[] = [];
+          const [stalled] = (
+            await owner.query<{
+              operation_id: string;
+              requester_hash: string;
+            }>(
+              "SELECT operation_id,requester_hash FROM milton_app.lifecycle WHERE operation_id=$1",
+              [operation],
+            )
+          ).rows;
+          const finished = await advanceOperation(
+            lb.appConfig,
+            stalled!,
+            undefined,
+            finishPurge(
               {
-                csrf: field("csrf"),
-                operation,
-                confirm: "delete my account",
+                url: "http://127.0.0.1:9",
+                secret: "fictional-voice-purge-secret-0123456789",
+                fetch: async (_input, init) => {
+                  phases.push(
+                    (JSON.parse(String(init.body)) as { phase: string }).phase,
+                  );
+                  return Response.json({ finished: true });
+                },
               },
-            );
-            assert(
-              deleted.status === 200 &&
-                deleted.html.includes("Account deleted"),
-              "the app's deletion completes",
-            );
-            await backgroundSettled();
-          } finally {
-            delete lb.appConfig.voicePurge;
-          }
+              Date.now() + RUN_DEADLINE_MS,
+            ),
+          );
+          assert.equal(finished.progress, "complete");
+          await backgroundSettled();
           assert.deepEqual(phases, ["pre-erase", "post-erase"]);
           assert.equal(
             (

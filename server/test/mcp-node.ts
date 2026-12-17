@@ -3,7 +3,6 @@
 // one that once made a send fail with nothing to catch it, which exits Node;
 // after each, the process must still answer an ordinary call. Prints one JSON
 // line per body, then "alive".
-import { PGlite } from "@electric-sql/pglite";
 import { drizzle } from "drizzle-orm/pglite";
 import { migrate } from "drizzle-orm/pglite/migrator";
 import { serve } from "@hono/node-server";
@@ -12,10 +11,10 @@ import type { AddressInfo } from "node:net";
 import { join } from "node:path";
 import { createMiltonHandler } from "../src/handler";
 import { resolveIdentityAccount } from "../src/store";
-import { storeDatabase } from "./local-store";
+import { pglite, storeDatabase } from "./local-store";
 
 const issuer = "https://auth.example/milton/auth";
-const pg = new PGlite();
+const pg = await pglite();
 await migrate(drizzle(pg), { migrationsFolder: process.argv[2]! });
 // Every binding is current at incarnation 1, generation 1.
 await pg.exec(`CREATE SCHEMA milton_guard;

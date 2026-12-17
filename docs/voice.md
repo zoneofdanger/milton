@@ -8,380 +8,721 @@ covers:
   - server/migrations/018-voice-roles.sql
   - server/migrations/019-voice-purge.up.sql
   - apps/auth/migrations/012-voice-auth-grants.up.sql
+  - apps/auth/migrations/013-voice-drop-key-status.up.sql
 ---
 
 # Voice
 
-Milton Voice records a call on the Mac, transcribes it and summarizes it, and lets the
-person's AIs search the transcripts. Written memos and `get_report` do not change: no
-spoken words reach a report. This file describes what is built: the voice API
-(`milton-voice`) and its worker (`milton-voice-worker`), both in `server/src/voice/`, the
-`@milton/voice` package they share, and the three read-only transcript tools AIs call
-through MCP ([mcp](mcp.md#the-transcript-tools)). The Mac app comes later, and neither service is
-deployed yet.
+Milton Voice records a call on the Mac, transcribes and summarizes it, and lets the
+person's AIs search the transcripts. Memos and `get_report` do not change: no spoken
+words reach a report.
+
+The parts:
+
+- the voice API (`milton-voice`, `server/src/voice/api.ts`), which serves only the Mac
+  app ([mac](mac.md));
+- the worker (`milton-voice-worker`, `server/src/voice/worker.ts`): the transcribe and
+  summarize stages, the reaper and deletion's purge;
+- the `@milton/voice` package both import;
+- the three read-only transcript tools AIs call through MCP
+  ([mcp](mcp.md#the-transcript-tools)).
+
+Which revisions serve is in [serving](deploy/serving.md). Instance sizes, the queue,
+the reap schedule and the bucket's rules are in `server/deploy/voice-runtime.json`
+([cloud](deploy/cloud.md#voice-services)).
+
+## Invariants
+
+Each is stated here once.
+
+- **Lock order.** Every voice transaction locks the account (`users`, then
+  `voice_accounts`) before a recording, and a recording before its rows
+  ([database](database.md#timeouts-and-pools)).
+- **No row, no storage.** Every voice write follows a transaction that made the
+  account's `voice_accounts` row: each request locks the `users` row and inserts it
+  first, and an upload session is made only after the recording's create commits.
+- **Fencing.** A stage acts only under a lease taken for the recording's current
+  `stage_version`; the fence is the version, never a task name. A publish or release
+  whose lease is not current is discarded, so a late or duplicate delivery never
+  overwrites newer work.
+- **Checked before every write.** Before every track read, window write and provider
+  call a stage checks its lease still holds (recording live, account active and not
+  deleting). Each `stt-raw/` write is bounded from before that check
+  (`STT_WRITE_TIMEOUT_MS`), so a deletion can wait out any write that passed it.
+- **Deleting stops writes.** Once an account's deletion is confirmed (its lifecycle
+  operation past `pending`) or it is marked `deleting`, no request writes, no stage
+  takes a lease or publishes, the reaper skips it, and every route answers 403
+  `account_unavailable`. A writer reads the deletion in a statement after it holds the
+  users row, so one queued behind the request confirming it sees it.
+- **Deletion fails closed.** A deletion that needs the purge is not erased until the
+  pre-erase is on record, and not completed until the post-erase finds nothing left.
+- **Storage confirmed gone.** `storage_cleared_at` is set only once every object and
+  upload session is confirmed gone: for a tombstone, by a clear begun at least
+  `RECORDING_SETTLE_SECONDS` after `deleted_at`; for claimed audio, once every delete
+  succeeded.
+- **Sync order.** Every change a person or stage makes takes the account's next
+  `sync_seq`.
+- **Paid calls are bounded.** The fair-use cap is checked before every transcription
+  try, so retries never spend without bound ([quota](#quota)).
+- **Never logged.** Failure lines carry fixed codes and error classes only: never an
+  account, recording, transcript text, payload or provider message.
+- **AIs read only through MCP**, whose tools enforce `mcp_transcripts_enabled`. The
+  voice API accepts only a Milton Voice token.
+- **Model output is inert.** Text from a model or from speech makes no link, image or
+  raw HTML wherever it is served to be rendered ([package](#the-voice-package)).
 
 ## Tables
 
-- Drizzle `0019` adds eleven tables, all empty until the voice service writes them,
-  each with `user_id NOT NULL` and cascading from `users` directly or through composite
-  `(user_id, …)` foreign keys ([database](database.md#what-the-schema-enforces)):
-  - `voice_accounts`: one row per account using voice: the sync counter
-    (`last_sync_seq`), default audio retention (`keep`, `30d` or `delete_after_stt`),
-    an optional own speech-to-text provider and model, whether AIs may read transcripts
-    (`mcp_transcripts_enabled`, on by default), `voice_test_enabled` (set only by the
-    owner, for test accounts) and `deleting`, which the purge sets first.
-  - `voice_byok_keys`: a person's own provider key, envelope-encrypted (wrapped data
-    key, ciphertext, 12-byte nonce) per (account, provider, key version), with only its
-    last characters in the clear. A new key is a new version; revoking sets
-    `revoked_at`.
-  - `voice_usage_periods` and `voice_usage_reservations`: recorded seconds per billing
-    period, split by who transcribed them, and the seconds held against a period while
-    a recording transcribes, settled on the provider's reported duration.
-  - `voice_recordings`: one recording, its id chosen by the Mac app, with its capture
-    mode (`dual_track` or `mic_only`), retention, status (`uploading`, `quota_paused`,
-    `byok_key_error`, `transcribing`, `transcript_ready`, `summarizing`, `ready`,
-    `summary_failed`, `failed`), stage version and lease, upload and track details,
-    `sync_seq` (unique per account), a `deleted_at` tombstone, `finalized_at` (when
-    finalize accepted the audio: the `30d` clock) and `storage_cleared_at` (when every
-    object and upload session was confirmed gone; a tombstone without it still owes
-    storage). Four partial indexes serve the reaper's scans (stalled stages, pending
-    clears, retention due, stale uploads), so none reads the whole table.
-  - `voice_stt_jobs`: one speech-to-text job per recording track (`mic` or `system`).
-  - `voice_people`, `voice_speakers`, `voice_segments`: named people, each recording's
-    diarized speakers (`self`, `remote` or `unknown`; deleting a person clears only the
-    speaker's `person_id`) and the verbatim transcript, one row per turn, with
-    `bleed_suppressed` for mic speech the system track overlapped.
-  - `voice_chunks`: bounded transcript and summary chunks (at most 8,000 characters)
-    with speaker names, searched through a generated `simple` text-search vector.
-  - `voice_summaries`: summary versions, at most one current per recording.
-- `usage_calls` accepts `list_transcripts`, `search_transcripts` and `get_transcript`
-  beside the existing tools.
-- `store_config.voice_enabled` (default false) is the owner's activation switch: set it
-  when the voice services first serve, and never clear it while any account may hold
-  voice storage. From then on every account deletion requires the voice purge, even if
-  the purge's configuration is lost (the rollback floor; [deletion](#deletion)).
+Drizzle `0019` adds the voice tables and `0020` the retry schedule, retention clocks
+and reaper state. Each has `user_id NOT NULL` and cascades from `users` directly or
+through composite `(user_id, …)` foreign keys
+([database](database.md#what-the-schema-enforces)).
+
+- `voice_accounts`: one row per account using voice: the sync counter
+  (`last_sync_seq`), default audio retention (`keep`, `30d` or `delete_after_stt`), an
+  optional own speech-to-text provider and model, `mcp_transcripts_enabled` (on by
+  default), `voice_test_enabled` (set only by the owner, for test accounts),
+  `deleting`, and `writes_settle_at`, until when a write begun before the deleting mark
+  may land.
+- `voice_byok_keys`: a person's own provider key, envelope-encrypted per (account,
+  provider, key version), only its last characters in the clear; revoking sets
+  `revoked_at`.
+- `voice_usage_periods` and `voice_usage_reservations`: recorded seconds per billing
+  period, split by who transcribed them, and the seconds held while a recording
+  transcribes.
+- `voice_recordings`: one recording, its id chosen by the Mac app:
+  - capture mode (`dual_track` or `mic_only`), retention, upload and track details;
+  - status: `uploading`, `quota_paused`, `byok_key_error`, `transcribing`,
+    `transcript_ready`, `summarizing`, `ready`, `summary_failed` or `failed`;
+  - the stage's `stage_version` and lease, `attempts` (failed tries without progress)
+    and `next_attempt_at`;
+  - the person's counts, `person_retries` and `resummarize_requests`;
+  - `sync_seq` (unique per account) and the `deleted_at` tombstone;
+  - `finalized_at`, set once: the `30d` clock;
+  - `status_changed_at`, moved only by a status change: the clock of the failed and
+    paused retention rules;
+  - `storage_cleared_at`: without it, a tombstone or a recording whose audio was
+    claimed still owes storage.
+
+  Partial indexes serve each reaper scan, so none reads the whole table;
+  `voice_recordings_pending` serves the counts create and finalize take.
+  `voice_recordings_active_stage` and `summarize_attempts` are unused.
+
+- `voice_stt_jobs`: one speech-to-text job per track (`mic` or `system`).
+- `voice_people`, `voice_speakers`, `voice_segments`: named people, each recording's
+  diarized speakers (`self`, `remote` or `unknown`; deleting a person clears only
+  `person_id`) and the verbatim transcript, one row per turn. Mic echoes of the system
+  track are not stored; `bleed_suppressed` marks ones stored before, which no reader
+  returns.
+- `voice_chunks`: bounded transcript and summary chunks with speaker names, searched
+  through a generated `simple` text-search vector. Its GIN index
+  (`voice_chunks_user_tsv`, `user_id` through `btree_gin`) intersects the account's
+  entry with each word's before reading the table, so a search reads only its own rows.
+- `voice_summaries`: one row a recording; a publish deletes the older one in the same
+  transaction. `version` rises with each publish and is served as `summary.version`.
+  Code never names `is_current`, `template_id` or their unique indexes; `0021`, a later
+  release, drops them.
+- `voice_reaper`: one row holding where the orphan sweep stopped (`orphan_cursor`).
+- `usage_calls` accepts the three transcript tools.
+- `store_config.voice_enabled` is unread; leave it set, as revisions before the voice
+  hardening release read it to require the purge.
 
 ## Who may touch them
 
-- `milton_voice_runtime` is the login of the voice API and voice worker, created by
-  owner file `018-voice-roles.sql`; its exact grants and the MCP's read-only,
-  column-scoped ones are in [database](database.md#runtime-roles). It reads no memo
-  and no app storage, and may run only the two native status checks (native `012`).
-- MCP may read transcripts, people, speakers, summaries and chunks, and whether the
-  account lets AIs read them; never a stored key, usage, a job or an operational column.
-- The app reads only `voice_accounts.user_id` (which accounts touched voice, so deletion
-  can fail closed) and records the purge in `milton_app.voice_purge`.
-- The voice login reads, never writes, the deletion a purge names: `kind`, `user_id`
-  and `progress` of `milton_app.lifecycle`, and the account and step times of
-  `milton_app.voice_purge` (owner file 019).
+- `milton_voice_runtime`, the voice API's and worker's login (owner file
+  `018-voice-roles.sql`), reads no memo, app storage or connection key (owner file `020`
+  and native `013` revoke what `018` and `012` granted) and may run only the native
+  `binding_status` check. Its grants and MCP's are in
+  [database](database.md#runtime-roles).
+- MCP may read transcripts, people, speakers, summaries, chunks and the account's
+  switch; never a key, usage, a job or an operational column.
+- The app's login (the app and `milton-finish`) reads only `voice_accounts.user_id`
+  and records the purge in `milton_app.voice_purge`.
+- The voice login reads, never writes, `kind`, `user_id` and `progress` of
+  `milton_app.lifecycle` (the deletion a purge names, and whether an account's deletion
+  is confirmed) and `milton_app.voice_purge` (owner file 019).
 
 ## The voice API
 
-`server/dist/voice-api.js` (`createVoiceApi`, `api.ts`) serves the Mac app and any other
-client of the person's, on its own origin (`VOICE_ORIGIN`) with a 60 s request timeout,
-above its login's 30 s statement timeout (its pool sets the same 30 s).
+`createVoiceApi` serves the Mac app on `VOICE_ORIGIN`. Errors are JSON
+`{error, message, …}`. Every body except a GET's or HEAD's is read up to 64 KiB before
+authentication: larger is 413 `request_too_large`, one broken off is 400.
 
-- Every request body other than a GET's is read up to 64 KiB before authentication or
-  any route: larger is 413 `request_too_large`, a body the client broke off is 400.
-- It accepts what MCP accepts, checked the same way: a sign-in token for MCP's resource
-  (`MCP_RESOURCE`) whose native binding is read live, or a connection key (`mk_…`,
-  with the same lookup limits). `milton:read` (a `read` key) reads; changing anything
-  needs `milton:write` (a `read_write` key), or it answers 403 `insufficient_scope`.
-  Errors are JSON: `{error, message, …}`.
-- `POST /v1/recordings` takes the Mac app's recording id, capture mode, recording time,
-  optional title, space, retention and time anchors, and each track's size (and
-  optional CRC32C), each at most about 484 MB (1.05 times 4 hours of 16 kHz 16-bit
-  PCM). `dual_track` sends `mic` and `system`, `mic_only` sends `mic`. It answers 201
-  with one Cloud Storage resumable upload URL per track (made outside any transaction)
-  and the seconds left. A retry with the same id and the same capture mode and tracks
-  gets the same URLs; one declaring anything else is 409 `recording_exists`. When two
-  retries race, the first to record its sessions wins and the other's are ended, as are
-  sessions made for a recording gone or moved on meanwhile. It refuses an account with
-  no allowance (402 `subscription_required`, or 403 `voice_disabled` for a test account
-  without voice) and one already holding 20 recordings waiting for uploads or 20 paused
-  over quota (429 `too_many_pending`), bounding the storage one account can claim.
-- `POST /v1/recordings/{id}/finalize` first checks the recording is live and the
-  account active and not being deleted, then that each upload is there, the declared
-  size (and checksum), and that its first 64 KiB is 16 kHz mono 16-bit FLAC (`flac`),
-  at most 4 hours long; a refusal is 422 (`invalid_upload`, `invalid_flac` with the
-  track and reason, `too_long`) and keeps the upload. The header read and the copy from
-  `staging/` to `audio/` are pinned to the generation it checked, so a later upload
-  through a leftover session is never what is kept. Then it reserves the longest
-  track's seconds, sets `finalized_at` and queues transcription; over the allowance, or
-  once the period's Gemini seconds reach the fair-use cap, the audio waits in
-  `quota_paused`. If the finalize fails because the account or recording is gone or
-  deleted, the copies are deleted; on a transient failure while still live, the copies
-  stay so a concurrent finalize retry cannot lose its audio, and stale uploads and
-  orphans are reaped. A repeat answers the status it has.
-- `POST /v1/recordings/{id}/cancel` (before transcription) and `DELETE
-/v1/recordings/{id}` tombstone the recording: its words, speakers, summaries, chunks
-  and jobs go at once, and unused reserved seconds go back. The tombstone keeps its
-  upload sessions and tracks until its storage is cleared: every session ended, every
-  object under its prefixes deleted and a full listing empty; only then is
-  `storage_cleared_at` set. If Cloud Storage fails, the removal still answers 200 and
-  the reaper finishes the clear.
-- `GET /v1/sync?after_seq=&limit=` (1 to 50, default 20, at most 8 MiB) answers changes
-  in order: each recording as it is, with its Markdown once readable, or
-  `{id, sync_seq, deleted: true}`, then `next_seq` and `has_more`. Every change a
-  person or stage makes takes the account's next `sync_seq`. Read-only connections
-  (`milton:read`, `read` keys) receive 403 `transcripts_off` on `/v1/sync` and
-  `/v1/recordings/{id}` when `mcp_transcripts_enabled` is false; write connections (such
-  as the Mac app) keep syncing.
-- `GET /v1/recordings/{id}` gives the speakers, current summary and segments.
-  `PATCH /v1/recordings/{id}/speakers/{speaker}` names a speaker and rebuilds the
-  recording's search chunks in the same transaction. `POST …/resummarize` queues a new
-  summary (202), at most 3 tries a recording (429 `summarize_limit`).
-- `GET` and `PATCH /v1/settings`: default retention, whether AIs may read transcripts,
-  the quota, and an own speech-to-text provider, which v0 refuses (422
-  `byok_provider_unsupported`): transcription always runs on Gemini.
-- `GET /v1/byok-keys` lists stored provider keys by provider, version, last 4
-  characters and date; `PUT /v1/byok-keys/{provider}` seals a new version with Cloud
-  KMS (`VOICE_KMS_KEY`; unset, 503 `byok_unavailable`), and `DELETE` revokes it. No
-  response holds a key or its ciphertext.
+**Sign-in.** Only a Milton Voice token gets in: a native access token whose audience
+is `VOICE_ORIGIN` (`https://voice.meetmilton.com`) and whose every scope is
+`offline_access` or `milton:voice`, issued only to an app on the person's computer
+after its own consent screen ([accounts](accounts.md#the-auth-service)). Its native
+binding is read live, so disconnecting Milton Voice or a security change ends it at
+once.
+
+- An MCP token, a connection key (`mk_…`), or a missing or expired token is 401
+  `invalid_token`, "Sign in to Milton Voice again.", with
+  `WWW-Authenticate: Bearer error="invalid_token", scope="milton:voice"`. With no
+  `Authorization` header it is the bare `Bearer scope="milton:voice"` and
+  `unauthorized`.
+- A voice token without `milton:voice` is 403 `insufficient_scope`. Every route needs
+  the same token.
+
+**No allowance.** Create and resummarize, which lead to paid calls, refuse an account
+with none: 402 `subscription_required`, or 403 `voice_disabled` for a test account.
+
+**`POST /v1/recordings`** takes the recording id, capture mode, time, optional title,
+space and retention, and each track's size (at most `MAX_TRACK_BYTES`) and optional
+CRC32C (`dual_track`: `mic` and `system`; `mic_only`: `mic`). It answers 201 with one
+resumable upload URL per track and the seconds left.
+
+- The same id with the same mode and tracks gets the same URLs; anything else is 409
+  `recording_exists`. Of two racing retries the first to record its sessions wins; the
+  other's are ended.
+- 429 `too_many_pending` when the account already holds `MAX_PENDING_RECORDINGS` (20)
+  waiting for uploads or 20 paused over quota, or a trial account (or one with no
+  period) `MAX_TRIAL_PAUSED_RECORDINGS` (2) paused.
+- A recording a transcription try paused at the fair-use cap is not held to that cap:
+  it was already admitted, and refusing it would leave nothing to do but fail it.
+- Nothing relies on Cloud Storage holding an upload to its declared size. A larger
+  upload under `staging/` is never kept (finalize refuses it) and the bucket deletes it
+  within a day.
+
+**`POST /v1/recordings/{id}/finalize`** checks the recording is live and the account
+active, then each upload: present, the declared size (and checksum), 16 kHz mono
+16-bit FLAC by its first 64 KiB, at most 4 hours, and no larger than that much audio
+can be (`maxTrackBytes`). A refusal is 422 (`invalid_upload`, `invalid_flac` with track
+and reason, `too_long`) and keeps the upload.
+
+- The header read and the copy from `staging/` to `audio/` are pinned to the checked
+  generation, so a later upload through a leftover session is never kept.
+- It reserves the longest track's seconds (once per recording), sets `finalized_at`
+  and queues transcription. Over the allowance or the fair-use cap the audio waits in
+  `quota_paused`, unless that passes the paused cap: then 429 `too_many_pending` and
+  nothing changes.
+- A failure because the account or recording is gone deletes the copies; a transient
+  one keeps them, so a concurrent retry cannot lose its audio. A repeat answers the
+  current status.
+
+**`POST /v1/recordings/{id}/retry`** is the person's Retry.
+
+- A `failed` recording with its audio is admitted again as at finalize, its schedule
+  afresh: 200 `{"status":"transcribing"}`, or `{"status":"quota_paused"}` as the quota
+  is decided again (429 `too_many_pending` past the paused cap, still failed).
+- A recording in a stage answers 200 with its status and changes nothing. A
+  `quota_paused` one has its quota checked again.
+- Other statuses are 409 `not_retryable`; audio gone or past its retention is 409
+  `audio_gone`.
+- At most `MAX_PERSON_RETRIES` (3) take a recording out of `failed`; a fourth is 429
+  `retry_limit`. Rechecking a paused one counts none.
+
+**`POST /v1/recordings/{id}/cancel`** (before transcription) and **`DELETE
+/v1/recordings/{id}`** tombstone the recording: its words, speakers, summaries and
+chunks go at once and unused reserved seconds go back. Its storage is cleared at once
+and confirmed later by the reaper. A Cloud Storage failure, or a clear (or finalize's
+delete of its staged copies) still running at `CLEANUP_TIMEOUT_MS` (5 s), still answers
+200; only the failure logs.
+
+**`GET /v1/sync?after_seq=&limit=`** (`limit` 1 to 50, default 20; a page at most
+8 MiB) answers changes in `sync_seq` order: each recording as it is, with its Markdown
+once readable, or `{id, sync_seq, deleted: true}`; then `next_seq` and `has_more`.
+
+- Content is read in batches of `SYNC_CONTENT_BATCH` recordings.
+- A page is read in one read-only `REPEATABLE READ` transaction, so a recording deleted
+  mid-page is served whole and its tombstone comes later, never `ready` and empty. The
+  check that the account may read is that transaction's first statement, so it and the
+  page see one moment.
+- Entering `summarizing` takes a new `sync_seq`, so the Mac app shows it.
+- `mcp_transcripts_enabled` does not touch the API.
+
+**`GET /v1/recordings/{id}`** gives speakers, current summary and segments without
+bleed, read in one snapshot as a sync page is. **`PATCH /v1/recordings/{id}/speakers/{speaker}`** names a speaker and rebuilds
+the recording's chunks in the same transaction.
+
+**`POST …/resummarize`** queues a new summary (202) of a `ready` or `summary_failed`
+recording, at most `MAX_RESUMMARIZE_REQUESTS` (3) a recording (429 `summarize_limit`),
+counted apart from automatic tries so an outage never uses up the person's.
+
+**`GET` and `PATCH /v1/settings`**: `account_id` (the Milton user id), default
+retention, whether AIs may read transcripts, and the quota. There is no own provider
+key route: transcription always runs on Gemini.
 
 ## The worker
 
-`server/dist/voice-worker.js` (`createVoiceWorker`, `worker.ts`) is private: Cloud Run's
-invoker check admits only the services that call it, and a secret compared in constant
-time is its second check, one per caller. Stages and the reaper take only the worker
-secret (`VOICE_WORKER_SECRET`): Cloud Tasks puts its own OIDC token in
-`Authorization`, so tasks and the Cloud Scheduler reap job carry it in
-`X-Voice-Worker-Secret`. The purge takes only the purge secret (`VOICE_PURGE_SECRET`,
-32 to 512 characters, never equal to the worker secret) as its bearer, so neither
-caller can act as the other. Its request timeout is 900 s, the longest a task delivery
-waits; each stage stops itself at 840 s. It runs one request per instance with 4 GiB of
-memory ([cloud](deploy/cloud.md#voice-services)): a 4-hour track's samples
-(about 460 MB) and four windows in flight.
+`createVoiceWorker` is private. Cloud Run's invoker check admits only its callers, and
+a secret compared in constant time is its second check, one per caller:
 
-- `POST /internal/voice/tasks/transcribe` and `…/summarize` take
-  `{user_id, recording_id, stage_version}` (task names `<recording>-<stage>-<version>`,
-  so a repeat enqueue is a no-op). A stage leases the recording for 960 s under its
-  version; a task for an older version, a deleted recording or a closing account
-  answers 200 and does nothing, and a publish whose lease is no longer current is
-  discarded, so a late or duplicate delivery never overwrites newer work.
-- Transcribe reads each track and checks it is the file finalize recorded (its size
-  and STREAMINFO duration) before decoding, dropping the file before the windows are
-  cut so its bytes and samples are never both held. It skips a track without speech,
-  sends a track of at most 25 minutes whole (as its `gs://` object) and a longer one as
-  verbatim FLAC windows under `stt-raw/` (deleted once sent), four windows at once so a
-  4-hour dual-track call finishes well inside 840 s, and stitches each track's speakers.
-  Once every track is stitched it splits their utterances into turns, then tags mic
-  bleed on each turn (`stt/energy-gate`), orders all turns by start time, and publishes
-  speakers, segments and chunks in one transaction. Before every track
-  read, window write and provider call it checks the lease still holds (recording
-  live, account active and not deleting); if not, it stops and answers `discarded`.
-  Each provider call's Gemini seconds are added to the reservation's period as the call
-  returns, even if the recording is later deleted or fails; publishing settles only the
-  recorded seconds, on what the provider counted and never more than reserved. With
-  `delete_after_stt` the audio and windows are then deleted, and forgotten
-  (`storage_cleared_at`) only once all deletes succeeded; otherwise the reaper retries.
-  Only errors that may pass later (rate limits, outages, timeouts, a malformed reply)
-  are retried, 3 times in all, with 503 so Cloud Tasks backs off; a refused file, a
-  blocked or truncated reply or another 4xx fails at once. A failed publish releases
-  the lease for a retry.
-- Summarize sends the transcript without bleed (none left: `summary_failed`), and
-  publishes the title (unless the person set one), the TL;DR, the Markdown summary as
-  the current version, suggested speaker names, and chunks, retried 3 times.
-- A stage that ends failed for good prints one line on stdout: an error that is never
-  retried, or a retryable one on the last try, fails on that delivery (through the
-  release); a stage whose tries were already used (say, by failed publishes) fails at the
-  next delivery (`transcribe_attempts`, `summary_attempts`); the reaper fails a stalled
-  one as `stalled`. The line is
-  `{"severity":"ERROR","message":"voice_stage_failed","stage":"transcribe"|"summarize","reason":…}`,
-  `reason` being the fixed code the recording stores: never an account, recording, text
-  or provider message. A retry, a discard and a silent call (`no_speech`) print none. The
-  log metric `milton-voice-stage-failed` pages on it ([alerts](deploy/alerts.md)).
-- `POST /internal/voice/reap` (a Cloud Scheduler job sending `X-Voice-Worker-Secret`)
-  does one bounded pass, each item on its own so one failure never ends it, and only
-  for active accounts not being deleted (the purge owns those):
-  - requeues up to 50 stages whose lease expired or that were never leased, rechecking
-    every condition under the row lock, and fails those past their tries;
-  - tombstones up to 50 uploads left in `uploading` over 24 hours;
-  - clears up to 50 tombstones' storage (sessions ended, prefixes deleted, a listing
-    empty) and sets `storage_cleared_at`;
-  - deletes the audio of up to 50 recordings due under their retention: readable
-    `delete_after_stt` ones a transcribe could not clear, and readable or `failed` `30d`
-    ones 30 days after `finalized_at`;
-  - walks `audio/` pages (up to 50 pages of 1,000 objects, 200 deletes or 60 s per pass)
-    and deletes objects older than 10 minutes (a finalize may still be committing) whose
-    recording is not live on an active account.
-    It never deletes `quota_paused` audio: that waits for the person's next period or
-    their delete.
-  - if any step or item threw (a lost enqueue, a storage or database error), finishes
-    the rest but answers 503 with its counts, so a reap that keeps failing stops the
-    200s that page when missing ([alerts](deploy/alerts.md)). Cloud Scheduler does not
-    retry a failed run (its retry count is 0, seen 2026-12-16); the next comes 5
-    minutes later. A second pass would be harmless: each item commits on its own, and a
-    requeue rechecks its row under the row lock.
-- `POST /internal/voice/purge-user` `{operation_id, user_id, phase}`: deletion's
-  storage purge, below.
-- Not built yet: any provider other than Gemini.
+- stages and the reaper take only `VOICE_WORKER_SECRET` in `X-Voice-Worker-Secret`
+  (Cloud Tasks puts its OIDC token in `Authorization`), or
+  `VOICE_WORKER_SECRET_PREVIOUS` during a rotation;
+- the purge takes only `VOICE_PURGE_SECRET` (32 to 512 characters, never a worker
+  secret) or `VOICE_PURGE_SECRET_PREVIOUS` as its bearer.
+
+It runs one request per instance. A stage stops itself `STAGE_TIMEOUT_MS` after taking
+its lease; `STAGE_TAIL_MS` covers the lease, the publish or release and the cleanup
+(storage deletes share `CLEANUP_STORAGE_MS`, the rest left to the reaper). A test keeps
+the sum inside the request timeout. Memory is sized for one 4-hour track's file and
+samples plus the windows in flight ([measured](#long-calls-measured-and-unmeasured)).
+
+### Stage tasks
+
+`POST /internal/voice/tasks/transcribe` and `…/summarize` take
+`{user_id, recording_id, stage_version}`.
+
+- Task names are `<recording>-<stage>-<version>`, so Cloud Tasks refuses a repeat
+  enqueue while it holds the name (and for about an hour after). The reaper's later
+  rounds add `-r<round>`.
+- Each try has a version of its own. It leases the recording for `LEASE_SECONDS` only
+  when no lease is recorded; another delivery of that version answers 200 `leased` or
+  `stale`. An expired lease is left for the reaper.
+- A task for an older version, a deleted recording or a closing account answers 200
+  and does nothing; a publish or release under a stale lease answers 200 `discarded`.
+- A body that does not parse answers 200 and prints
+  `{"severity":"ERROR","message":"voice_task_invalid","stage":…}`.
+- Every recorded outcome answers 200, so Cloud Tasks' own retries cover only a worker
+  that did not answer.
+
+### Transcribe
+
+No tracks fails at once as `no_audio`. Otherwise it works one track at a time, and a
+track of several windows is finished before the next is read, so none is decoded
+twice.
+
+- **Reading.** Each track is checked against what finalize recorded (size, else
+  `truncated`, and STREAMINFO duration), decoded, and freed as soon as its windows end.
+  A track without speech is skipped.
+- **Windows.** A short track with no long pause at either end is sent whole (its
+  `gs://` object). Otherwise each window is written as verbatim FLAC under `stt-raw/`
+  and deleted when done (`WINDOW_COPY_DELETE_MS`). A spliced window's reply times are
+  mapped back to the track, so nothing spans the skipped pause or is heard twice.
+- **The pool.** `WINDOW_CONCURRENCY` windows run at once. A window starts only if the
+  time left could carry its call (`WINDOW_CALL_BASE_MS` plus
+  `WINDOW_CALL_MS_PER_AUDIO_MINUTE`). When one fails no new one starts; those running
+  finish and are kept.
+- **Out of time.** The try ends as `deadline`, keeping what finished. If it kept a new
+  window the next try starts at once (`continued`) and uses no slot; otherwise it uses
+  one.
+- **Cut off.** A reply cut off at the output limit (`cut_off`) splits its window into
+  pieces of at most about half its audio, planned as windows are, run in turn and
+  stitched. A piece cut off again splits while it sends at least `SPLIT_FLOOR_MS`, else
+  fails. A marker keeps a retry from paying for the cut-off call again.
+- **Refused.** A `blocked` reply keeps a marker too, so a Retry within the bucket's day
+  fails without paying. One blocked window fails the recording.
+- **Unreadable.** A `malformed_response` keeps a count for that window. The next try is
+  due after `RETRY_SECONDS[count - 1]`, and the `UNREADABLE_TRIES`th fails the
+  recording. A person's Retry starts every window's count again.
+- **Kept windows.** Each transcript is kept under `stt-raw/`, named by a hash of the
+  track, provider and bounds, so a later try or Retry within the bucket's day reads it
+  instead of paying again. It is used only at `KEPT_VERSION`; one missing, damaged or
+  of another version is paid for again. Another read failure ends the try, so a passing
+  storage error never pays twice. Keep and read failures log by class and code
+  (`voice_keep_window`, `voice_read_window`).
+- **Usage.** A call whose reply arrived counts its audio seconds, whatever was wrong
+  with it, as the provider billed it; an error status counts nothing. The write is
+  tried `USAGE_WRITE_TRIES` times and never fails the window. The count is the
+  fair-use cap's soft limit and a record of transcription spend (summaries write none);
+  billing does not read it.
+- **Publish.** It splits utterances into turns, tags mic bleed, orders by start time,
+  and publishes speakers, segments and chunks in one transaction. It settles the
+  recorded seconds on what the provider counted of the audio each window owns, never
+  more than reserved. Under `delete_after_stt` the audio is then claimed and deleted.
+
+### One retry schedule
+
+A stage has one counter, `attempts`, and one due time, `next_attempt_at`; nothing else
+decides when it runs.
+
+- **Retried:** rate limits, 408 and 5xx; dropped, reset or refused connections to
+  Google services (`network_error`); a deadline (`timeout`); an unreadable reply or one
+  that stopped for a reason other than refusal (`malformed_response`); a publish the
+  database could not take for now (`publish_failed`). Each error class says so in its
+  own `retryable`.
+- **Failed at once:** a refused file, a `blocked` reply, another 4xx, and a publish the
+  database refused for its data (SQLSTATE class 22 or 23), recorded with the store's
+  code (`unique_violation`, `check_violation`) or `publish_failed`.
+- A retryable failure that kept no new window uses the next slot of `RETRY_SECONDS`
+  (`store.ts`, about 17.6 hours in all); one that kept new windows uses none. The next
+  try gets a new stage version and is enqueued with Cloud Tasks' `scheduleTime`. The
+  recording keeps its status and records the code. Once every slot is used it fails.
+
+### Summarize
+
+Summarize sends the transcript without bleed (none left: `summary_failed`) and
+publishes the title (unless the person set one), TL;DR, Markdown summary, suggested
+speaker names and chunks, on the same schedule, which a published transcript starts
+afresh. A stored summary is replaced only by a new one, so a re-summarize that fails
+for good leaves the recording `ready` with the old summary and its `error_code`.
+`summary_failed` means no summary is stored. A new summary's suggested names replace
+the old ones, so a speaker it does not name keeps none.
+
+### Log lines
+
+- `{"severity":"WARNING","message":"voice_stage_waiting","stage":…,"reason":…}` when a
+  try enters a wait of `WAITING_LINE_SECONDS` or more.
+- `{"severity":"ERROR","message":"voice_stage_failed","stage":…,"reason":…}` when a
+  stage fails for good: a never-retried error, the schedule used, or a worker that kept
+  dying (`stalled`). `reason` is the stored code. A retry, a discard and a silent call
+  (`no_speech`) print none.
+- Any other error than a refusal is logged by class and code (`unexpected_error`).
+- Which lines page is in [alerts](deploy/alerts.md).
+
+### The reaper
+
+`POST /internal/voice/reap` is called by Cloud Scheduler every 5 minutes. It makes one
+bounded pass, each item on its own, only for active accounts not being deleted.
+
+- **Lost stages.** It is the only backstop for one. It takes up to `REAP_BATCH` stages
+  due over `REAP_MARGIN_SECONDS` ago with no live lease, expired leases first, oldest
+  due first, each rechecked under the row lock.
+  - An expired lease uses a slot (`stalled`): its next try is enqueued under a new
+    version, or it fails once the schedule is used.
+  - No lease: it is enqueued again, version kept, under its round's name
+    (`REAP_ROUND_SECONDS`). The first round reuses the stage's own name, which Cloud
+    Tasks refuses while that task waits and accepts if the enqueue was lost; later
+    rounds get past a name Cloud Tasks still holds. A duplicate does nothing once one
+    has run.
+  - A stage still overdue `OVERDUE_LINE_SECONDS` after its due time prints
+    `{"severity":"WARNING","message":"voice_stage_overdue","stage":…}` each pass. One
+    whose deliveries never take a lease uses no slot and goes on until the recording is
+    deleted or an operator acts.
+- **Stale uploads** in `uploading` over `STALE_UPLOAD_HOURS` (24) are tombstoned.
+- **Tombstones** deleted at least `RECORDING_SETTLE_SECONDS` before have their storage
+  cleared (sessions ended, prefixes deleted, a listing empty) and `storage_cleared_at`
+  set.
+- **Retention.** Audio is deleted when due:
+  - `delete_after_stt`: once readable, or `FAILED_AUDIO_DAYS` (7) after failing;
+  - `30d`: 30 days after `finalized_at`, once readable or also 7 days after failing;
+  - paused over quota: `PAUSED_AUDIO_DAYS` (60) after pausing; it then ends `failed`
+    with `quota_expired`.
+
+  Each is first claimed under the account lock (its `audio_tracks` cleared), then its
+  objects are deleted, then `storage_cleared_at` is set; a later pass finishes a failed
+  claim. Retry and finalize refuse audio past its time by its clock (409
+  `audio_gone`), whatever the reaper's timing.
+
+- **Orphans.** It walks `VOICE_PREFIXES` (`audio/`, `staging/`, `stt-raw/`; nothing
+  else is a candidate) in name order from `voice_reaper.orphan_cursor`, deleting
+  objects older than `ORPHAN_GRACE_MS` whose recording is not live on an active
+  account. `ORPHAN_MAX_PAGES`, `ORPHAN_DELETE_CAP` and `ORPHAN_BUDGET_MS` bound a pass.
+  The cursor is saved even when the pass throws; a walk stops before an orphan left for
+  want of time or cap, passes over a failed delete, and only reaching the end clears
+  it.
+- **Budget.** The steps before the sweep share `REAP_ITEMS_BUDGET_MS`; no item starts
+  after it, so the pass ends inside Cloud Scheduler's deadline.
+- **Answer.** Any throw or leftover item still finishes the rest but answers 503 with
+  its counts, so a reap that keeps failing stops the 200s whose absence pages. Cloud
+  Scheduler does not retry; a second pass would be harmless.
+
+The worker's third route, the purge, is under [deletion](#deletion). Not built: any
+provider other than Gemini.
 
 ## Quota
 
-The allowance is `voiceAllowance` (below), read with `store_config` and the account's
-trial row in the same transaction that locks the account. Finalize reserves a
-recording's seconds against the period, keyed by recording so a retry reserves once;
-transcription settles them on what the provider counted, and deleting an unsettled
-recording returns them. Over the allowance a recording waits in `quota_paused` with
-its audio kept, without a time limit. Gemini seconds count per provider call; at twice
-the period's allowance (`fairUseGeminiSeconds`) new recordings wait in `quota_paused`
-too, so retries never spend without bound.
+The allowance is `voiceAllowance` ([package](#the-voice-package)), read in the
+transaction that locks the account.
+
+- Finalize reserves a recording's seconds against the period; transcription settles
+  them on what the provider counted; deleting an unsettled recording returns them.
+- Over the allowance a recording waits in `quota_paused`, audio kept up to
+  `PAUSED_AUDIO_DAYS` (60), until a Retry or repeated finalize finds room; then the
+  reaper fails it (`quota_expired`). An account with no paid or early-access period (a
+  trial, or one whose trial or subscription ended) may hold
+  `MAX_TRIAL_PAUSED_RECORDINGS` paused.
+- Gemini seconds count per provider call (a kept window counts none). At
+  `fairUseGeminiSeconds`, or with no allowance, no transcription starts. Each try
+  checks the cap against its reservation's period (possibly an earlier one) and, if it
+  is reached, moves the recording to `quota_paused` with its seconds returned and its
+  60 days starting then.
 
 ## Deletion
 
 - Account erasure removes every voice row through the cascades
   ([deletion](deletion.md#account-deletion)); the deletion inventory classifies each
   voice column.
-- The purge is required for a deletion when it is configured (`VOICE_WORKER_URL` and
-  `VOICE_PURGE_SECRET` on the app and admission services, all or nothing),
-  `store_config.voice_enabled` is set, the account has a `voice_accounts` row, or the
-  deletion already began a purge. A required purge without its configuration fails the
-  deletion closed: nothing is erased and the operation is never marked complete. The
-  erase rechecks this with the account row locked. Each call names the deletion
-  (`operation_id`), and the worker answers 403 and touches nothing unless the database
-  shows that deletion of that account at the phase's step (pre-erase: Stripe ended, or
-  writing erased with no pre-erase on record; post-erase: writing erased). Account
-  deletion calls the worker twice:
-  - pre-erase, after Stripe and before the account's rows are erased: the account is
-    marked `deleting` and every recording's stage version moves on, so no request
-    writes and no stage publishes from then on; every open upload session is ended
-    (any failure fails the call, the sessions kept for its retry), its `staging/`,
-    `audio/` and `stt-raw/` objects deleted, and only then are the sessions forgotten.
-    The erase refuses to run until this is on record.
-  - post-erase, once the rows are gone: up to 5 sweeps of those prefixes, answering
-    what remains; the deletion goes on only when nothing does.
-- `milton_app.voice_purge` (owner file `019-voice-purge.up.sql`) keeps, per deletion
-  operation, the account id and when the pre-erase and the post-erase sweep finished,
-  so a retry (the person's or `milton-finish`'s) resumes where it stopped. It cascades
-  from the lifecycle operation, not from `users`, so the sweep can still find the
-  account's storage after its rows are gone. The lifecycle's five progress states do
-  not change. A purge that fails leaves the operation incomplete and retryable.
-- For a `run.app` worker the purge call carries a Google ID token in
-  `X-Serverless-Authorization` for Cloud Run's invoker check.
+- The purge is required when the account has a `voice_accounts` row or the deletion
+  already began one. Without either, the deletion makes no purge call and completes in
+  the person's request.
+- Only `milton-finish` calls the purge. The person's request ends Stripe and stops
+  (202); the job does the rest ([deletion](deletion.md#finishing-what-stalled)).
+  Without `VOICE_WORKER_URL` and `VOICE_PURGE_SECRET` on the job (admission's payload,
+  all or nothing) a required purge fails the deletion closed.
+- The erase rechecks the requirement after locking the account's `users` row, which a
+  voice request's lock conflicts with, so a row committed meanwhile stops the erase.
+- Each call, `POST /internal/voice/purge-user` `{operation_id, user_id, phase}`,
+  names the deletion (`operation_id`); the worker answers 403 and touches
+  nothing unless the database shows that deletion of that account at the phase's step.
+  For a `run.app` worker the call carries a Google ID token in
+  `X-Serverless-Authorization`.
+
+Two phases, each called until finished and then recorded once:
+
+- **Pre-erase**, after Stripe, before the rows are erased:
+  - The account is marked `deleting`; at that first marking every leased or in-stage
+    recording's stage version moves on.
+  - Open upload sessions are ended (`DELETE_CONCURRENCY` at a time); a recording's are
+    forgotten once all are ended, and a failed abort fails the call.
+  - If a write could still be in flight (a stage holding a lease, an unfinalized
+    upload, a removed recording's session, or a recording changed within
+    `ACCOUNT_SETTLE_SECONDS`), `writes_settle_at` is set that far ahead and the call
+    waits until then before deleting anything, or answers not finished at once if its
+    budget is too short.
+  - It deletes the account's `staging/`, `audio/` and `stt-raw/` objects
+    (`DELETE_PREFIX_LIMIT` a prefix a pass; the first failed delete fails the call),
+    then its recordings in batches of `PURGE_ROW_BATCH`, so the erase's single cascade
+    has little left on a large account.
+- **Post-erase**, once the rows are gone: nothing can still land, so it deletes those
+  prefixes at once, and the deletion goes on only when nothing is left.
+
+**Answers.** 200 `{"finished":true}` once nothing is left; 200 `{"finished":false}`,
+keeping what it did, when `PURGE_BUDGET_MS` is spent (its storage calls stop there) or
+a pass deleted none of what it found. A 5xx means something is wrong.
+
+- The client (`purge-client.ts`) counts a phase finished only on `{"finished":true}`;
+  any other readable 2xx, or Cloud Run's 429 with no instance free, is not finished. It
+  waits at most `PURGE_TIMEOUT_MS` and starts no call that could end after
+  `RUN_DEADLINE_MS` (`server/scripts/finish.ts`).
+- Each phase gets one call a run; not finished goes on in the job's next run.
+- Not finished is expected and logs nothing; a deletion unfinished for 24 hours pages
+  through `lifecycle_stalled`.
+- The orphan sweep is the last backstop for an object that appeared late.
+
+`milton_app.voice_purge` (owner file `019-voice-purge.up.sql`) keeps, per operation,
+the account and when each phase finished, so the next run resumes. It cascades from
+the lifecycle operation, not `users`, so the post-erase can find the storage after the
+rows are gone. The lifecycle's five progress states do not change. Writing erased with
+no pre-erase on record comes only from callers before the voice hardening release; the
+job runs the pre-erase (which answers at once for an account already gone), then the
+post-erase.
+
+## Long calls: measured and unmeasured
+
+Every try reads, checks and decodes both tracks before it knows which windows are kept.
+Measured on 2026-12-16 with throwaway scripts on two synthetic 4-hour tracks of
+speech-like bursts and pauses, from local disk:
+
+- Reading, decoding and planning both took 10.5 s (verbatim FLAC) to 19.5 s
+  (ffmpeg-compressed) on an Apple M3 Pro under Bun, small against a try. Keeping each
+  track's plan to skip decoding would be worth building at about 60 s; it is not
+  built.
+- `transcribeRecording` itself, in the production image under emulation in a 4 GB,
+  2-CPU container with stand-in storage and provider and one window split, peaked at
+  1.00 GB (compressed) and 1.16 GB (verbatim) resident.
+- Working track by track cost no measurable time. By arithmetic it costs at most one
+  partly filled round of calls per multi-window track.
+
+Unmeasured:
+
+- the same on Cloud Run's 2 vCPU (expected slower) reading from Cloud Storage, and on
+  Core Audio's FLAC;
+- the provider's time per window, so `WINDOW_CALL_*` and whether a 4-hour call fits one
+  try are estimates; no call of the longest length has been run;
+- the transcription model's output limit: its documentation (read 2026-12-16) gives
+  none for `gemini-3.5-transcribe`, so no `maxOutputTokens` is set;
+- the summarizer's: Gemini's documentation (ai.google.dev, read 2026-12-16; no Vertex AI
+  page found) counts thinking against `maxOutputTokens` and gives no limit for
+  `gemini-4-hydrogen`, so `SUMMARY_MAX_OUTPUT_TOKENS` stays 8,192 and the prompt asks
+  for `SUMMARY_MAX_WORDS` (600). Whether long calls' summaries fit has not been
+  observed: no paid call was made;
+- a call stopped before its reply arrived counts nothing, though Vertex AI may bill the
+  audio it read; the start estimate keeps it rare;
+- no blocked reply has been seen.
+
+## Decided: kept as built
+
+Raised in review and kept on purpose (2026-12-16); raise one again only with a new
+reason.
+
+- Two secrets, worker and purge, each with a `_PREVIOUS`: a worker secret never opens
+  the purge, and a rotation refuses no call.
+- `voice_reaper.orphan_cursor` stays, so the whole bucket is walked within a day.
+- The surrogate `id` columns on `voice_segments`, `voice_chunks` and `voice_summaries`
+  stay until there is a reason to rewrite those tables.
+- `voice_summaries.version` stays while the API serves it.
+- `voice_usage_reservations` stays its own table: a reservation is made at admission,
+  settled at publish or failure, and moved by a Retry, apart from the recording.
+- The worker scales from zero, so a purge call waiting on a cold start can time out;
+  the job's next run finishes it.
+- The reaper locks the account and row to recheck a stage only waiting its turn (at
+  most `REAP_BATCH` a pass); no contention has been measured.
+- A summary cut off at the output limit fails and is not retried shorter: the limit is
+  unmeasured.
+- Every try decodes every track, even one whose windows are all kept: proportionate
+  today (measured above).
+- One blocked window fails the whole recording: a transcript silently missing minutes
+  is worse than a failure the person sees.
+- `list_transcripts` reads through `voice_recordings_by_user` (`user_id`,
+  `recorded_at`), stepping past tombstones, ties broken by id. No partial index for
+  live recordings until such a scan is measured slow, as each index costs every write.
+  The reaper's partial indexes stay unmeasured: each of its scans runs every 5 minutes
+  across every account and would otherwise read the whole, growing table.
+- `search_transcripts` orders an account's matches by recording date, so a common word
+  in an account of about a thousand recordings reads every match before its limit. No
+  date is copied onto `voice_chunks` until a search is measured slow; accounts hold a
+  few dozen recordings today.
+- A try stops starting windows when too little time is left for a call, even for
+  windows already kept; the next try reads them. Letting them through would need the
+  pool to tell a deadline from a failure.
+- `voice_summaries.structured_json` keeps `title` and `speaker_suggestions` beside
+  `tldr`, though only `tldr` is read.
+- `store_config.voice_enabled` stays until a later dropping migration, once the app's
+  rollback floor has passed this release.
+- Suppressed mic echoes are not stored, so a wrong echo call cannot be undone once the
+  audio is deleted.
+- `milton-finish` waits `MIN_AGE_MINUTES` before taking any operation, voice deletions
+  included.
+- The pre-erase's settle wait (`writes_settle_at` and its sleep) stays until the voice
+  hardening release has served without a rollback, then goes with the "writing erased
+  with no pre-erase" branch: removing it changes deletion, worth doing only once the
+  fence has run in production.
+- A window's count of unreadable replies stays in its `stt-raw/` marker, keyed by the
+  person's Retry count, apart from the recording's `attempts`: it ends a window that
+  is unreadable every time after `UNREADABLE_TRIES` paid calls for each Retry, instead
+  of one paid call on every try of the whole schedule. Folding it into `attempts`
+  (every unreadable reply spends a slot) is simpler and changes when a long call
+  fails; reconsider it with measurements from real long calls.
+- The drift script compares `milton-finish`'s task timeout, retries, schedule and
+  trigger state, not its trigger's target or service accounts: a trigger that cannot
+  start the job is caught by the missed-run alert within 45 minutes, and the script
+  stops growing here. If drift keeps mattering, the resources move to declared
+  infrastructure.
+
+## Tunables
+
+Each constant's comment gives its derivation. What sizes it:
+
+- `server/src/voice/config.ts`: `API_REQUEST_TIMEOUT_MS`, `WORKER_REQUEST_TIMEOUT_MS`
+  and `VOICE_STATEMENT_TIMEOUT_MS` match Cloud Run's timeouts and the login's.
+  `STT_WRITE_TIMEOUT_MS`: a window's copy at modest throughput.
+  `ACCOUNT_SETTLE_SECONDS`: the longest write that passed its check (that, or a
+  finalize's copies under the API's timeout) plus a chosen margin to land. They sit
+  here, not in the store, so the purge client's callers do not load the voice store.
+- `server/src/voice/store.ts`:
+  - `RETRY_SECONDS`: outlasts a blip, an outage or a spent daily quota, bounded.
+  - `MAX_PERSON_RETRIES`, `MAX_RESUMMARIZE_REQUESTS`: one recording's paid reruns.
+  - `FAILED_AUDIO_DAYS`: the person's window to Retry. `PAUSED_AUDIO_DAYS`: past the
+    next monthly period, with margin.
+  - `LEASE_SECONDS`: the worker's request timeout plus a margin.
+  - `REAP_MARGIN_SECONDS`: an enqueue right after its commit. `REAP_ROUND_SECONDS`:
+    under the hour Cloud Tasks holds a given-up name. `OVERDUE_LINE_SECONDS`: longer
+    than replacing a lost task takes.
+  - `RECORDING_SETTLE_SECONDS`: a recording deletion's transaction under the statement
+    timeout, plus a write and the settle margin.
+  - `MAX_PENDING_RECORDINGS`, `MAX_TRIAL_PAUSED_RECORDINGS`: audio one account can keep
+    for `PAUSED_AUDIO_DAYS`, and its storage cost.
+- `server/src/voice/worker.ts`:
+  - `STAGE_TIMEOUT_MS`, `STAGE_TAIL_MS`, `CLEANUP_STORAGE_MS`: inside the request
+    timeout (tested).
+  - `PURGE_ROW_BATCH`: one statement far inside the statement timeout (measured
+    locally).
+  - `REAP_ITEMS_BUDGET_MS`, `ORPHAN_BUDGET_MS`: inside Cloud Scheduler's deadline.
+  - `ORPHAN_PAGE_SIZE` (Cloud Storage's largest page), `ORPHAN_MAX_PAGES`: the bucket
+    walked within a day. `ORPHAN_DELETE_CAP`: what a misjudging pass could remove.
+    `ORPHAN_GRACE_MS`: a create or finalize still committing.
+  - `USAGE_WRITE_TRIES`: a connection blip. `WAITING_LINE_SECONDS`: past the
+    schedule's first two waits.
+- `server/src/voice/transcribe.ts`: `WINDOW_CONCURRENCY` (memory and Vertex AI's
+  request rate), `WINDOW_CALL_*` (estimated output speed), `UNREADABLE_TRIES` (an hour
+  of broken replies), `SPLIT_FLOOR_MS` (a judgement).
+- `server/src/voice/purge-client.ts`: `PURGE_BUDGET_MS` (the settle wait plus deletes),
+  `PURGE_TIMEOUT_MS` (the budget, a last batch, the token and reply).
+- `packages/voice/src/types.ts`: below.
 
 ## Checks
 
-- `server/test/voice-api.test.ts` runs the API and worker on PGlite through stand-ins for
-  Cloud Storage, Cloud Tasks, KMS and the models (`voice-fixtures.ts`, FLAC made with
-  `encodeFlacVerbatim`): upload to summary, sync and its tombstone, a rename that
-  reindexes, a corrupt FLAC refused (422) with its upload kept, `quota_paused`, write-only
-  provider keys, read keys refused writes, two accounts kept apart, each secret opening
-  only its own routes, the pre-erase fence and its operation check, bodies bounded before
-  sign-in, create's refusals (no allowance, too many waiting, a changed retry), Gemini
-  seconds counted per call and a deletion stopping the next, a mismatched track failing
-  at once, a reaper pass (a removal whose storage failed, a stale upload, `30d`
-  audio and an orphan cleared; paused audio kept), and a dual-track call returned as
-  one part per track stored as alternating turns, with an echo on the mic tagged as
-  bleed on its own.
-- `server/test/voice-deletion.test.ts` runs account deletion through the app with the
-  worker behind its purge: pre-erase while the account exists, post-erase after, both on
-  record, a purge outage that erases nothing until a retry finishes, and deletion failing
-  closed without the purge configured, on a failed upload abort, or for a forged purge.
-- `server/test/voice-mcp.test.ts` calls the transcript tools through the MCP server: the
-  tool lists, paging by cursor, search by speaker, pages under their byte limits that
-  move past an oversized line, a first page whose summary leaves no room for a segment,
-  escaped line separators, the framing, the switch, the trial gate, usage rows (none for
-  a bad cursor or an unknown recording), and `get_report` unchanged.
-- Two PostgreSQL 18 stages in the server rehearsal ([checks](checks.md#ci)), on the real
-  logins: `voice-api-real-roles` (native tokens and connection keys at the voice API,
-  read connections refused writes, upload to summary on `milton_voice_runtime`, the
-  transcript tools on `milton_mcp_runtime`, a second account seeing nothing, composite
-  keys refusing cross-account rows even for the owner, and each login refused what its
-  grants leave out) and `voice-deletion-purge` (a deletion stopped by a purge outage
-  erases nothing; then pre-erase, a stage leased before it refused its publish, the erase,
-  post-erase, and another account's rows, audio and upload untouched). Two deletion
-  stages elsewhere in the rehearsal delete accounts holding voice rows, so they run a
-  stand-in purge; `stripe-delete-retry-cleanup` first checks the deletion fails closed
-  without it.
+- `server/test/voice-api.test.ts` runs the API and worker on PGlite with stand-ins for
+  Cloud Storage, Cloud Tasks and the models: upload to summary, sync and tombstones,
+  rename, refused FLAC, `quota_paused`, refused credentials, account isolation, each
+  secret's routes, the pre-erase fence, bounded bodies, create's refusals, per-call
+  Gemini seconds, the reaper, and dual-track turns with bleed.
+- `server/test/voice-deletion.test.ts` runs account deletion through the app and
+  `milton-finish` with the worker's purge: both phases, re-calls, an outage that erases
+  nothing and is logged until the next run finishes, and failing closed (no
+  configuration, a failed abort, a forged purge).
+- `server/test/voice-adapters.test.ts` drives the real Google adapters (Cloud Storage,
+  Cloud Tasks, metadata tokens, the purge call, settings) against a stand-in `fetch`.
+- `server/test/voice-mcp.test.ts` calls the transcript tools through MCP: paging,
+  search, byte limits, the switch, the trial gate, usage rows, and `get_report`
+  unchanged.
+- The server rehearsal ([checks](checks.md#ci)) runs `voice-api-real-roles` (the API,
+  worker and tools on the real logins, credentials refused both ways, disconnect,
+  cross-account refusals) and `voice-deletion-purge` (deletion through both phases,
+  with a stale stage refused and another account untouched). Two other deletion stages
+  use a stand-in purge; `stripe-delete-retry-cleanup` first checks it fails closed
+  without one.
 
 ## The voice package
 
-`packages/voice` (`@milton/voice`) is source only, with no runtime dependencies; the
-voice API and worker import it. Its tests (`voice.test.ts`) use fictional people, fake fetches
-and a stand-in for Cloud KMS, so they make no network or paid call.
+`packages/voice` (`@milton/voice`) is source only, with no runtime dependencies. Its
+tests use fictional people and fake fetches, so they make no network or paid call.
 
-- `types`: the enums the 0019 checks allow, and the limits, each beside its reason:
-  - Quotas count recorded seconds, once per recording whatever its tracks: 5.0 hours
-    (18,000 s) per Stripe billing period on the paid plan, while `active` or within
-    3 days of the period's start when `past_due`; 1.0 hour (3,600 s) for a trial's
-    lifetime (`trialing`, card on file or not, or a trial row with no subscription
-    yet: the paid hours start only when Stripe reports `active`); none for a test
-    account unless the owner sets `voice_test_enabled`. Early access, read as
-    [billing](billing.md) reads it (trials off, or no trial row and no subscription),
-    gets the paid hours per UTC month (period `early:YYYY-MM`). Ended or unknown
-    statuses get none (`voiceAllowance`).
-  - Fair use: recordings of at most 4 hours; transcription windows of at most
-    25 minutes (the model diarizes at most 30); tracks of at most about 484 MB; Gemini
-    audio up to twice a period's quota (`fairUseGeminiSeconds`), since a dual-track
-    recording is transcribed twice; summaries of at most 8,192 output tokens, tried
-    3 times before `summary_failed`.
-- `flac`: checks an upload is FLAC as the Mac app records it (16 kHz, mono, 16-bit,
-  at least one sample, a frame after the metadata) and reads its exact duration from
-  STREAMINFO; anything else is refused by code (`not_flac`, `truncated`,
-  `no_streaminfo`, `unsupported_format`, `no_samples`, `no_audio_frames`).
-- `flac-codec`: decodes such a file to its 16-bit samples (constant, verbatim, fixed
-  and LPC subframes, every frame's CRC-8 and CRC-16 checked, every frame at 16 kHz;
-  more than 4 hours of samples is refused before any buffer is allocated, and a frame
-  past STREAMINFO's count or bytes after the last frame are refused, never cut),
-  for the worker's energy gate, windows and bleed tagging, and writes a window of a long
-  track as an uncompressed (verbatim) FLAC for the provider. Its test decodes a file
-  another encoder (ffmpeg) made, to the samples that encoder decodes.
-- `stt/provider`: the `TranscriptionProvider` interface (one track in, timed diarized
-  utterances and billed audio seconds out) and a registry of providers by id, so a
-  person's own provider can be added beside the default without changing callers.
-- `stt/energy-gate`, on 16-bit PCM:
-  - Speech is 300 ms or more of 30 ms frames above −40 dBFS; a track without it is
-    never sent to a provider.
-  - Tracks over 25 minutes are planned as windows of at most 25 minutes with
-    30 seconds of overlap, cut at the latest pause after half a window, or at the
-    bound when speech never pauses. Each window owns the time up to the middle of its
-    overlap with the next.
-  - Speaker labels, which restart in each window, are matched one to one across
-    windows by the words both windows heard (two or more agreeing), then renamed
-    `speaker_1`, `speaker_2` and so on in order of first speech. An utterance that
-    crosses a cut is split at it by word start (without words, it goes whole to the
-    side holding its midpoint), so no speech is lost or doubled.
-  - Turns: a provider may return one utterance per speaker run, and a one-speaker
-    track is one run across the other party's turns, so after stitching every
-    utterance is split between two consecutive words when the silence between them
-    (from one word's end to the next's start) is at least 2 s (`TURN_PAUSE_MS`), or at
-    least 300 ms (`TURN_MIN_GAP_MS`) and a word on another track of the recording
-    starts inside it. A piece keeps its speaker, takes its text from its words (joined
-    with spaces, as a cut does) and its times from its first and last word; an
-    utterance not split is kept as it was, and one without words is never split. No
-    word is lost, doubled or reordered. Splitting changes nothing sent to the provider
-    and no billed or counted seconds.
-  - Mic speech is bleed when at least half of a turn falls in 20 ms frames where the
-    system track is above −50 dBFS, or within 200 ms after; bleed stays in the
-    transcript rows but out of the Markdown, the chunks and the summary.
-- `stt/gemini-transcribe`: the default provider, `gemini-3.5-transcribe` through
-  Vertex AI's `v1beta1` API in `locations/global`, asking for verbatim, diarized text
-  with word timestamps from a `gs://` file or inline FLAC. Times are shifted to the
-  whole track; one- and two-character fragments outside detected speech are dropped;
-  billed seconds come from the AUDIO tokens (25 a second). A blocked prompt or a reply
-  cut short (`MAX_TOKENS`) or ending other than `STOP` is refused; one with no
-  candidate, no finish reason or no AUDIO token count is malformed and retryable; a
-  `STOP` with no parts is silence. 429 and 5xx errors are marked retryable. Text loses
-  NUL characters and lone surrogates, which Postgres would refuse. Errors carry the
-  HTTP status, never the reply's text.
-- `summarize/gemini-summarize`: `gemini-4-hydrogen` through Vertex AI's `v1` API in
-  `locations/global`, with low thinking and JSON output: a title, a one-line TL;DR, a
-  Markdown summary and suggested names for remote speakers, each kept only when its
-  quoted evidence appears in the non-bleed transcript (ignoring case, spacing and curly
-  quotes). The transcript is sent as fenced data the model is told not to follow, and
-  every field is checked against the 0019 bounds and cleared of NUL and lone surrogates
-  before it is kept. A blocked or truncated reply is refused; a malformed or empty one
-  is retried.
-- `crypto/byok`: a person's own provider key is sealed with a fresh 256-bit data key
-  (AES-256-GCM, 96-bit nonce) that Cloud KMS wraps; both layers bind the account,
-  provider and key version as additional authenticated data, so a row copied to
-  another account, provider or version does not open. Only the last 4 characters are
-  shown. The Cloud KMS adapter calls the REST `encrypt` and `decrypt` methods, each
-  stopped after 15 s.
-- `markdown`: the file a recording syncs to, `YYYY/MM/YYYY-MM-DD-HHmm-<id>.md` in the
-  person's time zone, where `<id>` is the first 8 characters of the recording id, so a
-  retitled recording keeps its file: YAML frontmatter, the title, the TL;DR and
-  summary, then one `[HH:MM:SS] **Name:** text` line per turn, escaped as plain
-  text. It also packs transcript lines and summary paragraphs into the bounded
-  `voice_chunks` rows, cleared of NUL and lone surrogates after every cut.
+- **`types`**: the enums the 0019 checks allow and the limits, each beside its reason.
+  - Quotas count recorded seconds, once per recording whatever its tracks
+    (`voiceAllowance`): 5.0 hours per Stripe billing period on the paid plan, while
+    `active` or within 3 days of the period's start when `past_due`; 1.0 hour for a
+    trial's lifetime (`trialing`, or a trial row with no subscription yet); early
+    access, read as [billing](billing.md) reads it, the paid hours per UTC month
+    (`early:YYYY-MM`); a test account none unless `voice_test_enabled`; other statuses
+    none.
+  - Fair use: recordings of at most 4 hours (`MAX_RECORDING_MS`), tracks of at most
+    `MAX_TRACK_BYTES`, windows of at most `GEMINI_CHUNK_MAX_MS` (sized by the reply's
+    output, not the model's diarization limit), Gemini audio up to
+    `fairUseGeminiSeconds` (three times the allowance: dual-track is sent twice, plus
+    headroom for retries), and summaries capped at `SUMMARY_MAX_OUTPUT_TOKENS`.
+- **`flac`**: checks an upload is FLAC as the Mac app records it (16 kHz, mono, 16-bit,
+  with samples and a frame) and reads its duration from STREAMINFO, refusing by code
+  (`not_flac`, `truncated`, `no_streaminfo`, `unsupported_format`, `no_samples`,
+  `no_audio_frames`).
+- **`flac-codec`**: decodes such a file to samples, checking every frame's CRCs and
+  rate, refusing more than 4 hours before allocating and refusing (never cutting)
+  frames or bytes past STREAMINFO. It writes a window as verbatim FLAC. Its test decodes
+  an ffmpeg file to ffmpeg's samples.
+- **`stt/provider`**: the `TranscriptionProvider` interface, which Gemini implements.
+- **`stt/energy-gate`** (thresholds named at the top of the file):
+  - Speech is a run of frames above the gate; a track without it is never sent.
+  - Windows send at most `GEMINI_CHUNK_MAX_MS`, `WINDOW_OVERLAP_MS` shared with the
+    one before. A window is cut at the last pause before the bound when no speech
+    follows it there, else at the latest pause after half its audio, or at the bound.
+    The cut falls `CUT_AFTER_SPEECH_MS` after the speech, so the shared audio holds it.
+  - A pause of `SKIP_PAUSE_MS` or more is never sent at a window's edge; after a cut at
+    one, the next window splices the shared audio to just before the next speech
+    (`skip`). A window whose own time holds no speech is not sent.
+  - Known limits: a pause inside a window that is not cut there is still sent, and a
+    speaker silent through the shared audio gets a new label after the cut.
+  - Speaker labels are matched across windows by two or more shared words, then
+    renamed `speaker_1`, `speaker_2`, … by first speech. An utterance crossing a cut is
+    split at it by word start, so nothing is lost or doubled.
+  - Turns: an utterance is split where the silence between two words reaches
+    `TURN_PAUSE_MS`, or `TURN_MIN_GAP_MS` with a word on another track inside it, as a
+    one-speaker track may return one run across the other party's turns. One without
+    words is never split; nothing sent or counted changes.
+  - Mic speech is bleed when at least `BLEED_MIN_SHARE` of a turn is under system-track
+    sound (or within `BLEED_LOOKBACK_MS` after). Bleed is not stored; rows stored
+    before are left out in SQL wherever segments are read (TODO.md #50).
+- **`stt/gemini-transcribe`**: `gemini-3.5-transcribe` on Vertex AI (`v1beta1`,
+  `locations/global`), verbatim and diarized with word timestamps, from a `gs://` file.
+  - Billed seconds come from the AUDIO tokens; one- and two-character fragments outside
+    speech are dropped.
+  - A blocked prompt or content refusal (`refusedFinish`) is `blocked`; `MAX_TOKENS` is
+    `cut_off`; neither is retried. No candidate, another finish reason than `STOP`, no
+    AUDIO token count, or an unreadable or misshapen body is `malformed_response`,
+    retryable. A `STOP` with no parts is silence.
+  - 408, 429 and 5xx are retryable (`httpMayPass`, shared with the summarizer). An
+    error after a reply arrived says so (`replyArrived`), so the call is counted. Errors
+    carry the HTTP status, never the reply's text.
+  - Text and labels lose NUL characters and lone surrogates, which Postgres refuses.
+- **`summarize/gemini-summarize`**: `gemini-4-hydrogen` on Vertex AI (`v1`,
+  `locations/global`), low thinking, JSON out: title, one-line TL;DR, Markdown summary
+  and remote speaker names, each kept only when its quoted evidence is in the non-bleed
+  transcript. The transcript is fenced data the model is told not to follow; every field
+  is checked against the 0019 bounds. A blocked or cut-off reply is refused; a
+  malformed or empty one is retried.
+  - The summary is stored as written, so search finds its words, and made inert where
+    served to be rendered: the synced file and `GET /v1/recordings/{id}`
+    (`inertMarkdown`); MCP serves it as text. Every unescaped `[`, `]` and `<` gets a
+    backslash, and a word joiner (U+2060) goes inside each `://`, after a word-initial
+    `www` and before each `@` (`unlinkable`). A backslash alone does not stop a bare
+    URL, host or email: `satteri` 0.11.7, the GitHub-flavored renderer the site's Astro
+    installs, links all three through a backslash and none through a joiner (checked
+    2026-12-16).
+- **`markdown`**: the synced file, `YYYY/MM/YYYY-MM-DD-HHmm-<id>.md` in the person's
+  time zone (`<id>` the recording id's first 8 characters, so a retitle keeps the
+  file): frontmatter, title, TL;DR, the inert summary, then one
+  `[HH:MM:SS] **Name:** text` line per turn. Title, TL;DR, names and turns are escaped
+  as plain text (`escapeInline`) with no bare link (`unlinkable`), as a model writes
+  them and a caller can dictate an address. It also packs transcript and summary into
+  the bounded `voice_chunks` rows.

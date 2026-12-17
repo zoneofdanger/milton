@@ -38,7 +38,7 @@ const STAGES: readonly IntegrationStage<AuthIntegrationContext>[] = [
   roleDenials!,
 ];
 
-const EXPECTED_STAGE_COUNT = 32;
+const EXPECTED_STAGE_COUNT = 33;
 assert.equal(
   STAGES.length,
   EXPECTED_STAGE_COUNT,

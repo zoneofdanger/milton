@@ -3,14 +3,20 @@ import { createHash, randomBytes, randomUUID } from "node:crypto";
 import * as oidc from "openid-client";
 import { AUTH_ORIGIN, ISSUER } from "../../../apps/auth/src/config";
 import { appActive } from "../../src/auth-authority";
-import { connections } from "../../src/auth-lifecycle";
+import type { VoicePurgeConfig } from "../../src/config";
+import { advanceOperation, connections } from "../../src/auth-lifecycle";
 import { ensureSubscription } from "../../src/stripe";
 import { lookupIdentityAccount, StoreError } from "../../src/store";
 import { createConnectionKey } from "../../src/store/connection-keys";
 import { postgresDatabase } from "../../src/store/database";
 import { secret, type ServerIntegrationContext } from "./context";
 import type { IntegrationStage } from "../../../scripts/integration-runner.mts";
-import { finishStalled, runFinish } from "../finish";
+import {
+  finishPurge,
+  finishStalled,
+  RUN_DEADLINE_MS,
+  runFinish,
+} from "../finish";
 import { registerAssistant } from "./auth-and-mcp";
 
 /** The app session a native sign-in makes now: its authority, its session
@@ -744,57 +750,62 @@ export const lifecycleAndBillingStages: readonly IntegrationStage<ServerIntegrat
           "refused",
         );
         stripe.deleteDown = false;
-        // The account used voice (voice-api-real-roles): with no purge
-        // configured its deletion fails closed, before Stripe, erasing nothing.
-        const unpurged = await request(
+        // The account used voice (voice-api-real-roles), so the person's
+        // request ends Stripe and stops (202), for milton-finish to purge.
+        const started = await request(
           app,
           config.appOrigin + "/account/delete",
           appCookies,
           deleteForm(operation),
           true,
         );
-        assert.equal(unpurged.status, 503);
-        await unpurged.body?.cancel();
-        assert.equal(
+        assert.equal(started.status, 202);
+        assert(
+          (await started.text()).includes(
+            "Milton finishes it on its own within about half an hour",
+          ),
+        );
+        const progress = async () =>
           (
             await appPool.query(
               "SELECT progress FROM milton_app.lifecycle WHERE operation_id=$1",
               [deletion.operation_id],
             )
-          ).rows[0].progress,
-          "refused",
+          ).rows[0].progress;
+        assert.equal(await progress(), "stripe-ended");
+        // milton-finish's step for it: with no purge configured it fails
+        // closed, erasing nothing.
+        const [stalled] = (
+          await appPool.query<{ operation_id: string; requester_hash: string }>(
+            "SELECT operation_id,requester_hash FROM milton_app.lifecycle WHERE operation_id=$1",
+            [deletion.operation_id],
+          )
+        ).rows;
+        const finish = (voicePurge?: VoicePurgeConfig) =>
+          advanceOperation(
+            config,
+            stalled!,
+            undefined,
+            finishPurge(voicePurge, Date.now() + RUN_DEADLINE_MS),
+          );
+        await assert.rejects(finish());
+        assert.equal(
+          await progress(),
+          "stripe-ended",
           "a required purge that is not configured erases nothing",
         );
         // A stand-in worker; the voice-deletion-purge stage runs the real one.
         const phases: string[] = [];
-        config.voicePurge = {
+        const finished = await finish({
           url: "http://127.0.0.1:9",
           secret: "fictional-voice-purge-secret-0123456789",
           fetch: async (_input, init) => {
             phases.push(
               (JSON.parse(String(init.body)) as { phase: string }).phase,
             );
-            return Response.json({ remaining: 0 });
+            return Response.json({ finished: true });
           },
-        };
-        let finished;
-        try {
-          const completedDeletion = await request(
-            app,
-            config.appOrigin + "/account/delete",
-            appCookies,
-            deleteForm(operation),
-            true,
-          );
-          assert.equal(completedDeletion.status, 200);
-          assert((await completedDeletion.text()).includes("Account deleted"));
-          ({ operation: finished } = await deletions.run(
-            "delete",
-            deletion.operation_id,
-          ));
-        } finally {
-          delete config.voicePurge;
-        }
+        });
         assert.equal(finished.progress, "complete");
         assert.deepEqual(phases, ["pre-erase", "post-erase"]);
         assert.equal(await appActive(config, row), false);

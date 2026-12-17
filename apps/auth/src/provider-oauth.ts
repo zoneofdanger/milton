@@ -16,7 +16,14 @@ import {
   errors,
 } from "jose";
 import type pg from "pg";
-import { APP_ORIGIN, ISSUER, MCP_RESOURCE, type Config } from "./config.ts";
+import {
+  APP_ORIGIN,
+  ISSUER,
+  MCP_RESOURCE,
+  VOICE_RESOURCE,
+  VOICE_SCOPES,
+  type Config,
+} from "./config.ts";
 import { transport } from "./adapter-state.ts";
 import { unusableInput } from "./http.ts";
 import type { AdmissionPath } from "./admission.ts";
@@ -226,6 +233,35 @@ export function createClientDocuments(
   return clientDocuments;
 }
 
+/** Whether an authorization request that mentions Milton Voice breaks the
+ * voice rule (docs/accounts.md). A request naming the voice resource or
+ * asking for milton:voice must name that resource alone, ask for exactly
+ * offline_access and milton:voice, and send its code to one loopback
+ * `http://127.0.0.1` address, so a code can reach only an app on the
+ * person's own computer and the grant can reach nothing else. `scopes` are
+ * the scopes native resolved, a client's registered ones when the request
+ * named none. A request mentioning neither is not this rule's. */
+export function voiceRequestRefused(query: URLSearchParams, scopes: string[]) {
+  const resources = query.getAll("resource");
+  if (!resources.includes(VOICE_RESOURCE) && !scopes.includes("milton:voice"))
+    return false;
+  const redirects = query.getAll("redirect_uri");
+  const to =
+    redirects.length === 1 && URL.canParse(redirects[0]!)
+      ? new URL(redirects[0]!)
+      : null;
+  return !(
+    resources.length === 1 &&
+    resources[0] === VOICE_RESOURCE &&
+    scopes.length === VOICE_SCOPES.length &&
+    VOICE_SCOPES.every((scope) => scopes.includes(scope)) &&
+    to?.protocol === "http:" &&
+    to.hostname === "127.0.0.1" &&
+    !to.username &&
+    !to.password
+  );
+}
+
 export function createBindingAuthority({
   pool,
   config,
@@ -307,6 +343,7 @@ export function createBindingAuthority({
       !context.scopes.includes("milton:read")
     )
       throw invalid();
+    if (voiceRequestRefused(query, context.scopes)) throw invalid();
     const continuation = hash(JSON.stringify(tuple));
     const state = transport.getStore();
     if (!state) throw invalid();

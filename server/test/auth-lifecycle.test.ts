@@ -23,7 +23,7 @@ import {
 import { authAdmission, trialFingerprints } from "../src/auth-admission";
 import { lifecycle } from "../src/auth-lifecycle";
 import { beginLogin } from "../src/auth-oidc";
-import { accessSummary } from "../src/auth-assistants";
+import { accessSummary, clientLabel } from "../src/auth-assistants";
 import { ensureSubscription } from "../src/stripe";
 import { trialStatus } from "../src/store/trials";
 import { backfillSubscriptions } from "../scripts/backfill-subscriptions";
@@ -660,10 +660,13 @@ test("the finish job reaches a deletion that 16 older, always-failing operations
       await local.db.query(
         sql`INSERT INTO milton_app.lifecycle(operation_id,issuer,subject,incarnation,user_id,kind,client_id,requester_hash,progress,created_at) VALUES(${crypto.randomUUID()}::uuid,${issuer},${`gone-${n}`},'f:1',${`m_gone_${n}`},'disconnect','https://assistant.example/client',${"b".repeat(64)},'refused',now()-interval '1 hour')`,
       );
-    // Turn 17 starts at the oldest (17 * 16 is a multiple of the 17 waiting):
-    // the 16 fill the run and the deletion gets no attempt.
+    // A turn that is a multiple of 17 starts at the oldest (its 16 times is
+    // a multiple of the 17 waiting): the 16 fill the run and the deletion
+    // gets no attempt. Turns on the real clock's scale, so each run's
+    // deadline (its start plus RUN_DEADLINE_MS) is still ahead.
+    const turn = 17 * Math.ceil(Date.now() / TURN_MS / 17);
     expect(
-      await finishStalled(local.config, { clock: () => 17 * TURN_MS }),
+      await finishStalled(local.config, { clock: () => turn * TURN_MS }),
     ).toEqual({
       found: 16,
       finished: 0,
@@ -674,7 +677,7 @@ test("the finish job reaches a deletion that 16 older, always-failing operations
     expect(await fixture.remains()).toMatchObject({ account: 1, writing: 1 });
     // The next turn starts 16 further along, at the deletion, and finishes it.
     expect(
-      await finishStalled(local.config, { clock: () => 18 * TURN_MS }),
+      await finishStalled(local.config, { clock: () => (turn + 1) * TURN_MS }),
     ).toEqual({
       found: 16,
       finished: 1,
@@ -811,7 +814,7 @@ test("disconnect ends only a listed connection: another one is refused and start
   }
 }, 30000);
 
-test("Connected AIs shows one row per client with its access per device, and its one Disconnect ends every approval of that client", async () => {
+test("Connected AIs shows one row per client with its access per device, Milton Voice by name, and its one Disconnect ends every approval of that client", async () => {
   const fixture = await accountFixture();
   const { local, send } = fixture;
   try {
@@ -821,7 +824,8 @@ test("Connected AIs shows one row per client with its access per device, and its
         ('a2','account','https://claude.example/client','["milton:read"]'),
         ('a3','account','https://claude.example/client','["milton:read","milton:write"]'),
         ('b1','account','https://muse.example/client','["milton:read"]'),
-        ('c1','account','https://solo.example/client','["milton:read","milton:write"]')`,
+        ('c1','account','https://solo.example/client','["milton:read","milton:write"]'),
+        ('v1','account','voice-mac-client','["offline_access","milton:voice"]')`,
     );
     const page = await (await send("/assistants")).text();
     expect(
@@ -832,7 +836,10 @@ test("Connected AIs shows one row per client with its access per device, and its
     );
     expect(page).toContain("<p>Read only</p>");
     expect(page).toContain("<p>Read and write</p>");
-    expect(page.match(/name="connection"/g)).toHaveLength(3);
+    expect(page).toContain(
+      "<p><strong><bdi>Milton Voice</bdi></strong></p><p>Full control of Milton Voice</p>",
+    );
+    expect(page.match(/name="connection"/g)).toHaveLength(4);
     const row =
       /<li><p><strong><bdi>claude\.example<\/bdi><\/strong>[\s\S]*?<\/li>/.exec(
         page,
@@ -848,7 +855,7 @@ test("Connected AIs shows one row per client with its access per device, and its
       await local.db.query(
         sql`SELECT reference FROM milton_guard.fixture_connection WHERE active ORDER BY reference`,
       ),
-    ).toEqual([{ reference: "b1" }, { reference: "c1" }]);
+    ).toEqual([{ reference: "b1" }, { reference: "c1" }, { reference: "v1" }]);
   } finally {
     await fixture.dispose();
   }
@@ -867,6 +874,21 @@ test("access per device names each access once, with its device count", () => {
   expect(accessSummary({ write: 1, read: 3 })).toBe(
     "Read and write on 1 device · Read only on 3 devices",
   );
+  expect(accessSummary({ voice: 1, write: 0, read: 0 })).toBe(
+    "Full control of Milton Voice",
+  );
+  expect(accessSummary({ voice: 2, write: 0, read: 0 })).toBe(
+    "Full control of Milton Voice on 2 devices",
+  );
+});
+
+test("two Milton Voice clients show the end of their client ids, one shows none", () => {
+  const voice = { client_id: "kQ8vZ2pLxR4mN7", voice: 1, write: 0, read: 0 };
+  expect(clientLabel(voice)).toBe("Milton Voice");
+  expect(clientLabel(voice, 2)).toBe("Milton Voice (…xR4mN7)");
+  expect(
+    clientLabel({ client_id: "https://muse.example/client", read: 1 }, 2),
+  ).toBe("muse.example");
 });
 
 test("authenticated admission requires verified provider IDs, converges and preserves trial eligibility without merging ownership", async () => {

@@ -11,25 +11,28 @@ import {
   MAX_SUMMARY_MARKDOWN_BYTES,
   MAX_TITLE_CHARS,
   SUMMARY_MAX_OUTPUT_TOKENS,
+  SUMMARY_MAX_WORDS,
   type SpeakerRole,
   type Summary,
 } from "../types.ts";
 import { timestamp } from "../markdown.ts";
+import {
+  aborted,
+  httpMayPass,
+  refusedFinish,
+} from "../stt/gemini-transcribe.ts";
 
 export const GEMINI_SUMMARIZE_MODEL = "gemini-4-hydrogen";
 const MAX_TLDR_CHARS = 1_000;
 
 export interface SummarizeInput {
   speakers: readonly { id: string; label: string; role: SpeakerRole }[];
-  /** In time order. Bleed-suppressed segments are left out of the prompt. */
+  /** In time order. */
   segments: readonly {
     speakerId: string;
     startMs: number;
     text: string;
-    bleedSuppressed?: boolean;
   }[];
-  /** A template's guidance, such as what a standup summary lists. */
-  template?: { id: string; guidance: string };
   signal?: AbortSignal;
 }
 
@@ -37,7 +40,8 @@ export type SummarizeErrorCode =
   | "http_error"
   | "malformed_response"
   | "empty_response"
-  | "truncated"
+  /** The reply stopped at the output limit (MAX_TOKENS). */
+  | "cut_off"
   | "blocked";
 
 export class SummarizeError extends Error {
@@ -72,14 +76,14 @@ Reply with one JSON object and nothing else:
 {"title": string, "tldr": string, "markdown": string, "speaker_suggestions": [{"speaker_id": string, "name": string, "evidence": string}]}
 - title: at most ${MAX_TITLE_CHARS} characters, one line, naming what the call was about.
 - tldr: two or three sentences.
-- markdown: the summary in Markdown: decisions, action items with owners, and open questions, each only if the call had them.
+- markdown: the summary in Markdown, at most ${SUMMARY_MAX_WORDS} words however long the call: decisions, action items with owners, and open questions, each only if the call had them.
 - speaker_suggestions: only for a speaker whose name the call states (for example "Thanks, Maya"); evidence quotes those words. Never guess a name, and never suggest one for self.`;
 
 /** The transcript lines the model reads, with "</transcript>" neutralized. */
 export function summaryPrompt(input: SummarizeInput): string {
   const known = new Map(input.speakers.map((s) => [s.id, s]));
   const lines = input.segments
-    .filter((s) => !s.bleedSuppressed && known.has(s.speakerId))
+    .filter((s) => known.has(s.speakerId))
     .map((s) => {
       const speaker = known.get(s.speakerId)!;
       const text = s.text.replace(/\s+/g, " ").trim();
@@ -92,10 +96,7 @@ export function summaryPrompt(input: SummarizeInput): string {
       (s) => `- [${s.id}] ${s.role === "self" ? "self" : s.label} (${s.role})`,
     )
     .join("\n");
-  const template = input.template
-    ? `\nTemplate (${input.template.id}): ${input.template.guidance}\n`
-    : "";
-  return `Speakers:\n${roster}\n${template}\n<transcript>\n${lines}\n</transcript>`;
+  return `Speakers:\n${roster}\n\n<transcript>\n${lines}\n</transcript>`;
 }
 
 export function summarizeRequestBody(input: SummarizeInput) {
@@ -135,7 +136,7 @@ const grounding = (value: string) =>
 
 /** Parses and checks a generateContent reply; thought parts are skipped. A
  * speaker suggestion is kept only when its evidence is words the transcript
- * holds (the non-bleed segments the model read); without segments, none is. */
+ * holds (the segments the model read); without segments, none is. */
 export function parseSummaryResponse(
   json: unknown,
   speakers: SummarizeInput["speakers"],
@@ -152,9 +153,13 @@ export function parseSummaryResponse(
     throw new SummarizeError("blocked", false);
   const candidate = body?.candidates?.[0];
   if (candidate?.finishReason === "MAX_TOKENS")
-    throw new SummarizeError("truncated", false);
-  if (candidate?.finishReason && candidate.finishReason !== "STOP")
+    throw new SummarizeError("cut_off", false);
+  if (refusedFinish(candidate?.finishReason))
     throw new SummarizeError("blocked", false);
+  // Any other reason but STOP says nothing about the content: a reply that
+  // may come back whole on a retry.
+  if (candidate?.finishReason && candidate.finishReason !== "STOP")
+    throw new SummarizeError("malformed_response", true);
   const text = (candidate?.content?.parts ?? [])
     .filter((p) => !p.thought && typeof p.text === "string")
     .map((p) => p.text as string)
@@ -179,17 +184,15 @@ export function parseSummaryResponse(
     throw new SummarizeError("malformed_response", true);
   const title = oneLine(raw.title, MAX_TITLE_CHARS);
   const tldr = oneLine(raw.tldr, MAX_TLDR_CHARS);
+  // Stored as written, so search finds its words (an email, a URL); the
+  // synced file and the app's detail make it inert as they serve it
+  // (markdown.ts, inertMarkdown).
   const markdown = clean(raw.markdown.trim());
   if (!title || !tldr || !markdown)
     throw new SummarizeError("empty_response", true);
   if (Buffer.byteLength(markdown, "utf8") > MAX_SUMMARY_MARKDOWN_BYTES)
     throw new SummarizeError("malformed_response", true);
-  const transcript = grounding(
-    (segments ?? [])
-      .filter((s) => !s.bleedSuppressed)
-      .map((s) => s.text)
-      .join("\n"),
-  );
+  const transcript = grounding((segments ?? []).map((s) => s.text).join("\n"));
   const remote = new Set(
     speakers.filter((s) => s.role !== "self").map((s) => s.id),
   );
@@ -229,6 +232,8 @@ export function createGeminiSummarizer(options: GeminiSummarizeOptions) {
       ].filter((s): s is AbortSignal => s !== undefined);
       const response = await doFetch(url, {
         method: "POST",
+        // The bearer token goes to Vertex AI's own address only.
+        redirect: "error",
         headers: {
           authorization: `Bearer ${await options.accessToken()}`,
           "content-type": "application/json",
@@ -236,16 +241,22 @@ export function createGeminiSummarizer(options: GeminiSummarizeOptions) {
         body: JSON.stringify(summarizeRequestBody(input)),
         signal: signals.length ? AbortSignal.any(signals) : undefined,
       });
-      if (!response.ok)
+      // The status alone; the error body is cancelled, never read or kept.
+      if (!response.ok) {
+        await response.body?.cancel().catch(() => {});
         throw new SummarizeError(
           "http_error",
-          response.status === 429 || response.status >= 500,
+          httpMayPass(response.status),
           response.status,
         );
+      }
       let json: unknown;
       try {
         json = await response.json();
-      } catch {
+      } catch (error) {
+        // A deadline or abort keeps its own name; a body cut off or not
+        // JSON may come back whole on a retry.
+        if (aborted(error)) throw error;
         throw new SummarizeError("malformed_response", true);
       }
       return parseSummaryResponse(json, input.speakers, input.segments);

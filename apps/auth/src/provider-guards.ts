@@ -6,6 +6,7 @@ import { z } from "zod";
 import {
   AUTH_ORIGIN,
   MCP_RESOURCE,
+  MCP_SCOPES,
   authError,
   safeError,
   type Config,
@@ -393,6 +394,10 @@ export async function prepareNativeRequest(
   // out of challenges, so an AI asks for only milton:read milton:write. Native
   // parses and signs this rewritten query, so the consent screen, the code and
   // every token carry it. A repeated or missing scope or resource is native's.
+  // One naming no scope at all gets the MCP scopes by name: native would ask
+  // for every scope the client registered, and a client registered since
+  // milton:voice exists holds it too, which only a voice sign-in may ask for
+  // (provider-oauth.ts). Clients registered before it held exactly these six.
   const scopes = url.searchParams.getAll("scope");
   const resources = url.searchParams.getAll("resource");
   if (
@@ -400,11 +405,14 @@ export async function prepareNativeRequest(
     request.method === "GET" &&
     resources.length === 1 &&
     resources[0] === MCP_RESOURCE &&
-    scopes.length === 1 &&
-    !scopes[0]!.split(" ").includes("offline_access")
+    scopes.length <= 1 &&
+    !scopes[0]?.split(" ").includes("offline_access")
   ) {
     const rewritten = new URL(request.url);
-    rewritten.searchParams.set("scope", scopes[0] + " offline_access");
+    rewritten.searchParams.set(
+      "scope",
+      scopes.length ? scopes[0] + " offline_access" : MCP_SCOPES.join(" "),
+    );
     target = rewritten.href;
   }
   // Re-encoding can grow the body, so the rebuilt body meets the incoming

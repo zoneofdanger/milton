@@ -1,0 +1,89 @@
+{
+  "project": "milton-510506",
+  "region": "us-east4",
+  "services": {
+    "milton-voice": {
+      "serviceAccount": "milton-voice@milton-510506.iam.gserviceaccount.com",
+      "cpu": "1",
+      "memory": "512Mi",
+      "concurrency": 40,
+      "timeoutSeconds": 60,
+      "ingress": "internal-and-cloud-load-balancing",
+      "minInstances": 0,
+      "maxInstances": 3,
+      "invokers": ["allUsers"]
+    },
+    "milton-voice-worker": {
+      "serviceAccount": "milton-voice-worker@milton-510506.iam.gserviceaccount.com",
+      "cpu": "2",
+      "memory": "4Gi",
+      "concurrency": 1,
+      "timeoutSeconds": 900,
+      "ingress": "all",
+      "minInstances": 0,
+      "maxInstances": 4,
+      "invokers": [
+        "serviceAccount:milton-admit@milton-510506.iam.gserviceaccount.com",
+        "serviceAccount:milton-app@milton-510506.iam.gserviceaccount.com",
+        "serviceAccount:milton-voice-tasks@milton-510506.iam.gserviceaccount.com"
+      ]
+    }
+  },
+  "queue": {
+    "name": "milton-voice",
+    "maxConcurrentDispatches": 2,
+    "maxAttempts": 5,
+    "minBackoff": "30s",
+    "maxBackoff": "300s",
+    "state": "RUNNING"
+  },
+  "scheduler": {
+    "name": "milton-voice-reap",
+    "schedule": "*/5 * * * *",
+    "timeZone": "Etc/UTC",
+    "attemptDeadline": "300s",
+    "retryCount": 0,
+    "state": "ENABLED",
+    "httpMethod": "POST",
+    "target": "milton-voice-worker",
+    "uri": "/internal/voice/reap",
+    "invoker": "milton-voice-tasks@milton-510506.iam.gserviceaccount.com"
+  },
+  "finishJob": {
+    "name": "milton-finish",
+    "taskTimeoutSeconds": 600,
+    "maxRetries": 0,
+    "schedule": "5,20,35,50 * * * *",
+    "timeZone": "Etc/UTC",
+    "triggerState": "ENABLED"
+  },
+  "bucket": {
+    "name": "milton-voice-app",
+    "deleteAfterDays": {
+      "staging/": 1,
+      "stt-raw/": 1
+    },
+    "softDeleteRetentionSeconds": 0,
+    "versioningEnabled": false,
+    "publicAccessPrevention": "enforced",
+    "uniformBucketLevelAccess": true,
+    "objectAccess": [
+      {
+        "role": "roles/storage.objectAdmin",
+        "member": "serviceAccount:milton-voice@milton-510506.iam.gserviceaccount.com"
+      },
+      {
+        "role": "roles/storage.objectAdmin",
+        "member": "serviceAccount:milton-voice-worker@milton-510506.iam.gserviceaccount.com"
+      },
+      {
+        "role": "roles/storage.objectViewer",
+        "member": "serviceAccount:service-419545871671@gcp-sa-aiplatform.iam.gserviceaccount.com",
+        "condition": {
+          "title": "gemini-reads-sent-audio",
+          "expression": "resource.type == \"storage.googleapis.com/Object\" && (resource.name.startsWith(\"projects/_/buckets/milton-voice-app/objects/audio/\") || (resource.name.startsWith(\"projects/_/buckets/milton-voice-app/objects/stt-raw/\") && resource.name.endsWith(\".flac\")))"
+        }
+      }
+    ]
+  }
+}

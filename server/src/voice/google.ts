@@ -1,6 +1,6 @@
 // Google credentials from the Cloud Run metadata server, for the voice
-// services' calls to Cloud Storage, Cloud Tasks, Cloud KMS, Vertex AI and the
-// voice worker. Nothing here reads a key file: the service's own account signs
+// services' calls to Cloud Storage, Cloud Tasks, Vertex AI and the voice
+// worker. Nothing here reads a key file: the service's own account signs
 // in through the metadata server, as apps/auth/src/admission.ts does.
 export type Fetch = (input: string, init: RequestInit) => Promise<Response>;
 
@@ -12,15 +12,62 @@ const REFRESH_MS = 5 * 60_000;
 export class GoogleError extends Error {
   readonly code: string;
   readonly status: number | undefined;
-  /** True when the same call may succeed later (rate limit, outage). */
+  /** True when the same call may succeed later: no status, 408 (the request
+   * timed out at the server), 429 (a rate limit) or 5xx (an outage). */
   readonly retryable: boolean;
   constructor(code: string, status?: number) {
     super(`${code}${status ? `_${status}` : ""}`);
     this.name = "GoogleError";
     this.code = code;
     this.status = status;
-    this.retryable = status === undefined || status === 429 || status >= 500;
+    this.retryable =
+      status === undefined || status === 408 || status === 429 || status >= 500;
   }
+}
+
+/** Codes a connection that dropped, was refused or timed out below HTTP
+ * carries: Node's sockets and undici (ECONNRESET, UND_ERR_SOCKET, ...) and
+ * Bun's fetch (ConnectionRefused, ...). The same call may succeed later. */
+const NETWORK_CODES = new Set([
+  "ECONNRESET",
+  "ECONNREFUSED",
+  "ECONNABORTED",
+  "ETIMEDOUT",
+  "EPIPE",
+  "ENOTFOUND",
+  "EAI_AGAIN",
+  "ENETUNREACH",
+  "EHOSTUNREACH",
+  "UND_ERR_SOCKET",
+  "UND_ERR_CLOSED",
+  "UND_ERR_CONNECT_TIMEOUT",
+  "UND_ERR_HEADERS_TIMEOUT",
+  "UND_ERR_BODY_TIMEOUT",
+  "ConnectionRefused",
+  "ConnectionClosed",
+  "FailedToOpenSocket",
+]);
+
+/** Whether a call failed at the network, under any HTTP status: a dropped,
+ * reset or refused connection or a name lookup that failed, from Vertex AI,
+ * Cloud Storage, Cloud Tasks or the metadata server. undici throws
+ * `TypeError: fetch failed` (or `terminated` when a body stops streaming)
+ * with the socket's error as its cause, so a few causes are walked. An
+ * abort or deadline is not one: it keeps its own name. */
+export function networkFailure(error: unknown): boolean {
+  let at = error;
+  for (let depth = 0; depth < 4; depth++) {
+    if (typeof at !== "object" || at === null) return false;
+    const code = (at as { code?: unknown }).code;
+    if (typeof code === "string" && NETWORK_CODES.has(code)) return true;
+    if (
+      at instanceof TypeError &&
+      (at.message === "fetch failed" || at.message === "terminated")
+    )
+      return true;
+    at = (at as { cause?: unknown }).cause;
+  }
+  return false;
 }
 
 /** An OAuth access token for the service's account, cached until shortly

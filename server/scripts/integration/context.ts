@@ -452,7 +452,9 @@ export async function createServerIntegrationContext(): Promise<ServerIntegratio
         await owner.query(
           `SELECT
             (SELECT count(*) FROM pg_class WHERE relnamespace='public'::regnamespace AND relname IN ('accepted_changes','instruction_card_versions','instruction_cards','instruction_card_position','sample_versions','samples','sample_kinds','report_guides','guide_accounts','guide_spend','guide_budget_lock'))::int old_relations,
-            (SELECT string_agg(proname,',' ORDER BY proname) FROM pg_proc WHERE pronamespace='public'::regnamespace) functions,
+            (SELECT string_agg(proname,',' ORDER BY proname) FROM pg_proc p WHERE pronamespace='public'::regnamespace
+              -- btree_gin's own support functions (0020) are no writing function.
+              AND NOT EXISTS (SELECT 1 FROM pg_depend d WHERE d.classid='pg_proc'::regclass AND d.objid=p.oid AND d.deptype='e')) functions,
             (SELECT count(*) FROM pg_roles WHERE rolname LIKE 'milton_guide%')::int guide_roles,
             (SELECT count(*) FROM save_requests)::int receipts,
             (SELECT count(*) FROM users)::int users`,
@@ -542,7 +544,7 @@ export async function createServerIntegrationContext(): Promise<ServerIntegratio
       public: false,
       app: true,
       mcp: true,
-      voice: true,
+      voice: false,
       auth: false,
     };
 

@@ -10,7 +10,7 @@ landed and the item is still open), `blocked: <why or #id>`. A bolded headline o
 or fewer states the task; one item is one landing. **A section heading and its preamble are
 shared context for every item beneath it.**
 
-**next-id: 50.** Ids are never reused, so this counter survives deleting the newest item.
+**next-id: 51.** Ids are never reused, so this counter survives deleting the newest item.
 
 ## MVP
 
@@ -125,6 +125,47 @@ sheet, report, AI) and plain text on security screens and anything an AI reads.
       Counted 2026-11-18 on Peter's 35 memos: 20 changed, but only one exact change
       recurred and no habit reached 15 examples, so the blocker is examples of one
       habit, not total memos.
+
+- [ ] #50 (server, low)
+      **Simplify voice once the hardening release has settled.** Recorded 2026-12-17 from
+      the last review of the voice hardening branch; the storage purge's move to
+      `milton-finish` is built on that branch, the rest is not.
+
+      - Once no worker from before that release can answer and a read-only count shows
+        no deletion is left at writing erased without a pre-erase, delete that branch
+        (`advanceOperation`, the worker's admission of it in `verifyPurgeOperation`,
+        `markDeleting`'s no-account answer). Consider dropping the post-erase phase.
+      - Let the save of a reply that arrived use its own short bound instead of the
+        stage's abort signal.
+      - Re-check the time left right before a provider call.
+      - Pass the just-inserted speakers and segments to the chunk builder instead of
+        reading them back.
+      - Skip the orphan sweep for some hours after a full walk.
+      - Map speakers to short tags in the summary prompt.
+      - Decide the voice API's memory or concurrency: 512 MiB at concurrency 40 against
+        sync pages of 8 MiB each.
+      - Delete the stored `bleed_suppressed` segments and drop the column in a later
+        migration (publish stores none since the hardening release).
+      - Narrow the partial index `voice_recordings_retention_due` to `30d` in a later
+        migration: since 0020 only the `30d` rule reads it, and `delete_after_stt` has its
+        own index.
+      - Remove the pre-erase's settle wait (`writes_settle_at`, its sleep,
+        `ACCOUNT_SETTLE_SECONDS` in the purge budget) with the branch above, once the
+        deletion fence has run in production.
+      - Reconsider the per-window unreadable count kept in `stt-raw/` (fold it into
+        `attempts`) with measurements from real long calls.
+      - Mac: hold everything `AppModel` keeps for an account in one struct replaced when
+        the account changes, once the app has run against the real service.
+      - From the confirmation review (2026-12-17), all nits: tests for a purge's
+        upload ending stopped by the budget, for the account lock making no
+        `voice_accounts` row after a confirmed deletion, and for `endSessions` stopping
+        at the clean-up deadline; classify a purge storage call as stopped by the
+        budget when it fails, not when its siblings finish; build the writers' gate
+        from `OPEN`; give the Mac sync report a three-case ending instead of
+        `complete` plus an empty `failed`; make a parked transcript's retry durable
+        when the cursor does not move (Mac `retryParked` bookkeeping skips the commit
+        barrier); require `complete` in `Report.shouldRefresh`; read only speakers and
+        segments, in one snapshot, for a summary.
 
 ## Agents find and set up Milton
 

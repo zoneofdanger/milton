@@ -79,7 +79,9 @@ are in [server/README.md](../server/README.md).
   public assets; the `app.js` its build also writes for the integration fixtures stays
   out.
 - The app role serves browser pages and an exact list of public assets; the MCP role
-  needs no browser cookie secret.
+  needs no browser cookie secret. The app reads no voice setting: only `milton-finish`
+  calls the voice worker's purge ([deletion](deletion.md#account-deletion)), so a
+  `VOICE_WORKER_URL` or `VOICE_PURGE_SECRET` mounted on the app is unread.
 - `admit` (`milton-admit`) serves only auth's `POST /internal/auth/admit` and
   `/internal/auth/preserve-eligibility`; everything else is 404, and the app and MCP serve
   no `/internal/` path. It is not behind the load balancer: Cloud Run's invoker check
@@ -94,9 +96,12 @@ are in [server/README.md](../server/README.md).
   missing or malformed `DATABASE_URL`, `VOICE_BUCKET`, `VOICE_TASKS_QUEUE`,
   `VOICE_TASKS_INVOKER`, `VOICE_WORKER_URL` (a `run.app` origin, or loopback outside
   production) or `VOICE_WORKER_SECRET` (32 to 512 characters); the API also needs
-  `AUTH_ISSUER`, `MCP_RESOURCE` and `VOICE_ORIGIN`, and the worker
+  `AUTH_ISSUER` and `VOICE_ORIGIN` (also its token audience), and the worker
   `VOICE_VERTEX_PROJECT` and `VOICE_PURGE_SECRET` (32 to 512 characters, not the worker
-  secret). Both reach Google APIs with the metadata server's token.
+  secret); the worker's optional `VOICE_WORKER_SECRET_PREVIOUS` and
+  `VOICE_PURGE_SECRET_PREVIOUS`, set only during a rotation ([cloud](deploy/cloud.md)),
+  are held to the same rules: no purge secret equals a worker secret. Both reach Google APIs
+  with the metadata server's token.
 - Startup decrypts a dotenvx payload file (`MILTON_ENCRYPTED_ENV_FILE`, or
   `AUTH_ENCRYPTED_ENV_FILE` on auth) through the shared `@milton/runtime` package with a
   separate platform-held `DOTENV_PRIVATE_KEY`; missing or invalid decryption fails
@@ -232,6 +237,40 @@ All under `server/scripts/`.
 - `probe-forms.ts` confirms a signed-out form post passes CSRF.
 - `monitoring.ts` plans production alerts from `server/deploy/monitoring/` and, with
   `--apply`, upserts them; dry run by default.
+- `voice-runtime.ts` compares `server/deploy/voice-runtime.json` (the voice services'
+  instance, timeout, concurrency, ingress and invoker settings, all of a service's
+  traffic on its latest ready revision (a release deploys with `--no-traffic`, so a
+  forgotten traffic move shows as drift), that revision being its latest created one
+  (the settings read are the latest created revision's, so a new revision that failed
+  to start shows as drift too; a status without `latestCreatedRevisionName` is named
+  as such), a service whose
+  invoker check is disabled (`run.googleapis.com/invoker-iam-disabled`) reading as
+  open to `allUsers` whatever its policy binds, the instance bounds
+  being those binding the serving revision when both the service and its revision
+  template set them (the lowest maximum, the highest minimum capped by it, as Cloud
+  Run's min-instances page documents), the `milton-voice`
+  queue's dispatch cap and retries, the `milton-voice-reap` job, whose target and
+  audience may be any URL the worker's `run.googleapis.com/urls` annotation lists and
+  which must send a non-empty `X-Voice-Worker-Secret` header (name in any case; only
+  its presence is read), `milton-finish`'s task timeout and retries and its trigger's
+  schedule, time zone and state, the bucket's lifecycle rules, which may condition only on age
+  and prefix, soft delete retention, object versioning (off: a deleted object would
+  stay as a noncurrent version), public access prevention and uniform access, and the
+  bucket's IAM policy (`gcloud storage buckets get-iam-policy`): every grant, of any
+  role (a bucket role can list every object's name), must be one the file's
+  `objectAccess` lists, member, role and condition title and expression alike, and
+  each listed must be held; only the bucket's default convenience grants are not
+  compared (`roles/storage.legacyBucketOwner` to `projectOwner:` and `projectEditor:`,
+  `roles/storage.legacyBucketReader` to `projectViewer:`, of the file's project and
+  unconditional), as their access comes from the project) with production through `gcloud … --format=json`,
+  read only, printing one line per setting that differs (never the job's secret
+  header); exit 1 on
+  drift, 2 when gcloud cannot be read. `server/test/voice-runtime.test.ts` checks every
+  relation the code relies on against that file (a stage try and what surrounds it
+  inside the worker's request timeout, the lease above it, one request per instance,
+  the queue leaving an instance free, the reap period against its margin and the
+  overdue line) and the comparison on fixture answers. It has not been run against
+  production.
 - `test-account.ts` (owner only) provisions the fictional end-to-end account
   (`e2e@milton-test.invalid`): its Milton account first, created by the owner, marked
   `test_account`, with no trial row and bound to a pre-chosen native id, so sign-in,

@@ -1,4 +1,4 @@
-import { sql } from "drizzle-orm";
+import { sql, type SQL } from "drizzle-orm";
 import type { StoreSession } from "./database";
 
 // One Stripe subscription as Milton keeps it. Dates are epoch seconds.
@@ -22,11 +22,16 @@ const subscriptionColumns = (state: StripeSubscriptionState) =>
     current_period_end=to_timestamp(${state.periodEnd}::double precision),
     ${advanced}`;
 
-/** The account's deletion has begun: native authority refused it before its
- * Stripe step (milton_app.lifecycle past pending), and it never goes back. */
-const deletionBegun = (userId: string) =>
+/** The lifecycle row `l` is an account deletion past pending: native
+ * authority refused the account before its Stripe step, and it never goes
+ * back. The one definition; billing, sign-in and voice test it. */
+export const DELETION_PAST_PENDING = sql`l.kind='delete' AND l.progress<>'pending'`;
+
+/** The account's deletion has begun. `userId` is a value or a column
+ * (sql`u.id`). */
+export const deletionBegun = (userId: string | SQL) =>
   sql`EXISTS (SELECT 1 FROM milton_app.lifecycle l WHERE l.user_id=${userId}
-    AND l.kind='delete' AND l.progress<>'pending')`;
+    AND ${DELETION_PAST_PENDING})`;
 
 /** The account's billing row, if any. A test account (users.test_account) is
  * permanently outside trials and billing, whatever row it holds: `test` tells

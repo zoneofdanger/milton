@@ -402,7 +402,8 @@ signed for distribution yet; the voice API it calls has been live since 2026-12-
   of its tokens, so an abandoned browser tab never replaces the account signed in since.
 - A credential becomes the active account only once `GET /v1/settings` names its
   `account_id`, checked as soon as a browser sign-in returns and again on every upload
-  pass (`AccountSession`, the path the tests drive too). What the app
+  pass (`AccountSession`, the path the tests drive too); confirming the account already
+  active only reads the journal, and only a switch writes it. What the app
   shows as signed in and active is read from the auth store each time, never kept as a
   separate flag. A refusal (below)
   signs out again with the reason; an answer without `account_id`, or a network error, keeps it

@@ -405,10 +405,12 @@ public final class RecoveryJournal: @unchecked Sendable {
 
     /// Makes `key` the active account. Nothing is cleared: each account keeps its own library,
     /// cursor and manifest, and recordings stay with the account that made them. Returns true
-    /// on a switch.
+    /// on a switch. The account already active (every launch's and every check's bind) is
+    /// found by a plain read and opens no write transaction; only a switch writes.
     @discardableResult
     public func activateAccount(_ key: String) throws -> Bool {
-        try transaction {
+        if try activeAccountKey() == key { return false }
+        return try transaction {
             guard try activeAccountKey() != key else { return false }
             try setMeta("active_account_key", key)
             return true

@@ -318,7 +318,10 @@ test("a recording goes from upload to a summarized transcript, syncs, renames, a
       ],
     ]);
     // The same task again is a fenced no-op.
-    expect((await f.runTask(0)).body.status).not.toBe("transcript_ready");
+    expect(await f.runTask(0)).toEqual({
+      status: 200,
+      body: { status: "stale" },
+    });
     expect(f.tasks.queued[1]).toMatchObject({ stage: "summarize" });
     expect(await f.runTask(1)).toEqual({
       status: 200,
@@ -1044,8 +1047,17 @@ test("pre-erase stops publishing, ends uploads and empties storage; post-erase c
     // The upload not yet finalized is ended; finished ones have no session.
     expect(open.map((uri) => f.gcs.sessions.get(uri)!.aborted)).toEqual([true]);
     expect(f.gcs.objects.size).toBe(0);
-    // A stage leased before the purge cannot publish after it.
-    expect((await f.runTask(0)).body.status).not.toBe("transcript_ready");
+    // A stage queued before the purge does nothing after it: its task finds
+    // the account closing, and no transcript is published.
+    expect(await f.runTask(0)).toEqual({
+      status: 200,
+      body: { status: "account_unavailable" },
+    });
+    expect(
+      await f.local.db.query(
+        sql`SELECT 1 FROM voice_segments WHERE user_id=${userId}`,
+      ),
+    ).toEqual([]);
     // And the account takes no new writes, and answers no reads.
     expect((await f.call(token, "GET", "/v1/settings")).status).toBe(403);
     expect(

@@ -74,6 +74,12 @@ signed for distribution yet; the voice API it calls has been live since 2026-12-
   never taking focus, remembering where it was dragged) shows a pulsing stamp-red light,
   the elapsed time, mic and system levels, the capture mode and Stop; during the silence
   warning it adds a countdown bar and Keep.
+- The library window and the menu's five recent recordings show one account's library: the
+  account Milton confirmed for the signed-in credential, once the journal has switched to
+  it (`LocalStore.shownLibraryAccount`). Signed out, with the credential lost or refused, or
+  signed in but not yet confirmed, no library is shown and an open recording closes; the
+  recordings held on this Mac stay listed, as waiting for the Milton account they were
+  recorded under. Settings and quota likewise show only the confirmed account's.
 - The library window lists every recording of the signed-in account, newest first, 200 at a
   time with Show more for older ones, read in order from an index on
   `library_items(account, deleted, recorded_at DESC, recording_id)`; search by title and
@@ -88,7 +94,8 @@ signed for distribution yet; the voice API it calls has been live since 2026-12-
   rendered with every link removed, so model or transcript text never becomes a clickable
   URL. The open recording follows the journal: when a sync brings a newer version of it
   (its transcript or summary arrived, it was renamed) its detail loads again, and when it
-  is deleted (here, on the web or elsewhere) or the account changes, it closes.
+  is deleted (here, on the web or elsewhere), the account changes or the person signs out,
+  it closes.
 - Settings: sign in with Milton (in the browser), sign out; the
   transcripts folder and Sync Now; default audio retention (`keep`, `30d`,
   `delete_after_stt`); whether AIs may read transcripts (`mcp_transcripts_enabled`); the

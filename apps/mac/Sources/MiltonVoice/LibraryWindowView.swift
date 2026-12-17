@@ -64,6 +64,10 @@ struct LibraryWindowView: View {
                     }
                 }
                 Section("Recordings") {
+                    if model.accountKey == nil {
+                        Text("Sign in with Milton, and once Milton confirms the account its recordings are listed here.")
+                            .font(.caption).foregroundStyle(Theme.muted)
+                    }
                     ForEach(rows) { r in
                         VStack(alignment: .leading, spacing: 2) {
                             Text(r.title ?? "Untitled recording").lineLimit(1).foregroundStyle(Theme.ink)

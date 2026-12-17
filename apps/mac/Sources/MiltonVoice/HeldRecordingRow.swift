@@ -42,7 +42,8 @@ struct HeldRecordingRow: View {
                 Text(ISO8601.date(recording.recordedAt)?.formatted(date: .abbreviated, time: .shortened) ?? "")
                     .font(Theme.mono(10)).foregroundStyle(Theme.muted)
             }
-            Text(otherAccount ? "Recorded under another Milton account: sign in to it to upload."
+            Text(otherAccount ? (model.accountKey == nil ? "Recorded under a Milton account: sign in to it to upload."
+                    : "Recorded under another Milton account: sign in to it to upload.")
                 : unowned ? "Recorded while signed out: add it to your account to upload it." : AppModel.status(recording))
                 .font(.caption).foregroundStyle(otherAccount || unowned ? Theme.muted : Theme.stampRed).lineLimit(3)
             HStack(spacing: 10) {

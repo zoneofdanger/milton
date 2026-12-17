@@ -46,16 +46,33 @@ public actor LocalStore {
 
     // MARK: What the app shows
 
+    /// Which account's library (the recordings sync listed, and any one opened from them) may
+    /// be shown: the account Milton confirmed for the signed-in credential, and only once the
+    /// journal's active account is that one too, since the cached library and sync state in
+    /// use are the active account's. Nil (signed out, a credential lost or refused, a sign-in
+    /// Milton has not confirmed yet, or the journal not yet switched): no library is shown.
+    /// Local files stay on disk either way.
+    public static func shownLibraryAccount(confirmed: String?, active: String?) -> String? {
+        guard let confirmed, confirmed == active else { return nil }
+        return confirmed
+    }
+
+    private func shownAccount() async throws -> String? {
+        let confirmed = await auth.verifiedAccountID()
+        return Self.shownLibraryAccount(confirmed: confirmed, active: try journal.activeAccountKey())
+    }
+
     /// Everything the menu and the library's "On this Mac" list show, read in one go.
     public struct Snapshot: Sendable, Equatable {
-        /// The account Milton confirmed for the signed-in credential (`AuthStore`), which the
-        /// lists below were read for; nil when none is.
+        /// The account whose library and recordings the lists below were read for
+        /// (`shownLibraryAccount`); nil when none may be shown.
         public var accountKey: String?
-        /// The five newest recordings of that account's library.
+        /// The five newest recordings of that account's library; empty when there is none.
         public var recent: [RecoveryJournal.LibraryRow] = []
         /// That account's recordings held on this Mac for the person.
         public var attention: [RecoveryJournal.Recording] = []
-        /// Recordings that belong to another account: kept, never uploaded here.
+        /// Recordings of any other account (every account's, while none is shown): kept, never
+        /// uploaded here.
         public var otherAccount: [RecoveryJournal.Recording] = []
         /// Discarded or deleted, with files left that could not be removed yet.
         public var cleanup: [RecoveryJournal.Recording] = []
@@ -68,32 +85,35 @@ public actor LocalStore {
     }
 
     public func snapshot() async throws -> Snapshot {
-        let confirmed = await auth.verifiedAccountID()
-        var s = Snapshot(accountKey: confirmed)
-        s.recent = try journal.library(limit: 5)
+        let shown = try await shownAccount()
+        var s = Snapshot(accountKey: shown)
+        s.recent = shown == nil ? [] : try journal.library(limit: 5)
         let needing = try journal.recordings(in: RecordingState.needingPerson)
         let pending = try journal.recordings(in: RecordingState.pendingUpload)
         s.unowned = (needing + pending).filter { $0.accountKey == nil }
-        s.attention = needing.filter { $0.accountKey != nil && (confirmed == nil || $0.accountKey == confirmed) }
-        s.otherAccount = confirmed == nil ? [] : (needing + pending).filter { $0.accountKey != nil && $0.accountKey != confirmed }
-        s.askToAddUnowned = try confirmed != nil && !s.unowned.isEmpty && journal.meta(AccountSession.unownedAskedKey) != confirmed
+        s.attention = needing.filter { $0.accountKey != nil && $0.accountKey == shown }
+        s.otherAccount = (needing + pending).filter { $0.accountKey != nil && $0.accountKey != shown }
+        s.askToAddUnowned = try shown != nil && !s.unowned.isEmpty && journal.meta(AccountSession.unownedAskedKey) != shown
         s.cleanup = try journal.recordings(in: [.discarding])
         s.parkedTranscripts = try journal.parkedSyncItems(minAttempts: TranscriptSyncEngine.maxItemAttempts,
                                                           in: journal.activeSyncScope()).count
         return s
     }
 
-    /// One page of the active account's library, newest first, with how many match in all.
-    public func libraryPage(titleContains: String, statuses: [String]?, limit: Int) throws
+    /// One page of the shown account's library, newest first, with how many match in all;
+    /// nothing while no account's library may be shown.
+    public func libraryPage(titleContains: String, statuses: [String]?, limit: Int) async throws
         -> (rows: [RecoveryJournal.LibraryRow], total: Int) {
+        guard try await shownAccount() != nil else { return ([], 0) }
         let rows = try journal.library(titleContains: titleContains, statuses: statuses, limit: limit)
         return (rows, try journal.libraryCount(titleContains: titleContains, statuses: statuses))
     }
 
     /// The version of `id` the last sync applied (its library row's `sync_seq`), or nil once
-    /// it is deleted or not in the active account's library.
-    public func libraryVersion(_ id: String) -> Int64? {
-        guard let row = try? journal.libraryRow(id), !row.deleted else { return nil }
+    /// it is deleted, not in the shown account's library, or no library may be shown: an
+    /// open recording closes then.
+    public func libraryVersion(_ id: String) async -> Int64? {
+        guard (try? await shownAccount()) != nil, let row = try? journal.libraryRow(id), !row.deleted else { return nil }
         return row.syncSeq
     }
 

@@ -222,6 +222,8 @@ final class AppModel {
         signedIn = state.signedIn ? "Signed in with Milton" : nil
         if state.accountKey != accountKey {
             accountKey = state.accountKey
+            // Another account's (or no account's) settings and quota are never shown.
+            if settings?.accountId != accountKey { settings = nil }
             if accountKey != nil { await rebuildSync() } // that account's own sync state
             await refreshLocal() // that account's own library
         }
@@ -476,7 +478,7 @@ final class AppModel {
     /// `retryParked`: the person chose Sync Now, so transcripts that failed for good are
     /// tried again too.
     func syncNow(retryParked: Bool = false) async {
-        guard signedIn != nil, let sync else { return }
+        guard signedIn != nil, accountKey != nil, let sync else { return }
         do {
             let r = try await sync.syncNow(retryParked: retryParked)
             await refreshLocal()
@@ -661,13 +663,17 @@ final class AppModel {
     func loadSettings() async {
         guard signedIn != nil else { return }
         do {
-            settings = try await api.settings()
+            let s = try await api.settings()
+            settings = s.accountId == accountKey ? s : nil // only the confirmed account's
         } catch { await failed(error) }
     }
 
     func update(_ change: SettingsChange) {
         Task {
-            do { settings = try await api.updateSettings(change) } catch { await failed(error) }
+            do {
+                let s = try await api.updateSettings(change)
+                settings = s.accountId == accountKey ? s : nil
+            } catch { await failed(error) }
         }
     }
 

@@ -340,6 +340,47 @@ final class LocalStoreTests: TempDirTestCase {
         return (LocalStore(journal: j, auth: auth, api: api, storage: ScriptedTransport([])), auth)
     }
 
+    /// Signing out (or losing the credential) leaves no account's library on screen: the
+    /// list, the five recent and the open recording's version all follow the account the
+    /// auth store has confirmed, and the journal's active account (unchanged by a sign-out)
+    /// no longer decides. The previous account's recordings stay on this Mac, listed as
+    /// waiting for their account. A sign-in Milton has not confirmed shows none either.
+    func testTheLibraryShownFollowsTheConfirmedAccount() async throws {
+        let j = try RecoveryJournal(directory: tmp)
+        let (store, auth) = try await Self.store(j, account: accountA)
+        let id = "abcdef12-3456-4789-8abc-def012345678"
+        try j.upsertLibrary(.init(id: id, syncSeq: 3, status: "ready", title: "Vendor sync", recordedAt: "2026-12-15T17:05:00.000Z",
+                                  durationMs: 61_000, deleted: false))
+        let held = try makeSealedRecording(j, seconds: 1, accountKey: accountA)
+        try j.setState(held.id, .quotaPaused, from: [.sealed])
+        var s = try await store.snapshot()
+        XCTAssertEqual(s.accountKey, accountA)
+        XCTAssertEqual(s.recent.map(\.id), [id])
+        XCTAssertEqual(s.attention.map(\.id), [held.id])
+        let version = await store.libraryVersion(id)
+        XCTAssertEqual(version, 3)
+
+        try await auth.signOut()
+        XCTAssertEqual(try j.activeAccountKey(), accountA, "the journal still names A")
+        s = try await store.snapshot()
+        XCTAssertNil(s.accountKey)
+        XCTAssertEqual(s.recent, [])
+        XCTAssertEqual(s.attention, [])
+        XCTAssertEqual(s.otherAccount.map(\.id), [held.id], "kept, waiting for its account")
+        let page = try await store.libraryPage(titleContains: "", statuses: nil, limit: 200)
+        XCTAssertEqual(page.rows, [])
+        XCTAssertEqual(page.total, 0)
+        let closed = await store.libraryVersion(id)
+        XCTAssertNil(closed, "the open recording closes")
+
+        try await auth.signIn(tokens: liveTokens("at-2")) // not yet confirmed by Milton
+        s = try await store.snapshot()
+        XCTAssertEqual(s.recent, [])
+        let unconfirmed = await store.libraryVersion(id)
+        XCTAssertNil(unconfirmed)
+        XCTAssertEqual(LocalStore.shownLibraryAccount(confirmed: accountA, active: "another"), nil, "nor before the journal switched")
+    }
+
     /// While a journal write holds the journal (as one stalled in its full-sync commit does),
     /// the app's read waits on the store's queue and the main actor stays free; the read
     /// finishes once the write does. Made the old way, straight from the main actor

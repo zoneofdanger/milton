@@ -71,7 +71,8 @@ struct MenuBarView: View {
                 HeldRecordingRow(model: model, recording: r)
             }
             if !model.otherAccount.isEmpty {
-                Text("\(model.otherAccount.count) recording(s) from another account wait on this Mac.")
+                Text(model.accountKey == nil ? "\(model.otherAccount.count) recording(s) wait on this Mac for their Milton account: sign in to upload."
+                    : "\(model.otherAccount.count) recording(s) from another account wait on this Mac.")
                     .font(.caption).foregroundStyle(Theme.muted)
             }
             if let e = model.lastError {
@@ -81,7 +82,8 @@ struct MenuBarView: View {
             Divider()
             Text("Recent").font(.caption).foregroundStyle(Theme.muted)
             if model.recent.isEmpty {
-                Text("No recordings yet").font(.caption).foregroundStyle(Theme.muted)
+                Text(model.accountKey == nil ? "Sign in to see your recordings" : "No recordings yet")
+                    .font(.caption).foregroundStyle(Theme.muted)
             }
             ForEach(model.recent) { r in
                 Button { openWindow(id: "library"); NSApp.activate(ignoringOtherApps: true) } label: {

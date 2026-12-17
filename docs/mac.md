@@ -285,9 +285,9 @@ only in its own state.
   (`maxStalledResponses`). A `PUT` cut short by cancelling is never retried.
 - Audio goes only to session URLs starting
   `https://storage.googleapis.com/upload/storage/v1/b/`, checked before every request; the
-  sign-in never goes there. The voice API is `https://voice.meetmilton.com` unless
-  `voiceAPIBaseURL` names HTTPS on `meetmilton.com` or a subdomain (loopback HTTP only in a
-  debug build). No redirect is followed.
+  sign-in never goes there. The voice API is `https://voice.meetmilton.com`; only a debug
+  build honours `voiceAPIBaseURL`, naming HTTPS on `meetmilton.com` or a subdomain, or
+  loopback HTTP. No redirect is followed.
 - An upload in the pass that encoded checks each FLAC's size; a later pass hashes it. A
   changed or provably missing FLAC with intact segments is encoded again under a new
   recording id; otherwise the recording is held. One that cannot be read waits.

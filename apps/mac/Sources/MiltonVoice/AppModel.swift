@@ -242,7 +242,7 @@ final class AppModel {
             ?? TranscriptSyncEngine.defaultRoot()
         let transport = URLSessionTransport()
         auth = AuthStore(keychain: SystemKeychainStore(), oauth: OAuthClient(transport: transport))
-        // A configured address is used only on meetmilton.com over HTTPS (loopback in debug).
+        // A configured address is honoured only in a debug build (`VoiceEndpoints.baseURL`).
         api = VoiceAPIClient(baseURL: VoiceEndpoints.baseURL(configured: defaults.string(forKey: "voiceAPIBaseURL")),
                              transport: transport, auth: auth)
         switch instance {

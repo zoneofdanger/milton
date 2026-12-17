@@ -363,12 +363,15 @@ final class UploadTests: TempDirTestCase {
         XCTAssertTrue(VoiceEndpoints.isAllowedUploadURL(URL(string: "http://127.0.0.1:9000/upload")!, allowLoopback: true))
 
         let def = VoiceEndpoints.defaultBaseURL
-        XCTAssertEqual(VoiceEndpoints.baseURL(configured: "https://voice-staging.meetmilton.com", allowLoopback: false).host, "voice-staging.meetmilton.com")
+        XCTAssertEqual(VoiceEndpoints.baseURL(configured: "https://voice-staging.meetmilton.com", debugBuild: true).host, "voice-staging.meetmilton.com")
+        XCTAssertEqual(VoiceEndpoints.baseURL(configured: "http://127.0.0.1:8787", debugBuild: true).port, 8787)
         for bad in ["http://voice.meetmilton.com", "https://meetmilton.com.evil.test", "https://evil.test", "https://u:p@voice.meetmilton.com",
-                    "http://127.0.0.1:8787", "not a url"] {
-            XCTAssertEqual(VoiceEndpoints.baseURL(configured: bad, allowLoopback: false), def, bad)
+                    "not a url"] {
+            XCTAssertEqual(VoiceEndpoints.baseURL(configured: bad, debugBuild: true), def, bad)
         }
-        XCTAssertEqual(VoiceEndpoints.baseURL(configured: "http://127.0.0.1:8787", allowLoopback: true).port, 8787)
+        for configured in ["https://voice-staging.meetmilton.com", "http://127.0.0.1:8787"] {
+            XCTAssertEqual(VoiceEndpoints.baseURL(configured: configured, debugBuild: false), def, "a release build ignores \(configured)")
+        }
 
         final class Box: @unchecked Sendable { var request: URLRequest?? }
         let box = Box()

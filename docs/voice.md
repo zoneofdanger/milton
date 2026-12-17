@@ -644,7 +644,7 @@ Core Audio's own FLAC (the measurement used ffmpeg's encoder), the provider's ti
 gives none for `gemini-3.5-transcribe`, so no `maxOutputTokens` is set; whether a dense
 window's transcript fits it is unknown) (a reply cut short is split and retried, [the
 worker](#the-worker)), and the summarizer's: a summary cut off at it fails
-(`truncated`) and is not retried shorter. For the summarizer, Gemini's documentation
+(`cut_off`) and is not retried shorter. For the summarizer, Gemini's documentation
 (ai.google.dev, read 2026-12-16; no Vertex AI page for the model was found) says thinking
 tokens count against `maxOutputTokens`, and gives output limits only for
 `gemini-4-argon` (32,768 a non-streaming request on one page, 65,536 on another), none
@@ -842,7 +842,7 @@ fetches, so they make no network or paid call.
   backslash alone does not stop a bare URL, `www.` host or email: renderers that find
   them after parsing (remark-gfm's kind) see the escaped character again; checked on
   2026-12-16 with `satteri` 0.11.7, the GitHub-flavored renderer the site's Astro
-  already installs, which links all three through a backslash and none through a joiner. A blocked or truncated
+  already installs, which links all three through a backslash and none through a joiner. A blocked or cut-off
   reply is refused; a malformed or empty one is retried.
 - `markdown`: the file a recording syncs to, `YYYY/MM/YYYY-MM-DD-HHmm-<id>.md` in the
   person's time zone, where `<id>` is the first 8 characters of the recording id, so a

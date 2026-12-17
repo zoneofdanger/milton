@@ -41,7 +41,8 @@ export type SummarizeErrorCode =
   | "http_error"
   | "malformed_response"
   | "empty_response"
-  | "truncated"
+  /** The reply stopped at the output limit (MAX_TOKENS). */
+  | "cut_off"
   | "blocked";
 
 export class SummarizeError extends Error {
@@ -153,7 +154,7 @@ export function parseSummaryResponse(
     throw new SummarizeError("blocked", false);
   const candidate = body?.candidates?.[0];
   if (candidate?.finishReason === "MAX_TOKENS")
-    throw new SummarizeError("truncated", false);
+    throw new SummarizeError("cut_off", false);
   if (refusedFinish(candidate?.finishReason))
     throw new SummarizeError("blocked", false);
   // Any other reason but STOP says nothing about the content: a reply that

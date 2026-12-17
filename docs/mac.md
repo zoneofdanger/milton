@@ -464,6 +464,15 @@ Checked only by hand or not at all, because tests cannot reach the hardware or s
   real sleep and network loss;
 - how long a first sync of hundreds of transcripts takes now: one disk barrier per page
   is by construction, not measured;
+- the transcript replace's fallback for a volume that cannot swap (`RENAME_SWAP` answering
+  `ENOTSUP`, such as some network or FAT volumes) and the hard-link fallback for one
+  without `RENAME_EXCL`: the tests run on APFS, which has both, so only the swap path is
+  exercised; and real editors saving into the window (tested with one simulated atomic
+  save placed there by a test hook);
+- that the main actor stays free in the running app while the journal is stalled: the
+  tests hold the journal's lock and show a read through `LocalStore` waits off the main
+  actor, but no real stalled disk has been tried, and the will-sleep seal still waits on
+  the main thread by design, up to its 0.2 s and 2 s budgets;
 - the sign-in: the app has never signed in against the real auth service, only against
   an in-process fake. Not observed: that registration with `resources` links the client to
   the voice resource, that the authorize page accepts the loopback redirect with
@@ -480,7 +489,12 @@ Checked only by hand or not at all, because tests cannot reach the hardware or s
   tested only against fixtures;
 - the app target itself has no tests: how the menu shows sign-in, held recordings and
   their messages, the Discard question's wording and Delete everywhere, the library
-  detail reloading and closing as sync changes it, and the message when the instance lock
-  cannot be taken are checked only by building it; the decisions behind them run in
-  `MiltonVoiceCore` and are tested there (the detail's reload and close are not);
+  detail reloading and closing as sync changes it, each action's result shown beside its
+  control (and the detail staying open when Delete fails), the problems listed and
+  cleared under the status, a recent recording opening in the library, and the message
+  when the instance lock cannot be taken are checked only by building it; the app has not
+  been launched in this work. The decisions behind them run in `MiltonVoiceCore` and are
+  tested there (which library may be shown, the upload status counts, Delete
+  everywhere's outcome); the detail's reload and close, and the mapping of outcomes to
+  words, are not;
 - notarization, Developer ID signing and the app's look on screen.

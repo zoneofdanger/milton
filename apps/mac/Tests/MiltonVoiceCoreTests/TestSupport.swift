@@ -271,3 +271,24 @@ func liveTokens(_ access: String) -> OAuthTokens {
                 scope: "offline_access milton:voice", clientID: "client-fictional-1",
                 tokenEndpoint: "https://auth.test/api/auth/oauth2/token")
 }
+
+/// In-memory Keychain for tests: counts writes and can fail the next one.
+final class InMemoryKeychainStore: KeychainStore, @unchecked Sendable {
+    private let lock = NSLock()
+    private var items: [String: Data] = [:]
+    private(set) var writeCount = 0
+    var failNextWrites = 0
+
+    init() {}
+
+    func read(account: String) throws -> Data? { lock.lock(); defer { lock.unlock() }; return items[account] }
+
+    func write(_ data: Data, account: String) throws {
+        lock.lock(); defer { lock.unlock() }
+        if failNextWrites > 0 { failNextWrites -= 1; throw VoiceError.auth("keychain write failed (test)") }
+        items[account] = data
+        writeCount += 1
+    }
+
+    func delete(account: String) throws { lock.lock(); defer { lock.unlock() }; items[account] = nil }
+}

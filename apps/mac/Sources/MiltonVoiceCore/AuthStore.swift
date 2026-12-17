@@ -53,27 +53,6 @@ public struct SystemKeychainStore: KeychainStore {
     }
 }
 
-/// In-memory Keychain for tests and previews: counts writes and can fail the next one.
-public final class InMemoryKeychainStore: KeychainStore, @unchecked Sendable {
-    private let lock = NSLock()
-    private var items: [String: Data] = [:]
-    public private(set) var writeCount = 0
-    public var failNextWrites = 0
-
-    public init() {}
-
-    public func read(account: String) throws -> Data? { lock.lock(); defer { lock.unlock() }; return items[account] }
-
-    public func write(_ data: Data, account: String) throws {
-        lock.lock(); defer { lock.unlock() }
-        if failNextWrites > 0 { failNextWrites -= 1; throw VoiceError.auth("keychain write failed (test)") }
-        items[account] = data
-        writeCount += 1
-    }
-
-    public func delete(account: String) throws { lock.lock(); defer { lock.unlock() }; items[account] = nil }
-}
-
 // MARK: - Credentials
 
 public struct OAuthTokens: Codable, Equatable, Sendable {

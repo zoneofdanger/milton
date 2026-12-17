@@ -564,6 +564,10 @@ reason.
   audio is deleted.
 - `milton-finish` waits `MIN_AGE_MINUTES` before taking any operation, voice deletions
   included.
+- The pre-erase's settle wait (`writes_settle_at` and its sleep) stays until the voice
+  hardening release has served without a rollback, then goes with the "writing erased
+  with no pre-erase" branch: removing it changes deletion, worth doing only once the
+  fence has run in production.
 
 ## Tunables
 

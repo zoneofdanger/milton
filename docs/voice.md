@@ -538,8 +538,10 @@ spend without bound.
     deletion's own transaction, a dozen statements each ended by the voice login's
     statement timeout, then the write's `STT_WRITE_TIMEOUT_MS` and the margin to land).
   - No call sleeps. Everything one call does, its storage calls and database
-    statements (each statement's timeout cut to what is left), ends within
-    `PURGE_BUDGET_MS`; one that runs out answers `{"finished":false}`, keeping what it
+    statements, ends within `PURGE_BUDGET_MS`: before each statement its timeout is set
+    to what is left of the budget, and none starts once it is spent, so a transaction's
+    statements together never outrun it (`transaction_timeout` would end the
+    connection, not the statement); one that runs out answers `{"finished":false}`, keeping what it
     did, and is retried. Running out means the budget is spent between steps, a storage
     call ended by the budget or its own deadline (`TimeoutError` or `AbortError`), or a
     statement the database cancelled (SQLSTATE 57014, which the store marks:

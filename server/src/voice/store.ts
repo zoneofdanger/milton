@@ -1559,15 +1559,15 @@ export function voiceWorkerStore(db: StoreDatabase) {
     /** Whether a purge request names a real deletion of this account at the
      * step its phase belongs to. pre-erase: the account's Stripe ended and
      * writing not yet erased, or erased before any pre-erase was recorded;
-     * post-erase: writing erased. Within `timeoutMs`. */
+     * post-erase: writing erased. By `deadlineAt` (bounded). */
     async verifyPurgeOperation(
       operationId: string,
       userId: string,
       phase: "pre-erase" | "post-erase",
-      timeoutMs: number,
+      deadlineAt: number,
     ) {
-      const row = await db.transaction(async (tx) => {
-        await boundStatements(tx, timeoutMs);
+      const row = await db.transaction(async (raw) => {
+        const tx = bounded(raw, deadlineAt);
         return (
           await tx.query<{
             kind: string;
@@ -1601,10 +1601,10 @@ export function voiceWorkerStore(db: StoreDatabase) {
      * clearUploadSessions, after every abort succeeded, so a failed abort is
      * retried. Works on a closed account; nothing when the account is
      * already gone (its rows erased before any pre-erase, under an earlier
-     * configuration). Each statement ends within `timeoutMs`. */
-    async markDeleting(userId: string, timeoutMs: number) {
-      return db.transaction(async (tx) => {
-        await boundStatements(tx, timeoutMs);
+     * configuration). By `deadlineAt` (bounded). */
+    async markDeleting(userId: string, deadlineAt: number) {
+      return db.transaction(async (raw) => {
+        const tx = bounded(raw, deadlineAt);
         const user = await tx.query(
           sql`SELECT 1 FROM users WHERE id=${userId} FOR NO KEY UPDATE`,
         );
@@ -1640,10 +1640,10 @@ export function voiceWorkerStore(db: StoreDatabase) {
 
     /** How long (ms) until no write that passed its check before the
      * account was marked deleting can still land (markDeleting); 0 once that
-     * has passed or when the account is gone. Within `timeoutMs`. */
-    async settleMs(userId: string, timeoutMs: number) {
-      const row = await db.transaction(async (tx) => {
-        await boundStatements(tx, timeoutMs);
+     * has passed or when the account is gone. By `deadlineAt` (bounded). */
+    async settleMs(userId: string, deadlineAt: number) {
+      const row = await db.transaction(async (raw) => {
+        const tx = bounded(raw, deadlineAt);
         return (
           await tx.query<{ ms: number }>(
             sql`SELECT greatest(0,ceil(extract(epoch FROM writes_settle_at-now())*1000))::int AS ms FROM voice_accounts WHERE user_id=${userId}`,
@@ -1657,11 +1657,10 @@ export function voiceWorkerStore(db: StoreDatabase) {
      * them (by cascade) their transcripts, speakers, summaries, chunks and
      * reservations, in one statement under the account's lock, so the
      * erase's single cascade from users has little left. The number
-     * deleted; 0 once none is left. Each statement ends within
-     * `timeoutMs`. */
-    async deleteRecordings(userId: string, limit: number, timeoutMs: number) {
-      return db.transaction(async (tx) => {
-        await boundStatements(tx, timeoutMs);
+     * deleted; 0 once none is left. By `deadlineAt` (bounded). */
+    async deleteRecordings(userId: string, limit: number, deadlineAt: number) {
+      return db.transaction(async (raw) => {
+        const tx = bounded(raw, deadlineAt);
         const user = await tx.query(
           sql`SELECT 1 FROM users WHERE id=${userId} FOR NO KEY UPDATE`,
         );
@@ -1678,10 +1677,10 @@ export function voiceWorkerStore(db: StoreDatabase) {
     },
 
     /** Forgets a deleting account's upload sessions once all were ended,
-     * within `timeoutMs`. */
-    async clearUploadSessions(userId: string, timeoutMs: number) {
-      await db.transaction(async (tx) => {
-        await boundStatements(tx, timeoutMs);
+     * by `deadlineAt` (bounded). */
+    async clearUploadSessions(userId: string, deadlineAt: number) {
+      await db.transaction(async (raw) => {
+        const tx = bounded(raw, deadlineAt);
         await tx.query(
           sql`UPDATE voice_recordings SET upload_sessions=NULL,updated_at=now() WHERE user_id=${userId} AND upload_sessions IS NOT NULL`,
         );
@@ -1909,13 +1908,24 @@ const DUE = sql`r.deleted_at IS NULL AND r.status IN ('transcribing','transcript
   AND r.next_attempt_at<now()-make_interval(secs=>${REAP_MARGIN_SECONDS})
   AND (r.lease_id IS NULL OR r.lease_expires_at<now())`;
 
-/** Ends each of the transaction's later statements within `ms` (at least
- * 1 s), below the login's own 30 s: a purge's database steps then fit its
- * budget (worker.ts, PURGE_BUDGET_MS). */
-async function boundStatements(tx: StoreSession, ms: number) {
-  await tx.query(
-    sql`SELECT set_config('statement_timeout',${String(Math.max(1000, Math.floor(ms)))},true)`,
-  );
+/** `tx` with every statement ending by `deadlineAt` (epoch ms), so one
+ * transaction's statements together never outrun it: before each, the
+ * statement timeout is set to the time left (below the login's own 30 s), and
+ * at or past the deadline none starts (a TimeoutError). A purge's database
+ * steps then fit its budget (worker.ts, PURGE_BUDGET_MS). Not
+ * transaction_timeout, which bounds the transaction in one setting but, run
+ * out, terminates the connection (FATAL) rather than cancelling a statement. */
+function bounded(tx: StoreSession, deadlineAt: number): StoreSession {
+  return {
+    async query<Row extends Record<string, unknown>>(statement: SQL) {
+      const left = Math.floor(deadlineAt - Date.now());
+      if (left <= 0) throw new DOMException("deadline passed", "TimeoutError");
+      await tx.query(
+        sql`SELECT set_config('statement_timeout',${String(left)},true)`,
+      );
+      return tx.query<Row>(statement);
+    },
+  };
 }
 
 /** Records a stage's next try under a new version, its lease let go: due

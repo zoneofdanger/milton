@@ -107,8 +107,9 @@ export const CLEANUP_STORAGE_MS = 40_000;
  * attempt goes on from there. Both are 200s: only a fault answers 5xx. */
 export const POST_ERASE_SWEEPS = 5;
 /** Everything one purge call does, its storage calls and its database
- * statements (each cut off at what is left of it, store.ts
- * boundStatements), happens within this; a
+ * statements (each statement's timeout set to what is left of it before it
+ * runs, and none started once it is spent: store.ts, bounded), happens
+ * within this; a
  * call that runs out answers 200 { finished: false, more: true }, keeping
  * what it did, and its caller calls again while its own deadline allows,
  * else at the deletion's next attempt. The check of the deletion it names is its first
@@ -599,9 +600,9 @@ export function createVoiceWorker(
     user_id: userId,
     phase,
   }: z.infer<typeof purgeInput>) {
-    const started = Date.now();
+    const deadline = Date.now() + PURGE_BUDGET_MS;
     const budget = AbortSignal.timeout(PURGE_BUDGET_MS);
-    const left = () => PURGE_BUDGET_MS - (Date.now() - started);
+    const left = () => deadline - Date.now();
     const unfinished = () => reply({ finished: false });
     // Out of time with work left: `more` says another call now would go on
     // with it, as waiting for writes to settle would not.
@@ -613,11 +614,16 @@ export function createVoiceWorker(
       // Only a deletion of this account at this phase's step: anything else
       // touches nothing.
       if (
-        !(await store.verifyPurgeOperation(operationId, userId, phase, left()))
+        !(await store.verifyPurgeOperation(
+          operationId,
+          userId,
+          phase,
+          deadline,
+        ))
       )
         return reply({ error: "forbidden" }, 403);
       if (phase === "pre-erase") {
-        const { sessions } = await store.markDeleting(userId, left());
+        const { sessions } = await store.markDeleting(userId, deadline);
         for (const uri of sessions)
           await deps.gcs.abortUploadSession(uri, { signal: budget });
       }
@@ -634,26 +640,26 @@ export function createVoiceWorker(
         if (remaining === 0) break;
       }
       if (phase === "pre-erase") {
-        await store.clearUploadSessions(userId, left());
+        await store.clearUploadSessions(userId, deadline);
         // A batch short of full was the last.
         for (;;) {
           if (left() <= 0) return outOfBudget();
           const deleted = await store.deleteRecordings(
             userId,
             PURGE_ROW_BATCH,
-            left(),
+            deadline,
           );
           if (deleted < PURGE_ROW_BATCH) break;
         }
         // Writes that passed their check before the marking may still land:
         // not finished until they cannot (the next call sweeps after them).
-        if ((await store.settleMs(userId, left())) > 0) return unfinished();
+        if ((await store.settleMs(userId, deadline)) > 0) return unfinished();
       }
       return reply({ remaining });
     } catch (error) {
       // Out of time: a storage call stopped by the budget or its own
       // deadline, or a statement cut off at what was left of the budget
-      // (store.ts, boundStatements). Not finished, and the caller calls
+      // (store.ts, bounded). Not finished, and the caller calls
       // again. Anything else is a fault, whatever time is left: a refusal or
       // an outage that ends a call near its budget is still a 5xx.
       if (!outOfTime(error)) throw error;

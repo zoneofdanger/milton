@@ -265,11 +265,11 @@ export function databaseFailure(error: unknown): StoreError {
     }
     error = "cause" in error ? error.cause : undefined;
   }
-  const cancelled =
-    typeof logged === "object" &&
-    logged !== null &&
-    "code" in logged &&
-    logged.code === "57014";
+  const sqlState =
+    typeof logged === "object" && logged !== null && "code" in logged
+      ? String(logged.code)
+      : "";
+  const cancelled = sqlState === "57014";
   // A statement cancelled once its caller's own deadline came
   // (withStatementDeadline) is that caller's to answer, not unexpected.
   // Any other cancel, or one with time left, is logged as every failure is.
@@ -283,7 +283,10 @@ export function databaseFailure(error: unknown): StoreError {
   // A statement the server cancelled (statement_timeout, or a cancel
   // request): still unavailable to every caller, and marked so one that set
   // the timeout itself can tell it ran out of time (statementCancelled).
-  return cancelled ? attachErrorReason(failure, STATEMENT_CANCELLED) : failure;
+  if (cancelled) return attachErrorReason(failure, STATEMENT_CANCELLED);
+  if (/^2[23][0-9A-Z]{3}$/.test(sqlState))
+    return attachErrorReason(failure, DATA_REJECTED);
+  return failure;
 }
 
 /** The deadline (epoch ms) of the statement `run` issues, for a caller that
@@ -298,6 +301,13 @@ export const withStatementDeadline = <T>(
 ) => statementDeadline.run(deadlineAt, run);
 
 const STATEMENT_CANCELLED = "statement_cancelled";
+const DATA_REJECTED = "data_rejected";
+/** Whether `error` is a statement the database refused for its data
+ * (SQLSTATE class 22, a data exception, or 23, an integrity constraint,
+ * beyond the two mapped to their own codes), as databaseFailure mapped it:
+ * the same statement would be refused again. */
+export const dataRejected = (error: unknown) =>
+  error instanceof StoreError && errorReason(error) === DATA_REJECTED;
 /** Whether `error` is a statement the database cancelled (SQLSTATE 57014,
  * query_canceled), as databaseFailure mapped it. */
 export const statementCancelled = (error: unknown) =>

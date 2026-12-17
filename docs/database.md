@@ -192,7 +192,9 @@ UPDATE(last_used_at)` on `connection_keys`, which owner file `020` revokes; on t
   statement cancelled (SQLSTATE 57014) at or past a deadline its caller set as that
   statement's timeout (`withStatementDeadline`; only the voice purge's bounded
   statements, [voice](voice.md#deletion)) is not logged, as that caller answers it.
-  The same cancel with time left is.
+  The same cancel with time left is. An unmapped data exception or integrity error
+  (SQLSTATE class 22 or 23) is still answered as unavailable, but marked
+  (`dataRejected`) so the voice worker fails a publish it would refuse on every try.
 - Starting a deletion or disconnect holds the app's account lock (`users`, `FOR UPDATE`)
   and then native refusal's user lock (`milton_auth."user"`, inside
   `milton_guard.begin_operation`) in one transaction. No path takes them in the other

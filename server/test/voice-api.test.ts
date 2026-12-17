@@ -1416,7 +1416,7 @@ test("a pre-erase starts no batch of rows with too little of its budget left to 
   }
 });
 
-test("a publish that breaks a constraint fails the stage at once with the store's code; it would fail on every try", async () => {
+test("a publish refused for its data fails the stage at once, with the store's code where it has one; it would fail on every try", async () => {
   const f = await voiceFixture();
   const printed = spyOn(console, "log").mockImplementation(() => {});
   const logged = spyOn(console, "error").mockImplementation(() => {});
@@ -1442,6 +1442,22 @@ test("a publish that breaks a constraint fails the stage at once with the store'
     expect(printed.mock.calls.map(([line]) => String(line))).toContain(
       stageFailedLine("transcribe", "check_violation"),
     );
+    // Any other integrity or data error (here a not-null, 23502) would be
+    // refused on every try too: it fails at once, not as unavailable.
+    await f.local.pg.exec(
+      `CREATE OR REPLACE FUNCTION fictional_refuse() RETURNS trigger LANGUAGE plpgsql AS $$
+      BEGIN RAISE EXCEPTION 'fictional refusal' USING ERRCODE = '23502'; END $$;`,
+    );
+    const again = await f.upload(token, { mic });
+    await f.call(token, "POST", `/v1/recordings/${again.id}/finalize`);
+    expect((await f.runTask(f.tasks.queued.length - 1)).body).toEqual({
+      status: "failed",
+    });
+    expect(
+      await f.local.db.query(
+        sql`SELECT attempts,error_code FROM voice_recordings WHERE id=${again.id}`,
+      ),
+    ).toEqual([{ attempts: 0, error_code: "publish_failed" }]);
   } finally {
     logged.mockRestore();
     printed.mockRestore();

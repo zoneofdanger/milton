@@ -346,8 +346,9 @@ once its windows end (detached, not left for the collector).
   a reply that could not be read or parsed, or that stopped for a reason other than the
   model's own refusal (`OTHER`, unspecified; `malformed_response`), and a publish the
   database could not take for now (unavailable or busy; `publish_failed`); a publish
-  refused for another reason (a constraint) would be again, so it fails at once with
-  the store's code (`check_violation` …). Only Vertex AI's content refusals are `blocked`, never retried:
+  the database refused for its data (SQLSTATE class 22 or 23: a constraint or a data
+  exception) would be again, so it fails at once, with the store's code where it has
+  one (`unique_violation`, `check_violation`), else `publish_failed`. Only Vertex AI's content refusals are `blocked`, never retried:
   finish reasons `SAFETY`, `PROHIBITED_CONTENT`, `BLOCKLIST`, `SPII`, `RECITATION` and
   `MODEL_ARMOR` (`refusedFinish`), or a prompt blocked outright.
   Each error class that may pass says so in its own typed `retryable`. The recording

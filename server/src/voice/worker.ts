@@ -26,7 +26,7 @@ import {
 } from "@milton/voice/types";
 import { bodyJson, boundRequest, loggedFront, rebuildRequest } from "../http";
 import { database, StoreError, type StoreBindings } from "../store";
-import { statementCancelled } from "../store/database";
+import { dataRejected, statementCancelled } from "../store/database";
 import { logUnexpected } from "../error-log";
 import { GoogleError, networkFailure } from "./google";
 import {
@@ -436,15 +436,18 @@ export function createVoiceWorker(
   }
 
   /** Ends a stage whose publish failed: a database that may answer later
-   * (retryable: unavailable or busy) is tried again like a provider outage,
-   * as publish_failed; anything else (a constraint the transcript breaks)
-   * would fail again on every try, so it fails at once with its code. */
+   * (unavailable or busy) is tried again like a provider outage, as
+   * publish_failed; a publish refused for its data (a constraint or data
+   * exception the transcript breaks) would be on every try, so it fails at
+   * once, with the store's code where it has one. */
   async function publishFailed(
     lease: Lease,
     stage: "transcribe" | "summarize",
     error: unknown,
   ) {
     logUnexpected("voice_publish", error);
+    if (dataRejected(error))
+      return stageEnded(lease, stage, "failed", "publish_failed");
     return retryable(error)
       ? stageEnded(lease, stage, "retry", "publish_failed")
       : stageEnded(lease, stage, "failed", errorCode(error));

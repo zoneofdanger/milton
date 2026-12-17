@@ -762,7 +762,6 @@ export const voiceStages: readonly IntegrationStage<ServerIntegrationContext>[] 
                     speakers: [],
                     segments: [],
                     billed_seconds: 2,
-                    gemini_seconds: 2,
                   },
                 );
               return response;

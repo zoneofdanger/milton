@@ -2615,8 +2615,8 @@ test("a call returned as one part per track is stored as alternating turns, blee
     "system:speaker_1",
     "mic",
   ]);
-  // Splitting changes no billing: one 12 s track billed, two sent.
-  expect([result.billed_seconds, result.gemini_seconds]).toEqual([12, 24]);
+  // Splitting changes no billing: one 12 s track billed.
+  expect(result.billed_seconds).toBe(12);
 });
 
 test("after a long pause a window sends the 30 s before the cut spliced to the next speech, and its times map back to the track", async () => {
@@ -2734,6 +2734,9 @@ test("after a long pause a window sends the 30 s before the cut spliced to the n
     ["system:speaker_1", 30 * MIN - 3_000, 30 * MIN - 2_000, "delta echo"],
   ]);
   expect(keptWhenCounted).toEqual([true, true]);
+  // The person's recorded seconds count the audio each window owns once:
+  // 8:01 and 4:01, not the 30 s sent again for stitching.
+  expect(result.billed_seconds).toBeCloseTo(8 * 60 + 1 + 4 * 60 + 1, 6);
 });
 
 test("a kept window is read past fields it does not know; one of another version is paid for again, and that is not progress", async () => {

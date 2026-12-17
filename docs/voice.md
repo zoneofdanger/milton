@@ -350,7 +350,9 @@ once its windows end (detached, not left for the collector).
   starts that its estimated time (`WINDOW_CALL_BASE_MS` plus
   `WINDOW_CALL_MS_PER_AUDIO_MINUTE`) would carry past the deadline, which keeps it rare.
   Not measured. Publishing settles only
-  the recorded seconds, on what the provider counted and never more than reserved. With
+  the recorded seconds, on what the provider counted of the audio each window owns (the
+  30 s shared with the window before, sent twice for stitching, counted once; the
+  provider's own usage above counts everything sent) and never more than reserved. With
   `delete_after_stt` the audio is then claimed, deleted with the windows, and recorded
   gone (`storage_cleared_at`) only once all deletes succeeded; otherwise the reaper
   finishes it.

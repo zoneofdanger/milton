@@ -1192,12 +1192,10 @@ export interface TranscriptResult {
     text: string;
     bleed_suppressed: boolean;
   }[];
-  /** The longest track's provider-counted seconds; recorded seconds settle
-   * on it, at most what was reserved. */
+  /** The longest track's provider-counted seconds of the audio its windows
+   * own (the overlap shared at each cut counted once); recorded seconds
+   * settle on it, at most what was reserved. */
   billed_seconds: number;
-  /** Gemini audio seconds this run paid for, both tracks and window overlaps
-   * included; a window kept from an earlier try costs none. */
-  gemini_seconds: number;
 }
 
 /** The worker's view: any account, one recording at a time, always fenced by

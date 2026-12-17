@@ -236,6 +236,27 @@ const free = (view: ArrayBufferView) => {
     buffer.transfer(0);
 };
 
+/** The share of what a window sends that lies in `owns`: the audio it
+ * transcribes for its own transcript rather than shared with the window
+ * before for stitching. The person's recorded seconds count only that, so
+ * the 30 s sent twice at each cut is not charged to their allowance twice;
+ * the provider's own usage (onProviderUsage) counts everything sent. */
+const owned = (w: TranscribeWindow, owns: TimeRange) => {
+  const sent = sentMs(w);
+  if (!(sent > 0)) return 0;
+  return (
+    windowPieces(w).reduce(
+      (sum, p) =>
+        sum +
+        Math.max(
+          0,
+          Math.min(p.endMs, owns.endMs) - Math.max(p.startMs, owns.startMs),
+        ),
+      0,
+    ) / sent
+  );
+};
+
 /** A window covering its whole track with nothing skipped: sent as the
  * uploaded file, never sliced. */
 const isWhole = (w: TranscribeWindow, durationMs: number) =>
@@ -345,7 +366,6 @@ export async function transcribeRecording(
     speakers: [],
     segments: [],
     billed_seconds: 0,
-    gemini_seconds: 0,
   };
   const ensureActive = async () => {
     if (deps.verifyActive && !(await deps.verifyActive()))
@@ -389,11 +409,9 @@ export async function transcribeRecording(
     /** The samples windows are cut from while this track's windows run;
      * undefined before and after. */
     samples: Samples | undefined;
-    /** Provider seconds of every window, kept ones included: what the
-     * recording's reservation settles on. */
+    /** Provider seconds of the audio each window owns, kept ones included:
+     * what the recording's reservation settles on. */
     seconds: number;
-    /** Provider seconds paid in this run: kept windows cost nothing. */
-    spent: number;
   };
   const tracks: Track[] = [];
   // Every call takes the stage's own signal: a failed sibling window stops
@@ -421,11 +439,12 @@ export async function transcribeRecording(
     await deps.gcs.write(object, bytes, { ...options, signal: bounded });
   };
   /** One provider call on a window (or a piece of one, numbered from 1), or
-   * its kept reply. */
+   * its kept reply; `owns` is the track time its transcript owns (owned). */
   const call = async (
     track: Track,
     n: number,
     w: TranscribeWindow,
+    owns: TimeRange,
     part?: number,
   ): Promise<TranscribedUtterance[]> => {
     // The same file, provider and window bounds: nothing else may match.
@@ -450,7 +469,7 @@ export async function transcribeRecording(
       throw new TranscriptionError("blocked", false);
     if (typeof reused === "object") {
       // Paid and counted on an earlier try: no provider call, no usage.
-      track.seconds += reused.audioSeconds;
+      track.seconds += reused.audioSeconds * owned(w, owns);
       return reused.utterances;
     }
     if (part && !timeFor(sentMs(w))) throw new DeadlineError();
@@ -516,7 +535,6 @@ export async function transcribeRecording(
         // deadline would cut off, which bounds how often that happens.
         if (replyArrived(error)) {
           const seconds = sentMs(w) / 1000;
-          track.spent += seconds;
           // Its marker kept first, as a transcript is (below). A cut-off
           // marker kept where nothing was is progress, as a kept transcript
           // is: no try pays for that call again.
@@ -536,8 +554,7 @@ export async function transcribeRecording(
         }
         throw error;
       }
-      track.seconds += transcript.audioSeconds;
-      track.spent += transcript.audioSeconds;
+      track.seconds += transcript.audioSeconds * owned(w, owns);
       const utterances = sent.toTrack(transcript.utterances);
       // Kept first, before anything else can fail or wait, so a later
       // failure (another window, the publish) does not throw it away, and the
@@ -588,10 +605,11 @@ export async function transcribeRecording(
     track: Track,
     n: number,
     w: TranscribeWindow,
+    owns: TimeRange,
     part?: number,
   ): Promise<TranscribedUtterance[]> => {
     try {
-      return await call(track, n, w, part);
+      return await call(track, n, w, owns, part);
     } catch (error) {
       const split =
         error instanceof TranscriptionError &&
@@ -605,7 +623,19 @@ export async function transcribeRecording(
         heard.push({
           window: piece,
           // A piece whose own time is silent is not sent, as a window's.
-          utterances: piece.hasSpeech ? await one(track, n, piece, k + 1) : [],
+          utterances: piece.hasSpeech
+            ? await one(
+                track,
+                n,
+                piece,
+                // What the piece owns of what its window owns.
+                {
+                  startMs: Math.max(owns.startMs, piece.ownedStartMs),
+                  endMs: Math.min(owns.endMs, piece.ownedEndMs),
+                },
+                k + 1,
+              )
+            : [],
         });
       return stitchSpeakers(heard);
     }
@@ -619,7 +649,11 @@ export async function transcribeRecording(
         deps.concurrency ?? WINDOW_CONCURRENCY,
         async (j) => {
           const { track, n } = jobs[j]!;
-          track.heard[n] = await one(track, n, track.windows[n]!);
+          const w = track.windows[n]!;
+          track.heard[n] = await one(track, n, w, {
+            startMs: w.ownedStartMs,
+            endMs: w.ownedEndMs,
+          });
         },
         {
           canStart: (j) => {
@@ -683,7 +717,6 @@ export async function transcribeRecording(
       heard: windows.map(() => []),
       samples: { pcm, baseMs: 0 },
       seconds: 0,
-      spent: 0,
     };
     tracks.push(track);
     const jobs = windows.flatMap((w, n) => (w.hasSpeech ? [{ track, n }] : []));
@@ -709,7 +742,6 @@ export async function transcribeRecording(
   }
   if (waiting.length) await run(waiting);
   const heardByTrack = tracks.map((track) => {
-    result.gemini_seconds += track.spent;
     result.billed_seconds = Math.max(result.billed_seconds, track.seconds);
     return {
       role: track.role,

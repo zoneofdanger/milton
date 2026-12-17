@@ -149,6 +149,13 @@ sheet, report, AI) and plain text on security screens and anything an AI reads.
       - Narrow the partial index `voice_recordings_retention_due` to `30d` in a later
         migration: since 0020 only the `30d` rule reads it, and `delete_after_stt` has its
         own index.
+      - Remove the pre-erase's settle wait (`writes_settle_at`, its sleep,
+        `ACCOUNT_SETTLE_SECONDS` in the purge budget) with the branch above, once the
+        deletion fence has run in production.
+      - Reconsider the per-window unreadable count kept in `stt-raw/` (fold it into
+        `attempts`) with measurements from real long calls.
+      - Mac: hold everything `AppModel` keeps for an account in one struct replaced when
+        the account changes, once the app has run against the real service.
 
 ## Agents find and set up Milton
 

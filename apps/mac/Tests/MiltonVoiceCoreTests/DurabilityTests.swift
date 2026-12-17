@@ -911,7 +911,7 @@ final class LocalStoreTests: TempDirTestCase {
 
         let outcome = await store.deleteEverywhere(localID: drawn.id, account: accountA)
         XCTAssertEqual(outcome, .deleted(ids: [now]))
-        let awaiting = await store.transcriptAwaitsDeletion(now, account: accountA, root: root)
+        let awaiting = try await store.transcriptAwaitsDeletion(now, account: accountA, root: root)
         XCTAssertTrue(awaiting, "its transcript is still in the folder until a sync brings the deletion")
         XCTAssertEqual(api.requests.map { "\($0.httpMethod ?? "") \($0.url?.lastPathComponent ?? "")" }, ["DELETE \(now)"])
         XCTAssertEqual(try j.recording(held.id)?.state, .discarded)
@@ -921,6 +921,9 @@ final class LocalStoreTests: TempDirTestCase {
         XCTAssertEqual(api.requests.count, 1)
         let listed = try await store.snapshot().stillOnMilton
         XCTAssertEqual(listed, [], "Milton confirmed it")
+        // A manifest that cannot be read is never "nothing awaits deletion".
+        try j.run("ALTER TABLE sync_files RENAME TO sync_files_unreadable")
+        do { _ = try await store.transcriptAwaitsDeletion(now, account: accountA, root: root); XCTFail("not known") } catch {}
     }
 
     /// Delete in a detail shown under an id the recording no longer has deletes both ids on
@@ -1009,7 +1012,7 @@ final class LocalStoreTests: TempDirTestCase {
         XCTAssertEqual(s.accountKey, accountA)
         XCTAssertEqual(s.recent.map(\.id), [id])
         XCTAssertEqual(s.attention.map(\.id), [held.id])
-        let version = await store.libraryVersion(id)
+        let version = try await store.libraryVersion(id)
         XCTAssertEqual(version, 3)
 
         try await auth.signOut()
@@ -1022,13 +1025,13 @@ final class LocalStoreTests: TempDirTestCase {
         let page = try await store.libraryPage(titleContains: "", filter: .all, limit: 200)
         XCTAssertEqual(page.rows, [])
         XCTAssertEqual(page.total, 0)
-        let closed = await store.libraryVersion(id)
+        let closed = try await store.libraryVersion(id)
         XCTAssertNil(closed, "the open recording closes")
 
         try await auth.signIn(tokens: liveTokens("at-2")) // not yet confirmed by Milton
         s = try await store.snapshot()
         XCTAssertEqual(s.recent, [])
-        let unconfirmed = await store.libraryVersion(id)
+        let unconfirmed = try await store.libraryVersion(id)
         XCTAssertNil(unconfirmed)
         XCTAssertEqual(LocalStore.shownLibraryAccount(confirmed: accountA, active: "another"), nil, "nor before the journal switched")
     }

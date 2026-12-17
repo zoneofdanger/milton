@@ -333,7 +333,8 @@ only in its own state.
 - The library's Delete takes this path when this Mac holds the recording; otherwise it
   deletes the server id chosen, with any local recording that still has that id once its
   upload has stopped. A deletion whose transcript sync wrote says "Deleted on Milton; its
-  transcript on this Mac will be removed at the next sync".
+  transcript on this Mac will be removed at the next sync"; one whose manifest cannot be
+  read says that could not be checked, never done.
 
 ## Sign-in
 

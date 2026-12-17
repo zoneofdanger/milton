@@ -185,19 +185,19 @@ public actor LocalStore {
 
     /// The version of `id` the last sync applied (its library row's `sync_seq`), or nil once
     /// it is deleted, not in the shown account's library, or no library may be shown: an
-    /// open recording closes then.
-    public func libraryVersion(_ id: String) async -> Int64? {
-        guard let shown = (try? await shownAccount()) ?? nil, let row = try? journal.libraryRow(id, account: shown), !row.deleted
+    /// open recording closes then. A journal that cannot be read throws, never "gone".
+    public func libraryVersion(_ id: String) async throws -> Int64? {
+        guard let shown = try await shownAccount(), let row = try journal.libraryRow(id, account: shown), !row.deleted
         else { return nil }
         return row.syncSeq
     }
 
     /// The transcript file sync wrote for `id` under `root` for the shown account, unless it
     /// is provably gone (`FileProbe`): one that cannot be looked at is returned, so Reveal
-    /// and Copy say why rather than "not there yet".
-    public func transcriptFile(_ id: String, root: URL) async -> URL? {
-        guard let shown = (try? await shownAccount()) ?? nil,
-              let rel = (try? journal.manifest(id, in: .init(account: shown, root: root.standardizedFileURL.path)))??.relativePath
+    /// and Copy say why rather than "not there yet". A journal that cannot be read throws.
+    public func transcriptFile(_ id: String, root: URL) async throws -> URL? {
+        guard let shown = try await shownAccount(),
+              let rel = try journal.manifest(id, in: .init(account: shown, root: root.standardizedFileURL.path))?.relativePath
         else { return nil }
         let url = root.appendingPathComponent(rel)
         return (try? FileProbe.exists(url.path)) == false ? nil : url
@@ -205,16 +205,17 @@ public actor LocalStore {
 
     /// Whether the transcript sync wrote for `id` under `root` for `account` is still in
     /// place with no deletion applied to it (`tombstoned`): true from Delete everywhere until
-    /// a sync brings its tombstone. One that cannot be looked at counts as still there.
-    public func transcriptAwaitsDeletion(_ id: String, account: String, root: URL) async -> Bool {
-        guard let m = (try? journal.manifest(id, in: .init(account: account, root: root.standardizedFileURL.path))) ?? nil,
-              !m.tombstoned else { return false }
+    /// a sync brings its tombstone. One that cannot be looked at counts as still there, and a
+    /// manifest that cannot be read throws, so neither reads as gone.
+    public func transcriptAwaitsDeletion(_ id: String, account: String, root: URL) async throws -> Bool {
+        guard let m = try journal.manifest(id, in: .init(account: account, root: root.standardizedFileURL.path)), !m.tombstoned
+        else { return false }
         return (try? FileProbe.exists(root.appendingPathComponent(m.relativePath).path)) != false
     }
 
     /// Its text, read here rather than on the caller's thread.
     public func transcriptText(_ id: String, root: URL) async throws -> String? {
-        guard let url = await transcriptFile(id, root: root) else { return nil }
+        guard let url = try await transcriptFile(id, root: root) else { return nil }
         return try String(contentsOf: url, encoding: .utf8)
     }
 

@@ -1067,8 +1067,8 @@ final class AppModel {
     /// The version of `id` the last sync applied (its library row's `sync_seq`), or nil once
     /// it is deleted or not in the active account's library, so an open detail reloads when a
     /// sync changes it and closes when it goes.
-    func libraryVersion(_ id: String) async -> Int64? {
-        await store?.libraryVersion(id)
+    func libraryVersion(_ id: String) async throws -> Int64? {
+        try await store?.libraryVersion(id)
     }
 
     /// A recording's detail from Milton, or why it could not be loaded (shown in the detail pane).
@@ -1166,8 +1166,16 @@ final class AppModel {
         let listed = stillOnMilton.contains(where: entry) ? " It stays listed until Milton confirms the deletion." : ""
         switch outcome {
         case .deleted(let ids):
-            for id in ids where await store?.transcriptAwaitsDeletion(id, account: account, root: transcriptsFolder) == true {
-                return .done("Deleted on Milton; its transcript on this Mac will be removed at the next sync.")
+            for id in ids {
+                do {
+                    if try await store?.transcriptAwaitsDeletion(id, account: account, root: transcriptsFolder) == true {
+                        return .done("Deleted on Milton; its transcript on this Mac will be removed at the next sync.")
+                    }
+                } catch {
+                    // Not known to be gone, so never "done": said as not checked.
+                    return .done("Deleted on Milton. Whether its transcript on this Mac is gone could not be checked "
+                        + "(\(Self.describe(error))); one left here is removed at the next sync.")
+                }
             }
             return .ok
         case .deletedLeavingLocal(let why, _):
@@ -1190,13 +1198,18 @@ final class AppModel {
     }
 
     /// The transcript file sync wrote for `id` in the transcripts folder, if it is there.
+    /// One whose place cannot be read is nil here (its buttons are off); Reveal and Copy say why.
     func fileURL(_ id: String) async -> URL? {
-        await store?.transcriptFile(id, root: transcriptsFolder)
+        (try? await store?.transcriptFile(id, root: transcriptsFolder)) ?? nil
     }
 
     /// `root`: the transcripts folder when it was pressed.
     func revealInFinder(_ id: String, root: URL) async -> ActionResult {
-        guard let url = await store?.transcriptFile(id, root: root) else { return .failed("Its transcript is not in the transcripts folder yet.") }
+        let found: URL?
+        do { found = try await store?.transcriptFile(id, root: root) } catch {
+            return .failed("Could not look up its transcript: \(Self.describe(error))")
+        }
+        guard let url = found else { return .failed("Its transcript is not in the transcripts folder yet.") }
         NSWorkspace.shared.activateFileViewerSelecting([url])
         return .ok
     }

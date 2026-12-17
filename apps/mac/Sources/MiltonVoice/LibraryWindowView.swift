@@ -35,7 +35,8 @@ struct LibraryWindowView: View {
     /// is closed.
     private func followSelection() async {
         guard let id = selection else { selectedVersion = nil; return }
-        let v = await model.libraryVersion(id)
+        let v: Int64?
+        do { v = try await model.libraryVersion(id) } catch { return } // not read: kept open as it is
         guard id == selection else { return } // the person chose another meanwhile
         if let v { selectedVersion = v } else {
             selection = nil

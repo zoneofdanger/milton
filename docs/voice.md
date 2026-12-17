@@ -111,8 +111,9 @@ through composite `(user_id, …)` foreign keys
   `person_id`) and the verbatim transcript, one row per turn, with `bleed_suppressed`
   for mic speech the system track overlapped.
 - `voice_chunks`: bounded transcript and summary chunks with speaker names, searched
-  through a generated `simple` text-search vector whose GIN index is per account
-  (`voice_chunks_user_tsv`, through `btree_gin`).
+  through a generated `simple` text-search vector. Its GIN index
+  (`voice_chunks_user_tsv`, `user_id` through `btree_gin`) intersects the account's
+  entry with each word's before reading the table, so a search reads only its own rows.
 - `voice_summaries`: one row a recording; a publish deletes the older one in the same
   transaction. `version` rises with each publish and is served as `summary.version`.
   Code never names `is_current`, `template_id` or their unique indexes; `0021`, a later

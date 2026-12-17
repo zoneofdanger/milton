@@ -74,10 +74,11 @@ ALTER TABLE "voice_recordings" ADD CONSTRAINT "voice_recordings_retries" CHECK (
 -- The sweep's one row, starting at the top.
 INSERT INTO "voice_reaper" DEFAULT VALUES;
 --> statement-breakpoint
--- Search reads one account's postings: user_id joins tsv in one GIN index through
--- btree_gin, a contrib extension (Neon lists it; the release checks it is available
--- before migrating, docs/deploy/migrations.md). The old tsv-only index goes in the same
--- transaction;
+-- Search reads only its own account's rows: user_id joins tsv in one GIN index through
+-- btree_gin, which keeps no per-account postings but intersects the user_id entry with
+-- each word's entry before the table is read. btree_gin is a contrib extension (Neon
+-- lists it; the release checks it is available before migrating,
+-- docs/deploy/migrations.md). The old tsv-only index goes in the same transaction;
 -- no code names an index, and the search query is the same before and after.
 CREATE EXTENSION IF NOT EXISTS btree_gin;
 --> statement-breakpoint

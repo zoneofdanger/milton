@@ -1843,7 +1843,7 @@ test("a window whose reply is cut off is split into three pieces at its pauses, 
     f.provider.provider.transcribeTrack = async (input) => {
       if (input.durationMs > 120_000) {
         f.provider.calls.push(input);
-        throw new TranscriptionError("truncated", false, undefined, true);
+        throw new TranscriptionError("cut_off", false, undefined, true);
       }
       if (input.durationMs === 120_000 && outage) {
         outage = false;
@@ -1888,7 +1888,7 @@ test("a window whose reply is cut off is split into three pieces at its pauses, 
     f.provider.provider.transcribeTrack = async (input) => {
       if (input.durationMs >= SPLIT_FLOOR_MS) {
         f.provider.calls.push(input);
-        throw new TranscriptionError("truncated", false, undefined, true);
+        throw new TranscriptionError("cut_off", false, undefined, true);
       }
       if (failOnce.delete(input.durationMs)) {
         f.provider.calls.push(input);
@@ -1929,7 +1929,7 @@ test("a window whose reply is cut off is split into three pieces at its pauses, 
     // A piece cut off below SPLIT_FLOOR_MS is a real failure.
     f.provider.provider.transcribeTrack = async (input) => {
       f.provider.calls.push(input);
-      throw new TranscriptionError("truncated", false, undefined, true);
+      throw new TranscriptionError("cut_off", false, undefined, true);
     };
     const cut = await f.upload(token, { mic: long });
     await f.call(token, "POST", `/v1/recordings/${cut.id}/finalize`);
@@ -1939,6 +1939,12 @@ test("a window whose reply is cut off is split into three pieces at its pauses, 
     expect(f.provider.calls.slice(-2).map((c) => c.durationMs)).toEqual([
       180_000, 80_505,
     ]);
+    // Recorded as cut off, apart from a short file's `truncated`.
+    expect(
+      await f.local.db.query(
+        sql`SELECT error_code FROM voice_recordings WHERE id=${cut.id}`,
+      ),
+    ).toEqual([{ error_code: "cut_off" }]);
   } finally {
     quiet.mockRestore();
     await f.local.dispose();
@@ -1955,7 +1961,7 @@ test("a try that ended on a paid reply it could not read uses a slot, though it 
     // is kept, the second's reply arrives and cannot be read, every time.
     f.provider.provider.transcribeTrack = async (input) => {
       if (input.durationMs > 120_000)
-        throw new TranscriptionError("truncated", false, undefined, true);
+        throw new TranscriptionError("cut_off", false, undefined, true);
       if (input.durationMs === 120_000)
         throw new TranscriptionError(
           "malformed_response",

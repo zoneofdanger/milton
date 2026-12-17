@@ -261,7 +261,8 @@ once its windows end (detached, not left for the collector).
   `discarded`), so a late or duplicate delivery never overwrites newer work. A task body
   that does not parse answers 200 (it never would on a retry) and prints one fixed line,
   `{"severity":"ERROR","message":"voice_task_invalid","stage":…}`, never its payload.
-- Transcribe reads each track and checks it is the file finalize recorded (its size
+- Transcribe fails at once as `no_audio` on a recording with no tracks recorded. It
+  reads each track and checks it is the file finalize recorded (its size
   and STREAMINFO duration) before decoding, letting the file go once decoded and before
   the next track is read, so a file is held beside samples only while it decodes. It
   skips a track without speech, sends a track of at most a window's length with no long pause
@@ -282,7 +283,7 @@ once its windows end (detached, not left for the collector).
   finished is kept, and a try that kept a new window made progress, so its next try is
   due at once (`continued`), uses no slot and prints nothing. A try out of time that
   kept nothing uses a slot as `deadline`. A reply cut off at the model's output limit
-  (`truncated`) would be cut off again, so that window is split into pieces of at
+  (`cut_off`; a track file shorter than finalize recorded is `truncated`) would be cut off again, so that window is split into pieces of at
   most about half its audio, planned as a track's windows are (cut at pauses, sharing
   30 s for stitching, so two pieces or more, often three), each kept under its part
   number, transcribed one after the other and stitched; a piece cut off again is split

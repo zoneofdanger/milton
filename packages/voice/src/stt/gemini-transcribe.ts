@@ -171,7 +171,7 @@ export function parseTranscribeResponse(
   const candidate = body.candidates[0] as
     { finishReason?: unknown; content?: { parts?: unknown } } | undefined;
   const finish = candidate?.finishReason;
-  if (finish === "MAX_TOKENS") throw new TranscriptionError("truncated", false);
+  if (finish === "MAX_TOKENS") throw new TranscriptionError("cut_off", false);
   if (refusedFinish(finish)) throw new TranscriptionError("blocked", false);
   if (finish !== "STOP")
     throw new TranscriptionError("malformed_response", true);

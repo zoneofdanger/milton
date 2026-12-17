@@ -202,7 +202,7 @@ const reply = (body: unknown, status = 200) =>
 
 /** Whether a stage error may pass on a later try: a rate limit, an outage,
  * a dropped connection, a deadline, or a reply that could not be read or
- * parsed. Never a refused file, a blocked or truncated reply, or a 4xx. Each
+ * parsed. Never a refused file, a blocked or cut-off reply, or a 4xx. Each
  * error class that may pass says so in its own typed `retryable`. */
 const retryable = (error: unknown) =>
   networkFailure(error) ||
@@ -457,9 +457,12 @@ export function createVoiceWorker(
           await new Promise((done) => setTimeout(done, 500 * tries));
         }
     };
+    // Nothing to transcribe: finalize records every track, so this is a row
+    // that lost them, and no try would find any.
+    if (!tracks.length)
+      return stageEnded(lease, "transcribe", "failed", "no_audio");
     let result;
     try {
-      if (!tracks.length) throw new FlacError("truncated");
       result = await transcribeRecording(
         {
           gcs: deps.gcs,

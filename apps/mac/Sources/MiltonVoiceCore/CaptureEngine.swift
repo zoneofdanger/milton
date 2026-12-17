@@ -393,7 +393,7 @@ public final class CaptureEngine: @unchecked Sendable {
                     try attachToneLocked()
                     probeRunning = true
                     // Never longer than the detector's window and a margin.
-                    let window = permission.window
+                    let window = work.sync { permission.window }
                     lifecycle.asyncAfter(deadline: .now() + window + 2) { [weak self] in self?.stopProbeLocked() }
                 } catch {
                     stopProbeLocked()

@@ -403,10 +403,11 @@ async function voicePreErase(
 export async function advanceOperation(
   config: AdvanceConfig,
   original: Pick<Operation, "operation_id" | "requester_hash">,
-  onProgress?: (op: Operation) => void,
+  onProgress: ((op: Operation) => void) | undefined,
   /** When the caller must be done (epoch ms): no voice purge call starts
-   * that could end later. */
-  deadlineAt = Number.POSITIVE_INFINITY,
+   * that could end later. Required, so a pre-erase called again while it
+   * answers `more` (voicePreErase) is always bounded by it. */
+  deadlineAt: number,
 ) {
   const read = async () =>
     operationSchema.parse(

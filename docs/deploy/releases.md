@@ -147,9 +147,13 @@ Peter's go, in this order:
    prints against `server/deploy/voice-runtime.json` (the queue `RUNNING`, the reap job
    `ENABLED` and aimed at the worker, the bucket's one-day rules for `staging/` and
    `stt-raw/`, its soft delete at 0 and versioning off, public access prevention
-   `enforced` and uniform access on; each service's latest ready revision serving all
-   traffic is checked too, so run it again after the traffic moves); a line it cannot
-   settle stops the release.
+   `enforced` and uniform access on, the reap job sending the worker secret header,
+   and who may read or write the bucket's objects; each service's latest ready
+   revision serving all traffic is checked too, so run it again after the traffic
+   moves); a line it cannot settle stops the release. Until step 12 is applied it
+   prints two lines for Gemini's read (the conditional grant missing, the
+   bucket-wide one extra); step 12 settles them, and the run after it must print
+   neither.
 2. **Snapshot**, then check `btree_gin` is available, as
    [migrations](migrations.md#the-voice-release) gives: one row, or stop.
 3. **Drizzle `0020_voice_retries`** as `neondb_owner`: additive (and it replaces
@@ -213,7 +217,8 @@ Peter's go, in this order:
     conditions and documentation (the plan shows both). Then `bun server/scripts/voice-runtime.ts` again: a deploy's flags can
     change the settings it checks.
 12. **The Gemini IAM condition** ([below](#narrowing-what-gemini-can-read)), if not
-    already applied.
+    already applied; then `bun server/scripts/voice-runtime.ts` prints no bucket
+    grant lines.
 13. **Checks**: [verify](#verify), including the voice checks; the Mac app build that
     asks for the voice resource, signing in as the fictional
     `voice-test@milton-test.invalid` and syncing one synthetic recording (a paid

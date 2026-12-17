@@ -324,8 +324,10 @@ Live since 2026-12-16 ([voice](../voice.md); what serves now is in
   (deletion's purge) hold `roles/run.invoker`.
 - **The settings the worker relies on** (each service's instances, timeout,
   concurrency, ingress and invokers; the queue's dispatch cap, retries and state; the
-  reap job's schedule, deadline, retries, state, method, target and OIDC audience; the
-  bucket's lifecycle rules, soft delete, versioning, public access prevention and uniform access)
+  reap job's schedule, deadline, retries, state, method, target, OIDC audience and that
+  it sends the worker secret header; the bucket's lifecycle rules, soft delete,
+  versioning, public access prevention, uniform access and every grant of a role that
+  reads or writes its objects, Gemini's with its condition)
   are recorded in `server/deploy/voice-runtime.json`, which a
   test holds to the code's constants and `server/scripts/voice-runtime.ts` compares with
   production ([releases](releases.md#before-a-release)). This page does not repeat its
@@ -359,7 +361,7 @@ Live since 2026-12-16 ([voice](../voice.md); what serves now is in
 
   A prefix alone cannot leave the kept transcripts out, as windows and transcripts
   share `stt-raw/<account>/<recording>/`; the `.flac` suffix does. Until the lead
-  applies it, the bucket-wide grant stands.
+  applies it, the bucket-wide grant stands, and the drift check reports it.
 
 - **Queue `milton-voice`** (Cloud Tasks, `us-east4`; dispatch cap, attempts and backoff
   in `voice-runtime.json`). Both voice service accounts may enqueue

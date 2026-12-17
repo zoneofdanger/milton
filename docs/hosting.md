@@ -248,12 +248,19 @@ All under `server/scripts/`.
   template set them (the lowest maximum, the highest minimum capped by it, as Cloud
   Run's min-instances page documents), the `milton-voice`
   queue's dispatch cap and retries, the `milton-voice-reap` job, whose target and
-  audience may be any URL the worker's `run.googleapis.com/urls` annotation lists, and
-  the bucket's lifecycle rules, which may condition only on age and prefix, soft delete
-  retention, object versioning (off: a deleted object would stay as a noncurrent
-  version), public access prevention and uniform access) with production
-  through `gcloud … describe --format=json`, read only, printing one line per setting
-  that differs (only the file's own settings, never the job's secret header); exit 1 on
+  audience may be any URL the worker's `run.googleapis.com/urls` annotation lists and
+  which must send a non-empty `X-Voice-Worker-Secret` header (name in any case; only
+  its presence is read), the bucket's lifecycle rules, which may condition only on age
+  and prefix, soft delete retention, object versioning (off: a deleted object would
+  stay as a noncurrent version), public access prevention and uniform access, and the
+  bucket's IAM policy (`gcloud storage buckets get-iam-policy`): every grant of a role
+  that reads or writes objects (the predefined object and legacy-writer roles, and
+  any custom role) must be one the file's `objectAccess` lists, member, role and
+  condition title and expression alike, and each listed must be held; the project's
+  convenience members (`projectOwner:` and the like) are not compared, as their
+  access comes from the project) with production through `gcloud … --format=json`,
+  read only, printing one line per setting that differs (never the job's secret
+  header); exit 1 on
   drift, 2 when gcloud cannot be read. `server/test/voice-runtime.test.ts` checks every
   relation the code relies on against that file (a stage try and what surrounds it
   inside the worker's request timeout, the lease above it, one request per instance,

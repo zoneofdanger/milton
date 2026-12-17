@@ -67,7 +67,9 @@ signed for distribution yet; the voice API it calls has been live since 2026-12-
   transcribing again, still over this period's hours, no longer retryable, audio no longer
   on Milton, or retried too many times. The summary's inline Markdown is
   rendered with every link removed, so model or transcript text never becomes a clickable
-  URL.
+  URL. The open recording follows the journal: when a sync brings a newer version of it
+  (its transcript or summary arrived, it was renamed) its detail loads again, and when it
+  is deleted (here, on the web or elsewhere) or the account changes, it closes.
 - Settings: sign in with Milton (in the browser), sign out; the
   transcripts folder and Sync Now; default audio retention (`keep`, `30d`,
   `delete_after_stt`); whether AIs may read transcripts (`mcp_transcripts_enabled`); the

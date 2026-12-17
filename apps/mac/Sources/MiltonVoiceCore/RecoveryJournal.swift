@@ -776,6 +776,15 @@ public final class RecoveryJournal: @unchecked Sendable {
                 r.durationMs.map { .int($0) } ?? .null, .int(r.deleted ? 1 : 0)])
     }
 
+    /// The active account's library row for `id`, deleted or not; nil if it has none.
+    public func libraryRow(_ id: String) throws -> LibraryRow? {
+        try query("SELECT recording_id, sync_seq, status, title, recorded_at, duration_ms, deleted FROM library_items WHERE account=? AND recording_id=?",
+                  [.text(try activeSyncScope().account), .text(id)]).first.map {
+            LibraryRow(id: $0[0].text!, syncSeq: $0[1].int!, status: $0[2].text, title: $0[3].text, recordedAt: $0[4].text,
+                       durationMs: $0[5].int, deleted: $0[6].int == 1)
+        }
+    }
+
     public func librarySyncSeq(_ id: String, account: String? = nil) throws -> Int64? {
         let a = try account ?? activeSyncScope().account
         return try query("SELECT sync_seq FROM library_items WHERE account=? AND recording_id=?", [.text(a), .text(id)]).first?.first?.int

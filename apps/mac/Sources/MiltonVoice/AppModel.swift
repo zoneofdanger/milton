@@ -550,6 +550,14 @@ final class AppModel {
         return (rows, total)
     }
 
+    /// The version of `id` the last sync applied (its library row's `sync_seq`), or nil once
+    /// it is deleted or not in the active account's library, so an open detail reloads when a
+    /// sync changes it and closes when it goes.
+    func libraryVersion(_ id: String) -> Int64? {
+        guard let row = try? journal?.libraryRow(id), !row.deleted else { return nil }
+        return row.syncSeq
+    }
+
     func detail(_ id: String) async -> RecordingDetail? {
         do { return try await api.recording(id) } catch {
             await failed(error)

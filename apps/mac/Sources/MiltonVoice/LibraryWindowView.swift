@@ -13,6 +13,9 @@ struct LibraryWindowView: View {
     @State private var limit = Self.pageSize
     @State private var rows: [RecoveryJournal.LibraryRow] = []
     @State private var total = 0
+    /// The selected recording's version (`AppModel.libraryVersion`): its detail reloads when
+    /// a sync changes it.
+    @State private var selectedVersion: Int64?
 
     /// Rows loaded at a time: a list this long draws at once, and Show more loads the next
     /// page, so a long history never hides recordings past a fixed cap.
@@ -35,6 +38,18 @@ struct LibraryWindowView: View {
 
     private func reload() {
         (rows, total) = model.libraryPage(titleContains: search, statuses: filter.statuses, limit: limit)
+        followSelection()
+    }
+
+    /// Keeps the open recording in step with the journal: a newer version reloads its detail,
+    /// and one deleted (here, on the web or by another sync) or gone with an account switch
+    /// is closed.
+    private func followSelection() {
+        guard let id = selection else { selectedVersion = nil; return }
+        if let v = model.libraryVersion(id) { selectedVersion = v } else {
+            selection = nil
+            selectedVersion = nil
+        }
     }
 
     var body: some View {
@@ -72,7 +87,7 @@ struct LibraryWindowView: View {
             .navigationSplitViewColumnWidth(min: 240, ideal: 280)
         } detail: {
             if let id = selection {
-                RecordingDetailView(model: model, id: id).id(id)
+                RecordingDetailView(model: model, id: id, version: selectedVersion).id(id)
             } else {
                 Text("Choose a recording").foregroundStyle(Theme.muted)
             }
@@ -81,6 +96,7 @@ struct LibraryWindowView: View {
         .frame(minWidth: 760, minHeight: 480)
         .task { model.refreshLocal() }
         .task(id: Query(search: search, filter: filter, limit: limit, revision: model.libraryRevision)) { reload() }
+        .onChange(of: selection) { followSelection() }
         .onChange(of: search) { limit = Self.pageSize }
         .onChange(of: filter) { limit = Self.pageSize }
     }
@@ -89,6 +105,8 @@ struct LibraryWindowView: View {
 struct RecordingDetailView: View {
     @Bindable var model: AppModel
     let id: String
+    /// The version the journal holds; a new one (a sync brought a change) reloads the detail.
+    let version: Int64?
     @State private var detail: RecordingDetail?
     @State private var names: [String: String] = [:]
     @State private var confirmDelete = false
@@ -127,7 +145,7 @@ struct RecordingDetailView: View {
         }
         .background(Theme.surface)
         .foregroundStyle(Theme.ink)
-        .task { await load() }
+        .task(id: version) { await load() }
         .confirmationDialog("Delete this recording everywhere?", isPresented: $confirmDelete) {
             Button("Delete", role: .destructive) { Task { await model.delete(id); detail = nil } }
         } message: {

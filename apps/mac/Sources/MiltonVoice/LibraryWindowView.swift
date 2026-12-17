@@ -198,7 +198,11 @@ struct RecordingDetailView: View {
                     header
                 }
                 .padding(.bottom, 4)
-                if let d = detail { transcript(d) }
+                if let d = detail {
+                    TranscriptRows(names: Dictionary(uniqueKeysWithValues: d.speakers.map { ($0.id, Self.label($0)) }),
+                                   segments: d.segments)
+                        .equatable()
+                }
             }
             .padding(24)
             .frame(maxWidth: .infinity, alignment: .leading)
@@ -377,12 +381,20 @@ struct RecordingDetailView: View {
             ActionNote(result: model.notes["\(key):\(s.id)"])
         }
     }
+}
 
-    /// The transcript's rows, one per turn: placed straight in the body's lazy stack, not in
-    /// a container of their own, so only those on screen are laid out.
-    @ViewBuilder private func transcript(_ d: RecordingDetail) -> some View {
-        let names = Dictionary(uniqueKeysWithValues: d.speakers.map { ($0.id, Self.label($0)) })
-        ForEach(d.segments, id: \.seq) { seg in
+/// The transcript's rows, one per turn. It takes only the speakers' names and the segments,
+/// compared before its body runs (`.equatable()`), so a change to the detail's header (a busy
+/// flag, a note, a re-read of the journal) neither rebuilds nor diffs its rows. Its body is
+/// the `ForEach` itself, so the rows stay the lazy stack's own children and only those on
+/// screen are laid out.
+private struct TranscriptRows: View, Equatable {
+    /// Each speaker's label, by speaker id (`RecordingDetailView.label`).
+    let names: [String: String]
+    let segments: [Segment]
+
+    var body: some View {
+        ForEach(segments, id: \.seq) { seg in
             (Text("[\(clock(Double(seg.startMs) / 1000))] ").font(Theme.mono(11)).foregroundColor(Theme.muted)
                 + Text("\(seg.speakerId.flatMap { names[$0] } ?? "Speaker"): ").bold()
                 + Text(seg.text))

@@ -1155,8 +1155,9 @@ test("pre-erase stops publishing, ends uploads, waits out writes in flight and e
     f.gcs.limits.deletePrefix = 0;
     f.gcs.put(`audio/${userId}/${late}/stuck.flac`, mic);
     expect(await purge("post-erase")).toEqual({ finished: false });
-    // The budget spent between passes: not finished, keeping what it did,
-    // and no ERROR line; a storage fault is a 5xx.
+    // The budget spent during a prefix's deletes: not finished before the
+    // next prefix (audio/ untouched), keeping what it did, and no ERROR
+    // line; a storage fault is a 5xx.
     f.gcs.limits.deletePrefix = 1;
     f.gcs.put(`audio/${userId}/${late}/part-again.flac`, mic);
     const logged = spyOn(console, "error").mockImplementation(() => {});
@@ -1170,7 +1171,8 @@ test("pre-erase stops publishing, ends uploads, waits out writes in flight and e
       });
       expect(await purge("post-erase")).toEqual({ finished: false });
       setSystemTime();
-      expect(f.gcs.under(`audio/${userId}/`)).toHaveLength(1);
+      expect(sweep).toHaveBeenCalledTimes(1);
+      expect(f.gcs.under(`audio/${userId}/`)).toHaveLength(2);
       expect(logged).not.toHaveBeenCalled();
       sweep.mockRejectedValueOnce(new GoogleError("storage_error", 403));
       expect((await request("post-erase")).status).toBeGreaterThanOrEqual(500);

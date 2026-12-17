@@ -18,7 +18,7 @@ import {
 } from "../../../apps/auth/src/config";
 import { advanceOperation, connections } from "../../src/auth-lifecycle";
 import type { VoicePurgeConfig } from "../../src/config";
-import { RUN_DEADLINE_MS } from "../finish";
+import { finishPurge, RUN_DEADLINE_MS } from "../finish";
 import { lookupIdentityAccount } from "../../src/store";
 import { createConnectionKey } from "../../src/store/connection-keys";
 import {
@@ -839,10 +839,10 @@ export const voiceStages: readonly IntegrationStage<ServerIntegrationContext>[] 
           // milton-finish's step for it.
           const finish = () =>
             advanceOperation(
-              { ...config, voicePurge },
+              config,
               started.operation,
               undefined,
-              Date.now() + RUN_DEADLINE_MS,
+              finishPurge(voicePurge, Date.now() + RUN_DEADLINE_MS),
             );
           // The purge is down: the deletion stops before erasing anything.
           state.down = true;

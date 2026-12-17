@@ -6,23 +6,24 @@ import SwiftUI
 /// and the floating recording pill.
 @main
 struct MiltonVoiceApp: App {
+    @NSApplicationDelegateAdaptor(AppDelegate.self) private var delegate
     @State private var model: AppModel
 
     init() {
         // One copy per user: a second would run crash recovery on the first's live recording.
-        var lock: InstanceLock?
-        if let dir = try? RecoveryJournal.defaultDirectory() {
-            do {
-                lock = try InstanceLock.acquire(directory: dir)
-                if lock == nil {
-                    NSRunningApplication.runningApplications(withBundleIdentifier: "com.meetmilton.voice")
-                        .first { $0 != NSRunningApplication.current }?.activate()
-                    exit(0)
-                }
-            } catch { lock = nil }
-        }
-        let m = AppModel(instanceLock: lock)
+        // A lock that could not be taken at all opens nothing (AppModel needs a held one).
+        let lock: Result<InstanceLock, Error>
+        do {
+            guard let held = try InstanceLock.acquire(directory: try RecoveryJournal.defaultDirectory()) else {
+                NSRunningApplication.runningApplications(withBundleIdentifier: "com.meetmilton.voice")
+                    .first { $0 != NSRunningApplication.current }?.activate()
+                exit(0)
+            }
+            lock = .success(held)
+        } catch { lock = .failure(error) }
+        let m = AppModel(instance: lock)
         m.pill = FloatingPillController(model: m)
+        AppDelegate.model = m
         _model = State(initialValue: m)
     }
 
@@ -44,5 +45,29 @@ struct MiltonVoiceApp: App {
         Settings {
             SettingsView(model: model)
         }
+    }
+}
+
+/// Quit, logout, restart and shutdown all ask here. While a recording is open or sealing,
+/// the app waits for its seal (`QuitSeal`, at most `QuitSeal.budget`) and then lets the
+/// system go, so a normal logout seals the recording instead of leaving it cut short.
+final class AppDelegate: NSObject, NSApplicationDelegate {
+    @MainActor static var model: AppModel?
+    @MainActor private var waiting = false
+
+    @MainActor
+    func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
+        // A second request while waiting (Quit clicked again, or a logout meanwhile) is
+        // answered by the reply already pending.
+        if waiting { return .terminateLater }
+        guard let model = Self.model else { return .terminateNow }
+        let reply = QuitSeal.shouldTerminate(sealing: model.hasCaptureToSeal, seal: { await model.sealBeforeQuit() }) { _ in
+            // Sealed, or the budget ran out: either way the app ends, and a recording still
+            // sealing is held by crash recovery at next launch.
+            sender.reply(toApplicationShouldTerminate: true)
+        }
+        if reply == .now { return .terminateNow }
+        waiting = true
+        return .terminateLater
     }
 }

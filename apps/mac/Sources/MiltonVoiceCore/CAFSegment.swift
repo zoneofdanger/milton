@@ -16,16 +16,21 @@ public final class CAFSegmentWriter {
     private var fd: Int32
     public private(set) var framesWritten: Int64 = 0
     public private(set) var sealed = false
-    /// Splits each append into write() calls of this many bytes (crash tests use an odd number
-    /// so a SIGKILL can leave a torn trailing frame). 0 means one write per append.
+    #if DEBUG
+    /// Crash tests only, never in a release build: splits each append into write() calls of
+    /// this many bytes (an odd number, so a SIGKILL can leave a torn trailing frame). 0 means
+    /// one write per append.
     public var writeGranularity = 0
     /// Crash tests only: a pause between granular writes so a SIGKILL can land mid-frame.
     public var interWriteDelayMicros: UInt32 = 0
+    #endif
     public private(set) var fullFsyncCount = 0
 
     public init(url: URL) throws {
         self.url = url
-        fd = open(url.path, O_CREAT | O_TRUNC | O_WRONLY | O_CLOEXEC, 0o600)
+        // A new file only: a segment's path is never in use, and a writer never truncates a
+        // file that may hold audio.
+        fd = open(url.path, O_CREAT | O_EXCL | O_WRONLY | O_CLOEXEC, 0o600)
         guard fd >= 0 else { throw VoiceError.io("open \(url.lastPathComponent): \(String(cString: strerror(errno)))") }
         try writeAll(Data(Self.header(dataChunkSize: -1)))
     }
@@ -50,6 +55,7 @@ public final class CAFSegmentWriter {
 
     private func writeAll(_ bytes: Data) throws {
         try bytes.withUnsafeBytes { raw in
+            #if DEBUG
             var off = 0
             let step = writeGranularity > 0 ? writeGranularity : raw.count
             while off < raw.count {
@@ -58,13 +64,42 @@ public final class CAFSegmentWriter {
                 off += n
                 if interWriteDelayMicros > 0 && off < raw.count { usleep(interWriteDelayMicros) }
             }
+            #else
+            try Durable.writeFully(fd, raw.baseAddress!, raw.count)
+            #endif
         }
     }
 
+    /// Appends whole frames. A write that fails partway (a full disk) may have put some of
+    /// them down: the count is then taken from the file itself (`measureAfterFailedWrite`),
+    /// so the seal patches, and the journal records, exactly the frames the file holds.
     public func append(_ samples: ArraySlice<Int16>) throws {
         precondition(!sealed, "append after seal")
-        try writeAll(PCM.littleEndianBytes(samples))
+        if lengthUnknown { throw VoiceError.io("\(url.lastPathComponent): an earlier write failed") }
+        do { try writeAll(PCM.littleEndianBytes(samples)) } catch {
+            measureAfterFailedWrite()
+            throw error
+        }
         framesWritten += Int64(samples.count)
+    }
+
+    /// Set when a failed write left a file whose length could not be measured: the seal then
+    /// refuses, so the segment stays `open` in the journal and crash recovery, which measures
+    /// the file, decides its frames.
+    public private(set) var lengthUnknown = false
+
+    /// After a failed write: the whole frames on disk become the count, a torn trailing
+    /// frame (half a sample, never audio) is cut off, and the next write goes after them.
+    private func measureAfterFailedWrite() {
+        var st = stat()
+        guard fstat(fd, &st) == 0 else { lengthUnknown = true; return }
+        let frames = max(0, (Int64(st.st_size) - Self.headerBytes) / Int64(Self.bytesPerFrame))
+        let end = Self.headerBytes + frames * Int64(Self.bytesPerFrame)
+        guard Int64(st.st_size) >= Self.headerBytes, ftruncate(fd, end) == 0, lseek(fd, end, SEEK_SET) == end else {
+            lengthUnknown = true
+            return
+        }
+        framesWritten = frames
     }
 
     public func append(_ samples: [Int16]) throws { try append(samples[...]) }
@@ -80,6 +115,7 @@ public final class CAFSegmentWriter {
     /// Patches the data chunk size, flushes to stable storage and closes. Idempotent.
     public func seal() throws {
         if sealed { return }
+        if lengthUnknown { throw VoiceError.io("\(url.lastPathComponent): a write failed and its length could not be measured") }
         try Self.patchDataSize(fd: fd, frames: framesWritten)
         try flushDurably()
         close(fd)
@@ -120,6 +156,21 @@ public enum Durable {
         }
     }
 
+    /// Renames `file` to `target`, which must not exist (`RENAME_EXCL`: it is never replaced),
+    /// and makes the change durable by syncing their folder. Both must be in the same folder.
+    public static func place(_ file: URL, at target: URL) throws {
+        guard renamex_np(file.path, target.path, UInt32(RENAME_EXCL)) == 0 else {
+            throw VoiceError.io("rename \(file.lastPathComponent): \(String(cString: strerror(errno)))")
+        }
+        let folder = target.deletingLastPathComponent()
+        let fd = open(folder.path, O_RDONLY | O_CLOEXEC)
+        guard fd >= 0 else { throw VoiceError.io("open \(folder.lastPathComponent): \(String(cString: strerror(errno)))") }
+        defer { close(fd) }
+        if fcntl(fd, F_FULLFSYNC) != 0 {
+            guard fsync(fd) == 0 else { throw VoiceError.io("fsync \(folder.lastPathComponent) failed") }
+        }
+    }
+
     /// F_FULLFSYNC (falling back to fsync) on a file that is already written and closed.
     public static func fullSync(_ url: URL) throws {
         let fd = open(url.path, O_RDWR | O_CLOEXEC)
@@ -134,20 +185,28 @@ public enum Durable {
 public enum CAFSegment {
     /// What a segment holds, read only: whole frames, a torn trailing frame's bytes, whether
     /// its header is this writer's and whether its size was ever patched.
+    /// A file that cannot be opened or read, or is not a regular file, throws with the
+    /// system's reason: that is damage to the caller, never a file holding nothing.
     public static func inspect(_ url: URL) throws -> CAFRecoveryResult {
         let fd = open(url.path, O_RDONLY | O_CLOEXEC)
-        guard fd >= 0 else { throw VoiceError.io("open \(url.lastPathComponent)") }
+        guard fd >= 0 else { throw io("open", url) }
         defer { close(fd) }
-        return try inspect(fd: fd)
+        return try inspect(fd: fd, url)
     }
 
-    private static func inspect(fd: Int32) throws -> CAFRecoveryResult {
+    private static func io(_ what: String, _ url: URL, _ code: Int32 = errno) -> VoiceError {
+        VoiceError.io("\(what) \(url.lastPathComponent): \(String(cString: strerror(code)))")
+    }
+
+    private static func inspect(fd: Int32, _ url: URL) throws -> CAFRecoveryResult {
         var st = stat()
-        guard fstat(fd, &st) == 0 else { throw VoiceError.io("fstat") }
-        guard lseek(fd, 0, SEEK_SET) == 0 else { throw VoiceError.io("lseek") }
+        guard fstat(fd, &st) == 0 else { throw io("fstat", url) }
+        guard st.st_mode & S_IFMT == S_IFREG else { throw VoiceError.io("\(url.lastPathComponent) is not a file") }
+        guard lseek(fd, 0, SEEK_SET) == 0 else { throw io("lseek", url) }
         let len = Int64(st.st_size)
         var head = [UInt8](repeating: 0, count: Int(CAFSegmentWriter.headerBytes))
         let r = read(fd, &head, head.count)
+        guard r >= 0 else { throw io("read", url) }
         let expected = CAFSegmentWriter.header(dataChunkSize: -1)
         // Everything but the data size field (bytes 56..<64) must match.
         let headerValid = r == head.count && head[0..<56] == expected[0..<56] && head[64..<68] == expected[64..<68]
@@ -166,42 +225,22 @@ public enum CAFSegment {
     /// the file: drops a partial trailing frame, patches the data size, F_FULLFSYNCs.
     public static func recover(_ url: URL) throws -> CAFRecoveryResult {
         let fd = open(url.path, O_RDWR | O_CLOEXEC)
-        guard fd >= 0 else { throw VoiceError.io("open \(url.lastPathComponent)") }
+        guard fd >= 0 else { throw io("open", url) }
         defer { close(fd) }
-        let r = try inspect(fd: fd)
+        let r = try inspect(fd: fd, url)
         guard r.headerValid else { return r }
         let frames = r.frames, torn = r.tornBytesDropped, unsealed = r.wasUnsealed
         if torn > 0 {
             guard ftruncate(fd, CAFSegmentWriter.headerBytes + frames * 2) == 0 else { throw VoiceError.io("ftruncate") }
         }
-        if unsealed || torn > 0 {
-            try CAFSegmentWriter.patchDataSize(fd: fd, frames: frames)
-            if fcntl(fd, F_FULLFSYNC) != 0 { fsync(fd) }
+        if unsealed || torn > 0 { try CAFSegmentWriter.patchDataSize(fd: fd, frames: frames) }
+        // The caller journals the segment as recovered next, so the file must be on the disk
+        // as it reads now: synced whether or not this call changed it, since a header that
+        // reads as sealed may be an earlier repair whose sync failed and is still only in the
+        // cache. One that cannot be synced throws, as `CAFSegmentWriter.flushDurably` does.
+        if fcntl(fd, F_FULLFSYNC) != 0 {
+            guard fsync(fd) == 0 else { throw io("fsync", url) }
         }
         return CAFRecoveryResult(frames: frames, tornBytesDropped: torn, wasUnsealed: unsealed, headerValid: true)
-    }
-
-    /// Streams the PCM frames of a segment in pieces of at most `chunkFrames`, stopping after
-    /// `maxFrames` when given (trim before encode).
-    public static func forEachChunk(_ url: URL, chunkFrames: Int = 65_536, maxFrames: Int64? = nil,
-                                    _ body: ([Int16]) throws -> Void) throws {
-        let fh = try FileHandle(forReadingFrom: url)
-        defer { try? fh.close() }
-        try fh.seek(toOffset: UInt64(CAFSegmentWriter.headerBytes))
-        var remaining = maxFrames ?? Int64.max
-        while remaining > 0 {
-            let want = Int(min(Int64(chunkFrames), remaining)) * 2
-            guard let d = try fh.read(upToCount: want), d.count >= 2 else { break }
-            let s = PCM.samples(fromLittleEndian: d)
-            remaining -= Int64(s.count)
-            try body(s)
-        }
-    }
-
-    /// Reads every PCM frame of a segment written by `CAFSegmentWriter`.
-    public static func readSamples(_ url: URL) throws -> [Int16] {
-        var all: [Int16] = []
-        try forEachChunk(url) { all += $0 }
-        return all
     }
 }

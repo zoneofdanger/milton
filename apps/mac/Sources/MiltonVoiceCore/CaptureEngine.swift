@@ -3,6 +3,7 @@ import AudioToolbox
 import CoreAudio
 import Darwin
 import Foundation
+import os
 
 // MARK: - Denied system-audio permission detector
 
@@ -112,8 +113,13 @@ public final class ProcessTapCapture: @unchecked Sendable {
     public private(set) var aggregateID = AudioObjectID(kAudioObjectUnknown)
     private var procID: AudioDeviceIOProcID?
     public private(set) var format: AVAudioFormat
+    /// The output device the aggregate is built on (its clock): the default system output
+    /// when the tap was made.
+    public let outputUID: String
     private let queue = DispatchQueue(label: "com.meetmilton.voice.tap-io", qos: .userInteractive)
-    public var onBuffer: (@Sendable (AVAudioPCMBuffer, UInt64) -> Void)?
+    /// Each IO cycle's samples, copied off the IO buffer, with its host time; nil when they
+    /// could not be copied (no memory for the copy): those samples are lost.
+    public var onBuffer: (@Sendable (AVAudioPCMBuffer?, UInt64) -> Void)?
 
     public enum Mode { case globalExcluding([AudioObjectID]), onlyProcesses([AudioObjectID]) }
 
@@ -130,6 +136,7 @@ public final class ProcessTapCapture: @unchecked Sendable {
         desc.muteBehavior = muteWhenTapped ? .mutedWhenTapped : .unmuted
         var tap = AudioObjectID(kAudioObjectUnknown)
         var aggID = AudioObjectID(kAudioObjectUnknown)
+        var boundUID = ""
         func cleanUp() {
             if aggID != kAudioObjectUnknown { AudioHardwareDestroyAggregateDevice(aggID) }
             if tap != kAudioObjectUnknown { AudioHardwareDestroyProcessTap(tap) }
@@ -138,6 +145,7 @@ public final class ProcessTapCapture: @unchecked Sendable {
             try CA.check(AudioHardwareCreateProcessTap(desc, &tap), "AudioHardwareCreateProcessTap")
             let outputID = try CA.defaultDevice(kAudioHardwarePropertyDefaultSystemOutputDevice)
             guard let outputUID = CA.string(outputID, kAudioDevicePropertyDeviceUID) else { throw VoiceError.audio("no output device UID") }
+            boundUID = outputUID
         let agg: [String: Any] = [
             kAudioAggregateDeviceNameKey: "Milton Voice \(name)",
             kAudioAggregateDeviceUIDKey: UUID().uuidString,
@@ -158,6 +166,7 @@ public final class ProcessTapCapture: @unchecked Sendable {
         }
         tapID = tap
         aggregateID = aggID
+        outputUID = boundUID
     }
 
     public func start() throws {
@@ -168,7 +177,7 @@ public final class ProcessTapCapture: @unchecked Sendable {
             guard let first = abl.first, first.mDataByteSize > 0 else { return }
             let frames = AVAudioFrameCount(first.mDataByteSize / fmt.streamDescription.pointee.mBytesPerFrame)
             // Copy out of the IO buffer; conversion and disk writes happen off the IO thread.
-            guard let copy = AVAudioPCMBuffer(pcmFormat: fmt, frameCapacity: frames) else { return }
+            guard let copy = AVAudioPCMBuffer(pcmFormat: fmt, frameCapacity: frames) else { return cb(nil, inInputTime.pointee.mHostTime) }
             copy.frameLength = frames
             let dst = UnsafeMutableAudioBufferListPointer(copy.mutableAudioBufferList)
             for (i, b) in abl.enumerated() where i < dst.count {
@@ -200,7 +209,8 @@ public final class RouteChangeMonitor: @unchecked Sendable {
 
     public init(engine: AVAudioEngine?, handler: @escaping Handler) {
         for (sel, kind) in [(kAudioHardwarePropertyDefaultInputDevice, "default_input_changed"),
-                            (kAudioHardwarePropertyDefaultOutputDevice, "default_output_changed")] {
+                            (kAudioHardwarePropertyDefaultOutputDevice, "default_output_changed"),
+                            (kAudioHardwarePropertyDefaultSystemOutputDevice, "default_system_output_changed")] {
             var addr = CA.address(sel)
             let block: AudioObjectPropertyListenerBlock = { _, _ in
                 let id = (try? CA.defaultDevice(sel)) ?? 0
@@ -279,13 +289,22 @@ public final class CaptureEngine: @unchecked Sendable {
         case silence(SilenceDetector.Event, secondsUntilStop: Double?)
         case permission(SystemAudioPermissionDetector.Verdict)
         case routeChange(String)
-        case error(String)
+        /// Capture could not go on (a write, the journal, a conversion or a device rebuild
+        /// failed): the inputs stop, what was written is kept and the recording is marked
+        /// `damaged`. Sent once.
+        case failed(String)
     }
 
     /// 30 s of samples: the most either silence FIFO holds while its partner stalls.
     public static let fifoCapSamples = 30 * 16_000
     /// After this much one-sided backlog the stalled track counts as silence.
     static let stallSamples = 2 * 16_000
+    /// Seconds of one track's audio that may wait on the capture queue. A healthy writer is
+    /// well under a second behind (the checkpoint's F_FULLFSYNC runs once a second); ten
+    /// seconds behind, storage is not keeping up with real time, so capture stops visibly
+    /// rather than holding ever more undurable audio in memory (about 3.8 MB a track at
+    /// 48 kHz stereo Float32 at this limit).
+    static let maxPendingSeconds = 10.0
 
     public let session: RecordingSession
     private let engine = AVAudioEngine()
@@ -313,6 +332,14 @@ public final class CaptureEngine: @unchecked Sendable {
     private var startedAt: Double?
     private var capSignalled = false
     private var checkpointTimer: DispatchSourceTimer?
+    /// Set when a write or conversion failed: nothing more is written, since a partial write
+    /// could shift every later sample.
+    private var writeFailed = false
+    // Shared by every queue.
+    /// Why capture failed, once it has.
+    private let failure = OSAllocatedUnfairLock<String?>(initialState: nil)
+    /// Seconds of each track's audio handed to `work` and not yet written.
+    private let pending = OSAllocatedUnfairLock<[String: Double]>(initialState: [:])
     private let onEvent: @Sendable (Event) -> Void
 
     public init(session: RecordingSession, onEvent: @escaping @Sendable (Event) -> Void) {
@@ -330,19 +357,20 @@ public final class CaptureEngine: @unchecked Sendable {
     }
 
     private func startLocked(runPermissionProbe: Bool) throws {
+        // A sleep seal (or a failure) that stopped this capture before its start reached the
+        // device queue: no device starts after it.
+        guard !stopped else { throw VoiceError.audio("capture was stopped before its devices started") }
         let captureSystem = session.captureMode == .dualTrack
-        let s = session
-        routeMonitor = RouteChangeMonitor(engine: engine) { [weak self] kind, detail, host in
-            try? s.addRouteChange(hostTime: host, kind: kind, detail: detail)
-            self?.onEvent(.routeChange(kind))
-            guard let self, kind == "engine_configuration_change" else { return }
-            self.lifecycle.async { self.rebuildMicLocked() }
+        routeMonitor = RouteChangeMonitor(engine: engine) { [weak self] kind, _, _ in
+            guard let self else { return }
+            self.onEvent(.routeChange(kind))
+            self.lifecycle.async { self.respondLocked(to: kind) }
         }
         let input = engine.inputNode
         try input.setVoiceProcessingEnabled(false) // voice processing explicitly off
         let fmt = input.outputFormat(forBus: 0)
         let conv = try TrackConverter(inputFormat: fmt)
-        work.sync { micConverter = conv }
+        work.sync { install(conv, on: "mic") }
         installMicTapLocked(format: fmt)
         let probing = captureSystem && runPermissionProbe
         // The mixer joins the graph before start; the probe's tone joins it only once the
@@ -357,29 +385,21 @@ public final class CaptureEngine: @unchecked Sendable {
             let me = CA.processObject(for: getpid())
             let tap = try ProcessTapCapture(mode: .globalExcluding(me.map { [$0] } ?? []), name: "system")
             let sc = try TrackConverter(inputFormat: tap.format)
-            work.sync { sysConverter = sc }
-            tap.onBuffer = { [weak self] buf, host in
-                guard let self else { return }
-                self.work.async { self.ingest(track: "system", buf, hostTime: host) }
-            }
+            work.sync { install(sc, on: "system") }
+            tap.onBuffer = { [weak self] buf, host in self?.enqueueSystem(buf, hostTime: host) }
             try tap.start()
             systemTap = tap
             if probing, let me {
                 do {
                     let probe = try ProcessTapCapture(mode: .onlyProcesses([me]), muteWhenTapped: true, name: "probe")
-                    probe.onBuffer = { [weak self] buf, _ in
-                        guard let self else { return }
-                        self.work.async {
-                            guard let ch = buf.floatChannelData else { return }
-                            self.permission.feedProbe(UnsafeBufferPointer(start: ch[0], count: Int(buf.frameLength)), sampleRate: buf.format.sampleRate)
-                        }
-                    }
+                    // The probe's samples are never recorded: one it could not copy is skipped.
+                    probe.onBuffer = { [weak self] buf, host in if let buf { self?.enqueue(track: Self.probeTrack, buf, hostTime: host) } }
                     try probe.start()
                     probeTap = probe
                     try attachToneLocked()
                     probeRunning = true
                     // Never longer than the detector's window and a margin.
-                    let window = permission.window
+                    let window = work.sync { permission.window }
                     lifecycle.asyncAfter(deadline: .now() + window + 2) { [weak self] in self?.stopProbeLocked() }
                 } catch {
                     stopProbeLocked()
@@ -402,9 +422,9 @@ public final class CaptureEngine: @unchecked Sendable {
     private func installMicTapLocked(format: AVAudioFormat) {
         engine.inputNode.installTap(onBus: 0, bufferSize: 4096, format: format) { [weak self] buf, when in
             // The engine reuses its buffer after this returns: copy the samples now.
-            guard let self, let copy = PCM.copy(buf) else { return }
-            let host = when.hostTime
-            self.work.async { self.ingest(track: "mic", copy, hostTime: host) }
+            guard let self else { return }
+            guard let copy = PCM.copy(buf) else { return self.failCapture("mic: no memory to copy a buffer") }
+            self.enqueue(track: "mic", copy, hostTime: when.hostTime)
         }
         micTapInstalled = true
     }
@@ -441,55 +461,127 @@ public final class CaptureEngine: @unchecked Sendable {
         probeTap = nil
     }
 
-    /// `AVAudioEngineConfigurationChange` (a new input device or format): the route change is
-    /// already journaled; the old tap and converter go (its tail written), a converter for the
-    /// new hardware format and a new tap come in, the next mic buffer anchors the new clock,
-    /// and the engine starts again.
-    private func rebuildMicLocked() {
-        guard !stopped, !session.sealed else { return }
+    /// What a route change asks of capture.
+    enum RouteResponse: Equatable { case none, rebuildMic, rebuildSystem }
+
+    /// An engine configuration change rebuilds the mic. A default-output change rebuilds the
+    /// system tap when it records system audio and the output its aggregate device is built
+    /// on is no longer the default system output (headphones plugged in or removed), since
+    /// the aggregate stays bound to the device it was made with.
+    static func response(to kind: String, capturesSystem: Bool, tapOutputUID: String?, currentOutputUID: String?) -> RouteResponse {
+        switch kind {
+        case "engine_configuration_change": return .rebuildMic
+        case "default_output_changed", "default_system_output_changed":
+            guard capturesSystem, let tapOutputUID, currentOutputUID != tapOutputUID else { return .none }
+            return .rebuildSystem
+        default: return .none
+        }
+    }
+
+    private func respondLocked(to kind: String) {
+        let current = (try? CA.defaultDevice(kAudioHardwarePropertyDefaultSystemOutputDevice))
+            .flatMap { CA.string($0, kAudioDevicePropertyDeviceUID) }
+        switch Self.response(to: kind, capturesSystem: systemTap != nil, tapOutputUID: systemTap?.outputUID, currentOutputUID: current) {
+        case .none: break
+        case .rebuildMic: rebuildMicLocked(kind: kind)
+        case .rebuildSystem: rebuildSystemLocked(kind: kind)
+        }
+    }
+
+    /// The default output changed under the system tap: the old tap and its aggregate go
+    /// (AudioDeviceStop returns once its IOProc has finished), the old converter's tail is
+    /// written, the new clock's start journaled there, and a tap on the new output with a
+    /// converter for its format comes in, its first buffer anchoring the new clock. If that
+    /// fails, capture fails visibly.
+    private func rebuildSystemLocked(kind: String) {
+        guard !stopped, !session.sealed, failure.withLock({ $0 }) == nil, let old = systemTap else { return }
+        old.stop()
+        systemTap = nil
+        do {
+            let me = CA.processObject(for: getpid())
+            let tap = try ProcessTapCapture(mode: .globalExcluding(me.map { [$0] } ?? []), name: "system")
+            let sc = try TrackConverter(inputFormat: tap.format)
+            work.sync { switchConverter("system", to: sc, kind: kind) }
+            tap.onBuffer = { [weak self] buf, host in self?.enqueueSystem(buf, hostTime: host) }
+            try tap.start()
+            systemTap = tap
+        } catch {
+            failCapture("system audio: rebuilding after an output change failed: \(error)")
+        }
+    }
+
+    /// `AVAudioEngineConfigurationChange` (a new input device or format): the old tap and
+    /// converter go (its tail written, the new clock's start journaled there), a converter
+    /// for the new hardware format and a new tap come in, the next mic buffer anchors the new
+    /// clock, and the engine starts again.
+    private func rebuildMicLocked(kind: String) {
+        guard !stopped, !session.sealed, failure.withLock({ $0 }) == nil else { return }
         if micTapInstalled { engine.inputNode.removeTap(onBus: 0); micTapInstalled = false }
         engine.stop()
         engineRunning = false
         let fmt = engine.inputNode.outputFormat(forBus: 0)
-        guard fmt.sampleRate > 0, fmt.channelCount > 0 else { onEvent(.error("mic: no input device after the change")); return }
+        guard fmt.sampleRate > 0, fmt.channelCount > 0 else { failCapture("mic: no input device after the change"); return }
         do {
             let conv = try TrackConverter(inputFormat: fmt)
-            work.sync {
-                drainConverter("mic")
-                micConverter = conv
-                micAnchors.anchorNext()
-            }
+            work.sync { switchConverter("mic", to: conv, kind: kind) }
             installMicTapLocked(format: fmt)
             engine.prepare()
             try engine.start()
             engineRunning = true
         } catch {
-            onEvent(.error("mic: restart after a device change failed: \(error)"))
+            failCapture("mic: restart after a device change failed: \(error)")
         }
     }
 
     // MARK: Samples (work queue)
 
+    /// A system tap buffer, or capture fails when its samples could not be copied.
+    private func enqueueSystem(_ buf: AVAudioPCMBuffer?, hostTime: UInt64) {
+        guard let buf else { return failCapture("system: no memory to copy a buffer") }
+        enqueue(track: "system", buf, hostTime: hostTime)
+    }
+
+    /// Hands a copied buffer to `work` unless that track already has `maxPendingSeconds`
+    /// waiting there; then capture fails visibly instead of queueing without limit.
+    private func enqueue(track: String, _ buf: AVAudioPCMBuffer, hostTime: UInt64) {
+        guard failure.withLock({ $0 }) == nil, !session.isInterrupted else { return }
+        let seconds = buf.format.sampleRate > 0 ? Double(buf.frameLength) / buf.format.sampleRate : 0
+        let admitted = pending.withLock { p -> Bool in
+            let waiting = p[track, default: 0]
+            guard waiting + seconds <= Self.maxPendingSeconds else { return false }
+            p[track] = waiting + seconds
+            return true
+        }
+        guard admitted else {
+            return failCapture("\(track): storage fell \(Int(Self.maxPendingSeconds)) s behind the recording")
+        }
+        work.async { [self] in
+            ingest(track: track, buf, hostTime: hostTime)
+            pending.withLock { $0[track, default: 0] -= seconds }
+        }
+    }
+
     private func ingest(track: String, _ buf: AVAudioPCMBuffer, hostTime: UInt64) {
-        guard !session.sealed else { return }
+        guard !session.sealed, !session.isInterrupted, !writeFailed else { return }
+        if track == Self.probeTrack || track == "system" { feedPermission(probe: track == Self.probeTrack, buf) }
+        guard track != Self.probeTrack else { return }
         do {
-            if track == "system", let ch = buf.floatChannelData {
-                let before = permission.verdict
-                permission.feedMain(UnsafeBufferPointer(start: ch[0], count: Int(buf.frameLength)), sampleRate: buf.format.sampleRate)
-                if permission.verdict != before {
-                    onEvent(.permission(permission.verdict))
-                    lifecycle.async { [weak self] in self?.stopProbeLocked() }
-                }
-            }
-            guard let conv = track == "mic" ? micConverter : sysConverter else { return }
+            guard let conv = track == "mic" ? micConverter : sysConverter else { throw VoiceError.audio("no converter") }
+            // Where this buffer's first frame lands on the track (`nextInputSample`), not how
+            // much the converter has emitted, which lags by what it holds back; a buffer that
+            // emits nothing still anchors its own time.
+            let at = conv.nextInputSample
             let out = try conv.convert(buf)
+            if track == "mic" {
+                if let a = micAnchors.onBuffer(at: at, hostTime: hostTime) { session.addAnchor(track: "mic", sampleIndex: a.sampleIndex, hostTime: hostTime) }
+            } else if let a = systemAnchors.onBuffer(at: at, hostTime: hostTime) {
+                session.addAnchor(track: "system", sampleIndex: a.sampleIndex, hostTime: hostTime)
+            }
             guard !out.isEmpty else { return }
             if track == "mic" {
-                if let a = micAnchors.onBuffer(hostTime: hostTime, count: out.count) { try session.addAnchor(track: "mic", sampleIndex: a.sampleIndex, hostTime: hostTime) }
                 pendingMic.append(out, cap: Self.fifoCapSamples)
                 levels.micDB = PCM.dbfs(rms: PCM.rms(out))
             } else {
-                if let a = systemAnchors.onBuffer(hostTime: hostTime, count: out.count) { try session.addAnchor(track: "system", sampleIndex: a.sampleIndex, hostTime: hostTime) }
                 pendingSys.append(out, cap: Self.fifoCapSamples)
                 levels.systemDB = PCM.dbfs(rms: PCM.rms(out))
             }
@@ -498,8 +590,46 @@ public final class CaptureEngine: @unchecked Sendable {
             if now - lastLevelsAt > 0.05 { lastLevelsAt = now; onEvent(.levels(levels)) }
             runSilenceDetector()
         } catch {
-            onEvent(.error("\(track): \(error)"))
+            writeFailed = true
+            failCapture("\(track): \(error)")
         }
+    }
+
+    /// The permission probe's buffers share the capture queue (and its bound) with the tracks
+    /// but are never written: they only feed the detector.
+    static let probeTrack = "probe"
+
+    /// Feeds one system-track or probe buffer to the permission detector (work queue). Either
+    /// feed can decide the verdict (the probe's can, when the system track reached its window
+    /// first), so a change after either is published here, once, and a decided verdict ends
+    /// the probe.
+    private func feedPermission(probe: Bool, _ buf: AVAudioPCMBuffer) {
+        guard let ch = buf.floatChannelData else { return }
+        let before = permission.verdict
+        let samples = UnsafeBufferPointer(start: ch[0], count: Int(buf.frameLength))
+        if probe {
+            permission.feedProbe(samples, sampleRate: buf.format.sampleRate)
+        } else {
+            permission.feedMain(samples, sampleRate: buf.format.sampleRate)
+        }
+        guard permission.verdict != before else { return }
+        onEvent(.permission(permission.verdict))
+        lifecycle.async { [weak self] in self?.stopProbeLocked() }
+    }
+
+    /// Stops capture for good after a failure, from any queue: the event goes out once, the
+    /// inputs stop, and on `work`, after what it already holds, the recording ends `damaged`.
+    /// The app calls it for a start that failed (`waitUntilEnded` then waits for that end).
+    public func failCapture(_ reason: String) {
+        let first = failure.withLock { f -> Bool in
+            guard f == nil else { return false }
+            f = reason
+            return true
+        }
+        guard first else { return }
+        onEvent(.failed(reason))
+        lifecycle.async { [self] in teardownLocked() }
+        work.async { [self] in _ = try? endLocked(reason: .captureFailed, trimAt: nil) }
     }
 
     /// Feeds the shared detector aligned frames; a track not captured, or stalled while the
@@ -525,7 +655,11 @@ public final class CaptureEngine: @unchecked Sendable {
     /// Once a second: the durability point, and the 4-hour cap by the clock and by samples,
     /// which hold even when a stalled track keeps the detector from advancing.
     private func tick() {
-        do { try session.checkpoint() } catch { onEvent(.error("checkpoint: \(error)")) }
+        guard !writeFailed, failure.withLock({ $0 }) == nil, !session.isInterrupted else { return }
+        do { try session.checkpoint() } catch {
+            writeFailed = true
+            return failCapture("checkpoint: \(error)")
+        }
         guard !capSignalled, let t0 = startedAt else { return }
         let cap = silence.config.maxDuration
         let frames = session.tracks.map { session.frames($0) }.max() ?? 0
@@ -535,13 +669,57 @@ public final class CaptureEngine: @unchecked Sendable {
         }
     }
 
-    /// The converter's held-back tail, written to its track.
+    /// The converter's held-back tail, written to its track (work queue).
     private func drainConverter(_ track: String) {
-        guard let c = track == "mic" ? micConverter : sysConverter else { return }
+        guard !writeFailed, let c = track == "mic" ? micConverter : sysConverter else { return }
         do {
             let tail = try c.flush()
-            if !tail.isEmpty { try session.append(track: track, samples: PCM.toInt16(tail)) }
-        } catch { onEvent(.error("\(track) flush: \(error)")) }
+            guard !tail.isEmpty else { return }
+            try session.append(track: track, samples: PCM.toInt16(tail))
+            // The silence detector's clock counts the same samples the recording does.
+            if track == "mic" { pendingMic.append(tail, cap: Self.fifoCapSamples) } else { pendingSys.append(tail, cap: Self.fifoCapSamples) }
+        } catch {
+            writeFailed = true
+            failCapture("\(track) flush: \(error)")
+        }
+    }
+
+    /// A device restart on `track` (work queue, after every buffer of the old device): the
+    /// old converter's tail is written, the new clock's start journaled exactly where its
+    /// first sample will land, and the new converter takes over, its first buffer anchoring.
+    private func switchConverter(_ track: String, to conv: TrackConverter, kind: String) {
+        drainConverter(track)
+        if !writeFailed {
+            do { try session.addDiscontinuity(track: track, kind: kind, detail: "\(conv.inputFormat)", hostTime: HostClock.now) } catch {
+                writeFailed = true
+                failCapture("\(track): journaling a device change: \(error)")
+            }
+        }
+        install(conv, on: track)
+        if track == "mic" { micAnchors.anchorNext() } else { systemAnchors.anchorNext() }
+    }
+
+    /// Makes `conv` the track's converter (work queue), its output starting at the track's
+    /// sample count now: after the previous converter's tail, if there was one.
+    private func install(_ conv: TrackConverter, on track: String) {
+        conv.firstOutputSample = session.frames(track)
+        if track == "mic" { micConverter = conv } else { sysConverter = conv }
+    }
+
+    /// Ends the recording (work queue): the converters' tails written, then sealed; or, once
+    /// capture has failed, sealed as far as the disk allows and marked `damaged`, so nothing
+    /// presents it as whole. Idempotent.
+    private func endLocked(reason: SealedReason, trimAt: Double?) throws -> RecordingSession.SealReport {
+        drainConverter("mic")
+        drainConverter("system")
+        return try sealLocked(reason: reason, trimAt: trimAt)
+    }
+
+    /// Seals, or after a failure ends the recording damaged. Safe off the work queue (the
+    /// session locks itself).
+    private func sealLocked(reason: SealedReason, trimAt: Double?) throws -> RecordingSession.SealReport {
+        if let why = failure.withLock({ $0 }) { return try session.fail(reason: .captureFailed, error: why) }
+        return try session.sealAll(reason: reason, trimAt: trimAt)
     }
 
     /// "Keep recording" on the 14-minute warning.
@@ -569,53 +747,126 @@ public final class CaptureEngine: @unchecked Sendable {
     /// Stops capture, drains the converters so each track's last samples reach disk, and
     /// seals. `trimAt` (seconds) comes from an auto-stop or the cap; nil keeps everything up
     /// to the 4-hour limit.
-    public func stop(reason: String, trimAt: Double? = nil) throws -> RecordingSession.SealReport {
+    public func stop(reason: SealedReason, trimAt: Double? = nil) throws -> RecordingSession.SealReport {
         lifecycle.sync { teardownLocked() }
-        return try work.sync {
-            drainConverter("mic")
-            drainConverter("system")
-            return try session.sealAll(reason: reason, trimAt: trimAt)
-        }
+        return try work.sync { try endLocked(reason: reason, trimAt: trimAt) }
     }
 
-    /// The `willSleep` path, local only (no network call): stop the inputs first, give the
-    /// capture queue a bounded moment to drain what it already holds, then flush the
-    /// converters and seal with F_FULLFSYNC on that queue. If it is still busy after
-    /// `drainBudget`, seal from here; anything it writes later is dropped.
-    public func sealForSleep(stopBudget: Double = 0.2, drainBudget: Double = 0.025) throws -> RecordingSession.SealReport {
+    /// The `willSleep` path, local only (no network call): stop the inputs, then, on the
+    /// capture queue behind what it already holds, flush the converters' tails and seal with
+    /// F_FULLFSYNC. Sealed as whole only when all of that finished within its budget.
+    /// Otherwise the recording is interrupted (`RecordingSession.interrupt`, which takes no
+    /// lock a stalled write may hold and does no disk work) and this returns at once: the
+    /// write in progress finishes, nothing more is written, and the end already queued seals
+    /// what is on disk and marks the recording damaged (`sleep_interrupted`). If even that
+    /// never runs (the process dies first), the recording is still `recording` at the next
+    /// launch, and crash recovery holds it damaged too, never as whole.
+    ///
+    /// The budgets: this runs inside `NSWorkspace.willSleepNotification` on the main thread.
+    /// macOS documents no deadline for that notification; the one it documents for sleep is
+    /// IOKit's: a client that does not acknowledge `kIOMessageSystemWillSleep` delays sleep by
+    /// at most 30 s, and then the Mac sleeps anyway (Apple QA1340). So 0.2 s to stop the
+    /// inputs (removing a tap and stopping a device return within milliseconds) and 2 s to
+    /// drain and seal stay far inside that. The queue normally finishes in milliseconds; 2 s
+    /// covers a checkpoint's and the seal's F_FULLFSYNCs on a slow or busy disk, and a queue
+    /// busy longer than that is stuck, not draining. Every wait here is bounded: this method
+    /// returns within about `stopBudget + budget` whatever the disk does.
+    ///
+    /// Inputs that do not stop in time (the device queue is busy: a start still bringing the
+    /// devices up, or a rebuild) cut the recording short, but not what was already captured:
+    /// the capture queue still gets its budget to write everything it holds and the
+    /// converters' tails, then marks the recording interrupted and ends it damaged; a buffer
+    /// arriving after that is dropped. Only if that too runs out of time is it interrupted at
+    /// once as above.
+    public func sealForSleep(stopBudget: Double = 0.2, budget: Double = 2) throws -> RecordingSession.SealReport {
+        let t0 = monotonicSeconds()
         let inputsStopped = DispatchSemaphore(value: 0)
         lifecycle.async { [self] in teardownLocked(); inputsStopped.signal() }
-        _ = inputsStopped.wait(timeout: .now() + stopBudget)
-        let drained = DispatchSemaphore(value: 0)
-        work.async { drained.signal() }
-        guard drained.wait(timeout: .now() + drainBudget) == .success else {
-            return try session.sealAll(reason: "will_sleep")
+        let cutShort: String? = inputsStopped.wait(timeout: .now() + stopBudget) == .success
+            ? nil : "the Mac went to sleep before capture had stopped"
+        final class Outcome: @unchecked Sendable { var result: Result<RecordingSession.SealReport, Error>? }
+        let outcome = Outcome()
+        let ended = DispatchSemaphore(value: 0)
+        work.async { [self] in
+            outcome.result = Result {
+                if let cutShort { // everything captured so far written first, then cut short
+                    drainConverter("mic")
+                    drainConverter("system")
+                    session.interrupt(reason: .sleepInterrupted, error: cutShort)
+                }
+                return try endLocked(reason: .willSleep, trimAt: nil)
+            }
+            ended.signal()
         }
-        return try work.sync {
-            drainConverter("mic")
-            drainConverter("system")
-            return try session.sealAll(reason: "will_sleep")
+        // The semaphore orders the write of `outcome` before this read.
+        guard ended.wait(timeout: .now() + budget) == .success, let result = outcome.result else {
+            return interruptForSleep(cutShort ?? "the Mac went to sleep before the last audio was written", since: t0)
         }
+        var report = try result.get()
+        report.interrupted = cutShort
+        return report
     }
+
+    /// Cuts the recording short without waiting on the capture queue or the session's lock,
+    /// and queues its end there (a second end behind one already queued changes nothing).
+    private func interruptForSleep(_ why: String, since t0: Double) -> RecordingSession.SealReport {
+        session.interrupt(reason: .sleepInterrupted, error: why)
+        work.async { [self] in _ = try? endLocked(reason: .willSleep, trimAt: nil) }
+        return RecordingSession.SealReport(seconds: monotonicSeconds() - t0, segmentsSealed: 0, fullFsyncs: 0,
+                                           framesPerTrack: [:], interrupted: why)
+    }
+
+    /// Blocks until the capture queue has run everything given to it, the end an interrupted
+    /// sleep seal queued included. Never call it on a thread with a deadline.
+    public func waitUntilEnded() { work.sync {} }
 
     // MARK: Tests
 
-    /// Converters for the given formats, without touching a device.
-    func prepareForTesting(micFormat: AVAudioFormat, systemFormat: AVAudioFormat?) throws {
+    // Reached only through `@testable import` by the tests, which build in debug: never in a
+    // release build.
+    #if DEBUG
+    /// Converters for the given formats, without touching a device. `probe`: the permission
+    /// probe counts as running, so its buffers (`deliverForTesting(track: "probe", …)`) decide.
+    func prepareForTesting(micFormat: AVAudioFormat, systemFormat: AVAudioFormat?, probe: Bool = false) throws {
         let mic = try TrackConverter(inputFormat: micFormat)
         let sys = try systemFormat.map { try TrackConverter(inputFormat: $0) }
         work.sync {
-            micConverter = mic
-            sysConverter = sys
-            permission.probeAvailable = false
+            install(mic, on: "mic")
+            if let sys { install(sys, on: "system") }
+            permission.probeAvailable = probe
         }
     }
 
     /// Hands a buffer to the capture queue exactly as a device callback does.
     func deliverForTesting(track: String, _ buf: AVAudioPCMBuffer, hostTime: UInt64) {
         guard let copy = PCM.copy(buf) else { return }
-        work.async { self.ingest(track: track, copy, hostTime: hostTime) }
+        enqueue(track: track, copy, hostTime: hostTime)
     }
+
+    /// A device restart on `track` with a new converter, as a route change runs it once the
+    /// old device has stopped.
+    func restartForTesting(track: String, format: AVAudioFormat) throws {
+        let conv = try TrackConverter(inputFormat: format)
+        work.sync { switchConverter(track, to: conv, kind: "test") }
+    }
+
+    /// Waits until the capture queue has handled everything given to it so far.
+    func drainForTesting() { work.sync {} }
+
+    /// Holds the capture queue, as storage that stops keeping up does; call the result to let
+    /// it go on.
+    func stallWorkForTesting() -> () -> Void {
+        work.suspend()
+        return { self.work.resume() }
+    }
+
+    /// Holds the device queue, as a start still bringing the devices up does; call the result
+    /// to let it go on.
+    func stallLifecycleForTesting() -> () -> Void {
+        lifecycle.suspend()
+        return { self.lifecycle.resume() }
+    }
+    #endif
 }
 
 /// Microphone and system-audio permission state, read without prompting.

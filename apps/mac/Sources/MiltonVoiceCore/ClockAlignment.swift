@@ -1,5 +1,6 @@
 import Darwin
 import Foundation
+import os
 
 /// The host clock (`mach_absolute_time`), which every capture buffer's `mHostTime` is on.
 public enum HostClock {
@@ -113,92 +114,26 @@ extension AnchorTimeline {
     }
 }
 
-/// Emits an anchor every `interval` seconds of output samples, stamped with the input
-/// buffer's `mHostTime`.
+/// Emits an anchor every `interval` seconds of a track's samples, stamped with the input
+/// buffer's `mHostTime`. It keeps no count of its own: the caller passes the track sample
+/// where the buffer's first input frame lands (`TrackConverter.nextInputSample`, counted from
+/// where that converter took the track over, so a previous converter's tail moves it exactly
+/// as it moves the recording).
 public struct ClockAnchorTracker: Sendable {
     public var interval: Double
-    public private(set) var samples: Int64 = 0
     private var nextAnchorAt: Int64 = 0
-    public private(set) var anchors: [ClockAnchor] = []
     public init(interval: Double = 10) { self.interval = interval }
 
-    /// Call before appending a converted buffer of `count` 16 kHz samples whose first input
-    /// frame was captured at `hostTime`. Returns an anchor when one is due.
-    public mutating func onBuffer(hostTime: UInt64, count: Int) -> ClockAnchor? {
-        defer { samples += Int64(count) }
-        guard samples >= nextAnchorAt else { return nil }
-        nextAnchorAt = samples + Int64(interval * PCM.sampleRate)
-        let a = ClockAnchor(sampleIndex: samples, hostSeconds: HostClock.seconds(hostTime))
-        anchors.append(a)
-        return a
+    /// Call for each input buffer whose first frame lands on the track's sample `sampleIndex`
+    /// and was captured at `hostTime`. Returns an anchor when one is due.
+    public mutating func onBuffer(at sampleIndex: Int64, hostTime: UInt64) -> ClockAnchor? {
+        guard sampleIndex >= nextAnchorAt else { return nil }
+        nextAnchorAt = sampleIndex + Int64(interval * PCM.sampleRate)
+        return ClockAnchor(sampleIndex: sampleIndex, hostSeconds: HostClock.seconds(hostTime))
     }
 
     /// Anchors the next buffer whatever the interval: a new device means a new clock.
-    public mutating func anchorNext() { nextAnchorAt = samples }
-
-    /// Measured clock rate against the host clock, in ppm (positive: the device runs fast).
-    public var measuredPPM: Double? {
-        guard let f = anchors.first, let l = anchors.last, l.sampleIndex > f.sampleIndex else { return nil }
-        let deviceSec = Double(l.sampleIndex - f.sampleIndex) / PCM.sampleRate
-        return (deviceSec / (l.hostSeconds - f.hostSeconds) - 1) * 1e6
-    }
-}
-
-/// The voice API's `time_anchors`: `{track_ms, wall_time}`, at most 2,000 (api.ts), inside a
-/// request body the server caps at 65,536 bytes.
-public struct TimeAnchor: Codable, Sendable, Equatable {
-    public var trackMs: Int
-    public var wallTime: String
-    public init(trackMs: Int, wallTime: String) { self.trackMs = trackMs; self.wallTime = wallTime }
-
-    public static let maxCount = 2_000
-
-    /// Maps mic-track anchors, sorted by sample, to wall-clock time through the recording's
-    /// start pair (host time and wall time read together). Not thinned:
-    /// `CreateRecordingRequest.fitted` thins them to fit the body.
-    public static func from(anchors: [ClockAnchor], startHostSeconds: Double, startWall: Date) -> [TimeAnchor] {
-        anchors.sorted { $0.sampleIndex < $1.sampleIndex }.map { a in
-            let wall = startWall.addingTimeInterval(a.hostSeconds - startHostSeconds)
-            let ms = Int((Double(a.sampleIndex) / PCM.sampleRate * 1000).rounded())
-            return TimeAnchor(trackMs: min(max(ms, 0), Int(RecordingLimits.maxRecordingSeconds * 1000)),
-                              wallTime: ISO8601.string(wall))
-        }
-    }
-
-    /// Indexes (in sample order) thinning must keep: the first, the last, and the anchors on
-    /// either side of each route change, where the clock is discontinuous.
-    public static func mustKeep(_ anchors: [ClockAnchor], discontinuities: [Int64]) -> Set<Int> {
-        let sorted = anchors.sorted { $0.sampleIndex < $1.sampleIndex }
-        guard !sorted.isEmpty else { return [] }
-        var keep: Set<Int> = [0, sorted.count - 1]
-        for cut in discontinuities {
-            guard let after = sorted.firstIndex(where: { $0.sampleIndex >= cut }) else { continue }
-            keep.insert(after)
-            if after > 0 { keep.insert(after - 1) }
-        }
-        return keep
-    }
-}
-
-extension CreateRecordingRequest {
-    /// Well under the server's 65,536-byte request body limit.
-    public static let maxBodyBytes = 56 * 1024
-
-    /// This request with `timeAnchors` thinned evenly (keeping the `keep` indexes) until there
-    /// are at most 2,000 and the whole JSON body, as sent, is at most `maxBytes`.
-    public func fitted(timeAnchors anchors: [TimeAnchor], keep: Set<Int>, maxBytes: Int = maxBodyBytes) throws -> CreateRecordingRequest {
-        var out = self
-        guard !anchors.isEmpty else { out.timeAnchors = nil; return out }
-        var stride = max(1, Int((Double(anchors.count) / Double(TimeAnchor.maxCount)).rounded(.up)))
-        while true {
-            let picked = anchors.indices.filter { $0 % stride == 0 || keep.contains($0) || $0 == anchors.count - 1 }
-            out.timeAnchors = picked.map { anchors[$0] }
-            let bytes = try VoiceAPIClient.encoder.encode(out).count
-            let fits = picked.count <= TimeAnchor.maxCount && bytes <= maxBytes
-            if fits || picked.count <= max(keep.count, 2) { return out }
-            stride += max(1, stride / 4)
-        }
-    }
+    public mutating func anchorNext() { nextAnchorAt = 0 }
 }
 
 /// Server limits the app must stay inside (packages/voice types.ts).
@@ -211,17 +146,24 @@ public enum RecordingLimits {
     public static let minTrackBytes: Int64 = 44
 }
 
+/// ISO 8601 times as the voice API writes them, with or without fractional seconds. The two
+/// formatters are made once and shared: making one per call was most of the cost of drawing
+/// the library list, which reads a date per row on every render. A formatter is not
+/// `Sendable`, so each is used only under its lock.
 public enum ISO8601 {
-    public static func string(_ d: Date) -> String {
+    private static let fractional = OSAllocatedUnfairLock(uncheckedState: formatter([.withInternetDateTime, .withFractionalSeconds]))
+    private static let whole = OSAllocatedUnfairLock(uncheckedState: formatter([.withInternetDateTime]))
+
+    private static func formatter(_ options: ISO8601DateFormatter.Options) -> ISO8601DateFormatter {
         let f = ISO8601DateFormatter()
-        f.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
-        return f.string(from: d)
+        f.formatOptions = options
+        return f
+    }
+
+    public static func string(_ d: Date) -> String {
+        fractional.withLockUnchecked { $0.string(from: d) }
     }
     public static func date(_ s: String) -> Date? {
-        let f = ISO8601DateFormatter()
-        f.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
-        if let d = f.date(from: s) { return d }
-        f.formatOptions = [.withInternetDateTime]
-        return f.date(from: s)
+        fractional.withLockUnchecked { $0.date(from: s) } ?? whole.withLockUnchecked { $0.date(from: s) }
     }
 }

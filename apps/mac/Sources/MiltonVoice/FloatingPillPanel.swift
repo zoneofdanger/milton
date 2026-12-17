@@ -51,9 +51,22 @@ final class FloatingPillController {
 }
 
 /// Stamp-red pulsing light, elapsed time, the two level meters, the capture mode, Stop, and
-/// during the silence warning a countdown bar with "Keep recording".
+/// during the silence warning a countdown bar with "Keep recording". Drawn only while a
+/// recording runs (the panel is shown exactly then): a hidden pill keeps no timeline or
+/// repeating animation going.
 struct PillView: View {
-    @Bindable var model: AppModel
+    let model: AppModel
+
+    var body: some View {
+        if model.isRecording, let start = model.recordingStartedAt {
+            RecordingPill(model: model, start: start)
+        }
+    }
+}
+
+private struct RecordingPill: View {
+    let model: AppModel
+    let start: Date
     @State private var pulse = false
 
     var body: some View {
@@ -64,12 +77,13 @@ struct PillView: View {
                     .animation(.easeInOut(duration: 0.9).repeatForever(autoreverses: true), value: pulse)
                     .onAppear { pulse = true }
                     .accessibilityLabel("Recording")
-                TimelineView(.periodic(from: .now, by: 1)) { ctx in
-                    Text(clock(ctx.date.timeIntervalSince(model.recordingStartedAt ?? ctx.date)))
+                // Anchored to the recording's start, so a redraw of the pill neither replaces the
+                // schedule nor shifts its ticks off whole seconds.
+                TimelineView(.periodic(from: start, by: 1)) { ctx in
+                    Text(clock(ctx.date.timeIntervalSince(start)))
                         .font(Theme.mono(12, weight: .medium)).foregroundStyle(.white).monospacedDigit()
                 }
-                LevelMeter(db: model.levels.micDB, label: "Mic")
-                if model.captureMode == .dualTrack { LevelMeter(db: model.levels.systemDB, label: "System") }
+                PillMeters(model: model)
                 Text(model.captureMode == .dualTrack ? "DUAL" : "MIC")
                     .font(Theme.mono(9, weight: .semibold)).foregroundStyle(.white.opacity(0.75))
                     .padding(.horizontal, 4).overlay(RoundedRectangle(cornerRadius: 3).stroke(.white.opacity(0.4)))
@@ -79,7 +93,7 @@ struct PillView: View {
                         .buttonStyle(.plain).font(Theme.mono(10, weight: .semibold)).foregroundStyle(.white)
                         .help("Keep recording")
                 }
-                Button { model.stop(reason: "user_stop") } label: {
+                Button { model.stop(reason: .userStop) } label: {
                     RoundedRectangle(cornerRadius: 2).fill(.white).frame(width: 10, height: 10)
                         .padding(6).background(Circle().fill(Theme.stampRed))
                 }
@@ -94,6 +108,17 @@ struct PillView: View {
                 .accessibilityLabel("Silence: stopping in \(Int(remaining)) seconds")
             }
         }
+    }
+}
+
+/// The level meters: the only part of the pill that reads `levels`, which changes many
+/// times a second, so only they redraw with it.
+private struct PillMeters: View {
+    let model: AppModel
+
+    var body: some View {
+        LevelMeter(db: model.levels.micDB, label: "Mic")
+        if model.captureMode == .dualTrack { LevelMeter(db: model.levels.systemDB, label: "System") }
     }
 }
 

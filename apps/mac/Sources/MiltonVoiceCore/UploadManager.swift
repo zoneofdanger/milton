@@ -104,9 +104,11 @@ public actor UploadManager {
             case .deletedOnServer: try journal.reassignForReupload(id)
             case .damaged:
                 let journal = journal
-                _ = try await FileWork.run { _ in try CrashRecovery.recover(journal, id, acceptDamage: true) }
+                _ = try await FileWork.run { cancel in try CrashRecovery.recover(journal, id, acceptDamage: true, cancel: cancel) }
             default: try journal.clearBackoff(id)
             }
+        } catch is CancellationError {
+            return .preserved("cancelled")
         } catch { return .preserved(Self.describe(error)) }
         return await process(id, expectedAccountKey: accountKey, ask: .upload)
     }
@@ -228,10 +230,18 @@ public actor UploadManager {
                 // The FLAC is not what was encoded. With intact segments, encode it again;
                 // otherwise hold it for the person rather than retry forever.
                 let why = "verification: local FLAC changed since encode"
-                if !reencoded, (try? await FileWork.run({ _ in Self.segmentsIntact(journal, id) })) == true {
-                    guard (try? journal.resetForReencode(id)) != nil else { return .preserved(why) }
-                    reencoded = true
-                    continue
+                if !reencoded {
+                    let intact: Bool
+                    do { intact = try await FileWork.run { cancel in try Self.segmentsIntact(journal, id, cancel: cancel) } } catch {
+                        // A Discard stopped the check, or the journal could not be read: not
+                        // "changed", so nothing is held; the recording stays as it is.
+                        return .preserved(Task.isCancelled ? "cancelled" : Self.describe(error))
+                    }
+                    if intact {
+                        guard (try? journal.resetForReencode(id)) != nil else { return .preserved(why) }
+                        reencoded = true
+                        continue
+                    }
                 }
                 try? journal.holdForAttention(id, error: why)
                 return .preserved(why)
@@ -273,12 +283,26 @@ public actor UploadManager {
         }
     }
 
-    /// Every sealed or recovered segment is on disk with the SHA-256 the journal holds.
-    static func segmentsIntact(_ journal: RecoveryJournal, _ id: String) -> Bool {
-        guard let segs = try? journal.segments(id).filter({ $0.state == "sealed" || $0.state == "recovered" }), !segs.isEmpty else { return false }
-        return segs.allSatisfy { s in
-            FileManager.default.fileExists(atPath: s.path) && (try? FileDigest.sha256Hex(URL(fileURLWithPath: s.path))) == s.sha256
+    /// Every sealed or recovered segment is on disk with the SHA-256 the journal holds. A
+    /// segment missing, unreadable or changed is false; a cancelled check throws
+    /// `CancellationError` and a journal that cannot be read throws its error, so neither is
+    /// mistaken for changed audio.
+    static func segmentsIntact(_ journal: RecoveryJournal, _ id: String, cancel: Cancellation) throws -> Bool {
+        let segs = try journal.segments(id).filter { $0.state == "sealed" || $0.state == "recovered" }
+        guard !segs.isEmpty else { return false }
+        for s in segs {
+            try cancel.check()
+            guard let sha = try digest(s.path, cancel: cancel)?.sha256, sha == s.sha256 else { return false }
         }
+        return true
+    }
+
+    /// A file's digests, or nil when it is missing or cannot be read; cancellation throws.
+    private static func digest(_ path: String, cancel: Cancellation) throws -> (sha256: String, crc32c: String, bytes: Int64)? {
+        guard FileManager.default.fileExists(atPath: path) else { return nil }
+        do { return try FileDigest.fileDigests(URL(fileURLWithPath: path), cancel: cancel) } catch is CancellationError {
+            throw CancellationError()
+        } catch { return nil }
     }
 
     // MARK: Steps
@@ -498,7 +522,9 @@ public actor UploadManager {
             return .preserved("quota_paused")
         case .audioGone:
             let journal = journal, id = rec.id
-            guard (try? await FileWork.run({ _ in Self.localAudioIntact(journal, id) })) == true else {
+            // A Discard cancelling this check, or a journal that cannot be read, throws: the
+            // drive stops as it is rather than call this Mac's audio changed.
+            guard try await FileWork.run({ cancel in try Self.localAudioIntact(journal, id, cancel: cancel) }) else {
                 try journal.setError(rec.id, "\(Self.audioGoneReason), and the audio on this Mac changed", whileIn: [.needsAttention])
                 return .preserved("audio_gone")
             }
@@ -514,11 +540,14 @@ public actor UploadManager {
 
     /// This Mac still holds the audio it would upload: every FLAC with its journaled size
     /// and SHA-256, or else every segment intact (it is encoded again from them).
-    static func localAudioIntact(_ journal: RecoveryJournal, _ id: String) -> Bool {
-        let rows = (try? journal.uploads(id)) ?? []
-        let flacs = !rows.isEmpty && rows.allSatisfy { r in
-            (try? FileDigest.fileDigests(URL(fileURLWithPath: r.flacPath))).map { $0.bytes == r.flacBytes && $0.sha256 == r.sha256 } == true
+    /// As `segmentsIntact`, cancellation and journal errors throw.
+    static func localAudioIntact(_ journal: RecoveryJournal, _ id: String, cancel: Cancellation) throws -> Bool {
+        let rows = try journal.uploads(id)
+        var flacs = !rows.isEmpty
+        for r in rows where flacs {
+            try cancel.check()
+            flacs = try digest(r.flacPath, cancel: cancel).map { $0.bytes == r.flacBytes && $0.sha256 == r.sha256 } == true
         }
-        return flacs || segmentsIntact(journal, id)
+        return try flacs || segmentsIntact(journal, id, cancel: cancel)
     }
 }

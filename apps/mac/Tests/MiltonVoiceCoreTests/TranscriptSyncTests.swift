@@ -127,7 +127,7 @@ final class TranscriptSyncTests: TempDirTestCase {
     func testStaleUploadTombstoneKeepsUnuploadedAudioForReupload() async throws {
         let j = try RecoveryJournal(directory: tmp.appendingPathComponent("j"))
         let s = try makeSealedRecording(j, seconds: 1)
-        try Packager.encode(j, s.id)
+        try Packager.encode(j, s.id, cancel: Cancellation())
         try j.run("UPDATE uploads SET upload_url='https://storage.test/upload?upload_id=old', confirmed_offset=262144, state='in_progress' WHERE recording_id=?", [.text(s.id)])
         try j.setState(s.id, .uploading, from: [.encoded])
         let r = try await sync(try engine(j), SyncItem(id: s.id, syncSeq: 3, deleted: true))

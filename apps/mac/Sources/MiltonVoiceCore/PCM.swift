@@ -229,10 +229,22 @@ public enum FileDigest {
     public static func hex(_ d: some Sequence<UInt8>) -> String { d.map { String(format: "%02x", $0) }.joined() }
     public static func sha256Hex(_ d: Data) -> String { hex(SHA256.hash(data: d)) }
 
-    public static func sha256Hex(_ url: URL, cancel: Cancellation? = nil) throws -> String { try fileDigests(url, cancel: cancel).sha256 }
+    /// Long file work: `cancel` (from `FileWork.run`) is required and checked between 1 MiB
+    /// pieces, so a FLAC or a recording's segments are never hashed past a Discard.
+    public static func sha256Hex(_ url: URL, cancel: Cancellation) throws -> String { try fileDigests(url, cancel: cancel).sha256 }
 
     /// `cancel` is checked between 1 MiB pieces.
-    public static func fileDigests(_ url: URL, cancel: Cancellation? = nil) throws -> (sha256: String, crc32c: String, bytes: Int64) {
+    public static func fileDigests(_ url: URL, cancel: Cancellation) throws -> (sha256: String, crc32c: String, bytes: Int64) {
+        try digests(url, cancel: cancel)
+    }
+
+    /// One small file, hashed where it is with no way to stop: a single segment as it is
+    /// sealed on the capture queue (30 s of 16 kHz 16-bit audio, about 1 MB) or one transcript
+    /// on the sync engine's queue. Anything longer, or a run over many files, is long file work
+    /// and takes a token (`sha256Hex(_:cancel:)`).
+    public static func sha256Hex(smallFile url: URL) throws -> String { try digests(url, cancel: nil).sha256 }
+
+    private static func digests(_ url: URL, cancel: Cancellation?) throws -> (sha256: String, crc32c: String, bytes: Int64) {
         let fh = try FileHandle(forReadingFrom: url)
         defer { try? fh.close() }
         var sha = SHA256()

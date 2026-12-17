@@ -48,7 +48,7 @@ final class UploadTests: TempDirTestCase {
 
         center.post(name: NSWorkspace.didWakeNotification, object: nil)
         XCTAssertTrue(box.woke)
-        _ = try CrashRecovery.recoverAll(j)
+        _ = try CrashRecovery.recoverAll(j, cancel: Cancellation())
         let outcome = await manager.process(s.id, accountKey: "key:a")
         XCTAssertEqual(outcome, .finalizedAndDeleted(status: "transcribing"))
         withExtendedLifetime(controller) {}
@@ -296,7 +296,7 @@ final class UploadTests: TempDirTestCase {
         let j = try RecoveryJournal(directory: tmp)
         let backend = FakeVoiceBackend()
         let s = try makeSealedRecording(j, seconds: 2)
-        try Packager.encode(j, s.id)
+        try Packager.encode(j, s.id, cancel: Cancellation())
         try j.run("UPDATE uploads SET crc32c='AAAAAA==' WHERE recording_id=?", [.text(s.id)])
         let outcome = await makeManager(j, backend).process(s.id, accountKey: "key:a")
         XCTAssertEqual(outcome, .preserved("http: chunk PUT 400"))
@@ -311,7 +311,7 @@ final class UploadTests: TempDirTestCase {
         let j = try RecoveryJournal(directory: tmp)
         let backend = FakeVoiceBackend()
         let s = try makeSealedRecording(j, seconds: 2)
-        let encoded = try Packager.encode(j, s.id)
+        let encoded = try Packager.encode(j, s.id, cancel: Cancellation())
         let flac = try XCTUnwrap(j.uploads(s.id).first?.flacPath)
         let fh = try FileHandle(forWritingTo: URL(fileURLWithPath: flac))
         try fh.seekToEnd(); try fh.write(contentsOf: Data([1])); try fh.close()
@@ -322,7 +322,7 @@ final class UploadTests: TempDirTestCase {
         XCTAssertEqual(FLACCodec.parseStreamInfo(object)?.totalSamples, 32_000)
 
         let s2 = try makeSealedRecording(j, seconds: 1)
-        try Packager.encode(j, s2.id)
+        try Packager.encode(j, s2.id, cancel: Cancellation())
         try Data("changed".utf8).write(to: URL(fileURLWithPath: try XCTUnwrap(j.uploads(s2.id).first?.flacPath)))
         try Data("changed".utf8).write(to: URL(fileURLWithPath: try XCTUnwrap(j.segments(s2.id).first?.path)))
         let o2 = await makeManager(j, backend).process(s2.id, accountKey: "key:a")
@@ -526,7 +526,7 @@ final class UploadTests: TempDirTestCase {
         let api = VoiceAPIClient(baseURL: URL(string: "https://voice.meetmilton.com")!, transport: backend, auth: auth)
         let manager = UploadManager(journal: j, api: api, storage: backend, pause: { _ in })
         let s = try makeSealedRecording(j, seconds: 1, accountKey: accountA)
-        try Packager.encode(j, s.id)
+        try Packager.encode(j, s.id, cancel: Cancellation())
         try j.setState(s.id, .uploaded, from: [.encoded])
 
         let outcome = await manager.process(s.id, accountKey: accountA)
@@ -602,5 +602,21 @@ final class UploadTests: TempDirTestCase {
         XCTAssertGreaterThan(r4.nextAttemptAt ?? 0, t0)
         let p4 = try await m4.processPending(accountKey: "key:a")
         XCTAssertEqual(p4, [:])
+    }
+
+    /// A Discard never waits for a whole intactness scan, and a stopped scan is never read as
+    /// changed audio: a cancelled check throws `CancellationError` at its next file, and work
+    /// on `FileWork` that ignores its token still comes back cancelled.
+    func testACancelledCheckIsCancellationNotChangedAudio() async throws {
+        let j = try RecoveryJournal(directory: tmp)
+        let s = try makeSealedRecording(j, seconds: 3, segmentSeconds: 1)
+        let stopped = Cancellation()
+        stopped.cancel()
+        XCTAssertThrowsError(try UploadManager.segmentsIntact(j, s.id, cancel: stopped)) { XCTAssertTrue($0 is CancellationError, "\($0)") }
+        XCTAssertThrowsError(try UploadManager.localAudioIntact(j, s.id, cancel: stopped)) { XCTAssertTrue($0 is CancellationError, "\($0)") }
+        XCTAssertTrue(try UploadManager.segmentsIntact(j, s.id, cancel: Cancellation()))
+        let ignoring = Task { try await FileWork.run { _ in Thread.sleep(forTimeInterval: 0.2); return true } }
+        ignoring.cancel()
+        do { _ = try await ignoring.value; XCTFail("a cancelled run answered") } catch { XCTAssertTrue(error is CancellationError, "\(error)") }
     }
 }

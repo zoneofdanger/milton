@@ -82,7 +82,7 @@ public final class RecordingSession: @unchecked Sendable {
     private func sealCurrent(_ track: String) throws {
         guard let w = writers[track], !w.sealed else { return }
         try w.seal()
-        let sha = try FileDigest.sha256Hex(w.url)
+        let sha = try FileDigest.sha256Hex(smallFile: w.url)
         try journal.run("UPDATE segments SET state='sealed', frames_durable=?, frames_final=?, sha256=? WHERE id=?",
                         [.int(w.framesWritten), .int(w.framesWritten), .text(sha), .int(rowIDs[track]!)])
         writers[track] = nil
@@ -237,11 +237,12 @@ public enum CrashRecovery {
 
     /// Call at launch and on wake, before any new recording starts. A recording this process
     /// is still writing or sealing is not left open and is skipped (`recover` refuses it), as
-    /// is one another pass held meanwhile.
-    public static func recoverAll(_ journal: RecoveryJournal) throws -> [Report] {
+    /// is one another pass held meanwhile. It hashes every segment, so it runs on `FileWork`
+    /// and stops at the next segment once `cancel` is set.
+    public static func recoverAll(_ journal: RecoveryJournal, cancel: Cancellation) throws -> [Report] {
         var out: [Report] = []
         for r in try journal.recordings(in: [.recording]) {
-            do { out.append(try recover(journal, r.id)) } catch VoiceError.stateChanged { continue } catch VoiceError.stillBeingSaved { continue }
+            do { out.append(try recover(journal, r.id, cancel: cancel)) } catch VoiceError.stateChanged { continue } catch VoiceError.stillBeingSaved { continue }
         }
         return out
     }
@@ -259,8 +260,9 @@ public enum CrashRecovery {
     /// `damaged` (`interrupted`, or `crash_recovery` with what is missing or changed), its
     /// files untouched. With `acceptDamage` (the person chose to upload what is there) the
     /// open segments are recovered (torn trailing frames dropped, headers patched) and it is
-    /// sealed.
-    public static func recover(_ journal: RecoveryJournal, _ id: String, acceptDamage: Bool = false) throws -> Report {
+    /// sealed. `cancel` is checked before each segment and while one is hashed; a cancelled
+    /// check changes nothing in the journal.
+    public static func recover(_ journal: RecoveryJournal, _ id: String, acceptDamage: Bool = false, cancel: Cancellation) throws -> Report {
         // Every path that recovers a recording (launch, wake, Upload anyway) comes through
         // here: never while this process may still write to it.
         try journal.requireNoWriter(id)
@@ -268,6 +270,7 @@ public enum CrashRecovery {
         let segs = try journal.segments(id)
         var problems: [String] = []
         for s in segs {
+            try cancel.check()
             r.segmentsChecked += 1
             let url = URL(fileURLWithPath: s.path)
             let exists = FileManager.default.fileExists(atPath: s.path)
@@ -276,7 +279,7 @@ public enum CrashRecovery {
                 if !exists {
                     r.missingSegments += 1
                     problems.append("\(url.lastPathComponent) missing")
-                } else if try FileDigest.sha256Hex(url) != s.sha256 {
+                } else if try FileDigest.sha256Hex(url, cancel: cancel) != s.sha256 {
                     r.sealedChecksumFailures += 1
                     problems.append("\(url.lastPathComponent) changed")
                 }
@@ -316,6 +319,7 @@ public enum CrashRecovery {
                 continue
             }
             guard s.state == "open" else { continue }
+            try cancel.check()
             var frames: Int64 = 0
             let exists = FileManager.default.fileExists(atPath: s.path)
             if exists {
@@ -323,7 +327,7 @@ public enum CrashRecovery {
                 frames = res.frames
                 r.tornBytesDropped += res.tornBytesDropped
             }
-            let sha = exists ? try FileDigest.sha256Hex(url) : ""
+            let sha = exists ? try FileDigest.sha256Hex(url, cancel: cancel) : ""
             try journal.run("UPDATE segments SET state='recovered', frames_final=?, sha256=? WHERE id=?", [.int(frames), .text(sha), .int(s.id)])
             r.segmentsRecovered += 1
             r.framesPerTrack[s.track, default: 0] += frames
@@ -394,7 +398,7 @@ public enum Packager {
     /// hashed, so a Discard during packaging waits for none of it; a cancelled encode removes
     /// its partial FLAC and leaves the recording sealed.
     @discardableResult
-    public static func encode(_ journal: RecoveryJournal, _ id: String, cancel: Cancellation? = nil) throws -> [TrackResult] {
+    public static func encode(_ journal: RecoveryJournal, _ id: String, cancel: Cancellation) throws -> [TrackResult] {
         guard let rec = try journal.recording(id) else { throw VoiceError.verification("unknown recording") }
         try journal.requireNoWriter(id) // every upload starts here: never under a live writer
         let segs = try journal.segments(id)
@@ -423,7 +427,7 @@ public enum Packager {
             let url = URL(fileURLWithPath: s.path)
             let exists = FileManager.default.fileExists(atPath: s.path)
             present[s.id] = exists
-            try cancel?.check()
+            try cancel.check()
             // A recovered row whose file never appeared and held no durable frame lost nothing.
             if !exists && (s.framesFinal ?? 0) == 0 && (s.sha256 ?? "").isEmpty { continue }
             if !exists {
@@ -450,7 +454,7 @@ public enum Packager {
         let trimmed = trimFrames.map { alignment?.reference.outputIndex(ofSample: $0) ?? $0 }
         let maxFrames = min(trimmed ?? RecordingLimits.maxTrackFrames, RecordingLimits.maxTrackFrames)
         for track in tracks {
-            try cancel?.check()
+            try cancel.check()
             let flac = rec.directory.appendingPathComponent("\(track).flac")
             // Journaled before the file exists, so Reveal and Discard know it even if encoding
             // fails halfway; its size and digests are filled in once it is proved.
@@ -477,7 +481,7 @@ public enum Packager {
             let reader = TrackReader(segs.filter { $0.track == track && present[$0.id] == true }
                 .map { TrackReader.Source(url: URL(fileURLWithPath: $0.path), startSample: $0.startSample) })
             let emit: ([Int16]) throws -> Void = { chunk in
-                try cancel?.check()
+                try cancel.check()
                 try encoder.write(chunk)
                 source.update(data: PCM.littleEndianBytes(chunk[...]))
             }

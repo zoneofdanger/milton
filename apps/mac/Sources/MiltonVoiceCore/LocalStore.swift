@@ -271,12 +271,18 @@ public actor LocalStore {
     /// Crash recovery (`CrashRecovery.recoverAll`), after marking `failedCaptures` damaged so
     /// recovery never calls one merely interrupted. It hashes every segment left open, so it
     /// runs on `FileWork` and the store keeps answering meanwhile; one pass at a time, a
-    /// second waiting for the first. Returns the ids it marked.
+    /// second waiting for the first. Returns the ids it marked. Cancelling the caller (Quit
+    /// while a start waits on this) stops its own pass at the next segment, with
+    /// `CancellationError`; whatever that pass had not reached is checked by the next one.
     public func recoverLeftOpen(failedCaptures: Set<String>) async throws -> Set<String> {
-        while let running = recovering { _ = try? await running.value }
+        while let running = recovering {
+            try Task.checkCancellation()
+            _ = try? await running.value // another caller's pass: its outcome is that caller's
+        }
+        try Task.checkCancellation()
         let journal = journal
         let pass = Task {
-            try await FileWork.run { _ in
+            try await FileWork.run { cancel in
                 var marked = Set<String>()
                 for id in failedCaptures {
                     try journal.run("""
@@ -284,13 +290,13 @@ public actor LocalStore {
                       """, [.real(Date().timeIntervalSince1970), .text(id)])
                     marked.insert(id)
                 }
-                _ = try CrashRecovery.recoverAll(journal)
+                _ = try CrashRecovery.recoverAll(journal, cancel: cancel)
                 return marked
             }
         }
         recovering = pass
         defer { recovering = nil }
-        return try await pass.value
+        return try await withTaskCancellationHandler { try await pass.value } onCancel: { pass.cancel() }
     }
 
     /// The crash-recovery pass in flight, if any.

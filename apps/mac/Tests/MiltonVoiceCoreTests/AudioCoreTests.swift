@@ -17,7 +17,7 @@ final class AudioCoreTests: TempDirTestCase {
         XCTAssertEqual(CRC32C.base64(0xE306_9283), "4waSgw==")
         let file = tmp.appendingPathComponent("v.bin")
         try? Data("123456789".utf8).write(to: file)
-        XCTAssertEqual(try FileDigest.fileDigests(file).crc32c, "4waSgw==")
+        XCTAssertEqual(try FileDigest.fileDigests(file, cancel: Cancellation()).crc32c, "4waSgw==")
     }
 
     // MARK: CAF segments
@@ -71,7 +71,7 @@ final class AudioCoreTests: TempDirTestCase {
         let j = try RecoveryJournal(directory: tmp.appendingPathComponent("j"))
         let s = try makeSealedRecording(j, seconds: 5, mode: .dualTrack, segmentSeconds: 2)
         try j.setTrim(s.id, at: 3.25)
-        let results = try Packager.encode(j, s.id)
+        let results = try Packager.encode(j, s.id, cancel: Cancellation())
         XCTAssertEqual(results.map(\.track), ["mic", "system"])
         for r in results {
             XCTAssertEqual(r.samples, 52_000, "trimmed to 3.25 s across segment boundaries")
@@ -79,7 +79,7 @@ final class AudioCoreTests: TempDirTestCase {
             let decoded = try FLACCodec.decode(URL(fileURLWithPath: row.flacPath))
             XCTAssertTrue(TestSignal.matches(track: r.track, decoded))
             XCTAssertEqual(decoded.count, 52_000)
-            let d = try FileDigest.fileDigests(URL(fileURLWithPath: row.flacPath))
+            let d = try FileDigest.fileDigests(URL(fileURLWithPath: row.flacPath), cancel: Cancellation())
             XCTAssertEqual(row.crc32c, d.crc32c)
             XCTAssertEqual(row.sha256, d.sha256)
             XCTAssertEqual(row.flacBytes, d.bytes)
@@ -92,7 +92,7 @@ final class AudioCoreTests: TempDirTestCase {
         let s = try RecordingSession(journal: j, captureMode: .dualTrack)
         try s.append(track: "mic", samples: TestSignal.block(track: "mic", from: 0, count: 16_000))
         try s.sealAll(reason: "user_stop")
-        XCTAssertEqual(try Packager.encode(j, s.id).map(\.track), ["mic"])
+        XCTAssertEqual(try Packager.encode(j, s.id, cancel: Cancellation()).map(\.track), ["mic"])
         XCTAssertEqual(try j.recording(s.id)?.captureMode, .micOnly)
     }
 
@@ -172,9 +172,9 @@ final class AudioCoreTests: TempDirTestCase {
         try fh.truncate(atOffset: UInt64(CAFSegmentWriter.headerBytes + frames * 2))
         try fh.close()
         try j.run("INSERT INTO segments(recording_id, track, seq, path, start_sample, state, frames_durable, frames_final, sha256) VALUES(?, 'mic', 0, ?, 0, 'sealed', ?, ?, ?)",
-                  [.text(s.id), .text(url.path), .int(frames), .int(frames), .text(try FileDigest.sha256Hex(url))])
+                  [.text(s.id), .text(url.path), .int(frames), .int(frames), .text(try FileDigest.sha256Hex(smallFile: url))])
         XCTAssertNil(try j.recording(s.id)?.trimAt)
-        let r = try XCTUnwrap(Packager.encode(j, s.id).first)
+        let r = try XCTUnwrap(Packager.encode(j, s.id, cancel: Cancellation()).first)
         XCTAssertEqual(r.samples, 230_400_000)
         XCTAssertEqual(try FLACCodec.parseStreamInfo(URL(fileURLWithPath: try XCTUnwrap(j.uploads(s.id).first?.flacPath)))?.totalSamples, 230_400_000)
     }
@@ -190,7 +190,7 @@ final class AudioCoreTests: TempDirTestCase {
         try s.addAnchor(track: "mic", sampleIndex: 160_000, hostTime: sec(110))
         try s.addAnchor(track: "system", sampleIndex: 0, hostTime: sec(100.5))
         try s.addAnchor(track: "system", sampleIndex: 160_000, hostTime: sec(100.5 + 10 / 1.001))
-        try Packager.encode(j, s.id)
+        try Packager.encode(j, s.id, cancel: Cancellation())
         let sys = try FLACCodec.decode(URL(fileURLWithPath: try XCTUnwrap(j.uploads(s.id).first { $0.track == "system" }?.flacPath)))
         let mic = try FLACCodec.decode(URL(fileURLWithPath: try XCTUnwrap(j.uploads(s.id).first { $0.track == "mic" }?.flacPath)))
         XCTAssertTrue(TestSignal.matches(track: "mic", mic), "the mic is the reference, untouched")
@@ -220,7 +220,7 @@ final class AudioCoreTests: TempDirTestCase {
             try j.run("INSERT INTO route_changes(recording_id, host_time, mic_sample, system_sample, kind, detail) VALUES(?,?,?,?,'test','')",
                       [.text(s.id), .int(Int64(sec(host))), .int(mic), .int(sys)])
         }
-        try Packager.encode(j, s.id)
+        try Packager.encode(j, s.id, cancel: Cancellation())
         func decoded(_ track: String) throws -> [Int16] {
             try FLACCodec.decode(URL(fileURLWithPath: try XCTUnwrap(j.uploads(s.id).first { $0.track == track }?.flacPath)))
         }
@@ -353,17 +353,17 @@ final class AudioCoreTests: TempDirTestCase {
         engine.deliverForTesting(track: "mic", buf, hostTime: HostClock.now) // 1 s: a 2 s locked write
         XCTAssertEqual(try engine.sealForSleep(budget: 0.1).interrupted, "the Mac went to sleep before the last audio was written")
 
-        XCTAssertEqual(try CrashRecovery.recoverAll(j).count, 0, "the wake's pass skips it")
+        XCTAssertEqual(try CrashRecovery.recoverAll(j, cancel: Cancellation()).count, 0, "the wake's pass skips it")
         XCTAssertEqual(try j.recording(s.id)?.state, .recording)
-        XCTAssertThrowsError(try CrashRecovery.recover(j, s.id, acceptDamage: true)) { e in
+        XCTAssertThrowsError(try CrashRecovery.recover(j, s.id, acceptDamage: true, cancel: Cancellation())) { e in
             XCTAssertEqual(e as? VoiceError, .stillBeingSaved(s.id), "Upload anyway waits")
         }
-        XCTAssertThrowsError(try Packager.encode(j, s.id))
+        XCTAssertThrowsError(try Packager.encode(j, s.id, cancel: Cancellation()))
 
         engine.drainForTesting() // the stalled write, then the queued end
         XCTAssertFalse(j.isBeingWritten(s.id))
         XCTAssertEqual(try j.recording(s.id)?.sealedReason, CaptureEngine.sleepInterrupted)
-        _ = try CrashRecovery.recover(j, s.id, acceptDamage: true) // Upload anyway, now
+        _ = try CrashRecovery.recover(j, s.id, acceptDamage: true, cancel: Cancellation()) // Upload anyway, now
         XCTAssertEqual(try j.recording(s.id)?.state, .sealed)
     }
 

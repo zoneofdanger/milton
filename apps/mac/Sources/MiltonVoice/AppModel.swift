@@ -57,6 +57,9 @@ final class AppModel {
     /// Set once the app is ending: no recording starts after it.
     private(set) var isQuitting = false
     @ObservationIgnored private var starting: Task<Void, Never>?
+    /// Set once a start in flight has finished checking recordings left open and goes on to
+    /// make its recording and start the devices: only then does Quit wait for it.
+    @ObservationIgnored private var startMakingRecording = false
     var recordingStartedAt: Date?
     var levels = CaptureEngine.Levels()
     var captureMode: CaptureMode {
@@ -278,7 +281,7 @@ final class AppModel {
         guard !isRecording, !isStarting, !isQuitting, let store else { return }
         isStarting = true
         starting = Task {
-            defer { isStarting = false }
+            defer { isStarting = false; startMakingRecording = false }
             if CapturePermissions.microphone == .notDetermined { _ = await CapturePermissions.requestMicrophone() }
             micPermission = CapturePermissions.microphone
             guard micPermission == .authorized else { lastError = "Allow Microphone for Milton Voice in System Settings."; return }
@@ -287,10 +290,11 @@ final class AppModel {
                 // Any pass in flight finishes first, then one more: nothing a crash left open
                 // is mixed up with this recording, and no pass sees it.
                 guard await recoverLeftOpen() else {
-                    lastError = "Recording did not start: \(problems[.recovery] ?? "recordings left open could not be checked")"
+                    if !isQuitting { lastError = "Recording did not start: \(problems[.recovery] ?? "recordings left open could not be checked")" }
                     return
                 }
                 guard !isQuitting else { return } // the app is ending: nothing new starts
+                startMakingRecording = true // checked and set with no await between: Quit waits from here
                 // Unowned when no account is confirmed: it waits for the person to add it.
                 let s = try await store.newRecording(captureMode: captureMode, accountKey: accountKey)
                 created = s
@@ -366,7 +370,11 @@ final class AppModel {
     func sealBeforeQuit() async {
         isQuitting = true
         stop(reason: "quit") // a recording running now stops before anything is awaited
-        await starting?.value // a start in flight starts nothing new once quitting
+        // A start still checking recordings left open starts nothing once quitting, so Quit
+        // never waits on that hashing: its own pass is cancelled and it is not awaited. One
+        // already making its recording is waited for, then stopped.
+        starting?.cancel()
+        if startMakingRecording { await starting?.value }
         stop(reason: "quit") // one whose devices were already starting when Quit came
         savingForQuit = !ending.isEmpty
         for t in Array(ending.values) { await t.value }
@@ -499,6 +507,8 @@ final class AppModel {
             for id in try await store.recoverLeftOpen(failedCaptures: Set(failedCaptures.keys)) { failedCaptures[id] = nil }
             problems[.recovery] = nil
             return true
+        } catch is CancellationError {
+            return false // Quit stopped the pass; the next launch checks again
         } catch {
             problems[.recovery] = "Could not check recordings left open on this Mac: \(Self.describe(error))"
             return false

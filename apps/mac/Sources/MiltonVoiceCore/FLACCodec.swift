@@ -65,11 +65,11 @@ public enum FLACCodec {
 
     /// SHA-256 of the decoded PCM (little-endian bytes): compared with the source's to prove
     /// an encode lossless without holding either in memory.
-    public static func decodedPCMDigest(_ url: URL, cancel: Cancellation? = nil) throws -> (sha256: String, samples: Int64) {
+    public static func decodedPCMDigest(_ url: URL, cancel: Cancellation) throws -> (sha256: String, samples: Int64) {
         var sha = SHA256()
         var n: Int64 = 0
         try forEachDecodedChunk(url) { s in
-            try cancel?.check()
+            try cancel.check()
             sha.update(data: PCM.littleEndianBytes(s[...]))
             n += Int64(s.count)
         }

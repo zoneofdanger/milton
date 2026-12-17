@@ -71,7 +71,7 @@ final class JournalTests: TempDirTestCase {
         let j = try RecoveryJournal(directory: tmp.appendingPathComponent("j"))
         let s = try makeSealedRecording(j, seconds: 1)
         try j.setTrim(s.id, at: 0) // nothing to encode: the encode fails after creating its FLAC
-        XCTAssertThrowsError(try Packager.encode(j, s.id))
+        XCTAssertThrowsError(try Packager.encode(j, s.id, cancel: Cancellation()))
         XCTAssertEqual(try j.uploads(s.id).map(\.track), ["mic"], "journaled before it was made")
         let stray = s.directory.appendingPathComponent("mic.flac") // as a killed encode leaves it
         try Data("partial".utf8).write(to: stray)
@@ -232,7 +232,7 @@ final class CrashRecoveryTests: TempDirTestCase {
             let j = try RecoveryJournal(directory: dir)
             let durable = Dictionary(uniqueKeysWithValues: try j.query("SELECT track, SUM(frames_durable) FROM segments WHERE recording_id=? GROUP BY track", [.text(id)])
                 .map { ($0[0].text!, $0[1].int ?? 0) })
-            let reports = try CrashRecovery.recoverAll(j)
+            let reports = try CrashRecovery.recoverAll(j, cancel: Cancellation())
             XCTAssertEqual(reports.map(\.recordingID), [id])
             XCTAssertEqual(reports[0].sealedChecksumFailures, 0)
             XCTAssertEqual(reports[0].lostBelowDurableMark, 0)
@@ -240,7 +240,7 @@ final class CrashRecoveryTests: TempDirTestCase {
             XCTAssertEqual(try j.recording(id)?.state, .damaged)
             XCTAssertEqual(try j.recording(id)?.sealedReason, CrashRecovery.interrupted)
             XCTAssertTrue(try j.segments(id).contains { $0.state == "open" }, "no file touched until the person chooses")
-            _ = try CrashRecovery.recover(j, id, acceptDamage: true) // Upload anyway
+            _ = try CrashRecovery.recover(j, id, acceptDamage: true, cancel: Cancellation()) // Upload anyway
             XCTAssertEqual(try j.recording(id)?.state, .sealed)
             for t in ["mic", "system"] {
                 var all: [Int16] = []
@@ -253,7 +253,7 @@ final class CrashRecoveryTests: TempDirTestCase {
                 XCTAssertTrue(TestSignal.matches(track: t, all), "\(t) samples match what was written")
                 XCTAssertGreaterThanOrEqual(Int64(all.count), durable[t] ?? 0)
             }
-            let encoded = try Packager.encode(j, id)
+            let encoded = try Packager.encode(j, id, cancel: Cancellation())
             for r in encoded {
                 let row = try XCTUnwrap(j.uploads(id).first { $0.track == r.track })
                 let decoded = try FLACCodec.decode(URL(fileURLWithPath: row.flacPath))
@@ -283,7 +283,7 @@ final class CrashRecoveryTests: TempDirTestCase {
         try bytes.write(to: sealedURL)
         let before = [try Data(contentsOf: sealedURL), try Data(contentsOf: openURL)]
 
-        let report = try XCTUnwrap(CrashRecovery.recoverAll(j).first)
+        let report = try XCTUnwrap(CrashRecovery.recoverAll(j, cancel: Cancellation()).first)
         XCTAssertTrue(report.damaged)
         XCTAssertEqual(report.sealedChecksumFailures, 1)
         let rec = try XCTUnwrap(j.recording(id))
@@ -309,13 +309,13 @@ final class CrashRecoveryTests: TempDirTestCase {
         let j = try RecoveryJournal(directory: tmp)
         let s = try makeSealedRecording(j, seconds: 3, segmentSeconds: 1)
         try FileManager.default.removeItem(atPath: try j.segments(s.id)[1].path)
-        XCTAssertThrowsError(try Packager.encode(j, s.id))
+        XCTAssertThrowsError(try Packager.encode(j, s.id, cancel: Cancellation()))
         XCTAssertEqual(try j.recording(s.id)?.state, .damaged)
         XCTAssertTrue(try j.recording(s.id)?.lastError?.contains("missing") == true)
         XCTAssertEqual(try j.uploads(s.id).filter { $0.flacBytes > 0 }, [], "no FLAC to upload")
 
-        _ = try CrashRecovery.recover(j, s.id, acceptDamage: true)
-        XCTAssertEqual(try Packager.encode(j, s.id).first?.samples, 48_000)
+        _ = try CrashRecovery.recover(j, s.id, acceptDamage: true, cancel: Cancellation())
+        XCTAssertEqual(try Packager.encode(j, s.id, cancel: Cancellation()).first?.samples, 48_000)
         let decoded = try FLACCodec.decode(URL(fileURLWithPath: try XCTUnwrap(j.uploads(s.id).first).flacPath))
         XCTAssertTrue(TestSignal.matches(track: "mic", Array(decoded[..<16_000])))
         XCTAssertTrue(decoded[16_000..<32_000].allSatisfy { $0 == 0 }, "the missing second is silence")

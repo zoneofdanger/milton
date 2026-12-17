@@ -338,7 +338,7 @@ public actor TranscriptSyncEngine {
                 report.written += 1
             }
         } else {
-            let disk = try FileDigest.sha256Hex(url)
+            let disk = try FileDigest.sha256Hex(smallFile: url)
             if disk == newSHA {
                 manifest.lastSyncedSHA256 = newSHA
                 report.unchanged += 1
@@ -374,7 +374,7 @@ public actor TranscriptSyncEngine {
         let siblings = (try? FileManager.default.contentsOfDirectory(atPath: dir.path)) ?? []
         for name in siblings.sorted() where name.hasPrefix("\(stem).conflict-") && name.hasSuffix(".md") {
             let candidate = dir.appendingPathComponent(name)
-            if (try? FileDigest.sha256Hex(candidate)) == sha { return candidate }
+            if (try? FileDigest.sha256Hex(smallFile: candidate)) == sha { return candidate }
         }
         for candidate in conflictNames(beside: url) {
             do {
@@ -447,7 +447,7 @@ public actor TranscriptSyncEngine {
         /// The file taken out of `url` is the person's unless it is Milton's last version: it
         /// is deleted only when it surely is, and otherwise kept beside the transcript.
         func settle(_ displaced: URL) -> URL? {
-            if (try? FileDigest.sha256Hex(displaced)) == expectedSHA256 { unlink(displaced.path); return nil }
+            if (try? FileDigest.sha256Hex(smallFile: displaced)) == expectedSHA256 { unlink(displaced.path); return nil }
             return keepBeside(url, from: displaced)
         }
         let swapErrno = moves.rename(tmp, url, UInt32(RENAME_SWAP))
@@ -560,12 +560,12 @@ public actor TranscriptSyncEngine {
         m.syncSeq = item.syncSeq
         let url = root.appendingPathComponent(m.relativePath)
         if FileManager.default.fileExists(atPath: url.path) {
-            if try FileDigest.sha256Hex(url) == m.lastSyncedSHA256 {
+            if try FileDigest.sha256Hex(smallFile: url) == m.lastSyncedSHA256 {
                 // Moved first and checked after, so a save between a check and the move is
                 // never trashed as unedited: an edited file goes back (or, if a new one took
                 // its place meanwhile, stays in .trash and is reported there).
                 let moved = try moveToTrash(url)
-                if (try? FileDigest.sha256Hex(moved)) == m.lastSyncedSHA256 {
+                if (try? FileDigest.sha256Hex(smallFile: moved)) == m.lastSyncedSHA256 {
                     report.trashed.append(Self.relative(moved, to: root))
                     m.tombstonedLocalEdit = false
                 } else {

@@ -51,7 +51,9 @@ signed for distribution yet; the voice API it calls has been live since 2026-12-
   answers `.terminateLater`, stops the recording (after a start in flight settles), waits
   for every seal, then replies so the system goes on (`QuitSeal`). Quit stops a running
   recording before it awaits anything, and a start still in flight starts nothing once
-  the app is ending. It waits at most 5 s:
+  the app is ending: one still checking recordings left open has that check stopped and is
+  not waited for; one already making its recording is waited for, then stopped. It waits
+  at most 5 s:
   the sleep seal's 0.2 s and 2 s budgets with room for the journal commit and a slow
   disk's full fsync, short because a logout or shutdown waits on it. A seal still running
   then is let go, and crash recovery holds that recording at next launch ("Cut short").
@@ -220,7 +222,12 @@ signed for distribution yet; the voice API it calls has been live since 2026-12-
   on a dispatch queue of their own (`FileWork`), so the actor that asked stays free: a
   Discard or Delete everywhere during packaging cancels it, packaging stops at its next
   piece (a segment, or 64 Ki samples encoded, decoded or hashed), removes its partial FLAC
-  and leaves the recording sealed, and Discard goes on at once.
+  and leaves the recording sealed, and Discard goes on at once. Every long step there
+  (hashing a FLAC or a recording's segments, crash recovery, the checks that a recording's
+  audio is still intact) takes the stop request as a required argument and checks it
+  between files and 1 MiB pieces, and work that was asked to stop always comes back
+  stopped, so a stopped check is never read as changed or missing audio. Only a single
+  segment as it is sealed, or one transcript, is hashed without one.
 - The journal is SQLite (`~/Library/Application Support/MiltonVoice/journal.db`, WAL,
   `synchronous=FULL`, `fullfsync` and `checkpoint_fullfsync` on), in a folder excluded from
   Time Machine. It holds recordings, segments, anchors, device restarts, upload sessions with

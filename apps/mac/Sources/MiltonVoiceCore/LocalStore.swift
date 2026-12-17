@@ -121,11 +121,37 @@ public actor LocalStore {
         return s
     }
 
-    /// One page of the shown account's library, newest first, with how many match in all;
-    /// nothing while no account's library may be shown.
-    public func libraryPage(titleContains: String, statuses: [String]?, limit: Int) async throws
+    /// The library window's status filters. Every status Milton can send lands in at least
+    /// one besides All, so no recording can be found only by showing everything.
+    public enum LibraryFilter: String, CaseIterable, Identifiable, Sendable {
+        case all = "All", ready = "Ready", processing = "Processing", paused = "Paused", failed = "Failed"
+        public var id: String { rawValue }
+
+        /// Every recording status Milton's voice API sends (`RECORDING_STATUSES` in
+        /// `packages/voice`).
+        public static let serverStatuses = ["uploading", "quota_paused", "byok_key_error", "transcribing", "transcript_ready",
+                                            "summarizing", "ready", "summary_failed", "failed"]
+
+        /// The statuses it shows; nil for every one.
+        public var statuses: [String]? {
+            switch self {
+            case .all: nil
+            // Readable: the transcript is published, with or without a summary.
+            case .ready: ["ready", "transcript_ready", "summary_failed"]
+            case .processing: ["uploading", "transcribing", "summarizing"]
+            // Waiting on the person: over this period's hours, or their own transcription key.
+            case .paused: ["quota_paused", "byok_key_error"]
+            case .failed: ["failed"]
+            }
+        }
+    }
+
+    /// One page of the shown account's library under `filter`, newest first, with how many
+    /// match in all; nothing while no account's library may be shown.
+    public func libraryPage(titleContains: String, filter: LibraryFilter, limit: Int) async throws
         -> (rows: [RecoveryJournal.LibraryRow], total: Int) {
         guard try await shownAccount() != nil else { return ([], 0) }
+        let statuses = filter.statuses
         let rows = try journal.library(titleContains: titleContains, statuses: statuses, limit: limit)
         return (rows, try journal.libraryCount(titleContains: titleContains, statuses: statuses))
     }

@@ -21,23 +21,12 @@ struct LibraryWindowView: View {
     /// page, so a long history never hides recordings past a fixed cap.
     static let pageSize = 200
 
-    enum Filter: String, CaseIterable, Identifiable {
-        case all = "All", ready = "Ready", processing = "Processing", paused = "Paused"
-        var id: String { rawValue }
-        var statuses: [String]? {
-            switch self {
-            case .all: nil
-            case .ready: ["ready", "transcript_ready"]
-            case .processing: ["uploading", "transcribing", "summarizing"]
-            case .paused: ["quota_paused"]
-            }
-        }
-    }
+    typealias Filter = LocalStore.LibraryFilter
 
     private struct Query: Equatable { var search: String; var filter: Filter; var limit: Int; var revision: Int }
 
     private func reload() async {
-        (rows, total) = await model.libraryPage(titleContains: search, statuses: filter.statuses, limit: limit)
+        (rows, total) = await model.libraryPage(titleContains: search, filter: filter, limit: limit)
         await followSelection()
     }
 

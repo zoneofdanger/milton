@@ -758,9 +758,9 @@ final class AppModel {
     // MARK: Library actions
 
     /// One page of the active account's library, newest first, with how many match in all.
-    func libraryPage(titleContains: String, statuses: [String]?, limit: Int) async -> (rows: [RecoveryJournal.LibraryRow], total: Int) {
+    func libraryPage(titleContains: String, filter: LocalStore.LibraryFilter, limit: Int) async -> (rows: [RecoveryJournal.LibraryRow], total: Int) {
         guard let store else { return ([], 0) }
-        do { return try await store.libraryPage(titleContains: titleContains, statuses: statuses, limit: limit) } catch {
+        do { return try await store.libraryPage(titleContains: titleContains, filter: filter, limit: limit) } catch {
             problems[.recordings] = "Could not read the library: \(Self.describe(error))"
             return ([], 0)
         }

@@ -341,6 +341,28 @@ final class LocalStoreTests: TempDirTestCase {
         return (LocalStore(journal: j, auth: auth, api: api, storage: ScriptedTransport([])), auth)
     }
 
+    /// Every status Milton sends is found under a named filter, not only under All: Ready
+    /// holds every readable recording, a summary that failed included, and Failed holds
+    /// the failed ones.
+    func testEveryStatusMiltonSendsHasANamedFilter() async throws {
+        let j = try RecoveryJournal(directory: tmp)
+        let (store, _) = try await Self.store(j, account: accountA)
+        let statuses = LocalStore.LibraryFilter.serverStatuses
+        for (n, status) in statuses.enumerated() {
+            try j.upsertLibrary(.init(id: String(format: "abcdef12-3456-4789-8abc-%012d", n), syncSeq: Int64(n + 1), status: status,
+                                      title: status, recordedAt: "2026-12-15T17:05:00.000Z", durationMs: 1_000, deleted: false))
+        }
+        var shown: [LocalStore.LibraryFilter: Set<String>] = [:]
+        for filter in LocalStore.LibraryFilter.allCases {
+            shown[filter] = Set(try await store.libraryPage(titleContains: "", filter: filter, limit: 50).rows.compactMap(\.status))
+        }
+        XCTAssertEqual(shown[.all], Set(statuses))
+        let named = LocalStore.LibraryFilter.allCases.filter { $0 != .all }.reduce(into: Set<String>()) { $0.formUnion(shown[$1] ?? []) }
+        XCTAssertEqual(named, Set(statuses), "every status under a named filter")
+        XCTAssertEqual(shown[.ready], ["ready", "transcript_ready", "summary_failed"])
+        XCTAssertEqual(shown[.failed], ["failed"])
+    }
+
     /// Delete everywhere says what it came to, as the library's Delete shows it: one still
     /// being written is left alone and Milton is not asked; offline, Milton deletes nothing and
     /// the result says so, naming the local copy already discarded; Milton's yes, or its 404
@@ -399,7 +421,7 @@ final class LocalStoreTests: TempDirTestCase {
         XCTAssertEqual(s.recent, [])
         XCTAssertEqual(s.attention, [])
         XCTAssertEqual(s.otherAccount.map(\.id), [held.id], "kept, waiting for its account")
-        let page = try await store.libraryPage(titleContains: "", statuses: nil, limit: 200)
+        let page = try await store.libraryPage(titleContains: "", filter: .all, limit: 200)
         XCTAssertEqual(page.rows, [])
         XCTAssertEqual(page.total, 0)
         let closed = await store.libraryVersion(id)

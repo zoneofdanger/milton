@@ -88,7 +88,9 @@ export type VoiceWorkerSecrets = {
  *   enqueues its next try (10 s, tasks.ts), within the same 60 s;
  * - then cleanup: enqueueing the summary (10 s), the storage deletes
  *   (CLEANUP_STORAGE_MS, one signal for all of them) and forgetting deleted
- *   audio (one statement, 30 s): 80 s.
+ *   audio: two transactions of two or three short statements (its claim
+ *   before the deletes, its record after), 30 s, a budget like the
+ *   publish's, each statement bounded the same way: 80 s.
  * 30 + 690 + 60 + 80 = 860 s, 40 s inside Cloud Run's limit. */
 export const STAGE_TIMEOUT_MS = 690_000;
 /** The rest of a stage's request, as above: acquire, then the publish or

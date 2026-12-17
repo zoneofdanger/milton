@@ -134,7 +134,8 @@ covers:
   deletion incomplete but not failed, the retry page answers 202 instead of 503, and
   neither the app nor `milton-finish` logs an error for it. A purge that fails (no
   answer, a 5xx, an answer it cannot read) leaves the operation incomplete and
-  retryable, logged as unexpected, and both steps run at most once per operation
+  retryable, logged as unexpected. Each step is called until it finishes, and is then
+  recorded done once per operation and never called again for it
   ([voice](voice.md#deletion)).
 - No sign-in recreates a deleted account: once the deletion is past `pending`,
   admission makes no account for that identity, even for a sign-in native read before

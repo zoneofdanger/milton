@@ -114,10 +114,11 @@ covers:
   through `user_id` composite foreign keys ([voice](voice.md)). The voice storage purge
   that pairs with it is tracked in `milton_app.voice_purge` (owner file 019), beside the
   lifecycle operation, whose five progress states are unchanged.
-- The voice storage purge runs whenever it is configured (`VOICE_WORKER_URL`,
-  `VOICE_PURGE_SECRET`) or the database shows voice could hold the account's storage
-  (`store_config.voice_enabled`, a `voice_accounts` row, or a purge already begun); a
-  required purge that is not configured fails the deletion closed, erasing nothing. The
+- The voice storage purge runs when the database shows voice could hold the account's
+  storage (a `voice_accounts` row, which every voice write follows, or a purge already
+  begun); an account that never used voice is deleted without it. A required purge that
+  is not configured (`VOICE_WORKER_URL`, `VOICE_PURGE_SECRET`) fails the deletion closed,
+  erasing nothing. The
   step after Stripe first asks the worker to pre-erase (mark the account's voice
   `deleting`, end every upload session, delete its stored audio), and the erase, after
   locking the account row, refuses to run until that is on record; the pre-erase is not finished

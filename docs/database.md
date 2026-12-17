@@ -255,7 +255,9 @@ UPDATE(last_used_at)` on `connection_keys`, which owner file `020` revokes; on t
   (`voice_usage_reservations_open`, `settled_at IS NULL`), which the quota sums, since
   settled rows are kept, and the segments' speaker foreign key
   (`voice_segments_speaker`), which a speaker's delete or cascade needs; and
-  `store_config.voice_enabled` (default false) is the voice purge's activation switch.
+  `store_config.voice_enabled` (default false) is the voice purge's activation switch,
+  which only revisions before the voice hardening release read
+  ([voice](voice.md#tables)).
   `0019` also widened `usage_calls_tool` to
   the three transcript tools and revoked the legacy group's default grants on every
   voice table and sequence.

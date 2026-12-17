@@ -326,22 +326,32 @@ async function voicePurgeRow(config: AdvanceConfig, op: Operation) {
   if (!row) throw unavailable();
   return row;
 }
-/** Whether this deletion must run the voice purge: whenever the purge is
- * configured, voice was ever switched on (store_config.voice_enabled), the
- * account touched voice (a voice_accounts row) or the deletion already began
- * one. Without the purge configured such a deletion fails closed, so no
- * account is erased, or its deletion completed, while its voice storage may
- * remain. `db` is the erase transaction when it rechecks. */
+/** Whether this deletion must run the voice purge: the account has a
+ * voice_accounts row, or the deletion already began a purge. No row, no
+ * voice storage: every voice write follows a transaction that made the row
+ * (lockVoiceAccount inserts it before anything else; a recording's upload
+ * session is made only after createRecording commits it, and finalize and
+ * stages work only on its recordings), so an account that never used voice
+ * is deleted without the worker. Without the purge configured a deletion
+ * that requires it fails closed, so no account is erased, or its deletion
+ * completed, while its voice storage may remain.
+ *
+ * The race, a row appearing after this check: the erase rechecks with `db`
+ * its own transaction, after locking the account's users row FOR UPDATE.
+ * lockVoiceAccount takes that row FOR NO KEY UPDATE before inserting, which
+ * conflicts. So a voice transaction either committed its row before the
+ * lock, and the recheck (a new snapshot, READ COMMITTED) sees it and refuses
+ * the erase until the pre-erase is on record, or waits for the erase and
+ * then finds no account (accountUnavailable), writing nothing.
+ * store_config.voice_enabled is no longer read. */
 async function voicePurgeRequired(
   config: AdvanceConfig,
   op: Operation,
   db: StoreSession = database(config),
 ) {
-  if (config.voicePurge) return true;
   const row = (
     await db.query<{ required: boolean }>(sql`SELECT
-      coalesce((SELECT voice_enabled FROM store_config WHERE singleton=1),false)
-      OR EXISTS(SELECT 1 FROM voice_accounts WHERE user_id=${op.user_id})
+      EXISTS(SELECT 1 FROM voice_accounts WHERE user_id=${op.user_id})
       OR EXISTS(SELECT 1 FROM milton_app.voice_purge WHERE operation_id=${op.operation_id}::uuid)
       AS required`)
   )[0];

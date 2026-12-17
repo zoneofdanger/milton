@@ -258,3 +258,64 @@ test("deletion fails closed: no purge configured, a failed abort or a forged pur
     await fixture.dispose();
   }
 }, 30000);
+
+test("an account that never used voice is deleted without the worker; a voice row made before the erase stops it until the purge runs", async () => {
+  const quiet = spyOn(console, "error").mockImplementation(() => {});
+  // No voice row: the purge is configured, but nothing calls it.
+  const plain = await deletionFixture();
+  try {
+    const calls: string[] = [];
+    const voicePurge: VoicePurgeConfig = {
+      url: "http://127.0.0.1:9",
+      secret: PURGE_SECRET,
+      async fetch() {
+        calls.push("purge");
+        throw new TypeError("fictional network failure");
+      },
+    };
+    const send = browser(
+      appFor({ ...plain.local.config, voicePurge }),
+      plain.jar,
+    );
+    const operation = operationIn(await (await send("/account/delete")).text());
+    const done = await send("/account/delete", {
+      operation,
+      confirm: "delete my account",
+    });
+    expect(done.status).toBe(200);
+    expect(calls).toEqual([]);
+    expect((await plain.remains()).account).toBe(0);
+  } finally {
+    await plain.dispose();
+  }
+  // A voice row committed after the first check but before the erase (here
+  // queued while Stripe's step holds the database): the erase's recheck,
+  // under the account's lock, refuses; the next attempt purges, then erases.
+  const { fixture, calls, send, purgeRow, userId } = await voiceDeletion();
+  try {
+    await fixture.local.db.query(
+      sql`DELETE FROM voice_recordings WHERE user_id=${userId}`,
+    );
+    await fixture.local.db.query(
+      sql`DELETE FROM voice_accounts WHERE user_id=${userId}`,
+    );
+    fixture.stripe.onDelete = async () => {
+      void fixture.local.db.query(
+        sql`INSERT INTO voice_accounts(user_id) VALUES(${userId}) ON CONFLICT DO NOTHING`,
+      );
+    };
+    const operation = operationIn(await (await send("/account/delete")).text());
+    const confirm = { operation, confirm: "delete my account" };
+    expect((await send("/account/delete", confirm)).status).toBe(503);
+    expect((await fixture.remains()).account).toBe(1);
+    expect(calls).toEqual([]);
+    fixture.stripe.onDelete = async () => {};
+    expect((await send("/account/delete", confirm)).status).toBe(200);
+    expect(calls.map((c) => c.phase)).toEqual(["pre-erase", "post-erase"]);
+    expect(await purgeRow()).toEqual({ pre: true, purged: true });
+    expect((await fixture.remains()).account).toBe(0);
+  } finally {
+    quiet.mockRestore();
+    await fixture.dispose();
+  }
+}, 30000);

@@ -84,10 +84,11 @@ client. Both services serve in production; which revisions serve is in
     nothing a person wrote.
 - `usage_calls` accepts `list_transcripts`, `search_transcripts` and `get_transcript`
   beside the existing tools.
-- `store_config.voice_enabled` (default false) is the owner's activation switch: set it
-  when the voice services first serve, and never clear it while any account may hold
-  voice storage. From then on every account deletion requires the voice purge, even if
-  the purge's configuration is lost (the rollback floor; [deletion](#deletion)).
+- `store_config.voice_enabled` (default false) was the owner's activation switch, set
+  when the voice services first served. Code no longer reads it: whether a deletion
+  needs the voice purge is decided by the account's `voice_accounts` row
+  ([deletion](#deletion)). Revisions before the voice hardening release still read it,
+  so leave it set: with it they keep requiring the purge for every deletion.
 
 ## Who may touch them
 
@@ -472,12 +473,18 @@ spend without bound.
 - Account erasure removes every voice row through the cascades
   ([deletion](deletion.md#account-deletion)); the deletion inventory classifies each
   voice column.
-- The purge is required for a deletion when it is configured (`VOICE_WORKER_URL` and
-  `VOICE_PURGE_SECRET` on the app and admission services, all or nothing),
-  `store_config.voice_enabled` is set, the account has a `voice_accounts` row, or the
-  deletion already began a purge. A required purge without its configuration fails the
+- The purge is required for a deletion when the account has a `voice_accounts` row or
+  the deletion already began a purge. Every voice write follows a transaction that made
+  that row (each voice request takes the account's `users` row lock and inserts it first;
+  an upload session is made only after the recording's create commits), so an account
+  without one holds no voice storage, and its deletion makes no purge call, configured
+  or not. A required purge without its configuration (`VOICE_WORKER_URL` and
+  `VOICE_PURGE_SECRET` on the app and admission services, all or nothing) fails the
   deletion closed: nothing is erased and the operation is never marked complete. The
-  erase rechecks this with the account row locked. Each call names the deletion
+  erase rechecks this inside its transaction after locking the account's `users` row,
+  which a voice request's lock conflicts with, so a row committed after the first check
+  stops the erase until the pre-erase is on record, and a request still waiting for the
+  lock finds no account once the erase commits. Each call names the deletion
   (`operation_id`), and the worker answers 403 and touches nothing unless the database
   shows that deletion of that account at the phase's step (pre-erase: Stripe ended, or
   writing erased with no pre-erase on record; post-erase: writing erased). Account

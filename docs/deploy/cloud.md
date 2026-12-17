@@ -399,8 +399,11 @@ Live since 2026-12-16 ([voice](../voice.md); what serves now is in
   3 minutes to answer after the URL-map import.
 - **`store_config.voice_enabled`** was set by the owner on 2026-12-16 13:23:33Z, after
   app, admission and `milton-finish` held the purge settings, and is never cleared while
-  any account may hold voice storage: it keeps deletion failing closed if a later app or
-  admission revision loses its purge settings ([voice](../voice.md#deletion)). Set the
+  any account may hold voice storage: revisions before the voice hardening release read
+  it and require the purge for every deletion. Since that release the account's
+  `voice_accounts` row decides, so an account that used voice still fails closed if a
+  revision loses its purge settings, and one that never did is deleted without it
+  ([voice](../voice.md#deletion)). Set the
   purge settings before the switch on any new environment, in that order.
 - **Alerts:** page policies `milton-voice` and `milton-voice-worker`, uptime check
   `milton-voice-health` and the voice services in the shared metrics and release gate,

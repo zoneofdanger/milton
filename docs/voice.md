@@ -672,10 +672,16 @@ reason.
 - `voice_usage_reservations` stays its own table: a reservation is made at admission,
   settled at publish or failure and moved to the current period by a Retry, apart from
   the recording's row.
-- The purge keeps its three answer shapes (`{"remaining":n}`, `{"finished":false}`,
+- The purge runs inside the person's deletion request, with its budget, margins and
+  call cap, and keeps its three answer shapes (`{"remaining":n}`, `{"finished":false}`,
   `{"finished":false,"more":true}`) and its callers' `PURGE_CALLS_PER_PHASE` cap until
-  the voice hardening release has passed; then one shape, `{finished, more}`, and no
-  call cap.
+  the voice hardening release has passed; then one shape, `{finished, more}`, no call
+  cap, and, if it still earns it, purging only from `milton-finish`.
+- `milton-voice-worker` scales from zero, so a purge call that waits on a cold start can
+  time out at its client; the deletion's next attempt finishes it.
+- The reaper takes the account's and the row's locks to recheck a stage that is only
+  waiting its turn, which it then leaves alone (at most `REAP_BATCH` a pass); no
+  contention has been measured.
 - A summary cut off at the summarizer's output limit fails and is not retried shorter:
   the limit is unmeasured ([above](#long-calls-measured-and-unmeasured)).
 - Every try reads and decodes every track, including tracks whose windows are all
@@ -683,8 +689,12 @@ reason.
 - `list_transcripts` reads an account's recordings through `voice_recordings_by_user`
   (`user_id`, `recorded_at`), stepping past tombstones, and breaks ties on `recorded_at`
   by id. No partial index for live recordings is added until such a scan is measured
-  slow: the table already carries an index for each of its other scans besides its
-  keys, each a cost on every write.
+  slow, as each index is a cost on every write. The four partial indexes `0020` adds
+  for the reaper (`voice_recordings_due`, `_paused`, `_delete_after_stt`,
+  `_audio_claimed`) were added before any scan was measured, and stay: each reaper scan
+  runs every 5 minutes across every account, and without its index would read the
+  whole table, which grows with every account's history; `list_transcripts` reads one
+  account's rows, already narrowed by its index.
 - `voice_summaries.structured_json` keeps the reply's `title` and `speaker_suggestions`
   beside `tldr`, though only `tldr` is read from it.
 - `store_config.voice_enabled` is unread and stays until a later dropping migration,

@@ -395,7 +395,7 @@ export function voiceTranscripts(
         WHERE user_id = ${userId} AND recording_id = ${recording.id} ORDER BY raw_label, id`),
         first
           ? db.query<{ markdown: string }>(
-              sql`SELECT markdown FROM voice_summaries WHERE user_id = ${userId} AND recording_id = ${recording.id} AND is_current`,
+              sql`SELECT markdown FROM voice_summaries WHERE user_id = ${userId} AND recording_id = ${recording.id} ORDER BY version DESC LIMIT 1`,
             )
           : Promise.resolve([]),
         // A page holds at most 40 KiB, so 2,000 rows always reach past it.

@@ -58,8 +58,8 @@ async function seedRecording(
         VALUES(${userId},${id},${line.speaker === "self" ? self : remote},${n},${n * 4000},${n * 4000 + 3000},${line.text},${line.bleed ?? false})`)) &&
         n++;
     if (options.summary)
-      await tx.query(sql`INSERT INTO voice_summaries(user_id,recording_id,version,is_current,markdown)
-        VALUES(${userId},${id},1,true,${options.summary})`);
+      await tx.query(sql`INSERT INTO voice_summaries(user_id,recording_id,version,markdown)
+        VALUES(${userId},${id},1,${options.summary})`);
     await rebuildChunks(tx, userId, id);
   });
   return id;

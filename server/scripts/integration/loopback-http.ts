@@ -673,7 +673,7 @@ export const loopbackHttpStages: readonly IntegrationStage<ServerIntegrationCont
               [recording, alder.marker],
             ],
             [
-              "INSERT INTO voice_summaries(user_id,recording_id,version,is_current,markdown) VALUES($1,$2,1,true,$3)",
+              "INSERT INTO voice_summaries(user_id,recording_id,version,markdown) VALUES($1,$2,1,$3)",
               [recording, alder.marker],
             ],
           ] as const)

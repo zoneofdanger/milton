@@ -531,7 +531,9 @@ export async function recordingContents(
       sql`SELECT recording_id,speaker_id,seq,start_ms,end_ms,text,bleed_suppressed FROM voice_segments WHERE user_id=${userId} AND recording_id=${ids} ORDER BY recording_id,seq`,
     ),
     await db.query<SummaryRow & { recording_id: string }>(
-      sql`SELECT recording_id,version,markdown,structured_json->>'tldr' AS tldr,model,created_at FROM voice_summaries WHERE user_id=${userId} AND recording_id=${ids} AND is_current`,
+      // The newest version: since this release a recording keeps one row,
+      // but one written before it may have kept older ones.
+      sql`SELECT DISTINCT ON (recording_id) recording_id,version,markdown,structured_json->>'tldr' AS tldr,model,created_at FROM voice_summaries WHERE user_id=${userId} AND recording_id=${ids} ORDER BY recording_id,version DESC`,
     ),
   ];
   for (const { recording_id, ...row } of speakers)
@@ -1432,8 +1434,10 @@ export function voiceWorkerStore(db: StoreDatabase) {
         await tx.query(
           sql`DELETE FROM voice_summaries WHERE user_id=${lease.userId} AND recording_id=${lease.recordingId}`,
         );
-        await tx.query(sql`INSERT INTO voice_summaries(user_id,recording_id,version,model,is_current,markdown,structured_json)
-          VALUES(${lease.userId},${lease.recordingId},${Number(next.v)},${model},true,${summary.markdown},
+        // version still rises, as the API's summary.version does; is_current
+        // takes its default until 0021 drops it.
+        await tx.query(sql`INSERT INTO voice_summaries(user_id,recording_id,version,model,markdown,structured_json)
+          VALUES(${lease.userId},${lease.recordingId},${Number(next.v)},${model},${summary.markdown},
             ${JSON.stringify({ title: summary.title, tldr: summary.tldr, speaker_suggestions: summary.speakerSuggestions })}::jsonb)`);
         for (const s of summary.speakerSuggestions)
           await tx.query(

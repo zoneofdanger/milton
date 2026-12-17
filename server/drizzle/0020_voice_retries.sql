@@ -1,6 +1,8 @@
 -- Voice retries, retention and scale (docs/voice.md): five voice_recordings columns, one
--- voice_accounts column, one check, seven indexes, the one-row voice_reaper table, and
--- voice_chunks' search index replaced by one per account (the btree_gin extension).
+-- voice_accounts column, one check, seven indexes, the one-row voice_reaper table,
+-- voice_chunks' search index replaced by one per account (the btree_gin extension), and
+-- a default (true) for voice_summaries.is_current, so code that no longer names it
+-- still inserts a summary until 0021 drops it.
 -- voice_accounts.writes_settle_at is when no write that passed its check before an
 -- account was marked deleting can still land; the purge's first pre-erase sets it once.
 -- attempts and next_attempt_at are a stage's one retry schedule: the failed tries that
@@ -27,7 +29,7 @@
 -- reads them; traffic may stay open. Apply this, then owner file
 -- migrations/020-voice-retries-roles.sql, then release the code.
 -- Locks: ADD COLUMN takes ACCESS EXCLUSIVE on voice_accounts and voice_recordings, ADD
--- CONSTRAINT on voice_recordings, and
+-- CONSTRAINT on voice_recordings, SET DEFAULT on voice_summaries (no row rewritten), and
 -- DROP INDEX on voice_chunks, until commit; the check scans the table once (every row
 -- passes: the counters start at 0) and CREATE INDEX reads voice_recordings five times,
 -- voice_segments, voice_usage_reservations and voice_chunks once each (SHARE lock:
@@ -64,6 +66,7 @@ CREATE INDEX "voice_recordings_paused" ON "voice_recordings" USING btree ("statu
 CREATE INDEX "voice_recordings_delete_after_stt" ON "voice_recordings" USING btree ("status_changed_at") WHERE "voice_recordings"."deleted_at" IS NULL AND "voice_recordings"."audio_tracks" IS NOT NULL AND "voice_recordings"."storage_cleared_at" IS NULL AND "voice_recordings"."audio_retention" = 'delete_after_stt';--> statement-breakpoint
 CREATE INDEX "voice_recordings_audio_claimed" ON "voice_recordings" USING btree ("updated_at") WHERE "voice_recordings"."deleted_at" IS NULL AND "voice_recordings"."audio_tracks" IS NULL AND "voice_recordings"."storage_cleared_at" IS NULL AND "voice_recordings"."status" <> 'uploading';--> statement-breakpoint
 CREATE INDEX "voice_segments_speaker" ON "voice_segments" USING btree ("user_id","recording_id","speaker_id");--> statement-breakpoint
+ALTER TABLE "voice_summaries" ALTER COLUMN "is_current" SET DEFAULT true;--> statement-breakpoint
 CREATE INDEX "voice_usage_reservations_open" ON "voice_usage_reservations" USING btree ("user_id","period_key") WHERE "voice_usage_reservations"."settled_at" IS NULL;--> statement-breakpoint
 CREATE INDEX "voice_recordings_pending" ON "voice_recordings" USING btree ("user_id","status") WHERE "voice_recordings"."deleted_at" IS NULL AND "voice_recordings"."status" IN ('uploading','quota_paused');--> statement-breakpoint
 ALTER TABLE "voice_recordings" ADD CONSTRAINT "voice_recordings_retries" CHECK ("voice_recordings"."attempts" >= 0 AND "voice_recordings"."person_retries" >= 0 AND "voice_recordings"."resummarize_requests" >= 0);

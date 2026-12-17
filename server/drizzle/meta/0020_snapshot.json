@@ -2621,7 +2621,8 @@
           "name": "is_current",
           "type": "boolean",
           "primaryKey": false,
-          "notNull": true
+          "notNull": true,
+          "default": true
         },
         "markdown": {
           "name": "markdown",

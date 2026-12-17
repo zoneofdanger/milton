@@ -944,7 +944,10 @@ export const voiceChunks = pgTable(
   ],
 );
 // A recording's summary: publishing a new version deletes the older one, so
-// there is at most one row, and it is current.
+// there is at most one row. version rises with each, as the voice API's
+// summary.version does. Code reads the newest version and never names
+// is_current, template_id or the two unique indexes on version and
+// is_current: is_current takes its default (0020) until 0021 drops them.
 export const voiceSummaries = pgTable(
   "voice_summaries",
   {
@@ -954,7 +957,7 @@ export const voiceSummaries = pgTable(
     version: integer("version").notNull(),
     templateId: text("template_id"),
     model: text("model"),
-    isCurrent: boolean("is_current").notNull(),
+    isCurrent: boolean("is_current").notNull().default(true),
     markdown: text("markdown").notNull(),
     structuredJson: jsonb("structured_json"),
     createdAt: createdAt(),

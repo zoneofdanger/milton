@@ -344,9 +344,10 @@ UPDATE(last_used_at)` on `connection_keys`, which owner file `020` revokes; on t
   are non-negative, the reaper's `voice_recordings_due` index, the three retention
   indexes above, the open-reservations index and `voice_segments_speaker` (on
   `voice_segments`, a SHARE lock while it builds), and creates the one-row
-  `voice_reaper` table (where the orphan sweep stopped; it holds no account). Then
-  owner file `020`, then the code
-  ([voice](voice.md)).
+  `voice_reaper` table (where the orphan sweep stopped; it holds no account). It also
+  gives `voice_summaries.is_current` a default (true), as the code no longer names it.
+  Then owner file `020`, then the code
+  ([releases](deploy/releases.md#the-voice-hardening-release-0020), [voice](voice.md)).
 - The unread `deleted_identities` table (`0005`), the legacy mapping table
   `milton_app.legacy_mapping` (owner file `008`), the generated `payload_bytes` columns (`0006`), the daily allowance's
   `usage_daily` table and `daily_calls` key (`0008`) and the app session's stored native

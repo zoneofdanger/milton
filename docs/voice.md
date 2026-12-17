@@ -69,8 +69,12 @@ client. Both services serve in production; which revisions serve is in
     `0020` its GIN index is on `(user_id, tsv)` (`voice_chunks_user_tsv`, through the
     `btree_gin` extension), so a search reads only its own account's postings; `0019`'s
     `voice_chunks_tsv` on `tsv` alone, which read every account's, is dropped.
-  - `voice_summaries`: a recording's summary, one row (`is_current`, its unique index
-    kept); publishing a new version deletes the older one in the same transaction.
+  - `voice_summaries`: a recording's summary, one row; publishing a new version
+    deletes the older one in the same transaction. `version` rises with each publish
+    and is served as the API's `summary.version`, the only part of the versioning the
+    contract needs. Code reads the newest version and never names `is_current` (given
+    a default by `0020`), `template_id` or the unique indexes on `version` and
+    `is_current`; `0021` drops them.
   - `0020` adds to `voice_recordings` a stage's one retry schedule, `attempts` (failed
     tries without progress) and `next_attempt_at` (when its next try is due, served by
     `voice_recordings_due`), and the person's own counts, `person_retries` and

@@ -3,6 +3,7 @@
 // compares them with production, on fixture gcloud answers.
 import { expect, test } from "bun:test";
 import {
+  ACCOUNT_SETTLE_SECONDS,
   API_REQUEST_TIMEOUT_MS,
   VOICE_STATEMENT_TIMEOUT_MS,
   WORKER_REQUEST_TIMEOUT_MS,
@@ -33,7 +34,6 @@ import {
   TURN_MS,
 } from "../scripts/finish";
 import { PURGE_BUDGET_MS, PURGE_TIMEOUT_MS } from "../src/voice/purge-client";
-import { ACCOUNT_SETTLE_SECONDS } from "../src/voice/store";
 
 const settings = loadVoiceRuntime();
 const api = settings.services["milton-voice"];

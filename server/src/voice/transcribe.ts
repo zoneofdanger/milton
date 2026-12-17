@@ -40,11 +40,8 @@ import { sttRawObject, sttResultObject, type GcsClient } from "./gcs";
 import { GoogleError } from "./google";
 import { inPool } from "./pool";
 import { logUnexpected } from "../error-log";
-import {
-  STT_WRITE_TIMEOUT_MS,
-  type AudioTrack,
-  type TranscriptResult,
-} from "./store";
+import { STT_WRITE_TIMEOUT_MS } from "./config";
+import { type AudioTrack, type TranscriptResult } from "./store";
 
 const SAMPLES_PER_MS = SAMPLE_RATE_HZ / 1000;
 /** Windows transcribed at once in one pool (a track's own, or every track's

@@ -9,7 +9,7 @@
 import { workerTarget, type VoicePurgeConfig } from "../config";
 import { StoreError } from "../store/errors";
 import { metadataIdToken } from "./google";
-import { ACCOUNT_SETTLE_SECONDS } from "./store";
+import { ACCOUNT_SETTLE_SECONDS } from "./config";
 
 export type PurgePhase = "pre-erase" | "post-erase";
 /** Whether the phase finished. Not finished is an expected answer, not a

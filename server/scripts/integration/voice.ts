@@ -27,11 +27,8 @@ import {
   type StoreSession,
 } from "../../src/store/database";
 import { createVoiceApi, voiceTokenVerifier } from "../../src/voice/api";
-import {
-  ACCOUNT_SETTLE_SECONDS,
-  voiceStore,
-  voiceWorkerStore,
-} from "../../src/voice/store";
+import { ACCOUNT_SETTLE_SECONDS } from "../../src/voice/config";
+import { voiceStore, voiceWorkerStore } from "../../src/voice/store";
 import { WORKER_SECRET_HEADER } from "../../src/voice/tasks";
 import { createVoiceWorker } from "../../src/voice/worker";
 import {

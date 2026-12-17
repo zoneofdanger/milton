@@ -570,6 +570,10 @@ Each constant's comment gives its derivation. What sizes it:
 
 - `server/src/voice/config.ts`: `API_REQUEST_TIMEOUT_MS`, `WORKER_REQUEST_TIMEOUT_MS`
   and `VOICE_STATEMENT_TIMEOUT_MS` match Cloud Run's timeouts and the login's.
+  `STT_WRITE_TIMEOUT_MS`: a window's copy at modest throughput.
+  `ACCOUNT_SETTLE_SECONDS`: the longest write that passed its check (that, or a
+  finalize's copies under the API's timeout) plus a chosen margin to land. They sit
+  here, not in the store, so the purge client's callers do not load the voice store.
 - `server/src/voice/store.ts`:
   - `RETRY_SECONDS`: outlasts a blip, an outage or a spent daily quota, bounded.
   - `MAX_PERSON_RETRIES`, `MAX_RESUMMARIZE_REQUESTS`: one recording's paid reruns.
@@ -579,11 +583,8 @@ Each constant's comment gives its derivation. What sizes it:
   - `REAP_MARGIN_SECONDS`: an enqueue right after its commit. `REAP_ROUND_SECONDS`:
     under the hour Cloud Tasks holds a given-up name. `OVERDUE_LINE_SECONDS`: longer
     than replacing a lost task takes.
-  - `STT_WRITE_TIMEOUT_MS`: a window's copy at modest throughput.
-    `ACCOUNT_SETTLE_SECONDS`: the longest write that passed its check (that, or a
-    finalize's copies under the API's timeout) plus a chosen margin to land.
-    `RECORDING_SETTLE_SECONDS`: a recording deletion's transaction under the statement
-    timeout, plus a write and that margin.
+  - `RECORDING_SETTLE_SECONDS`: a recording deletion's transaction under the statement
+    timeout, plus a write and the settle margin.
   - `MAX_PENDING_RECORDINGS`, `MAX_TRIAL_PAUSED_RECORDINGS`: audio one account can keep
     for `PAUSED_AUDIO_DAYS`, and its storage cost.
 - `server/src/voice/worker.ts`:

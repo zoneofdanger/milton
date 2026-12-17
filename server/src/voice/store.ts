@@ -34,7 +34,7 @@ import { StoreError } from "../store/errors";
 import { accountUnavailable } from "../store/accounts";
 import { deletionBegun } from "../store/billing";
 import { speakerName } from "./names";
-import { API_REQUEST_TIMEOUT_MS } from "./config";
+import { ACCOUNT_SETTLE_SECONDS } from "./config";
 
 /** A track the Mac app declared at create, and its upload session. */
 export interface UploadSession {
@@ -145,24 +145,6 @@ export const REAP_ROUND_SECONDS = 900;
  * cannot run a stage, or a backlog the 2-dispatch cap cannot clear in an
  * hour (more than 8 full-length stages of 15 minutes ahead of it). */
 export const OVERDUE_LINE_SECONDS = 3600;
-/** Each stt-raw/ write a stage makes (a window's audio, its kept
- * transcript) gets this long, counted from before the lease check that
- * admits it (transcribe.ts), so nothing a stage writes can land long after a
- * deletion it did not see. A 10-minute window is about 19 MB, which needs
- * about 1 MB/s to finish in time; Cloud Run reaches Cloud Storage in its own
- * region far faster (not measured here). A write cut off by it is a
- * retryable timeout. */
-export const STT_WRITE_TIMEOUT_MS = 20_000;
-/** How long after an account is marked deleting a write that passed its
- * check before then may still land: the longest such write, a stage's
- * stt-raw/ write (STT_WRITE_TIMEOUT_MS, 20 s) or a finalize copying into
- * audio/ (bounded by the API's request timeout, API_REQUEST_TIMEOUT_MS,
- * 60 s, from before its check), plus 10 s for Cloud Storage to finish a
- * request already sent (chosen, not measured): 70 s. The pre-erase waits it
- * out, by answering "not finished" until it has passed, only when something
- * could have been in flight when it marked the account (markDeleting). */
-export const ACCOUNT_SETTLE_SECONDS =
-  Math.max(STT_WRITE_TIMEOUT_MS, API_REQUEST_TIMEOUT_MS) / 1000 + 10;
 /** The same for one recording's deletion, counted from its deleted_at, which
  * is when the deletion's transaction began, not when it committed: that
  * transaction is about a dozen statements, each ended by the voice login's

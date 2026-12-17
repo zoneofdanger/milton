@@ -187,7 +187,13 @@ Peter's go, in this order:
    reap pass and a purge call at once): step 1's drift check prints
    `milton-voice-worker: maxInstances is 3, the file says 4`, the one line expected
    there, which this step settles. Watch one reap pass answer 200 in its request log
-   (every 5 minutes).
+   (every 5 minutes). Expect a possible false `voice_stage_overdue` page until step 9:
+   the old voice API never sets `next_attempt_at` (0020 gives it `now()` when the row
+   is made), so a recording made over an hour before the old API finalizes it, or
+   re-summarized there long after its transcript, reads an hour overdue, and a reap pass
+   that finds it before its task takes the lease prints the line (each pass, with the
+   stage and nothing else) and enqueues it once more, which answers `leased` or
+   `stale`. It clears as the stage runs; nothing to do.
 9. **The voice API** (`milton-voice`), the same way. This closes the hole: no AI's
    token or connection key reaches the voice API from then on (`/v1/sync` answers 401
    to both). Check its `VOICE_ORIGIN` is `https://voice.meetmilton.com`, the audience
@@ -229,7 +235,10 @@ old purge client meets the new worker's answers.
   It prints neither WARNING line, so the waiting and overdue conditions cannot fire.
 - **Voice API** to `milton-voice-alerts-e7f5db8`: the hole reopens for AI tokens (the old
   image accepts MCP's tokens); connection keys answer 503, as from step 5; Milton Voice
-  tokens are refused (an audience it does not know), so the Mac app signs out.
+  tokens are refused (an audience it does not know), so the Mac app signs out. It never
+  sets `next_attempt_at` at finalize or re-summarize, so the false
+  `voice_stage_overdue` of step 8 can page again while it serves; it clears as the
+  stage runs.
 - **App, admission and `milton-finish`**, after the worker: the old purge client waits
   up to 120 seconds for the old worker's `{"remaining":n}`, as before this release;
   Connected AIs no longer names Milton Voice. Rolled back while the new worker serves,

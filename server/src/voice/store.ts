@@ -1260,7 +1260,12 @@ export function voiceWorkerStore(db: StoreDatabase) {
           // the recording waits in quota_paused, its audio kept, as finalize
           // and the person's Retry decide, and they admit it again. Its
           // reservation goes back (admitting reserves anew) and its paused
-          // time starts now.
+          // time starts now. Not held to the paused cap (pausedCap), on
+          // purpose: it was admitted with its seconds reserved, and once a
+          // period is at the cap finalize pauses (under the cap) instead of
+          // admitting, so what can pause here is at most the seconds a
+          // period reserved before reaching it; refusing would leave
+          // nothing to do with the audio but fail it.
           const quota = await readQuota(
             tx,
             task.user_id,

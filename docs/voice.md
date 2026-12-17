@@ -145,9 +145,11 @@ statement timeout (its pool sets the same 30 s).
   19 GB for a paid or early-access account and about 1.9 GB for a trial, whose one
   hour leaves its paused calls waiting for a subscription. A recording paused when its
   transcription try finds the fair-use cap reached (below) is not held to this cap: it
-  was already admitted against the allowance, so what can pause that way is bounded by
-  the seconds the account reserved (for a trial, its one hour of audio, about 0.24 GB
-  in two tracks), and refusing it would leave nothing to do with the audio but fail it.
+  was already admitted against the allowance, and once a period reaches the cap finalize
+  pauses instead of admitting (held to this cap), so what can pause that way is bounded
+  by the seconds each period reserved before reaching it (for a trial, its one hour of
+  audio, about 0.24 GB in two tracks), and refusing it would leave nothing to do with
+  the audio but fail it.
 - `POST /v1/recordings/{id}/finalize` first checks the recording is live and the
   account active and not being deleted, then that each upload is there, the declared
   size (and checksum), and that its first 64 KiB is 16 kHz mono 16-bit FLAC (`flac`),

@@ -2536,3 +2536,77 @@ test("after a long pause a window sends the 30 s before the cut spliced to the n
   ]);
   expect(keptWhenCounted).toEqual([true, true]);
 });
+
+test("a kept window is read past fields it does not know; one of another version is paid for again, and that is not progress", async () => {
+  const gcs = fakeGcs();
+  const bytes = toneFlac(4_000, [[500, 3_500]]);
+  gcs.put("audio/mic.flac", bytes);
+  let calls = 0;
+  const provider: TranscriptionProvider = {
+    id: "gemini",
+    async transcribeTrack(input) {
+      calls++;
+      return {
+        provider: "gemini",
+        model: "fixture-transcribe",
+        audioSeconds: input.durationMs / 1000,
+        utterances: [
+          {
+            speakerLabel: "A",
+            startMs: 500,
+            endMs: 1_000,
+            text: "Fictional words",
+            words: [{ text: "Fictional", startMs: 500, endMs: 1_000 }],
+          },
+        ],
+      };
+    },
+  };
+  let kept = 0;
+  const run = () =>
+    transcribeRecording(
+      { gcs: gcs.client, provider, onWindowKept: () => kept++ },
+      {
+        userId: "fixture-user",
+        recordingId: "3f2b8c1e-7a4d-4e2f-9b6a-0c1d2e3f4a5b",
+        captureMode: "mic_only",
+        tracks: [
+          {
+            role: "mic",
+            object: "audio/mic.flac",
+            bytes: bytes.byteLength,
+            duration_ms: 4_000,
+          },
+        ],
+      },
+    );
+  const texts = async () => (await run()).segments.map((s) => s.text);
+  expect(await texts()).toEqual(["Fictional words"]);
+  expect([calls, kept]).toEqual([1, 1]);
+  const [object] = gcs.under("stt-raw/").filter((n) => n.endsWith(".json"));
+  const rewrite = (change: (window: any) => void) => {
+    const window = JSON.parse(
+      new TextDecoder().decode(gcs.objects.get(object!)!),
+    );
+    change(window);
+    gcs.put(object!, new TextEncoder().encode(JSON.stringify(window)));
+  };
+  // A field a later revision added, to the window and to an utterance: read
+  // as before, nothing paid.
+  rewrite((window) => {
+    window.model = "fixture-transcribe";
+    window.utterances[0].confidence = 0.9;
+  });
+  expect(await texts()).toEqual(["Fictional words"]);
+  expect([calls, kept]).toEqual([1, 1]);
+  // Another version: paid again and kept again, but not progress, so a
+  // window this revision cannot use never keeps a retry from using a slot.
+  rewrite((window) => {
+    window.v = 2;
+  });
+  expect(await texts()).toEqual(["Fictional words"]);
+  expect([calls, kept]).toEqual([2, 1]);
+  // What it kept is this version's, used from then on.
+  expect(await texts()).toEqual(["Fictional words"]);
+  expect([calls, kept]).toEqual([2, 1]);
+});

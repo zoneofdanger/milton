@@ -313,7 +313,14 @@ once its windows end (detached, not left for the collector).
   either fails the check or ends within a bound the deletion waits out. Their contents
   are never logged; a kept transcript that cannot be written, or is found damaged, means a
   retry pays for its window again, so that failure is logged by class and code
-  (`voice_keep_window`, `voice_read_window`). Only a kept transcript not found is
+  (`voice_keep_window`, `voice_read_window`). A kept transcript is read past fields this
+  revision does not know (one a later revision added), and used only when its `v` is
+  the version this revision writes (`KEPT_VERSION`, 1); one of another version (after a
+  rollback) is paid for again without a line. A window paid for again where something
+  was kept, damaged or of another version, is not progress: only a window kept where
+  none was lets a retry go without using a slot, so a kept form a revision cannot read
+  costs one payment a try and ends with the schedule, never repeating until the
+  fair-use cap. Only a kept transcript not found or not usable is
   transcribed again; any other failure to read one (an outage, the stage's deadline)
   ends the try as that error, so a passing storage error never pays twice. A window's
   own audio copy is deleted as the window ends, bounded by the stage and 10 s

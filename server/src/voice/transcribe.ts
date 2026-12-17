@@ -74,25 +74,31 @@ export const WINDOW_CALL_MS_PER_AUDIO_MINUTE = 15_000;
 const callMs = (audioMs: number) =>
   WINDOW_CALL_BASE_MS + (audioMs / 60_000) * WINDOW_CALL_MS_PER_AUDIO_MINUTE;
 
+/** The kept form's version: a reader uses a kept window only if it wrote
+ * this version, and ignores fields it does not know, so adding one (to the
+ * window or an utterance) needs no new version; changing what a field means
+ * does. */
+const KEPT_VERSION = 1;
 /** A window's kept transcript, as stored under stt-raw/ (sttResultObject);
  * or, for a window whose reply was cut off, that it was, so a retry goes
  * straight to its pieces instead of paying for the cut-off call again; or,
  * for a window (or piece) the model refused to transcribe (blocked), that it
- * did, so a retry fails it again without paying for it again. */
+ * did, so a retry fails it again without paying for it again. Unknown keys
+ * are dropped as it is read (z.object), never refused. */
 const keptWindow = z.union([
-  z.strictObject({ v: z.literal(1), truncated: z.literal(true) }),
-  z.strictObject({ v: z.literal(1), blocked: z.literal(true) }),
-  z.strictObject({
-    v: z.literal(1),
+  z.object({ v: z.literal(KEPT_VERSION), truncated: z.literal(true) }),
+  z.object({ v: z.literal(KEPT_VERSION), blocked: z.literal(true) }),
+  z.object({
+    v: z.literal(KEPT_VERSION),
     audioSeconds: z.number().min(0),
     utterances: z.array(
-      z.strictObject({
+      z.object({
         speakerLabel: z.string(),
         startMs: z.number(),
         endMs: z.number(),
         text: z.string(),
         words: z.array(
-          z.strictObject({
+          z.object({
             text: z.string(),
             startMs: z.number(),
             endMs: z.number(),
@@ -103,18 +109,21 @@ const keptWindow = z.union([
   }),
 ]);
 type KeptWindow = z.infer<typeof keptWindow>;
+const keptVersion = z.object({ v: z.unknown() });
 
-/** A window's kept transcript, or undefined when there is none: not found
- * (never kept, or gone to the bucket's one-day rule meanwhile), or found
- * damaged, which a retry would find again (logged by class only; never its
- * text). Then the window is transcribed again, paid again. Any other
- * failure to read it (an outage, a deadline) is thrown and ends the try as
- * such, so a passing storage error never pays for a window twice. */
+/** A window's kept transcript; undefined when there is none (never kept, or
+ * gone to the bucket's one-day rule meanwhile); or "unusable" when one is
+ * there but cannot be used: another version (a revision rolled back past
+ * the one that wrote it) or damaged (logged by class only; never its text).
+ * Either way the window is transcribed again, paid again, and that is not
+ * progress (call). Any other failure to read it (an outage, a deadline) is
+ * thrown and ends the try as such, so a passing storage error never pays
+ * for a window twice. */
 async function readKept(
   gcs: GcsClient,
   object: string,
   signal: AbortSignal | undefined,
-) {
+): Promise<KeptWindow | "unusable" | undefined> {
   let bytes;
   try {
     if (!(await gcs.head(object, { signal }))) return undefined;
@@ -123,15 +132,22 @@ async function readKept(
     if (error instanceof GoogleError && error.status === 404) return undefined;
     throw error;
   }
-  let parsed;
+  let json;
   try {
-    parsed = keptWindow.safeParse(JSON.parse(new TextDecoder().decode(bytes)));
+    json = JSON.parse(new TextDecoder().decode(bytes));
   } catch (error) {
     logUnexpected("voice_read_window", error);
-    return undefined;
+    return "unusable";
   }
-  if (!parsed.success) logUnexpected("voice_read_window", parsed.error);
-  return parsed.success ? parsed.data : undefined;
+  // Another version is expected after a rollback, so it is not logged.
+  const version = keptVersion.safeParse(json);
+  if (!version.success || version.data.v !== KEPT_VERSION) return "unusable";
+  const parsed = keptWindow.safeParse(json);
+  if (!parsed.success) {
+    logUnexpected("voice_read_window", parsed.error);
+    return "unusable";
+  }
+  return parsed.data;
 }
 
 /** How long a window's own copy may take to delete when the window ends: one
@@ -292,8 +308,9 @@ export async function transcribeRecording(
     deadlineAt?: number;
     /** The clock deadlineAt is read against; tests set it. */
     now?: () => number;
-    /** Called as each newly paid window's transcript is kept: the try's
-     * progress, which a retry does not pay for again. */
+    /** Called as each newly paid window's transcript is kept where nothing
+     * was kept before: the try's progress, which a retry does not pay for
+     * again. */
     onWindowKept?: () => void;
     /** Whether the stage's lease still holds; asked before every window
      * written and every provider call. */
@@ -416,11 +433,11 @@ export async function transcribeRecording(
     );
     const reused = await readKept(deps.gcs, kept, signal);
     // Cut off or refused on an earlier try: it would be again.
-    if (reused && "truncated" in reused)
+    if (typeof reused === "object" && "truncated" in reused)
       throw new TranscriptionError("truncated", false);
-    if (reused && "blocked" in reused)
+    if (typeof reused === "object" && "blocked" in reused)
       throw new TranscriptionError("blocked", false);
-    if (reused) {
+    if (typeof reused === "object") {
       // Paid and counted on an earlier try: no provider call, no usage.
       track.seconds += reused.audioSeconds;
       return reused.utterances;
@@ -518,7 +535,11 @@ export async function transcribeRecording(
       } finally {
         await deps.onProviderUsage?.(transcript.audioSeconds);
       }
-      if (windowKept) deps.onWindowKept?.();
+      // Progress only when nothing was kept before: a kept window this
+      // revision cannot use is paid for again on every try, and were each
+      // counted as progress the retries would never use a slot (store.ts,
+      // release) and repeat until the fair-use cap.
+      if (windowKept && reused === undefined) deps.onWindowKept?.();
       return utterances;
     } finally {
       // Bounded by the stage and WINDOW_COPY_DELETE_MS; a copy left behind is

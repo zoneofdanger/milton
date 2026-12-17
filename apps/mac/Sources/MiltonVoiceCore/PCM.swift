@@ -57,10 +57,11 @@ public enum PCM {
         let src = UnsafeMutableAudioBufferListPointer(UnsafeMutablePointer(mutating: buf.audioBufferList))
         let dst = UnsafeMutableAudioBufferListPointer(out.mutableAudioBufferList)
         guard src.count == dst.count else { return nil }
+        // Each destination buffer holds exactly `frameLength` frames; a source holding fewer
+        // bytes than that would leave the rest as silence.
         for (i, b) in src.enumerated() {
-            guard let from = b.mData, let to = dst[i].mData, b.mDataByteSize <= dst[i].mDataByteSize else { return nil }
-            memcpy(to, from, Int(b.mDataByteSize))
-            dst[i].mDataByteSize = b.mDataByteSize
+            guard let from = b.mData, let to = dst[i].mData, b.mDataByteSize >= dst[i].mDataByteSize else { return nil }
+            memcpy(to, from, Int(dst[i].mDataByteSize))
         }
         return out
     }

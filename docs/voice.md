@@ -238,8 +238,9 @@ cleanup after a publish: the summary's enqueue (10 s), every storage delete unde
 (`CLEANUP_STORAGE_MS`, the rest left to the reaper) and forgetting deleted audio (one
 statement). It runs one request per instance with 4 GiB of
 memory ([cloud](deploy/cloud.md#voice-services)): a 4-hour call's two tracks of samples
-(about 460 MB each) and one track's file beside them while it decodes, about 1.4 GB at
-the peak by arithmetic, not measured. A track's samples are let go once its last window
+(about 460 MB each) and one track's file beside them while it decodes, about 1.4 GB of
+live data by arithmetic; the process measured 2.3 to 2.8 GB at its peak
+([below](#long-calls-measured-and-unmeasured)). A track's samples are let go once its last window
 is cut from them, and at once for a track sent whole; four windows in flight add about
 48 MB each. A window cut off after its track's samples went reads and decodes the track
 again for its pieces, checked against the hash it was planned from.
@@ -518,6 +519,35 @@ spend without bound.
   not change. A purge that fails leaves the operation incomplete and retryable.
 - For a `run.app` worker the purge call carries a Google ID token in
   `X-Serverless-Authorization` for Cloud Run's invoker check.
+
+## Long calls: measured and unmeasured
+
+Every transcription try reads, checks and decodes both tracks before it knows which
+windows are already kept. Measured on 2026-12-16 on an Apple M3 Pro (36 GB, macOS),
+Bun 1.4.4, with a throwaway script (not in the repository) on two synthetic 4-hour
+16 kHz mono tracks of speech-like noise bursts and pauses (about 800 speech regions
+and 10 windows a track), read from local disk:
+
+| Track files                                        | Read, size and STREAMINFO check, SHA-256 | `decodeFlac`     | Bleed tags, gate, `planWindows` | Both tracks | Peak resident memory |
+| -------------------------------------------------- | ---------------------------------------- | ---------------- | ------------------------------- | ----------- | -------------------- |
+| Compressed (ffmpeg FLAC, level 5: 291 and 304 MB)  | 0.1 s a track                            | 7.2 s and 11.5 s | 0.3 s and 0.2 s                 | 19.5 s      | 2.34 GB              |
+| Verbatim, the largest a track can be (461 MB each) | 0.2 s a track                            | 4.0 s and 5.6 s  | 0.3 s and 0.2 s                 | 10.5 s      | 2.77 GB              |
+
+So decode and planning take about 10 to 20 s of a 690 s try, under the 60 s at which
+keeping each track's plan under `stt-raw/` (to skip decoding a track whose windows are
+all kept) would have been worth building; it is not built. The tracks are already
+decoded one after the other, and letting the first track's samples go before the
+second is read did not lower the peak (2.35 and 2.77 GB): the peak is set while the
+second track decodes, much of it garbage not yet collected (each frame's samples are
+a new array), so a forced collection did not lower it either. That is under the
+worker's 4 GiB with the four windows in flight (about 200 MB), with less room than the
+1.4 GB arithmetic suggests.
+
+Unmeasured: the same steps on Cloud Run's 2 vCPU (expect slower than this laptop, by
+an unknown factor), reading the tracks from Cloud Storage instead of local disk,
+Core Audio's own FLAC (the measurement used ffmpeg's encoder), the provider's time per
+25-minute window, and whether the model's output limit holds a dense 25-minute
+window's transcript (a reply cut short is split and retried, [the worker](#the-worker)).
 
 ## Checks
 

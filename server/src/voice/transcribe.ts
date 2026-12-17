@@ -317,7 +317,8 @@ export async function transcribeRecording(
   // uploads, so four add about 200 MB. A window cut off after its track's
   // samples went reads and decodes the track again for its pieces (samples),
   // one copy a track however many of its windows need it. Arithmetic from the
-  // formats, not a measurement.
+  // formats; the process measured 2.3 to 2.8 GB at its peak for two 4-hour
+  // tracks, garbage not yet collected included (docs/voice.md, "Long calls").
   const order = [...recording.tracks].sort((a, b) =>
     a.role === b.role ? 0 : a.role === "system" ? -1 : 1,
   );

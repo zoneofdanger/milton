@@ -1149,42 +1149,57 @@ final class AppModel {
         }
     }
 
+    /// What an action that changes a recording on Milton came to, and the version of that
+    /// recording the journal holds once the sync the action ran applied it: what the open
+    /// detail waits for (`RecordingDetailView.change`). Nil when no such sync went through.
+    struct Changed {
+        var result: ActionResult
+        var version: Int64?
+    }
+
+    /// Syncs after a change to `id` on Milton, and the version of `id` the journal holds then;
+    /// nil when the sync did not go through (nothing in the journal is known to hold the
+    /// change) or the journal could not be read.
+    private func syncAfterChange(of id: String) async -> Int64? {
+        guard await syncNow().completed else { return nil }
+        return (try? await libraryVersion(id)) ?? nil
+    }
+
     /// Renames a speaker of `recording` for `account`, the account shown when the name was
     /// given (the request goes only as that account, `RequestOwner`).
-    func rename(recording: String, speaker: String, to name: String?, account: String?) async -> ActionResult {
-        guard let account else { return .failed("Not renamed: sign in first.") }
+    func rename(recording: String, speaker: String, to name: String?, account: String?) async -> Changed {
+        guard let account else { return Changed(result: .failed("Not renamed: sign in first.")) }
         do {
             _ = try await api.renameSpeaker(recording: recording, speaker: speaker, SpeakerRename(displayName: name), account: account)
-            // Milton keeps the new name as a new version of the recording (a new sync_seq): sync
-            // so the library, the open detail and the transcripts folder show it now.
-            await syncNow()
-            return .ok
         } catch {
             await refreshAuthState()
-            return .failed("Not renamed: \(Self.describe(error))")
+            return Changed(result: .failed("Not renamed: \(Self.describe(error))"))
         }
+        // Milton keeps the new name as a new version of the recording (a new sync_seq): sync
+        // so the library, the open detail and the transcripts folder show it now.
+        return Changed(result: .ok, version: await syncAfterChange(of: recording))
     }
 
     /// Retry on a recording Milton holds as failed or paused (this Mac no longer has its
     /// audio): the outcome in plain words, then a sync so the library shows the new status.
-    func retryOnServer(_ id: String, account: String?) async -> ActionResult {
-        guard let account else { return .failed("Not retried: sign in first.") }
+    func retryOnServer(_ id: String, account: String?) async -> Changed {
+        guard let account else { return Changed(result: .failed("Not retried: sign in first.")) }
         let outcome = await api.retryRecording(id, account: account)
-        await syncNow()
-        if case .underWay = outcome { return .done(outcome.message) }
-        return .failed(outcome.message)
+        let version = await syncAfterChange(of: id)
+        if case .underWay = outcome { return Changed(result: .done(outcome.message), version: version) }
+        return Changed(result: .failed(outcome.message), version: version)
     }
 
-    func resummarize(_ id: String, account: String?) async -> ActionResult {
-        guard let account else { return .failed("Not summarized again: sign in first.") }
+    func resummarize(_ id: String, account: String?) async -> Changed {
+        guard let account else { return Changed(result: .failed("Not summarized again: sign in first.")) }
         do {
             _ = try await api.resummarize(id, account: account)
-            await syncNow()
-            return .done("Summarizing again; the new summary shows when Milton has it.")
         } catch {
             await refreshAuthState()
-            return .failed("Not summarized again: \(Self.describe(error))")
+            return Changed(result: .failed("Not summarized again: \(Self.describe(error))"))
         }
+        return Changed(result: .done("Summarizing again; the new summary shows when Milton has it."),
+                       version: await syncAfterChange(of: id))
     }
 
     /// Deletes everywhere (`LocalStore.deleteEverywhere`). Done only when Milton deleted it

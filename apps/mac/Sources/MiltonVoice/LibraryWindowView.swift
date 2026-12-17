@@ -163,29 +163,36 @@ struct RecordingDetailView: View {
     /// This account's local recording behind it, while it is not yet safely on Milton.
     var held: RecoveryJournal.Recording? { (model.attention + model.waiting).first { $0.serverID == id } }
 
-    /// Runs one action at a time; what it came to goes beside the action row. Unless
-    /// `reload` is false the detail then reloads once, always: whether a new version of the
-    /// recording also reloads it depends on the list noticing it, and a detail whose last
-    /// load failed may already be behind. One load runs at a time and a version change
-    /// waits for the one running (`requestLoad`), so a reload that a version change also
-    /// asks for costs one read.
-    private func run(_ key: String? = nil, reload: Bool = true, then: (@MainActor (ActionResult) -> Void)? = nil,
+    /// Runs one action at a time; what it came to goes beside the action row.
+    private func run(_ key: String? = nil, then: (@MainActor (ActionResult) -> Void)? = nil,
                      _ action: @escaping @MainActor () async -> ActionResult) {
         let id = id, model = model
         model.perform(key ?? self.key, title: detail?.title ?? "Untitled recording",
                       // Its detail is the one on screen now: not merely still in the library.
-                      stillShown: { model.displayedDetail == id },
-                      then: { result in
-                          then?(result)
-                          guard reload else { return }
-                          requestLoad(.always)
-                      }, action)
+                      stillShown: { model.displayedDetail == id }, then: then, action)
+    }
+
+    /// Runs an action that changes the recording on Milton, then shows the change with one
+    /// load: it asks for the version the action's sync brought (`AppModel.Changed`), which the
+    /// load a version change starts asks for too, so whichever runs first satisfies both. An
+    /// action that succeeded with no version to wait for (its sync did not go through, or it
+    /// syncs later) loads once whatever is shown; one that failed changed nothing.
+    private func change(_ key: String? = nil, _ action: @escaping @MainActor () async -> AppModel.Changed) {
+        let id = id, model = model
+        run(key) {
+            let changed = await action()
+            // Only while this detail is still the one on screen.
+            if model.displayedDetail == id {
+                if let version = changed.version { requestLoad(.unlessShown(version)) } else if !changed.result.failed { requestLoad(.always) }
+            }
+            return changed.result
+        }
     }
 
     /// The account is the one shown when the name was given.
     private func rename(_ speaker: String, to name: String?) {
         let id = id, model = model, account = model.accountKey
-        run("\(key):\(speaker)") { await model.rename(recording: id, speaker: speaker, to: name, account: account) }
+        change("\(key):\(speaker)") { await model.rename(recording: id, speaker: speaker, to: name, account: account) }
     }
 
     var body: some View {
@@ -217,7 +224,7 @@ struct RecordingDetailView: View {
                 // The detail stays until Milton has deleted it; a failure is said beside the
                 // actions, or listed under On this Mac if the detail has closed meanwhile.
                 let model = model, onDeleted = onDeleted
-                run(reload: false, then: { if $0 == .ok { onDeleted() } }) {
+                run(then: { if $0 == .ok { onDeleted() } }) {
                     if let localID = target.localID {
                         await model.deleteHeld(localID, account: target.account, shownAs: target.serverID)
                     } else { await model.delete(target.serverID, account: target.account) }
@@ -257,9 +264,10 @@ struct RecordingDetailView: View {
         }
     }
 
-    /// A load asked for: `always` (an action's reload or Try again, whose change a load
-    /// already running may have started before), or `unlessShown` a version (the journal's,
-    /// nil before it is read), which a detail already at that version or newer satisfies.
+    /// A load asked for: `always` (Try again, or an action with no version to wait for, whose
+    /// change a load already running may have started before), or `unlessShown` a version
+    /// (the journal's or an action's sync's, nil before it is read), which a detail already at
+    /// that version or newer satisfies.
     private enum LoadRequest {
         case always
         case unlessShown(Int64?)
@@ -317,20 +325,24 @@ struct RecordingDetailView: View {
         HStack {
             // Each action takes what it acts on (this recording's id, this Mac's recording
             // behind it, the account and folder shown) when it is pressed.
-            Button("Copy Markdown") { let root = model.transcriptsFolder; run(reload: false) { await model.copyMarkdown(id, root: root) } }
+            Button("Copy Markdown") { let root = model.transcriptsFolder; run { await model.copyMarkdown(id, root: root) } }
                 .disabled(file == nil)
-            Button("Reveal in Finder") { let root = model.transcriptsFolder; run(reload: false) { await model.revealInFinder(id, root: root) } }
+            Button("Reveal in Finder") { let root = model.transcriptsFolder; run { await model.revealInFinder(id, root: root) } }
                 .disabled(file == nil)
-            Button("Re-summarize") { let account = model.accountKey; run { await model.resummarize(id, account: account) } }
+            Button("Re-summarize") { let account = model.accountKey; change { await model.resummarize(id, account: account) } }
                 .disabled(!(d.status == "ready" || d.status == "summary_failed"))
             if let h = held {
                 // This Mac's recording behind it decides (`Recording.uploadAction`): none when no
                 // upload of it can succeed.
                 if let action = h.uploadAction {
-                    Button(action.label) { let localID = h.id, account = model.accountKey; run { await model.retry(localID, account: account) } }
+                    // Its sync runs after it (`AppModel.retry`): no version to wait for yet.
+                    Button(action.label) {
+                        let localID = h.id, account = model.accountKey
+                        change { AppModel.Changed(result: await model.retry(localID, account: account)) }
+                    }
                 }
             } else if d.status == "failed" || d.status == "quota_paused" {
-                Button("Retry") { let account = model.accountKey; run { await model.retryOnServer(id, account: account) } }
+                Button("Retry") { let account = model.accountKey; change { await model.retryOnServer(id, account: account) } }
             }
             Spacer()
             Button("Delete…", role: .destructive) { deleteTarget = DeleteTarget(account: model.accountKey, localID: held?.id, serverID: id) }

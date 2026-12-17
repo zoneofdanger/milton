@@ -460,9 +460,9 @@ only in its own state.
   `[HH:MM:SS]` transcript, Copy Markdown, Reveal in Finder, Re-summarize, Retry and Delete.
   Delete closes it only once Milton has deleted it. Retry acts on audio this Mac holds,
   otherwise calls Milton's retry endpoint and says what it answered.
-- The open recording reloads when a sync brings a newer version and after each action on
-  it, one load at a time (a newer version the running load already brought loads nothing
-  more), never replacing a newer answer with an older one, and keeping any speaker name
+- The open recording reloads when a sync brings a newer version, one load at a time (a
+  newer version the running load already brought loads nothing more); an action on it
+  waits for the version its own sync brought, so its change is fetched once, never replacing a newer answer with an older one, and keeping any speaker name
   typed but not saved. It
   closes when the recording is deleted anywhere, the account changes or the person signs
   out.

@@ -614,7 +614,11 @@ Checked only by hand or not at all, because tests cannot reach the hardware or s
   restart after a configuration change, the system tap rebuild after an output change
   (only the decision to rebuild is tested), drift on real clocks, and the restart gaps the
   packager keeps as silence (tested only with written anchors, never with a real device
-  restart);
+  restart), and where each anchor lands (the converter's lack of latency and look-ahead
+  were measured on synthetic 48 kHz and 44.1 kHz buffers, never with real devices' buffer
+  sizes and timestamps);
+- a real full disk: a write that fails partway is tested with the process's file-size
+  limit, which stops a write the same way, never with a full volume;
 - starting and stopping the devices from a global queue instead of the main thread
   (built from Apple's documented behavior, never run with real devices), and Quit,
   logout, restart and shutdown waiting for the seal (only `QuitSeal`'s decision and budget

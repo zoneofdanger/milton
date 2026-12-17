@@ -23,9 +23,9 @@ final class AppModel {
     @ObservationIgnored private var background: Task<Void, Never>?
     @ObservationIgnored private var countdown: Task<Void, Never>?
     @ObservationIgnored private var silenceStopDeadline: Date?
-    /// Recordings whose capture failed: marked `damaged` before any crash recovery runs, in
-    /// case the journal refused that mark when capture stopped.
-    @ObservationIgnored private var failedCaptures: Set<String> = []
+    /// Recordings whose capture failed, with why: marked `damaged` before any crash recovery
+    /// runs, in case the journal refused that mark when capture stopped.
+    @ObservationIgnored private var failedCaptures: [String: String] = [:]
     /// Captures still ending off the main actor (a stop sealing, or the end an interrupted
     /// sleep seal queued), by recording: crash recovery leaves them alone, and Quit waits.
     @ObservationIgnored private var ending: [String: Task<Void, Never>] = [:]
@@ -232,14 +232,17 @@ final class AppModel {
                 created = s
                 let engine = CaptureEngine(session: s, onEvent: eventSink(for: s.id))
                 session = s // before start, so its first events are this recording's
+                systemAudio = .pending
                 try await Self.offMain { try engine.start() } // devices start off the main actor
                 capture = engine
                 isRecording = true
                 recordingStartedAt = Date()
-                systemAudio = .pending
                 clearCountdown()
                 lastError = nil
                 pill?.show()
+                // Capture can fail while the devices are still starting, before it counted
+                // as recording: stop it now, as the failure asked.
+                if let why = failedCaptures[s.id] { captureFailed(why) }
             } catch {
                 lastError = "Recording could not start: \(error)"
                 session = nil
@@ -335,18 +338,14 @@ final class AppModel {
 
     /// Events from the capture of `recording`; one from an earlier capture changes nothing.
     private func handle(_ event: CaptureEngine.Event, recording: String) {
-        guard session?.id == recording else {
-            if case .failed = event { failedCaptures.insert(recording) }
-            return
-        }
+        if case .failed(let why) = event { failedCaptures[recording] = why }
+        guard session?.id == recording else { return }
         switch event {
         case .levels(let l): levels = l
         case .permission(let v): systemAudio = v
         case .routeChange: break
         case .failed(let why):
-            failedCaptures.insert(recording)
-            stop(reason: "capture_failed")
-            lastError = "Recording stopped: \(why). What was recorded is kept on this Mac; choose Upload anyway or Discard."
+            if isRecording { captureFailed(why) } // still starting: `start` stops it once it has
         case .silence(let e, let remaining):
             switch e {
             case .warningStarted: startCountdown(remaining)
@@ -355,6 +354,11 @@ final class AppModel {
             case .capReached: stop(reason: "four_hour_cap", trimAt: RecordingLimits.maxRecordingSeconds)
             }
         }
+    }
+
+    private func captureFailed(_ why: String) {
+        stop(reason: "capture_failed")
+        lastError = "Recording stopped: \(why). What was recorded is kept on this Mac; choose Upload anyway or Discard."
     }
 
     /// `willSleep`: seal the open segments locally (F_FULLFSYNC, no network) right now.
@@ -427,7 +431,7 @@ final class AppModel {
         guard let journal else { return false }
         let prior = recovery
         let skip = Set(ending.keys)
-        let failed = failedCaptures
+        let failed = Set(failedCaptures.keys)
         let pass = Task { () -> Result<Set<String>, Error> in
             await prior?.value
             do { return .success(try await Self.offMain {
@@ -445,7 +449,7 @@ final class AppModel {
         recovery = Task { _ = await pass.value }
         switch await pass.value {
         case .success(let marked):
-            failedCaptures.subtract(marked)
+            for id in marked { failedCaptures[id] = nil }
             return true
         case .failure(let error):
             lastError = "Could not check recordings left open on this Mac: \(Self.describe(error))"

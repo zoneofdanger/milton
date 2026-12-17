@@ -1139,6 +1139,37 @@ test("a deletion waits for writes to settle while a removed recording still hold
   }
 });
 
+test("an utterance timed before the track's start is kept at its start, not refused by the segment check", async () => {
+  const f = await voiceFixture();
+  try {
+    const { userId, token } = await f.account("voice-early-times");
+    f.provider.provider.transcribeTrack = async (input) => ({
+      provider: "gemini",
+      model: "fixture-transcribe",
+      audioSeconds: input.durationMs / 1000,
+      utterances: [
+        {
+          speakerLabel: "A",
+          startMs: -500,
+          endMs: -100,
+          text: "Fictional early words.",
+          words: [],
+        },
+      ],
+    });
+    const { id } = await f.upload(token, { mic });
+    await f.call(token, "POST", `/v1/recordings/${id}/finalize`);
+    expect((await f.runTask(0)).body).toEqual({ status: "transcript_ready" });
+    expect(
+      await f.local.db.query(
+        sql`SELECT start_ms,end_ms FROM voice_segments WHERE user_id=${userId} AND recording_id=${id}`,
+      ),
+    ).toEqual([{ start_ms: 0, end_ms: 0 }]);
+  } finally {
+    await f.local.dispose();
+  }
+});
+
 test("a summary is stored as written, so search finds an email in it; the app's detail and the synced file serve it inert", async () => {
   const f = await voiceFixture();
   try {

@@ -1336,14 +1336,19 @@ export function voiceWorkerStore(db: StoreDatabase) {
           await tx.query(sql`INSERT INTO voice_segments(user_id,recording_id,speaker_id,seq,start_ms,end_ms,text,bleed_suppressed)
             SELECT ${lease.userId},${lease.recordingId}::uuid,x.speaker_id,x.seq,x.start_ms,x.end_ms,x.text,x.bleed_suppressed
             FROM jsonb_to_recordset(${JSON.stringify(
-              segments.map((s, seq) => ({
-                speaker_id: ids.get(s.speaker),
-                seq,
-                start_ms: Math.max(0, Math.round(s.start_ms)),
-                end_ms: Math.max(Math.round(s.start_ms), Math.round(s.end_ms)),
-                text: s.text,
-                bleed_suppressed: s.bleed_suppressed,
-              })),
+              segments.map((s, seq) => {
+                // The start clamped to the track, then the end to that
+                // start: voice_segments_times refuses any other order.
+                const start = Math.max(0, Math.round(s.start_ms));
+                return {
+                  speaker_id: ids.get(s.speaker),
+                  seq,
+                  start_ms: start,
+                  end_ms: Math.max(start, Math.round(s.end_ms)),
+                  text: s.text,
+                  bleed_suppressed: s.bleed_suppressed,
+                };
+              }),
             )}::jsonb) AS x(speaker_id uuid,seq int,start_ms int,end_ms int,text text,bleed_suppressed boolean)`);
         await rebuildChunks(tx, lease.userId, lease.recordingId);
         const reservation = (

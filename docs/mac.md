@@ -205,8 +205,12 @@ signed for distribution yet; the voice API it calls has been live since 2026-12-
   is never heard; if the tap cannot start, no tone plays. Zeros on both mean the
   permission is off, and the UI says so.
 - Each track gets a clock anchor (sample index, buffer host time) every 10 s, the index
-  being the track's own sample count, so converter tails move anchors exactly as they move
-  the recording. A device restart (above) is a discontinuity no alignment interpolates
+  being where that buffer's first frame lands on the track. It is counted from the input
+  frames given to the converter, whose sample-rate conversion starts with no latency
+  (measured), not from what the converter has emitted, which lags by what it holds back
+  (about 11 samples at 48 kHz and 12 at 44.1 kHz, so the two tracks would differ), and from
+  where that converter took the track over, so a previous converter's tail moves anchors
+  exactly as it moves the recording; a buffer that emits nothing still anchors its time. A device restart (above) is a discontinuity no alignment interpolates
   across; a device change that restarts nothing journals nothing.
   When packaging a dual-track recording with anchors on both tracks, both tracks go on one
   common timeline. Each track is a run of stretches, one per device clock; a stretch that

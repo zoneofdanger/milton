@@ -295,6 +295,46 @@ final class AudioCoreTests: TempDirTestCase {
         XCTAssertEqual(try j.discontinuities(s.id, track: "mic"), [boundary])
     }
 
+    /// Each anchor names the track sample where its buffer's first input frame lands, on both
+    /// tracks alike, though their converters hold back different amounts (48 kHz mic in 4,096
+    /// frame buffers, 44.1 kHz system audio in 512): counting what the converter had emitted
+    /// put every anchor after the first about 11 samples late on the mic and 12 on the system
+    /// track (0.69 and 0.76 ms), read by packaging as clock offset and drift.
+    func testAnchorsNameWhereTheirBuffersFirstFrameLands() throws {
+        let j = try RecoveryJournal(directory: tmp.appendingPathComponent("j"))
+        let s = try RecordingSession(journal: j, captureMode: .dualTrack)
+        let engine = CaptureEngine(session: s) { _ in }
+        let micFmt = AVAudioFormat(standardFormatWithSampleRate: 48_000, channels: 1)!
+        let sysFmt = AVAudioFormat(standardFormatWithSampleRate: 44_100, channels: 2)!
+        try engine.prepareForTesting(micFormat: micFmt, systemFormat: sysFmt)
+        let t0 = 1_000.0
+        var fed: [String: Int] = ["mic": 0, "system": 0]
+        for second in 1...25 {
+            for (track, fmt, size) in [("mic", micFmt, 4_096), ("system", sysFmt, 512)] {
+                let rate = Int(fmt.sampleRate)
+                while fed[track]! < second * rate {
+                    let buf = AVAudioPCMBuffer(pcmFormat: fmt, frameCapacity: AVAudioFrameCount(size))!
+                    buf.frameLength = AVAudioFrameCount(size)
+                    for c in 0..<Int(fmt.channelCount) {
+                        for i in 0..<size { buf.floatChannelData![c][i] = 0.2 * sin(Float(fed[track]! + i) * 0.05) }
+                    }
+                    engine.deliverForTesting(track: track, buf, hostTime: HostClock.ticks(seconds: t0 + Double(fed[track]!) / fmt.sampleRate))
+                    fed[track]! += size
+                }
+            }
+            engine.drainForTesting()
+        }
+        _ = try engine.stop(reason: "user_stop")
+        for track in ["mic", "system"] {
+            let anchors = try j.anchors(s.id, track: track)
+            XCTAssertEqual(anchors.count, 3, track)
+            for a in anchors {
+                let truth = (a.hostSeconds - t0) * PCM.sampleRate
+                XCTAssertEqual(Double(a.sampleIndex), truth, accuracy: 1, "\(track) anchor at \(a.sampleIndex)")
+            }
+        }
+    }
+
     /// System audio permission denied, decided by the probe: the system track reaches its 3 s
     /// window of zeros first, so it is the probe's next buffer that decides. The app still
     /// hears the verdict, once, through the same capture queue the devices feed.

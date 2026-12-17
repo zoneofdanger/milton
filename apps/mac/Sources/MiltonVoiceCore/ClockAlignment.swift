@@ -114,17 +114,17 @@ extension AnchorTimeline {
 }
 
 /// Emits an anchor every `interval` seconds of a track's samples, stamped with the input
-/// buffer's `mHostTime`. It keeps no count of its own: the caller passes the track's real
-/// sample count (`RecordingSession.frames`), which converter tails and dropped buffers move
-/// exactly as they move the recording.
+/// buffer's `mHostTime`. It keeps no count of its own: the caller passes the track sample
+/// where the buffer's first input frame lands (`TrackConverter.nextInputSample`, counted from
+/// where that converter took the track over, so a previous converter's tail moves it exactly
+/// as it moves the recording).
 public struct ClockAnchorTracker: Sendable {
     public var interval: Double
     private var nextAnchorAt: Int64 = 0
     public init(interval: Double = 10) { self.interval = interval }
 
-    /// Call before appending a converted buffer whose first sample will be the track's sample
-    /// `sampleIndex` and whose first input frame was captured at `hostTime`. Returns an
-    /// anchor when one is due.
+    /// Call for each input buffer whose first frame lands on the track's sample `sampleIndex`
+    /// and was captured at `hostTime`. Returns an anchor when one is due.
     public mutating func onBuffer(at sampleIndex: Int64, hostTime: UInt64) -> ClockAnchor? {
         guard sampleIndex >= nextAnchorAt else { return nil }
         nextAnchorAt = sampleIndex + Int64(interval * PCM.sampleRate)

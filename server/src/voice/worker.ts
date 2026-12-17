@@ -35,6 +35,7 @@ import {
   clearRecordingStorage,
   DELETE_CONCURRENCY,
   recordingPrefixes,
+  stoppedByBudget,
   sttRawPrefix,
   type GcsClient,
 } from "./gcs";
@@ -246,17 +247,6 @@ export const stageOverdueLine = (stage: "transcribe" | "summarize") =>
     stage,
   });
 
-/** Whether `error` is a call stopped because its budget ran out, rather
- * than a fault: a timed-out or aborted call once the budget is `spent`.
- * With budget left the same errors are faults: a metadata token's own 5 s
- * timeout (google.ts), for one. */
-const stoppedByBudget = (error: unknown, spent: boolean) =>
-  spent &&
-  typeof error === "object" &&
-  error !== null &&
-  "name" in error &&
-  (error.name === "TimeoutError" || error.name === "AbortError");
-
 /** The line printed for a stage task whose body does not parse: a broken
  * task shape (an enqueue and the worker disagreeing), which would otherwise
  * end with 200 unseen. The stage only; never the payload. ERROR, so it counts
@@ -457,6 +447,7 @@ export function createVoiceWorker(
           recordingId: lease.recordingId,
           captureMode: lease.recording.capture_mode,
           tracks,
+          personRetries: lease.recording.person_retries,
         },
       );
     } catch (error) {
@@ -639,11 +630,14 @@ export function createVoiceWorker(
       if (marked.settleMs > 0) await sleep(marked.settleMs);
     }
     // A prefix past DELETE_PREFIX_LIMIT (gcs.ts) says what remains, and the
-    // next pass goes on.
+    // next pass goes on. The budget is checked before each prefix (the
+    // first's by the check after a pass) and each row batch, so a call
+    // answers not finished within PURGE_TIMEOUT_MS instead of being cut off.
     for (;;) {
       let remaining = 0;
       let deleted = 0;
-      for (const prefix of accountPrefixes(userId)) {
+      for (const [n, prefix] of accountPrefixes(userId).entries()) {
+        if (n > 0 && spent()) return unfinished();
         const prefixResult = await deps.gcs.deletePrefix(prefix);
         remaining += prefixResult.remaining;
         deleted += prefixResult.deleted;
@@ -655,11 +649,11 @@ export function createVoiceWorker(
     }
     // A batch short of full was the last.
     if (phase === "pre-erase")
-      while (
-        (await store.deleteRecordings(userId, PURGE_ROW_BATCH)) ===
-        PURGE_ROW_BATCH
-      )
+      for (;;) {
         if (spent()) return unfinished();
+        const rows = await store.deleteRecordings(userId, PURGE_ROW_BATCH);
+        if (rows < PURGE_ROW_BATCH) break;
+      }
     return reply({ finished: true });
   }
 

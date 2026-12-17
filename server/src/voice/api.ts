@@ -34,6 +34,7 @@ import { API_REQUEST_TIMEOUT_MS, type VoiceApiConfig } from "./config";
 import {
   audioObject,
   clearRecordingStorage,
+  stoppedByBudget,
   stagingObject,
   type GcsClient,
 } from "./gcs";
@@ -477,18 +478,21 @@ export function createVoiceApi(config: VoiceApiConfig, deps: VoiceApiDeps) {
    * check just before the removal may still write a window after this, so
    * the tombstone keeps what it owes until the reaper clears it again once
    * no such write can land, and only then is it confirmed
-   * (RECORDING_SETTLE_SECONDS); the removal stands either way. */
+   * (RECORDING_SETTLE_SECONDS); the removal stands either way. Stopped by
+   * the clean-up deadline it logs nothing: the reaper finishes it. */
   async function clearStorage(access: Access, removed: RecordingRow) {
+    const signal = cleanupSignal();
     try {
       await clearRecordingStorage(
         deps.gcs,
         access.userId,
         removed.id,
         sessionUris(removed.upload_sessions),
-        { signal: cleanupSignal() },
+        { signal },
       );
     } catch (error) {
-      logUnexpected("voice_clear_storage", error);
+      if (!stoppedByBudget(error, signal.aborted))
+        logUnexpected("voice_clear_storage", error);
     }
   }
 

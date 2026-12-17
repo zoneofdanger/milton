@@ -82,8 +82,10 @@ const callMs = (audioMs: number) =>
 const KEPT_VERSION = 1;
 /** Paid replies a window (or piece) may return that cannot be read before it
  * fails, not retryable: each is a paid call, so a window unreadable every
- * time costs at most 5 paid calls (one more for each Retry while its count is
- * kept) rather than one on every try of the whole schedule. An unreadable
+ * time costs at most 5 paid calls for each Retry (a person's Retry starts
+ * every window's count again: the count records the recording's
+ * person_retries it was kept under) rather than one on every try of the
+ * whole schedule. An unreadable
  * reply usually reads on the next call, so one costs its try nothing more.
  * Why 5: a try that ends with an unreadable reply waits by that window's own
  * count (store.ts, release: RETRY_SECONDS[count - 1]), whatever else the try
@@ -99,12 +101,17 @@ export const UNREADABLE_TRIES = 5;
  * straight to its pieces instead of paying for the cut-off call again; or,
  * for a window (or piece) the model refused to transcribe (blocked), that it
  * did, so a retry fails it again without paying for it again; or how many of
- * its paid replies could not be read (UNREADABLE_TRIES). Unknown keys are
+ * its paid replies could not be read (UNREADABLE_TRIES) since the person's
+ * Retry numbered `retries` (none: read as another Retry's). Unknown keys are
  * dropped as it is read (z.object), never refused. */
 const keptWindow = z.union([
   z.object({ v: z.literal(KEPT_VERSION), truncated: z.literal(true) }),
   z.object({ v: z.literal(KEPT_VERSION), blocked: z.literal(true) }),
-  z.object({ v: z.literal(KEPT_VERSION), unreadable: z.int().min(1) }),
+  z.object({
+    v: z.literal(KEPT_VERSION),
+    unreadable: z.int().min(1),
+    retries: z.int().min(0).optional(),
+  }),
   z.object({
     v: z.literal(KEPT_VERSION),
     audioSeconds: z.number().min(0),
@@ -430,6 +437,9 @@ export async function transcribeRecording(
     recordingId: string;
     captureMode: CaptureMode;
     tracks: AudioTrack[];
+    /** The person's Retries so far (person_retries): an unreadable count
+     * kept under another number is not this Retry's. */
+    personRetries: number;
   },
 ): Promise<TranscriptResult> {
   const result: TranscriptResult = {
@@ -543,7 +553,10 @@ export async function transcribeRecording(
       track.seconds += reused.audioSeconds * owned(w, owns);
       return reused.utterances;
     }
-    const unreadable = typeof reused === "object" ? reused.unreadable : 0;
+    const unreadable =
+      typeof reused === "object" && reused.retries === recording.personRetries
+        ? reused.unreadable
+        : 0;
     // Its last allowed reply kept while a sibling's error that may pass
     // ended the try: it fails now, paying for nothing more.
     if (unreadable >= UNREADABLE_TRIES)
@@ -625,7 +638,11 @@ export async function transcribeRecording(
               error.code === "malformed_response"
             ) {
               deps.onUnreadable?.(unreadable + 1);
-              await keep({ v: KEPT_VERSION, unreadable: unreadable + 1 });
+              await keep({
+                v: KEPT_VERSION,
+                unreadable: unreadable + 1,
+                retries: recording.personRetries,
+              });
               if (unreadable + 1 >= UNREADABLE_TRIES)
                 throw new TranscriptionError(
                   "malformed_response",

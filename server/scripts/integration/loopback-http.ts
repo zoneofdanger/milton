@@ -10,7 +10,7 @@ import { lookupIdentityAccount } from "../../src/store";
 import { createConnectionKey } from "../../src/store/connection-keys";
 import { backgroundSettled, postgresDatabase } from "../../src/store/database";
 import { readSecrets } from "../e2e";
-import { RUN_DEADLINE_MS } from "../finish";
+import { finishPurge, RUN_DEADLINE_MS } from "../finish";
 import {
   browser,
   CheckError,
@@ -1050,9 +1050,11 @@ export const loopbackHttpStages: readonly IntegrationStage<ServerIntegrationCont
             )
           ).rows;
           const finished = await advanceOperation(
-            {
-              ...lb.appConfig,
-              voicePurge: {
+            lb.appConfig,
+            stalled!,
+            undefined,
+            finishPurge(
+              {
                 url: "http://127.0.0.1:9",
                 secret: "fictional-voice-purge-secret-0123456789",
                 fetch: async (_input, init) => {
@@ -1062,10 +1064,8 @@ export const loopbackHttpStages: readonly IntegrationStage<ServerIntegrationCont
                   return Response.json({ finished: true });
                 },
               },
-            },
-            stalled!,
-            undefined,
-            Date.now() + RUN_DEADLINE_MS,
+              Date.now() + RUN_DEADLINE_MS,
+            ),
           );
           assert.equal(finished.progress, "complete");
           await backgroundSettled();

@@ -242,10 +242,11 @@ spec: [deletion finishes](../research/deletion-finishes-spec-2026-12-09.md)).
   database login, whose grants cover every step, and Stripe's key. No new secret, service
   account, grant or HTTP route; it reads `admitRuntimeConfig`, so it needs the payload's
   admission values too, which it does not use.
-- **Settings.** As `milton-e2e-daily`: one task, no retries, a 300-second task timeout
-  (`TASK_TIMEOUT_MS`: the run starts no operation after `BUDGET_MS` and no voice purge
-  call that could end after `RUN_DEADLINE_MS`, `server/scripts/finish.ts`), 1 CPU and
-  512 MiB. Cloud Scheduler triggers it
+- **Settings.** As `milton-e2e-daily`: one task, no retries, a 600-second task timeout
+  (`TASK_TIMEOUT_MS`, declared in `server/deploy/voice-runtime.json`: the first
+  operation of a run gets both voice purge calls and the erase; the run starts no
+  operation after `BUDGET_MS` and no voice purge call that could end after
+  `RUN_DEADLINE_MS`, `server/scripts/finish.ts`), 1 CPU and 512 MiB. Cloud Scheduler triggers it
   every 15 minutes, off the maintenance job's quarter-hours (`5,20,35,50 * * * *` UTC), as
   `milton-auth-cron@`.
 - **Alerts.** `milton-finish` pages on a day-old incomplete operation, two failed runs in
@@ -265,7 +266,7 @@ gcloud run jobs create milton-finish \
   --args=server/dist/finish.js \
   --set-env-vars=MILTON_ENCRYPTED_ENV_FILE=/run/milton/.env \
   --set-secrets=/run/milton/.env=milton-admit-env:<ENV_VERSION>,DOTENV_PRIVATE_KEY=milton-admit-key:<KEY_VERSION> \
-  --tasks=1 --parallelism=1 --max-retries=0 --task-timeout=300s \
+  --tasks=1 --parallelism=1 --max-retries=0 --task-timeout=600s \
   --cpu=1 --memory=512Mi \
   --labels=app=milton,component=finish
 gcloud run jobs add-iam-policy-binding milton-finish \

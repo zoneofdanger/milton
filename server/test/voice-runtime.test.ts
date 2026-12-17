@@ -25,6 +25,15 @@ import {
   loadVoiceRuntime,
   type Described,
 } from "../scripts/voice-runtime";
+import {
+  ERASE_MS,
+  RUN_DEADLINE_MS,
+  STRIPE_STEP_MS,
+  TASK_TIMEOUT_MS,
+  TURN_MS,
+} from "../scripts/finish";
+import { PURGE_BUDGET_MS, PURGE_TIMEOUT_MS } from "../src/voice/purge-client";
+import { ACCOUNT_SETTLE_SECONDS } from "../src/voice/store";
 
 const settings = loadVoiceRuntime();
 const api = settings.services["milton-voice"];
@@ -93,6 +102,33 @@ test("the committed voice settings hold every relation the code relies on", () =
   expect(API_REQUEST_TIMEOUT_MS).toBeGreaterThan(VOICE_STATEMENT_TIMEOUT_MS);
   expect(api.invokers).toEqual(["allUsers"]);
   expect(worker.invokers).not.toContain("allUsers");
+});
+
+test("milton-finish's constants are the declared job's, and one run fits a voice deletion's pre-erase, erase and post-erase", () => {
+  const job = settings.finishJob;
+  expect(job.taskTimeoutSeconds * 1000).toBe(TASK_TIMEOUT_MS);
+  // Four runs an hour, 15 minutes apart: one turn each.
+  const minutes = /^([\d,]+) \* \* \* \*$/
+    .exec(job.schedule)![1]!
+    .split(",")
+    .map(Number);
+  expect(
+    minutes.map((m, n) => (minutes[n + 1] ?? minutes[0]! + 60) - m),
+  ).toEqual([15, 15, 15, 15]);
+  expect(TURN_MS).toBe(15 * 60_000);
+  // A run ends before the next begins.
+  expect(TASK_TIMEOUT_MS).toBeLessThan(TURN_MS);
+  // A call's budget covers the pre-erase's wait for writes in flight, and
+  // the worker's request outlasts the call.
+  expect(PURGE_BUDGET_MS).toBeGreaterThan(ACCOUNT_SETTLE_SECONDS * 1000);
+  expect(PURGE_TIMEOUT_MS).toBeLessThan(worker.timeoutSeconds * 1000);
+  // The operation a run starts first: Stripe's step, a whole pre-erase call,
+  // the erase and a whole post-erase call, by the purge's deadline; what
+  // follows its last call fits in the rest of the task's time.
+  expect(
+    STRIPE_STEP_MS + PURGE_TIMEOUT_MS + ERASE_MS + PURGE_TIMEOUT_MS,
+  ).toBeLessThanOrEqual(RUN_DEADLINE_MS);
+  expect(ERASE_MS).toBeLessThan(TASK_TIMEOUT_MS - RUN_DEADLINE_MS);
 });
 
 const service = (
@@ -438,8 +474,9 @@ test("the reap job must send the worker's secret, and the bucket must grant obje
     `bucket milton-voice-app: does not grant roles/storage.objectViewer to ${gemini.member} under condition "gemini-reads-sent-audio"`,
     `bucket milton-voice-app: also grants roles/storage.objectViewer to ${gemini.member} unconditionally`,
   ]);
-  // A condition of the same title that reads more, an extra reader and a
-  // custom role are named; a role that cannot read objects is not.
+  // A condition of the same title that reads more, an extra reader, a
+  // custom role and any other role (this one lists every object's name)
+  // are named.
   const wider = live();
   const bindings = (wider.bucketPolicy as any).bindings;
   bindings.find((b: any) => b.condition).condition.expression =
@@ -460,6 +497,7 @@ test("the reap job must send the worker's secret, and the bucket must grant obje
     `bucket milton-voice-app: also grants roles/storage.objectViewer to ${gemini.member} under condition "gemini-reads-sent-audio" with another expression than the file's`,
     "bucket milton-voice-app: also grants roles/storage.objectViewer to allUsers unconditionally",
     "bucket milton-voice-app: also grants projects/fictional/roles/reader to user:fictional@example.com unconditionally",
+    "bucket milton-voice-app: also grants roles/storage.legacyBucketReader to user:fictional@example.com unconditionally",
   ]);
   // A policy that could not be read grants nothing the file declares.
   expect(drift(settings, { ...live(), bucketPolicy: {} })).toHaveLength(

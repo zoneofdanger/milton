@@ -11,7 +11,12 @@ import { createConnectionKey } from "../../src/store/connection-keys";
 import { postgresDatabase } from "../../src/store/database";
 import { secret, type ServerIntegrationContext } from "./context";
 import type { IntegrationStage } from "../../../scripts/integration-runner.mts";
-import { finishStalled, RUN_DEADLINE_MS, runFinish } from "../finish";
+import {
+  finishPurge,
+  finishStalled,
+  RUN_DEADLINE_MS,
+  runFinish,
+} from "../finish";
 import { registerAssistant } from "./auth-and-mcp";
 
 /** The app session a native sign-in makes now: its authority, its session
@@ -778,10 +783,10 @@ export const lifecycleAndBillingStages: readonly IntegrationStage<ServerIntegrat
         ).rows;
         const finish = (voicePurge?: VoicePurgeConfig) =>
           advanceOperation(
-            { ...config, ...(voicePurge ? { voicePurge } : {}) },
+            config,
             stalled!,
             undefined,
-            Date.now() + RUN_DEADLINE_MS,
+            finishPurge(voicePurge, Date.now() + RUN_DEADLINE_MS),
           );
         await assert.rejects(finish());
         assert.equal(

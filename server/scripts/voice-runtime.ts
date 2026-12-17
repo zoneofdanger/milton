@@ -3,7 +3,7 @@
 // request timeout, the queue's dispatch cap, retries and state, the reap job's
 // schedule, state, method, target and secret header, and the bucket's one-day
 // deletes of staging/ and stt-raw/, soft delete and versioning off, public
-// access prevented, uniform access and who may read or write its objects),
+// access prevented, uniform access and every grant on it),
 // and server/test/voice-runtime.test.ts checks every relation the code
 // assumes against it. This compares the file with production, read only:
 // each service, its invokers, the queue, the reap job, the bucket and its
@@ -67,6 +67,16 @@ export type VoiceRuntime = {
     uri: string;
     invoker: string;
   };
+  /** milton-finish, the voice purge's one caller: its task timeout and
+   * schedule, which server/scripts/finish.ts's constants assume
+   * (voice-runtime.test.ts). Not compared with production here; it is set
+   * as docs/deploy/cloud.md gives. */
+  finishJob: {
+    name: string;
+    taskTimeoutSeconds: number;
+    schedule: string;
+    timeZone: string;
+  };
   bucket: {
     name: string;
     /** Each prefix's lifecycle rule: deleted this many days after it was
@@ -84,8 +94,8 @@ export type VoiceRuntime = {
     publicAccessPrevention: string;
     /** true: IAM alone grants access, never a per-object ACL. */
     uniformBucketLevelAccess: boolean;
-    /** Every grant of a role that reads or writes objects (OBJECT_ROLES),
-     * one member each: production must hold exactly these. */
+    /** Every grant on the bucket, one member each, but the project's
+     * convenience members: production must hold exactly these. */
     objectAccess: ObjectGrant[];
   };
 };
@@ -108,26 +118,6 @@ export type Described = {
   bucketPolicy: unknown;
 };
 
-/** Cloud Storage's predefined roles that read or write object data
- * (cloud.google.com/storage/docs/access-control/iam-roles): a grant of any
- * other storage role cannot reach a recording's audio or transcript. A
- * custom role (projects/… or organizations/…) is compared too, as its
- * permissions cannot be read from the policy. */
-const OBJECT_ROLES = new Set([
-  "roles/storage.admin",
-  "roles/storage.objectAdmin",
-  "roles/storage.objectUser",
-  "roles/storage.objectCreator",
-  "roles/storage.objectViewer",
-  "roles/storage.legacyBucketOwner",
-  "roles/storage.legacyBucketWriter",
-  "roles/storage.legacyObjectOwner",
-  "roles/storage.legacyObjectReader",
-]);
-const objectRole = (role: string) =>
-  OBJECT_ROLES.has(role) ||
-  role.startsWith("projects/") ||
-  role.startsWith("organizations/");
 /** Convenience members (projectOwner:, projectEditor:, projectViewer:)
  * that a bucket is created with: they name the project's own owners,
  * editors and viewers, whose access comes from the project's roles, which no
@@ -397,15 +387,15 @@ export function drift(desired: VoiceRuntime, live: Described): string[] {
     out.push(
       `bucket ${desired.bucket.name}: lifecycle is ${JSON.stringify([...rules].sort())}, the file says ${JSON.stringify([...want].sort())}`,
     );
-  // Who may read or write objects: each grant production holds of a role
-  // that reaches object data, against the file's, its condition compared by
-  // title and expression. One missing and one extra each get a line.
+  // Who may do anything with the bucket: each grant production holds, of
+  // any role (a bucket role can list every object's name), against the
+  // file's, its condition compared by title and expression. One missing and
+  // one extra each get a line.
   const granted: ObjectGrant[] = (
     (obj(live.bucketPolicy).bindings as Json[] | undefined) ?? []
   ).flatMap((binding) => {
     const b = obj(binding);
     const role = String(b.role ?? "");
-    if (!objectRole(role)) return [];
     const condition = obj(b.condition);
     return ((b.members as string[] | undefined) ?? [])
       .filter((member) => !convenience(member))

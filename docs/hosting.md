@@ -255,10 +255,10 @@ All under `server/scripts/`.
   its presence is read), the bucket's lifecycle rules, which may condition only on age
   and prefix, soft delete retention, object versioning (off: a deleted object would
   stay as a noncurrent version), public access prevention and uniform access, and the
-  bucket's IAM policy (`gcloud storage buckets get-iam-policy`): every grant of a role
-  that reads or writes objects (the predefined object and legacy-writer roles, and
-  any custom role) must be one the file's `objectAccess` lists, member, role and
-  condition title and expression alike, and each listed must be held; the project's
+  bucket's IAM policy (`gcloud storage buckets get-iam-policy`): every grant, of any
+  role (a bucket role can list every object's name), must be one the file's
+  `objectAccess` lists, member, role and condition title and expression alike, and
+  each listed must be held; the project's
   convenience members (`projectOwner:` and the like) are not compared, as their
   access comes from the project) with production through `gcloud … --format=json`,
   read only, printing one line per setting that differs (never the job's secret

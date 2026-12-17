@@ -4,14 +4,14 @@
 // record in milton_app.voice_purge, and a purge that fails stops the deletion
 // before anything is erased. The worker runs in process over a stand-in
 // Cloud Storage; fictional people and words only.
-import { expect, setSystemTime, spyOn, test } from "bun:test";
+import { expect, spyOn, test } from "bun:test";
 import { sql } from "drizzle-orm";
 import { appFor, browser, deletionFixture, operationIn } from "./auth-fixtures";
 import type { VoicePurgeConfig } from "../src/config";
 import { finishStalled, type FinishConfig } from "../scripts/finish";
 import { createVoiceWorker } from "../src/voice/worker";
 import { voiceStore } from "../src/voice/store";
-import { PURGE_BUDGET_MS } from "../src/voice/purge-client";
+import { WORKER_SECRET_HEADER } from "../src/voice/tasks";
 import {
   fakeGcs,
   fakeProvider,
@@ -45,11 +45,12 @@ async function voiceDeletion() {
   );
   // Every purge call, with whether the account's row still existed then.
   const calls: { phase: string; account: number }[] = [];
-  // down: no answer. answers: replies given instead of the worker's, each
-  // after `spend` ms of the call's time.
+  // down: no answer. answers: replies given instead of the worker's.
+  // before: run before each call reaches the worker.
   const state = {
     down: false,
-    answers: [] as { body: unknown; spend: number }[],
+    answers: [] as unknown[],
+    before: undefined as ((phase: string) => Promise<void>) | undefined,
   };
   const voicePurge: VoicePurgeConfig = {
     url: "http://127.0.0.1:9",
@@ -63,10 +64,10 @@ async function voiceDeletion() {
           await local.db.query(sql`SELECT 1 FROM users WHERE id=${userId}`)
         ).length,
       });
+      await state.before?.(phase);
       const given = state.answers.shift();
-      if (!given) return worker(new Request(input, init));
-      setSystemTime(new Date(Date.now() + given.spend));
-      return Response.json(given.body);
+      if (given === undefined) return worker(new Request(input, init));
+      return Response.json(given);
     },
   };
   // A finalized recording's audio and an upload still open.
@@ -180,7 +181,53 @@ test("a person's request ends Stripe and answers 202 without the worker; milton-
   }
 }, 30000);
 
-test("not finished is no error: a call that spent its budget is made again in the run, a sooner one (an old worker's answers) waits for the next run, and nothing is logged", async () => {
+test("voice stops at the person's confirmation, before any milton-finish run: a queued stage takes no lease and a voice request is refused", async () => {
+  const { fixture, confirm, worker, userId } = await voiceDeletion();
+  try {
+    const [queued] = await fixture.local.db.query<{
+      id: string;
+      stage_version: number;
+      status: string;
+    }>(
+      sql`SELECT id,stage_version,status FROM voice_recordings WHERE user_id=${userId} AND finalized_at IS NOT NULL`,
+    );
+    expect(queued!.status).toBe("transcribing");
+    expect((await confirm()).status).toBe(202);
+    const task = await worker(
+      new Request("http://worker.example/internal/voice/tasks/transcribe", {
+        method: "POST",
+        headers: {
+          [WORKER_SECRET_HEADER]: WORKER_SECRET,
+          "Content-Type": "application/json",
+        },
+        body: JSON.stringify({
+          user_id: userId,
+          recording_id: queued!.id,
+          stage_version: Number(queued!.stage_version),
+        }),
+      }),
+    );
+    expect(await task.json()).toEqual({ status: "account_unavailable" });
+    const [lease] = await fixture.local.db.query<{ lease_id: string | null }>(
+      sql`SELECT lease_id FROM voice_recordings WHERE id=${queued!.id}`,
+    );
+    expect(lease!.lease_id).toBeNull();
+    // No pre-erase ran: the account is not yet marked deleting.
+    const [marked] = await fixture.local.db.query<{ deleting: boolean }>(
+      sql`SELECT deleting FROM voice_accounts WHERE user_id=${userId}`,
+    );
+    expect(marked!.deleting).toBe(false);
+    await expect(
+      voiceStore(fixture.local.db, userId).settings(),
+    ).rejects.toMatchObject({
+      code: "account_unavailable",
+    });
+  } finally {
+    await fixture.dispose();
+  }
+}, 30000);
+
+test("not finished is no error: the phase waits for the next run, one call a run, and nothing is logged", async () => {
   const { fixture, calls, state, confirm, finish, purgeRow } =
     await voiceDeletion();
   const errors = spyOn(console, "error");
@@ -188,33 +235,58 @@ test("not finished is no error: a call that spent its budget is made again in th
   try {
     expect((await confirm()).status).toBe(202);
     // A worker from before this change: { finished: false, more: true } and
-    // { remaining: 0 } are not finished, and come back at once.
-    state.answers = [
-      { body: { finished: false, more: true }, spend: 0 },
-      { body: { remaining: 0 }, spend: 0 },
-    ];
+    // { remaining: 0 } are not finished.
+    state.answers = [{ finished: false, more: true }, { remaining: 0 }];
     expect(await finish()).toEqual({ found: 1, finished: 0, failed: 0 });
     expect(await finish()).toEqual({ found: 1, finished: 0, failed: 0 });
     expect(calls.map((c) => c.phase)).toEqual(["pre-erase", "pre-erase"]);
     expect(await purgeRow()).toEqual({ pre: false, purged: false });
     expect((await fixture.remains()).account).toBe(1);
-    // A call that worked its whole budget: called again at once.
-    calls.length = 0;
-    state.answers = [{ body: { finished: false }, spend: PURGE_BUDGET_MS }];
     expect(await finish()).toEqual({ found: 1, finished: 1, failed: 0 });
-    expect(calls.map((c) => c.phase)).toEqual([
-      "pre-erase",
-      "pre-erase",
-      "post-erase",
-    ]);
     expect(errors).not.toHaveBeenCalled();
     for (const spy of others)
       for (const [line] of spy.mock.calls)
         expect(String(line)).not.toMatch(/ERROR|unexpected_error/);
   } finally {
-    setSystemTime();
     errors.mockRestore();
     for (const spy of others) spy.mockRestore();
+    await fixture.dispose();
+  }
+}, 30000);
+
+test("objects left after the erase: the post-erase answers not finished, so the deletion is incomplete, native cleanup waits and storage_purged_at stays null; the next run completes it", async () => {
+  const { fixture, gcs, state, confirm, finish, purgeRow, userId } =
+    await voiceDeletion();
+  const native = async () =>
+    (
+      await fixture.local.db.query<{ app: string; native: string }>(
+        sql`SELECT l.progress AS app,f.progress AS native FROM milton_app.lifecycle l JOIN milton_guard.fixture_operation f ON f.operation_id=l.operation_id::text`,
+      )
+    )[0];
+  try {
+    expect((await confirm()).status).toBe(202);
+    // A late write found by the post-erase, which this run cannot delete.
+    const late = `stt-raw/${userId}/${crypto.randomUUID()}/mic-0.flac`;
+    state.before = async (phase) => {
+      if (phase !== "post-erase") return;
+      await gcs.client.write(late, new Uint8Array(10));
+      gcs.limits.deletePrefix = 0;
+    };
+    expect(await finish()).toEqual({ found: 1, finished: 0, failed: 0 });
+    expect((await fixture.remains()).account).toBe(0);
+    expect(await purgeRow()).toEqual({ pre: true, purged: false });
+    expect(await native()).toEqual({
+      app: "writing-erased",
+      native: "refused",
+    });
+    expect([...gcs.objects.keys()]).toEqual([late]);
+    state.before = undefined;
+    gcs.limits.deletePrefix = Number.POSITIVE_INFINITY;
+    expect(await finish()).toEqual({ found: 1, finished: 1, failed: 0 });
+    expect(await purgeRow()).toEqual({ pre: true, purged: true });
+    expect(await native()).toEqual({ app: "complete", native: "complete" });
+    expect(gcs.objects.size).toBe(0);
+  } finally {
     await fixture.dispose();
   }
 }, 30000);

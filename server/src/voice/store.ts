@@ -172,7 +172,8 @@ export const RECORDING_SETTLE_SECONDS = 600;
  * PAUSED_AUDIO_DAYS, which a paid or early-access month's hours cover).
  * Bounds storage one account can claim. */
 export const MAX_PENDING_RECORDINGS = 20;
-/** Recordings paused over quota a trial account may hold. Its allowance is
+/** Recordings paused over quota a trial account (or one with no period at
+ * all, its trial or subscription ended) may hold. Its allowance is
  * one hour for the trial's life, so a paused call waits for room only a
  * subscription brings; 2 bound its stored audio at about 1.9 GB for the 60
  * days, about 9 cents at Standard storage's list price (about $0.023 a
@@ -235,9 +236,11 @@ const sameTracks = (a: UploadSession[] | null, b: UploadSession[]) => {
  * owes (upload_sessions, audio_tracks) until storage_cleared_at is set. */
 const TOMBSTONE = sql`deleted_at=now(),storage_cleared_at=NULL,title=NULL,title_source=NULL,space=NULL,lease_id=NULL,lease_expires_at=NULL,stage_version=stage_version+1`;
 
-/** Paused recordings the account may hold under its allowance now. */
+/** Paused recordings the account may hold under its allowance now: the
+ * trial's cap unless it has a paid or early-access period, so a trial that
+ * ended (no period) cannot pause the uploads it opened past it. */
 const pausedCap = (quota: Quota) =>
-  quota.period_key === "trial"
+  quota.period_key === null || quota.period_key === "trial"
     ? MAX_TRIAL_PAUSED_RECORDINGS
     : MAX_PENDING_RECORDINGS;
 const tooManyPending = () =>
@@ -303,6 +306,17 @@ type AccountRow = {
 };
 type Locked = { testAccount: boolean; account: AccountRow };
 
+/** Whether the account `u` (a users row) has a deletion confirmed: its
+ * lifecycle operation past pending, which the person's own request makes.
+ * Voice stops there, not at the pre-erase's deleting mark, which
+ * milton-finish makes 10 to 25 minutes later. The voice login reads
+ * lifecycle's kind, user_id and progress (owner file 019). */
+const DELETION_CONFIRMED = sql`EXISTS(SELECT 1 FROM milton_app.lifecycle dl WHERE dl.user_id=u.id AND dl.kind='delete' AND dl.progress<>'pending')`;
+/** Whether the account `u`, with its voice_accounts row `a` if any, may use
+ * voice: active, not marked deleting and no deletion confirmed. Every voice
+ * gate tests it, lockVoiceAccount included. */
+const OPEN = sql`(u.status='active' AND NOT coalesce(a.deleting,false) AND NOT ${DELETION_CONFIRMED})`;
+
 /** The lock every voice writer takes first: the active account's users row,
  * then its voice_accounts row (made on first use). Refuses a closed account
  * or one whose deletion has begun. */
@@ -311,11 +325,11 @@ export async function lockVoiceAccount(
   userId: string,
 ): Promise<Locked> {
   const user = (
-    await tx.query<{ status: string; test_account: boolean }>(
-      sql`SELECT status,test_account FROM users WHERE id=${userId} FOR NO KEY UPDATE`,
+    await tx.query<{ usable: boolean; test_account: boolean }>(
+      sql`SELECT u.status='active' AND NOT ${DELETION_CONFIRMED} AS usable,test_account FROM users u WHERE id=${userId} FOR NO KEY UPDATE OF u`,
     )
   )[0];
-  if (!user || user.status !== "active") throw accountUnavailable();
+  if (!user?.usable) throw accountUnavailable();
   await tx.query(
     sql`INSERT INTO voice_accounts(user_id) VALUES(${userId}) ON CONFLICT DO NOTHING`,
   );
@@ -794,7 +808,7 @@ export function voiceStore(db: StoreDatabase, userId: string) {
     async finalizable(id: string) {
       const row = (
         await db.query(
-          sql`SELECT ${R_COLUMNS},(u.status='active' AND NOT coalesce(a.deleting,false)) AS open
+          sql`SELECT ${R_COLUMNS},${OPEN} AS open
             FROM users u LEFT JOIN voice_accounts a ON a.user_id=u.id JOIN voice_recordings r ON r.user_id=u.id
             WHERE r.user_id=${userId} AND r.id=${id}`,
         )
@@ -981,7 +995,7 @@ export function voiceStore(db: StoreDatabase, userId: string) {
     async assertReadable() {
       const row = (
         await db.query<{ active: boolean }>(
-          sql`SELECT u.status='active' AND NOT coalesce(a.deleting,false) AS active
+          sql`SELECT ${OPEN} AS active
             FROM users u LEFT JOIN voice_accounts a ON a.user_id=u.id WHERE u.id=${userId}`,
         )
       )[0];
@@ -1117,7 +1131,7 @@ export function voiceStore(db: StoreDatabase, userId: string) {
           voice_test_enabled: boolean | null;
         }>(sql`SELECT u.test_account AS test,a.default_audio_retention,a.mcp_transcripts_enabled,a.voice_test_enabled
           FROM users u LEFT JOIN voice_accounts a ON a.user_id=u.id
-          WHERE u.id=${userId} AND u.status='active' AND NOT coalesce(a.deleting,false)`)
+          WHERE u.id=${userId} AND ${OPEN}`)
       )[0];
       if (!row) throw accountUnavailable();
       return {
@@ -1515,7 +1529,7 @@ export function voiceWorkerStore(db: StoreDatabase) {
       const rows = await db.query(
         sql`SELECT 1 FROM users u JOIN voice_accounts a ON a.user_id=u.id JOIN voice_recordings r ON r.user_id=u.id
           WHERE r.user_id=${lease.userId} AND r.id=${lease.recordingId} AND r.lease_id=${lease.leaseId} AND r.stage_version=${lease.stageVersion}
-          AND r.deleted_at IS NULL AND r.lease_expires_at>now() AND u.status='active' AND NOT a.deleting`,
+          AND r.deleted_at IS NULL AND r.lease_expires_at>now() AND ${OPEN}`,
       );
       return rows.length > 0;
     },
@@ -1737,7 +1751,7 @@ export function voiceWorkerStore(db: StoreDatabase) {
             id: string;
             stage_version: number;
           }>(sql`SELECT r.user_id,r.id,r.stage_version FROM users u JOIN voice_accounts a ON a.user_id=u.id JOIN voice_recordings r ON r.user_id=u.id
-            WHERE ${DUE} AND ${lease} AND u.status='active' AND NOT coalesce(a.deleting,false)
+            WHERE ${DUE} AND ${lease} AND ${OPEN}
             ORDER BY r.next_attempt_at LIMIT ${limit - due.length}`)),
         );
       }
@@ -1809,7 +1823,7 @@ export function voiceWorkerStore(db: StoreDatabase) {
       return db.query<{ user_id: string; id: string }>(
         sql`SELECT r.user_id,r.id FROM users u JOIN voice_accounts a ON a.user_id=u.id JOIN voice_recordings r ON r.user_id=u.id
           WHERE r.deleted_at IS NULL AND r.status='uploading' AND r.updated_at<now()-make_interval(hours=>${STALE_UPLOAD_HOURS})
-          AND u.status='active' AND NOT coalesce(a.deleting,false)
+          AND ${OPEN}
           ORDER BY r.updated_at LIMIT ${limit}`,
       );
     },
@@ -1843,7 +1857,7 @@ export function voiceWorkerStore(db: StoreDatabase) {
           sql`SELECT r.user_id,r.id,r.upload_sessions FROM users u JOIN voice_accounts a ON a.user_id=u.id JOIN voice_recordings r ON r.user_id=u.id
             WHERE r.deleted_at IS NOT NULL AND r.storage_cleared_at IS NULL
             AND r.deleted_at<now()-make_interval(secs=>${RECORDING_SETTLE_SECONDS})
-            AND u.status='active' AND NOT coalesce(a.deleting,false)
+            AND ${OPEN}
             ORDER BY r.deleted_at LIMIT ${limit}`,
         )
       ).map((r) => ({ ...r, sessions: sessionUris(r.upload_sessions) }));
@@ -1868,7 +1882,7 @@ export function voiceWorkerStore(db: StoreDatabase) {
           ...(await db.query<{ user_id: string; id: string }>(
             sql`SELECT r.user_id,r.id FROM users u JOIN voice_accounts a ON a.user_id=u.id JOIN voice_recordings r ON r.user_id=u.id
               WHERE r.deleted_at IS NULL AND r.audio_tracks IS NOT NULL AND r.storage_cleared_at IS NULL AND ${rule}
-              AND u.status='active' AND NOT coalesce(a.deleting,false)
+              AND ${OPEN}
               ORDER BY ${order} LIMIT ${limit - due.length}`,
           )),
         );
@@ -1881,7 +1895,7 @@ export function voiceWorkerStore(db: StoreDatabase) {
     async claimedAudio(limit: number) {
       return db.query<{ user_id: string; id: string }>(
         sql`SELECT r.user_id,r.id FROM users u JOIN voice_accounts a ON a.user_id=u.id JOIN voice_recordings r ON r.user_id=u.id
-          WHERE ${CLAIMED} AND u.status='active' AND NOT coalesce(a.deleting,false)
+          WHERE ${CLAIMED} AND ${OPEN}
           ORDER BY r.updated_at LIMIT ${limit}`,
       );
     },
@@ -1910,7 +1924,7 @@ export function voiceWorkerStore(db: StoreDatabase) {
       const rows = await db.query<{ user_id: string; id: string }>(
         sql`SELECT r.user_id,r.id FROM users u JOIN voice_accounts a ON a.user_id=u.id JOIN voice_recordings r ON r.user_id=u.id
           JOIN jsonb_to_recordset(${JSON.stringify(pairs)}::jsonb) AS x(user_id text,id uuid) ON x.user_id=r.user_id AND x.id=r.id
-          WHERE r.deleted_at IS NULL AND u.status='active' AND NOT coalesce(a.deleting,false)`,
+          WHERE r.deleted_at IS NULL AND ${OPEN}`,
       );
       return new Set(rows.map((r) => `${r.user_id}/${r.id}`));
     },

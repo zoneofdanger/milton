@@ -1,14 +1,8 @@
 import { sql } from "drizzle-orm";
 import { z } from "zod";
-import type {
-  RuntimeConfig,
-  StripeApiConfig,
-  VoicePurgeConfig,
-} from "./config";
+import type { RuntimeConfig, StripeApiConfig } from "./config";
 import {
-  PURGE_BUDGET_MS,
   PURGE_TIMEOUT_MS,
-  voicePurgeClient,
   type PurgePhase,
   type VoicePurge,
 } from "./voice/purge-client";
@@ -294,12 +288,11 @@ async function startOperation(
     throw unavailable();
   }
 }
-/** What advancing an operation reads: the database, Stripe's API key and the
- * voice worker's purge. The app's settings and the admission settings the
- * finish job runs with both fit. */
+/** What advancing an operation reads: the database and Stripe's API key.
+ * The app's settings and the admission settings the finish job runs with
+ * both fit. */
 export type AdvanceConfig = StoreBindings & {
   billing?: StripeApiConfig;
-  voicePurge?: VoicePurgeConfig;
 };
 
 /** The voice purge's record for a deletion (milton_app.voice_purge), made
@@ -354,24 +347,22 @@ async function voicePurgeRequired(
 /** The voice purge as milton-finish runs it: the worker's client, and the
  * time (epoch ms) no call of it may end after. */
 type PurgeRun = { call: VoicePurge; until: number };
-/** One purge phase in one advance, called again while it answers not
- * finished after working its whole budget (PURGE_BUDGET_MS), so it stopped
- * with work left, and another call can end by `until`. An answer sooner
- * (Cloud Run had no instance free, objects the worker could not delete, a
- * worker from before this budget) would only come again at once, so the
- * phase waits for the deletion's next attempt. Whether it finished. */
+/** What milton-finish passes advanceOperation (scripts/finish.ts,
+ * finishPurge): its purge, or "unconfigured" when the job has no purge
+ * settings, which fails closed a deletion that needs one. */
+export type FinishPurge = PurgeRun | "unconfigured";
+/** One purge phase in one advance: one call, made only if it can end by
+ * `until`. Not finished (its budget spent, Cloud Run had no instance free,
+ * objects the worker could not delete) waits for the deletion's next
+ * attempt, so a larger account takes another run. Whether it finished. */
 async function purgePhase(
   purge: PurgeRun,
   operationId: string,
   userId: string,
   phase: PurgePhase,
 ) {
-  while (Date.now() + PURGE_TIMEOUT_MS <= purge.until) {
-    const began = Date.now();
-    if (await purge.call(operationId, userId, phase)) return true;
-    if (Date.now() - began < PURGE_BUDGET_MS) return false;
-  }
-  return false;
+  if (Date.now() + PURGE_TIMEOUT_MS > purge.until) return false;
+  return purge.call(operationId, userId, phase);
 }
 /** Voice's pre-erase, called until finished and then recorded, once per
  * deletion: the worker marks the account deleting (no voice write or stage
@@ -401,11 +392,11 @@ export async function advanceOperation(
   config: AdvanceConfig,
   original: Pick<Operation, "operation_id" | "requester_hash">,
   onProgress: ((op: Operation) => void) | undefined,
-  /** Given only by milton-finish, the voice purge's one caller: no purge
-   * call starts that could end after this (epoch ms). Without it (a
-   * person's request) a deletion that needs the purge stops after Stripe's
-   * step, not finished, and milton-finish goes on. */
-  purgeUntil?: number,
+  /** Given only by milton-finish, the voice purge's one caller
+   * (finishPurge). Without it (a person's request) a deletion that needs the
+   * purge stops after Stripe's step, not finished, and milton-finish goes
+   * on. */
+  finish?: FinishPurge,
 ) {
   const read = async () =>
     operationSchema.parse(
@@ -441,12 +432,9 @@ export async function advanceOperation(
     // Fails closed before any further step: an account that may hold voice
     // storage is never erased, nor its deletion completed, without the purge.
     const voiceRequired = await voicePurgeRequired(config, op);
-    if (voiceRequired && purgeUntil !== undefined && !config.voicePurge)
-      throw unavailable();
+    if (voiceRequired && finish === "unconfigured") throw unavailable();
     const purge =
-      voiceRequired && purgeUntil !== undefined && config.voicePurge
-        ? { call: voicePurgeClient(config.voicePurge), until: purgeUntil }
-        : undefined;
+      voiceRequired && finish !== "unconfigured" ? finish : undefined;
     // The billing store's calls, inside this phase's transaction.
     const scoped = (connection: StoreDatabase, tx: StoreSession) => ({
       ...config,

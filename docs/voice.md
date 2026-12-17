@@ -49,8 +49,10 @@ Each is stated here once.
   call a stage checks its lease still holds (recording live, account active and not
   deleting). Each `stt-raw/` write is bounded from before that check
   (`STT_WRITE_TIMEOUT_MS`), so a deletion can wait out any write that passed it.
-- **Deleting stops writes.** Once an account is marked `deleting`, no request writes,
-  no stage publishes, and every route answers 403 `account_unavailable`.
+- **Deleting stops writes.** Once an account's deletion is confirmed (its lifecycle
+  operation past `pending`) or it is marked `deleting`, no request writes, no stage
+  takes a lease or publishes, the reaper skips it, and every route answers 403
+  `account_unavailable`.
 - **Deletion fails closed.** A deletion that needs the purge is not erased until the
   pre-erase is on record, and not completed until the post-erase finds nothing left.
 - **Storage confirmed gone.** `storage_cleared_at` is set only once every object and
@@ -139,9 +141,9 @@ cascades from `users` directly or through composite `(user_id, …)` foreign key
   never usage or an operational column.
 - The app's login (the app and `milton-finish`) reads only `voice_accounts.user_id`
   and records the purge in `milton_app.voice_purge`.
-- The voice login reads, never writes, the deletion a purge names: `kind`, `user_id`
-  and `progress` of `milton_app.lifecycle`, and `milton_app.voice_purge` (owner file
-  019).
+- The voice login reads, never writes, `kind`, `user_id` and `progress` of
+  `milton_app.lifecycle` (the deletion a purge names, and whether an account's deletion
+  is confirmed) and `milton_app.voice_purge` (owner file 019).
 
 ## The voice API
 
@@ -176,8 +178,8 @@ resumable upload URL per track and the seconds left.
   `recording_exists`. Of two racing retries the first to record its sessions wins; the
   other's are ended.
 - 429 `too_many_pending` when the account already holds `MAX_PENDING_RECORDINGS` (20)
-  waiting for uploads or 20 paused over quota, or a trial account
-  `MAX_TRIAL_PAUSED_RECORDINGS` (2) paused.
+  waiting for uploads or 20 paused over quota, or a trial account (or one with no
+  period) `MAX_TRIAL_PAUSED_RECORDINGS` (2) paused.
 - A recording a transcription try paused at the fair-use cap is not held to that cap:
   it was already admitted, and refusing it would leave nothing to do but fail it.
 - Nothing relies on Cloud Storage holding an upload to its declared size. A larger
@@ -216,7 +218,8 @@ and reason, `too_long`) and keeps the upload.
 /v1/recordings/{id}`** tombstone the recording: its words, speakers, summaries and
 chunks go at once and unused reserved seconds go back. Its storage is cleared at once
 and confirmed later by the reaper. A Cloud Storage failure, or a clear (or finalize's
-delete of its staged copies) still running at `CLEANUP_TIMEOUT_MS` (5 s), still answers 200.
+delete of its staged copies) still running at `CLEANUP_TIMEOUT_MS` (5 s), still answers
+200; only the failure logs.
 
 **`GET /v1/sync?after_seq=&limit=`** (`limit` 1 to 50, default 20; a page at most
 8 MiB) answers changes in `sync_seq` order: each recording as it is, with its Markdown
@@ -303,7 +306,7 @@ twice.
   fails without paying. One blocked window fails the recording.
 - **Unreadable.** A `malformed_response` keeps a count for that window. The next try is
   due after `RETRY_SECONDS[count - 1]`, and the `UNREADABLE_TRIES`th fails the
-  recording.
+  recording. A person's Retry starts every window's count again.
 - **Kept windows.** Each transcript is kept under `stt-raw/`, named by a hash of the
   track, provider and bounds, so a later try or Retry within the bucket's day reads it
   instead of paying again. It is used only at `KEPT_VERSION`; one missing, damaged or
@@ -417,7 +420,9 @@ transaction that locks the account.
   them on what the provider counted; deleting an unsettled recording returns them.
 - Over the allowance a recording waits in `quota_paused`, audio kept up to
   `PAUSED_AUDIO_DAYS` (60), until a Retry or repeated finalize finds room; then the
-  reaper fails it (`quota_expired`).
+  reaper fails it (`quota_expired`). An account with no paid or early-access period (a
+  trial, or one whose trial or subscription ended) may hold
+  `MAX_TRIAL_PAUSED_RECORDINGS` paused.
 - Gemini seconds count per provider call (a kept window counts none). At
   `fairUseGeminiSeconds`, or with no allowance, no transcription starts. Each try
   checks the cap against its reservation's period (possibly an earlier one) and, if it
@@ -471,8 +476,7 @@ found. A 5xx means something is wrong.
   any other readable 2xx, or Cloud Run's 429 with no instance free, is not finished. It
   waits at most `PURGE_TIMEOUT_MS` and starts no call that could end after
   `RUN_DEADLINE_MS` (`server/scripts/finish.ts`).
-- A call that worked its whole budget is made again at once while the deadline allows;
-  a sooner answer waits for the job's next run.
+- Each phase gets one call a run; not finished goes on in the job's next run.
 - Not finished is expected and logs nothing; a deletion unfinished for 24 hours pages
   through `lifecycle_stalled`.
 - The orphan sweep is the last backstop for an object that appeared late.
@@ -557,6 +561,10 @@ reason.
   `tldr`, though only `tldr` is read.
 - `store_config.voice_enabled` stays until a later dropping migration, once the app's
   rollback floor has passed this release.
+- Suppressed mic echoes are not stored, so a wrong echo call cannot be undone once the
+  audio is deleted.
+- `milton-finish` waits `MIN_AGE_MINUTES` before taking any operation, voice deletions
+  included.
 
 ## Tunables
 

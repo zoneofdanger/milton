@@ -232,6 +232,8 @@ export function createGeminiSummarizer(options: GeminiSummarizeOptions) {
       ].filter((s): s is AbortSignal => s !== undefined);
       const response = await doFetch(url, {
         method: "POST",
+        // The bearer token goes to Vertex AI's own address only.
+        redirect: "error",
         headers: {
           authorization: `Bearer ${await options.accessToken()}`,
           "content-type": "application/json",

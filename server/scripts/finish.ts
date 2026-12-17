@@ -18,36 +18,53 @@
  * 1 when it cannot start or cannot read the operations. */
 import { sql } from "drizzle-orm";
 import { z } from "zod";
-import { advanceOperation, type AdvanceConfig } from "../src/auth-lifecycle";
-import { admitRuntimeConfig } from "../src/config";
+import {
+  advanceOperation,
+  type AdvanceConfig,
+  type FinishPurge,
+} from "../src/auth-lifecycle";
+import { admitRuntimeConfig, type VoicePurgeConfig } from "../src/config";
 import { loadEnvironment } from "../src/environment";
 import { logUnexpected } from "../src/error-log";
 import { database, StoreError } from "../src/store";
+import { voicePurgeClient } from "../src/voice/purge-client";
 import { closeDatabasePools, validateDatabaseUrl } from "../src/store/database";
 
 /** Leaves alone an operation a request may still be advancing. */
 export const MIN_AGE_MINUTES = 10;
 /** Operations per run: 16 at a few seconds each fit the budget. */
 export const BATCH = 16;
-/** The job's task timeout (docs/deploy/cloud.md). */
-export const TASK_TIMEOUT_MS = 300_000;
-/** No voice purge call starts that could end after this (advanceOperation's
- * purgeUntil). The 60 s left of the task timeout hold what an operation does
- * after its last purge call: the erase (two Stripe calls of 5 s, the account
- * lock's 10 s wait, the delete's 20 s statement timeout) and native cleanup. */
+/** Stripe's step of one operation: a few calls of at most 5 s. */
+export const STRIPE_STEP_MS = 20_000;
+/** The erase: two Stripe calls of 5 s, the account lock's 10 s wait and the
+ * delete's 20 s statement timeout. */
+export const ERASE_MS = 40_000;
+/** The job's task timeout, as server/deploy/voice-runtime.json's finishJob
+ * declares: 10 minutes, so an operation a run starts first gets Stripe's
+ * step, a whole pre-erase call, the erase and a whole post-erase call
+ * (PURGE_TIMEOUT_MS each) by RUN_DEADLINE_MS, and the run ends 5 minutes
+ * before the next (TURN_MS). voice-runtime.test.ts checks both. */
+export const TASK_TIMEOUT_MS = 600_000;
+/** No voice purge call starts that could end after this (finishPurge). The
+ * 60 s left of the task timeout hold what an operation does after its last
+ * purge call: the erase (ERASE_MS) or the post-erase's record, and native
+ * cleanup. */
 export const RUN_DEADLINE_MS = TASK_TIMEOUT_MS - 60_000;
 /** No operation starts after this: one started by then finishes Stripe's
- * phase (a few calls of at most 5 s, about 20 s) by RUN_DEADLINE_MS. */
-export const BUDGET_MS = RUN_DEADLINE_MS - 20_000;
+ * step by RUN_DEADLINE_MS. */
+export const BUDGET_MS = RUN_DEADLINE_MS - STRIPE_STEP_MS;
 /** Incomplete past this, an operation pages (milton-finish). */
 export const STALLED_HOURS = 24;
-/** The schedule's period. Each period is one turn, and each turn starts 16
- * operations further along. */
+/** The schedule's period (voice-runtime.json's finishJob). Each period is
+ * one turn, and each turn starts 16 operations further along. */
 export const TURN_MS = 900_000;
 
-/** The admission settings this job reads: the issuer, the database and
- * Stripe's API key. */
-export type FinishConfig = AdvanceConfig & { issuer: string };
+/** The admission settings this job reads: the issuer, the database,
+ * Stripe's API key and the voice purge's. */
+export type FinishConfig = AdvanceConfig & {
+  issuer: string;
+  voicePurge?: VoicePurgeConfig;
+};
 export type FinishResult = {
   found: number;
   finished: number;
@@ -70,6 +87,15 @@ const rowSchema = z.object({
 export const stalledOperations = (issuer: string, turn = 0) =>
   sql`WITH waiting AS (SELECT operation_id,requester_hash,floor(extract(epoch FROM now()-created_at)/60)::int AS age_minutes,row_number() OVER (ORDER BY created_at,operation_id)-1 AS place,count(*) OVER () AS total FROM milton_app.lifecycle WHERE issuer=${issuer} AND progress IN ('refused','stripe-ended','writing-erased') AND created_at<now()-make_interval(mins=>${MIN_AGE_MINUTES})) SELECT operation_id,requester_hash,max(age_minutes) OVER () AS oldest_minutes FROM waiting ORDER BY (place-(${turn}::bigint*${BATCH})%total+total)%total LIMIT ${BATCH}`;
 
+/** The purge this job passes advanceOperation: the worker's client with the
+ * run's deadline, or "unconfigured" without VOICE_WORKER_URL and
+ * VOICE_PURGE_SECRET, which fails closed a deletion that needs the purge. */
+export const finishPurge = (
+  config: VoicePurgeConfig | undefined,
+  until: number,
+): FinishPurge =>
+  config ? { call: voicePurgeClient(config), until } : "unconfigured";
+
 /** One pass. Throws only when the operations cannot be read; a failed step
  * counts in `failed`, and one that ends incomplete without failing (more native
  * rows than one call cleans, or a voice purge not yet finished) counts in
@@ -89,17 +115,13 @@ export async function finishStalled(
         stalledOperations(config.issuer, Math.floor(started / TURN_MS)),
       ),
     );
+  const purge = finishPurge(config.voicePurge, started + RUN_DEADLINE_MS);
   let finished = 0;
   let failed = 0;
   for (const row of rows) {
     if (clock() - started >= BUDGET_MS) break;
     try {
-      const op = await advanceOperation(
-        config,
-        row,
-        undefined,
-        started + RUN_DEADLINE_MS,
-      );
+      const op = await advanceOperation(config, row, undefined, purge);
       if (op.progress === "complete") finished++;
     } catch (error) {
       failed++;

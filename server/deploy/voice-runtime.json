@@ -49,6 +49,12 @@
     "uri": "/internal/voice/reap",
     "invoker": "milton-voice-tasks@milton-510506.iam.gserviceaccount.com"
   },
+  "finishJob": {
+    "name": "milton-finish",
+    "taskTimeoutSeconds": 600,
+    "schedule": "5,20,35,50 * * * *",
+    "timeZone": "Etc/UTC"
+  },
   "bucket": {
     "name": "milton-voice-app",
     "deleteAfterDays": {

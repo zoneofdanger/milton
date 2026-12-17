@@ -1155,8 +1155,9 @@ test("pre-erase stops publishing, ends uploads, waits out writes in flight and e
     f.gcs.limits.deletePrefix = 0;
     f.gcs.put(`audio/${userId}/${late}/stuck.flac`, mic);
     expect(await purge("post-erase")).toEqual({ finished: false });
-    // The budget spent between passes: not finished, keeping what it did,
-    // and no ERROR line; a storage fault is a 5xx.
+    // The budget spent during a prefix's deletes: not finished before the
+    // next prefix (audio/ untouched), keeping what it did, and no ERROR
+    // line; a storage fault is a 5xx.
     f.gcs.limits.deletePrefix = 1;
     f.gcs.put(`audio/${userId}/${late}/part-again.flac`, mic);
     const logged = spyOn(console, "error").mockImplementation(() => {});
@@ -1170,7 +1171,8 @@ test("pre-erase stops publishing, ends uploads, waits out writes in flight and e
       });
       expect(await purge("post-erase")).toEqual({ finished: false });
       setSystemTime();
-      expect(f.gcs.under(`audio/${userId}/`)).toHaveLength(1);
+      expect(sweep).toHaveBeenCalledTimes(1);
+      expect(f.gcs.under(`audio/${userId}/`)).toHaveLength(2);
       expect(logged).not.toHaveBeenCalled();
       sweep.mockRejectedValueOnce(new GoogleError("storage_error", 403));
       expect((await request("post-erase")).status).toBeGreaterThanOrEqual(500);
@@ -1476,6 +1478,11 @@ test("bodies are bounded before sign-in; create refuses no allowance, too many w
       status: 402,
       body: { error: "subscription_required" },
     });
+    // With the trial ended (no paid period) the trial's cap still holds: an
+    // upload opened during it cannot pause past 2.
+    expect(
+      await f.call(token, "POST", `/v1/recordings/${id}/finalize`),
+    ).toMatchObject({ status: 429, body: { error: "too_many_pending" } });
   } finally {
     await f.local.dispose();
   }
@@ -1993,6 +2000,18 @@ test("a window whose paid reply cannot be read fails after UNREADABLE_TRIES call
         error_code: "malformed_response",
       },
     ]);
+    // The person's Retry, while the count is still stored, starts it again:
+    // the window is called once more, and that reply is its first.
+    expect(
+      (await f.call(token, "POST", `/v1/recordings/${id}/retry`)).status,
+    ).toBe(200);
+    expect((await f.runTask(f.tasks.queued.length - 1)).body).toEqual({
+      status: "retry",
+    });
+    expect(unreadable).toBe(UNREADABLE_TRIES + 1);
+    expect(await state()).toEqual([
+      { status: "transcribing", attempts: 1, error_code: "malformed_response" },
+    ]);
   } finally {
     quiet.mockRestore();
     await f.local.dispose();
@@ -2408,9 +2427,9 @@ test("storage that never answers after a commit holds no answer past the clean-u
         )
       )[0]!.cleared,
     ).toBeNull();
-    expect(
-      errors.mock.calls.map((c) => JSON.parse(String(c[0])).where),
-    ).toEqual(["voice_clear_storage"]);
+    // Stopped by its deadline by design (the reaper finishes it): no
+    // ERROR line.
+    expect(errors).not.toHaveBeenCalled();
   } finally {
     f.gcs.faults.stall = false;
     errors.mockRestore();
@@ -2963,6 +2982,7 @@ test("a call returned as one part per track is stored as alternating turns, blee
       userId: "fixture-user",
       recordingId: "3f2b8c1e-7a4d-4e2f-9b6a-0c1d2e3f4a5b",
       captureMode: "dual_track",
+      personRetries: 0,
       tracks,
     },
   );
@@ -3121,6 +3141,7 @@ test("after a long pause a window sends the 30 s before the cut spliced to the n
       userId: "fixture-user",
       recordingId: "3f2b8c1e-7a4d-4e2f-9b6a-0c1d2e3f4a5b",
       captureMode: "mic_only",
+      personRetries: 0,
       tracks: [
         {
           role: "system",
@@ -3225,6 +3246,7 @@ test("a spliced window cut off is split, and split again, over the speech it sen
       userId: "fixture-user",
       recordingId: "8d1c2b3a-4e5f-4a6b-9c7d-0e1f2a3b4c5d",
       captureMode: "mic_only",
+      personRetries: 0,
       tracks: [
         {
           role: "system",
@@ -3301,6 +3323,7 @@ test("a kept window is read past fields it does not know; one of another version
         userId: "fixture-user",
         recordingId: "3f2b8c1e-7a4d-4e2f-9b6a-0c1d2e3f4a5b",
         captureMode: "mic_only",
+        personRetries: 0,
         tracks: [
           {
             role: "mic",

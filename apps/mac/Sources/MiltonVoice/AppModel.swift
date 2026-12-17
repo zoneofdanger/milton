@@ -375,6 +375,9 @@ final class AppModel {
             recent = []
             attention = []
             waiting = []
+            // Which recordings are another account's depends on the account: the new
+            // account's own may be among them.
+            otherAccount = []
             stillOnMilton = []
             parkedTranscripts = 0
             askToAddUnowned = false

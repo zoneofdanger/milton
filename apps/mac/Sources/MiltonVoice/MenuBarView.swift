@@ -7,10 +7,6 @@ import SwiftUI
 struct MenuBarView: View {
     @Bindable var model: AppModel
     @Environment(\.openWindow) private var openWindow
-    /// What the person's answer to "add the recordings made while signed out?" came to.
-    @State private var unownedNote: ActionResult?
-    /// Why Open ~/Transcripts could not open it.
-    @State private var folderNote: ActionResult?
 
     var body: some View {
         VStack(alignment: .leading, spacing: 10) {
@@ -62,16 +58,21 @@ struct MenuBarView: View {
                     Text("\(model.unowned.count) recording(s) were made on this Mac while signed out. Add them to this account to upload them?")
                         .font(.caption)
                     HStack {
-                        Button("Add to this account") { Task { unownedNote = await model.answerUnowned(add: true) } }
+                        Button("Add to this account") { model.perform("unowned", title: "Recordings made while signed out") { await model.answerUnowned(add: true) } }
                             .font(.caption.weight(.semibold)).foregroundStyle(Theme.stampRed)
-                        Button("Not now") { Task { unownedNote = await model.answerUnowned(add: false) } }.font(.caption)
+                        Button("Not now") { model.perform("unowned", title: "Recordings made while signed out") { await model.answerUnowned(add: false) } }
+                            .font(.caption)
                     }
-                    ActionNote(result: unownedNote)
+                    .disabled(model.isBusy("unowned"))
                 }
                 .padding(8)
                 .frame(maxWidth: .infinity, alignment: .leading)
                 .background(Theme.sheetBar)
             }
+            // Outside the question, which an answer (or an account switch) takes away.
+            ActionNote(result: model.notes["unowned"])
+            ForEach(model.outcomes) { OutcomeRow(model: model, outcome: $0) }
+            ForEach(model.stillOnMilton) { StillOnMiltonRow(model: model, item: $0) }
             ForEach(model.cleanup + model.attention + model.unowned, id: \.id) { r in
                 HeldRecordingRow(model: model, recording: r)
             }
@@ -106,8 +107,8 @@ struct MenuBarView: View {
             Divider()
             Button("Open Library") { openWindow(id: "library"); NSApp.activate(ignoringOtherApps: true) }
                 .keyboardShortcut("l")
-            Button("Open ~/Transcripts") { Task { folderNote = await model.openTranscriptsFolder() } }
-            ActionNote(result: folderNote)
+            Button("Open ~/Transcripts") { model.perform("folder", title: "Open ~/Transcripts") { await model.openTranscriptsFolder() } }
+            ActionNote(result: model.notes["folder"])
             SettingsLink { Text("Settings…") }.keyboardShortcut(",")
             Button("Quit Milton Voice") { model.quit() }
             .keyboardShortcut("q")

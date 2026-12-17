@@ -355,6 +355,19 @@ public final class RecoveryJournal: @unchecked Sendable {
         try run("INSERT INTO meta(key, value) VALUES(?, ?) ON CONFLICT(key) DO UPDATE SET value=excluded.value", [.text(key), .text(value)])
     }
 
+    /// Every note whose key starts with `prefix`, by key.
+    public func meta(withPrefix prefix: String) throws -> [String: String] {
+        var out: [String: String] = [:]
+        for row in try query("SELECT key, value FROM meta WHERE substr(key, 1, ?) = ?", [.int(Int64(prefix.utf8.count)), .text(prefix)]) {
+            if let k = row[0].text, let v = row[1].text { out[k] = v }
+        }
+        return out
+    }
+
+    public func deleteMeta(_ key: String) throws {
+        try run("DELETE FROM meta WHERE key=?", [.text(key)])
+    }
+
     /// The account and transcripts folder one transcript sync state belongs to. Each pair keeps
     /// its own cursor, manifest and failures, so switching account or folder and back carries
     /// on where it was (a deletion made meanwhile still finds its file). "" is none.

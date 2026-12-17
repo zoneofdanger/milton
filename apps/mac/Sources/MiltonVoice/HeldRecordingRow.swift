@@ -6,7 +6,8 @@ import SwiftUI
 /// Upload anyway / Upload again), Reveal Audio, and Discard after a confirmation. A recording
 /// made while signed out offers "Add to this account" instead of Retry. One whose discard
 /// could not delete every file says why and offers Delete again. What each action came to is
-/// shown under the row, and its buttons are off while one runs.
+/// shown under the row, and its buttons are off while one runs; both are kept in the model
+/// (`AppModel.perform`), so a result whose action removed the row is listed instead.
 struct HeldRecordingRow: View {
     @Bindable var model: AppModel
     let recording: RecoveryJournal.Recording
@@ -18,17 +19,12 @@ struct HeldRecordingRow: View {
     var pendingCleanup: Bool { recording.state == .discarding }
     @State private var confirmDiscard = false
     /// What the last action on this row came to.
-    @State private var note: ActionResult?
-    @State private var busy = false
+    private var note: ActionResult? { model.notes[recording.id] }
+    private var busy: Bool { model.isBusy(recording.id) }
 
-    /// Runs one action at a time and keeps what it came to.
-    private func run(_ action: @escaping () async -> ActionResult) {
-        busy = true
-        note = nil
-        Task {
-            note = await action()
-            busy = false
-        }
+    /// Runs one action at a time; the model keeps what it came to.
+    private func run(_ action: @escaping @MainActor () async -> ActionResult) {
+        model.perform(on: recording, action)
     }
 
     var body: some View {
@@ -106,6 +102,60 @@ struct HeldRecordingRow: View {
         case .mayHave where canDeleteEverywhere:
             "Milton may have this audio too. Discard removes only this Mac's copy; Delete everywhere also removes it from Milton."
         case .mayHave: "Milton may have this audio too. Discard removes only this Mac's copy."
+        }
+    }
+}
+
+/// A recording the person chose to delete everywhere that Milton has not deleted
+/// (`LocalStore.StillOnMilton`): why, Delete on Milton again (as the account it was chosen
+/// for), and Dismiss, which leaves it on Milton and stops listing it.
+struct StillOnMiltonRow: View {
+    @Bindable var model: AppModel
+    let item: LocalStore.StillOnMilton
+    private var key: String { "milton:\(item.serverID)" }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 4) {
+            HStack {
+                Text(item.title ?? "Recording").lineLimit(1)
+                Spacer()
+                Text(item.recordedAt.flatMap(ISO8601.date)?.formatted(date: .abbreviated, time: .shortened) ?? "")
+                    .font(Theme.mono(10)).foregroundStyle(Theme.muted)
+            }
+            Text("Still on Milton: Delete everywhere did not delete it there (\(item.reason)).")
+                .font(.caption).foregroundStyle(Theme.stampRed).lineLimit(3)
+            HStack(spacing: 10) {
+                Button("Delete on Milton again") {
+                    let serverID = item.serverID, model = model, item = item
+                    model.perform(key, title: item.title ?? "Recording", stillShown: {
+                        model.stillOnMilton.contains { $0.serverID == serverID }
+                    }) { await model.deleteOnMiltonAgain(item) }
+                }
+                Spacer()
+                Button("Dismiss") { model.perform(key, title: item.title ?? "Recording") { await model.dismissStillOnMilton(item.serverID) } }
+            }
+            .font(.caption.weight(.semibold))
+            .controlSize(.small)
+            .disabled(model.isBusy(key))
+            ActionNote(result: model.notes[key])
+        }
+    }
+}
+
+/// What an action came to after the row or detail it was pressed in went away
+/// (`AppModel.outcomes`), until the person dismisses it.
+struct OutcomeRow: View {
+    @Bindable var model: AppModel
+    let outcome: AppModel.Outcome
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 4) {
+            HStack {
+                Text(outcome.title).lineLimit(1)
+                Spacer()
+                Button("Dismiss") { model.dismissOutcome(outcome.id) }.font(.caption.weight(.semibold)).controlSize(.small)
+            }
+            ActionNote(result: outcome.result)
         }
     }
 }

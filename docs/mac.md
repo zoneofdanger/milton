@@ -105,7 +105,12 @@ signed for distribution yet; the voice API it calls has been live since 2026-12-
   once Milton has deleted it (or answers 404, already gone); otherwise it stays open and
   says why beside the actions, including when this Mac's copy was already discarded or is
   still being written, which is left alone with nothing deleted
-  (`LocalStore.deleteEverywhere`). Delete is made for the account shown when the person
+  (`LocalStore.deleteEverywhere`). Wherever Delete everywhere was chosen (here or in a held
+  recording's Discard question), one that failed once Milton was asked, or was stopped
+  by an account change, is kept in the journal (`LocalStore.StillOnMilton`, a `meta`
+  note) and listed under On this Mac and in the menu as still on Milton, with why,
+  Delete on Milton again (as the account it was chosen for) and Dismiss, until it is
+  deleted there, a sync shows it deleted, or the person dismisses it. Delete is made for the account shown when the person
   chose it: if another account has signed in by the time the request would go out, nothing
   is sent (another account's 404 would only say it has no such recording) and it says so. A detail Milton cannot send says so with Try again, and
   a detail already shown stays. Retry acts on the audio this Mac
@@ -129,6 +134,11 @@ signed for distribution yet; the voice API it calls has been live since 2026-12-
   nothing when it simply worked, a note, or in stamp red why it did not happen. A view's
   buttons are off while one of its actions runs, except Sign in with Milton: clicking it
   again while the browser waits starts over, and only the newest attempt's result shows.
+  Results and running actions are kept in the app's model (`AppModel.perform`), never in
+  the view, since an action can remove the row or detail it was pressed in (Discard,
+  Delete everywhere, Upload again, Retry, a sign-out or account switch) or the person can
+  close the window: a result whose row or detail is gone when it finishes is listed at the
+  top of On this Mac and in the menu, with Dismiss.
 - Under the status, the menu and Settings list what is still wrong: the last problem with a
   recording itself (it could not start, stop or be saved; kept until the next recording
   starts or the account changes), and each background problem by where it came from

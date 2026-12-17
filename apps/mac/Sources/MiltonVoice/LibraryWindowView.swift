@@ -46,8 +46,10 @@ struct LibraryWindowView: View {
     var body: some View {
         NavigationSplitView {
             List(selection: $selection) {
-                if !model.onThisMac.isEmpty || !model.otherAccount.isEmpty {
+                if !model.onThisMac.isEmpty || !model.otherAccount.isEmpty || !model.stillOnMilton.isEmpty || !model.outcomes.isEmpty {
                     Section("On this Mac") {
+                        ForEach(model.outcomes) { OutcomeRow(model: model, outcome: $0) }
+                        ForEach(model.stillOnMilton) { StillOnMiltonRow(model: model, item: $0) }
                         ForEach(model.onThisMac, id: \.id) { HeldRecordingRow(model: model, recording: $0) }
                         ForEach(model.otherAccount, id: \.id) { HeldRecordingRow(model: model, recording: $0, otherAccount: true) }
                     }
@@ -118,37 +120,34 @@ struct RecordingDetailView: View {
     @State private var names: [String: String] = [:]
     @State private var confirmDelete = false
     @State private var loading = true
-    /// What the last action in the action row came to, shown under it.
-    @State private var actionNote: ActionResult?
-    /// What the last rename of each speaker came to, beside that speaker.
-    @State private var speakerNotes: [String: ActionResult] = [:]
-    @State private var busy = false
     /// The transcript file sync wrote for it, if it is in the transcripts folder.
     @State private var file: URL?
+
+    /// Where the model keeps what this detail's actions came to (`AppModel.perform`): the
+    /// action row's under `key`, each speaker's rename under `key:<speaker>`. A result whose
+    /// detail closed meanwhile (deleted, or an account switch) is listed under On this Mac.
+    private var key: String { "detail:\(id)" }
+    private var busy: Bool { model.isBusy(key) }
 
     /// This account's local recording behind it, while it is not yet safely on Milton.
     var held: RecoveryJournal.Recording? { (model.attention + model.waiting).first { $0.serverID == id } }
 
     /// Runs one action at a time; what it came to goes beside the action row, and the detail
     /// reloads after it unless `reload` is false.
-    private func run(reload: Bool = true, _ action: @escaping () async -> ActionResult) {
-        busy = true
-        actionNote = nil
-        Task {
-            actionNote = await action()
-            if reload { await load() }
-            busy = false
-        }
+    private func run(_ key: String? = nil, reload: Bool = true, then: (@MainActor (ActionResult) -> Void)? = nil,
+                     _ action: @escaping @MainActor () async -> ActionResult) {
+        let id = id, model = model
+        model.perform(key ?? self.key, title: detail?.title ?? "Untitled recording",
+                      stillShown: { await model.libraryVersion(id) != nil || model.stillOnMilton.contains { $0.serverID == id } },
+                      then: { result in
+                          then?(result)
+                          if reload { Task { await load() } }
+                      }, action)
     }
 
     private func rename(_ speaker: String, to name: String?) {
-        busy = true
-        speakerNotes[speaker] = nil
-        Task {
-            speakerNotes[speaker] = await model.rename(recording: id, speaker: speaker, to: name)
-            await load()
-            busy = false
-        }
+        let id = id, model = model
+        run("\(key):\(speaker)") { await model.rename(recording: id, speaker: speaker, to: name) }
     }
 
     var body: some View {
@@ -168,7 +167,7 @@ struct RecordingDetailView: View {
                     }
                     .font(Theme.mono(11)).foregroundStyle(Theme.muted)
                     actions(d)
-                    ActionNote(result: actionNote)
+                    ActionNote(result: model.notes[key])
                     if let tldr = d.summary?.tldr {
                         section("TL;DR") { Text(tldr) }
                     }
@@ -187,14 +186,10 @@ struct RecordingDetailView: View {
         .task(id: version) { await load() }
         .confirmationDialog("Delete this recording everywhere?", isPresented: $confirmDelete) {
             Button("Delete", role: .destructive) {
-                // The detail stays until Milton has deleted it; a failure is said beside the actions.
-                busy = true
-                actionNote = nil
-                Task {
-                    let result = await model.delete(id)
-                    busy = false
-                    if result == .ok { onDeleted() } else { actionNote = result }
-                }
+                // The detail stays until Milton has deleted it; a failure is said beside the
+                // actions, or listed under On this Mac if the detail has closed meanwhile.
+                let id = id, model = model, onDeleted = onDeleted
+                run(reload: false, then: { if $0 == .ok { onDeleted() } }) { await model.delete(id) }
             }
         } message: {
             Text("Its transcript, summary and audio are removed from Milton and this Mac. Your own edits in ~/Transcripts stay.")
@@ -268,7 +263,7 @@ struct RecordingDetailView: View {
                 }
             }
             .disabled(busy)
-            ActionNote(result: speakerNotes[s.id])
+            ActionNote(result: model.notes["\(key):\(s.id)"])
         }
     }
 

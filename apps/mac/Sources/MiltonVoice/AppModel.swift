@@ -128,7 +128,68 @@ final class AppModel {
     var askToAddUnowned = false
     /// Transcripts that failed for good in this folder.
     var parkedTranscripts = 0
+    /// This account's recordings the person chose to delete everywhere that Milton has not
+    /// deleted (`LocalStore.StillOnMilton`), kept in the journal until deleted or dismissed.
+    var stillOnMilton: [LocalStore.StillOnMilton] = []
     var settings: VoiceSettings?
+
+    // MARK: What the person's actions came to
+
+    /// What each action the person took came to, by the control it belongs to: a held
+    /// recording's local id, `detail:<server id>` (and `detail:<server id>:<speaker>`), or
+    /// a named control (`unowned`, `folder`, `settings:account`, …). Kept here rather than in
+    /// the view, because an action can remove or replace the row or detail it was pressed in
+    /// (Discard, Delete everywhere, Upload again, Retry, a sign-out or account switch), and a
+    /// view's own state goes with it.
+    private(set) var notes: [String: ActionResult] = [:]
+    /// The controls with an action running: their buttons are off meanwhile.
+    private(set) var busy: Set<String> = []
+    /// What an action came to when the row or detail it was pressed in is no longer shown
+    /// once it finished: listed under On this Mac and in the menu until dismissed.
+    private(set) var outcomes: [Outcome] = []
+    struct Outcome: Identifiable, Equatable {
+        let id = UUID()
+        var title: String
+        var result: ActionResult
+    }
+
+    /// Whether `key`, or any control under it (`key:…`), has an action running.
+    func isBusy(_ key: String) -> Bool { busy.contains { $0 == key || $0.hasPrefix(key + ":") } }
+
+    /// Runs the person's action for the control `key`, one at a time per control. Its result
+    /// goes to `notes[key]` while `stillShown` says the control is still on screen, else to
+    /// `outcomes` (titled `title`) so it is never lost with its row. `then` runs after, for
+    /// the view that started it (it may be gone by then).
+    func perform(_ key: String, title: String, stillShown: @escaping @MainActor () async -> Bool = { true },
+                 then: (@MainActor (ActionResult) -> Void)? = nil, _ action: @escaping @MainActor () async -> ActionResult) {
+        guard !busy.contains(key) else { return }
+        busy.insert(key)
+        notes[key] = nil
+        Task {
+            let result = await action()
+            busy.remove(key)
+            if await stillShown() { notes[key] = result } else if result.message != nil {
+                outcomes.append(Outcome(title: title, result: result))
+            }
+            then?(result)
+        }
+    }
+
+    /// Runs an action pressed in a held recording's row; its result outlives the row.
+    func perform(on r: RecoveryJournal.Recording, _ action: @escaping @MainActor () async -> ActionResult) {
+        let id = r.id, serverID = r.serverID
+        perform(id, title: r.title ?? "Recording", stillShown: { [weak self] in
+            guard let self else { return false }
+            return (self.onThisMac + self.otherAccount).contains { $0.id == id }
+                // Delete everywhere that failed on Milton: its entry there says why.
+                || self.stillOnMilton.contains { $0.serverID == serverID }
+        }, action)
+    }
+
+    /// Sets or clears a control's note directly (a result read when a view appears).
+    func setNote(_ key: String, _ result: ActionResult?) { notes[key] = result }
+
+    func dismissOutcome(_ id: UUID) { outcomes.removeAll { $0.id == id } }
     var transcriptsFolder: URL {
         didSet {
             UserDefaults.standard.set(transcriptsFolder.path, forKey: "transcriptsFolder")
@@ -238,6 +299,7 @@ final class AppModel {
             unowned = s.unowned
             askToAddUnowned = s.askToAddUnowned
             parkedTranscripts = s.parkedTranscripts
+            stillOnMilton = s.stillOnMilton
             problems[.recordings] = nil
         } catch {
             problems[.recordings] = "Could not read the recordings on this Mac: \(Self.describe(error)). What is listed may be out of date."
@@ -683,6 +745,20 @@ final class AppModel {
         return signedIn == nil ? .failed("Not signed in.") : .ok
     }
 
+    @ObservationIgnored private var signInAttempt = 0
+
+    /// Settings' Sign in: another press starts over, and only the newest attempt's result is
+    /// shown (`notes["settings:account"]`).
+    func signInPressed() {
+        signInAttempt += 1
+        let attempt = signInAttempt
+        notes["settings:account"] = .done("Finish signing in in your browser.")
+        Task {
+            let result = await signInWithBrowser()
+            if attempt == signInAttempt { notes["settings:account"] = result }
+        }
+    }
+
     /// Asks Milton which account the signed-in credential is and makes it the active account
     /// (`AccountVerification`): local rows that carried the owner once derived from this
     /// credential move to it, and on a switch the transcript sync starts on that account's
@@ -827,23 +903,47 @@ final class AppModel {
     }
 
     /// Deletes everywhere (`LocalStore.deleteEverywhere`). Done only when Milton deleted it
-    /// (or no longer has it); otherwise why, and the recording stays shown.
+    /// (or no longer has it); otherwise why. One Milton still holds stays listed as still on
+    /// Milton (`stillOnMilton`) until it is deleted there or dismissed, wherever Delete was
+    /// chosen.
     func delete(_ id: String) async -> ActionResult {
         guard let store else { return .failed("Not deleted: the recordings on this Mac cannot be read.") }
         // The account shown when the person chose Delete: it alone may delete it.
         guard let account = accountKey else { return .failed("Not deleted: sign in to the account it belongs to.") }
+        return await delete(id, as: account, in: store)
+    }
+
+    /// Delete on Milton again, for an entry still on Milton: as the account it was chosen for.
+    func deleteOnMiltonAgain(_ item: LocalStore.StillOnMilton) async -> ActionResult {
+        guard let store else { return .failed("Not deleted: the recordings on this Mac cannot be read.") }
+        return await delete(item.serverID, as: item.account, in: store)
+    }
+
+    private func delete(_ id: String, as account: String, in store: LocalStore) async -> ActionResult {
         let outcome = await store.deleteEverywhere(serverID: id, account: account)
         await refreshAuthState()
         await syncNow()
+        await refreshLocal() // a sync that cannot run leaves the list as the deletion left it
+        let listed = stillOnMilton.contains { $0.serverID == id } ? " It stays listed as still on Milton." : ""
         switch outcome {
         case .deleted: return .ok
         case .deletedLeavingLocal(let why):
             return .failed("Deleted on Milton, but this Mac's copy of its audio could not be removed yet (\(why)). It stays "
                 + "listed under On this Mac, and Milton Voice keeps trying.")
         case .notDeleted(let why, localRemoved: true):
-            return .failed("Removed from this Mac, but Milton did not delete it: \(why). Try Delete again.")
-        case .notDeleted(let why, _): return .failed("Not deleted: \(why).")
+            return .failed("Removed from this Mac, but Milton did not delete it: \(why).\(listed)")
+        case .notDeleted(let why, _): return .failed("Not deleted: \(why).\(listed)")
         }
+    }
+
+    /// The person's Dismiss on an entry still on Milton: no longer listed; Milton keeps it.
+    func dismissStillOnMilton(_ serverID: String) async -> ActionResult {
+        guard let store else { return .failed("The recordings on this Mac cannot be read.") }
+        do { try await store.dismissStillOnMilton(serverID) } catch {
+            return .failed("Could not dismiss it: \(Self.describe(error))")
+        }
+        await refreshLocal()
+        return .ok
     }
 
     /// The transcript file sync wrote for `id` in the transcripts folder, if it is there.

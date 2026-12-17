@@ -3,35 +3,22 @@ import MiltonVoiceCore
 import SwiftUI
 
 /// Account, sync folder, recording defaults, AI access and quota. What each action came to
-/// is shown beside its control.
+/// is shown beside its control, kept in the model (`AppModel.perform`) so closing the window
+/// while one runs, or the sign-out it ran, loses nothing.
 struct SettingsView: View {
     @Bindable var model: AppModel
     /// Where an action's result is shown: beside the control that ran it.
-    private enum Slot { case account, transcripts, recordings }
-    @State private var notes: [Slot: ActionResult] = [:]
-    @State private var busy = false
+    private enum Slot: String { case account, transcripts, recordings }
+    private func note(_ slot: Slot) -> ActionResult? { model.notes["settings:\(slot.rawValue)"] }
+    private var busy: Bool { model.isBusy("settings") }
 
     /// Runs one action at a time and keeps what it came to in its slot.
-    private func run(_ slot: Slot, _ action: @escaping () async -> ActionResult) {
-        busy = true
-        notes[slot] = nil
-        Task {
-            notes[slot] = await action()
-            busy = false
-        }
+    private func run(_ slot: Slot, _ action: @escaping @MainActor () async -> ActionResult) {
+        guard !busy else { return }
+        model.perform("settings:\(slot.rawValue)", title: "Settings", action)
     }
 
-    @State private var signInAttempt = 0
-
-    private func signIn() {
-        signInAttempt += 1
-        let attempt = signInAttempt
-        notes[.account] = .done("Finish signing in in your browser.")
-        Task {
-            let result = await model.signInWithBrowser()
-            if attempt == signInAttempt { notes[.account] = result }
-        }
-    }
+    private func signIn() { model.signInPressed() }
 
     var body: some View {
         Form {
@@ -44,7 +31,7 @@ struct SettingsView: View {
                     // over, and only the newest attempt's result is shown.
                     Button("Sign in with Milton…", action: signIn)
                 }
-                ActionNote(result: notes[.account])
+                ActionNote(result: note(.account))
             }
             Section("Transcripts") {
                 LabeledContent("Folder") { Text(model.transcriptsFolder.path).font(Theme.mono(11)).lineLimit(1).truncationMode(.middle) }
@@ -54,7 +41,7 @@ struct SettingsView: View {
                     Button("Sync Now") { run(.transcripts) { await model.syncNowPressed() } }
                         .disabled(model.accountKey == nil || busy)
                 }
-                ActionNote(result: notes[.transcripts])
+                ActionNote(result: note(.transcripts))
                 Text("Your edits are never overwritten: an update to a file you changed is saved beside it as .conflict-….md.")
                     .font(.caption).foregroundStyle(Theme.muted)
             }
@@ -74,10 +61,10 @@ struct SettingsView: View {
                         Text("\(s.quota.usedSeconds / 60) of \(s.quota.allowedSeconds / 60) min used, \(s.quota.remainingSeconds / 60) left")
                             .font(Theme.mono(11))
                     }
-                    ActionNote(result: notes[.recordings])
+                    ActionNote(result: note(.recordings))
                 }
                 .disabled(busy)
-            } else if model.accountKey != nil, let failed = notes[.recordings] {
+            } else if model.accountKey != nil, let failed = note(.recordings) {
                 Section("Recordings") { ActionNote(result: failed) }
             }
             ForEach(model.notices, id: \.self) { Text($0).font(.caption).foregroundStyle(Theme.stampRed) }
@@ -85,9 +72,9 @@ struct SettingsView: View {
         .formStyle(.grouped)
         .frame(width: 520)
         .task(id: model.accountKey) {
-            notes[.transcripts] = nil // about the previous account's sync
+            model.setNote("settings:transcripts", nil) // about the previous account's sync
             let result = await model.loadSettings()
-            notes[.recordings] = result.failed ? result : nil
+            model.setNote("settings:recordings", result.failed ? result : nil)
         }
     }
 

@@ -394,6 +394,44 @@ final class LocalStoreTests: TempDirTestCase {
         XCTAssertEqual(api.requests.map(\.httpMethod), ["DELETE", "DELETE", "DELETE"])
     }
 
+    /// A Delete everywhere Milton did not carry out, after this Mac's copy was discarded (so
+    /// the row it was chosen in is gone), is kept in the journal, not in any view: listed as
+    /// still on Milton with why until a later Delete everywhere of it succeeds. Dismiss drops
+    /// one.
+    func testAFailedDeleteEverywhereStaysListedUntilItSucceedsOrIsDismissed() async throws {
+        let j = try RecoveryJournal(directory: tmp)
+        let busy = json(["error": "unavailable", "message": "Milton is busy"])
+        let api = ScriptedTransport([(503, [:], busy), (200, [:], json(["recording_id": "x", "deleted": true])), (503, [:], busy)])
+        let (store, _) = try await Self.store(j, account: accountA, api: api)
+        let held = try makeSealedRecording(j, seconds: 1, accountKey: accountA)
+        try j.setState(held.id, .quotaPaused, from: [.sealed])
+        let serverID = try XCTUnwrap(j.recording(held.id)).serverID
+
+        var outcome = await store.deleteEverywhere(serverID: serverID, account: accountA)
+        XCTAssertEqual(outcome, .notDeleted("Milton is busy", localRemoved: true))
+        var s = try await store.snapshot()
+        XCTAssertEqual(s.attention, [], "the row Delete was chosen in is gone")
+        XCTAssertEqual(s.stillOnMilton.map(\.serverID), [serverID])
+        XCTAssertEqual(s.stillOnMilton.first?.reason, "Milton is busy")
+        XCTAssertEqual(s.stillOnMilton.first?.account, accountA)
+
+        outcome = await store.deleteEverywhere(serverID: serverID, account: accountA)
+        XCTAssertEqual(outcome, .deleted)
+        s = try await store.snapshot()
+        XCTAssertEqual(s.stillOnMilton, [], "deleted on Milton: no longer listed")
+
+        let onlyOnMilton = "abcdef12-3456-4789-8abc-def012345678"
+        try j.upsertLibrary(.init(id: onlyOnMilton, syncSeq: 1, status: "ready", title: "Vendor sync",
+                                  recordedAt: "2026-12-15T17:05:00.000Z", durationMs: 61_000, deleted: false))
+        outcome = await store.deleteEverywhere(serverID: onlyOnMilton, account: accountA)
+        XCTAssertEqual(outcome, .notDeleted("Milton is busy"))
+        s = try await store.snapshot()
+        XCTAssertEqual(s.stillOnMilton.map(\.title), ["Vendor sync"])
+        try await store.dismissStillOnMilton(onlyOnMilton)
+        s = try await store.snapshot()
+        XCTAssertEqual(s.stillOnMilton, [])
+    }
+
     /// Delete everywhere is made for the account the person acted as. When another account
     /// signs in while it waits (here: for the upload in flight to stop before the local copy
     /// is discarded), no DELETE goes out under the new account, whose 404 would read as

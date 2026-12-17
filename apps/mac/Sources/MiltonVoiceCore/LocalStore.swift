@@ -85,6 +85,9 @@ public actor LocalStore {
         public var askToAddUnowned = false
         /// Transcripts that failed for good in the active account and folder.
         public var parkedTranscripts = 0
+        /// That account's recordings the person chose to delete everywhere that Milton has
+        /// not deleted (`StillOnMilton`), oldest first.
+        public var stillOnMilton: [StillOnMilton] = []
 
         /// What the menu's upload status says once no upload pass is running. It counts every
         /// recording on this Mac that is not yet safely on Milton, due or not, so nothing
@@ -120,6 +123,15 @@ public actor LocalStore {
             try journal.parkedSyncItems(minAttempts: TranscriptSyncEngine.maxItemAttempts,
                                         in: .init(account: $0, root: journal.syncRoot() ?? "")).count
         } ?? 0
+        if let shown {
+            for item in try stillOnMilton() where item.account == shown {
+                // A tombstone sync brought: deleted on Milton after all (say on the web). Its
+                // note goes; if that write fails, it is simply not listed and goes next time.
+                if try journal.libraryRow(item.serverID, account: shown)?.deleted == true {
+                    try? journal.deleteMeta(Self.stillOnMiltonKey + item.serverID)
+                } else { s.stillOnMilton.append(item) }
+            }
+        }
         return s
     }
 
@@ -212,6 +224,39 @@ public actor LocalStore {
     /// Why an action made for one account did nothing: the account signed in changed first.
     public static let accountChangedReason = "the Milton account signed in changed, so nothing was sent for it"
 
+    /// A recording the person chose to delete everywhere that Milton did not delete: the
+    /// request failed, or an account change stopped it. Kept in the journal (its `meta`
+    /// notes, so the journal's schema is unchanged), not in the row or detail the person
+    /// pressed Delete in, which the deletion itself can remove (this Mac's copy is discarded
+    /// before Milton is asked). Listed for `account` until a later Delete everywhere of it
+    /// succeeds, a sync shows it deleted on Milton, or the person dismisses it.
+    public struct StillOnMilton: Sendable, Equatable, Codable, Identifiable {
+        public var serverID: String
+        /// The account the deletion was made for, and is retried as.
+        public var account: String
+        public var title: String?
+        public var recordedAt: String?
+        /// Why Milton has not deleted it, in words.
+        public var reason: String
+        /// When it was last tried (seconds since 1970): orders the list.
+        public var triedAt: Double
+        public var id: String { serverID }
+    }
+
+    static let stillOnMiltonKey = "still_on_milton:"
+
+    private func stillOnMilton() throws -> [StillOnMilton] {
+        try journal.meta(withPrefix: Self.stillOnMiltonKey).values
+            .compactMap { try? JSONDecoder().decode(StillOnMilton.self, from: Data($0.utf8)) }
+            .sorted { $0.triedAt < $1.triedAt }
+    }
+
+    /// The person's Dismiss on a "still on Milton" entry: it is no longer listed (Milton
+    /// keeps the recording).
+    public func dismissStillOnMilton(_ serverID: String) throws {
+        try journal.deleteMeta(Self.stillOnMiltonKey + serverID)
+    }
+
     /// Deletes a recording everywhere, for `account`: the account shown when the person
     /// chose Delete, captured then. Its local audio, if this Mac still holds any, is discarded
     /// first, so the tombstone the next sync brings never meets a copy that could upload
@@ -220,20 +265,53 @@ public actor LocalStore {
     /// goes out only as `account` (`RequestOwner`), so its answer, a 404 ("already gone")
     /// included, is about that account's recording; an account change before it is sent is a
     /// failure, never a success.
+    ///
+    /// Whatever it comes to is also kept in the journal: a failure once Milton was asked, or
+    /// was about to be, is listed as `StillOnMilton` (the outcome's reason says so if even
+    /// that note could not be written), and a success clears any such entry.
     public func deleteEverywhere(serverID: String, account: String) async -> DeleteOutcome {
+        let known = (try? journal.libraryRow(serverID, account: account)) ?? nil
+        let local = (try? journal.recording(serverID: serverID)) ?? nil
+        let (outcome, stillThere) = await deleteEverywhereOnce(serverID: serverID, account: account)
+        let key = Self.stillOnMiltonKey + serverID
+        do {
+            switch outcome {
+            case .deleted, .deletedLeavingLocal: try journal.deleteMeta(key)
+            case .notDeleted(let why, let localRemoved) where stillThere:
+                let item = StillOnMilton(serverID: serverID, account: account, title: known?.title ?? local?.title,
+                                         recordedAt: known?.recordedAt ?? local?.recordedAt, reason: why,
+                                         triedAt: Date().timeIntervalSince1970)
+                guard let value = String(data: try JSONEncoder().encode(item), encoding: .utf8) else { return outcome }
+                do { try journal.setMeta(key, value) } catch {
+                    return .notDeleted("\(why) (and this Mac could not note it to try again: \(Self.describe(error)))",
+                                       localRemoved: localRemoved)
+                }
+            case .notDeleted: break
+            }
+        } catch {
+            // Deleted, but the old note could not be cleared: the next snapshot drops it once
+            // sync brings the tombstone.
+        }
+        return outcome
+    }
+
+    /// One Delete everywhere; `stillThere`: it failed once Milton was asked, or was about to
+    /// be (an account change stopped it), so Milton still holds a recording the person chose
+    /// to delete.
+    private func deleteEverywhereOnce(serverID: String, account: String) async -> (DeleteOutcome, stillThere: Bool) {
         var leftHere: String?
         var removed = false
         let local: RecoveryJournal.Recording?
         do { local = try journal.recording(serverID: serverID) } catch {
-            return .notDeleted("the recordings on this Mac could not be read (\(Self.describe(error)))")
+            return (.notDeleted("the recordings on this Mac could not be read (\(Self.describe(error)))"), false)
         }
         if let local, local.accountKey != account {
-            return .notDeleted("it was recorded under another Milton account than the one signed in")
+            return (.notDeleted("it was recorded under another Milton account than the one signed in"), false)
         }
-        guard await auth.verifiedAccountID() == account else { return .notDeleted(Self.accountChangedReason) }
+        guard await auth.verifiedAccountID() == account else { return (.notDeleted(Self.accountChangedReason), true) }
         if let local {
             do { removed = try await uploads.discard(local.id, reason: "deleted") } catch VoiceError.stillBeingSaved {
-                return .notDeleted("it is still being saved on this Mac. Try again in a moment")
+                return (.notDeleted("it is still being saved on this Mac. Try again in a moment"), false)
             } catch {
                 leftHere = Self.describe(error)
             }
@@ -243,11 +321,11 @@ public actor LocalStore {
         } catch let e as VoiceAPIError where e.status == 404 {
             // Already gone on Milton: asked as `account`, so it is that account's answer.
         } catch VoiceError.accountChanged {
-            return .notDeleted(Self.accountChangedReason, localRemoved: removed)
+            return (.notDeleted(Self.accountChangedReason, localRemoved: removed), true)
         } catch {
-            return .notDeleted(Self.describe(error), localRemoved: removed)
+            return (.notDeleted(Self.describe(error), localRemoved: removed), true)
         }
-        return leftHere.map { .deletedLeavingLocal($0) } ?? .deleted
+        return (leftHere.map { .deletedLeavingLocal($0) } ?? .deleted, false)
     }
 
     /// An error in words for the person: the API's message, the app's own wording, or the system's.

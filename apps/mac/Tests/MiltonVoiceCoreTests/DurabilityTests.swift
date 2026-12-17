@@ -329,15 +329,47 @@ final class LocalStoreTests: TempDirTestCase {
     let accountA = "0b6c9e44-2f1d-4c8a-9e57-3a1b2c3d4e5f"
 
     /// A store over `j`, with an auth store signed in and confirmed as `account` (nil: signed out).
-    static func store(_ j: RecoveryJournal, account: String?) async throws -> (LocalStore, AuthStore) {
+    static func store(_ j: RecoveryJournal, account: String?, api transport: ScriptedTransport = ScriptedTransport([]))
+        async throws -> (LocalStore, AuthStore) {
         let auth = AuthStore(keychain: InMemoryKeychainStore(), oauth: OAuthClient(transport: ScriptedTransport([])))
         if let account {
             try await auth.signIn(tokens: liveTokens("at-1"))
             try await auth.bindAccount(account, generation: await auth.authGeneration)
             try j.activateAccount(account)
         }
-        let api = VoiceAPIClient(baseURL: URL(string: "https://voice.test")!, transport: ScriptedTransport([]), auth: auth)
+        let api = VoiceAPIClient(baseURL: URL(string: "https://voice.test")!, transport: transport, auth: auth)
         return (LocalStore(journal: j, auth: auth, api: api, storage: ScriptedTransport([])), auth)
+    }
+
+    /// Delete everywhere says what it came to, as the library's Delete shows it: one still
+    /// being written is left alone and Milton is not asked; offline, Milton deletes nothing and
+    /// the result says so, naming the local copy already discarded; Milton's yes, or its 404
+    /// (already gone), is deleted.
+    func testDeleteEverywhereSaysWhetherMiltonDeletedIt() async throws {
+        let j = try RecoveryJournal(directory: tmp)
+        let api = ScriptedTransport([(503, [:], json(["error": "unavailable", "message": "Milton is busy"])),
+                                     (200, [:], json(["recording_id": "x", "deleted": true])),
+                                     (404, [:], json(["error": "not_found", "message": "Not found"]))])
+        let (store, _) = try await Self.store(j, account: accountA, api: api)
+
+        let writing = try RecordingSession(journal: j, captureMode: .micOnly, accountKey: accountA)
+        let r = try XCTUnwrap(try j.recordings(in: [.recording]).first { $0.id == writing.id })
+        var outcome = await store.deleteEverywhere(serverID: r.serverID)
+        guard case .notDeleted(let why, localRemoved: false) = outcome else { return XCTFail("\(outcome)") }
+        XCTAssertTrue(why.contains("still being saved"), why)
+        XCTAssertEqual(api.requests.count, 0, "Milton is not asked while it is being written")
+
+        let held = try makeSealedRecording(j, seconds: 1, accountKey: accountA)
+        let serverID = try XCTUnwrap(try j.recordings(in: [.sealed]).first { $0.id == held.id }).serverID
+        outcome = await store.deleteEverywhere(serverID: serverID)
+        XCTAssertEqual(outcome, .notDeleted("Milton is busy", localRemoved: true))
+        XCTAssertEqual(try j.recordings(in: [.discarded]).map(\.id), [held.id])
+
+        outcome = await store.deleteEverywhere(serverID: serverID)
+        XCTAssertEqual(outcome, .deleted)
+        outcome = await store.deleteEverywhere(serverID: "abcdef12-3456-4789-8abc-def012345678")
+        XCTAssertEqual(outcome, .deleted, "already gone on Milton")
+        XCTAssertEqual(api.requests.map(\.httpMethod), ["DELETE", "DELETE", "DELETE"])
     }
 
     /// Signing out (or losing the credential) leaves no account's library on screen: the

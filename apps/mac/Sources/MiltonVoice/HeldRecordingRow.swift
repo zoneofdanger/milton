@@ -5,7 +5,8 @@ import SwiftUI
 /// by a crash, or deleted on Milton), with what it waits for and what they can do: Retry (or
 /// Upload anyway / Upload again), Reveal Audio, and Discard after a confirmation. A recording
 /// made while signed out offers "Add to this account" instead of Retry. One whose discard
-/// could not delete every file says why and offers Delete again.
+/// could not delete every file says why and offers Delete again. What each action came to is
+/// shown under the row, and its buttons are off while one runs.
 struct HeldRecordingRow: View {
     @Bindable var model: AppModel
     let recording: RecoveryJournal.Recording
@@ -16,6 +17,19 @@ struct HeldRecordingRow: View {
     /// Discarded or deleted, with files left that could not be removed yet.
     var pendingCleanup: Bool { recording.state == .discarding }
     @State private var confirmDiscard = false
+    /// What the last action on this row came to.
+    @State private var note: ActionResult?
+    @State private var busy = false
+
+    /// Runs one action at a time and keeps what it came to.
+    private func run(_ action: @escaping () async -> ActionResult) {
+        busy = true
+        note = nil
+        Task {
+            note = await action()
+            busy = false
+        }
+    }
 
     var body: some View {
         if pendingCleanup { cleanupRow } else { heldRow }
@@ -26,11 +40,13 @@ struct HeldRecordingRow: View {
             Text(recording.title ?? "Recording").lineLimit(1)
             Text(AppModel.status(recording)).font(.caption).foregroundStyle(Theme.stampRed).lineLimit(3)
             HStack(spacing: 10) {
-                Button("Delete again") { model.discard(recording.id) }
-                Button("Reveal Audio") { model.revealAudio(recording.id) }
+                Button("Delete again") { run { await model.discard(recording.id) } }
+                Button("Reveal Audio") { run { await model.revealAudio(recording.id) } }
             }
             .font(.caption.weight(.semibold))
             .controlSize(.small)
+            .disabled(busy)
+            ActionNote(result: note)
         }
     }
 
@@ -50,12 +66,12 @@ struct HeldRecordingRow: View {
                 if recording.state == .recording {
                     // Being recorded or saved: nothing to do until its writer is done.
                 } else if unowned {
-                    Button("Add to this account") { model.answerUnowned(add: true, only: recording.id) }
+                    Button("Add to this account") { run { await model.answerUnowned(add: true, only: recording.id) } }
                         .disabled(model.accountKey == nil)
                 } else if !otherAccount {
-                    Button(AppModel.retryLabel(recording)) { model.retry(recording.id) }
+                    Button(AppModel.retryLabel(recording)) { run { await model.retry(recording.id) } }
                 }
-                Button("Reveal Audio") { model.revealAudio(recording.id) }
+                Button("Reveal Audio") { run { await model.revealAudio(recording.id) } }
                 Spacer()
                 if recording.state != .recording {
                     Button("Discard…", role: .destructive) { confirmDiscard = true }
@@ -63,11 +79,13 @@ struct HeldRecordingRow: View {
             }
             .font(.caption.weight(.semibold))
             .controlSize(.small)
+            .disabled(busy)
+            ActionNote(result: note)
         }
         .confirmationDialog("Discard this recording's audio from this Mac?", isPresented: $confirmDiscard) {
-            Button("Discard", role: .destructive) { model.discard(recording.id) }
+            Button("Discard", role: .destructive) { run { await model.discard(recording.id) } }
             if canDeleteEverywhere {
-                Button("Delete everywhere", role: .destructive) { Task { await model.delete(recording.serverID) } }
+                Button("Delete everywhere", role: .destructive) { run { await model.delete(recording.serverID) } }
             }
         } message: {
             Text(discardMessage)

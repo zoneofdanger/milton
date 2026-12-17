@@ -94,7 +94,12 @@ signed for distribution yet; the voice API it calls has been live since 2026-12-
   the status filter query the journal, so they cover all of them. It shows one recording:
   TL;DR, summary, speakers with rename and Accept for a suggested name (with the quoted
   evidence), the verbatim `[HH:MM:SS]` transcript as Milton sends it, Copy Markdown, Reveal
-  in Finder, Re-summarize, Retry and Delete (confirmed). Retry acts on the audio this Mac
+  in Finder, Re-summarize, Retry and Delete (confirmed). Delete closes the recording only
+  once Milton has deleted it (or answers 404, already gone); otherwise it stays open and
+  says why beside the actions, including when this Mac's copy was already discarded or is
+  still being written, which is left alone with nothing deleted
+  (`LocalStore.deleteEverywhere`). A detail Milton cannot send says so with Try again, and
+  a detail already shown stays. Retry acts on the audio this Mac
   still holds when it holds it; otherwise, for a recording Milton reports as `failed` or
   `quota_paused`, it calls `POST /v1/recordings/:id/retry` and says what came of it:
   transcribing again, still over this period's hours, no longer retryable, audio no longer
@@ -107,7 +112,14 @@ signed for distribution yet; the voice API it calls has been live since 2026-12-
 - Settings: sign in with Milton (in the browser), sign out; the
   transcripts folder and Sync Now; default audio retention (`keep`, `30d`,
   `delete_after_stt`); whether AIs may read transcripts (`mcp_transcripts_enabled`); the
-  period's quota.
+  period's quota. A setting Milton refuses goes back to what Milton holds.
+- Every action the person takes (each row's Retry, Upload now, Add to this account, Reveal
+  Audio, Discard, Delete again and Delete everywhere; the detail's actions and each speaker
+  rename; the menu's add-recordings question and Open `~/Transcripts`; Settings' sign-in,
+  sign-out, Open, Sync Now and each setting) says what came of it beside the control used:
+  nothing when it simply worked, a note, or in stamp red why it did not happen. A view's
+  buttons are off while one of its actions runs. Background passes report in the menu's and
+  Settings' shared error line.
 - Colors come from the Carbon Copy theme (`packages/theme/base.css`), light and dark;
   timers and metadata are monospaced.
 

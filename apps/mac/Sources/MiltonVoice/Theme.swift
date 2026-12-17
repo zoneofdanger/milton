@@ -43,3 +43,16 @@ func clock(_ seconds: Double) -> String {
     let s = max(0, Int(seconds))
     return String(format: "%02d:%02d:%02d", s / 3600, (s / 60) % 60, s % 60)
 }
+
+/// What an action came to, beside the control the person used (`ActionResult`): a failure
+/// in stamp red, a note muted, nothing when it simply worked.
+struct ActionNote: View {
+    let result: ActionResult?
+
+    var body: some View {
+        if let result, let message = result.message {
+            Text(message).font(.caption).foregroundStyle(result.failed ? Theme.stampRed : Theme.muted)
+                .fixedSize(horizontal: false, vertical: true)
+        }
+    }
+}

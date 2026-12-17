@@ -151,15 +151,66 @@ public actor LocalStore {
         return try String(contentsOf: url, encoding: .utf8)
     }
 
-    /// A held recording's audio files on disk, or its folder when none is left.
+    /// A held recording's audio files on disk, or its folder when none is left, or nothing
+    /// when the folder is gone too.
     public func audioFiles(_ localID: String) throws -> [URL] {
         let files = try journal.localAudioFiles(localID).map { URL(fileURLWithPath: $0) }
-        return files.isEmpty ? [journal.recordingDirectory(localID)] : files
+        guard files.isEmpty else { return files }
+        let folder = journal.recordingDirectory(localID)
+        return FileManager.default.fileExists(atPath: folder.path) ? [folder] : []
     }
 
     /// The local recording a server id names, if this Mac holds one.
     public func recording(serverID: String) throws -> RecoveryJournal.Recording? {
         try journal.recording(serverID: serverID)
+    }
+
+    /// What Delete everywhere came to, for the control the person used.
+    public enum DeleteOutcome: Sendable, Equatable {
+        /// Deleted on Milton (or already gone there), and this Mac's copy with it.
+        case deleted
+        /// Deleted on Milton, but this Mac's copy could not all be removed yet (why): it stays
+        /// listed as being cleaned up, and every pass tries again.
+        case deletedLeavingLocal(String)
+        /// Not deleted on Milton (why): the recording is still there, and shown. `localRemoved`:
+        /// this Mac's copy was discarded before Milton was asked.
+        case notDeleted(String, localRemoved: Bool = false)
+    }
+
+    /// Deletes a recording everywhere. Its local audio, if this Mac still holds any, is
+    /// discarded first, so the tombstone the next sync brings never meets a copy that could
+    /// upload again; one still being written is not touched, and nothing is deleted.
+    public func deleteEverywhere(serverID: String) async -> DeleteOutcome {
+        var leftHere: String?
+        var removed = false
+        let local: RecoveryJournal.Recording?
+        do { local = try journal.recording(serverID: serverID) } catch {
+            return .notDeleted("the recordings on this Mac could not be read (\(Self.describe(error)))")
+        }
+        if let local {
+            do { removed = try await uploads.discard(local.id, reason: "deleted") } catch VoiceError.stillBeingSaved {
+                return .notDeleted("it is still being saved on this Mac. Try again in a moment")
+            } catch {
+                leftHere = Self.describe(error)
+            }
+        }
+        do {
+            _ = try await api.delete(serverID)
+        } catch let e as VoiceAPIError where e.status == 404 {
+            // Already gone on Milton.
+        } catch {
+            return .notDeleted(Self.describe(error), localRemoved: removed)
+        }
+        return leftHere.map { .deletedLeavingLocal($0) } ?? .deleted
+    }
+
+    /// An error in words for the person: the API's message, the app's own wording, or the system's.
+    public nonisolated static func describe(_ e: Error) -> String {
+        switch e {
+        case let e as VoiceAPIError: e.message
+        case let e as VoiceError: e.description
+        default: e.localizedDescription
+        }
     }
 
     // MARK: Account and sync state

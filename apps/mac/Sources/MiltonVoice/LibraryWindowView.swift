@@ -93,7 +93,7 @@ struct LibraryWindowView: View {
             .navigationSplitViewColumnWidth(min: 240, ideal: 280)
         } detail: {
             if let id = selection {
-                RecordingDetailView(model: model, id: id, version: selectedVersion).id(id)
+                RecordingDetailView(model: model, id: id, version: selectedVersion) { if selection == id { selection = nil } }.id(id)
             } else {
                 Text("Choose a recording").foregroundStyle(Theme.muted)
             }
@@ -113,21 +113,55 @@ struct RecordingDetailView: View {
     let id: String
     /// The version the journal holds; a new one (a sync brought a change) reloads the detail.
     let version: Int64?
+    /// Closes the detail: called once Delete has removed the recording.
+    let onDeleted: () -> Void
     @State private var detail: RecordingDetail?
+    /// Why the detail could not be loaded: shown in place of it.
+    @State private var loadError: String?
     @State private var names: [String: String] = [:]
     @State private var confirmDelete = false
     @State private var loading = true
-    /// What the last Retry on Milton's copy came to.
-    @State private var retryNote: String?
+    /// What the last action in the action row came to, shown under it.
+    @State private var actionNote: ActionResult?
+    /// What the last rename of each speaker came to, beside that speaker.
+    @State private var speakerNotes: [String: ActionResult] = [:]
+    @State private var busy = false
     /// The transcript file sync wrote for it, if it is in the transcripts folder.
     @State private var file: URL?
 
-    var held: RecoveryJournal.Recording? { model.attention.first { $0.serverID == id } }
+    /// This account's local recording behind it, while it is not yet safely on Milton.
+    var held: RecoveryJournal.Recording? { (model.attention + model.waiting).first { $0.serverID == id } }
+
+    /// Runs one action at a time; what it came to goes beside the action row, and the detail
+    /// reloads after it unless `reload` is false.
+    private func run(reload: Bool = true, _ action: @escaping () async -> ActionResult) {
+        busy = true
+        actionNote = nil
+        Task {
+            actionNote = await action()
+            if reload { await load() }
+            busy = false
+        }
+    }
+
+    private func rename(_ speaker: String, to name: String?) {
+        busy = true
+        speakerNotes[speaker] = nil
+        Task {
+            speakerNotes[speaker] = await model.rename(recording: id, speaker: speaker, to: name)
+            await load()
+            busy = false
+        }
+    }
 
     var body: some View {
         ScrollView {
             VStack(alignment: .leading, spacing: 18) {
                 if loading { ProgressView() }
+                if let loadError {
+                    Text(loadError).font(.caption).foregroundStyle(Theme.stampRed)
+                    Button("Try again") { Task { await load() } }.controlSize(.small)
+                }
                 if let d = detail {
                     Text(d.title ?? "Untitled recording").font(.title2.weight(.semibold))
                     HStack(spacing: 12) {
@@ -137,7 +171,7 @@ struct RecordingDetailView: View {
                     }
                     .font(Theme.mono(11)).foregroundStyle(Theme.muted)
                     actions(d)
-                    if let note = retryNote { Text(note).font(.caption).foregroundStyle(Theme.muted) }
+                    ActionNote(result: actionNote)
                     if let tldr = d.summary?.tldr {
                         section("TL;DR") { Text(tldr) }
                     }
@@ -155,7 +189,16 @@ struct RecordingDetailView: View {
         .foregroundStyle(Theme.ink)
         .task(id: version) { await load() }
         .confirmationDialog("Delete this recording everywhere?", isPresented: $confirmDelete) {
-            Button("Delete", role: .destructive) { Task { await model.delete(id); detail = nil } }
+            Button("Delete", role: .destructive) {
+                // The detail stays until Milton has deleted it; a failure is said beside the actions.
+                busy = true
+                actionNote = nil
+                Task {
+                    let result = await model.delete(id)
+                    busy = false
+                    if result == .ok { onDeleted() } else { actionNote = result }
+                }
+            }
         } message: {
             Text("Its transcript, summary and audio are removed from Milton and this Mac. Your own edits in ~/Transcripts stay.")
         }
@@ -163,7 +206,14 @@ struct RecordingDetailView: View {
 
     private func load() async {
         loading = true
-        detail = await model.detail(id)
+        switch await model.detail(id) {
+        case .success(let d):
+            detail = d
+            loadError = nil
+        case .failure(let f):
+            // A detail already shown stays; the failure is said above it.
+            loadError = f.message
+        }
         file = await model.fileURL(id)
         names = Dictionary(uniqueKeysWithValues: (detail?.speakers ?? []).map { ($0.id, $0.displayName ?? "") })
         loading = false
@@ -171,19 +221,20 @@ struct RecordingDetailView: View {
 
     @ViewBuilder private func actions(_ d: RecordingDetail) -> some View {
         HStack {
-            Button("Copy Markdown") { Task { await model.copyMarkdown(id) } }.disabled(file == nil)
-            Button("Reveal in Finder") { Task { await model.revealInFinder(id) } }.disabled(file == nil)
-            Button("Re-summarize") { Task { await model.resummarize(id); await load() } }
+            Button("Copy Markdown") { run(reload: false) { await model.copyMarkdown(id) } }.disabled(file == nil)
+            Button("Reveal in Finder") { run(reload: false) { await model.revealInFinder(id) } }.disabled(file == nil)
+            Button("Re-summarize") { run { await model.resummarize(id) } }
                 .disabled(!(d.status == "ready" || d.status == "summary_failed"))
             if let h = held {
-                Button(AppModel.retryLabel(h)) { model.retry(h.id) }
+                Button(AppModel.retryLabel(h)) { run { await model.retry(h.id) } }
             } else if d.status == "failed" || d.status == "quota_paused" {
-                Button("Retry") { Task { retryNote = await model.retryOnServer(id); await load() } }
+                Button("Retry") { run { await model.retryOnServer(id) } }
             }
             Spacer()
             Button("Delete…", role: .destructive) { confirmDelete = true }
         }
         .controlSize(.small)
+        .disabled(busy)
     }
 
     /// Inline Markdown from model output with every link removed: text from a transcript or
@@ -211,16 +262,16 @@ struct RecordingDetailView: View {
                 Text(s.role == "self" ? "You" : s.name).frame(width: 110, alignment: .leading)
                 TextField("Name", text: Binding(get: { names[s.id] ?? "" }, set: { names[s.id] = $0 }))
                     .textFieldStyle(.roundedBorder).frame(maxWidth: 180)
-                    .onSubmit { Task { await model.rename(recording: id, speaker: s.id, to: (names[s.id] ?? "").isEmpty ? nil : names[s.id]); await load() } }
+                    .onSubmit { rename(s.id, to: (names[s.id] ?? "").isEmpty ? nil : names[s.id]) }
                 if let suggested = s.suggestedName, s.displayName == nil {
-                    Button("Accept \"\(suggested)\"") {
-                        Task { await model.rename(recording: id, speaker: s.id, to: suggested); await load() }
-                    }
+                    Button("Accept \"\(suggested)\"") { rename(s.id, to: suggested) }
                     .controlSize(.small)
                     .help(s.suggestionEvidence.map { "Heard: \($0)" } ?? "")
                     if let ev = s.suggestionEvidence { Text("“\(ev)”").font(.caption).foregroundStyle(Theme.muted).lineLimit(1) }
                 }
             }
+            .disabled(busy)
+            ActionNote(result: speakerNotes[s.id])
         }
     }
 

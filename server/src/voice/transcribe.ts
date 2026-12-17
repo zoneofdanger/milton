@@ -35,6 +35,7 @@ import {
 } from "@milton/voice/types";
 import { sttRawObject, sttResultObject, type GcsClient } from "./gcs";
 import { inPool } from "./pool";
+import { logUnexpected } from "../error-log";
 import {
   STT_WRITE_TIMEOUT_MS,
   type AudioTrack,
@@ -97,7 +98,8 @@ type KeptWindow = z.infer<typeof keptWindow>;
 
 /** A window's kept transcript, or undefined when there is none or it cannot
  * be read (gone to the bucket's one-day rule meanwhile, or damaged): then the
- * window is transcribed again. Its text is never logged. */
+ * window is transcribed again, paid again, so a failed read is logged (its
+ * class and code only; never its text). */
 async function readKept(
   gcs: GcsClient,
   object: string,
@@ -110,7 +112,8 @@ async function readKept(
       JSON.parse(new TextDecoder().decode(bytes)),
     );
     return parsed.success ? parsed.data : undefined;
-  } catch {
+  } catch (error) {
+    logUnexpected("voice_read_window", error);
     return undefined;
   }
 }
@@ -466,7 +469,7 @@ export async function transcribeRecording(
         );
     /** A kept reply, written as a guarded write. A lost lease (the
      * recording or account going) is thrown; any other failure only means
-     * a retry pays for the window again. */
+     * a retry pays for the window again, so it is logged (class and code). */
     const keep = (body: KeptWindow) =>
       guardedWrite(kept, new TextEncoder().encode(JSON.stringify(body)), {
         contentType: "application/json",
@@ -474,6 +477,7 @@ export async function transcribeRecording(
         () => true,
         (error: unknown) => {
           if (error instanceof LeaseLostError) throw error;
+          logUnexpected("voice_keep_window", error);
           return false;
         },
       );
@@ -524,6 +528,8 @@ export async function transcribeRecording(
         deps.onWindowKept?.();
       return utterances;
     } finally {
+      // A copy left behind is cleared with stt-raw/ at publish, by the
+      // bucket's one-day rule, or by the orphan sweep.
       if (!whole) await deps.gcs.deleteObject(object).catch(() => {});
     }
   };

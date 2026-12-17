@@ -426,6 +426,8 @@ export function createVoiceApi(config: VoiceApiConfig, deps: VoiceApiDeps) {
       }
       if (result.queued)
         await enqueue(access, "transcribe", id, result.stage_version);
+      // The staged copies: one left behind expires with staging/'s one-day
+      // rule, or the orphan sweep takes it.
       if (tracks)
         for (const s of row.upload_sessions ?? [])
           await deps.gcs.deleteObject(s.object).catch(() => {});

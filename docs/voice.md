@@ -272,7 +272,10 @@ again for its halves, checked against the hash it was planned from.
   transcript) checks the lease immediately before it and is given 20 s from before that
   check (`STT_WRITE_TIMEOUT_MS`), so a write for a recording or account being deleted
   either fails the check or ends within a bound the deletion waits out. Their contents
-  are never logged. Once every track is stitched it splits their utterances into turns, then tags mic
+  are never logged; a kept transcript that cannot be written or read means a retry pays
+  for its window again, so that failure is logged by class and code
+  (`voice_keep_window`, `voice_read_window`). Once every track is stitched it splits
+  their utterances into turns, then tags mic
   bleed on each turn (`stt/energy-gate`), orders all turns by start time, and publishes
   speakers, segments and chunks in one transaction. Before every track
   read, window write and provider call it checks the lease still holds (recording

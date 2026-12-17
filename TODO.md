@@ -162,7 +162,10 @@ sheet, report, AI) and plain text on security screens and anything an AI reads.
         at the clean-up deadline; classify a purge storage call as stopped by the
         budget when it fails, not when its siblings finish; build the writers' gate
         from `OPEN`; give the Mac sync report a three-case ending instead of
-        `complete` plus an empty `failed`.
+        `complete` plus an empty `failed`; make a parked transcript's retry durable
+        when the cursor does not move (Mac `retryParked` bookkeeping skips the commit
+        barrier); require `complete` in `Report.shouldRefresh`; read only speakers and
+        segments, in one snapshot, for a summary.
 
 ## Agents find and set up Milton
 

@@ -25,7 +25,11 @@ import {
   type SpeakerRole,
   type TrackRole,
 } from "@milton/voice/types";
-import { type StoreDatabase, type StoreSession } from "../store/database";
+import {
+  readSnapshot,
+  type StoreDatabase,
+  type StoreSession,
+} from "../store/database";
 import { StoreError } from "../store/errors";
 import { accountUnavailable } from "../store/accounts";
 import { speakerName } from "./names";
@@ -1015,10 +1019,7 @@ export function voiceStore(db: StoreDatabase, userId: string) {
       { maxBytes = 8 * 1024 * 1024 }: { maxBytes?: number } = {},
     ) {
       await store.assertReadable();
-      return db.transaction(async (tx) => {
-        await tx.query(
-          sql`SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY`,
-        );
+      return readSnapshot(db, async (tx) => {
         const rows = (
           await tx.query(
             sql`SELECT ${RECORDING_COLUMNS} FROM voice_recordings WHERE user_id=${userId} AND sync_seq>${afterSeq} ORDER BY sync_seq LIMIT ${limit + 1}`,
@@ -1074,11 +1075,16 @@ export function voiceStore(db: StoreDatabase, userId: string) {
       });
     },
 
-    /** One recording with its speakers, current summary and segments. */
+    /** One recording with its speakers, current summary and segments, read
+     * in one snapshot as sync reads: a deletion or a new summary between
+     * the reads never serves a `ready` recording with no segments or
+     * another version's summary. */
     async detail(id: string) {
       await store.assertReadable();
-      const row = await live(db, id);
-      const content = await recordingContent(db, userId, id);
+      const { row, content } = await readSnapshot(db, async (tx) => ({
+        row: await live(tx, id),
+        content: await recordingContent(tx, userId, id),
+      }));
       return {
         id: row.id,
         sync_seq: row.sync_seq,

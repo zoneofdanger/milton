@@ -9,7 +9,7 @@ import { UUID } from "@milton/voice/types";
 import { oneLine } from "../mcp-tools";
 import { speakerName } from "../voice/names";
 import { accountUnavailable } from "./accounts";
-import { databaseFailure, type StoreDatabase } from "./database";
+import { databaseFailure, readSnapshot, type StoreDatabase } from "./database";
 import { StoreError } from "./errors";
 import { utf8Bytes } from "./limits";
 import { assertTrialAccess } from "./trials";
@@ -381,49 +381,55 @@ export function voiceTranscripts(
   const get = guarded(
     async (input: z.infer<typeof getTranscriptInput>, call) => {
       await check(call);
-      const recording = (
-        await db.query<{
-          id: string;
-          title: string | null;
-          space: string | null;
-          recorded_at: string;
-          duration_ms: number | null;
-          status: string;
-        }>(sql`SELECT r.id, r.title, r.space, r.recorded_at, r.duration_ms, r.status
-        FROM voice_recordings r
-        WHERE r.user_id = ${userId} AND r.id = ${input.recording_id}
-          AND r.deleted_at IS NULL AND r.status IN ${READABLE}`)
-      )[0];
-      // Admitted only once there is a transcript to read: a wrong id records
-      // no usage.
-      if (!recording) throw notFound();
-      admit?.(call);
       const first = input.after_seq === undefined;
       const afterSeq = input.after_seq ?? -1;
-      const [speakers, summary, segments] = await Promise.all([
-        db.query<{
-          id: string;
-          raw_label: string;
-          display_name: string | null;
-          role: string;
-        }>(sql`SELECT id, raw_label, display_name, role FROM voice_speakers
-        WHERE user_id = ${userId} AND recording_id = ${recording.id} ORDER BY raw_label, id`),
-        first
-          ? db.query<{ markdown: string }>(
-              sql`SELECT markdown FROM voice_summaries WHERE user_id = ${userId} AND recording_id = ${recording.id} ORDER BY version DESC LIMIT 1`,
-            )
-          : Promise.resolve([]),
-        // A page holds at most 40 KiB, so 2,000 rows always reach past it.
-        db.query<{
-          seq: number;
-          speaker_id: string;
-          start_ms: number;
-          text: string;
-        }>(sql`SELECT seq, speaker_id, start_ms, text FROM voice_segments
-        WHERE user_id = ${userId} AND recording_id = ${recording.id}
-          AND seq > ${afterSeq} AND NOT bleed_suppressed
-        ORDER BY seq LIMIT 2001`),
-      ]);
+      // One read-only snapshot, read in sequence on one connection: a
+      // deletion or a new summary between the reads is seen by none of them.
+      const { recording, speakers, summary, segments } = await readSnapshot(
+        db,
+        async (tx) => {
+          const recording = (
+            await tx.query<{
+              id: string;
+              title: string | null;
+              space: string | null;
+              recorded_at: string;
+              duration_ms: number | null;
+              status: string;
+            }>(sql`SELECT r.id, r.title, r.space, r.recorded_at, r.duration_ms, r.status
+            FROM voice_recordings r
+            WHERE r.user_id = ${userId} AND r.id = ${input.recording_id}
+              AND r.deleted_at IS NULL AND r.status IN ${READABLE}`)
+          )[0];
+          // Admitted only once there is a transcript to read: a wrong id
+          // records no usage.
+          if (!recording) throw notFound();
+          admit?.(call);
+          const speakers = await tx.query<{
+            id: string;
+            raw_label: string;
+            display_name: string | null;
+            role: string;
+          }>(sql`SELECT id, raw_label, display_name, role FROM voice_speakers
+            WHERE user_id = ${userId} AND recording_id = ${recording.id} ORDER BY raw_label, id`);
+          const summary = first
+            ? await tx.query<{ markdown: string }>(
+                sql`SELECT markdown FROM voice_summaries WHERE user_id = ${userId} AND recording_id = ${recording.id} ORDER BY version DESC LIMIT 1`,
+              )
+            : [];
+          // A page holds at most 40 KiB, so 2,000 rows always reach past it.
+          const segments = await tx.query<{
+            seq: number;
+            speaker_id: string;
+            start_ms: number;
+            text: string;
+          }>(sql`SELECT seq, speaker_id, start_ms, text FROM voice_segments
+            WHERE user_id = ${userId} AND recording_id = ${recording.id}
+              AND seq > ${afterSeq} AND NOT bleed_suppressed
+            ORDER BY seq LIMIT 2001`);
+          return { recording, speakers, summary, segments };
+        },
+      );
       const names = new Map(speakers.map((s) => [s.id, speakerName(s)]));
       const budget =
         Math.min(

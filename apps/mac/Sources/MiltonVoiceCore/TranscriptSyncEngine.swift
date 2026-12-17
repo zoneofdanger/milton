@@ -54,9 +54,10 @@ public actor TranscriptSyncEngine {
         /// Items the pages brought, applied or not.
         public var items = 0
         /// The run went through to its end for the account and folder it started under. False
-        /// when it stopped part way without an error (the account or folder changed, or it was
-        /// cancelled or replaced): what Milton holds may not have been fetched, so the app never
-        /// reports it as synced.
+        /// when it stopped part way without an error (the account or folder changed, it was
+        /// cancelled or replaced, or an item that may still succeed held it with pages left,
+        /// that item then in `failed`): what Milton holds may not have been fetched, so the app
+        /// never reports it as synced.
         public var complete = false
         public init() {}
 
@@ -373,7 +374,10 @@ public actor TranscriptSyncEngine {
             guard committed else { return report }
             if let systemic { throw systemic }
             if page.nextSeq > cursor { cursor = page.nextSeq } else { break }
-            if !page.hasMore || page.items.isEmpty || hold != nil { break }
+            if !page.hasMore || page.items.isEmpty { break }
+            // Held on an item that may still succeed, with pages left: what they hold was not
+            // fetched, so the run is not complete (the failed item is in `failed`).
+            if hold != nil { return report }
         }
         report.complete = true
         return report

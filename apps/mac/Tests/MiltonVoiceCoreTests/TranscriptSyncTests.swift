@@ -460,6 +460,30 @@ final class TranscriptSyncTests: TempDirTestCase {
         XCTAssertEqual(t.requests.suffix(2).map { $0.url!.query! }, ["after_seq=6&limit=50", "after_seq=8&limit=50"])
     }
 
+    /// An item that may still succeed holds the pass on page one: page two (here the recording
+    /// an action just changed) is not fetched, so the pass is not complete and says which
+    /// item failed.
+    func testAPassHeldWithPagesLeftIsNotComplete() async throws {
+        let j = try RecoveryJournal(directory: tmp.appendingPathComponent("j"))
+        // 2025's folder cannot be made (a file is in the way): that item fails, retryably.
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        try Data().write(to: root.appendingPathComponent("2025"))
+        let poison = "0badf00d-0000-4000-8000-000000000000"
+        let page1: [String: Any] = ["next_seq": 1, "has_more": true, "items": [
+            ["id": poison, "sync_seq": 1, "deleted": false, "status": "ready", "recorded_at": "2025-06-01T12:00:00.000Z", "markdown": "p\n"],
+        ]]
+        let page2: [String: Any] = ["next_seq": 2, "has_more": false, "items": [
+            ["id": id, "sync_seq": 2, "deleted": false, "status": "ready", "recorded_at": recordedAt, "markdown": "renamed\n"],
+        ]]
+        let t = ScriptedTransport([(200, [:], json(page1)), (200, [:], json(page2))])
+        let e = try engine(j, api: VoiceAPIClient(baseURL: URL(string: "https://voice.test")!, transport: t, auth: StaticAuth()))
+        let r = try await e.syncNow(pageSize: 1)
+        XCTAssertEqual(r.failed, [poison])
+        XCTAssertFalse(r.complete, "page two was never fetched")
+        XCTAssertEqual(t.requests.count, 1)
+        XCTAssertNil(try j.librarySyncSeq(id, account: "key:a"), "the changed recording is not in the journal yet")
+    }
+
     /// Sync Now's replay of a parked item starts just before it, not at 0, and stops once
     /// every parked item has come by, instead of walking every page up to the cursor.
     func testSyncNowReplaysOnlyUntilEveryParkedItemHasComeBy() async throws {

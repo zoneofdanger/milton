@@ -392,9 +392,10 @@ only in its own state.
   during a run makes it pass once more and shares its result. An item whose id is not a
   lowercase UUID is skipped; one no newer than what was applied for its recording, or
   older than a deletion the library holds, is ignored.
-- A failing item holds the cursor before it while the rest of the page applies. After five
-  tries (`TranscriptSyncEngine.maxItemAttempts`: enough for a passing error such as a
-  locked file, few enough not to stall the rest) it is parked and the app counts it; Sync
+- A failing item holds the cursor before it while the rest of the page applies, and the run
+  stops after that page: with pages left it is not complete, and says which item failed.
+  After five tries (`TranscriptSyncEngine.maxItemAttempts`: enough for a passing error such
+  as a locked file, few enough not to stall the rest) it is parked and the app counts it; Sync
   Now fetches parked items again without moving the cursor back. A systemic storage error
   (unwritable folder, read-only volume, out of space, SQLite) stops the page.
 - Each item's bookkeeping commits after its file is written; the page's cursor commit
@@ -464,7 +465,8 @@ only in its own state.
 - The open recording reloads when a sync brings a newer version, one load at a time (a
   newer version the running load already brought loads nothing more), never replacing a
   newer answer with an older one, and keeping any speaker name typed but not saved. An
-  action on it waits for the version its own sync brought, so its change is fetched once.
+  action on it waits for the version its own sync brought (a rename, for the version
+  Milton answered with), so its change is fetched once.
   It closes when the recording is deleted anywhere. One whose version cannot be read stays
   open, but only within one account: the library window's state (list, search, open
   recording, typed names, a load in flight) belongs to the account shown and is discarded

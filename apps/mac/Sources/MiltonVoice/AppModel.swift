@@ -792,9 +792,10 @@ final class AppModel {
             // Not made again either: why is under `problems[.folder]` when the build failed.
             let why = problems[.folder] ?? "transcript sync could not start"
             result = .failed("Not synced (\(why)). Choose Sync Now in Settings to try again.")
-        case .success(let r) where !r.complete:
+        case .success(let r) where !r.complete && r.failed.isEmpty:
             // Stopped part way without an error (replaced by a folder or account change):
-            // nothing to show as this account's sync problem.
+            // nothing to show as this account's sync problem. One held by an item that failed
+            // says why below.
             return SyncRun(result: .failed("Not synced: the transcripts folder or account changed while it ran. Choose Sync Now again."))
         case .success(let r):
             if parkedTranscripts > 0 {
@@ -1169,8 +1170,9 @@ final class AppModel {
     }
 
     /// What an action that changes a recording on Milton came to, and the version of that
-    /// recording the journal holds once the sync the action ran applied it: what the open
-    /// detail waits for (`RecordingDetailView.change`). Nil when no such sync went through.
+    /// recording the open detail waits for (`RecordingDetailView.change`): the one Milton
+    /// answered with (rename), else the one the journal holds once the sync the action ran
+    /// applied it. Nil when there is neither.
     struct Changed {
         var result: ActionResult
         var version: Int64?
@@ -1188,15 +1190,18 @@ final class AppModel {
     /// given (the request goes only as that account, `RequestOwner`).
     func rename(recording: String, speaker: String, to name: String?, account: String?) async -> Changed {
         guard let account else { return Changed(result: .failed("Not renamed: sign in first.")) }
+        let renamed: RenameResponse
         do {
-            _ = try await api.renameSpeaker(recording: recording, speaker: speaker, SpeakerRename(displayName: name), account: account)
+            renamed = try await api.renameSpeaker(recording: recording, speaker: speaker, SpeakerRename(displayName: name), account: account)
         } catch {
             await refreshAuthState()
             return Changed(result: .failed("Not renamed: \(Self.describe(error))"))
         }
-        // Milton keeps the new name as a new version of the recording (a new sync_seq): sync
-        // so the library, the open detail and the transcripts folder show it now.
-        return Changed(result: .ok, version: await syncAfterChange(of: recording))
+        // Milton keeps the new name as a new version of the recording and answers with it (its
+        // sync_seq): the open detail waits for that version, whatever the sync below reaches;
+        // the sync shows the new name in the library and the transcripts folder.
+        await syncNow()
+        return Changed(result: .ok, version: renamed.syncSeq)
     }
 
     /// Retry on a recording Milton holds as failed or paused (this Mac no longer has its

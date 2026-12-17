@@ -601,6 +601,17 @@ signed for distribution yet; the voice API it calls has been live since 2026-12-
   sign-in to its account uploads it. Each sign-in, sign-out and expiry starts a new
   generation, and a refresh from an older one changes nothing, so a late refresh never
   overwrites a newer sign-in or clears a fresh grant.
+- Sign out ends the sign-in on this Mac at once (the Keychain item is deleted, and the
+  screen shows signed out), whatever happens next. Then the app sends one POST to the
+  revocation endpoint discovery named at sign-in (`revocation_endpoint`, checked like the
+  other endpoints, and again before it is used) with the refresh token,
+  `token_type_hint=refresh_token` and the client id alone, as the auth service lets a
+  public client revoke its own token, so the 30-day refresh token can never be used again.
+  It waits at most 5 s (the person is waiting on the button; a reachable auth service
+  answers well within it). If the auth service did not answer 200, Sign out's note says
+  "Signed out on this Mac. Milton may still list it under Connected AIs until you
+  disconnect it there." A credential Milton refused or that expired is signed out without
+  this request: its grant is already unusable.
 - When the Milton account is deleted elsewhere (on the web, or by Milton), its credential
   is refused and the app signs out as above. By design it keeps every recording held on
   this Mac and every transcript file in the transcripts folder: they are the person's
@@ -753,7 +764,10 @@ Checked only by hand or not at all, because tests cannot reach the hardware or s
   code exchange and refresh return voice tokens the voice API accepts, a later sign-in
   reusing that client with another port, what the real services answer a refused
   credential (the voice API's 401 or 403, and the auth service's refresh refusals, assumed
-  to be those listed under Sign-in), and the real Keychain;
+  to be those listed under Sign-in), that the real revocation endpoint accepts Sign out's
+  request and that revoking the refresh token removes the Mac from Connected AIs (built
+  from `apps/auth/src/provider-guards.ts` and tested against the fake), and the real
+  Keychain;
 - the app against the live voice API (`voice.meetmilton.com`, the `voiceAPIBaseURL`
   default) and its real Cloud Storage session URLs: a script has uploaded through them,
   the app has not. Its account check (`account_id` in `GET /v1/settings`) and Retry on

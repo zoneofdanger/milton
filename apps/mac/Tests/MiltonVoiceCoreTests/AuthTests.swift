@@ -17,6 +17,9 @@ final class FakeAuthServer: HTTPTransport, @unchecked Sendable {
     var refreshRefusal: String?
     /// When set, every code exchange is refused with this error code.
     var exchangeRefusal: String?
+    /// What the revocation endpoint answers, and the forms it was sent.
+    var revokeStatus = 200
+    private(set) var revocations: [[String: String]] = []
 
     /// The app's own configuration (`OAuthConfig.milton`: the voice resource and scopes), on
     /// this fake's address.
@@ -29,7 +32,8 @@ final class FakeAuthServer: HTTPTransport, @unchecked Sendable {
     var metadata: [String: Any] = ["issuer": "https://auth.test/api/auth",
                                    "authorization_endpoint": "https://auth.test/api/auth/oauth2/authorize",
                                    "token_endpoint": "https://auth.test/api/auth/oauth2/token",
-                                   "registration_endpoint": "https://auth.test/api/auth/oauth2/register"]
+                                   "registration_endpoint": "https://auth.test/api/auth/oauth2/register",
+                                   "revocation_endpoint": "https://auth.test/api/auth/oauth2/revoke"]
 
     func send(_ request: URLRequest) async throws -> (Data, HTTPURLResponse) {
         let url = request.url!
@@ -40,6 +44,8 @@ final class FakeAuthServer: HTTPTransport, @unchecked Sendable {
             let body = (try? JSONSerialization.jsonObject(with: request.httpBody ?? Data())) as? [String: Any] ?? [:]
             lock.withLock { registrations += 1; registrationBodies.append(body) }
             return (json(["client_id": "client-fictional-1"]), http(url, 201))
+        case "/api/auth/oauth2/revoke":
+            return lock.withLock { revocations.append(Self.form(request)); return (Data(), http(url, revokeStatus)) }
         case "/api/auth/oauth2/token":
             // Let concurrent callers pile up; like a real server, it answers even if the
             // caller has given up.
@@ -50,12 +56,16 @@ final class FakeAuthServer: HTTPTransport, @unchecked Sendable {
         }
     }
 
+    static func form(_ request: URLRequest) -> [String: String] {
+        Dictionary(uniqueKeysWithValues: String(decoding: request.httpBody ?? Data(), as: UTF8.self)
+            .split(separator: "&").map { kv -> (String, String) in
+                let p = kv.split(separator: "=", maxSplits: 1)
+                return (String(p[0]), String(p.count > 1 ? p[1] : "").removingPercentEncoding ?? "")
+            })
+    }
+
     private func token(_ url: URL, _ request: URLRequest) -> (Data, HTTPURLResponse) {
-            let form = Dictionary(uniqueKeysWithValues: String(decoding: request.httpBody ?? Data(), as: UTF8.self)
-                .split(separator: "&").map { kv -> (String, String) in
-                    let p = kv.split(separator: "=", maxSplits: 1)
-                    return (String(p[0]), String(p.count > 1 ? p[1] : "").removingPercentEncoding ?? "")
-                })
+            let form = Self.form(request)
             tokenCalls += 1
             forms.append(form)
             if form["grant_type"] == "refresh_token" {
@@ -169,6 +179,44 @@ final class AuthTests: XCTestCase {
         try await offline.signIn(tokens: expired())
         do { _ = try await offline.bearer(); XCTFail("expected network error") } catch {}
         XCTAssertNotNil(try stored(keychain), "a network failure keeps the grant")
+    }
+
+    /// Sign out ends the sign-in on this Mac first, whatever comes next, then asks the auth
+    /// service once to revoke the grant at the endpoint discovery named (the refresh token,
+    /// hinted, with the client id alone). Milton refusing, or an endpoint off the issuer's
+    /// origin (nothing sent), is reported as not revoked, and this Mac is signed out anyway.
+    func testSignOutRevokesTheGrantAndSaysSoWhenMiltonDidNotConfirm() async throws {
+        for answer in [200, 503, 0] { // 0: a revocation endpoint off the issuer's origin
+            let server = FakeAuthServer()
+            let keychain = InMemoryKeychainStore()
+            let oauth = OAuthClient(config: FakeAuthServer.config, transport: server)
+            let store = AuthStore(keychain: keychain, oauth: oauth)
+            var meta = try await oauth.discover()
+            if answer == 0 { meta.revocationEndpoint = "https://evil.test/api/auth/oauth2/revoke" } else { server.revokeStatus = answer }
+            let tokens = try await oauth.exchange(code: "code-fictional", pkce: .generate(), redirectURI: "http://127.0.0.1:5555/callback",
+                                                  clientID: "client-fictional-1", metadata: meta)
+            try await store.signIn(tokens: tokens)
+            let generation = await store.authGeneration
+            let maybeEnded = await store.endSignIn(ifGeneration: generation)
+            let ended = try XCTUnwrap(maybeEnded)
+            XCTAssertNil(try stored(keychain), "signed out on this Mac before Milton is asked")
+            let after = try await store.credential()
+            XCTAssertNil(after)
+            let revoked = await store.revoke(ended)
+            XCTAssertEqual(revoked, answer == 200)
+            XCTAssertEqual(server.revocations, answer == 0 ? [] : [["token": "rt-2", "token_type_hint": "refresh_token",
+                                                                    "client_id": "client-fictional-1"]])
+        }
+        // A sign-in replaced meanwhile is not ended, and nothing is revoked.
+        let server = FakeAuthServer()
+        let store = AuthStore(keychain: InMemoryKeychainStore(), oauth: OAuthClient(config: FakeAuthServer.config, transport: server))
+        try await store.signIn(tokens: expired())
+        let shown = await store.authGeneration
+        try await store.signIn(tokens: expired(at: 2))
+        let stale = await store.endSignIn(ifGeneration: shown)
+        XCTAssertNil(stale)
+        let kept = try await store.credential()
+        XCTAssertNotNil(kept)
     }
 
     /// A refresh checks the token endpoint kept with the credential as discovery checks it:

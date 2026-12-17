@@ -995,22 +995,28 @@ final class AppModel {
     /// that a newer sign-in replaced meanwhile is already over, and the newer one is not
     /// ended. The previous account's library, settings and sync leave the screen whatever
     /// happens, and a sign-out the Keychain refused is returned.
+    /// The sign-in ends on this Mac first; only then, the screen already signed out, is Milton
+    /// asked once to revoke its grant (`AuthStore.revoke`, at most 5 s), and if it did not
+    /// confirm, the note says so.
     func signOut(generation: UInt64) async -> ActionResult {
         sync?.invalidate() // at once: no page of the signed-out account's sync writes after this
-        var result = ActionResult.ok
-        do {
-            if try await !auth.signOut(ifGeneration: generation), await account.state().signedIn {
-                await rebuildSync() // the newer sign-in's own
-                await showAuthState()
-                return .failed("Not signed out: a newer sign-in took its place. Choose Sign out again to end it.")
-            }
-        } catch { result = .failed("Could not sign out: \(Self.describe(error))") }
+        let ended = await auth.endSignIn(ifGeneration: generation)
+        if ended == nil, await account.state().signedIn {
+            await rebuildSync() // the newer sign-in's own
+            await showAuthState()
+            return .failed("Not signed out: a newer sign-in took its place. Choose Sign out again to end it.")
+        }
         settings = nil
         try? await store?.forgetUnownedQuestion()
         await rebuildSync()
         await showAuthState()
         await refreshLocal()
-        return result
+        var revoked = true
+        if let ended { revoked = await auth.revoke(ended) }
+        let notRevoked = revoked ? nil
+            : "Signed out on this Mac. Milton may still list it under Connected AIs until you disconnect it there."
+        if let why = ended?.keychainError { return .failed("Could not sign out: \(why)" + (notRevoked.map { " \($0)" } ?? "")) }
+        return .done(notRevoked)
     }
 
     // MARK: Settings

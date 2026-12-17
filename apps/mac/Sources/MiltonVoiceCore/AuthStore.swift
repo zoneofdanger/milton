@@ -62,10 +62,15 @@ public struct OAuthTokens: Codable, Equatable, Sendable {
     public var scope: String?
     public var clientID: String
     public var tokenEndpoint: String
+    /// Where Sign out asks for the grant to be revoked, as discovery named it at sign-in; nil
+    /// when it named none.
+    public var revocationEndpoint: String?
 
-    public init(accessToken: String, refreshToken: String?, expiresAt: Date, scope: String?, clientID: String, tokenEndpoint: String) {
+    public init(accessToken: String, refreshToken: String?, expiresAt: Date, scope: String?, clientID: String, tokenEndpoint: String,
+                revocationEndpoint: String? = nil) {
         self.accessToken = accessToken; self.refreshToken = refreshToken; self.expiresAt = expiresAt
         self.scope = scope; self.clientID = clientID; self.tokenEndpoint = tokenEndpoint
+        self.revocationEndpoint = revocationEndpoint
     }
 }
 
@@ -141,6 +146,8 @@ public struct OAuthMetadata: Codable, Sendable {
     public var authorizationEndpoint: String
     public var tokenEndpoint: String
     public var registrationEndpoint: String?
+    /// RFC 7009 token revocation (`revocation_endpoint`).
+    public var revocationEndpoint: String?
 }
 
 /// The OAuth calls: discovery, dynamic registration (a native public client with a loopback
@@ -175,7 +182,7 @@ public struct OAuthClient: Sendable {
     /// the code, the PKCE verifier or a refresh token anywhere else.
     func validate(_ m: OAuthMetadata) throws {
         guard m.issuer == config.issuer else { throw VoiceError.auth("discovery issuer mismatch") }
-        for e in [m.authorizationEndpoint, m.tokenEndpoint] + (m.registrationEndpoint.map { [$0] } ?? []) {
+        for e in [m.authorizationEndpoint, m.tokenEndpoint] + [m.registrationEndpoint, m.revocationEndpoint].compactMap({ $0 }) {
             _ = try checkedEndpoint(e)
         }
     }
@@ -278,7 +285,8 @@ public struct OAuthClient: Sendable {
     static let clientRefusals: Set<String> = ["invalid_client", "unauthorized_client"]
 
     /// `endpoint` is checked first (`checkedEndpoint`): a refresh's comes from the Keychain.
-    private func token(_ items: [(String, String)], clientID: String, endpoint: String, now: Date) async throws -> OAuthTokens {
+    private func token(_ items: [(String, String)], clientID: String, endpoint: String, revocationEndpoint: String?,
+                       now: Date) async throws -> OAuthTokens {
         guard let url = try? checkedEndpoint(endpoint) else { throw TokenError.untrustedEndpoint }
         var req = URLRequest(url: url)
         req.httpMethod = "POST"
@@ -293,13 +301,13 @@ public struct OAuthClient: Sendable {
         let t = try Self.decoder.decode(TokenResponse.self, from: data)
         return OAuthTokens(accessToken: t.accessToken, refreshToken: t.refreshToken,
                            expiresAt: now.addingTimeInterval(t.expiresIn ?? 3600), scope: t.scope,
-                           clientID: clientID, tokenEndpoint: endpoint)
+                           clientID: clientID, tokenEndpoint: endpoint, revocationEndpoint: revocationEndpoint)
     }
 
     public func exchange(code: String, pkce: PKCE, redirectURI: String, clientID: String, metadata: OAuthMetadata, now: Date = Date()) async throws -> OAuthTokens {
         try await token([("grant_type", "authorization_code"), ("code", code), ("redirect_uri", redirectURI),
                          ("client_id", clientID), ("code_verifier", pkce.verifier), ("resource", config.resource)],
-                        clientID: clientID, endpoint: metadata.tokenEndpoint, now: now)
+                        clientID: clientID, endpoint: metadata.tokenEndpoint, revocationEndpoint: metadata.revocationEndpoint, now: now)
     }
 
     /// Spends the single-use refresh token; the answer carries its rotated successor.
@@ -307,10 +315,39 @@ public struct OAuthClient: Sendable {
         guard let rt = tokens.refreshToken else { throw TokenError.refused("invalid_grant") }
         var fresh = try await token([("grant_type", "refresh_token"), ("refresh_token", rt), ("client_id", tokens.clientID),
                                      ("resource", config.resource)],
-                                    clientID: tokens.clientID, endpoint: tokens.tokenEndpoint, now: now)
+                                    clientID: tokens.clientID, endpoint: tokens.tokenEndpoint,
+                                    revocationEndpoint: tokens.revocationEndpoint, now: now)
         // A server that does not rotate keeps the old refresh token valid.
         if fresh.refreshToken == nil { fresh.refreshToken = rt }
         return fresh
+    }
+
+    /// How long Sign out waits for the auth service to confirm a revocation: the person is
+    /// waiting on the button, and a reachable auth service answers in well under a second.
+    public static let revokeTimeout: TimeInterval = 5
+
+    /// Asks the auth service to revoke the grant (RFC 7009): the refresh token, hinted as one,
+    /// with the client id alone, as the auth service lets a public client revoke its own token.
+    /// Revoking it ends the grant, so it can never be refreshed again. Best effort: true only
+    /// when the auth service answered 200 within `revokeTimeout`; no endpoint named, one that
+    /// fails `checkedEndpoint` (nothing is sent), a network error or any other answer is false.
+    public func revoke(_ tokens: OAuthTokens) async -> Bool {
+        guard let e = tokens.revocationEndpoint, let url = try? checkedEndpoint(e) else { return false }
+        var req = URLRequest(url: url, timeoutInterval: Self.revokeTimeout)
+        req.httpMethod = "POST"
+        req.setValue("application/x-www-form-urlencoded", forHTTPHeaderField: "Content-Type")
+        let (token, hint) = tokens.refreshToken.map { ($0, "refresh_token") } ?? (tokens.accessToken, "access_token")
+        req.httpBody = Self.form([("token", token), ("token_type_hint", hint), ("client_id", tokens.clientID)])
+        let transport = transport, request = req
+        // The request's own timeout bounds each wait inside URLSession; the race bounds the
+        // whole of it, so Sign out never waits longer whatever the transport does.
+        return await withTaskGroup(of: Bool?.self) { g in
+            g.addTask { (try? await transport.send(request)).map { $0.1.statusCode == 200 } ?? false }
+            g.addTask { try? await Task.sleep(nanoseconds: UInt64(Self.revokeTimeout * 1_000_000_000)); return nil }
+            let first = await g.next() ?? nil
+            g.cancelAll()
+            return first ?? false
+        }
     }
 }
 
@@ -635,6 +672,34 @@ public actor AuthStore: AuthProviding {
         loaded = true
         unsavedCredential = false
         try keychain.delete(account: Self.account)
+    }
+
+    /// A sign-in the person ended on this Mac (`endSignIn`), whose grant is still to be
+    /// revoked on Milton (`revoke`). Opaque: the app holds it only to hand it back, never the
+    /// tokens inside.
+    public struct EndedSignIn: Sendable {
+        let tokens: OAuthTokens?
+        /// Why the Keychain item could not be deleted; memory is signed out either way.
+        public let keychainError: String?
+    }
+
+    /// The person's Sign out of the sign-in at `generation`: it ends on this Mac at once, as
+    /// `signOut` does, whatever happens next, and its grant is returned for `revoke`. nil when
+    /// a newer sign-in, sign-out or expiry took its place: nothing ended.
+    public func endSignIn(ifGeneration generation: UInt64) -> EndedSignIn? {
+        guard generation == authGeneration else { return nil }
+        let tokens = (try? credential())?.tokens
+        do { try signOut() } catch { return EndedSignIn(tokens: tokens, keychainError: LocalStore.describe(error)) }
+        return EndedSignIn(tokens: tokens, keychainError: nil)
+    }
+
+    /// One best-effort request asking Milton to revoke an ended sign-in's grant
+    /// (`OAuthClient.revoke`), so its refresh token is never usable again and Milton stops
+    /// listing this Mac among the account's AIs. True when Milton confirmed it, or there was
+    /// no grant; false otherwise, and the person is told (this Mac is signed out either way).
+    public nonisolated func revoke(_ ended: EndedSignIn) async -> Bool {
+        guard let tokens = ended.tokens else { return true }
+        return await oauth.revoke(tokens)
     }
 
     /// Signs out only if nothing has changed since `generation`; true when it did.

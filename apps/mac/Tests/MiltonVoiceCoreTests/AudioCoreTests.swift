@@ -330,6 +330,37 @@ final class AudioCoreTests: TempDirTestCase {
         XCTAssertEqual(try j.segments(s.id).map(\.state), ["sealed"], "what reached the disk is sealed")
     }
 
+    /// While a stalled write from an interrupted sleep seal still runs, neither the wake's
+    /// recovery pass nor Upload anyway touches the recording: its writer still holds the
+    /// open segment. Once the writer ends, the person can upload what is there.
+    func testNothingRecoversARecordingItsWriterStillHolds() throws {
+        let j = try RecoveryJournal(directory: tmp.appendingPathComponent("j"))
+        let s = try RecordingSession(journal: j, captureMode: .micOnly)
+        s.writeGranularity = 3_200 // 100 ms of audio per write(), each followed by a 200 ms pause
+        s.interWriteDelayMicros = 200_000
+        let engine = CaptureEngine(session: s) { _ in }
+        let fmt = AVAudioFormat(standardFormatWithSampleRate: 16_000, channels: 1)!
+        try engine.prepareForTesting(micFormat: fmt, systemFormat: nil)
+        let buf = AVAudioPCMBuffer(pcmFormat: fmt, frameCapacity: 16_000)!
+        buf.frameLength = 16_000
+        for i in 0..<16_000 { buf.floatChannelData![0][i] = 0.3 * sin(Float(i) * 0.17) }
+        engine.deliverForTesting(track: "mic", buf, hostTime: HostClock.now) // 1 s: a 2 s locked write
+        XCTAssertEqual(try engine.sealForSleep(budget: 0.1).interrupted, "the Mac went to sleep before the last audio was written")
+
+        XCTAssertEqual(try CrashRecovery.recoverAll(j).count, 0, "the wake's pass skips it")
+        XCTAssertEqual(try j.recording(s.id)?.state, .recording)
+        XCTAssertThrowsError(try CrashRecovery.recover(j, s.id, acceptDamage: true)) { e in
+            XCTAssertEqual(e as? VoiceError, .stillBeingSaved(s.id), "Upload anyway waits")
+        }
+        XCTAssertThrowsError(try Packager.encode(j, s.id))
+
+        engine.drainForTesting() // the stalled write, then the queued end
+        XCTAssertFalse(j.isBeingWritten(s.id))
+        XCTAssertEqual(try j.recording(s.id)?.sealedReason, CaptureEngine.sleepInterrupted)
+        _ = try CrashRecovery.recover(j, s.id, acceptDamage: true) // Upload anyway, now
+        XCTAssertEqual(try j.recording(s.id)?.state, .sealed)
+    }
+
     /// A write that fails mid-recording (the recording's folder stops taking new files, as on
     /// a full disk) stops capture once, keeps what was written, and marks the recording
     /// damaged, instead of leaving it running while buffers are dropped.

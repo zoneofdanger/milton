@@ -174,8 +174,8 @@ signed for distribution yet; the voice API it calls has been live since 2026-12-
   for that notification; the 30 s it allows an IOKit client to acknowledge sleep (QA1340)
   is the bound these budgets stay well inside.
 - At launch, on wake and before each recording starts, crash recovery (off the main
-  thread, one pass at a time, skipping a recording this copy is still sealing; a pass
-  that fails is shown) looks for recordings still `recording`: never sealed, because the
+  thread, one pass at a time; a pass that fails is shown) looks for recordings still
+  `recording`: never sealed, because the
   app crashed or was killed, the Mac lost power, or a sleep seal never finished. Each is
   held as damaged with its files exactly as found, never treated as whole, since it was
   cut short at a moment nothing recorded: "Cut short" when every segment checks out, or
@@ -186,6 +186,12 @@ signed for distribution yet; the voice API it calls has been live since 2026-12-
   it is trimmed and encoded, its encode proved lossless, and uploaded. One that never
   wrote a frame (stopped while its devices were starting) holds nothing to keep: it is
   sealed, and packaging closes it as holding no audio.
+- No path recovers, encodes or uploads a recording this copy may still write to. The
+  journal keeps the recordings whose `RecordingSession` is still live, from its creation
+  until its seal, failure or release, and crash recovery and packaging check it first: the
+  launch and wake passes skip such a recording, and Upload anyway or Retry on it says "this
+  recording is still being saved on this Mac; try again in a moment". This covers a stalled
+  write still running after an interrupted sleep seal and a Stop still sealing.
 - Packaging checks again: every sealed or recovered segment must be on disk with its
   journaled SHA-256 before a track is encoded, or the recording is marked `damaged` and no
   shorter FLAC is made. Upload anyway encodes what is there, with a missing segment as

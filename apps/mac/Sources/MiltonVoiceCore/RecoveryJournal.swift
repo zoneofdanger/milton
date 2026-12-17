@@ -1,4 +1,5 @@
 import Foundation
+import os
 import SQLite3
 
 private let SQLITE_TRANSIENT = unsafeBitCast(-1, to: sqlite3_destructor_type.self)
@@ -93,6 +94,10 @@ public final class RecoveryJournal: @unchecked Sendable {
     public let url: URL
     private var db: OpaquePointer?
     private let lock = NSRecursiveLock()
+    /// Recordings a `RecordingSession` of this process may still write to: from its creation
+    /// until its seal (or its release). Crash recovery and packaging refuse them, so nothing
+    /// patches, hashes or encodes a segment its writer still holds.
+    private let beingWritten = OSAllocatedUnfairLock<Set<String>>(initialState: [])
 
     /// `~/Library/Application Support/MiltonVoice`.
     public static func defaultDirectory() throws -> URL {
@@ -321,6 +326,19 @@ public final class RecoveryJournal: @unchecked Sendable {
     /// Time Machine exclusion as the file system reports it.
     public func isExcludedFromBackup() throws -> Bool {
         try directory.resourceValues(forKeys: [.isExcludedFromBackupKey]).isExcludedFromBackup ?? false
+    }
+
+    // MARK: Writers in this process
+
+    func beginWriting(_ id: String) { _ = beingWritten.withLock { $0.insert(id) } }
+    func endWriting(_ id: String) { _ = beingWritten.withLock { $0.remove(id) } }
+
+    /// Whether a writer in this process may still write to the recording.
+    public func isBeingWritten(_ id: String) -> Bool { beingWritten.withLock { $0.contains(id) } }
+
+    /// Throws `stillBeingSaved` while a writer in this process may still write to `id`.
+    public func requireNoWriter(_ id: String) throws {
+        if isBeingWritten(id) { throw VoiceError.stillBeingSaved(id) }
     }
 
     // MARK: Meta

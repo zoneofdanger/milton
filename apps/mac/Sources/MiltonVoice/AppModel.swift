@@ -27,7 +27,8 @@ final class AppModel {
     /// runs, in case the journal refused that mark when capture stopped.
     @ObservationIgnored private var failedCaptures: [String: String] = [:]
     /// Captures still ending off the main actor (a stop sealing, or the end an interrupted
-    /// sleep seal queued), by recording: crash recovery leaves them alone, and Quit waits.
+    /// sleep seal queued), by recording: Quit waits for them. Crash recovery and Upload
+    /// anyway refuse a recording its writer still holds (`RecoveryJournal.requireNoWriter`).
     @ObservationIgnored private var ending: [String: Task<Void, Never>] = [:]
     /// The crash recovery pass in flight: passes run one at a time, off the main actor, and
     /// Start waits for the last one before its recording exists, so none sees a live one.
@@ -422,7 +423,7 @@ final class AppModel {
     }
 
     /// Crash recovery for recordings left open (`CrashRecovery`), off the main actor (it
-    /// hashes every segment), one pass at a time, never on one still ending here. A failed
+    /// hashes every segment), one pass at a time; the core skips one still ending here. A failed
     /// capture is marked first so recovery never calls it merely interrupted. Returns false,
     /// with the reason shown, if the pass failed: a recording it could not hold would
     /// otherwise be listed nowhere.
@@ -430,7 +431,6 @@ final class AppModel {
     private func recoverLeftOpen() async -> Bool {
         guard let journal else { return false }
         let prior = recovery
-        let skip = Set(ending.keys)
         let failed = Set(failedCaptures.keys)
         let pass = Task { () -> Result<Set<String>, Error> in
             await prior?.value
@@ -442,7 +442,7 @@ final class AppModel {
                       """, [.real(Date().timeIntervalSince1970), .text(id)])
                     marked.insert(id)
                 }
-                _ = try CrashRecovery.recoverAll(journal, except: skip)
+                _ = try CrashRecovery.recoverAll(journal)
                 return marked
             }) } catch { return .failure(error) }
         }

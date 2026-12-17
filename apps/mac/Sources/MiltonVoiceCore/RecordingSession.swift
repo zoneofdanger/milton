@@ -52,8 +52,12 @@ public final class RecordingSession: @unchecked Sendable {
         try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
         try journal.insertRecording(id: id, captureMode: captureMode, recordedAt: recordedAt, startHostSeconds: startHostSeconds,
                                     retention: retention, accountKey: accountKey)
+        journal.beginWriting(id)
         for t in captureMode.tracks { seqs[t] = -1; totals[t] = 0 }
     }
+
+    /// A session released unsealed (its process lives on) writes nothing more.
+    deinit { journal.endWriting(id) }
 
     public func frames(_ track: String) -> Int64 { lock.lock(); defer { lock.unlock() }; return totals[track] ?? 0 }
 
@@ -149,6 +153,7 @@ public final class RecordingSession: @unchecked Sendable {
     public func fail(reason: String, error: String) throws -> SealReport {
         let t0 = monotonicSeconds()
         lock.lock(); defer { lock.unlock() }
+        defer { journal.endWriting(id) } // nothing is written after this, sealed or not
         var n = 0, fs = 0
         for t in captureMode.tracks {
             if let w = writers[t], (try? sealCurrent(t)) != nil { n += 1; fs += w.fullFsyncCount }
@@ -173,6 +178,12 @@ public final class RecordingSession: @unchecked Sendable {
         if let i = interruption.withLock({ $0 }) { return try fail(reason: i.reason, error: i.error) }
         let t0 = monotonicSeconds()
         lock.lock(); defer { lock.unlock() }
+        // Whether or not the seal succeeds, nothing is written after it: a recording whose
+        // seal failed stays `recording`, and recovery holds it.
+        defer {
+            _sealed = true
+            journal.endWriting(id)
+        }
         if _sealed { return SealReport(seconds: 0, segmentsSealed: 0, fullFsyncs: 0, framesPerTrack: totals) }
         var n = 0, fs = 0
         for t in captureMode.tracks {
@@ -214,13 +225,13 @@ public enum CrashRecovery {
         public var damaged: Bool { sealedChecksumFailures > 0 || missingSegments > 0 || lostBelowDurableMark > 0 }
     }
 
-    /// Call at launch and on wake, before any new recording starts. `except`: recordings this
-    /// process is still ending (a stop or a sleep seal finishing off the main thread), which
-    /// are not left open. One another pass held meanwhile is skipped.
-    public static func recoverAll(_ journal: RecoveryJournal, except: Set<String> = []) throws -> [Report] {
+    /// Call at launch and on wake, before any new recording starts. A recording this process
+    /// is still writing or sealing is not left open and is skipped (`recover` refuses it), as
+    /// is one another pass held meanwhile.
+    public static func recoverAll(_ journal: RecoveryJournal) throws -> [Report] {
         var out: [Report] = []
-        for r in try journal.recordings(in: [.recording]) where !except.contains(r.id) {
-            do { out.append(try recover(journal, r.id)) } catch VoiceError.stateChanged { continue }
+        for r in try journal.recordings(in: [.recording]) {
+            do { out.append(try recover(journal, r.id)) } catch VoiceError.stateChanged { continue } catch VoiceError.stillBeingSaved { continue }
         }
         return out
     }
@@ -240,6 +251,9 @@ public enum CrashRecovery {
     /// open segments are recovered (torn trailing frames dropped, headers patched) and it is
     /// sealed.
     public static func recover(_ journal: RecoveryJournal, _ id: String, acceptDamage: Bool = false) throws -> Report {
+        // Every path that recovers a recording (launch, wake, Upload anyway) comes through
+        // here: never while this process may still write to it.
+        try journal.requireNoWriter(id)
         var r = Report(recordingID: id)
         let segs = try journal.segments(id)
         var problems: [String] = []
@@ -369,6 +383,7 @@ public enum Packager {
     @discardableResult
     public static func encode(_ journal: RecoveryJournal, _ id: String) throws -> [TrackResult] {
         guard let rec = try journal.recording(id) else { throw VoiceError.verification("unknown recording") }
+        try journal.requireNoWriter(id) // every upload starts here: never under a live writer
         let segs = try journal.segments(id)
         // The trim time counts mic samples.
         let trimFrames = rec.trimAt.map { Int64(($0 * PCM.sampleRate).rounded()) }

@@ -14,6 +14,10 @@ public enum VoiceError: Error, CustomStringConvertible, Equatable {
     /// This recording was no longer in a state the change expected (Discard, Delete or
     /// another step moved it meanwhile), so nothing was changed.
     case stateChanged(String)
+    /// This process is still writing or sealing the recording (a stalled write after an
+    /// interrupted sleep seal, or a stop still sealing): nothing may recover, encode or
+    /// upload it until its writer has finished.
+    case stillBeingSaved(String)
     public var description: String {
         switch self {
         case .audio(let s): "audio: \(s)"
@@ -25,6 +29,7 @@ public enum VoiceError: Error, CustomStringConvertible, Equatable {
         case .accountChanged: "account changed"
         case .signedOut(let s): s
         case .stateChanged(let id): "recording \(id) changed meanwhile"
+        case .stillBeingSaved: "this recording is still being saved on this Mac; try again in a moment"
         case .journalFromAnotherBuild(let path):
             "The recording journal at \(path) was written by a different build of Milton Voice. It was left exactly as it is; "
                 + "move its folder aside to start a new one."

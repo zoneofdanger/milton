@@ -54,6 +54,9 @@
     "deleteAfterDays": {
       "staging/": 1,
       "stt-raw/": 1
-    }
+    },
+    "softDeleteRetentionSeconds": 0,
+    "publicAccessPrevention": "enforced",
+    "uniformBucketLevelAccess": true
   }
 }

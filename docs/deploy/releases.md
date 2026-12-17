@@ -143,7 +143,8 @@ Peter's go, in this order:
    no traffic moved. Run `bun server/scripts/voice-runtime.ts` and settle every line it
    prints against `server/deploy/voice-runtime.json` (the queue `RUNNING`, the reap job
    `ENABLED` and aimed at the worker, the bucket's one-day rules for `staging/` and
-   `stt-raw/`); a line it cannot settle stops the release.
+   `stt-raw/`, its soft delete at 0, public access prevention `enforced` and uniform
+   access on); a line it cannot settle stops the release.
 2. **Snapshot**, then check `btree_gin` is available, as
    [migrations](migrations.md#the-voice-release) gives: one row, or stop.
 3. **Drizzle `0020_voice_retries`** as `neondb_owner`: additive (and it replaces

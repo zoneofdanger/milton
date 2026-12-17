@@ -2,7 +2,8 @@
 // holds what the worker's correctness relies on (one request per instance, its
 // request timeout, the queue's dispatch cap, retries and state, the reap job's
 // schedule, state, method and target, and the bucket's one-day deletes of
-// staging/ and stt-raw/), and server/test/voice-runtime.test.ts checks every
+// staging/ and stt-raw/, soft delete off, public access prevented and
+// uniform access), and server/test/voice-runtime.test.ts checks every
 // relation the code assumes against it. This compares the file with
 // production, read only: each service, its invokers, the queue, the reap job
 // and the bucket through `gcloud ... describe --format=json`, and prints one
@@ -67,8 +68,17 @@ export type VoiceRuntime = {
   bucket: {
     name: string;
     /** Each prefix's lifecycle rule: deleted this many days after it was
-     * written. Production must hold exactly these Delete rules. */
+     * written. Production must hold exactly these Delete rules, each on age
+     * and prefix alone. */
     deleteAfterDays: Record<string, number>;
+    /** 0: a deleted object is gone at once, not kept as a soft-deleted copy
+     * (Cloud Storage keeps 7 days by default) that a deletion's sweep never
+     * sees. */
+    softDeleteRetentionSeconds: number;
+    /** enforced: no object can be made public, whatever an ACL says. */
+    publicAccessPrevention: string;
+    /** true: IAM alone grants access, never a per-object ACL. */
+    uniformBucketLevelAccess: boolean;
   };
 };
 
@@ -121,6 +131,26 @@ export function serviceSettings(service: unknown, policy: unknown) {
   };
 }
 
+/** A Cloud Run service's origins: its status.url and each URL its
+ * run.googleapis.com/urls annotation lists (a JSON array, as a string). */
+export function serviceOrigins(service: unknown): string[] {
+  const s = obj(service);
+  let listed: unknown = obj(obj(s.metadata).annotations)[
+    "run.googleapis.com/urls"
+  ];
+  if (typeof listed === "string")
+    try {
+      listed = JSON.parse(listed);
+    } catch {
+      listed = [];
+    }
+  return [obj(s.status).url, ...(Array.isArray(listed) ? listed : [])]
+    .filter(
+      (url): url is string => typeof url === "string" && URL.canParse(url),
+    )
+    .map((url) => new URL(url).origin);
+}
+
 /** Every setting in the file that production does not hold, as
  * `<where>: <setting>` lines naming the file's value and production's. Only
  * the file's own settings are read from production, so no secret can be
@@ -164,11 +194,15 @@ export function drift(desired: VoiceRuntime, live: Described): string[] {
   const target = obj(job.httpTarget);
   const uri = String(target.uri ?? "");
   const oidc = obj(target.oidcToken);
-  // The target service's own URL (status.url), compared but never printed.
-  const own = String(
-    obj(obj(live.services[desired.scheduler.target]?.service).status).url ?? "",
-  );
   const origin = URL.canParse(uri) ? new URL(uri).origin : uri;
+  // The target service's own addresses, compared but never printed: its
+  // status.url and every URL Cloud Run lists for it (the
+  // run.googleapis.com/urls annotation, a JSON array holding both the
+  // hashed and the deterministic <service>-<project number>.<region>.run.app
+  // forms). The job may call any of them.
+  const matched = serviceOrigins(
+    live.services[desired.scheduler.target]?.service,
+  ).find((own) => own === origin);
   // Cloud Scheduler uses the target URI as the audience when none is set.
   const audience = String(oidc.audience ?? uri);
   const named = desired.scheduler.target;
@@ -183,23 +217,53 @@ export function drift(desired: VoiceRuntime, live: Described): string[] {
     retryCount: obj(job.retryConfig).retryCount ?? 0,
     state: job.state,
     httpMethod: target.httpMethod,
-    target:
-      URL.canParse(own) && origin === new URL(own).origin
-        ? named
-        : "another host",
+    target: matched ? named : "another host",
     // The path only: the host is the worker's run.app address.
     uri: URL.canParse(uri) ? new URL(uri).pathname : uri,
     invoker: oidc.serviceAccountEmail,
   });
-  if (!own || audience.replace(/\/$/, "") !== own.replace(/\/$/, ""))
+  // The audience must be the address the job calls.
+  if (!matched || audience.replace(/\/$/, "") !== matched)
     out.push(
       `scheduler ${desired.scheduler.name}: OIDC audience is not ${named}'s URL`,
     );
   const bucket = obj(live.bucket);
-  const rules = (
+  // gcloud's standard form, or the API's (--raw).
+  const iam = obj(bucket.iamConfiguration);
+  const softDelete = obj(bucket.soft_delete_policy ?? bucket.softDeletePolicy);
+  const retention =
+    softDelete.retentionDurationSeconds ??
+    softDelete.retention_duration_seconds;
+  const { deleteAfterDays: _rules, ...settings } = desired.bucket;
+  compare(`bucket ${desired.bucket.name}`, settings, {
+    name: bucket.name,
+    softDeleteRetentionSeconds:
+      retention === undefined ? undefined : Number(retention),
+    publicAccessPrevention:
+      bucket.public_access_prevention ?? iam.publicAccessPrevention,
+    uniformBucketLevelAccess:
+      bucket.uniform_bucket_level_access ??
+      obj(iam.uniformBucketLevelAccess).enabled,
+  });
+  const ruleList =
     (obj(bucket.lifecycle_config ?? bucket.lifecycle).rule as
-      Json[] | undefined) ?? []
-  ).flatMap((rule) => {
+      Json[] | undefined) ?? [];
+  // A rule narrowed by anything else (a creation date, a storage class, a
+  // version state) may not delete what the file says it does.
+  const extra = [
+    ...new Set(
+      ruleList.flatMap((rule) =>
+        Object.keys(obj(obj(rule).condition)).filter(
+          (key) => key !== "age" && key !== "matchesPrefix",
+        ),
+      ),
+    ),
+  ].sort();
+  if (extra.length)
+    out.push(
+      `bucket ${desired.bucket.name}: lifecycle conditions other than age and matchesPrefix: ${JSON.stringify(extra)}`,
+    );
+  const rules = ruleList.flatMap((rule) => {
     const condition = obj(obj(rule).condition);
     const prefixes = (condition.matchesPrefix as string[] | undefined) ?? [
       "(every object)",

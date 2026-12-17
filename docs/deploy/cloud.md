@@ -325,7 +325,8 @@ Live since 2026-12-16 ([voice](../voice.md); what serves now is in
 - **The settings the worker relies on** (each service's instances, timeout,
   concurrency, ingress and invokers; the queue's dispatch cap, retries and state; the
   reap job's schedule, deadline, retries, state, method, target and OIDC audience; the
-  bucket's lifecycle rules) are recorded in `server/deploy/voice-runtime.json`, which a
+  bucket's lifecycle rules, soft delete, public access prevention and uniform access)
+  are recorded in `server/deploy/voice-runtime.json`, which a
   test holds to the code's constants and `server/scripts/voice-runtime.ts` compares with
   production ([releases](releases.md#before-a-release)). This page does not repeat its
   numbers.
@@ -366,8 +367,9 @@ Live since 2026-12-16 ([voice](../voice.md); what serves now is in
   (`roles/iam.serviceAccountUser`), whose OIDC token each task carries.
 - **Vertex AI:** `milton-voice-worker@` holds `roles/aiplatform.user` on the project.
 - **Scheduler `milton-voice-reap`** (schedule and deadline in `voice-runtime.json`) POSTs
-  `/internal/voice/reap` to the worker's own `run.app` URL with an OIDC token whose
-  audience is that URL, as `milton-voice-tasks@`, and
+  `/internal/voice/reap` to one of the worker's own `run.app` URLs (Cloud Run lists
+  two: the hashed form and `<service>-<project number>.<region>.run.app`; the drift
+  check accepts either) with an OIDC token whose audience is that same URL, as `milton-voice-tasks@`, and
   the worker secret in `X-Voice-Worker-Secret`. A paused job cannot be run by hand:
   resume it first.
 - **Secrets:** `milton-voice-env` / `milton-voice-key` and `milton-voice-worker-env` /

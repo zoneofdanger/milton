@@ -242,8 +242,9 @@ spec: [deletion finishes](../research/deletion-finishes-spec-2026-12-09.md)).
   account, grant or HTTP route; it reads `admitRuntimeConfig`, so it needs the payload's
   admission values too, which it does not use.
 - **Settings.** As `milton-e2e-daily`: one task, no retries, a 300-second task timeout
-  (the run starts no operation after 200 s and no voice purge call that could end after
-  280 s, `server/scripts/finish.ts`), 1 CPU and 512 MiB. Cloud Scheduler triggers it
+  (`TASK_TIMEOUT_MS`: the run starts no operation after `BUDGET_MS` and no voice purge
+  call that could end after `RUN_DEADLINE_MS`, `server/scripts/finish.ts`), 1 CPU and
+  512 MiB. Cloud Scheduler triggers it
   every 15 minutes, off the maintenance job's quarter-hours (`5,20,35,50 * * * *` UTC), as
   `milton-auth-cron@`.
 - **Alerts.** `milton-finish` pages on a day-old incomplete operation, two failed runs in

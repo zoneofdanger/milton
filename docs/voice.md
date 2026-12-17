@@ -188,8 +188,7 @@ statement timeout (its pool sets the same 30 s).
   chunks go at once, and unused reserved seconds go back. Its storage is cleared at
   once (every session ended, every object under its prefixes deleted), but a stage
   that passed its lease check just before may still write a window, so the tombstone
-  keeps its upload sessions and tracks until the reaper clears it again at least 10
-  minutes after `deleted_at` (`RECORDING_SETTLE_SECONDS`, [deletion](#deletion)) and a
+  keeps its upload sessions and tracks until the reaper clears it again at least `RECORDING_SETTLE_SECONDS` after `deleted_at` ([deletion](#deletion)) and a
   full listing is empty; only then is `storage_cleared_at` set. If Cloud Storage fails,
   the removal still answers 200 and the reaper finishes the clear.
 - `GET /v1/sync?after_seq=&limit=` (1 to 50, default 20, at most 8 MiB) answers changes
@@ -394,8 +393,7 @@ once its windows end (detached, not left for the collector).
     it at 2 dispatches);
   - tombstones up to 50 uploads left in `uploading` over 24 hours;
   - clears up to 50 tombstones' storage (sessions ended, prefixes deleted, a listing
-    empty) and sets `storage_cleared_at`, only for tombstones deleted at least 10
-    minutes before (`RECORDING_SETTLE_SECONDS`), so nothing can be written after;
+    empty) and sets `storage_cleared_at`, only for tombstones deleted at least `RECORDING_SETTLE_SECONDS` before, so nothing can be written after;
   - deletes the audio of up to 50 recordings due under their retention, one query per
     rule: `delete_after_stt` ones readable (a transcribe could not clear them) or
     `failed` 7 days ago (`FAILED_AUDIO_DAYS`, the person's window to Retry, which needs
@@ -484,32 +482,34 @@ spend without bound.
     are the sessions forgotten. Then its recordings are deleted 20 at a time
     (`PURGE_ROW_BATCH`), each statement taking their transcripts, speakers, summaries,
     chunks and reservations with them through the foreign keys' indexes, so the
-    erase's one cascade from `users` (20 s statement timeout) has little left on a
-    large account. The marking also records whether a write could still be in flight:
-    a stage holding a lease, an upload not yet finalized, or a recording changed in the
-    last 70 s. If so, the account's `voice_accounts.writes_settle_at` is set 70 s ahead
-    (`ACCOUNT_SETTLE_SECONDS`: the longest such write, a stage's `stt-raw/` write of
-    20 s or a finalize request's copies into `audio/`, bounded by the voice API's 60 s
-    request timeout, plus 10 s for Cloud Storage to finish a request already sent;
-    chosen, not measured), and the call answers 200 `{"finished":false}` until then;
-    a later call deletes again whatever landed. With nothing in flight it is 0 and the
-    call finishes at once. The erase refuses to run until this is on record.
+    erase's one cascade from `users` (the app login's statement timeout) has little
+    left on a large account. The marking also records whether a write could still be
+    in flight: a stage holding a lease, an upload not yet finalized, or a recording
+    changed within `ACCOUNT_SETTLE_SECONDS`. If so, the account's
+    `voice_accounts.writes_settle_at` is set that far ahead (`ACCOUNT_SETTLE_SECONDS`
+    bounds the longest write that passed its check before the marking: a stage's
+    `stt-raw/` write, `STT_WRITE_TIMEOUT_MS`, or a finalize request's copies into
+    `audio/`, bounded by the voice API's request timeout, `API_REQUEST_TIMEOUT_MS`,
+    plus a margin for Cloud Storage to finish a request already sent; chosen, not
+    measured), and the call answers 200 `{"finished":false}` until then; a later call
+    deletes again whatever landed. With nothing in flight it is the marking itself and
+    the call finishes at once. The erase refuses to run until this is on record.
   - post-erase, once the rows are gone: nothing can still land, so it makes up to 5
     sweeps of those prefixes at once and answers what remains (`{"remaining":n}`); the
     deletion goes on only when nothing does. So once an account's deletion completes no object of it
     exists or can appear; a recording's deletion is confirmed the same way, from a
-    clear begun at least 10 minutes after `deleted_at` (`RECORDING_SETTLE_SECONDS`: its
-    deletion's transaction, about a dozen statements of at most 30 s each, commits
-    within 360 s, then the write's 20 s and 10 s to land).
+    clear begun at least `RECORDING_SETTLE_SECONDS` after `deleted_at` (it bounds the
+    deletion's own transaction, a dozen statements each ended by the voice login's
+    statement timeout, then the write's `STT_WRITE_TIMEOUT_MS` and the margin to land).
   - No call sleeps. Everything one call does, its storage calls and database
-    statements (each statement's timeout cut to what is left), ends within 20 s
-    (`PURGE_BUDGET_MS`); one that runs out answers `{"finished":false}`, keeping what
-    it did, and is retried. The app waits at most 30 s for an answer
-    (`PURGE_TIMEOUT_MS`), so a person's request (milton-app's 60 s timeout) holds both
-    calls, and advancing an operation starts no purge call that could end after its
-    caller's deadline: 50 s into a person's request, 280 s into a `milton-finish` run
-    (task timeout 300 s), which starts no operation after 200 s (one operation is
-    Stripe's calls, about 20 s, and two purge calls of 30 s). A deletion stopped this
+    statements (each statement's timeout cut to what is left), ends within
+    `PURGE_BUDGET_MS`; one that runs out answers `{"finished":false}`, keeping what it
+    did, and is retried. The app waits at most `PURGE_TIMEOUT_MS` for an answer, so a
+    person's request (milton-app's request timeout) holds both calls, and advancing an
+    operation starts no purge call that could end after its caller's deadline:
+    `APP_ADVANCE_MS` into a person's request, `RUN_DEADLINE_MS` into a `milton-finish`
+    run (under its `TASK_TIMEOUT_MS`), which starts no operation after `BUDGET_MS`
+    (room for one operation: Stripe's calls and two purge calls). A deletion stopped this
     way is not finished and its next attempt goes on.
   - Not finished is expected, not a fault: the worker answers it 200 (a 5xx from the
     purge route means something is wrong), and the app and `milton-finish` leave the

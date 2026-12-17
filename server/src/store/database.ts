@@ -1,4 +1,3 @@
-import { AsyncLocalStorage } from "node:async_hooks";
 import type { SQL } from "drizzle-orm";
 import {
   verifiedDatabaseOptions,
@@ -269,39 +268,16 @@ export function databaseFailure(error: unknown): StoreError {
     typeof logged === "object" && logged !== null && "code" in logged
       ? String(logged.code)
       : "";
-  const cancelled = sqlState === "57014";
-  // A statement cancelled once its caller's own deadline came
-  // (withStatementDeadline) is that caller's to answer, not unexpected.
-  // Any other cancel, or one with time left, is logged as every failure is.
-  const deadlineAt = statementDeadline.getStore();
-  if (!(cancelled && deadlineAt !== undefined && Date.now() >= deadlineAt))
-    logUnexpected("store", logged);
+  logUnexpected("store", logged);
   const failure = new StoreError(
     "store_unavailable",
     "The memo store is unavailable. Try again.",
   );
-  // A statement the server cancelled (statement_timeout, or a cancel
-  // request): still unavailable to every caller, and marked so one that set
-  // the timeout itself can tell it ran out of time (statementCancelled).
-  if (cancelled) return attachErrorReason(failure, STATEMENT_CANCELLED);
   if (/^2[23][0-9A-Z]{3}$/.test(sqlState))
     return attachErrorReason(failure, DATA_REJECTED);
   return failure;
 }
 
-/** The deadline (epoch ms) of every statement `run` issues, for a caller
- * that sets each statement's timeout to the time left before it
- * (voice/store.ts, bounded, the purge's only, around its whole transaction,
- * ROLLBACK included): a cancel at or past it is not logged as
- * unexpected by databaseFailure, as the caller answers it (worker.ts,
- * voice_purge_out_of_time). Every other statement's cancel still is. */
-const statementDeadline = new AsyncLocalStorage<number>();
-export const withStatementDeadline = <T>(
-  deadlineAt: number,
-  run: () => Promise<T>,
-) => statementDeadline.run(deadlineAt, run);
-
-const STATEMENT_CANCELLED = "statement_cancelled";
 const DATA_REJECTED = "data_rejected";
 /** Whether `error` is a statement the database refused for its data
  * (SQLSTATE class 22, a data exception, or 23, an integrity constraint,
@@ -309,10 +285,6 @@ const DATA_REJECTED = "data_rejected";
  * the same statement would be refused again. */
 export const dataRejected = (error: unknown) =>
   error instanceof StoreError && errorReason(error) === DATA_REJECTED;
-/** Whether `error` is a statement the database cancelled (SQLSTATE 57014,
- * query_canceled), as databaseFailure mapped it. */
-export const statementCancelled = (error: unknown) =>
-  error instanceof StoreError && errorReason(error) === STATEMENT_CANCELLED;
 
 /** `db`, whatever its adapter, with every database failure mapped through
  * databaseFailure: its own queries, its transactions' and connections' queries,

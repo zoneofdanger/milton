@@ -126,18 +126,15 @@ sheet, report, AI) and plain text on security screens and anything an AI reads.
       recurred and no habit reached 15 examples, so the blocker is examples of one
       habit, not total memos.
 
-- [ ] #50 (server, low, blocked: workers from before the voice hardening release)
+- [ ] #50 (server, low)
       **Simplify voice once the hardening release has settled.** Recorded 2026-12-17 from
-      the last review of the voice hardening branch; none of it is built.
+      the last review of the voice hardening branch; the storage purge's move to
+      `milton-finish` is built on that branch, the rest is not.
 
-      - Once no worker from before that release can answer: move the storage purge out of
-        the account-deletion page request (the page answers 202 for an account with voice,
-        and `milton-finish` purges with one budget). Then delete what exists only for the
-        page's 60 s request: the `more` answer and the three answer shapes, the per-phase
-        call cap (`PURGE_CALLS_PER_PHASE`), `bounded()` and the statement-deadline logging
-        rule (`withStatementDeadline`), the step and clear margins (`PURGE_STEP_MIN_MS`,
-        `UPLOAD_CLEAR_MS`), `ERASE_MS`, and the "writing erased without a pre-erase" branch
-        once a read-only count shows none is left. Consider dropping the post-erase phase.
+      - Once no worker from before that release can answer and a read-only count shows
+        no deletion is left at writing erased without a pre-erase, delete that branch
+        (`advanceOperation`, the worker's admission of it in `verifyPurgeOperation`,
+        `markDeleting`'s no-account answer). Consider dropping the post-erase phase.
       - Let the save of a reply that arrived use its own short bound instead of the
         stage's abort signal.
       - Re-check the time left right before a provider call.

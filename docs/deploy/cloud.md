@@ -145,8 +145,9 @@ mail records stay unchanged. Validate URL maps with
 `gcloud compute url-maps validate --global --load-balancing-scheme=EXTERNAL_MANAGED --source=<file>`
 before importing them; adding a `tests:` list (host, path, `expectedOutputUrl`,
 `expectedRedirectResponseCode`) to a scratch copy checks where each host goes. ⚠
-`https-routing.yaml` does not hold the `auth.meetmilton.com` host rule: it sends every
-host but app to `milton-mcp`, so importing it as it is would route the auth host to MCP.
+`https-routing.yaml` does not hold the `auth.meetmilton.com` host rule: it sends app to
+`milton-app`, voice to `milton-voice` and every other host to `milton-mcp`, so importing
+it as it is would route the auth host to MCP.
 Export the live map first and work from that.
 
 **DMARC (Peter's go, 2026-11-09):** Cloudflare DMARC Management is enabled for
@@ -346,7 +347,8 @@ Live since 2026-12-16 ([voice](../voice.md); what serves now is in
   the window transcripts kept under `stt-raw/` (JSON). The worker hands Gemini only
   FLAC: a whole track as `audio/<account>/<recording>/<track>.flac` (`audioObject` in
   `server/src/voice/gcs.ts`) or a window as
-  `stt-raw/<account>/<recording>/<track>-<n>[.<half>].flac` (`sttRawObject`); every
+  `stt-raw/<account>/<recording>/<track>-<n>[.<part>]-<hash>.flac` (`sttRawObject`,
+  the hash of the track's bytes, provider and window bounds); every
   kept transcript under the same `stt-raw/` prefix ends in `.json`
   (`sttResultObject`). So the binding is due to carry this IAM condition (title
   `gemini-reads-sent-audio`), applied as a release step

@@ -475,6 +475,51 @@ final class UploadTests: TempDirTestCase {
         XCTAssertFalse(backend.log.contains { $0.hasPrefix("finalize") }, "never finalized")
     }
 
+    /// A Discard during a chunk PUT ends it as URLSession does, with `URLError(.cancelled)`:
+    /// that is the person's cancellation, not a dropped connection, so the drive stops at once
+    /// with no retry, pause or status probe, and the recording ends discarded.
+    func testDiscardCancellingAChunkPutIsNotRetried() async throws {
+        let j = try RecoveryJournal(directory: tmp)
+        let backend = FakeVoiceBackend()
+        final class CancelledPut: HTTPTransport, @unchecked Sendable {
+            let inner: FakeVoiceBackend
+            let lock = NSLock()
+            var onFirstPut: (@Sendable () -> Void)?
+            init(_ inner: FakeVoiceBackend) { self.inner = inner }
+            func send(_ request: URLRequest) async throws -> (Data, HTTPURLResponse) {
+                guard request.httpBody?.isEmpty == false, let hook = lock.withLock({ () -> (@Sendable () -> Void)? in
+                    defer { onFirstPut = nil }
+                    return onFirstPut
+                }) else { return try await inner.send(request) }
+                hook()
+                // In flight until the Discard cancels the drive, then answered as URLSession would.
+                let deadline = Date().addingTimeInterval(5)
+                while !Task.isCancelled, Date() < deadline { try? await Task.sleep(nanoseconds: 1_000_000) }
+                throw URLError(.cancelled)
+            }
+        }
+        let storage = CancelledPut(backend)
+        let api = VoiceAPIClient(baseURL: URL(string: "https://voice.test")!, transport: backend, auth: StaticAuth())
+        final class Pauses: @unchecked Sendable { let lock = NSLock(); var count = 0 }
+        let pauses = Pauses()
+        let manager = UploadManager(journal: j, api: api, storage: storage, pause: { _ in pauses.lock.withLock { pauses.count += 1 } })
+        let s = try makeSealedRecording(j, seconds: 1)
+        final class Pending: @unchecked Sendable { var discard: Task<Bool, Error>? }
+        let pending = Pending()
+        storage.onFirstPut = { pending.discard = Task { try await manager.discard(s.id, reason: "discarded") } }
+        let outcome = await manager.process(s.id, accountKey: "key:a")
+        XCTAssertEqual(outcome, .preserved("cancelled"))
+        let discarded = try await XCTUnwrap(pending.discard).value
+        XCTAssertTrue(discarded)
+        XCTAssertEqual(try j.recording(s.id)?.state, .discarded)
+        XCTAssertEqual(try j.localAudioFiles(s.id), [])
+        let resumes = await manager.resumes
+        XCTAssertEqual(resumes, 0, "not retried")
+        XCTAssertEqual(pauses.lock.withLock { pauses.count }, 0, "never paused")
+        XCTAssertEqual(backend.statusProbes, 0, "never probed")
+        XCTAssertFalse(backend.log.contains { $0.hasPrefix("finalize") }, "never finalized")
+    }
+
     /// Switching accounts while an upload is in flight stops before finalize or re-upload:
     /// account A's recording is never finalized under account B and keeps its local audio.
     func testAccountSwitchMidUploadNeverFinalizesOrReuploadsUnderNewAccount() async throws {

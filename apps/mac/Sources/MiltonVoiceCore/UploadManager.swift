@@ -408,6 +408,7 @@ public actor UploadManager {
         var failures = 0
         var stalls = 0
         while offset < total {
+            try Task.checkCancellation()
             if !(await api.isActiveAccount(accountKey)) { throw VoiceError.accountChanged }
             let end = min(offset + Int64(chunkSize), total)
             let isFinal = end == total
@@ -439,11 +440,16 @@ public actor UploadManager {
                     throw StorageStatus(status: h.statusCode, what: "chunk PUT")
                 }
                 try setOffset(rec.id, row.track, offset)
+            } catch let e as URLError where e.code == .cancelled || Task.isCancelled {
+                // Discard or Delete everywhere cancelled this drive mid-PUT (URLSession answers
+                // `.cancelled`): not a network failure, so no retry, pause or status probe.
+                throw CancellationError()
             } catch let e as URLError {
                 failures += 1
                 guard failures <= maxNetworkRetries else { throw e }
                 resumes += 1
                 await pause(failures)
+                try Task.checkCancellation() // cancelled during the pause: no probe
                 if !(await api.isActiveAccount(accountKey)) { throw VoiceError.accountChanged }
                 guard let next = try await probe(row.uploadURL, total: total) else { offset = total; break }
                 offset = next

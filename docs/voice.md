@@ -511,7 +511,9 @@ spend without bound.
     upload session is ended through the same bounded pool as deletes
     (`DELETE_CONCURRENCY`), and each recording's sessions are forgotten as soon as all
     of its own are ended (a failed abort fails the call, the rest kept for its retry),
-    so a retry does not start over. The marking also records whether a write could
+    so a retry does not start over. No abort starts in the last `UPLOAD_CLEAR_MS` of the
+    call's budget, and forgetting the ended sessions has that long of its own, so aborts
+    that landed are recorded even when the budget ran out around them. The marking also records whether a write could
     still be in flight: a stage holding a lease, an upload not yet finalized, an upload
     session a removed recording still holds (the reaper ends it later, so its bytes may
     still be landing however long ago it was removed), or a recording changed within
@@ -539,7 +541,8 @@ spend without bound.
     deletion's own transaction, a dozen statements each ended by the voice login's
     statement timeout, then the write's `STT_WRITE_TIMEOUT_MS` and the margin to land).
   - No call sleeps. Everything one call does, its storage calls and database
-    statements, ends within `PURGE_BUDGET_MS`: before each statement its timeout is set
+    statements, ends within `PURGE_BUDGET_MS` (forgetting ended upload sessions within
+    `UPLOAD_CLEAR_MS` after it): before each statement its timeout is set
     to what is left of the budget, and none starts once it is spent, so a transaction's
     statements together never outrun it (`transaction_timeout` would end the
     connection, not the statement); one that runs out answers `{"finished":false}`, keeping what it

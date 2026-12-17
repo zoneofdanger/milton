@@ -1205,6 +1205,89 @@ test("a deletion waits for writes to settle while a removed recording still hold
   }
 });
 
+test("a pre-erase whose aborts run out its budget still records the uploads it ended, and answers an abort's fault as a fault", async () => {
+  const f = await voiceFixture();
+  const printed = spyOn(console, "log").mockImplementation(() => {});
+  const logged = spyOn(console, "error").mockImplementation(() => {});
+  const abort = spyOn(f.gcs.client, "abortUploadSession");
+  try {
+    const { userId, token } = await f.account("voice-purge-clear");
+    const first = await f.upload(token, { mic });
+    const before = new Set(f.gcs.sessions.keys());
+    await f.upload(token, { mic });
+    const lateUri = [...f.gcs.sessions.keys()].find((uri) => !before.has(uri))!;
+    await f.local.pg.exec(
+      `CREATE ROLE milton_voice_runtime; ${await Bun.file(new URL("../migrations/019-voice-purge.up.sql", import.meta.url)).text()}`,
+    );
+    const operationId = crypto.randomUUID();
+    await f.local.db.query(
+      sql`INSERT INTO milton_app.lifecycle(operation_id,issuer,subject,incarnation,user_id,requester_hash,kind,progress)
+        VALUES(${operationId}::uuid,'fixture','voice-purge-clear','1',${userId},${"0".repeat(64)},'delete','stripe-ended')`,
+    );
+    const preErase = async () => {
+      const response = await f.worker(
+        new Request("http://worker.example/internal/voice/purge-user", {
+          method: "POST",
+          headers: { Authorization: `Bearer ${PURGE_SECRET}` },
+          body: JSON.stringify({
+            operation_id: operationId,
+            user_id: userId,
+            phase: "pre-erase",
+          }),
+        }),
+      );
+      return { status: response.status, body: await response.json() };
+    };
+    const open = async () =>
+      (
+        await f.local.db.query<{ id: string }>(
+          sql`SELECT id FROM voice_recordings WHERE user_id=${userId} AND upload_sessions IS NOT NULL ORDER BY id`,
+        )
+      ).map((r) => r.id);
+    const sessions = (
+      await f.local.db.query<{ s: unknown }>(
+        sql`SELECT upload_sessions AS s FROM voice_recordings WHERE id=${first.id}`,
+      )
+    )[0]!.s;
+    // The later upload's abort runs past the budget: the first's, which
+    // landed, is still forgotten and counted, so the caller goes on.
+    const aborts = (late: () => Promise<void>) =>
+      abort.mockImplementation(async (uri) => {
+        if (uri !== lateUri) return;
+        // After the other abort has started.
+        await Bun.sleep(1);
+        setSystemTime(new Date(Date.now() + PURGE_BUDGET_MS));
+        await late();
+      });
+    aborts(async () => {
+      throw new DOMException("slow", "TimeoutError");
+    });
+    expect(await preErase()).toEqual({
+      status: 200,
+      body: { finished: false, more: true },
+    });
+    setSystemTime();
+    expect(await open()).not.toContain(first.id);
+    expect(await open()).toHaveLength(1);
+    // The same with a fault in the late abort: a fault, never not finished.
+    await f.local.db.query(
+      sql`UPDATE voice_recordings SET upload_sessions=${JSON.stringify(sessions)}::jsonb WHERE id=${first.id}`,
+    );
+    aborts(async () => {
+      throw new GoogleError("storage_error", 503);
+    });
+    expect((await preErase()).status).toBeGreaterThanOrEqual(500);
+    setSystemTime();
+    expect(await open()).not.toContain(first.id);
+  } finally {
+    setSystemTime();
+    abort.mockRestore();
+    logged.mockRestore();
+    printed.mockRestore();
+    await f.local.dispose();
+  }
+});
+
 test("an utterance timed before the track's start is kept at its start, not refused by the segment check", async () => {
   const f = await voiceFixture();
   try {

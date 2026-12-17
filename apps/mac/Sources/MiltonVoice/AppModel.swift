@@ -312,8 +312,10 @@ final class AppModel {
                 problems[.account] = "Could not switch to this account: \(Self.describe(error))"
             }
         }
-        await rebuildSync()
+        // Showing a confirmed account builds its transcript sync (`showAuthState`); otherwise
+        // it is built here: once either way.
         await showAuthState()
+        if accountKey == nil { await rebuildSync() }
         await recoverAndUpload()
         background = Task { [weak self] in
             while !Task.isCancelled {

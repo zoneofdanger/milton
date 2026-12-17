@@ -632,10 +632,9 @@ export async function transcribeRecording(
       // Kept first, before anything else can fail or wait, so a later
       // failure (another window, the publish) does not throw it away, and the
       // usage write's retries (USAGE_WRITE_TRIES) cannot push it past the
-      // stage's deadline. Then
-      // counted, whatever the keep did (it throws only for a lost lease), so
-      // the paid seconds count even if the recording went away meanwhile;
-      // the count never throws.
+      // stage's deadline. Then counted, whatever the keep did (it throws only
+      // for a lost lease), so the paid seconds count even if the recording
+      // went away meanwhile; the count never throws.
       let windowKept;
       try {
         windowKept = await keep({

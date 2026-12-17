@@ -1654,13 +1654,16 @@ export function voiceWorkerStore(db: StoreDatabase) {
 
     /** How long (ms) until no write that passed its check before the
      * account was marked deleting can still land (markDeleting); 0 once that
-     * has passed or when the account is gone. */
-    async settleMs(userId: string) {
-      const row = (
-        await db.query<{ ms: number }>(
-          sql`SELECT greatest(0,ceil(extract(epoch FROM writes_settle_at-now())*1000))::int AS ms FROM voice_accounts WHERE user_id=${userId}`,
-        )
-      )[0];
+     * has passed or when the account is gone. Within `timeoutMs`. */
+    async settleMs(userId: string, timeoutMs: number) {
+      const row = await db.transaction(async (tx) => {
+        await boundStatements(tx, timeoutMs);
+        return (
+          await tx.query<{ ms: number }>(
+            sql`SELECT greatest(0,ceil(extract(epoch FROM writes_settle_at-now())*1000))::int AS ms FROM voice_accounts WHERE user_id=${userId}`,
+          )
+        )[0];
+      });
       return Number(row?.ms ?? 0);
     },
 

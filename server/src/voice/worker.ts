@@ -602,7 +602,7 @@ export function createVoiceWorker(
         }
         // Writes that passed their check before the marking may still land:
         // not finished until they cannot (the next call sweeps after them).
-        if ((await store.settleMs(userId)) > 0) return unfinished();
+        if ((await store.settleMs(userId, left())) > 0) return unfinished();
       }
       return reply({ remaining });
     } catch (error) {

@@ -922,7 +922,8 @@ export const voiceChunks = pgTable(
     ),
   ],
 );
-// Summary versions; exactly one is current per recording once summarized.
+// A recording's summary: publishing a new version deletes the older one, so
+// there is at most one row, and it is current.
 export const voiceSummaries = pgTable(
   "voice_summaries",
   {

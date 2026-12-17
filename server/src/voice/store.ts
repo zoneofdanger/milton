@@ -111,9 +111,10 @@ export const MAX_RESUMMARIZE_REQUESTS = 3;
 export const FAILED_AUDIO_DAYS = 7;
 /** Audio paused over quota is kept this many days after it was paused
  * (status_changed_at, setStatus): past the start of the next monthly period
- * (at most about 31 days away) with margin, so a paused call gets a period
- * with room. Then its audio is deleted and the recording ends failed with
- * quota_expired. A re-finalize that keeps it paused leaves the clock. */
+ * (at most about 31 days away) with margin, so the person can press Retry
+ * in a period with room (nothing re-admits a paused call on its own). Then
+ * its audio is deleted and the recording ends failed with quota_expired. A
+ * re-finalize that keeps it paused leaves the clock. */
 export const PAUSED_AUDIO_DAYS = 60;
 /** A stage's lease: the worker's 900 s request timeout
  * (WORKER_REQUEST_TIMEOUT_MS) plus a margin, so a lease outlives the request
@@ -301,7 +302,9 @@ type Locked = { testAccount: boolean; account: AccountRow };
 const DELETION_CONFIRMED = deletionBegun(sql`u.id`);
 /** Whether the account `u`, with its voice_accounts row `a` if any, may use
  * voice: active, not marked deleting and no deletion confirmed. Every voice
- * gate tests it, lockVoiceAccount included. */
+ * gate that reads tests it; lockVoiceAccount, the writers' gate, tests the
+ * same three in its own statements (it must read the deletion after its
+ * lock), so a term added here is added there. */
 const OPEN = sql`(u.status='active' AND NOT coalesce(a.deleting,false) AND NOT ${DELETION_CONFIRMED})`;
 
 /** The lock every voice writer takes first: the active account's users row,

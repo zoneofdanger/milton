@@ -469,9 +469,8 @@ Two phases, each called until finished and then recorded once:
   prefixes at once, and the deletion goes on only when nothing is left.
 
 **Answers.** 200 `{"finished":true}` once nothing is left; 200 `{"finished":false}`,
-keeping what it did, when `PURGE_BUDGET_MS` is spent, a prefix's deletes ran
-`PURGE_PREFIX_GRACE_MS` past it and were stopped, or a pass deleted none of what it
-found. A 5xx means something is wrong.
+keeping what it did, when `PURGE_BUDGET_MS` is spent (its storage calls stop there) or
+a pass deleted none of what it found. A 5xx means something is wrong.
 
 - The client (`purge-client.ts`) counts a phase finished only on `{"finished":true}`;
   any other readable 2xx, or Cloud Run's 429 with no instance free, is not finished. It
@@ -570,6 +569,17 @@ reason.
   hardening release has served without a rollback, then goes with the "writing erased
   with no pre-erase" branch: removing it changes deletion, worth doing only once the
   fence has run in production.
+- A window's count of unreadable replies stays in its `stt-raw/` marker, keyed by the
+  person's Retry count, apart from the recording's `attempts`: a long call's tries
+  end with progress and spend no slot, so one window that is unreadable every time
+  needs a count of its own to end. Folding it into `attempts` (every unreadable reply
+  spends a slot) is simpler and changes when a long call fails; reconsider it with
+  measurements from real long calls.
+- The drift script compares `milton-finish`'s task timeout, retries, schedule and
+  trigger state, not its trigger's target or service accounts: a trigger that cannot
+  start the job is caught by the missed-run alert within 45 minutes, and the script
+  stops growing here. If drift keeps mattering, the resources move to declared
+  infrastructure.
 
 ## Tunables
 
@@ -598,8 +608,7 @@ Each constant's comment gives its derivation. What sizes it:
   - `STAGE_TIMEOUT_MS`, `STAGE_TAIL_MS`, `CLEANUP_STORAGE_MS`: inside the request
     timeout (tested).
   - `PURGE_ROW_BATCH`: one statement far inside the statement timeout (measured
-    locally). `PURGE_PREFIX_GRACE_MS`: one prefix's deletes begun as the budget ran
-    out.
+    locally).
   - `REAP_ITEMS_BUDGET_MS`, `ORPHAN_BUDGET_MS`: inside Cloud Scheduler's deadline.
   - `ORPHAN_PAGE_SIZE` (Cloud Storage's largest page), `ORPHAN_MAX_PAGES`: the bucket
     walked within a day. `ORPHAN_DELETE_CAP`: what a misjudging pass could remove.

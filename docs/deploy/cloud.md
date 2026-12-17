@@ -22,6 +22,8 @@ release onto this is in [releases](releases.md); which revisions serve now is in
 | `mcp.meetmilton.com`                   | Hono MCP, Cloud Run `milton-mcp`, Google external HTTPS load balancer |
 | `auth.meetmilton.com`                  | Self-hosted Better Auth, Cloud Run `milton-auth`, same load balancer  |
 | none (`run.app`, invoker-only)         | Auth's admission calls, Cloud Run `milton-admit`, no load balancer    |
+| `voice.meetmilton.com`                 | Hono voice API, Cloud Run `milton-voice`, same load balancer          |
+| none (`run.app`, invoker-only)         | Voice stages, reaper and purge, Cloud Run `milton-voice-worker`       |
 
 Neon PostgreSQL is the source of truth. Sign-in is the self-hosted auth service at
 `https://auth.meetmilton.com/api/auth` (since 2026-11-07). Managed Neon Auth is not used

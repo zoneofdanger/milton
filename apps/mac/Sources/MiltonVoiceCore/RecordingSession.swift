@@ -599,7 +599,8 @@ public enum Packager {
                 try holdUnreadable("none of its audio can be read, though its files are not empty or frames were saved")
             }
             // No track has any audio (nothing was captured, or all of it is lost and the
-            // person accepted that): nothing to keep or send, so the recording closes.
+            // person accepted that): nothing to keep or send, so the recording closes, once
+            // its folder proves that too (`finishDiscard`; otherwise it is held damaged).
             try journal.discard(id, reason: .noAudio)
             throw VoiceError.verification(Self.noAudio)
         }

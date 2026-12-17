@@ -36,8 +36,12 @@ The sections below rely on these rather than restate them.
 
 - **Audio on disk is never made worse by a later step.** Recovery, packaging and upload
   read audio and write beside it. Only the person's Upload anyway repairs an open segment,
-  and only Milton's acceptance or the person's Discard deletes audio. A FLAC is renamed
-  into place only once proved; a failed or cancelled step removes only its own file.
+  and only Milton's acceptance or the person's Discard deletes audio
+  (`RecoveryJournal.DeletionGround`). A close no one asked for (`no_audio`, `start_failed`)
+  deletes only once the folder itself shows no audio: each file gone or a `.caf` no longer
+  than its header. A FLAC, any other file or one that cannot be looked at holds it
+  `damaged`, files untouched. A FLAC is renamed into place only once proved; a failed or
+  cancelled step removes only its own file.
 - **The journal never claims more than the disk holds.** A segment row is `open` before
   its file exists; its durable frame count moves only after `F_FULLFSYNC`; it is `sealed`
   with its SHA-256 only after its header is patched and synced; a FLAC's size and digests

@@ -73,6 +73,11 @@ public enum SealedReason: String, Sendable, CaseIterable {
     case packaging
     // Closed.
     case discarded, deleted, startFailed = "start_failed", noAudio = "no_audio"
+
+    /// Closed by Milton Voice with no one asking: a start that failed, or a recording with no
+    /// audio. Its files are deleted only once the folder proves it holds none
+    /// (`RecoveryJournal.DeletionGround.provedEmpty`).
+    public var closesOnItsOwn: Bool { self == .startFailed || self == .noAudio }
 }
 
 /// Why a held recording is held, where what Retry does or what the person is told depends on
@@ -665,7 +670,7 @@ public final class RecoveryJournal: @unchecked Sendable {
     @discardableResult
     public func finishAcceptedCleanup(_ id: String) throws -> Bool {
         guard try recordingsAwaitingAudioRemoval(only: id) else { return false }
-        do { try deleteLocalAudio(id) } catch {
+        do { try deleteLocalAudio(id, .miltonAccepted) } catch {
             try? setError(id, "\(Self.acceptedAudioLeft): \(error.localizedDescription)", whileIn: [.finalized])
             throw error
         }
@@ -757,7 +762,9 @@ public final class RecoveryJournal: @unchecked Sendable {
     public static let discardable: [RecordingState] = [.recording, .sealed, .encoded, .uploading, .uploaded, .quotaPaused,
                                                        .damaged, .needsAttention, .deletedOnServer, .discarding]
 
-    /// The person's Discard, or Delete everywhere. The intent is journaled first
+    /// The person's Discard, or Delete everywhere; or, with a reason that `closesOnItsOwn`, a
+    /// close no one asked for, whose files go only once its folder proves it holds no audio
+    /// (`finishDiscard`; otherwise it is held damaged). The intent is journaled first
     /// (`discarding`), so any step of an upload still finishing finds it changed and stops,
     /// and a crash or a file that will not go leaves it listed and retried rather than
     /// forgotten. Then every local file is deleted, and only then is it `discarded`. A file
@@ -774,9 +781,19 @@ public final class RecoveryJournal: @unchecked Sendable {
         return true
     }
 
-    /// Deletes the files of a recording marked `discarding`, then marks it `discarded`.
+    /// Deletes the files of a recording marked `discarding`, then marks it `discarded`. One
+    /// closed on its own (`SealedReason.closesOnItsOwn`: packaging's no audio, a failed start)
+    /// is deleted only once its folder proves it holds no audio; otherwise it is held damaged,
+    /// files untouched, and this throws `keptHoldingAudio`, so the caller's mistake is seen.
+    /// The person's Discard and Delete everywhere set their own reason, and need no proof.
     func finishDiscard(_ id: String) throws {
-        do { try deleteLocalAudio(id) } catch {
+        let automatic = try recording(id)?.sealedReason?.closesOnItsOwn ?? false
+        do { try deleteLocalAudio(id, automatic ? .provedEmpty : .personAsked) } catch VoiceError.keptHoldingAudio(let file) {
+            let refused = VoiceError.keptHoldingAudio(file)
+            let held: SealedReason = try recording(id)?.sealedReason == .startFailed ? .captureFailed : .packaging
+            try setState(id, .damaged, from: [.discarding], reason: held, error: refused.description)
+            throw refused
+        } catch {
             try? setError(id, "\(error.localizedDescription)")
             throw error
         }
@@ -994,13 +1011,56 @@ public final class RecoveryJournal: @unchecked Sendable {
         return try paths.filter { try FileProbe.exists($0) && seen.insert($0).inserted }
     }
 
+    /// What entitles a deletion of a recording's audio: each names what it relies on, and
+    /// `deleteLocalAudio` checks it before touching a file.
+    public enum DeletionGround: Sendable {
+        /// The person's Discard or Delete everywhere: the recording is `discarding`.
+        case personAsked
+        /// Milton accepted the audio (`markAccepted`): the recording is `finalized`.
+        case miltonAccepted
+        /// No one asked: the recording is `discarding`, and its folder must prove it holds no
+        /// audio (`fileThatMayHoldAudio`), or nothing is deleted.
+        case provedEmpty
+    }
+
+    /// The first of a recording's files that may hold audio, looking at the disk itself, never
+    /// at what the journal counted; nil when each is provably absent or a regular `.caf` file
+    /// no longer than its 68-byte header (`CAFSegmentWriter.headerBytes`: the writer puts no
+    /// sample before byte 68). A FLAC of any size, any other file, and anything that cannot be
+    /// looked at may hold audio. A folder that cannot be listed may too.
+    public func fileThatMayHoldAudio(_ id: String) throws -> String? {
+        let paths: [String]
+        do { paths = try localAudioFiles(id) } catch VoiceError.sqlite(let why) { throw VoiceError.sqlite(why) } catch {
+            return "its folder (which cannot be listed: \(LocalStore.describe(error)))"
+        }
+        for path in paths {
+            let name = (path as NSString).lastPathComponent
+            let found: stat?
+            do { found = try FileProbe.status(path) } catch { return "\(name) (which cannot be looked at)" }
+            guard let st = found else { continue }
+            let headerOnly = path.hasSuffix(".caf") && st.st_mode & S_IFMT == S_IFREG && Int64(st.st_size) <= CAFSegmentWriter.headerBytes
+            if !headerOnly { return name }
+        }
+        return nil
+    }
+
     /// Deletes a recording's audio (segments, FLACs and its whole folder, so nothing an
-    /// interrupted step wrote stays behind). Only once every file is gone, and in one
-    /// transaction, its segment, anchor, route-change and upload rows are deleted: nothing
-    /// reads them without the audio, kept they would grow the journal by every recording ever
-    /// made (an hour adds 360 anchors per track), and an upload row holds its session URL,
-    /// which is the capability to write to it.
-    public func deleteLocalAudio(_ id: String) throws {
+    /// interrupted step wrote stays behind), only on `ground`, checked first: the journal's
+    /// state for the person's ask or Milton's acceptance (`stateChanged` otherwise), and the
+    /// folder itself for a close no one asked for (`keptHoldingAudio`, with nothing deleted).
+    /// Only once every file is gone, and in one transaction, its segment, anchor,
+    /// route-change and upload rows are deleted: nothing reads them without the audio, kept
+    /// they would grow the journal by every recording ever made (an hour adds 360 anchors per
+    /// track), and an upload row holds its session URL, which is the capability to write to it.
+    public func deleteLocalAudio(_ id: String, _ ground: DeletionGround) throws {
+        let state = try recording(id)?.state
+        switch ground {
+        case .personAsked: guard state == .discarding else { throw VoiceError.stateChanged(id) }
+        case .miltonAccepted: guard state == .finalized else { throw VoiceError.stateChanged(id) }
+        case .provedEmpty:
+            guard state == .discarding else { throw VoiceError.stateChanged(id) }
+            if let file = try fileThatMayHoldAudio(id) { throw VoiceError.keptHoldingAudio(file) }
+        }
         for path in try localAudioFiles(id) { try FileManager.default.removeItem(atPath: path) }
         let dir = recordingDirectory(id)
         if try FileProbe.exists(dir.path) { try FileManager.default.removeItem(at: dir) }

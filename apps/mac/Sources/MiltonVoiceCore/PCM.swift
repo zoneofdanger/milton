@@ -21,6 +21,9 @@ public enum VoiceError: Error, CustomStringConvertible, Equatable {
     /// The transcripts folder is on a volume that cannot swap files atomically or rename
     /// without replacing (`TranscriptSyncEngine.checkFolder`): sync writes nothing there.
     case transcriptsFolderUnsupported
+    /// A close no one asked for (`SealedReason.closesOnItsOwn`) was refused: the recording's
+    /// folder may still hold audio (the file named), so it is held damaged, files untouched.
+    case keptHoldingAudio(String)
     public var description: String {
         switch self {
         case .audio(let s): "audio: \(s)"
@@ -35,6 +38,8 @@ public enum VoiceError: Error, CustomStringConvertible, Equatable {
         case .stillBeingSaved: "this recording is still being saved on this Mac; try again in a moment"
         case .transcriptsFolderUnsupported:
             "Milton Voice cannot keep transcripts in this folder. Choose a folder on this Mac's disk."
+        case .keptHoldingAudio(let file):
+            "Milton Voice was about to remove it as holding no audio, but \(file) may hold audio, so every file is kept as found"
         case .journalFromAnotherBuild(let path):
             "The recording journal at \(path) was written by a different build of Milton Voice. It was left exactly as it is; "
                 + "move its folder aside to start a new one."

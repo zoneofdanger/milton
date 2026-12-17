@@ -76,9 +76,38 @@ final class JournalTests: TempDirTestCase {
         let stray = s.directory.appendingPathComponent("mic.flac") // as a killed encode leaves it
         try Data("partial".utf8).write(to: stray)
         XCTAssertTrue(try j.localAudioFiles(s.id).contains(stray.path))
-        try j.deleteLocalAudio(s.id)
+        XCTAssertThrowsError(try j.deleteLocalAudio(s.id, .personAsked), "only once the Discard is journaled")
+        XCTAssertTrue(try j.discard(s.id, reason: .discarded))
         XCTAssertFalse(FileManager.default.fileExists(atPath: s.directory.path))
         XCTAssertEqual(try j.localAudioFiles(s.id), [])
+    }
+
+    /// A close no one asked for (no audio, a failed start) deletes nothing unless the folder
+    /// itself proves it holds no audio, whatever the journal counts: a FLAC of any size
+    /// refuses it, and the recording is held damaged with every file as found. Once the folder
+    /// holds only a segment no longer than its header, it closes.
+    func testAnAutomaticDiscardRefusesAFolderHoldingAFLAC() throws {
+        let j = try RecoveryJournal(directory: tmp.appendingPathComponent("j"))
+        let s = try makeSealedRecording(j, seconds: 1)
+        let seg = URL(fileURLWithPath: try XCTUnwrap(j.segments(s.id).first).path)
+        try FileHandle(forWritingTo: seg).truncate(atOffset: UInt64(CAFSegmentWriter.headerBytes))
+        try j.run("UPDATE segments SET frames_durable=0, frames_final=0 WHERE recording_id=?", [.text(s.id)])
+        let flac = s.directory.appendingPathComponent("mic.flac")
+        try Data([0x66]).write(to: flac)
+        for (reason, held) in [(SealedReason.noAudio, SealedReason.packaging), (.startFailed, .captureFailed)] {
+            XCTAssertThrowsError(try j.discard(s.id, reason: reason)) { XCTAssertEqual($0 as? VoiceError, .keptHoldingAudio("mic.flac")) }
+            let rec = try XCTUnwrap(j.recording(s.id))
+            XCTAssertEqual(rec.state, .damaged, "\(reason)")
+            XCTAssertEqual(rec.sealedReason, held)
+            XCTAssertTrue(rec.lastError?.contains("mic.flac") == true)
+            XCTAssertEqual(try Data(contentsOf: flac), Data([0x66]), "kept as found")
+            XCTAssertTrue(FileManager.default.fileExists(atPath: seg.path))
+            try j.setState(s.id, .sealed, from: [.damaged])
+        }
+        try FileManager.default.removeItem(at: flac)
+        XCTAssertTrue(try j.discard(s.id, reason: .noAudio))
+        XCTAssertEqual(try j.recording(s.id)?.state, .discarded)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: s.directory.path))
     }
 
     /// A clock anchor costs no full-sync commit of its own: the next checkpoint journals it

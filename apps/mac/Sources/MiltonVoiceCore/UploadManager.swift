@@ -358,7 +358,7 @@ public actor UploadManager {
         case let e as VoiceAPIError: (400..<500).contains(e.status) && ![401, 408, 409, 425, 429].contains(e.status)
             && !VoiceAPIClient.refusesCredential(e)
         case let e as StorageStatus: (400..<500).contains(e.status) && ![401, 408, 429].contains(e.status)
-        case VoiceError.verification: true
+        case VoiceError.verification, VoiceError.keptHoldingAudio: true
         default: false
         }
     }
@@ -593,7 +593,7 @@ public actor UploadManager {
             // deleted. If they cannot all go, it stays `finalized` with its audio rows and says
             // so, and every pass removes the rest (`finishPendingDiscards`).
             try journal.markAccepted(rec.id, serverID: rec.serverID, status: response.status)
-            do { try journal.deleteLocalAudio(rec.id) } catch {
+            do { try journal.deleteLocalAudio(rec.id, .miltonAccepted) } catch {
                 try? journal.setError(rec.id, "\(RecoveryJournal.acceptedAudioLeft): \(error.localizedDescription)", whileIn: [.finalized])
                 return .finalizedKeepingLocal(status: response.status, why: error.localizedDescription)
             }

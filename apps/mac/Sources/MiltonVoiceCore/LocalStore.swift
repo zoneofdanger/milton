@@ -532,14 +532,15 @@ public actor LocalStore {
     }
 
     /// A recording whose start failed (or a sleep overtook), once its capture has ended:
-    /// discarded only when its files prove it holds no audio (`CrashRecovery.provenEmpty`),
-    /// so it never lingers or uploads, and true is returned. Otherwise it is left as its
-    /// capture ended it (held damaged, for Upload anyway or Discard) and this returns false.
+    /// discarded only when its files prove it holds no audio (`CrashRecovery.provenEmpty`,
+    /// then the folder itself, `RecoveryJournal.finishDiscard`), so it never lingers or
+    /// uploads, and true is returned. Otherwise it is held damaged (as its capture ended it,
+    /// or by the folder's refusal), for Upload anyway or Discard, and this returns false.
     /// Throws if a file of an empty one cannot be removed (it is then listed as not yet
     /// deleted, and tried again).
     public func closeFailedStart(_ id: String) async throws -> Bool {
         guard CrashRecovery.provenEmpty(try journal.segments(id)) else { return false }
-        _ = try await uploads.discard(id, reason: .startFailed) // false: already closed
+        do { _ = try await uploads.discard(id, reason: .startFailed) } catch VoiceError.keptHoldingAudio { return false }
         return true
     }
 

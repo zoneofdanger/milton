@@ -1241,6 +1241,13 @@ public final class RecoveryJournal: @unchecked Sendable {
         try query("SELECT sync_seq FROM library_items WHERE account=? AND recording_id=?", [.text(a), .text(id)]).first?.first?.int
     }
 
+    /// The newest version (`sync_seq`) among `account`'s library rows, 0 for none. Sync is the
+    /// only writer of these rows, and every row it changes takes a newer `sync_seq` than any
+    /// applied before, so this rises whenever any row of the library changes.
+    public func libraryNewestSyncSeq(account a: String) throws -> Int64 {
+        try query("SELECT COALESCE(MAX(sync_seq), 0) FROM library_items WHERE account=?", [.text(a)]).first?.first?.int ?? 0
+    }
+
     /// `account`'s library, newest first: every recording unless `limit` asks for a page
     /// (from `offset`), narrowed to titles containing `titleContains` (ignoring ASCII case)
     /// and to `statuses`. There is no built-in cap: the library window pages through.

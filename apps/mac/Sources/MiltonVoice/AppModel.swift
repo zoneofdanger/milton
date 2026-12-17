@@ -326,9 +326,12 @@ final class AppModel {
     }
 
     /// Reads what the menu and library show from the journal (`LocalStore.snapshot`). A
-    /// journal that cannot be read says so rather than showing nothing held.
+    /// journal that cannot be read says so rather than showing nothing held. Only what
+    /// changed is assigned, and the library window is told to reload (`libraryRevision`)
+    /// only when the snapshot changed or the last read failed: a pass that changed nothing
+    /// redraws nothing.
     func refreshLocal() async {
-        micPermission = CapturePermissions.microphone
+        assignIfChanged(\.micPermission, CapturePermissions.microphone)
         guard let store else { return }
         refreshAsked += 1
         let asked = refreshAsked
@@ -339,22 +342,32 @@ final class AppModel {
             // read follows).
             guard s.accountKey == nil || s.accountKey == accountKey else { return }
             refreshShown = asked
+            // After a failed read (here or the library's page) the library reloads even if
+            // nothing changed, as its page may not have been read.
+            let failedBefore = problems[.recordings] != nil
+            if failedBefore { problems[.recordings] = nil }
+            guard s != snapshot || failedBefore else { return }
             snapshot = s
-            waiting = s.waiting
-            recent = s.recent
-            attention = s.attention
-            otherAccount = s.otherAccount
-            cleanup = s.cleanup
-            unowned = s.unowned
-            leftOpen = s.leftOpen
-            askToAddUnowned = s.askToAddUnowned
-            parkedTranscripts = s.parkedTranscripts
-            stillOnMilton = s.stillOnMilton
-            problems[.recordings] = nil
+            assignIfChanged(\.waiting, s.waiting)
+            assignIfChanged(\.recent, s.recent)
+            assignIfChanged(\.attention, s.attention)
+            assignIfChanged(\.otherAccount, s.otherAccount)
+            assignIfChanged(\.cleanup, s.cleanup)
+            assignIfChanged(\.unowned, s.unowned)
+            assignIfChanged(\.leftOpen, s.leftOpen)
+            assignIfChanged(\.askToAddUnowned, s.askToAddUnowned)
+            assignIfChanged(\.parkedTranscripts, s.parkedTranscripts)
+            assignIfChanged(\.stillOnMilton, s.stillOnMilton)
         } catch {
             problems[.recordings] = "Could not read the recordings on this Mac: \(Self.describe(error)). What is listed may be out of date."
         }
         libraryRevision &+= 1
+    }
+
+    /// Assigns only a changed value: an observed property assigned its own value still
+    /// redraws every view that reads it.
+    private func assignIfChanged<T: Equatable>(_ property: ReferenceWritableKeyPath<AppModel, T>, _ value: T) {
+        if self[keyPath: property] != value { self[keyPath: property] = value }
     }
 
     /// The credential can vanish under us (an expired grant, or one the voice API refused):

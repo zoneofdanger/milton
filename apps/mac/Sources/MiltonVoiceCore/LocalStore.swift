@@ -69,6 +69,10 @@ public actor LocalStore {
         public var accountKey: String?
         /// The five newest recordings of that account's library; empty when there is none.
         public var recent: [RecoveryJournal.LibraryRow] = []
+        /// The newest version of any row in that account's library
+        /// (`RecoveryJournal.libraryNewestSyncSeq`): it changes whenever a sync changes the
+        /// library, so two equal snapshots mean the library window's page is unchanged too.
+        public var libraryVersion: Int64 = 0
         /// That account's recordings not yet safely on Milton and not held for the person:
         /// being recorded or saved, or waiting to upload, whether due now or backing off.
         public var waiting: [RecoveryJournal.Recording] = []
@@ -115,6 +119,7 @@ public actor LocalStore {
         let shown = try await shownAccount()
         var s = Snapshot(accountKey: shown)
         s.recent = try shown.map { try journal.library(account: $0, limit: 5) } ?? []
+        s.libraryVersion = try shown.map { try journal.libraryNewestSyncSeq(account: $0) } ?? 0
         // Every recording whose audio is on this Mac and not yet accepted by Milton, or held.
         let local = try journal.recordings(in: [.recording] + RecordingState.pendingUpload + RecordingState.needingPerson)
         for r in local {

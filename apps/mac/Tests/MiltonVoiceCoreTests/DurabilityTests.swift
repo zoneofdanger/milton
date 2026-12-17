@@ -742,6 +742,26 @@ final class LocalStoreTests: TempDirTestCase {
         XCTAssertEqual(try Data(contentsOf: URL(fileURLWithPath: bad.path)), before, "the file is kept exactly as found")
     }
 
+    /// The app redraws and reloads the library only when the snapshot changes, so a sync that
+    /// changes a library row outside the five recent ones must change the snapshot too, and
+    /// a read with nothing changed must not.
+    func testTheSnapshotChangesWhenAnyLibraryRowChanges() async throws {
+        let j = try RecoveryJournal(directory: tmp)
+        let (store, _) = try await Self.store(j, account: accountA)
+        func row(_ n: Int, seq: Int64, title: String) -> RecoveryJournal.LibraryRow {
+            .init(id: String(format: "abcdef12-3456-4789-8abc-%012d", n), syncSeq: seq, status: "ready", title: title,
+                  recordedAt: String(format: "2026-12-%02dT17:05:00.000Z", n), durationMs: 61_000, deleted: false)
+        }
+        for n in 1...6 { try j.upsertLibrary(row(n, seq: Int64(n), title: "Call \(n)"), account: accountA) }
+        let before = try await store.snapshot()
+        let again = try await store.snapshot()
+        XCTAssertEqual(again, before, "nothing changed")
+        try j.upsertLibrary(row(1, seq: 7, title: "Vendor sync"), account: accountA) // the oldest: not among the recent five
+        let after = try await store.snapshot()
+        XCTAssertEqual(after.recent, before.recent)
+        XCTAssertNotEqual(after, before)
+    }
+
     /// Many callers asking for a recovery pass at once (launch, wake, a start, Upload anyway)
     /// all come back: one waiting on a pass that has finished clears it itself rather than
     /// await it again on the store's queue, where the pass's own clean-up could never run.

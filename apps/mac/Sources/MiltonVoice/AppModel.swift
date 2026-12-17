@@ -601,7 +601,7 @@ final class AppModel {
             do {
                 let stuck = try await uploads.finishPendingDiscards()
                 problems[.discards] = stuck.values.first.map {
-                    "\(stuck.count) discarded recording(s) could not be deleted from this Mac (\($0)). "
+                    "\(stuck.count) discarded or uploaded recording(s) could not be removed from this Mac (\($0)). "
                         + "Milton Voice keeps trying; Reveal Audio shows the files."
                 }
             } catch {
@@ -717,6 +717,9 @@ final class AppModel {
         Task { await syncNow() } // the library's status follows
         switch outcome {
         case .finalizedAndDeleted: return .done("Uploaded to Milton.")
+        case .finalizedKeepingLocal(_, let why):
+            return .done("Uploaded to Milton, but this Mac's copy of its audio could not be removed yet (\(why)). "
+                + "Milton Voice keeps trying.")
         case .preserved("already uploading"): return .done("It is uploading now.")
         case .preserved(let why): return .failed(Self.retryMessage(why))
         }
@@ -728,7 +731,15 @@ final class AppModel {
         case "quota_paused": ServerRetryOutcome.stillQuotaPaused.message
         case "failed": "Transcription failed on Milton again. Try Retry later."
         case "audio_gone": "Milton no longer has this recording's audio. Choose Upload again to send this Mac's copy as a new recording."
-        case "retry_limit": ServerRetryOutcome.retryLimit.message
+        case "retry_limit": "Milton has retried this recording as many times as it allows, so retrying again, now or later, will not "
+            + "work. Choose Upload again to send this Mac's copy as a new recording."
+        case "audio_gone_damaged", "retry_limit_damaged":
+            (why == "audio_gone_damaged" ? "Milton no longer has this recording's audio" : "Milton has retried this recording as many times as it allows")
+                + ", and this Mac's copy of its audio has changed since it was recorded. It is held as damaged: Upload anyway "
+                + "sends what is there as a new recording, Reveal Audio shows the files, and Discard removes them."
+        case RecordingState.deletedOnServer.rawValue:
+            "Milton no longer has it (it may have been deleted there). It is kept on this Mac: Upload again sends it as a new "
+                + "recording, or Discard removes it."
         case "account changed": "Not uploaded: \(LocalStore.accountChangedReason)."
         case "belongs to another account": "Not uploaded: it belongs to another Milton account than the one signed in."
         case "recorded while signed out": "Not uploaded: add it to this account first."
@@ -795,14 +806,20 @@ final class AppModel {
             : r.sealedReason == RecordingSession.sealFailed ? "Cut short when saving failed"
             : r.sealedReason == "packaging" ? "Audio missing or changed"
             : "Cut short, with audio missing or changed") + (r.lastError.map { ": \($0)" } ?? "")
+        case .needsAttention where r.serverStatus == "failed" && r.lastError == UploadManager.retryLimitReason:
+            "Transcription failed on Milton, and Milton has retried it as many times as it allows; Upload again sends this "
+                + "Mac's copy as a new recording"
         case .needsAttention where r.serverStatus == "failed": "Transcription failed on Milton" + (r.lastError.map { " (\($0))" } ?? "")
         case .needsAttention: "Upload stopped" + (r.lastError.map { ": \($0)" } ?? "")
         case .deletedOnServer where r.lastError == UploadManager.audioGoneReason:
             "Milton no longer has its audio; this Mac's copy can be uploaded again as a new recording"
+        case .deletedOnServer where r.lastError == UploadManager.uploadGoneReason:
+            "Milton no longer has its upload (it may have been deleted there); Upload again sends this Mac's copy as a new recording"
         case .deletedOnServer where r.lastError == UploadManager.noLocalAudioReason:
             "Deleted on Milton, and its audio is no longer on this Mac either; Discard removes it from this list"
         case .deletedOnServer: "Deleted on Milton; the audio is still on this Mac"
         case .discarding: "Could not be deleted from this Mac yet" + (r.lastError.map { ": \($0)" } ?? "")
+        case .finalized: (r.lastError ?? RecoveryJournal.acceptedAudioLeft) + ". Milton Voice keeps trying"
         case .recording: "Being recorded, or still being saved on this Mac"
         default: "Waiting to upload"
             + (r.nextAttemptAt.flatMap { $0 > Date().timeIntervalSince1970 ? $0 : nil }.map {
@@ -816,6 +833,7 @@ final class AppModel {
         switch r.state {
         case .damaged: "Upload anyway"
         case .deletedOnServer: "Upload again"
+        case .needsAttention where r.serverStatus == "failed" && r.lastError == UploadManager.retryLimitReason: "Upload again"
         case .sealed, .encoded, .uploading, .uploaded: "Upload now"
         default: "Retry"
         }
@@ -982,7 +1000,8 @@ final class AppModel {
         guard let account = accountKey else { return .failed("Not retried: sign in first.") }
         let outcome = await api.retryRecording(id, account: account)
         await syncNow()
-        return outcome == .transcribing ? .done(outcome.message) : .failed(outcome.message)
+        if case .underWay = outcome { return .done(outcome.message) }
+        return .failed(outcome.message)
     }
 
     func resummarize(_ id: String) async -> ActionResult {

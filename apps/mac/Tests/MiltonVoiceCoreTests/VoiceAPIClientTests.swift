@@ -117,10 +117,12 @@ final class VoiceAPIClientTests: XCTestCase {
     }
 
     /// Retry on a recording the server holds posts with no body, and each outcome the
-    /// contract names is told apart.
+    /// contract names is told apart. A recording already in a stage answers its status
+    /// unchanged, and is said as that status, never as "transcribing again".
     func testServerRetryOutcomes() async throws {
         let t = ScriptedTransport([
             (200, [:], json(["status": "transcribing"])),
+            (200, [:], json(["status": "summarizing"])),
             (200, [:], json(["status": "quota_paused"])),
             (409, [:], json(["error": "not_retryable", "message": "Not now."])),
             (409, [:], json(["error": "audio_gone", "message": "Gone."])),
@@ -129,8 +131,10 @@ final class VoiceAPIClientTests: XCTestCase {
         ])
         let c = client(t)
         var outcomes: [ServerRetryOutcome] = []
-        for _ in 0..<6 { outcomes.append(await c.retryRecording(id, account: a)) }
-        XCTAssertEqual(outcomes, [.transcribing, .stillQuotaPaused, .notRetryable, .audioGone, .retryLimit, .failed("Try again shortly.")])
+        for _ in 0..<7 { outcomes.append(await c.retryRecording(id, account: a)) }
+        XCTAssertEqual(outcomes, [.underWay("transcribing"), .underWay("summarizing"), .stillQuotaPaused, .notRetryable, .audioGone,
+                                  .retryLimit, .failed("Try again shortly.")])
+        XCTAssertEqual(outcomes[1].message, "Its transcript is ready; Milton is summarizing it.")
         XCTAssertEqual(Set(t.requests.map { "\($0.httpMethod!) \($0.url!.path) \(body($0))" }), ["POST /v1/recordings/\(id)/retry "])
     }
 

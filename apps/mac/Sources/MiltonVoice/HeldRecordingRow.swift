@@ -15,8 +15,9 @@ struct HeldRecordingRow: View {
     var otherAccount = false
     /// Made while signed out: it uploads only once the person adds it to an account.
     var unowned: Bool { recording.accountKey == nil }
-    /// Discarded or deleted, with files left that could not be removed yet.
-    var pendingCleanup: Bool { recording.state == .discarding }
+    /// Discarded or deleted, or uploaded (Milton accepted it), with files left that could not
+    /// be removed yet.
+    var pendingCleanup: Bool { recording.state == .discarding || recording.state == .finalized }
     /// Still `recording` with no writer in this copy: a crash left it open and no recovery
     /// pass has held it yet (or one could not). Reveal Audio and Discard are offered.
     var leftOpen: Bool { model.leftOpen.contains(recording.id) }
@@ -41,7 +42,7 @@ struct HeldRecordingRow: View {
             Text(recording.title ?? "Recording").lineLimit(1)
             Text(AppModel.status(recording)).font(.caption).foregroundStyle(Theme.stampRed).lineLimit(3)
             HStack(spacing: 10) {
-                Button("Delete again") { run { await model.discard(recording.id) } }
+                Button(recording.state == .finalized ? "Remove again" : "Delete again") { run { await model.discard(recording.id) } }
                 Button("Reveal Audio") { run { await model.revealAudio(recording.id) } }
             }
             .font(.caption.weight(.semibold))

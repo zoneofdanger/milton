@@ -141,27 +141,34 @@ public struct ResummarizeResponse: Decodable, Sendable, Equatable {
 
 /// What the person's Retry on a recording the server holds came to (`POST …/retry`).
 public enum ServerRetryOutcome: Sendable, Equatable {
-    /// Transcription started again.
-    case transcribing
+    /// Milton is working on it, with the status it answered: `transcribing` (queued again, or
+    /// already transcribing: Milton answers a recording already in a stage with its status
+    /// and changes nothing), or `transcript_ready` / `summarizing` (past transcription).
+    case underWay(String)
     /// Still over this period's hours: it waits, audio kept.
     case stillQuotaPaused
     /// 409 `not_retryable`: its status no longer allows a retry.
     case notRetryable
     /// 409 `audio_gone`: Milton no longer holds its audio.
     case audioGone
-    /// 429 `retry_limit`: retried too many times.
+    /// 429 `retry_limit`: Milton has retried it as many times as it allows (a fixed count
+    /// per recording, so waiting never helps).
     case retryLimit
     /// Anything else (offline, signed out, a server error), in words.
     case failed(String)
 
-    /// The outcome in plain words for the person.
+    /// The outcome in plain words for the person, about a recording this Mac holds no audio
+    /// of (the app words a held recording's own outcomes, which can offer Upload again).
     public var message: String {
         switch self {
-        case .transcribing: "Transcribing again."
+        case .underWay("transcribing"): "Milton is transcribing it."
+        case .underWay("transcript_ready"), .underWay("summarizing"): "Its transcript is ready; Milton is summarizing it."
+        case .underWay(let status): "Milton has it as \(status)."
         case .stillQuotaPaused: "Still over this period's hours. It will wait, with its audio kept, until there are hours left."
         case .notRetryable: "This recording can't be retried now: it is no longer failed or paused."
         case .audioGone: "Milton no longer has this recording's audio, so it can't be transcribed again."
-        case .retryLimit: "This recording has been retried too many times. Try again later."
+        case .retryLimit: "Milton has retried this recording as many times as it allows, so retrying again, now or later, will "
+            + "not work. This Mac has no copy of its audio to upload again."
         case .failed(let why): "Retry failed: \(why)"
         }
     }
@@ -349,7 +356,7 @@ public struct VoiceAPIClient: Sendable {
         struct Status: Decodable { var status: String }
         do {
             let s: Status = try await call("POST", "v1/recordings/\(try Self.checkID(id))/retry", for: .account(account))
-            return s.status == "quota_paused" ? .stillQuotaPaused : .transcribing
+            return s.status == "quota_paused" ? .stillQuotaPaused : .underWay(s.status)
         } catch let e as VoiceAPIError {
             switch (e.status, e.code) {
             case (409, "not_retryable"): return .notRetryable

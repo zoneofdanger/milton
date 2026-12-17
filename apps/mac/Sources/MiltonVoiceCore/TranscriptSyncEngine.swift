@@ -558,7 +558,8 @@ public actor TranscriptSyncEngine {
                         try journal.setState(rec.id, .deletedOnServer, from: [rec.state], error: "deleted on the server")
                         report.heldDeletedOnServer.append(rec.id)
                     } else if rec.state != .recording {
-                        try journal.reassignForReupload(rec.id)
+                        // Refused (`stateChanged`, read again) if finalize was asked meanwhile.
+                        try journal.reassignForReupload(rec.id, expecting: item.id, reason: .staleUpload)
                         report.reuploads.append(rec.id)
                     }
                 }

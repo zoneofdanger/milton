@@ -562,6 +562,65 @@ public final class RecoveryJournal: @unchecked Sendable {
         guard n == 1 else { throw VoiceError.stateChanged(id) }
     }
 
+    /// Undoes `markFinalizeAttempted` when Milton provably never took that finalize (it was
+    /// never sent, or it was the first one asked and Milton answered that it has no such
+    /// upload), only while the recording is still `uploaded` under `serverID`: a sync or
+    /// Discard that moved it meanwhile keeps what it did.
+    func clearFinalizeAttempted(_ id: String, serverID: String) throws {
+        try run("UPDATE recordings SET finalize_attempted=0, updated_at=? WHERE id=? AND server_id=? AND state='uploaded'",
+                [.real(Date().timeIntervalSince1970), .text(id), .text(serverID)])
+    }
+
+    /// Finalize accepted `serverID`'s audio: the recording becomes `finalized` (with Milton's
+    /// status) in one guarded step, only while it is still `uploaded` or `quota_paused` under
+    /// that id. This is the claim that entitles the caller to delete its local audio: a sync
+    /// tombstone or a Discard that moved it first wins, and this throws `stateChanged` with
+    /// nothing changed. Once it is `finalized`, neither can move it, and its audio rows stay
+    /// until every file is gone (`finishAcceptedCleanup`).
+    public func markAccepted(_ id: String, serverID: String, status: String) throws {
+        let n = try change("""
+          UPDATE recordings SET state='finalized', server_status=?, last_error=NULL, attempts=0, next_attempt_at=NULL, updated_at=?
+          WHERE id=? AND server_id=? AND state IN ('uploaded','quota_paused')
+          """, [.text(status), .real(Date().timeIntervalSince1970), .text(id), .text(serverID)])
+        guard n == 1 else { throw VoiceError.stateChanged(id) }
+    }
+
+    /// Recordings Milton accepted whose local audio is not all removed yet: `finalized` with
+    /// segment or upload rows left, which go only once every file is gone (`deleteLocalAudio`).
+    public func recordingsAwaitingAudioRemoval() throws -> [Recording] {
+        try query("""
+          SELECT \(Self.recordingColumns) FROM recordings WHERE state='finalized'
+            AND (EXISTS (SELECT 1 FROM segments s WHERE s.recording_id=recordings.id)
+                 OR EXISTS (SELECT 1 FROM uploads u WHERE u.recording_id=recordings.id))
+          ORDER BY created_at
+          """).map(recording)
+    }
+
+    /// Removes the local audio of a recording Milton accepted (`markAccepted`) that is still
+    /// on this Mac. Returns false, touching nothing, unless the recording is `finalized` with
+    /// audio rows left. A file that will not go throws, with why kept on the recording.
+    @discardableResult
+    public func finishAcceptedCleanup(_ id: String) throws -> Bool {
+        guard try recordingsAwaitingAudioRemoval(only: id) else { return false }
+        do { try deleteLocalAudio(id) } catch {
+            try? setError(id, "\(Self.acceptedAudioLeft): \(error.localizedDescription)", whileIn: [.finalized])
+            throw error
+        }
+        try? setError(id, nil)
+        return true
+    }
+
+    /// What a finalized recording whose audio could not all be removed says.
+    public static let acceptedAudioLeft = "On Milton, but this Mac's copy of its audio could not be removed yet"
+
+    private func recordingsAwaitingAudioRemoval(only id: String) throws -> Bool {
+        try query("""
+          SELECT 1 FROM recordings WHERE id=? AND state='finalized'
+            AND (EXISTS (SELECT 1 FROM segments s WHERE s.recording_id=recordings.id)
+                 OR EXISTS (SELECT 1 FROM uploads u WHERE u.recording_id=recordings.id))
+          """, [.text(id)]).isEmpty == false
+    }
+
     /// A transient failure: try again after an exponential wait (1 min doubling, at most 1 h).
     public func backOff(_ id: String, error: String, now: Double = Date().timeIntervalSince1970) throws {
         let attempts = Int(try query("SELECT attempts FROM recordings WHERE id=?", [.text(id)]).first?.first?.int ?? 0) + 1
@@ -696,12 +755,43 @@ public final class RecoveryJournal: @unchecked Sendable {
         try run("UPDATE recordings SET trim_at=? WHERE id=?", [.real(seconds), .text(id)])
     }
 
-    /// Gives a recording whose server copy is gone (a stale upload the server reaped, or an
-    /// upload session that expired) a new server id, and starts its upload again from the
-    /// FLAC on disk. Its local audio is never touched. Returns the new id.
+    /// Why a recording is given a new server id and uploaded again: each names the states it
+    /// may be in. Only the person's `uploadAgain` may take one out of `deleted_on_server`, and
+    /// an automatic one never re-uploads a recording whose finalize was asked (Milton may have
+    /// accepted it and the person deleted it since).
+    public enum ReuploadReason: Sendable, Equatable {
+        /// Its upload session expired or the server reaped the upload (a 404, 410 or 499
+        /// from Cloud Storage, or the first finalize answering 404).
+        case sessionGone
+        /// Registering it answered `recording_exists` (a re-encode changed its tracks).
+        case idTaken
+        /// A sync tombstone for an upload finalize never reached (the server reaped it).
+        case staleUpload
+        /// The person's Upload again: Milton no longer has it (`deleted_on_server`), or will
+        /// never transcribe it (`needs_attention` after Milton's retry limit).
+        case uploadAgain
+
+        var states: [RecordingState] {
+            switch self {
+            case .sessionGone: [.uploading, .uploaded]
+            case .idTaken: [.encoded]
+            case .staleUpload: [.sealed, .encoded, .uploading, .uploaded, .quotaPaused, .needsAttention]
+            case .uploadAgain: [.deletedOnServer, .needsAttention]
+            }
+        }
+        var automatic: Bool { self != .uploadAgain }
+    }
+
+    /// Gives a recording a new server id and starts its upload again from the FLAC on disk,
+    /// in one guarded step: only while it still has `serverID` and is in one of the states
+    /// `reason` allows (an automatic reason also only while finalize was never asked);
+    /// otherwise nothing changes and this throws `stateChanged`, so a sync tombstone, Discard
+    /// or Delete made meanwhile stands. Its local audio is never touched. Returns the new id.
     @discardableResult
-    public func reassignForReupload(_ id: String, resetBackoff: Bool = true) throws -> String {
+    public func reassignForReupload(_ id: String, expecting serverID: String, reason: ReuploadReason,
+                                    resetBackoff: Bool = true) throws -> String {
         let newID = UUID().uuidString.lowercased()
+        let states = reason.states
         try transaction {
             let backoffClause = resetBackoff ? "attempts=0, next_attempt_at=NULL," : ""
             let n = try change("""
@@ -711,12 +801,38 @@ public final class RecoveryJournal: @unchecked Sendable {
                              WHEN state='needs_attention' THEN COALESCE(resume_state, 'sealed') ELSE state END,
                 finalize_attempted=0, \(backoffClause) resume_state=NULL,
                 server_status=NULL, last_error=NULL, updated_at=?
-              WHERE id=? AND state IN ('sealed','encoded','uploading','uploaded','quota_paused','deleted_on_server','needs_attention')
-              """, [.text(newID), .real(Date().timeIntervalSince1970), .text(id)])
+              WHERE id=? AND server_id=? AND state IN (\(Self.placeholders(states.count)))\(reason.automatic ? " AND finalize_attempted=0" : "")
+              """, [.text(newID), .real(Date().timeIntervalSince1970), .text(id), .text(serverID)] + states.map { .text($0.rawValue) })
             guard n == 1 else { throw VoiceError.stateChanged(id) }
             try run("UPDATE uploads SET upload_url=NULL, confirmed_offset=0, state='pending' WHERE recording_id=?", [.text(id)])
         }
         return newID
+    }
+
+    /// An upload session gone (`sessionGone`) for a recording whose finalize was asked before:
+    /// Milton may have had it and the person deleted it there, so it is never uploaded again
+    /// on its own. Held as `deleted_on_server` (Upload again is the person's), only while it
+    /// is still uploading under `serverID`; `stateChanged` otherwise.
+    public func holdUploadGone(_ id: String, expecting serverID: String, reason: String) throws {
+        let n = try change("""
+          UPDATE recordings SET state='deleted_on_server', last_error=?, updated_at=?
+          WHERE id=? AND server_id=? AND state IN ('uploading','uploaded') AND finalize_attempted=1
+          """, [.text(reason), .real(Date().timeIntervalSince1970), .text(id), .text(serverID)])
+        guard n == 1 else { throw VoiceError.stateChanged(id) }
+    }
+
+    /// A recording Milton will not transcribe (its audio gone there, or retried as often as
+    /// it allows) whose audio on this Mac is no longer what was recorded: held as `damaged`,
+    /// files as found, under a new server id (Upload anyway sends what is there as a new
+    /// recording; Milton's copy keeps the old id). Only while it is still `needs_attention`
+    /// under `serverID`; `stateChanged` otherwise.
+    public func holdDamagedForReupload(_ id: String, expecting serverID: String, error: String) throws {
+        let n = try change("""
+          UPDATE recordings SET state='damaged', sealed_reason='packaging', server_id=?, finalize_attempted=0,
+            server_status=NULL, resume_state=NULL, last_error=?, attempts=0, next_attempt_at=NULL, updated_at=?
+          WHERE id=? AND server_id=? AND state='needs_attention'
+          """, [.text(UUID().uuidString.lowercased()), .text(error), .real(Date().timeIntervalSince1970), .text(id), .text(serverID)])
+        guard n == 1 else { throw VoiceError.stateChanged(id) }
     }
 
     // MARK: Segments, anchors, route changes

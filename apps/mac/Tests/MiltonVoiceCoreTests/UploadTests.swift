@@ -222,6 +222,104 @@ final class UploadTests: TempDirTestCase {
         XCTAssertNotEqual(try j.recording(gone.id)?.serverID, gone.id, "a new recording")
     }
 
+    /// When Milton will never transcribe its copy (retried as often as it allows, or its audio
+    /// gone), an intact copy on this Mac is offered as Upload again, which sends it as a new
+    /// recording; a copy that changed since it was recorded is held damaged under a new id,
+    /// never offered as an upload that could not pass its check.
+    func testRetryThatMiltonWillNeverRunOffersThisMacsCopyByItsState() async throws {
+        let j = try RecoveryJournal(directory: tmp)
+        let backend = FakeVoiceBackend()
+        backend.finalizeMode = .status("failed")
+        let manager = makeManager(j, backend)
+        let limited = try makeSealedRecording(j, seconds: 1)
+        _ = await manager.process(limited.id, accountKey: "key:a")
+        backend.retryAnswer = (429, ["error": "retry_limit", "message": "Limit."])
+        let limit = await manager.retry(limited.id, accountKey: "key:a")
+        XCTAssertEqual(limit, .preserved("retry_limit"))
+        XCTAssertEqual(try j.recording(limited.id)?.lastError, UploadManager.retryLimitReason)
+        backend.finalizeMode = .status("transcribing")
+        let again = await manager.retry(limited.id, accountKey: "key:a")
+        XCTAssertEqual(again, .finalizedAndDeleted(status: "transcribing"), "Upload again, not another retry Milton would refuse")
+        XCTAssertNotEqual(try j.recording(limited.id)?.serverID, limited.id)
+
+        let changed = try makeSealedRecording(j, seconds: 1)
+        backend.finalizeMode = .status("failed")
+        _ = await manager.process(changed.id, accountKey: "key:a")
+        for path in try j.segments(changed.id).map(\.path) + j.uploads(changed.id).map(\.flacPath) {
+            try Data("changed".utf8).write(to: URL(fileURLWithPath: path))
+        }
+        backend.retryAnswer = (409, ["error": "audio_gone", "message": "Gone."])
+        let damaged = await manager.retry(changed.id, accountKey: "key:a")
+        XCTAssertEqual(damaged, .preserved("audio_gone_damaged"))
+        let held = try XCTUnwrap(j.recording(changed.id))
+        XCTAssertEqual(held.state, .damaged)
+        XCTAssertNotEqual(held.serverID, changed.id, "Upload anyway would send it as a new recording")
+        XCTAssertFalse(held.finalizeAttempted)
+    }
+
+    /// Milton's acceptance is claimed in the journal before any audio is deleted, in one step
+    /// that checks the recording is still uploaded under the id finalize accepted. A sync
+    /// tombstone (another actor) that lands first wins: the audio stays, held as deleted on
+    /// Milton. Once claimed, a tombstone can no longer move it, and audio that will not go
+    /// yet stays listed as accepted, removed by a later pass.
+    func testAcceptedAudioIsClaimedInTheJournalBeforeItIsDeleted() async throws {
+        let j = try RecoveryJournal(directory: tmp.appendingPathComponent("j"))
+        try j.activateAccount("key:a")
+        let feed = SyncFeed()
+        let sync = try TranscriptSyncEngine.make(journal: j, api: VoiceAPIClient(baseURL: URL(string: "https://voice.test")!,
+                                                                                 transport: feed, auth: StaticAuth()),
+                                                 root: tmp.appendingPathComponent("Transcripts"))
+        let backend = FakeVoiceBackend()
+        /// Processes a tombstone for the recording as finalize's acceptance comes back.
+        final class TombstoneDuringFinalize: HTTPTransport, @unchecked Sendable {
+            let inner: FakeVoiceBackend, feed: SyncFeed, sync: TranscriptSyncEngine
+            let lock = NSLock()
+            var armed = true
+            init(_ inner: FakeVoiceBackend, _ feed: SyncFeed, _ sync: TranscriptSyncEngine) { self.inner = inner; self.feed = feed; self.sync = sync }
+            func send(_ request: URLRequest) async throws -> (Data, HTTPURLResponse) {
+                let answer = try await inner.send(request)
+                let path = request.url!.path
+                if path.hasSuffix("/finalize"), lock.withLock({ defer { armed = false }; return armed }) {
+                    let id = String(path.dropFirst("/v1/recordings/".count).dropLast("/finalize".count))
+                    feed.serve(SyncItem(id: id, syncSeq: 1, deleted: true))
+                    _ = try await sync.syncNow()
+                }
+                return answer
+            }
+        }
+        let api = VoiceAPIClient(baseURL: URL(string: "https://voice.test")!,
+                                 transport: TombstoneDuringFinalize(backend, feed, sync), auth: StaticAuth())
+        let manager = UploadManager(journal: j, api: api, storage: backend, pause: { _ in })
+        let first = try makeSealedRecording(j, seconds: 1)
+        let o1 = await manager.process(first.id, accountKey: "key:a")
+        XCTAssertEqual(o1, .preserved("changed meanwhile"))
+        XCTAssertEqual(try j.recording(first.id)?.state, .deletedOnServer)
+        XCTAssertEqual(try j.localAudioFiles(first.id).count, 2, "the tombstone came first: the audio stays")
+
+        // Claimed, but this Mac's files will not go yet: it stays finalized, listed with why,
+        // and a tombstone now changes nothing; a later pass removes the rest.
+        let second = try makeSealedRecording(j, seconds: 1)
+        try Packager.encode(j, second.id, cancel: Cancellation())
+        let folder = j.recordingDirectory(second.id).path
+        try FileManager.default.setAttributes([.posixPermissions: 0o555], ofItemAtPath: folder)
+        defer { try? FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: folder) }
+        let o2 = await makeManager(j, backend).process(second.id, accountKey: "key:a")
+        guard case .finalizedKeepingLocal(status: "transcribing", _) = o2 else { return XCTFail("\(o2)") }
+        XCTAssertEqual(try j.recording(second.id)?.state, .finalized)
+        XCTAssertEqual(try j.recordingsAwaitingAudioRemoval().map(\.id), [second.id])
+        XCTAssertTrue(try j.recording(second.id)?.lastError?.hasPrefix(RecoveryJournal.acceptedAudioLeft) == true)
+        feed.serve(SyncItem(id: second.id, syncSeq: 2, deleted: true))
+        let r = try await sync.syncNow()
+        XCTAssertEqual(r.heldDeletedOnServer, [])
+        XCTAssertEqual(try j.recording(second.id)?.state, .finalized)
+        try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: folder)
+        let stuck = try await makeManager(j, backend).finishPendingDiscards()
+        XCTAssertEqual(stuck, [:])
+        XCTAssertEqual(try j.localAudioFiles(second.id), [])
+        XCTAssertEqual(try j.recordingsAwaitingAudioRemoval(), [])
+        XCTAssertEqual(try j.recording(second.id)?.state, .finalized)
+    }
+
     /// Local audio is deleted only when finalize answers for this recording's own id.
     func testFinalizeAnsweringForAnotherRecordingKeepsLocalAudio() async throws {
         let j = try RecoveryJournal(directory: tmp)
@@ -405,6 +503,56 @@ final class UploadTests: TempDirTestCase {
         XCTAssertEqual(try j.localAudioFiles(s.id).count, 2)
         let pending = try await manager.processPending(accountKey: "key:a")
         XCTAssertEqual(pending, [:])
+    }
+
+    /// An upload session found gone never starts the upload over on its own once finalize
+    /// was asked: here finalize answered `upload_incomplete`, the person then deleted the
+    /// recording on the web, and the status probe's 404 arrives after sync has held it as
+    /// deleted on Milton (it stays so, under its id), or before (it is held the same way).
+    /// Only the person's Upload again sends it again.
+    func testAGoneSessionNeverReuploadsARecordingWhoseFinalizeWasAsked() async throws {
+        let j = try RecoveryJournal(directory: tmp.appendingPathComponent("j"))
+        try j.activateAccount("key:a")
+        let feed = SyncFeed()
+        let sync = try TranscriptSyncEngine.make(journal: j, api: VoiceAPIClient(baseURL: URL(string: "https://voice.test")!,
+                                                                                 transport: feed, auth: StaticAuth()),
+                                                 root: tmp.appendingPathComponent("Transcripts"))
+        let backend = FakeVoiceBackend()
+        /// Every status probe answers 404; with `tombstone`, sync applies one first.
+        final class GoneOnProbe: HTTPTransport, @unchecked Sendable {
+            let inner: FakeVoiceBackend, feed: SyncFeed, sync: TranscriptSyncEngine
+            let lock = NSLock()
+            var tombstone: String?
+            init(_ inner: FakeVoiceBackend, _ feed: SyncFeed, _ sync: TranscriptSyncEngine) { self.inner = inner; self.feed = feed; self.sync = sync }
+            func send(_ request: URLRequest) async throws -> (Data, HTTPURLResponse) {
+                guard request.httpBody?.isEmpty != false else { return try await inner.send(request) }
+                if let id = lock.withLock({ defer { tombstone = nil }; return tombstone }) {
+                    feed.serve(SyncItem(id: id, syncSeq: 1, deleted: true))
+                    _ = try await sync.syncNow()
+                }
+                return (Data(), http(request.url, 404))
+            }
+        }
+        let storage = GoneOnProbe(backend, feed, sync)
+        let api = VoiceAPIClient(baseURL: URL(string: "https://voice.test")!, transport: backend, auth: StaticAuth())
+        let manager = UploadManager(journal: j, api: api, storage: storage, pause: { _ in })
+        for tombstoned in [true, false] {
+            backend.finalizeMode = .error(409, "upload_incomplete", [:])
+            let s = try makeSealedRecording(j, seconds: 1)
+            _ = await manager.process(s.id, accountKey: "key:a")
+            XCTAssertEqual(try j.recording(s.id)?.state, .uploading)
+            XCTAssertEqual(try j.recording(s.id)?.finalizeAttempted, true)
+            let created = backend.created.count
+            storage.lock.withLock { storage.tombstone = tombstoned ? s.id : nil }
+            let o = await manager.process(s.id, accountKey: "key:a")
+            XCTAssertEqual(o, tombstoned ? .preserved("changed meanwhile") : .preserved(RecordingState.deletedOnServer.rawValue))
+            let rec = try XCTUnwrap(j.recording(s.id))
+            XCTAssertEqual(rec.state, .deletedOnServer)
+            XCTAssertEqual(rec.serverID, s.id, "never given a new id on its own")
+            XCTAssertEqual(rec.lastError, tombstoned ? "deleted on the server" : UploadManager.uploadGoneReason)
+            XCTAssertEqual(backend.created.count, created, "not registered again")
+            XCTAssertEqual(try j.localAudioFiles(s.id).count, 2)
+        }
     }
 
     /// Discard during packaging returns promptly. Packaging a long recording (hashing its

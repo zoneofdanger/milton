@@ -20,6 +20,9 @@ public actor UploadManager {
 
     public enum Outcome: Equatable, Sendable {
         case finalizedAndDeleted(status: String)
+        /// Milton accepted it (`finalized`), but some of this Mac's copy could not be removed
+        /// yet (why): every pass tries again (`finishPendingDiscards`).
+        case finalizedKeepingLocal(status: String, why: String)
         case preserved(String)
     }
 
@@ -100,11 +103,14 @@ public actor UploadManager {
         do {
             switch rec.state {
             case .quotaPaused: return await process(id, expectedAccountKey: accountKey, ask: .finalizePaused)
+            case .needsAttention where rec.serverStatus == "failed" && rec.lastError == Self.retryLimitReason:
+                // Milton will never transcribe its copy: Upload again sends this Mac's as a new recording.
+                try journal.reassignForReupload(id, expecting: rec.serverID, reason: .uploadAgain)
             case .needsAttention where rec.serverStatus == "failed" && rec.finalizeAttempted:
                 // Milton holds it as failed: finalize would only answer `failed` again.
                 return await process(id, expectedAccountKey: accountKey, ask: .retryOnServer)
             case .needsAttention: try journal.resumeFromAttention(id)
-            case .deletedOnServer: try journal.reassignForReupload(id)
+            case .deletedOnServer: try journal.reassignForReupload(id, expecting: rec.serverID, reason: .uploadAgain)
             case .damaged:
                 let journal = journal
                 _ = try await FileWork.run { cancel in try CrashRecovery.recover(journal, id, acceptDamage: true, cancel: cancel) }
@@ -118,10 +124,13 @@ public actor UploadManager {
 
     /// The person's Discard, or Delete everywhere: an upload of the recording in flight is
     /// cancelled and waited for, then the recording is marked discarded and its local files
-    /// deleted (`RecoveryJournal.discard`). Returns false when there was nothing to discard.
+    /// deleted (`RecoveryJournal.discard`). A recording Milton accepted whose local audio is
+    /// not all removed yet has the rest removed (`finishAcceptedCleanup`). Returns false when
+    /// there was nothing to discard.
     @discardableResult
     public func discard(_ id: String, reason: String?) async throws -> Bool {
         await stopDrive(id)
+        if try journal.finishAcceptedCleanup(id) { return true }
         return try journal.discard(id, reason: reason)
     }
 
@@ -159,18 +168,23 @@ public actor UploadManager {
         await stopDrive(id)
         let begun = try journal.beginDeletion(id, reason: "deleted", note: note)
         var leftHere: String?
+        var removed = false
         if begun.marked {
-            do { try journal.finishDiscard(id) } catch { leftHere = LocalStore.describe(error) }
+            do { try journal.finishDiscard(id); removed = true } catch { leftHere = LocalStore.describe(error) }
+        } else if begun.recording.state == .finalized {
+            // Milton accepted it and some of this Mac's copy is still being removed: removed now.
+            do { removed = try journal.finishAcceptedCleanup(id) } catch { leftHere = LocalStore.describe(error) }
         }
-        return DeletionStart(recording: begun.recording, removed: begun.marked && leftHere == nil, leftHere: leftHere)
+        return DeletionStart(recording: begun.recording, removed: removed, leftHere: leftHere)
     }
 
     /// Tries again to delete the files of every recording whose discard could not finish
-    /// (`discarding`). Returns those that still could not be removed, with why; throws if the
-    /// journal cannot list them.
+    /// (`discarding`), and of every one Milton accepted whose audio could not all be removed
+    /// (`finalized` with audio left). Returns those that still could not be removed, with why;
+    /// throws if the journal cannot list them.
     public func finishPendingDiscards() async throws -> [String: String] {
         var failed: [String: String] = [:]
-        for r in try journal.recordings(in: [.discarding]) {
+        for r in try journal.recordings(in: [.discarding]) + journal.recordingsAwaitingAudioRemoval() {
             do { try await discard(r.id, reason: nil) } catch { failed[r.id] = error.localizedDescription }
         }
         return failed
@@ -248,6 +262,10 @@ public actor UploadManager {
                     ask = .upload // once: then finalize confirms what Milton holds
                     if let held = try await retryOnServer(rec, accountKey: owner) { return held }
                 case .finalized:
+                    // Accepted before; any of its audio still here goes now.
+                    do { try journal.finishAcceptedCleanup(id) } catch {
+                        return .finalizedKeepingLocal(status: rec.serverStatus ?? "", why: error.localizedDescription)
+                    }
                     return .finalizedAndDeleted(status: rec.serverStatus ?? "")
                 case .recording, .discarded, .discarding, .damaged, .needsAttention, .deletedOnServer:
                     return .preserved(rec.state.rawValue)
@@ -263,9 +281,20 @@ public actor UploadManager {
                 return .preserved(e.description)
             } catch is SessionGone {
                 // The upload session expired or the server reaped an upload never finalized:
-                // start over under a new recording id from the FLAC on disk, keeping the audio.
-                // At most once per pass, backing off if it fails again so a broken server never loops.
-                guard (try? journal.reassignForReupload(id, resetBackoff: false)) != nil else { return .preserved("reassign failed") }
+                // start over under a new recording id from the FLAC on disk, keeping the audio,
+                // only while it is still uploading under the id this step used. One whose
+                // finalize was asked before is held for the person instead (Milton may have had
+                // it and the person deleted it there); one a sync, Discard or Delete moved
+                // meanwhile stays as they left it. At most once per pass, backing off if it
+                // fails again so a broken server never loops.
+                do {
+                    try journal.reassignForReupload(id, expecting: rec.serverID, reason: .sessionGone, resetBackoff: false)
+                } catch VoiceError.stateChanged {
+                    if (try? journal.holdUploadGone(id, expecting: rec.serverID, reason: Self.uploadGoneReason)) != nil {
+                        return .preserved(RecordingState.deletedOnServer.rawValue)
+                    }
+                    return .preserved("changed meanwhile")
+                } catch { return .preserved("reassign failed") }
                 if reassigned {
                     try? journal.backOff(id, error: "upload session expired", now: now())
                     return .preserved("reupload")
@@ -294,8 +323,11 @@ public actor UploadManager {
                 try? journal.holdForAttention(id, error: why)
                 return .preserved(why)
             } catch let e as VoiceAPIError where e.status == 409 && e.code == "recording_exists" {
-                // The id is taken with other tracks (a re-encode changed them): a new id.
-                guard (try? journal.reassignForReupload(id, resetBackoff: false)) != nil else { return .preserved("reassign failed") }
+                // The id is taken with other tracks (a re-encode changed them): a new id, only
+                // while it is still waiting to register under the one refused.
+                do {
+                    try journal.reassignForReupload(id, expecting: rec.serverID, reason: .idTaken, resetBackoff: false)
+                } catch VoiceError.stateChanged { return .preserved("changed meanwhile") } catch { return .preserved("reassign failed") }
                 if reassigned {
                     try? journal.backOff(id, error: "recording_exists", now: now())
                     return .preserved("reupload")
@@ -519,10 +551,10 @@ public actor UploadManager {
         do {
             response = try await api.finalize(rec.serverID, account: accountKey)
         } catch VoiceError.accountChanged {
-            if !askedBefore { _ = try? journal.run("UPDATE recordings SET finalize_attempted=0 WHERE id=?", [.text(rec.id)]) }
+            if !askedBefore { try? journal.clearFinalizeAttempted(rec.id, serverID: rec.serverID) }
             throw VoiceError.accountChanged
         } catch let e as VoiceError {
-            if e.isSignIn, !askedBefore { _ = try? journal.run("UPDATE recordings SET finalize_attempted=0 WHERE id=?", [.text(rec.id)]) }
+            if e.isSignIn, !askedBefore { try? journal.clearFinalizeAttempted(rec.id, serverID: rec.serverID) }
             throw e
         } catch let e as VoiceAPIError {
             switch (e.status, e.code) {
@@ -541,7 +573,10 @@ public actor UploadManager {
                                      error: none ? Self.noLocalAudioReason : "deleted on the server")
                 return .preserved(RecordingState.deletedOnServer.rawValue)
             case (404, _):
-                // A stale upload the server reaped before finalize ever reached it.
+                // A stale upload the server reaped before finalize ever reached it: this first
+                // finalize was answered, so Milton never took one, and the upload may start
+                // over (`SessionGone`).
+                try? journal.clearFinalizeAttempted(rec.id, serverID: rec.serverID)
                 throw SessionGone()
             default:
                 throw e
@@ -552,25 +587,17 @@ public actor UploadManager {
             return .preserved("finalize answered for another recording")
         }
         if response.audioAccepted {
-            // Nothing else runs on this actor until the state is set, and Discard waits for
-            // this drive; a sync tombstone that moved it meanwhile leaves its audio alone.
-            // Accepted for `rec.serverID`: proof for this recording only while it still has that id.
-            guard let current = try journal.recording(rec.id), [.uploaded, .quotaPaused].contains(current.state),
-                  current.serverID == rec.serverID else {
-                throw VoiceError.stateChanged(rec.id)
-            }
-            // Milton first, then this Mac: the audio is deleted here only once Milton has
-            // accepted it. If its files cannot all go, it stays `uploaded` and says so; the
-            // next pass asks finalize again (Milton answers the same) and deletes the rest.
+            // Accepted for `rec.serverID`: proof for this recording only while it still has that
+            // id. The claim is journaled first, in one guarded step (`markAccepted`): a sync
+            // tombstone (on another actor) or Discard that moved it before then keeps its
+            // audio, and once it is `finalized` neither can move it. Only then are its files
+            // deleted. If they cannot all go, it stays `finalized` with its audio rows and says
+            // so, and every pass removes the rest (`finishPendingDiscards`).
+            try journal.markAccepted(rec.id, serverID: rec.serverID, status: response.status)
             do { try journal.deleteLocalAudio(rec.id) } catch {
-                let why = "On Milton, but this Mac's copy of its audio could not be removed yet: \(error.localizedDescription)"
-                // Paused no longer: Milton accepted it, so the upload pass finishes it.
-                _ = try? journal.setState(rec.id, .uploaded, from: [.quotaPaused])
-                try? journal.backOff(rec.id, error: why, now: now())
-                return .preserved(why)
+                try? journal.setError(rec.id, "\(RecoveryJournal.acceptedAudioLeft): \(error.localizedDescription)", whileIn: [.finalized])
+                return .finalizedKeepingLocal(status: response.status, why: error.localizedDescription)
             }
-            try journal.setState(rec.id, .finalized, from: [.uploaded, .quotaPaused], serverStatus: response.status)
-            try journal.clearBackoff(rec.id)
             return .finalizedAndDeleted(status: response.status)
         }
         if response.status == "quota_paused" {
@@ -594,32 +621,51 @@ public actor UploadManager {
     /// but this Mac's copy is intact: Upload again sends it as a new recording.
     public static let audioGoneReason = "Milton no longer has its audio"
 
+    /// Why a recording whose finalize was asked waits as deleted on the server when its upload
+    /// session is gone: Milton may have had it and the person deleted it there, so it is never
+    /// uploaded again on its own. Upload again sends this Mac's copy as a new recording.
+    public static let uploadGoneReason = "Milton no longer has its upload"
+
+    /// Why a recording Milton failed is held when Milton has retried it as many times as it
+    /// allows (a fixed count per recording, so waiting never helps) and this Mac's copy is
+    /// intact: Upload again sends it as a new recording.
+    public static let retryLimitReason = "Milton has retried it as many times as it allows"
+
+    /// What this Mac's audio is said to be when it no longer matches what was recorded.
+    static let localCopyChanged = "this Mac's copy of its audio has changed since it was recorded"
+
     /// The person's Retry on a recording finalize answered `failed`. Milton transcribing it
     /// again (or no longer holding it as failed) returns nil, and the drive asks finalize,
     /// which deletes this Mac's copy only once it answers that Milton holds the audio.
-    /// Otherwise the outcome to show: still paused, audio gone (Upload again offered when
-    /// this Mac's audio is intact), or retried too often.
+    /// Otherwise the outcome to show: still paused, or Milton will never transcribe it (its
+    /// audio gone there, or retried as often as it allows). Then this Mac's copy is offered:
+    /// intact, as Upload again; changed, held damaged (`holdDamagedForReupload`) for Upload
+    /// anyway, Reveal Audio or Discard, since checking it again could never pass.
     private func retryOnServer(_ rec: RecoveryJournal.Recording, accountKey: String) async throws -> Outcome? {
         if !(await api.isActiveAccount(accountKey)) { throw VoiceError.accountChanged }
-        switch await api.retryRecording(rec.serverID, account: accountKey) {
-        case .transcribing, .notRetryable:
+        let outcome = await api.retryRecording(rec.serverID, account: accountKey)
+        switch outcome {
+        case .underWay, .notRetryable:
             try journal.setState(rec.id, .uploaded, from: [.needsAttention])
             return nil
         case .stillQuotaPaused:
             try journal.setState(rec.id, .quotaPaused, from: [.needsAttention], serverStatus: "quota_paused")
             return .preserved("quota_paused")
-        case .audioGone:
+        case .audioGone, .retryLimit:
             let journal = journal, id = rec.id
+            let gone = outcome == .audioGone
             // A Discard cancelling this check, or a journal that cannot be read, throws: the
             // drive stops as it is rather than call this Mac's audio changed.
             guard try await FileWork.run({ cancel in try Self.localAudioIntact(journal, id, cancel: cancel) }) else {
-                try journal.setError(rec.id, "\(Self.audioGoneReason), and the audio on this Mac changed", whileIn: [.needsAttention])
+                let why = (gone ? Self.audioGoneReason : Self.retryLimitReason) + ", and " + Self.localCopyChanged
+                try journal.holdDamagedForReupload(rec.id, expecting: rec.serverID, error: why)
+                return .preserved(gone ? "audio_gone_damaged" : "retry_limit_damaged")
+            }
+            if gone {
+                try journal.setState(rec.id, .deletedOnServer, from: [.needsAttention], error: Self.audioGoneReason)
                 return .preserved("audio_gone")
             }
-            try journal.setState(rec.id, .deletedOnServer, from: [.needsAttention], error: Self.audioGoneReason)
-            return .preserved("audio_gone")
-        case .retryLimit:
-            try journal.setError(rec.id, "retried too many times", whileIn: [.needsAttention])
+            try journal.setError(rec.id, Self.retryLimitReason, whileIn: [.needsAttention])
             return .preserved("retry_limit")
         case .failed(let why):
             return .preserved(why)

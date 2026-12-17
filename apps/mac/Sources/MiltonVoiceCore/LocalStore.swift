@@ -77,7 +77,8 @@ public actor LocalStore {
         /// Recordings of any other account (every account's, while none is shown): kept, never
         /// uploaded here.
         public var otherAccount: [RecoveryJournal.Recording] = []
-        /// Discarded or deleted, with files left that could not be removed yet.
+        /// Discarded or deleted, or accepted by Milton (`finalized`), with files left that
+        /// could not be removed yet.
         public var cleanup: [RecoveryJournal.Recording] = []
         /// Made while signed out: kept until the person adds them to an account.
         public var unowned: [RecoveryJournal.Recording] = []
@@ -124,7 +125,7 @@ public actor LocalStore {
             } else { s.waiting.append(r) }
         }
         s.askToAddUnowned = try shown != nil && !s.unowned.isEmpty && journal.meta(AccountSession.unownedAskedKey) != shown
-        s.cleanup = try journal.recordings(in: [.discarding])
+        s.cleanup = try journal.recordings(in: [.discarding]) + journal.recordingsAwaitingAudioRemoval()
         s.parkedTranscripts = try shown.map {
             try journal.parkedSyncItems(minAttempts: TranscriptSyncEngine.maxItemAttempts,
                                         in: .init(account: $0, root: journal.syncRoot() ?? "")).count

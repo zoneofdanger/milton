@@ -539,7 +539,7 @@ final class LocalStoreTests: TempDirTestCase {
         let (store, _) = try await Self.store(j, account: accountA, api: api)
         let held = try makeSealedRecording(j, seconds: 1, accountKey: accountA)
         let drawn = try XCTUnwrap(j.recording(held.id)) // the row as drawn
-        let now = try j.reassignForReupload(held.id)
+        let now = try j.reassignForReupload(held.id, expecting: drawn.serverID, reason: .staleUpload)
         XCTAssertNotEqual(now, drawn.serverID)
 
         let outcome = await store.deleteEverywhere(localID: drawn.id, account: accountA)

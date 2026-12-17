@@ -71,8 +71,9 @@ signed for distribution yet; the voice API it calls has been live since 2026-12-
   checked yet, with Reveal Audio and Discard.
 - A recording held on this Mac (paused over quota, upload stopped, transcription failed on
   Milton, damaged, or deleted on Milton or its audio gone there) shows what it waits for and
-  offers Retry (Upload anyway when damaged, Upload again when deleted on Milton or its
-  audio is gone there), Reveal Audio and Discard, which asks first and then deletes the
+  offers Retry (Upload anyway when damaged, Upload again when deleted on Milton, its
+  audio is gone there, or Milton has retried it as many times as it allows), Reveal Audio
+  and Discard, which asks first and then deletes the
   recording's whole folder (segments, FLACs and anything an interrupted step left). The
   question says what is true of the other copies (`Recording.miltonCopy`): the only copy
   when the upload never completed or Milton deleted it; otherwise (every byte uploaded,
@@ -82,8 +83,10 @@ signed for distribution yet; the voice API it calls has been live since 2026-12-
   intent first: if a file cannot be removed, or the recording's folder cannot be looked
   at (only the system's "no such file" counts as gone), the recording stays listed as not
   yet deleted from this Mac, with the reason, Delete again and Reveal Audio, nothing about it uploads,
-  and every pass tries the deletion again. Another account's recordings are listed,
-  never uploaded. One made while signed out offers Add to this account instead of Retry.
+  and every pass tries the deletion again. A recording Milton accepted whose audio could
+  not all be removed from this Mac is listed the same way, as on Milton with the reason,
+  with Remove again and Reveal Audio, until every pass's retry removes it. Another
+  account's recordings are listed, never uploaded. One made while signed out offers Add to this account instead of Retry.
 - After each sign-in, once Milton has confirmed the account, the menu asks once whether to
   add the recordings made on this Mac while signed out to that account; Not now leaves
   them unowned and on this Mac (each still offers Add to this account), and the question
@@ -126,9 +129,11 @@ signed for distribution yet; the voice API it calls has been live since 2026-12-
   is sent (another account's 404 would only say it has no such recording) and it says so. A detail Milton cannot send says so with Try again, and
   a detail already shown stays. Retry acts on the audio this Mac
   still holds when it holds it; otherwise, for a recording Milton reports as `failed` or
-  `quota_paused`, it calls `POST /v1/recordings/:id/retry` and says what came of it:
-  transcribing again, still over this period's hours, no longer retryable, audio no longer
-  on Milton, or retried too many times. The summary's inline Markdown is
+  `quota_paused`, it calls `POST /v1/recordings/:id/retry` and says what Milton answered:
+  transcribing again, or the stage it already has under way (transcribing, or its
+  transcript ready and being summarized), still over this period's hours, no longer
+  retryable, audio no longer on Milton, or retried as many times as Milton allows (a fixed
+  count, so retrying later will not work either). The summary's inline Markdown is
   rendered with every link removed, so model or transcript text never becomes a clickable
   URL. The open recording follows the journal: when a sync brings a newer version of it
   (its transcript or summary arrived, it was renamed; a rename here syncs as soon as
@@ -379,10 +384,14 @@ signed for distribution yet; the voice API it calls has been live since 2026-12-
   cannot be looked at or read is neither: the upload waits and tries again.
 - Local audio is deleted only when `POST …/finalize` answers 200 for this recording's own
   id with `transcribing`, `transcript_ready`, `summarizing`, `ready` or `summary_failed`.
-  Anything else keeps it. If, after that answer, its files cannot all be removed, it waits
-  to upload with "On Milton, but this Mac's copy of its audio could not be removed yet"
-  and the reason, and the next pass asks finalize again (Milton answers the same) and
-  removes the rest. A network error, a 5xx or a 429 waits and retries with backoff
+  Anything else keeps it. That answer is first claimed in the journal: the recording
+  becomes `finalized` in one guarded step, only while it is still `uploaded` or
+  `quota_paused` under the id accepted (`RecoveryJournal.markAccepted`). A sync tombstone
+  or Discard that moved it first wins and its audio stays; once it is `finalized`, neither
+  can move it. Only then are its files deleted. A `finalized` recording that still has
+  segment or upload rows is one whose files could not all be removed: it says "On Milton,
+  but this Mac's copy of its audio could not be removed yet" with the reason, and every
+  upload pass removes the rest, as it does for discards (`finishPendingDiscards`). A network error, a 5xx or a 429 waits and retries with backoff
   (1 minute doubling to 1 hour); a refused credential signs out (see Sign-in) and keeps
   the recording as it is; a refusal retrying cannot fix (another 4xx, such as
   `invalid_flac` or a CRC mismatch, `failed`, or a failed check) is held
@@ -390,12 +399,17 @@ signed for distribution yet; the voice API it calls has been live since 2026-12-
 - When finalize answers `200 failed` (Milton holds the audio but could not transcribe it),
   the recording is held as "Transcription failed on Milton" with its audio kept. Retry then
   calls `POST /v1/recordings/:id/retry` instead of asking finalize again, which would only
-  answer `failed`: `200 transcribing` (or `quota_paused`) goes back to finalize, which
-  deletes the local audio once it answers an accepted status. `409 audio_gone` with the
-  audio on this Mac still matching its checksums marks the recording deleted on Milton
-  ("Milton no longer has its audio"), so Retry becomes Upload again and sends this Mac's
-  copy as a new recording. `409 not_retryable` asks finalize again; `429 retry_limit` keeps
-  it held and says so.
+  answer `failed`: `200` with a stage under way (`transcribing`, `transcript_ready`,
+  `summarizing`) goes back to finalize, which deletes the local audio once it answers an
+  accepted status, and `quota_paused` waits. `409 not_retryable` asks finalize again.
+  When Milton will never transcribe its copy, this Mac's is offered by its state. With
+  the audio on this Mac still matching its checksums, `409 audio_gone` marks the recording
+  deleted on Milton ("Milton no longer has its audio") and `429 retry_limit` (a fixed
+  count per recording, so waiting never helps) keeps it held saying so; either way Retry
+  becomes Upload again, which sends this Mac's copy as a new recording. With this Mac's
+  copy changed since it was recorded, either holds it damaged under a new server id
+  ("Audio missing or changed", with why), for Upload anyway, Reveal Audio or Discard,
+  since a check of it could never pass.
 - Every change of a recording's state names the states it expects, in the journal's own
   `UPDATE … WHERE state IN (…)`, so a step that finishes after a network call never
   overwrites what a Discard, a Delete or a sync did meanwhile; that step stops instead.
@@ -419,10 +433,17 @@ signed for distribution yet; the voice API it calls has been live since 2026-12-
   recording still has the id Milton accepted.
 - An expired session (404, 410 or 499), a taken id, or a recording the server reaped before
   finalize was ever asked starts the upload again under a new recording id from the FLAC
-  on disk, backing off exponentially if it fails again. Once finalize has been asked, a
-  missing server copy (a 404 from finalize, or a deletion from sync) may have been
-  accepted and deleted elsewhere: the audio is kept as deleted on Milton for the person
-  to upload again or discard, never re-uploaded on its own. If this Mac no longer holds
+  on disk, backing off exponentially if it fails again. A first finalize answered 404 is
+  such a reaped upload: Milton never took a finalize, so its asked mark is cleared and the
+  upload starts over. Every new id names the id it replaces and why
+  (`RecoveryJournal.ReuploadReason`), and is given only while the recording still has that
+  id and is in a state that reason allows; the automatic ones (an expired session, a taken
+  id, a stale-upload tombstone) never once finalize has been asked. Once finalize has been
+  asked, a missing server copy (a 404 from finalize, an upload session gone, or a deletion
+  from sync) may have been accepted and deleted elsewhere: the audio is kept as deleted on
+  Milton ("Milton no longer has its upload" for a session gone) for the person to upload
+  again or discard, never re-uploaded on its own. Only the person's Upload again takes a
+  recording out of deleted on Milton. If this Mac no longer holds
   any of its files either (an accepted finalize's cleanup that a crash cut off before the
   recording was marked finalized, then a deletion on Milton), it is held saying so, for
   Discard, rather than claiming the audio is still here.

@@ -1039,6 +1039,55 @@ test("pre-erase stops publishing, ends uploads and empties storage; post-erase c
     } finally {
       stuck.mockRestore();
     }
+    // A call that runs out of time is not finished, with one WARNING line
+    // naming only the phase: a storage call stopped by its deadline, or a
+    // statement the database cancelled at what was left of the budget.
+    // Anything else fails, whatever time is left.
+    const printed = spyOn(console, "log").mockImplementation(() => {});
+    const logged = spyOn(console, "error").mockImplementation(() => {});
+    const slow = spyOn(f.gcs.client, "deletePrefix");
+    const cancelled = spyOn(f.local.db, "transaction");
+    try {
+      slow.mockRejectedValueOnce(new DOMException("slow", "TimeoutError"));
+      expect(await purge("post-erase")).toEqual({ finished: false });
+      cancelled.mockRejectedValueOnce(
+        Object.assign(
+          new Error("canceling statement due to statement timeout"),
+          {
+            code: "57014",
+          },
+        ),
+      );
+      expect(await purge("post-erase")).toEqual({ finished: false });
+      const lines = printed.mock.calls
+        .map(([line]) => String(line))
+        .filter((line) => line.includes("voice_purge"));
+      expect(lines.map((line) => JSON.parse(line))).toEqual(
+        Array(2).fill({
+          severity: "WARNING",
+          message: "voice_purge_out_of_time",
+          phase: "post-erase",
+        }),
+      );
+      slow.mockRejectedValueOnce(new GoogleError("storage_error", 403));
+      const refused = await f.worker(
+        new Request("http://worker.example/internal/voice/purge-user", {
+          method: "POST",
+          headers: { Authorization: `Bearer ${PURGE_SECRET}` },
+          body: JSON.stringify({
+            operation_id: operationId,
+            user_id: userId,
+            phase: "post-erase",
+          }),
+        }),
+      );
+      expect(refused.status).toBeGreaterThanOrEqual(500);
+    } finally {
+      cancelled.mockRestore();
+      slow.mockRestore();
+      logged.mockRestore();
+      printed.mockRestore();
+    }
   } finally {
     await f.local.dispose();
   }

@@ -21,6 +21,7 @@ import {
 import type { RecordingStatus, Summary } from "@milton/voice/types";
 import { bodyJson, boundRequest, loggedFront, rebuildRequest } from "../http";
 import { database, StoreError, type StoreBindings } from "../store";
+import { statementCancelled } from "../store/database";
 import { logUnexpected } from "../error-log";
 import { GoogleError, networkFailure } from "./google";
 import {
@@ -246,6 +247,27 @@ export const stageOverdueLine = (stage: "transcribe" | "summarize") =>
     message: "voice_stage_overdue",
     stage,
   });
+
+/** The line printed when a purge call ends on its time (PURGE_BUDGET_MS, a
+ * storage call's own deadline or a statement cut off at the budget's end)
+ * and answers not finished. A WARNING, so repeated cut-offs (a bucket or
+ * database too slow for the budget) show in the log without paging; the
+ * phase only, never the account or operation. */
+export const purgeOutOfTimeLine = (phase: "pre-erase" | "post-erase") =>
+  JSON.stringify({
+    severity: "WARNING",
+    message: "voice_purge_out_of_time",
+    phase,
+  });
+
+/** Whether `error` means a call ran out of time rather than failed: an
+ * aborted or timed-out fetch, or a statement the database cancelled. */
+const outOfTime = (error: unknown) =>
+  statementCancelled(error) ||
+  (typeof error === "object" &&
+    error !== null &&
+    "name" in error &&
+    (error.name === "TimeoutError" || error.name === "AbortError"));
 
 /** The line printed for a stage task whose body does not parse: a broken
  * task shape (an enqueue and the worker disagreeing), which would otherwise
@@ -567,6 +589,10 @@ export function createVoiceWorker(
     const budget = AbortSignal.timeout(PURGE_BUDGET_MS);
     const left = () => PURGE_BUDGET_MS - (Date.now() - started);
     const unfinished = () => reply({ finished: false });
+    const outOfBudget = () => {
+      console.log(purgeOutOfTimeLine(phase));
+      return unfinished();
+    };
     try {
       // Only a deletion of this account at this phase's step: anything else
       // touches nothing.
@@ -595,7 +621,7 @@ export function createVoiceWorker(
         await store.clearUploadSessions(userId, left());
         // A batch short of full was the last.
         for (;;) {
-          if (left() <= 0) return unfinished();
+          if (left() <= 0) return outOfBudget();
           const deleted = await store.deleteRecordings(
             userId,
             PURGE_ROW_BATCH,
@@ -609,10 +635,13 @@ export function createVoiceWorker(
       }
       return reply({ remaining });
     } catch (error) {
-      // Out of budget: a storage call stopped by it, or a statement cut off
-      // at what was left of it.
-      if (left() <= 0 || budget.aborted) return unfinished();
-      throw error;
+      // Out of time: a storage call stopped by the budget or its own
+      // deadline, or a statement cut off at what was left of the budget
+      // (store.ts, boundStatements). Not finished, and the caller calls
+      // again. Anything else is a fault, whatever time is left: a refusal or
+      // an outage that ends a call near its budget is still a 5xx.
+      if (!outOfTime(error)) throw error;
+      return outOfBudget();
     }
   }
 

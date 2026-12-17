@@ -520,7 +520,14 @@ spend without bound.
   - No call sleeps. Everything one call does, its storage calls and database
     statements (each statement's timeout cut to what is left), ends within
     `PURGE_BUDGET_MS`; one that runs out answers `{"finished":false}`, keeping what it
-    did, and is retried. The app waits at most `PURGE_TIMEOUT_MS` for an answer, so a
+    did, and is retried. Running out means the budget is spent between steps, a storage
+    call ended by the budget or its own deadline (`TimeoutError` or `AbortError`), or a
+    statement the database cancelled (SQLSTATE 57014, which the store marks:
+    `statementCancelled`); each prints one WARNING line, `voice_purge_out_of_time` with
+    the phase only, never the account or operation. Any other error answers 5xx even
+    with the budget nearly spent, so a refusal or an outage is never read as time. A
+    cancelled statement also prints the store's `unexpected_error` line with code
+    57014, as any database error does. The app waits at most `PURGE_TIMEOUT_MS` for an answer, so a
     person's request (milton-app's request timeout) holds both calls, and advancing an
     operation starts no purge call that could end after its caller's deadline:
     `APP_ADVANCE_MS` into a person's request, `RUN_DEADLINE_MS` into a `milton-finish`

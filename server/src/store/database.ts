@@ -4,7 +4,7 @@ import {
   type VerifiedDatabaseOptions,
 } from "@milton/runtime/database-url";
 import { StoreError } from "./errors";
-import { logUnexpected } from "../error-log";
+import { attachErrorReason, errorReason, logUnexpected } from "../error-log";
 import { Pool, type PoolClient } from "pg";
 import { PgDialect } from "drizzle-orm/pg-core";
 
@@ -265,11 +265,26 @@ export function databaseFailure(error: unknown): StoreError {
     error = "cause" in error ? error.cause : undefined;
   }
   logUnexpected("store", logged);
-  return new StoreError(
+  const failure = new StoreError(
     "store_unavailable",
     "The memo store is unavailable. Try again.",
   );
+  // A statement the server cancelled (statement_timeout, or a cancel
+  // request): still unavailable to every caller, and marked so one that set
+  // the timeout itself can tell it ran out of time (statementCancelled).
+  return typeof logged === "object" &&
+    logged !== null &&
+    "code" in logged &&
+    logged.code === "57014"
+    ? attachErrorReason(failure, STATEMENT_CANCELLED)
+    : failure;
 }
+
+const STATEMENT_CANCELLED = "statement_cancelled";
+/** Whether `error` is a statement the database cancelled (SQLSTATE 57014,
+ * query_canceled), as databaseFailure mapped it. */
+export const statementCancelled = (error: unknown) =>
+  error instanceof StoreError && errorReason(error) === STATEMENT_CANCELLED;
 
 /** `db`, whatever its adapter, with every database failure mapped through
  * databaseFailure: its own queries, its transactions' and connections' queries,

@@ -116,9 +116,10 @@ final class CrashRecoveryTests: TempDirTestCase {
         Bundle(for: Self.self).bundleURL.deletingLastPathComponent().appendingPathComponent("MiltonVoiceCrashWriter")
     }
 
-    /// A real child process writing both tracks is SIGKILLed mid-segment; recovery keeps every
-    /// whole frame (at least the journal's durable mark), seals the torn segment, and the
-    /// recording encodes to FLAC that decodes to exactly the signal written.
+    /// A real child process writing both tracks is SIGKILLed mid-segment. Recovery holds the
+    /// recording for the person; once they choose Upload anyway it keeps every whole frame (at
+    /// least the journal's durable mark), seals the torn segment, and the recording encodes to
+    /// FLAC that decodes to exactly the signal written.
     func testSIGKILLedWriterRecoversLosslesslyIntoValidFLAC() throws {
         XCTAssertTrue(FileManager.default.isExecutableFile(atPath: writer.path), writer.path)
         for run in 1...2 {
@@ -153,8 +154,12 @@ final class CrashRecoveryTests: TempDirTestCase {
             XCTAssertEqual(reports.map(\.recordingID), [id])
             XCTAssertEqual(reports[0].sealedChecksumFailures, 0)
             XCTAssertEqual(reports[0].lostBelowDurableMark, 0)
+            // Never sealed, so cut short at a moment nothing recorded: held for the person.
+            XCTAssertEqual(try j.recording(id)?.state, .damaged)
+            XCTAssertEqual(try j.recording(id)?.sealedReason, CrashRecovery.interrupted)
+            XCTAssertTrue(try j.segments(id).contains { $0.state == "open" }, "no file touched until the person chooses")
+            _ = try CrashRecovery.recover(j, id, acceptDamage: true) // Upload anyway
             XCTAssertEqual(try j.recording(id)?.state, .sealed)
-            XCTAssertEqual(try j.recording(id)?.sealedReason, "crash_recovery")
             for t in ["mic", "system"] {
                 var all: [Int16] = []
                 for s in try j.segments(id) where s.track == t {

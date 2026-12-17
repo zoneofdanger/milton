@@ -541,7 +541,7 @@ public final class CaptureEngine: @unchecked Sendable {
     /// Hands a copied buffer to `work` unless that track already has `maxPendingSeconds`
     /// waiting there; then capture fails visibly instead of queueing without limit.
     private func enqueue(track: String, _ buf: AVAudioPCMBuffer, hostTime: UInt64) {
-        guard failure.withLock({ $0 }) == nil else { return }
+        guard failure.withLock({ $0 }) == nil, !session.isInterrupted else { return }
         let seconds = buf.format.sampleRate > 0 ? Double(buf.frameLength) / buf.format.sampleRate : 0
         let admitted = pending.withLock { p -> Bool in
             let waiting = p[track, default: 0]
@@ -559,7 +559,7 @@ public final class CaptureEngine: @unchecked Sendable {
     }
 
     private func ingest(track: String, _ buf: AVAudioPCMBuffer, hostTime: UInt64) {
-        guard !session.sealed, !writeFailed else { return }
+        guard !session.sealed, !session.isInterrupted, !writeFailed else { return }
         if track == Self.probeTrack || track == "system" { feedPermission(probe: track == Self.probeTrack, buf) }
         guard track != Self.probeTrack else { return }
         do {
@@ -644,7 +644,7 @@ public final class CaptureEngine: @unchecked Sendable {
     /// Once a second: the durability point, and the 4-hour cap by the clock and by samples,
     /// which hold even when a stalled track keeps the detector from advancing.
     private func tick() {
-        guard !writeFailed, failure.withLock({ $0 }) == nil else { return }
+        guard !writeFailed, failure.withLock({ $0 }) == nil, !session.isInterrupted else { return }
         do { try session.checkpoint() } catch {
             writeFailed = true
             return failCapture("checkpoint: \(error)")
@@ -716,33 +716,53 @@ public final class CaptureEngine: @unchecked Sendable {
         return try work.sync { try endLocked(reason: reason, trimAt: trimAt) }
     }
 
-    /// The `willSleep` path, local only (no network call): stop the inputs, let the capture
-    /// queue write what it already holds, then flush the converters' tails and seal with
-    /// F_FULLFSYNC on that queue. Sealed as whole only when all of that finished; if the
-    /// inputs would not stop or the queue is still busy after its budget, the recording is
-    /// ended as far as the disk allows and marked damaged (`sleep_interrupted`), so it is never
-    /// presented as whole.
+    /// The `willSleep` path, local only (no network call): stop the inputs, then, on the
+    /// capture queue behind what it already holds, flush the converters' tails and seal with
+    /// F_FULLFSYNC. Sealed as whole only when all of that finished within its budget.
+    /// Otherwise the recording is interrupted (`RecordingSession.interrupt`, which takes no
+    /// lock a stalled write may hold and does no disk work) and this returns at once: the
+    /// write in progress finishes, nothing more is written, and the end already queued seals
+    /// what is on disk and marks the recording damaged (`sleep_interrupted`). If even that
+    /// never runs (the process dies first), the recording is still `recording` at the next
+    /// launch, and crash recovery holds it damaged too, never as whole.
     ///
     /// The budgets: this runs inside `NSWorkspace.willSleepNotification` on the main thread.
     /// macOS documents no deadline for that notification; the one it documents for sleep is
     /// IOKit's: a client that does not acknowledge `kIOMessageSystemWillSleep` delays sleep by
     /// at most 30 s, and then the Mac sleeps anyway (Apple QA1340). So 0.2 s to stop the
     /// inputs (removing a tap and stopping a device return within milliseconds) and 2 s to
-    /// drain stay far inside that. The queue normally drains in milliseconds; 2 s covers a
-    /// checkpoint's F_FULLFSYNC on a slow or busy disk, and a queue busy longer than that is
-    /// stuck, not draining.
-    public func sealForSleep(stopBudget: Double = 0.2, drainBudget: Double = 2) throws -> RecordingSession.SealReport {
+    /// drain and seal stay far inside that. The queue normally finishes in milliseconds; 2 s
+    /// covers a checkpoint's and the seal's F_FULLFSYNCs on a slow or busy disk, and a queue
+    /// busy longer than that is stuck, not draining. Every wait here is bounded: this method
+    /// returns within about `stopBudget + budget` whatever the disk does.
+    public func sealForSleep(stopBudget: Double = 0.2, budget: Double = 2) throws -> RecordingSession.SealReport {
+        let t0 = monotonicSeconds()
         let inputsStopped = DispatchSemaphore(value: 0)
         lifecycle.async { [self] in teardownLocked(); inputsStopped.signal() }
         guard inputsStopped.wait(timeout: .now() + stopBudget) == .success else {
-            return try session.fail(reason: Self.sleepInterrupted, error: "the Mac went to sleep before capture had stopped")
+            return interruptForSleep("the Mac went to sleep before capture had stopped", since: t0)
         }
-        let drained = DispatchSemaphore(value: 0)
-        work.async { drained.signal() }
-        guard drained.wait(timeout: .now() + drainBudget) == .success else {
-            return try session.fail(reason: Self.sleepInterrupted, error: "the Mac went to sleep before the last audio was written")
+        final class Outcome: @unchecked Sendable { var result: Result<RecordingSession.SealReport, Error>? }
+        let outcome = Outcome()
+        let ended = DispatchSemaphore(value: 0)
+        work.async { [self] in
+            outcome.result = Result { try endLocked(reason: "will_sleep", trimAt: nil) }
+            ended.signal()
         }
-        return try work.sync { try endLocked(reason: "will_sleep", trimAt: nil) }
+        // The semaphore orders the write of `outcome` before this read.
+        guard ended.wait(timeout: .now() + budget) == .success, let result = outcome.result else {
+            return interruptForSleep("the Mac went to sleep before the last audio was written", since: t0)
+        }
+        return try result.get()
+    }
+
+    /// Cuts the recording short without waiting on the capture queue or the session's lock,
+    /// and queues its end there (a second end behind one already queued changes nothing).
+    private func interruptForSleep(_ why: String, since t0: Double) -> RecordingSession.SealReport {
+        session.interrupt(reason: Self.sleepInterrupted, error: why)
+        work.async { [self] in _ = try? endLocked(reason: "will_sleep", trimAt: nil) }
+        return RecordingSession.SealReport(seconds: monotonicSeconds() - t0, segmentsSealed: 0, fullFsyncs: 0,
+                                           framesPerTrack: [:], interrupted: why)
     }
 
     /// The sealed reason of a recording the Mac's sleep cut short.

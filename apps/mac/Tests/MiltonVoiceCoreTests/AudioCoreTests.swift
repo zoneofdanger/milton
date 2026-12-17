@@ -240,7 +240,7 @@ final class AudioCoreTests: TempDirTestCase {
             engine.deliverForTesting(track: "mic", buf, hostTime: HostClock.now)
             engine.deliverForTesting(track: "system", buf, hostTime: HostClock.now)
         }
-        let report = try engine.sealForSleep(drainBudget: 1)
+        let report = try engine.sealForSleep(budget: 1)
         XCTAssertLessThan(report.seconds, 0.05)
         XCTAssertGreaterThanOrEqual(report.fullFsyncs, 2)
         for t in ["mic", "system"] { XCTAssertEqual(Double(report.framesPerTrack[t] ?? 0), 16_000, accuracy: 2, "\(t) whole, tail included") }
@@ -275,27 +275,34 @@ final class AudioCoreTests: TempDirTestCase {
         _ = try engine.stop(reason: "user_stop")
     }
 
-    /// A sleep seal whose capture queue cannot drain in time (a stalled disk write holds it)
-    /// does not seal the recording as whole: what is on disk is kept and it is marked damaged,
-    /// with the reason, for the person to upload anyway or discard.
-    func testSleepSealThatCannotDrainMarksTheRecordingDamaged() throws {
+    /// A sleep seal whose writer is stalled inside a locked write (a disk that stops
+    /// answering mid-write, held here for 2 s by slow granular writes) returns within its
+    /// budget, without waiting on that write or the session's lock, and never seals the
+    /// recording as whole: once the write finishes, what is on disk is sealed and the
+    /// recording is marked damaged with the reason, for Upload anyway or Discard.
+    func testSleepSealNeverWaitsOnAStalledWrite() throws {
         let j = try RecoveryJournal(directory: tmp.appendingPathComponent("j"))
         let s = try RecordingSession(journal: j, captureMode: .micOnly)
+        s.writeGranularity = 3_200 // 100 ms of audio per write(), each followed by a 200 ms pause
+        s.interWriteDelayMicros = 200_000
         let engine = CaptureEngine(session: s) { _ in }
-        let fmt = AVAudioFormat(standardFormatWithSampleRate: 48_000, channels: 1)!
+        let fmt = AVAudioFormat(standardFormatWithSampleRate: 16_000, channels: 1)!
         try engine.prepareForTesting(micFormat: fmt, systemFormat: nil)
-        let release = DispatchSemaphore(value: 0)
-        engine.occupyCaptureQueueForTesting(until: release)
-        let buf = AVAudioPCMBuffer(pcmFormat: fmt, frameCapacity: 4_800)!
-        buf.frameLength = 4_800
-        engine.deliverForTesting(track: "mic", buf, hostTime: HostClock.now) // queued behind the stall
-        _ = try engine.sealForSleep(drainBudget: 0.05)
-        release.signal()
+        let buf = AVAudioPCMBuffer(pcmFormat: fmt, frameCapacity: 16_000)!
+        buf.frameLength = 16_000
+        for i in 0..<16_000 { buf.floatChannelData![0][i] = 0.3 * sin(Float(i) * 0.17) }
+        engine.deliverForTesting(track: "mic", buf, hostTime: HostClock.now) // 1 s: a 2 s locked write
+        let t0 = Date()
+        let report = try engine.sealForSleep(budget: 0.1)
+        XCTAssertLessThan(Date().timeIntervalSince(t0), 0.6, "returned within its budget, not after the write")
+        XCTAssertEqual(report.interrupted, "the Mac went to sleep before the last audio was written")
+        engine.drainForTesting() // the stalled write, then the queued end
         let r = try XCTUnwrap(j.recording(s.id))
         XCTAssertEqual(r.state, .damaged)
         XCTAssertEqual(r.sealedReason, CaptureEngine.sleepInterrupted)
         XCTAssertEqual(r.lastError, "the Mac went to sleep before the last audio was written")
         XCTAssertTrue(s.sealed)
+        XCTAssertEqual(try j.segments(s.id).map(\.state), ["sealed"], "what reached the disk is sealed")
     }
 
     /// A write that fails mid-recording (the recording's folder stops taking new files, as on

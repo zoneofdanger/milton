@@ -1,6 +1,7 @@
 import AppKit
 import CryptoKit
 import Foundation
+import os
 
 /// Writes a recording's tracks into rolling CAF segments and keeps the journal in step.
 ///
@@ -21,9 +22,23 @@ public final class RecordingSession: @unchecked Sendable {
     private var rowIDs: [String: Int64] = [:]
     private var seqs: [String: Int64] = [:]
     private var totals: [String: Int64] = [:]
+    /// Held across each append, checkpoint and seal, disk writes and syncs included.
     private let lock = NSLock()
-    private var _sealed = false
-    public var sealed: Bool { lock.lock(); defer { lock.unlock() }; return _sealed }
+    /// Readable without `lock`, so a caller on a deadline never waits on a stalled write.
+    private let closed = OSAllocatedUnfairLock(initialState: false)
+    private var _sealed: Bool {
+        get { closed.withLock { $0 } }
+        set { closed.withLock { $0 = newValue } }
+    }
+    public var sealed: Bool { _sealed }
+    /// Why the recording was cut short, set without `lock` (`interrupt`): a write or
+    /// checkpoint that holds the lock finishes, and from then on nothing more is written and
+    /// the seal marks the recording damaged.
+    public struct Interruption: Sendable, Equatable {
+        public var reason: String
+        public var error: String
+    }
+    private let interruption = OSAllocatedUnfairLock<Interruption?>(initialState: nil)
     public var tracks: [String] { captureMode.tracks }
 
     public init(journal: RecoveryJournal, id: String = UUID().uuidString.lowercased(), captureMode: CaptureMode = .dualTrack,
@@ -71,7 +86,7 @@ public final class RecordingSession: @unchecked Sendable {
         lock.lock(); defer { lock.unlock() }
         guard !_sealed, totals[track] != nil else { return }
         var rest = samples[...]
-        while !rest.isEmpty {
+        while !rest.isEmpty, !isInterrupted {
             let w = try writers[track] ?? openNext(track)
             let take = min(Int(segmentFrames - w.framesWritten), rest.count)
             try w.append(rest.prefix(take))
@@ -84,6 +99,7 @@ public final class RecordingSession: @unchecked Sendable {
     /// Periodic durability point (the app calls it about once a second).
     public func checkpoint() throws {
         lock.lock(); defer { lock.unlock() }
+        guard !isInterrupted else { return }
         for (t, w) in writers where !w.sealed {
             try w.flushDurably()
             try journal.run("UPDATE segments SET frames_durable=? WHERE id=?", [.int(w.framesWritten), .int(rowIDs[t]!)])
@@ -109,7 +125,21 @@ public final class RecordingSession: @unchecked Sendable {
         public var segmentsSealed: Int
         public var fullFsyncs: Int
         public var framesPerTrack: [String: Int64]
+        /// Set when the seal could not finish in time and the recording was interrupted
+        /// instead (`CaptureEngine.sealForSleep`): it ends damaged once its writer is free.
+        public var interrupted: String? = nil
     }
+
+    /// Cuts the recording short without waiting for `lock`, which a stalled write or
+    /// checkpoint may hold: a write in progress finishes, nothing more is written or
+    /// checkpointed, and the seal that follows marks the recording damaged with this reason.
+    /// Takes no lock but its own and does no disk work, so it is safe on a deadline. The first
+    /// reason given is kept.
+    public func interrupt(reason: String, error: String) {
+        interruption.withLock { if $0 == nil { $0 = Interruption(reason: reason, error: error) } }
+    }
+
+    public var isInterrupted: Bool { interruption.withLock { $0 != nil } }
 
     /// Ends a recording whose capture failed: each open segment sealed as far as the disk
     /// allows, nothing more accepted, and the recording marked `damaged` (unless it has
@@ -123,23 +153,34 @@ public final class RecordingSession: @unchecked Sendable {
             if let w = writers[t], (try? sealCurrent(t)) != nil { n += 1; fs += w.fullFsyncCount }
         }
         _sealed = true
+        try markDamagedLocked(reason: reason, error: error)
+        return SealReport(seconds: monotonicSeconds() - t0, segmentsSealed: n, fullFsyncs: fs, framesPerTrack: totals)
+    }
+
+    private func markDamagedLocked(reason: String, error: String) throws {
         try journal.run("""
           UPDATE recordings SET state='damaged', sealed_reason=?, last_error=?, updated_at=?
           WHERE id=? AND state IN ('recording','sealed')
           """, [.text(reason), .text(error), .real(Date().timeIntervalSince1970), .text(id)])
-        return SealReport(seconds: monotonicSeconds() - t0, segmentsSealed: n, fullFsyncs: fs, framesPerTrack: totals)
     }
 
     /// Local-only seal: F_FULLFSYNC, patch the CAF headers, commit the journal. Makes no
-    /// network call, so it is safe inside `willSleep`. Idempotent.
+    /// network call. A recording interrupted meanwhile (`interrupt`) is ended damaged instead,
+    /// never sealed as whole. Idempotent.
     @discardableResult
     public func sealAll(reason: String, trimAt: Double? = nil) throws -> SealReport {
+        if let i = interruption.withLock({ $0 }) { return try fail(reason: i.reason, error: i.error) }
         let t0 = monotonicSeconds()
         lock.lock(); defer { lock.unlock() }
         if _sealed { return SealReport(seconds: 0, segmentsSealed: 0, fullFsyncs: 0, framesPerTrack: totals) }
         var n = 0, fs = 0
         for t in captureMode.tracks {
             if let w = writers[t] { try sealCurrent(t); n += 1; fs += w.fullFsyncCount }
+        }
+        if let i = interruption.withLock({ $0 }) { // interrupted while those seals ran
+            _sealed = true
+            try markDamagedLocked(reason: i.reason, error: i.error)
+            return SealReport(seconds: monotonicSeconds() - t0, segmentsSealed: n, fullFsyncs: fs, framesPerTrack: totals)
         }
         try journal.transaction {
             if let trimAt { try journal.setTrim(id, at: trimAt) }
@@ -150,9 +191,14 @@ public final class RecordingSession: @unchecked Sendable {
     }
 }
 
-/// Finds recordings left `recording` (crash, SIGKILL, power loss) and makes them whole, or,
-/// when something is missing, marks them `damaged` and leaves every file exactly as found.
+/// Finds recordings left `recording` (a crash, SIGKILL, a power cut, or a sleep seal that
+/// could not finish) and holds each one `damaged` with every file exactly as found: it was
+/// never sealed, so it was cut short at a moment nothing recorded, and is never presented as
+/// whole. The person's Upload anyway (`acceptDamage`) recovers and seals what is there.
 public enum CrashRecovery {
+    /// The sealed reason of a recording that was never sealed but lost nothing on disk.
+    public static let interrupted = "interrupted"
+
     public struct Report: Sendable {
         public var recordingID: String
         public var segmentsChecked = 0
@@ -172,9 +218,11 @@ public enum CrashRecovery {
         try journal.recordings(in: [.recording]).map { try recover(journal, $0.id) }
     }
 
-    /// Checks every segment first without changing a file. A whole recording is then sealed
-    /// (torn trailing frames dropped, headers patched). A damaged one is left untouched as
-    /// `damaged`, unless `acceptDamage` (the person chose to upload what is there).
+    /// Checks every segment first without changing a file, then holds the recording as
+    /// `damaged` (`interrupted`, or `crash_recovery` with what is missing or changed), its
+    /// files untouched. With `acceptDamage` (the person chose to upload what is there) the
+    /// open segments are recovered (torn trailing frames dropped, headers patched) and it is
+    /// sealed.
     public static func recover(_ journal: RecoveryJournal, _ id: String, acceptDamage: Bool = false) throws -> Report {
         var r = Report(recordingID: id)
         let segs = try journal.segments(id)
@@ -206,8 +254,13 @@ public enum CrashRecovery {
             default: continue
             }
         }
-        if r.damaged && !acceptDamage {
-            try journal.setState(id, .damaged, from: [.recording], reason: "crash_recovery", error: problems.joined(separator: "; "))
+        if !acceptDamage {
+            if r.damaged {
+                try journal.setState(id, .damaged, from: [.recording], reason: "crash_recovery", error: problems.joined(separator: "; "))
+            } else {
+                try journal.setState(id, .damaged, from: [.recording], reason: interrupted,
+                                     error: "Milton Voice or the Mac stopped during the recording")
+            }
             return r
         }
         for s in segs {

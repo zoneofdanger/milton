@@ -147,19 +147,25 @@ signed for distribution yet; the voice API it calls has been live since 2026-12-
   says so and leaves it (and every recording folder) exactly as it is, recording nothing
   until the person moves the folder aside.
 - On sleep (`NSWorkspace.willSleepNotification`) the inputs stop first (within 0.2 s),
-  the capture queue gets up to 2 s to write what it holds, the converters' tails are
-  written and the open segments sealed locally, with no network call. Only then is the
-  recording sealed as whole; if the inputs would not stop or the queue is still busy, what
-  is on disk is sealed and the recording is marked damaged ("Cut short when the Mac
-  slept"), for Upload anyway or Discard. macOS documents no deadline for that
-  notification; the 30 s it allows an IOKit client to acknowledge sleep (QA1340) is the
-  bound these budgets stay well inside. At launch and on wake, crash
-  recovery seals whatever a crash left open (dropping a torn trailing frame), then each
-  recording is trimmed and encoded, its encode proved lossless, and its upload resumed.
-- Crash recovery first checks every segment without changing a file. A missing segment,
-  a sealed segment whose SHA-256 changed, or an open one holding fewer frames than the
-  journal had made durable marks the recording `damaged`: its files stay exactly as found
-  and nothing uploads or deletes it until the person chooses Upload anyway or Discard.
+  then the capture queue gets 2 s to write what it holds, write the converters' tails and
+  seal the open segments locally, with no network call. Only then is the recording sealed
+  as whole. If the inputs would not stop or that has not finished in time, the handler
+  does not wait: it marks the recording interrupted without taking the lock a stalled
+  write holds and returns. The write in progress finishes, nothing more is written, and
+  the end queued behind it seals what is on disk and marks the recording damaged ("Cut
+  short when the Mac slept"), for Upload anyway or Discard. macOS documents no deadline
+  for that notification; the 30 s it allows an IOKit client to acknowledge sleep (QA1340)
+  is the bound these budgets stay well inside.
+- At launch, on wake and before each recording starts, crash recovery looks for
+  recordings still `recording`: never sealed, because the app crashed or was killed, the
+  Mac lost power, or a sleep seal never finished. Each is held as damaged with its files
+  exactly as found, never treated as whole, since it was cut short at a moment nothing
+  recorded: "Cut short" when every segment checks out, or "Damaged by a crash" with what
+  is wrong when a segment is missing, a sealed segment's SHA-256 changed, or an open one
+  holds fewer frames than the journal had made durable. Nothing uploads or deletes it
+  until the person chooses. Upload anyway recovers the open segments (dropping a torn
+  trailing frame), seals the recording, and it is trimmed and encoded, its encode proved
+  lossless, and uploaded.
 - Packaging checks again: every sealed or recovered segment must be on disk with its
   journaled SHA-256 before a track is encoded, or the recording is marked `damaged` and no
   shorter FLAC is made. Upload anyway encodes what is there, with a missing segment as

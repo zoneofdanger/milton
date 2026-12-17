@@ -216,6 +216,7 @@ async function voiceFixture({
     tasks,
     provider,
     summarizer,
+    api,
     worker,
     account,
     call,
@@ -732,6 +733,33 @@ test("only a Milton Voice token gets in: no connection key, no AI's token, and t
       expect(
         (await f.call(credential, "DELETE", `/v1/recordings/${id}`)).status,
       ).toBe(401);
+    }
+    // In the Mac app's words, not an AI's; with no credential sent, a bare
+    // challenge (RFC 6750 section 3.1).
+    for (const [authorization, challenge] of [
+      [
+        "Bearer not-a-token",
+        `Bearer error="invalid_token", scope="milton:voice"`,
+      ],
+      [undefined, `Bearer scope="milton:voice"`],
+    ] as const) {
+      const response = await f.api(
+        new Request("https://voice.example/v1/sync", {
+          headers: authorization ? { Authorization: authorization } : {},
+        }),
+      );
+      expect({
+        status: response.status,
+        challenge: response.headers.get("WWW-Authenticate"),
+        body: await response.json(),
+      }).toEqual({
+        status: 401,
+        challenge,
+        body: {
+          error: "invalid_token",
+          message: "Sign in to Milton Voice again.",
+        },
+      });
     }
     expect(
       await f.call(

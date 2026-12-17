@@ -190,19 +190,25 @@ export function createVoiceApi(config: VoiceApiConfig, deps: VoiceApiDeps) {
   const storeFor = (access: Access) =>
     voiceStore(database(config), access.userId);
 
-  app.onError((error) => {
+  app.onError((error, c) => {
     if (error instanceof AuthError || error instanceof StoreError) {
       const headers: Record<string, string> = {};
+      // The shared refusals' wording is for an AI; here the Mac app signs
+      // in again. A request with no credential gets a bare challenge, with
+      // no error (RFC 6750 section 3.1), as MCP's does.
+      const signIn = error instanceof AuthError && error.status === 401;
       if (error.status === 401)
         headers["WWW-Authenticate"] =
-          `Bearer error="invalid_token", scope="milton:voice"`;
+          c.req.header("Authorization") === undefined
+            ? `Bearer scope="milton:voice"`
+            : `Bearer error="invalid_token", scope="milton:voice"`;
       if (error.code === "insufficient_scope")
         headers["WWW-Authenticate"] =
           `Bearer error="insufficient_scope", scope="milton:voice"`;
       return reply(
         {
           error: error.code,
-          message: error.message,
+          message: signIn ? "Sign in to Milton Voice again." : error.message,
           ...(error instanceof StoreError ? error.details : {}),
         },
         error.status,

@@ -19,6 +19,7 @@ import {
 import {
   backfillAccounts,
   billingAccount,
+  DELETION_PAST_PENDING,
   cancelReturningIdentities,
   clearStripeCustomer,
   lockStripeAccount,
@@ -157,8 +158,8 @@ export async function resolveIdentityAccount(
         // began and never goes back, so this statement sees it. Nothing has
         // been written, so the transaction ends with nothing to keep.
         const deleted = await tx.query(sql`
-          SELECT 1 FROM milton_app.lifecycle WHERE kind='delete'
-          AND issuer=${provider} AND subject=${subject} AND progress<>'pending'`);
+          SELECT 1 FROM milton_app.lifecycle l WHERE l.issuer=${provider}
+          AND l.subject=${subject} AND ${DELETION_PAST_PENDING}`);
         if (deleted.length) return undefined;
         // Every sign-in creates or finds its account. The identity's primary key
         // admits one account: a sign-in that loses the race for it drops the

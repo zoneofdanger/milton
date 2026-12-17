@@ -32,6 +32,7 @@ import {
 } from "../store/database";
 import { StoreError } from "../store/errors";
 import { accountUnavailable } from "../store/accounts";
+import { deletionBegun } from "../store/billing";
 import { speakerName } from "./names";
 import { API_REQUEST_TIMEOUT_MS } from "./config";
 
@@ -315,7 +316,7 @@ type Locked = { testAccount: boolean; account: AccountRow };
  * Voice stops there, not at the pre-erase's deleting mark, which
  * milton-finish makes 10 to 25 minutes later. The voice login reads
  * lifecycle's kind, user_id and progress (owner file 019). */
-const DELETION_CONFIRMED = sql`EXISTS(SELECT 1 FROM milton_app.lifecycle dl WHERE dl.user_id=u.id AND dl.kind='delete' AND dl.progress<>'pending')`;
+const DELETION_CONFIRMED = deletionBegun(sql`u.id`);
 /** Whether the account `u`, with its voice_accounts row `a` if any, may use
  * voice: active, not marked deleting and no deletion confirmed. Every voice
  * gate tests it, lockVoiceAccount included. */

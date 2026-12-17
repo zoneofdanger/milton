@@ -2,8 +2,8 @@
 // holds what the worker's correctness relies on (one request per instance, its
 // request timeout, the queue's dispatch cap, retries and state, the reap job's
 // schedule, state, method and target, and the bucket's one-day deletes of
-// staging/ and stt-raw/, soft delete off, public access prevented and
-// uniform access), and server/test/voice-runtime.test.ts checks every
+// staging/ and stt-raw/, soft delete and versioning off, public access
+// prevented and uniform access), and server/test/voice-runtime.test.ts checks every
 // relation the code assumes against it. This compares the file with
 // production, read only: each service, its invokers, the queue, the reap job
 // and the bucket through `gcloud ... describe --format=json`, and prints one
@@ -75,6 +75,9 @@ export type VoiceRuntime = {
      * (Cloud Storage keeps 7 days by default) that a deletion's sweep never
      * sees. */
     softDeleteRetentionSeconds: number;
+    /** false: a deleted object is gone, not kept as a noncurrent version
+     * that a deletion's sweep never lists. */
+    versioningEnabled: boolean;
     /** enforced: no object can be made public, whatever an ACL says. */
     publicAccessPrevention: string;
     /** true: IAM alone grants access, never a per-object ACL. */
@@ -201,6 +204,18 @@ export function drift(desired: VoiceRuntime, live: Described): string[] {
       continue;
     }
     compare(name, want, serviceSettings(found.service, found.policy));
+    // The settings above are the latest revision's (spec.template), and a
+    // release deploys with --no-traffic, then moves it: one whose move was
+    // forgotten would pass while production serves the revision before.
+    const status = obj(obj(found.service).status);
+    const latest = status.latestReadyRevisionName;
+    const serving = ((status.traffic as Json[] | undefined) ?? [])
+      .filter((t) => latest && obj(t).revisionName === latest)
+      .reduce((sum, t) => sum + Number(obj(t).percent ?? 0), 0);
+    if (serving !== 100)
+      out.push(
+        `${name}: the latest ready revision serves ${serving} percent of traffic, not 100`,
+      );
   }
   const queue = obj(live.queue);
   const rate = obj(queue.rateLimits);
@@ -260,17 +275,21 @@ export function drift(desired: VoiceRuntime, live: Described): string[] {
     softDelete.retentionDurationSeconds ??
     softDelete.retention_duration_seconds;
   // The bucket is described by its name, so its name is not compared: these
-  // three settings here, its lifecycle rules below.
+  // four settings here, its lifecycle rules below.
   compare(
     `bucket ${desired.bucket.name}`,
     {
       softDeleteRetentionSeconds: desired.bucket.softDeleteRetentionSeconds,
+      versioningEnabled: desired.bucket.versioningEnabled,
       publicAccessPrevention: desired.bucket.publicAccessPrevention,
       uniformBucketLevelAccess: desired.bucket.uniformBucketLevelAccess,
     },
     {
       softDeleteRetentionSeconds:
         retention === undefined ? undefined : Number(retention),
+      // Absent on a bucket never versioned.
+      versioningEnabled:
+        bucket.versioning_enabled ?? obj(bucket.versioning).enabled ?? false,
       publicAccessPrevention:
         bucket.public_access_prevention ?? iam.publicAccessPrevention,
       uniformBucketLevelAccess:

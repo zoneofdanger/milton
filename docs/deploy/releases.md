@@ -33,7 +33,8 @@ release's record to [history](../history.md).
    `bun server/scripts/voice-runtime.ts` (read only) and settle every line it prints
    first: the worker is only correct with the settings in
    `server/deploy/voice-runtime.json` ([hosting](../hosting.md#operation-scripts)).
-   Run it again after the deploy, as `gcloud run deploy` flags can change them.
+   Run it again once traffic has moved, as `gcloud run deploy` flags can change them
+   and it reports a service whose latest ready revision does not serve all traffic.
 
 Do not delete validation or production resources as part of an ordinary release.
 
@@ -143,8 +144,10 @@ Peter's go, in this order:
    no traffic moved. Run `bun server/scripts/voice-runtime.ts` and settle every line it
    prints against `server/deploy/voice-runtime.json` (the queue `RUNNING`, the reap job
    `ENABLED` and aimed at the worker, the bucket's one-day rules for `staging/` and
-   `stt-raw/`, its soft delete at 0, public access prevention `enforced` and uniform
-   access on); a line it cannot settle stops the release.
+   `stt-raw/`, its soft delete at 0 and versioning off, public access prevention
+   `enforced` and uniform access on; each service's latest ready revision serving all
+   traffic is checked too, so run it again after the traffic moves); a line it cannot
+   settle stops the release.
 2. **Snapshot**, then check `btree_gin` is available, as
    [migrations](migrations.md#the-voice-release) gives: one row, or stop.
 3. **Drizzle `0020_voice_retries`** as `neondb_owner`: additive (and it replaces

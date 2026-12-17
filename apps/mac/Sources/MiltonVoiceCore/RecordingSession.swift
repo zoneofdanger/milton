@@ -590,13 +590,23 @@ public enum Packager {
             tracks = ["mic"]
             try journal.run("UPDATE recordings SET capture_mode='mic_only' WHERE id=?", [.text(id)])
         }
+        // A track this recording already has a proved FLAC for (an earlier pass encoded and
+        // verified it, then stopped before the recording became `encoded`) keeps that file: it
+        // was made from segments that all checked out then, so encoding again could only give
+        // the same audio or, with segments lost since, less. Its segments are not needed.
+        var proved: [String: TrackResult] = [:]
+        let rows = try journal.uploads(id)
+        for track in tracks {
+            try cancel.check()
+            if let row = rows.first(where: { $0.track == track }), let kept = try provedFLAC(row, cancel: cancel) { proved[track] = kept }
+        }
         // Every source segment must be on disk with the SHA-256 the journal recorded: a missing
         // or changed one would encode into a shorter FLAC that still decodes and round-trips.
         // Only a recording whose damage the person accepted encodes what is there.
         var problems: [String] = []
         var unreadable: [String] = []
         var present: [Int64: Bool] = [:]
-        for s in segs where s.state == "sealed" || s.state == "recovered" {
+        for s in segs where (s.state == "sealed" || s.state == "recovered") && proved[s.track] == nil {
             let url = URL(fileURLWithPath: s.path)
             try cancel.check()
             do {
@@ -639,16 +649,26 @@ public enum Packager {
         let maxFrames = min(trimmed ?? RecordingLimits.maxTrackFrames, RecordingLimits.maxTrackFrames)
         for track in tracks {
             try cancel.check()
+            if let kept = proved[track] { results.append(kept); continue }
             let flac = rec.directory.appendingPathComponent("\(track).flac")
+            // Encoded beside the FLAC, never over it: whatever is at `flac` stays until the new
+            // file is proved and renamed over it. A failed or cancelled encode removes only
+            // its own file. (The `.flac` ending is how Core Audio picks the file type.)
+            let partial = rec.directory.appendingPathComponent("\(track).encoding.flac")
             // Journaled before the file exists, so Reveal and Discard know it even if encoding
-            // fails halfway; its size and digests are filled in once it is proved.
+            // fails halfway (Discard also sweeps the folder, `partial` included); its size and
+            // digests are filled in once it is proved. No proved FLAC has this row (above).
             try journal.run("""
               INSERT OR REPLACE INTO uploads(recording_id, track, flac_path, flac_bytes, flac_sha256, crc32c, state)
               VALUES(?,?,?,0,'','','pending')
               """, [.text(id), .text(track), .text(flac.path)])
             let result: TrackResult
-            do { result = try encodeTrack(track, to: flac) } catch {
-                try? FileManager.default.removeItem(at: flac)
+            do {
+                try? FileManager.default.removeItem(at: partial) // an earlier pass's, never proved
+                result = try encodeTrack(track, to: partial)
+                try Durable.replace(flac, with: partial)
+            } catch {
+                try? FileManager.default.removeItem(at: partial)
                 throw error
             }
             try journal.run("""
@@ -699,6 +719,20 @@ public enum Packager {
             try Durable.fullSync(flac)
             return TrackResult(track: track, samples: written, bytes: d.bytes, crc32c: d.crc32c, sha256: d.sha256)
         }
+    }
+
+    /// The FLAC `row` names, when it is the one an earlier pass proved: its journaled size,
+    /// SHA-256 and CRC32C (written only after the proof) match the file, and it is the voice
+    /// format. Nil when no proof was journaled, the file is absent, or it differs; a file that
+    /// cannot be read throws, since "could not find out" is never "not proved", and a proved
+    /// file is never encoded over.
+    static func provedFLAC(_ row: RecoveryJournal.UploadRow, cancel: Cancellation) throws -> TrackResult? {
+        guard row.flacBytes > 0, !row.sha256.isEmpty, !row.crc32c.isEmpty, try FileProbe.exists(row.flacPath) else { return nil }
+        let url = URL(fileURLWithPath: row.flacPath)
+        let d = try FileDigest.fileDigests(url, cancel: cancel)
+        guard d.bytes == row.flacBytes, d.sha256 == row.sha256, d.crc32c == row.crc32c,
+              let si = try FLACCodec.parseStreamInfo(url), si.isVoiceFormat else { return nil }
+        return TrackResult(track: row.track, samples: si.totalSamples, bytes: d.bytes, crc32c: d.crc32c, sha256: d.sha256)
     }
 
     /// Streams `reader` (the mic track) onto the common timeline: each stretch on one device

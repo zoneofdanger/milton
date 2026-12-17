@@ -154,6 +154,22 @@ public enum Durable {
         }
     }
 
+    /// Puts `file` in place of `target` in one step (`rename`, which replaces it atomically, so
+    /// at every moment one whole file or the other is there) and makes the change durable by
+    /// syncing their folder. Both must be in the same folder.
+    public static func replace(_ target: URL, with file: URL) throws {
+        guard rename(file.path, target.path) == 0 else {
+            throw VoiceError.io("rename \(file.lastPathComponent): \(String(cString: strerror(errno)))")
+        }
+        let folder = target.deletingLastPathComponent()
+        let fd = open(folder.path, O_RDONLY | O_CLOEXEC)
+        guard fd >= 0 else { throw VoiceError.io("open \(folder.lastPathComponent): \(String(cString: strerror(errno)))") }
+        defer { close(fd) }
+        if fcntl(fd, F_FULLFSYNC) != 0 {
+            guard fsync(fd) == 0 else { throw VoiceError.io("fsync \(folder.lastPathComponent) failed") }
+        }
+    }
+
     /// F_FULLFSYNC (falling back to fsync) on a file that is already written and closed.
     public static func fullSync(_ url: URL) throws {
         let fd = open(url.path, O_RDWR | O_CLOEXEC)

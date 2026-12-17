@@ -399,6 +399,30 @@ final class CrashRecoveryTests: TempDirTestCase {
         XCTAssertTrue(TestSignal.matches(track: "mic", Array(decoded[32_000...]), from: 32_000), "later audio keeps its place")
     }
 
+    /// Packaging proved the mic FLAC and the app died before the system track was done and
+    /// the recording became `encoded`; the mic's segments were lost after. The next pass keeps
+    /// the proved mic FLAC byte for byte (never deleted, re-encoded from less audio, or its row
+    /// reset) and encodes only the system track, beside its own FLAC's place.
+    func testAProvedFLACIsKeptWhenItsSegmentsAreLostAfter() throws {
+        let j = try RecoveryJournal(directory: tmp)
+        let s = try makeSealedRecording(j, seconds: 3, mode: .dualTrack, segmentSeconds: 1)
+        try Packager.encode(j, s.id, cancel: Cancellation())
+        let mic = try XCTUnwrap(j.uploads(s.id).first { $0.track == "mic" })
+        let micBytes = try Data(contentsOf: URL(fileURLWithPath: mic.flacPath))
+        try FileManager.default.removeItem(atPath: try XCTUnwrap(j.uploads(s.id).first { $0.track == "system" }).flacPath)
+        try j.run("DELETE FROM uploads WHERE recording_id=? AND track='system'", [.text(s.id)])
+        try j.run("UPDATE recordings SET state='sealed' WHERE id=?", [.text(s.id)])
+        for seg in try j.segments(s.id) where seg.track == "mic" { try FileManager.default.removeItem(atPath: seg.path) }
+
+        XCTAssertEqual(try Packager.encode(j, s.id, cancel: Cancellation()).map(\.track), ["mic", "system"])
+        XCTAssertEqual(try j.recording(s.id)?.state, .encoded)
+        XCTAssertEqual(try Data(contentsOf: URL(fileURLWithPath: mic.flacPath)), micBytes, "the proved FLAC is kept as it was")
+        XCTAssertEqual(try j.uploads(s.id).first { $0.track == "mic" }, mic)
+        let system = try XCTUnwrap(j.uploads(s.id).first { $0.track == "system" })
+        XCTAssertEqual(try FLACCodec.decode(URL(fileURLWithPath: system.flacPath)), TestSignal.block(track: "system", from: 0, count: 48_000))
+        XCTAssertEqual(try FileManager.default.contentsOfDirectory(atPath: s.directory.path).filter { $0.contains("encoding") }, [])
+    }
+
     /// Segments changed after sealing, their damage accepted: one now longer than its journaled
     /// frames gives only those (nothing after it moves later, so the end is not cut off), and
     /// one now shorter is followed by silence to its place's end.

@@ -263,8 +263,8 @@ signed for distribution yet; the voice API it calls has been live since 2026-12-
   crash recovery and file digests (on a 4-hour call, about a gigabyte read and hashed) run
   on a dispatch queue of their own (`FileWork`), so the actor that asked stays free: a
   Discard or Delete everywhere during packaging cancels it, packaging stops at its next
-  piece (a segment, or 64 Ki samples encoded, decoded or hashed), removes its partial FLAC
-  and leaves the recording sealed, and Discard goes on at once. Every long step there
+  piece (a segment, or 64 Ki samples encoded, decoded or hashed), removes the FLAC it was
+  making (never one made before) and leaves the recording sealed, and Discard goes on at once. Every long step there
   (hashing a FLAC or a recording's segments, crash recovery, the checks that a recording's
   audio is still intact) takes the stop request as a required argument and checks it
   between files and 1 MiB pieces, and work that was asked to stop always comes back
@@ -364,7 +364,13 @@ signed for distribution yet; the voice API it calls has been live since 2026-12-
 - FLAC is encoded with Core Audio's own encoder (16 kHz, mono, 16-bit), streamed so a
   4-hour track never sits in memory, and checked: the decoded samples' SHA-256 equals the
   source's and STREAMINFO is the format the server accepts. Its path is journaled before
-  the file is made, and its size and digests only after it is `F_FULLFSYNC`ed. A dual-track recording whose system track provably
+  the file is made, and its size and digests only after it is `F_FULLFSYNC`ed. It is encoded
+  into a file of its own beside the FLAC (`<track>.encoding.flac`) and renamed over the FLAC
+  only once proved, the folder synced, so a FLAC already there is never deleted or
+  overwritten first; a failed or cancelled encode removes only its own file. A track whose
+  FLAC an earlier pass proved (the file matches its journaled size, SHA-256 and CRC32C) keeps
+  that FLAC and is not encoded again, and its segments are not checked, even if they were
+  lost since; a FLAC that cannot be read to find out stops packaging rather than be replaced. A dual-track recording whose system track provably
   captured nothing uploads as mic only. Uploading right after encoding, in the same pass, checks
   only each FLAC's size, since encoding has just proved its digests; any later pass, or the
   first after a relaunch, hashes the file again before sending it.

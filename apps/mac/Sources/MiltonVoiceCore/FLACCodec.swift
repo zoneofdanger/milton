@@ -12,8 +12,9 @@ public enum FLACCodec {
         private var file: AVAudioFile?
         public private(set) var samplesWritten: Int64 = 0
 
+        /// Writes a new file at `url`. It never deletes anything first: the caller names a path
+        /// of its own (packaging encodes beside the FLAC it may replace, never over it).
         public init(url: URL) throws {
-            try? FileManager.default.removeItem(at: url)
             let settings: [String: Any] = [
                 AVFormatIDKey: kAudioFormatFLAC,
                 AVSampleRateKey: PCM.sampleRate,

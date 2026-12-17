@@ -1,5 +1,6 @@
 import Darwin
 import Foundation
+import os
 
 /// The host clock (`mach_absolute_time`), which every capture buffer's `mHostTime` is on.
 public enum HostClock {
@@ -145,17 +146,24 @@ public enum RecordingLimits {
     public static let minTrackBytes: Int64 = 44
 }
 
+/// ISO 8601 times as the voice API writes them, with or without fractional seconds. The two
+/// formatters are made once and shared: making one per call was most of the cost of drawing
+/// the library list, which reads a date per row on every render. A formatter is not
+/// `Sendable`, so each is used only under its lock.
 public enum ISO8601 {
-    public static func string(_ d: Date) -> String {
+    private static let fractional = OSAllocatedUnfairLock(uncheckedState: formatter([.withInternetDateTime, .withFractionalSeconds]))
+    private static let whole = OSAllocatedUnfairLock(uncheckedState: formatter([.withInternetDateTime]))
+
+    private static func formatter(_ options: ISO8601DateFormatter.Options) -> ISO8601DateFormatter {
         let f = ISO8601DateFormatter()
-        f.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
-        return f.string(from: d)
+        f.formatOptions = options
+        return f
+    }
+
+    public static func string(_ d: Date) -> String {
+        fractional.withLockUnchecked { $0.string(from: d) }
     }
     public static func date(_ s: String) -> Date? {
-        let f = ISO8601DateFormatter()
-        f.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
-        if let d = f.date(from: s) { return d }
-        f.formatOptions = [.withInternetDateTime]
-        return f.date(from: s)
+        fractional.withLockUnchecked { $0.date(from: s) } ?? whole.withLockUnchecked { $0.date(from: s) }
     }
 }

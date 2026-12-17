@@ -103,12 +103,12 @@ final class UploadTests: TempDirTestCase {
         backend.finalizeMode = .error(503, "server_unavailable", [:])
         let manager = makeManager(j, backend)
         let s = try makeSealedRecording(j, seconds: 1)
-        let first = await manager.processPending(accountKey: "key:a")
+        let first = try await manager.processPending(accountKey: "key:a")
         XCTAssertEqual(first, [s.id: .preserved("server_unavailable")])
         let rec = try XCTUnwrap(j.recording(s.id))
         XCTAssertEqual(rec.attempts, 1)
         XCTAssertGreaterThan(rec.nextAttemptAt ?? 0, Date().timeIntervalSince1970 + 30)
-        let second = await manager.processPending(accountKey: "key:a")
+        let second = try await manager.processPending(accountKey: "key:a")
         XCTAssertEqual(second, [:], "waits out its backoff")
     }
 
@@ -128,7 +128,7 @@ final class UploadTests: TempDirTestCase {
         XCTAssertEqual(o1, .preserved("quota_paused"))
         XCTAssertEqual(try j.recording(s.id)?.state, .quotaPaused)
         XCTAssertEqual(try j.localAudioFiles(s.id).count, 2)
-        let o2 = await manager.processPending(accountKey: "key:a")
+        let o2 = try await manager.processPending(accountKey: "key:a")
         XCTAssertEqual(o2, [:], "paused recordings wait for Retry")
         backend.finalizeMode = .status("transcribing")
         let o3 = await manager.retry(s.id, accountKey: "key:a")
@@ -270,14 +270,14 @@ final class UploadTests: TempDirTestCase {
         let managerB = makeManager(j, backend, accountKey: "key:b")
         // Made while signed out: it waits until the person adds it to B.
         let b = try makeSealedRecording(j, seconds: 1, accountKey: nil)
-        let waiting = await managerB.processPending(accountKey: "key:b")
+        let waiting = try await managerB.processPending(accountKey: "key:b")
         XCTAssertEqual(waiting, [:])
         let notYours = await managerB.retry(b.id, accountKey: "key:b")
         XCTAssertEqual(notYours, .preserved("recorded while signed out"))
         XCTAssertNil(try j.recording(b.id)?.accountKey)
         XCTAssertEqual(backend.requestCount, 0)
         try j.claimUnowned(accountKey: "key:b", only: b.id)
-        let out = await managerB.processPending(accountKey: "key:b")
+        let out = try await managerB.processPending(accountKey: "key:b")
         XCTAssertEqual(out, [b.id: .finalizedAndDeleted(status: "transcribing")])
         XCTAssertEqual(backend.created.map { $0["recording_id"] as? String }, [b.id], "A's audio never reached B")
         XCTAssertEqual(try j.recording(a.id)?.state, .sealed)
@@ -358,7 +358,7 @@ final class UploadTests: TempDirTestCase {
         XCTAssertEqual(try j.recording(s.id)?.serverID, s.id)
         XCTAssertEqual(backend.created.count, 1, "not uploaded again")
         XCTAssertEqual(try j.localAudioFiles(s.id).count, 2)
-        let pending = await manager.processPending(accountKey: "key:a")
+        let pending = try await manager.processPending(accountKey: "key:a")
         XCTAssertEqual(pending, [:])
     }
 
@@ -520,7 +520,7 @@ final class UploadTests: TempDirTestCase {
         let r1 = try XCTUnwrap(j1.recording(s1.id))
         XCTAssertGreaterThanOrEqual(r1.attempts, 1)
         XCTAssertGreaterThan(r1.nextAttemptAt ?? 0, t0)
-        let p1 = await m1.processPending(accountKey: "key:a")
+        let p1 = try await m1.processPending(accountKey: "key:a")
         XCTAssertEqual(p1, [:])
 
         // 2) Repeated chunk 499 SessionGone
@@ -564,7 +564,7 @@ final class UploadTests: TempDirTestCase {
         let r4 = try XCTUnwrap(j4.recording(s4.id))
         XCTAssertGreaterThanOrEqual(r4.attempts, 1)
         XCTAssertGreaterThan(r4.nextAttemptAt ?? 0, t0)
-        let p4 = await m4.processPending(accountKey: "key:a")
+        let p4 = try await m4.processPending(accountKey: "key:a")
         XCTAssertEqual(p4, [:])
     }
 }

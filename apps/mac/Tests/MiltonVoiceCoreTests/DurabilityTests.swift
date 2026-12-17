@@ -123,7 +123,7 @@ final class JournalTests: TempDirTestCase {
         XCTAssertNotNil(rec.lastError, "the reason is kept for the person")
         XCTAssertEqual(try j.recordings(in: [.discarding]).map(\.id), [s.id], "still listed")
         XCTAssertFalse(try j.localAudioFiles(s.id).isEmpty)
-        let pending = await manager.processPending(accountKey: "key:a")
+        let pending = try await manager.processPending(accountKey: "key:a")
         XCTAssertEqual(pending, [:], "never uploaded")
         let stuck = try await manager.finishPendingDiscards()
         XCTAssertEqual(Array(stuck.keys), [s.id], "tried again, and still reported")
@@ -235,7 +235,7 @@ final class CrashRecoveryTests: TempDirTestCase {
         let backend = FakeVoiceBackend()
         let manager = UploadManager(journal: j, api: VoiceAPIClient(baseURL: URL(string: "https://voice.test")!, transport: backend, auth: StaticAuth()),
                                     storage: backend, pause: { _ in })
-        let pending = await manager.processPending(accountKey: "key:a")
+        let pending = try await manager.processPending(accountKey: "key:a")
         XCTAssertEqual(pending, [:])
         XCTAssertEqual(backend.requestCount, 0)
         let o = await manager.retry(s.id, accountKey: "key:a")

@@ -298,7 +298,7 @@ final class AuthTests: XCTestCase {
         }
         let unconfirmed = await session.state()
         XCTAssertEqual(unconfirmed, AccountSession.State(signedIn: true, accountKey: nil), "kept, to be checked again")
-        _ = await uploads.processPending(accountKey: accountB)
+        _ = try await uploads.processPending(accountKey: accountB)
         XCTAssertTrue(backend.created.isEmpty, "nothing uploads")
 
         // The voice API refuses the credential.
@@ -325,7 +325,7 @@ final class AuthTests: XCTestCase {
         let bound = await session.state()
         XCTAssertEqual(bound, AccountSession.State(signedIn: true, accountKey: accountB))
         XCTAssertEqual(try j.activeAccountKey(), accountB)
-        let out = await uploads.processPending(accountKey: accountB)
+        let out = try await uploads.processPending(accountKey: accountB)
         XCTAssertEqual(out, [ofB.id: .finalizedAndDeleted(status: "transcribing")])
         XCTAssertNil(try j.recording(unowned.id)?.accountKey, "still waits for the person")
     }
@@ -429,7 +429,7 @@ final class AuthTests: XCTestCase {
         }
         XCTAssertEqual(try j.lastSyncSeq(), 7, "the same account keeps its sync state")
         let manager = UploadManager(journal: j, api: api, storage: backend, pause: { _ in })
-        let out = await manager.processPending(accountKey: account)
+        let out = try await manager.processPending(accountKey: account)
         XCTAssertEqual(out, [s.id: .finalizedAndDeleted(status: "transcribing")], "its own recording uploads")
     }
 
@@ -464,7 +464,7 @@ final class AuthTests: XCTestCase {
         live.expiresAt = Date(timeIntervalSinceNow: 3600)
         try await auth.signIn(tokens: live)
         try await auth.bindAccount(account, generation: await auth.authGeneration)
-        let refused = await uploads.processPending(accountKey: account)
+        let refused = try await uploads.processPending(accountKey: account)
         XCTAssertEqual(refused, [s.id: .preserved(AuthStore.rejectedReason)])
         XCTAssertEqual(server.tokenCalls, 1, "refreshed once before giving up")
         XCTAssertNil(try stored(keychain), "signed out")
@@ -475,7 +475,7 @@ final class AuthTests: XCTestCase {
         server.refreshRefusal = "invalid_target"
         try await auth.signIn(tokens: expired(at: 2))
         try await auth.bindAccount(account, generation: await auth.authGeneration)
-        _ = await uploads.processPending(accountKey: account)
+        _ = try await uploads.processPending(accountKey: account)
         XCTAssertNil(try stored(keychain), "signed out")
         let expiry = await auth.signedOutReason
         XCTAssertTrue(expiry?.contains("Sign in again") == true, expiry ?? "")

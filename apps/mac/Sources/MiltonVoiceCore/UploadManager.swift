@@ -64,11 +64,13 @@ public actor UploadManager {
     /// Every recording of `accountKey` that still owes an upload and is not backing off,
     /// oldest first. Recordings made while signed out wait until the person adds them to an
     /// account, and another account's are never touched. Paused and held ones wait for Retry.
+    /// Throws if the journal cannot list them, so nothing reads as up to date that was never
+    /// looked at.
     @discardableResult
-    public func processPending(accountKey: String) async -> [String: Outcome] {
+    public func processPending(accountKey: String) async throws -> [String: Outcome] {
         guard await api.isActiveAccount(accountKey) else { return [:] }
         var out: [String: Outcome] = [:]
-        let pending = (try? journal.recordings(in: RecordingState.pendingUpload, accountKey: accountKey, dueBy: now())) ?? []
+        let pending = try journal.recordings(in: RecordingState.pendingUpload, accountKey: accountKey, dueBy: now())
         for r in pending {
             guard await api.isActiveAccount(accountKey) else { break }
             out[r.id] = await process(r.id, expectedAccountKey: accountKey)

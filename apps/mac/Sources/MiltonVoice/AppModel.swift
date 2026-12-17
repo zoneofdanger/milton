@@ -158,18 +158,24 @@ final class AppModel {
         }
     }
 
+    /// Reads what the menu and library show from the journal. A journal that cannot be read
+    /// says so rather than showing nothing held.
     func refreshLocal() {
-        guard let journal else { return }
-        recent = (try? journal.library(limit: 5)) ?? []
-        libraryRevision &+= 1
-        let needing = (try? journal.recordings(in: RecordingState.needingPerson)) ?? []
-        let pending = (try? journal.recordings(in: RecordingState.pendingUpload)) ?? []
-        unowned = (needing + pending).filter { $0.accountKey == nil }
-        attention = needing.filter { $0.accountKey != nil && (accountKey == nil || $0.accountKey == accountKey) }
-        otherAccount = accountKey == nil ? [] : (needing + pending).filter { $0.accountKey != nil && $0.accountKey != accountKey }
-        askToAddUnowned = accountKey != nil && !unowned.isEmpty && (try? journal.meta(AccountSession.unownedAskedKey)) != accountKey
-        cleanup = (try? journal.recordings(in: [.discarding])) ?? []
         micPermission = CapturePermissions.microphone
+        libraryRevision &+= 1
+        guard let journal else { return }
+        do {
+            recent = try journal.library(limit: 5)
+            let needing = try journal.recordings(in: RecordingState.needingPerson)
+            let pending = try journal.recordings(in: RecordingState.pendingUpload)
+            unowned = (needing + pending).filter { $0.accountKey == nil }
+            attention = needing.filter { $0.accountKey != nil && (accountKey == nil || $0.accountKey == accountKey) }
+            otherAccount = accountKey == nil ? [] : (needing + pending).filter { $0.accountKey != nil && $0.accountKey != accountKey }
+            askToAddUnowned = try accountKey != nil && !unowned.isEmpty && journal.meta(AccountSession.unownedAskedKey) != accountKey
+            cleanup = try journal.recordings(in: [.discarding])
+        } catch {
+            lastError = "Could not read the recordings on this Mac: \(Self.describe(error)). What is listed may be out of date."
+        }
     }
 
     /// The credential can vanish under us (an expired grant, or one the voice API refused):
@@ -391,12 +397,23 @@ final class AppModel {
         // The held credential (one Milton has not confirmed yet, offline at sign-in, or a
         // relaunch) is checked first; uploads go only to the account Milton confirmed.
         if !confirmed { await verifyAccount() }
-        guard signedIn != nil, let accountKey, let uploads else { return }
+        guard signedIn != nil, let accountKey, let uploads else {
+            statusLine = signedIn == nil ? "Signed out: recordings wait on this Mac" : "Waiting for Milton to confirm the account"
+            return
+        }
         statusLine = "Uploading…"
-        let results = await uploads.processPending(accountKey: accountKey)
-        await refreshAuthState()
-        let kept = results.values.filter { if case .preserved = $0 { true } else { false } }.count
-        statusLine = kept == 0 ? "Up to date" : "\(kept) waiting to upload"
+        do {
+            let results = try await uploads.processPending(accountKey: accountKey)
+            await refreshAuthState()
+            refreshLocal()
+            let kept = results.values.filter { if case .preserved = $0 { true } else { false } }.count
+            let held = attention.count + unowned.count
+            statusLine = kept > 0 ? "\(kept) waiting to upload"
+                : held > 0 ? "\(held) held on this Mac" : "Up to date"
+        } catch {
+            statusLine = "Not uploading"
+            lastError = "Could not read which recordings to upload: \(Self.describe(error))"
+        }
         await syncNow()
     }
 

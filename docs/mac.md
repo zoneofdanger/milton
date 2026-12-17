@@ -34,8 +34,10 @@ signed for distribution yet; the voice API it calls has been live since 2026-12-
 
 - A menu bar item (`LSUIElement`, no Dock icon) opens a dropdown: Start or Stop (Start
   shows Starting… and takes no second click until capture runs or fails to start, and
-  crash recovery waits for it too; a failed start leaves no files), Dual track or Mic only, a permission banner with Open System Settings, upload and quota
-  status, the recordings held on this Mac, five recent recordings, Open Library (⌘L),
+  crash recovery waits for it too; a failed start leaves no files), Dual track or Mic only, a permission banner with Open System Settings, upload status
+  (Up to date only when nothing waits: otherwise how many wait to upload or are held on
+  this Mac, or that the app is signed out or waiting for Milton to confirm the account),
+  quota, the recordings held on this Mac, five recent recordings, Open Library (⌘L),
   Open `~/Transcripts`, Settings (⌘,) and Quit. Stop takes effect in the menu at once;
   the recording is drained and sealed off the main thread, so a slow disk never freezes
   the app, and Quit stops a recording and waits until every recording is sealed before

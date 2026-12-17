@@ -1838,7 +1838,7 @@ test("a usage write that keeps failing loses no transcript, only its count, and 
   }
 });
 
-test("a summary that fails for good prints one stage-failed line; a silent call prints none", async () => {
+test("a summary that fails for good prints one stage-failed line; a silent call prints none; a failed re-summarize keeps the stored summary", async () => {
   const f = await voiceFixture();
   const printed = spyOn(console, "log").mockImplementation(() => {});
   const quiet = spyOn(console, "error").mockImplementation(() => {});
@@ -1879,6 +1879,7 @@ test("a summary that fails for good prints one stage-failed line; a silent call 
       sql`SELECT lease_id FROM voice_recordings WHERE id=${spoken.id}`,
     );
     expect(held!.lease_id).toBeNull();
+    const summarize = f.summarizer.summarizer.summarize;
     f.summarizer.summarizer.summarize = async () => {
       throw new SummarizeError("blocked");
     };
@@ -1887,6 +1888,40 @@ test("a summary that fails for good prints one stage-failed line; a silent call 
       body: { status: "summary_failed" },
     });
     expect(failedLines()).toEqual([stageFailedLine("summarize", "blocked")]);
+    // A re-summarize that fails where a summary is stored keeps serving it:
+    // the recording ends ready, the failure's code recorded.
+    f.summarizer.summarizer.summarize = summarize;
+    const summarized = await f.upload(token, { mic });
+    await f.call(token, "POST", `/v1/recordings/${summarized.id}/finalize`);
+    expect((await f.runTask(5)).body).toEqual({ status: "transcript_ready" });
+    expect((await f.runTask(6)).body).toEqual({ status: "ready" });
+    expect(
+      (
+        await f.call(
+          token,
+          "POST",
+          `/v1/recordings/${summarized.id}/resummarize`,
+        )
+      ).status,
+    ).toBe(202);
+    f.summarizer.summarizer.summarize = async () => {
+      throw new SummarizeError("blocked");
+    };
+    expect((await f.runTask(f.tasks.queued.length - 1)).body).toEqual({
+      status: "ready",
+    });
+    const [kept] = await f.local.db.query<{
+      status: string;
+      error_code: string | null;
+      summaries: number;
+    }>(
+      sql`SELECT status,error_code,(SELECT count(*)::int FROM voice_summaries WHERE recording_id=${summarized.id}) AS summaries FROM voice_recordings WHERE id=${summarized.id}`,
+    );
+    expect(kept).toEqual({
+      status: "ready",
+      error_code: "blocked",
+      summaries: 1,
+    });
   } finally {
     printed.mockRestore();
     quiet.mockRestore();

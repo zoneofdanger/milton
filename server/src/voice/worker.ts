@@ -402,9 +402,7 @@ export function createVoiceWorker(
     if (!end) return discarded();
     if ("failed" in end) {
       logStageFailed(stage, code);
-      return reply({
-        status: stage === "transcribe" ? "failed" : "summary_failed",
-      });
+      return reply({ status: end.failed });
     }
     if (end.waitSeconds >= WAITING_LINE_SECONDS)
       console.log(stageWaitingLine(stage, code));
@@ -566,9 +564,14 @@ export function createVoiceWorker(
     }
     if (summary === "silent") {
       // A normal outcome: no stage-failed line.
-      if (!(await store.release(lease, "summarize", "failed", "no_speech")))
-        return discarded();
-      return reply({ status: "summary_failed" });
+      const end = await store.release(
+        lease,
+        "summarize",
+        "failed",
+        "no_speech",
+      );
+      if (!end || !("failed" in end)) return discarded();
+      return reply({ status: end.failed });
     }
     let published;
     try {

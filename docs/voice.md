@@ -385,7 +385,10 @@ once its windows end (detached, not left for the collector).
 - Summarize sends the transcript without bleed (none left: `summary_failed`), and
   publishes the title (unless the person set one), the TL;DR, the Markdown summary as
   the current version, suggested speaker names, and chunks, on the same schedule; a
-  transcript published starts the summary's schedule afresh.
+  transcript published starts the summary's schedule afresh. A stored summary is
+  replaced only when a new one is published, so a re-summarize that fails for good
+  ends the recording `ready` again, the stored summary still served, with the
+  failure's code in `error_code`; `summary_failed` means no summary is stored.
 - A stage that ends failed for good prints one line on stdout: an error that is never
   retried, or a retryable one once the schedule is used, fails on that delivery
   (through the release); a worker that died mid-try (its lease expired) uses a slot

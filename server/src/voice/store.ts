@@ -1446,7 +1446,7 @@ export function voiceWorkerStore(db: StoreDatabase) {
      * if it kept new windows, no slot used; otherwise due after the next slot
      * of the schedule, or failed once every slot is used. `failed`:
      * transcription fails (its seconds go back) or the summary fails, the
-     * transcript staying readable. A next try takes a new stage version, so
+     * transcript staying readable (failStage, whose status it returns). A next try takes a new stage version, so
      * its task has a name of its own and any older task is stale. Null, with nothing recorded, when the lease no longer holds or
      * the account is gone or closing. */
     async release(
@@ -1455,7 +1455,7 @@ export function voiceWorkerStore(db: StoreDatabase) {
       outcome: "continue" | "retry" | "failed",
       code: string,
       progress = false,
-    ): Promise<NextTry | { failed: true } | null> {
+    ): Promise<NextTry | { failed: RecordingStatus } | null> {
       return db.transaction(async (tx) => {
         if (!(await lockIfLive(tx, lease.userId))) return null;
         const row = await fenced(tx, lease);
@@ -1467,8 +1467,15 @@ export function voiceWorkerStore(db: StoreDatabase) {
         const wait = RETRY_SECONDS[row.attempts];
         if (outcome === "retry" && wait !== undefined)
           return scheduleNext(tx, stage, row, wait, true, code);
-        await failStage(tx, stage, lease.userId, lease.recordingId, code);
-        return { failed: true as const };
+        return {
+          failed: await failStage(
+            tx,
+            stage,
+            lease.userId,
+            lease.recordingId,
+            code,
+          ),
+        };
       });
     },
 
@@ -1978,22 +1985,33 @@ async function scheduleNext(
 }
 
 /** Ends a stage failed: transcription with its reserved seconds back, or the
- * summary, the transcript staying readable. The caller holds the locks. */
+ * summary, the transcript staying readable. A summary that failed where one
+ * is already stored (the person's re-summarize) ends `ready`, the stored one
+ * still served, with the code recorded: it is replaced only when a new one
+ * is published (publishSummary). The status it ends in. The caller holds the
+ * locks. */
 async function failStage(
   tx: StoreSession,
   stage: "transcribe" | "summarize",
   userId: string,
   recordingId: string,
   code: string,
-) {
-  if (stage === "transcribe")
-    return failTranscription(tx, userId, recordingId, code);
+): Promise<RecordingStatus> {
+  if (stage === "transcribe") {
+    await failTranscription(tx, userId, recordingId, code);
+    return "failed";
+  }
+  const summarized = await tx.query(
+    sql`SELECT 1 FROM voice_summaries WHERE user_id=${userId} AND recording_id=${recordingId} LIMIT 1`,
+  );
+  const status = summarized.length ? "ready" : "summary_failed";
   await touch(
     tx,
     userId,
     recordingId,
-    sql`${setStatus("summary_failed")},lease_id=NULL,lease_expires_at=NULL,error_code=${code}`,
+    sql`${setStatus(status)},lease_id=NULL,lease_expires_at=NULL,error_code=${code}`,
   );
+  return status;
 }
 
 /** Adds provider audio seconds to the period the recording reserved

@@ -72,7 +72,9 @@ export const stalledOperations = (issuer: string, turn = 0) =>
 
 /** One pass. Throws only when the operations cannot be read; a failed step
  * counts in `failed`, and one that ends incomplete without failing (more native
- * rows than one call cleans) counts in neither and continues next run. */
+ * rows than one call cleans, or a voice purge not yet finished) counts in
+ * neither, logs nothing and continues next run; if it never finishes, the
+ * stalled line reports it at STALLED_HOURS. */
 export async function finishStalled(
   config: FinishConfig,
   { clock = () => Date.now() }: { clock?: () => number } = {},

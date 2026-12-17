@@ -7,7 +7,6 @@ import type {
 } from "./config";
 import {
   PURGE_TIMEOUT_MS,
-  purgeUnavailable,
   voicePurgeClient,
   type VoicePurge,
 } from "./voice/purge-client";
@@ -351,30 +350,32 @@ async function voicePurgeRequired(
 /** The voice purge as one advance calls it: a call starts only when it can
  * end (PURGE_TIMEOUT_MS) by `deadlineAt`, its caller's own deadline, so a
  * request or job never outlasts its timeout waiting on one; past it the
- * deletion stops, not finished, and its next attempt goes on. */
+ * phase is not finished, and the deletion's next attempt goes on. */
 function deadlinePurge(config: AdvanceConfig, deadlineAt: number): VoicePurge {
   if (!config.voicePurge) throw unavailable();
   const purge = voicePurgeClient(config.voicePurge);
-  return (...args) => {
-    if (Date.now() + PURGE_TIMEOUT_MS > deadlineAt) throw purgeUnavailable();
+  return async (...args) => {
+    if (Date.now() + PURGE_TIMEOUT_MS > deadlineAt) return { finished: false };
     return purge(...args);
   };
 }
 /** Voice's pre-erase, once per deletion: the worker marks the account
  * deleting (no voice write or stage publish lands after it), ends its open
- * uploads and deletes its stored audio, and answers only once no write in
- * flight before the marking can still land. */
+ * uploads and deletes its stored audio, and is finished only once no write
+ * in flight before the marking can still land. Whether it is recorded. */
 async function voicePreErase(
   config: AdvanceConfig,
   op: Operation,
   purge: VoicePurge,
 ) {
   const row = await voicePurgeRow(config, op);
-  if (row.pre_erased_at) return;
-  await purge(op.operation_id, row.user_id, "pre-erase");
+  if (row.pre_erased_at) return true;
+  if (!(await purge(op.operation_id, row.user_id, "pre-erase")).finished)
+    return false;
   await database(config).query(
     sql`UPDATE milton_app.voice_purge SET pre_erased_at=now() WHERE operation_id=${op.operation_id}::uuid AND pre_erased_at IS NULL`,
   );
+  return true;
 }
 /** Every phase commits independently. A lost response cannot erase the original
  * association or rewind Stripe/writing progress; native retries keep one UUID.
@@ -454,9 +455,16 @@ export async function advanceOperation(
     );
     if (stripeEnded) op = note({ ...op, progress: "stripe-ended" });
     // Before the account's rows go: once they are erased nothing can find
-    // the account's open uploads. Skipped once writing is erased.
-    if (voiceRequired && (await read()).progress === "stripe-ended")
-      await voicePreErase(config, op, deadlinePurge(config, deadlineAt));
+    // the account's open uploads. Skipped once writing is erased. Not
+    // finished (writes still settling, rows left, no time): the deletion
+    // stands where it is, incomplete but not failed, and its next attempt
+    // (a retry or milton-finish) goes on.
+    if (
+      voiceRequired &&
+      (await read()).progress === "stripe-ended" &&
+      !(await voicePreErase(config, op, deadlinePurge(config, deadlineAt)))
+    )
+      return read();
     let writingErased = false;
     await database(config).withConnection((connection) =>
       connection.transaction(async (tx) => {
@@ -509,18 +517,11 @@ export async function advanceOperation(
         const purge = deadlinePurge(config, deadlineAt);
         // Writing erased without a pre-erase (the purge was configured
         // later): run it now, so both steps are on record.
-        if (!row.pre_erased_at) {
-          await purge(op.operation_id, row.user_id, "pre-erase");
-          await database(config).query(
-            sql`UPDATE milton_app.voice_purge SET pre_erased_at=now() WHERE operation_id=${op.operation_id}::uuid AND pre_erased_at IS NULL`,
-          );
-        }
-        const { remaining } = await purge(
-          op.operation_id,
-          row.user_id,
-          "post-erase",
-        );
-        if (remaining !== 0) throw unavailable();
+        if (!(await voicePreErase(config, op, purge))) return read();
+        // Objects left (more than one call deletes, or written meanwhile):
+        // not finished, as above; the next attempt sweeps again.
+        if (!(await purge(op.operation_id, row.user_id, "post-erase")).finished)
+          return read();
         await database(config).query(
           sql`UPDATE milton_app.voice_purge SET storage_purged_at=now() WHERE operation_id=${op.operation_id}::uuid AND storage_purged_at IS NULL`,
         );

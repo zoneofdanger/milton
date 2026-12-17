@@ -120,8 +120,12 @@ covers:
   when nothing was in flight); after the erase, a post-erase sweep must report nothing
   left before native cleanup. No call waits inside a request: each ends within its
   caller's timeout or answers not finished, and the next attempt goes on. Each call names the
-  deletion, which the worker checks before acting. A purge that fails leaves the
-  operation incomplete and retryable, and both steps run at most once per operation
+  deletion, which the worker checks before acting. Not finished (writes still settling,
+  more to delete than one call does, objects left after a sweep) is expected: the
+  deletion stays incomplete but not failed, the retry page answers 202 instead of 503, and
+  neither the app nor `milton-finish` logs an error for it. A purge that fails (no
+  answer, a 5xx, an answer it cannot read) leaves the operation incomplete and
+  retryable, logged as unexpected, and both steps run at most once per operation
   ([voice](voice.md#deletion)).
 - No sign-in recreates a deleted account: once the deletion is past `pending`,
   admission makes no account for that identity, even for a sign-in native read before
@@ -169,7 +173,11 @@ in. So the Cloud Run job `milton-finish` (`server/scripts/finish.ts`, every 15 m
   lock the operation's row and recheck its progress, and native cleanup serialises in
   `milton_guard.cleanup_operation`, so Stripe's customer is deleted once.
 - An operation counts as finished only when it then reads `complete`; one call cleans a
-  bounded number of native rows, and the next run continues the rest.
+  bounded number of native rows, and the next run continues the rest. One left
+  incomplete without a failure (native rows left, or a voice purge not finished) counts
+  in neither `finished` nor `failed` and logs nothing. If it stays so, as a purge that
+  never finishes would, `lifecycle_stalled` pages once it began 24 hours ago, the same
+  signal as any other stalled deletion.
 - It runs as the admission service's identity with its payload (the app's database login
   and Stripe's key), which already hold every grant the steps use.
 - It logs one line per run, with no identity in it:

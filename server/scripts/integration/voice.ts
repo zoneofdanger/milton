@@ -786,10 +786,12 @@ export const voiceStages: readonly IntegrationStage<ServerIntegrationContext>[] 
           );
           state.down = false;
           // A lease and an open upload were in flight at the marking, so the
-          // pre-erase answers purge_unfinished until their writes can no
-          // longer land (ACCOUNT_SETTLE_SECONDS): still nothing erased.
+          // pre-erase answers not finished (200) until their writes can no
+          // longer land (ACCOUNT_SETTLE_SECONDS): still finishing, not
+          // failed, and nothing erased yet.
           const settling = await a.deletions.run("delete", operation);
-          assert.equal(settling.failed, true);
+          assert.equal(settling.failed, false);
+          assert.equal(settling.operation.progress, "stripe-ended");
           assert.equal(await a.erased(), false, "nothing erased yet");
           // That time has passed.
           await owner.query(

@@ -97,13 +97,13 @@ export const CLEANUP_STORAGE_MS = 40_000;
  * sweep covers a prefix past DELETE_PREFIX_LIMIT (gcs.ts). Five bound one
  * call, inside its budget (PURGE_BUDGET_MS); an account too large for them
  * answers with objects remaining, or not finished, and the deletion's next
- * attempt goes on from there. */
+ * attempt goes on from there. Both are 200s: only a fault answers 5xx. */
 export const POST_ERASE_SWEEPS = 5;
 /** Everything one purge call does, its storage calls and its database
  * statements (each cut off at what is left of it, store.ts
  * boundStatements), happens within this; a
- * call that runs out answers 503 purge_unfinished, keeping what it did, and
- * its caller retries. The check of the deletion it names is its first
+ * call that runs out answers 200 { finished: false }, keeping what it did,
+ * and its caller goes on at the deletion's next attempt. The check of the deletion it names is its first
  * statement. Sized from the shortest caller: milton-app's 60 s
  * request may make two purge calls (pre-erase and post-erase) besides
  * Stripe's, so each must fit 30 s with its answer (purge-client.ts,
@@ -116,8 +116,8 @@ export const PURGE_BUDGET_MS = 20_000;
  * mostly its segments and chunks: a 4-hour call is a few thousand of each,
  * so 20 recordings are well under 100,000 rows, removed through their
  * foreign keys' indexes (voice_segments_speaker, 0020). The call deletes
- * batches while its budget lasts (PURGE_BUDGET_MS) and answers 503 with rows
- * left, so its caller retries, each call keeping what it deleted. Without
+ * batches while its budget lasts (PURGE_BUDGET_MS) and answers not finished
+ * with rows left, so its caller retries, each call keeping what it deleted. Without
  * this the erase's one cascade from users could outrun its 20 s timeout on
  * a large account and never finish. */
 export const PURGE_ROW_BATCH = 20;
@@ -547,14 +547,17 @@ export function createVoiceWorker(
    * no request writes; every tracked upload is ended (any failure fails the
    * call, the sessions kept for its retry); its objects are deleted; then
    * the sessions are forgotten and its recordings deleted in batches
-   * (PURGE_ROW_BATCH). It answers "not finished" (503 purge_unfinished,
+   * (PURGE_ROW_BATCH). It answers not finished (200 { finished: false },
    * keeping what it did) while rows are left or while a write that passed
    * its check before the marking could still land (store.ts,
    * markDeleting): its caller records the pre-erase, and erases the
-   * account, only once it answers 200, so the erase never waits inside a
-   * request. post-erase (once its rows are gone) sweeps at once, until
-   * nothing is left, and says how much remains. Every step shares one
-   * budget (PURGE_BUDGET_MS), and running out of it is not finished. */
+   * account, only once it answers { remaining: 0 }, so the erase never
+   * waits inside a request. post-erase (once its rows are gone) sweeps at
+   * once, until nothing is left, and says how much remains. Every step
+   * shares one budget (PURGE_BUDGET_MS), and running out of it is not
+   * finished. Not finished is expected (a deletion with a recording in
+   * flight waits ACCOUNT_SETTLE_SECONDS), so it is a 200, never an ERROR
+   * request line: a 5xx from this route means a fault. */
   async function purge({
     operation_id: operationId,
     user_id: userId,
@@ -563,7 +566,7 @@ export function createVoiceWorker(
     const started = Date.now();
     const budget = AbortSignal.timeout(PURGE_BUDGET_MS);
     const left = () => PURGE_BUDGET_MS - (Date.now() - started);
-    const unfinished = () => reply({ error: "purge_unfinished" }, 503);
+    const unfinished = () => reply({ finished: false });
     try {
       // Only a deletion of this account at this phase's step: anything else
       // touches nothing.

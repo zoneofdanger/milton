@@ -277,7 +277,7 @@ test("metadata tokens are cached until five minutes before they expire, and a ba
   expect((await fresh().catch((e) => e)).message).toBe("identity_unavailable");
 });
 
-test("account deletion's purge call carries its secret and a run.app worker's ID token, and any failure is the same retryable refusal", async () => {
+test("account deletion's purge call carries its secret and a run.app worker's ID token; not finished is an answer, and any failure is the same retryable refusal", async () => {
   const now = Date.now();
   let answer: () => Response = () => Response.json({ remaining: 0 });
   const { calls, fetch } = recorder((url) =>
@@ -291,7 +291,7 @@ test("account deletion's purge call carries its secret and a run.app worker's ID
     fetch,
   };
   const purge = voicePurgeClient(config);
-  expect(await purge("op-1", USER, "pre-erase")).toEqual({ remaining: 0 });
+  expect(await purge("op-1", USER, "pre-erase")).toEqual({ finished: true });
   const sent = calls.at(-1)!;
   expect(sent.url.href).toBe(
     "https://milton-voice-worker-fictional.a.run.app/internal/voice/purge-user",
@@ -305,8 +305,16 @@ test("account deletion's purge call carries its secret and a run.app worker's ID
     user_id: USER,
     phase: "pre-erase",
   });
+  // Not finished, or objects left: the phase goes on at the next attempt.
+  for (const body of [{ finished: false }, { remaining: 3 }]) {
+    answer = () => Response.json(body);
+    expect(await purge("op-1", USER, "post-erase")).toEqual({
+      finished: false,
+    });
+  }
   for (const failing of [
     () => new Response("worker body", { status: 500 }),
+    () => Response.json({ finished: true }),
     () => Response.json({ remaining: -1 }),
     () => new Response("not json"),
   ]) {

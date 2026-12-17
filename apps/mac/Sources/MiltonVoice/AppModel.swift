@@ -149,7 +149,16 @@ final class AppModel {
     /// confirmed deleting (`RecoveryJournal.StillOnMilton`), kept in the journal from before
     /// the deletion starts until Milton confirms it, a sync shows it deleted, or it is dismissed.
     var stillOnMilton: [RecoveryJournal.StillOnMilton] = []
-    var settings: VoiceSettings?
+    /// The confirmed account's settings and quota as Milton last answered, and when.
+    var settings: VoiceSettings? {
+        didSet { settingsReadAt = settings == nil ? nil : Date() }
+    }
+    @ObservationIgnored private var settingsReadAt: Date?
+    /// Milton has confirmed the signed-in account since launch (`verifyAccount`). One restored
+    /// from the Keychain at launch is used at once but checked on the next pass; after that,
+    /// passes check it again only while it is unknown (a new sign-in clears it) or while no
+    /// transcript sync calls Milton for them (`recoverAndUpload`).
+    @ObservationIgnored private var accountConfirmed = false
 
     // MARK: What the person's actions came to
 
@@ -308,7 +317,7 @@ final class AppModel {
         await recoverAndUpload()
         background = Task { [weak self] in
             while !Task.isCancelled {
-                try? await Task.sleep(nanoseconds: 5 * 60 * 1_000_000_000)
+                try? await Task.sleep(nanoseconds: UInt64(Self.idlePassSeconds) * 1_000_000_000)
                 await self?.recoverAndUpload()
             }
         }
@@ -627,6 +636,10 @@ final class AppModel {
 
     // MARK: Upload and sync
 
+    /// Seconds between idle passes (`recoverAndUpload`): a recording waiting to upload, a
+    /// transcript Milton finished and a sign-in Milton ended are picked up within this.
+    static let idlePassSeconds: TimeInterval = 5 * 60
+
     /// `confirmed`: the caller has just had Milton check the account.
     func recoverAndUpload(confirmed: Bool = false) async {
         if !isRecording, !isStarting { await recoverLeftOpen() }
@@ -644,8 +657,16 @@ final class AppModel {
         }
         await refreshLocal()
         // The held credential (one Milton has not confirmed yet, offline at sign-in, or a
-        // relaunch) is checked first; uploads go only to the account Milton confirmed.
-        if !confirmed { await verifyAccount() }
+        // relaunch) is checked first; uploads go only to the account Milton confirmed. Once
+        // confirmed it is not asked again each pass: Milton names the same account for a
+        // credential whichever time it is asked, and only a sign-in changes the credential
+        // (clearing the account until its own check). A revoked one is refused on its next
+        // call to Milton, which signs it out: the sync below makes one every pass, so the
+        // check still runs whenever no sync engine is ready or the last sync failed.
+        if !confirmed {
+            await refreshAuthState() // what the auth store holds now (an expiry, say): no call to Milton
+            if accountKey == nil || !accountConfirmed || sync == nil || problems[.sync] != nil { await verifyAccount() }
+        }
         guard signedIn != nil, let accountKey, let uploads else { return }
         uploadPasses += 1
         var touched = true
@@ -726,6 +747,9 @@ final class AppModel {
         // account's library itself (`showAuthState`).
         await refreshAuthState()
         if !(background && (try? pass.get())?.touchedNothing == true) { await refreshLocal() }
+        // Milton moved a recording on, which may change the quota shown: read it again (the
+        // account check no longer reads it every pass).
+        if let r = try? pass.get(), !r.touchedNothing { _ = await loadSettings() }
         let result: ActionResult
         do {
             let r = try pass.get()
@@ -960,6 +984,7 @@ final class AppModel {
             case nil:
                 break // signed out
             case .active(let id, _, let s, let switched):
+                accountConfirmed = true
                 if switched && id == accountKey {
                     // The journal moved to the account already shown: its own sync state and library.
                     await rebuildSync()
@@ -1027,6 +1052,13 @@ final class AppModel {
             await refreshAuthState()
             return .failed("Could not load settings: \(Self.describe(error))")
         }
+    }
+
+    /// The menu's quota when the menu opens: read again if the last answer is older than an
+    /// idle pass, so it is never staler than when every pass read it (a new period's hours).
+    func refreshSettingsIfStale() async {
+        if let at = settingsReadAt, Date().timeIntervalSince(at) < Self.idlePassSeconds { return }
+        _ = await loadSettings()
     }
 
     /// Changes a setting of `account`, the account shown when it was changed; on failure the

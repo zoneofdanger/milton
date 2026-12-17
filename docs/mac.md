@@ -363,9 +363,12 @@ only in its own state.
 - A new sign-in or sign-out closes an older sign-in's listener, and an older one's code
   keeps none of its tokens: any it was given are revoked, as Sign out does, best effort.
 - A credential becomes the active account only once `GET /v1/settings` names its
-  `account_id`, checked after sign-in and on every upload pass (`AccountSession`). No
-  `account_id` or a network error leaves it signed in but unconfirmed, uploading nothing
-  (an account confirmed before stays active).
+  `account_id` (`AccountSession`), checked after sign-in and on the first pass after
+  launch. A later pass checks again only while the account is unconfirmed, no transcript
+  sync is set up, or the last sync failed: `account_id` is the same for a credential every
+  time, only a sign-in changes the credential, and a revoked one is refused on the sync's
+  call every pass (signing it out). No `account_id` or a network error leaves it signed in
+  but unconfirmed, uploading nothing (an account confirmed before stays active).
 - Credentials live only in the Keychain, as one item, so the tokens change together.
   Refresh is single-flight: one refresh spends the single-use refresh token and every
   caller waits for its successor, saved first (in memory if the Keychain refuses). A
@@ -428,6 +431,8 @@ only in its own state.
 - A menu bar item (`LSUIElement`, no Dock icon) opens: Start or Stop, Dual track or Mic
   only, a permission banner, upload status, quota, the recordings held here, five recent
   recordings, Open Library (⌘L), Open `~/Transcripts`, Settings (⌘,) and Quit.
+- The quota is read again after a sync that changed a recording, and when the menu opens
+  more than one idle pass (5 minutes) after the last read.
 - Start shows Starting… and takes no second click. A failed start ends as a capture
   failure does, and is discarded (`start_failed`) only if its files prove it recorded
   nothing. Stop takes effect in the menu at once.

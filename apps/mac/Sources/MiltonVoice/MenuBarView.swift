@@ -124,7 +124,10 @@ struct MenuBarView: View {
         .frame(width: 300)
         .background(Theme.surface)
         .foregroundStyle(Theme.ink)
-        .task { await model.refreshLocal() }
+        .task {
+            await model.refreshLocal()
+            await model.refreshSettingsIfStale()
+        }
     }
 
     private func answerUnowned(add: Bool) {

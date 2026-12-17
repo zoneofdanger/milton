@@ -1059,7 +1059,9 @@ final class AppModel {
         guard let store else { return .failed("Not deleted: the recordings on this Mac cannot be read.") }
         // The account shown when the person chose Delete: it alone may delete it.
         guard let account = accountKey else { return .failed("Not deleted: sign in to the account it belongs to.") }
-        return await delete({ $0.serverID == id }) { await store.deleteEverywhere(serverID: id, account: account) }
+        return await delete({ $0.serverID == id }, transcripts: [id], account: account) {
+            await store.deleteEverywhere(serverID: id, account: account)
+        }
     }
 
     /// Delete everywhere on a recording this Mac holds, by its local id: whatever server id
@@ -1070,7 +1072,7 @@ final class AppModel {
     func deleteHeld(_ localID: String, shownAs chosen: String? = nil) async -> ActionResult {
         guard let store else { return .failed("Not deleted: the recordings on this Mac cannot be read.") }
         guard let account = accountKey else { return .failed("Not deleted: sign in to the account it belongs to.") }
-        return await delete({ $0.localID == localID || $0.serverID == chosen }) {
+        return await delete({ $0.localID == localID || $0.serverID == chosen }, transcripts: [chosen].compactMap { $0 }, account: account) {
             await store.deleteEverywhere(localID: localID, account: account, shownAs: chosen)
         }
     }
@@ -1079,18 +1081,27 @@ final class AppModel {
     func deleteOnMiltonAgain(_ item: LocalStore.StillOnMilton) async -> ActionResult {
         guard let store else { return .failed("Not deleted: the recordings on this Mac cannot be read.") }
         let id = item.serverID
-        return await delete({ $0.serverID == id }) { await store.deleteEverywhere(serverID: id, account: item.account) }
+        return await delete({ $0.serverID == id }, transcripts: [id], account: item.account) {
+            await store.deleteEverywhere(serverID: id, account: item.account)
+        }
     }
 
     /// `entry`: finds the deletion's entry still on Milton, if one is listed after.
-    private func delete(_ entry: (LocalStore.StillOnMilton) -> Bool, _ deletion: () async -> LocalStore.DeleteOutcome) async -> ActionResult {
+    /// `transcripts`: the recordings on Milton whose transcripts on this Mac the deletion
+    /// removes once a sync brings its tombstone; done (`.ok`) only once that sync has.
+    private func delete(_ entry: (LocalStore.StillOnMilton) -> Bool, transcripts: [String], account: String,
+                        _ deletion: () async -> LocalStore.DeleteOutcome) async -> ActionResult {
         let outcome = await deletion()
         await refreshAuthState()
         await syncNow()
         await refreshLocal() // a sync that cannot run leaves the list as the deletion left it
         let listed = stillOnMilton.contains(where: entry) ? " It stays listed until Milton confirms the deletion." : ""
         switch outcome {
-        case .deleted: return .ok
+        case .deleted:
+            for id in transcripts where await store?.transcriptAwaitsDeletion(id, account: account, root: transcriptsFolder) == true {
+                return .done("Deleted on Milton; its transcript on this Mac will be removed at the next sync.")
+            }
+            return .ok
         case .deletedLeavingLocal(let why):
             return .failed("Deleted on Milton, but this Mac's copy of its audio could not be removed yet (\(why)). It stays "
                 + "listed under On this Mac, and Milton Voice keeps trying.")

@@ -197,6 +197,15 @@ public actor LocalStore {
         return (try? FileProbe.exists(url.path)) == false ? nil : url
     }
 
+    /// Whether the transcript sync wrote for `id` under `root` for `account` is still in
+    /// place with no deletion applied to it (`tombstoned`): true from Delete everywhere until
+    /// a sync brings its tombstone. One that cannot be looked at counts as still there.
+    public func transcriptAwaitsDeletion(_ id: String, account: String, root: URL) async -> Bool {
+        guard let m = (try? journal.manifest(id, in: .init(account: account, root: root.standardizedFileURL.path))) ?? nil,
+              !m.tombstoned else { return false }
+        return (try? FileProbe.exists(root.appendingPathComponent(m.relativePath).path)) != false
+    }
+
     /// Its text, read here rather than on the caller's thread.
     public func transcriptText(_ id: String, root: URL) async throws -> String? {
         guard let url = await transcriptFile(id, root: root) else { return nil }

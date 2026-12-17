@@ -299,7 +299,8 @@ once its windows end (detached, not left for the collector).
   paying for it again. Known limit: one blocked window fails the whole recording, the
   rest of its transcript unpublished; publishing around a gap is not built, as a
   transcript silently missing minutes is worse than a failure the person sees, and the
-  model refuses the same audio again. Then it stitches each track's speakers.
+  model is likely to refuse the same audio again (not observed: no blocked reply has
+  been seen). Then it stitches each track's speakers.
   Each window's transcript is kept as it returns, under `stt-raw/` as JSON named by a
   hash of the track's bytes, the provider and the window's bounds, so a retry of the
   same audio and window (after another window's failure, a failed publish, a later try

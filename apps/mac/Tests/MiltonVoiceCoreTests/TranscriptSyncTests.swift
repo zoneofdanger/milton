@@ -91,6 +91,28 @@ final class TranscriptSyncTests: TempDirTestCase {
         XCTAssertEqual(try j.library(), [], "deleted recordings leave the library")
     }
 
+    /// A tombstone whose transcript cannot be looked at (its folder unreachable) is not
+    /// applied: the cursor stays before it, and once the folder is reachable again the next
+    /// pass moves the unedited transcript to the trash.
+    func testATombstoneWhoseTranscriptCannotBeLookedAtIsTriedAgain() async throws {
+        let j = try RecoveryJournal(directory: tmp.appendingPathComponent("j"))
+        let e = try engine(j)
+        _ = try await sync(e, item(1, "server v1\n"))
+        let month = file.deletingLastPathComponent()
+        try FileManager.default.setAttributes([.posixPermissions: 0], ofItemAtPath: month.path)
+        defer { try? FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: month.path) }
+        let r = try await sync(e, SyncItem(id: id, syncSeq: 2, deleted: true))
+        XCTAssertEqual(r.trashed, [])
+        XCTAssertEqual(r.failed, [id])
+        XCTAssertEqual(try j.manifest(id)?.tombstoned, false)
+        XCTAssertEqual(try j.lastSyncSeq(), 1, "the cursor stays before it")
+
+        try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: month.path)
+        let again = try await sync(e, SyncItem(id: id, syncSeq: 2, deleted: true))
+        XCTAssertEqual(again.trashed, [".trash/2026-12-15-1205-abcdef12.md"])
+        XCTAssertEqual(try j.manifest(id)?.tombstoned, true)
+    }
+
     func testEditedTombstoneIsLeftAndFlagged() async throws {
         let j = try RecoveryJournal(directory: tmp.appendingPathComponent("j"))
         let e = try engine(j)

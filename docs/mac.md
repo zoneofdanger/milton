@@ -371,9 +371,10 @@ signed for distribution yet; the voice API it calls has been live since 2026-12-
   it out and again before every `PUT` and probe. The voice API's address is
   `https://voice.meetmilton.com` unless `voiceAPIBaseURL` names HTTPS on `meetmilton.com`
   or a subdomain (loopback HTTP only in a debug build). No HTTP redirect is ever followed.
-- The Mac re-checks the FLAC's size and SHA-256 before uploading. If it changed and the
-  segments are intact, the recording is encoded again from them (under a new recording
-  id); otherwise it is held for the person.
+- The Mac re-checks the FLAC's size and SHA-256 before uploading. If it changed (or is
+  provably missing) and the segments are intact, the recording is encoded again from them
+  (under a new recording id); otherwise it is held for the person. A FLAC or segment that
+  cannot be looked at or read is neither: the upload waits and tries again.
 - Local audio is deleted only when `POST …/finalize` answers 200 for this recording's own
   id with `transcribing`, `transcript_ready`, `summarizing`, `ready` or `summary_failed`.
   Anything else keeps it. If, after that answer, its files cannot all be removed, it waits
@@ -560,7 +561,9 @@ signed for distribution yet; the voice API it calls has been live since 2026-12-
 - On a deletion, an unmodified file moves to `~/Transcripts/.trash/` and an edited one stays,
   flagged `tombstoned_local_edit`. The file is hashed again after the move, so one saved in
   between goes back in place (or, if a new file took the place meanwhile, stays in `.trash`
-  and is reported there) rather than being trashed as unedited. Audio the journal still holds under that id is never
+  and is reported there) rather than being trashed as unedited. A transcript that cannot
+  be looked at (its folder unreachable) is not taken for gone: the deletion fails like any
+  item and is tried again, so the cursor never moves past it with the file left in place. Audio the journal still holds under that id is never
   deleted (a recording folder that cannot be looked at counts as holding audio): uploaded again under a new id if finalize was never asked (the Mac was offline
   over a day and the server reaped the stale upload), otherwise kept as deleted on Milton
   (see Upload). Deleting from the app discards the local audio first, so its own deletion

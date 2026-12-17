@@ -329,7 +329,9 @@ public actor TranscriptSyncEngine {
         manifest.syncSeq = item.syncSeq
         manifest.tombstoned = false
         let fm = FileManager.default
-        if !fm.fileExists(atPath: url.path) {
+        // Removed only when the system says so (`FileProbe`): a file that cannot be looked at
+        // throws, and the item is tried again.
+        if try !FileProbe.exists(url.path) {
             // Unchanged on the server and removed by the person: leave it removed.
             if existing?.lastSyncedSHA256 == newSHA {
                 report.unchanged += 1
@@ -566,7 +568,10 @@ public actor TranscriptSyncEngine {
         guard var m = try journal.manifest(item.id, in: scope) else { return nil }
         m.syncSeq = item.syncSeq
         let url = root.appendingPathComponent(m.relativePath)
-        if FileManager.default.fileExists(atPath: url.path) {
+        // Absent only when the system says so (`FileProbe`): a file that cannot be looked at
+        // (its folder unreachable) throws, so the item is kept and tried again rather than
+        // committed with an unedited transcript left out of the trash.
+        if try FileProbe.exists(url.path) {
             if try FileDigest.sha256Hex(smallFile: url) == m.lastSyncedSHA256 {
                 // Moved first and checked after, so a save between a check and the move is
                 // never trashed as unedited: an edited file goes back (or, if a new one took

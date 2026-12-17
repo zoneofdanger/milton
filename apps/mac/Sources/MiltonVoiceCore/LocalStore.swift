@@ -185,14 +185,15 @@ public actor LocalStore {
         return row.syncSeq
     }
 
-    /// The transcript file sync wrote for `id` under `root` for the shown account, if it is
-    /// still there.
+    /// The transcript file sync wrote for `id` under `root` for the shown account, unless it
+    /// is provably gone (`FileProbe`): one that cannot be looked at is returned, so Reveal
+    /// and Copy say why rather than "not there yet".
     public func transcriptFile(_ id: String, root: URL) async -> URL? {
         guard let shown = (try? await shownAccount()) ?? nil,
               let rel = (try? journal.manifest(id, in: .init(account: shown, root: root.standardizedFileURL.path)))??.relativePath
         else { return nil }
         let url = root.appendingPathComponent(rel)
-        return FileManager.default.fileExists(atPath: url.path) ? url : nil
+        return (try? FileProbe.exists(url.path)) == false ? nil : url
     }
 
     /// Its text, read here rather than on the caller's thread.

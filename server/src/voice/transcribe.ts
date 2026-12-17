@@ -162,13 +162,34 @@ const WINDOW_COPY_DELETE_MS = 10_000;
  * provider returns track times. A spliced one (skip) is its pieces joined,
  * sent from 0 with its speech regions in that joined time, and every time
  * in its reply is mapped back to the track: one in the shared audio from the
- * window's start, one after it from the end of the skip. */
+ * window's start, one after it from the end of the skip. A time exactly on
+ * the splice is before the skip when it ends a range begun before it, and
+ * after it when it starts a range that goes on; a range of no length there
+ * (a word missing a timestamp, placed at its neighbour's: gemini-transcribe,
+ * timedWords; or an untimed part, at the end of the one before) stays on the
+ * side of what came just before it in the reply. So no range is stretched
+ * across the skip, and none is moved apart from the words beside it. */
 function splice(w: TranscribeWindow) {
   const pieces = windowPieces(w);
   const skip = w.skip;
   const lead = pieces[0]!.endMs - pieces[0]!.startMs;
-  const toTrack = (t: number) =>
-    !skip ? t : t < lead ? w.startMs + t : skip.endMs + (t - lead);
+  /** The range in track time, and whether its end is before the skip;
+   * `prior`: whether what came just before it ended before the skip. */
+  const mapRange = <R extends TimeRange>(r: R, prior: boolean) => {
+    const startBefore =
+      r.startMs < lead || (r.startMs === lead && r.endMs === lead && prior);
+    const endBefore = r.endMs < lead || (r.endMs === lead && startBefore);
+    const at = (t: number, before: boolean) =>
+      before ? w.startMs + t : skip!.endMs + (t - lead);
+    return {
+      range: {
+        ...r,
+        startMs: at(r.startMs, startBefore),
+        endMs: at(r.endMs, endBefore),
+      },
+      endBefore,
+    };
+  };
   return {
     offsetMs: skip ? 0 : w.startMs,
     /** The window's samples, from samples holding the track from baseMs. */
@@ -202,16 +223,22 @@ function splice(w: TranscribeWindow) {
     },
     toTrack(utterances: TranscribedUtterance[]): TranscribedUtterance[] {
       if (!skip) return utterances;
-      return utterances.map((u) => ({
-        ...u,
-        startMs: toTrack(u.startMs),
-        endMs: toTrack(u.endMs),
-        words: u.words.map((word) => ({
-          ...word,
-          startMs: toTrack(word.startMs),
-          endMs: toTrack(word.endMs),
-        })),
-      }));
+      let prior = false;
+      return utterances.map((u) => {
+        const { range, endBefore } = mapRange(u, prior);
+        prior = endBefore;
+        // A word's neighbour before it is the word before, or for the first
+        // the utterance's start.
+        let before = range.startMs < skip.endMs;
+        return {
+          ...range,
+          words: u.words.map((word) => {
+            const mapped = mapRange(word, before);
+            before = mapped.endBefore;
+            return mapped.range;
+          }),
+        };
+      });
     },
   };
 }

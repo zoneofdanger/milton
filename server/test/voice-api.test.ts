@@ -2884,7 +2884,7 @@ test("a call returned as one part per track is stored as alternating turns, blee
   expect(result.billed_seconds).toBe(12);
 });
 
-test("after a long pause a window sends the 30 s before the cut spliced to the next speech, and its times map back to the track", async () => {
+test("after a long pause a window sends the 30 s before the cut spliced to the next speech, and its times map back to the track, those ending on the splice before the pause", async () => {
   const MIN = 60_000;
   // Remote speech for 8 minutes, 18 minutes of silence, then 4 minutes.
   const gcs = fakeGcs();
@@ -2914,24 +2914,34 @@ test("after a long pause a window sends the 30 s before the cut spliced to the n
       calls.push({ offsetMs: input.offsetMs, durationMs: input.durationMs });
       const at = (localMs: number) => input.offsetMs + localMs;
       const end = input.durationMs;
+      // Heard up to the cut (the end of the shared audio): three words, one
+      // ending on the cut with no start offset (so of no length there), and
+      // an untimed utterance in the last second.
+      const upTo = (label: string, cut: number) => [
+        say(label, [
+          word("alpha", at(cut - 4_000)),
+          word("bravo", at(cut - 3_400)),
+          word("charlie", at(cut - 2_800)),
+          { text: "over", startMs: at(cut), endMs: at(cut) },
+        ]),
+        {
+          speakerLabel: label,
+          startMs: at(cut - 1_000),
+          endMs: at(cut),
+          text: "Right.",
+          words: [],
+        },
+      ];
       const utterances =
         calls.length === 1
           ? // The first window ends a second after the speech before the pause.
+            upTo("A", end)
+          : // The second: the same in its spliced shared audio (which ends a
+            // second after the speech too), then speech 4 minutes on. What
+            // ends on the splice is mapped before the pause, so it stays the
+            // first window's, never stretched over the pause nor heard twice.
             [
-              say("A", [
-                word("alpha", at(end - 4_000)),
-                word("bravo", at(end - 3_400)),
-                word("charlie", at(end - 2_800)),
-              ]),
-            ]
-          : // The second: the same words in its spliced shared audio (which
-            // ends a second after them too), then speech 4 minutes on.
-            [
-              say("B", [
-                word("alpha", at(30_000 - 4_000)),
-                word("bravo", at(30_000 - 3_400)),
-                word("charlie", at(30_000 - 2_800)),
-              ]),
+              ...upTo("B", 30_000),
               say("B", [
                 word("delta", at(end - 3_000)),
                 word("echo", at(end - 2_400)),
@@ -2996,6 +3006,8 @@ test("after a long pause a window sends the 30 s before the cut spliced to the n
       8 * MIN - 1_400,
       "alpha bravo charlie",
     ],
+    ["system:speaker_1", 8 * MIN, 8 * MIN + 1_000, "Right."],
+    ["system:speaker_1", 8 * MIN + 1_000, 8 * MIN + 1_000, "over"],
     ["system:speaker_1", 30 * MIN - 3_000, 30 * MIN - 2_000, "delta echo"],
   ]);
   expect(keptWhenCounted).toEqual([true, true]);

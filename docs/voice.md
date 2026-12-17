@@ -270,7 +270,10 @@ once its windows end (detached, not left for the collector).
     sent whole (its `gs://` object); otherwise each window is written as verbatim FLAC
     under `stt-raw/` and its copy deleted as the window ends (within
     `WINDOW_COPY_DELETE_MS`). A spliced window is sent as one file from 0, and its
-    reply's times are mapped back to the track.
+    reply's times are mapped back to the track: a time on the splice that ends a range
+    begun before it stays before the pause, one that starts a range after it, and a
+    range of no length there (a word missing a timestamp) stays beside what came just
+    before it, so nothing is stretched across the pause or heard twice.
   - **The pool.** Windows run `WINDOW_CONCURRENCY` at a time: a track with more than one
     window runs its own (with any track waiting with one window) before the next track
     is read; tracks of one window each run together. A window starts only if the time

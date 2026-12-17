@@ -1,3 +1,4 @@
+@preconcurrency import AVFoundation
 import AppKit
 import XCTest
 @testable import MiltonVoiceCore
@@ -25,10 +26,13 @@ final class UploadTests: TempDirTestCase {
             try s.append(track: "mic", samples: TestSignal.block(track: "mic", from: i, count: 16_000))
             i += 16_000
         }
+        // The app's path: its capture engine's sleep seal (here with no device attached).
+        let engine = CaptureEngine(session: s) { _ in }
+        try engine.prepareForTesting(micFormat: AVAudioFormat(standardFormatWithSampleRate: 16_000, channels: 1)!, systemFormat: nil)
         let center = NotificationCenter()
         final class Box: @unchecked Sendable { var seal: RecordingSession.SealReport?; var woke = false }
         let box = Box()
-        let controller = SleepSealController(center: center, onWillSleep: { box.seal = try? s.sealAll(reason: "will_sleep") },
+        let controller = SleepSealController(center: center, onWillSleep: { box.seal = try? engine.sealForSleep() },
                                              onWake: { box.woke = true })
         let before = backend.requestCount
         center.post(name: NSWorkspace.willSleepNotification, object: nil)

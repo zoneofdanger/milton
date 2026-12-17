@@ -314,7 +314,9 @@ export function voiceTranscripts(
       ];
       // Ranked among the newest SEARCH_CANDIDATES matching passages only:
       // the inner query picks them by key and recording time alone, and
-      // only those are joined back by key to be ranked and read.
+      // only those are joined back by key to be ranked and read. The key is
+      // the unique (user_id, recording_id, kind, chunk_index): the MCP login
+      // may not read a chunk's id (owner file 018).
       const rows = await db.query<{
         recording_id: string;
         title: string | null;
@@ -324,14 +326,15 @@ export function voiceTranscripts(
         speaker_names: string[] | null;
         content: string;
       }>(sql`SELECT m.recording_id, r.title, m.recorded_at, m.kind, c.start_ms, c.speaker_names, c.content
-        FROM (SELECT c.id, c.recording_id, r.recorded_at, c.kind, c.chunk_index
+        FROM (SELECT c.recording_id, r.recorded_at, c.kind, c.chunk_index
           FROM websearch_to_tsquery('simple', ${input.query}) AS q(q),
           voice_recordings r
           JOIN voice_chunks c ON c.user_id = r.user_id AND c.recording_id = r.id
           WHERE ${sql.join(where, sql` AND `)}
           ORDER BY r.recorded_at DESC, c.recording_id, c.kind, c.chunk_index
           LIMIT ${SEARCH_CANDIDATES}) m
-        JOIN voice_chunks c ON c.id = m.id
+        JOIN voice_chunks c ON c.user_id = ${userId} AND c.recording_id = m.recording_id
+          AND c.kind = m.kind AND c.chunk_index = m.chunk_index
         JOIN voice_recordings r ON r.user_id = ${userId} AND r.id = m.recording_id,
         websearch_to_tsquery('simple', ${input.query}) AS q(q)
         ORDER BY ts_rank(c.tsv, q.q) DESC, m.recorded_at DESC, m.recording_id, m.kind, m.chunk_index

@@ -750,8 +750,8 @@ fetches, so they make no network or paid call.
   body is cancelled unread. A deadline or
   abort while the body streams keeps the name `TimeoutError` or `AbortError`
   (`ReplyAbortedError`). Every error after a successful reply arrived says so
-  (`replied`, `replyArrived`), so the caller counts the billed call. Text loses NUL
-  characters and lone surrogates, which Postgres would refuse. Errors carry the HTTP
+  (`replied`, `replyArrived`), so the caller counts the billed call. Text and speaker
+  labels lose NUL characters and lone surrogates, which Postgres would refuse. Errors carry the HTTP
   status, never the reply's text.
 - `summarize/gemini-summarize`: `gemini-4-hydrogen` through Vertex AI's `v1` API in
   `locations/global`, with low thinking and JSON output: a title, a one-line TL;DR, a

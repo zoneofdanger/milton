@@ -183,7 +183,8 @@ export function parseTranscribeResponse(
     )
       continue;
     utterances.push({
-      speakerLabel: t.speakerLabel,
+      // Stored as the speaker's raw label: as safe as the text.
+      speakerLabel: clean(t.speakerLabel),
       startMs,
       endMs,
       text,

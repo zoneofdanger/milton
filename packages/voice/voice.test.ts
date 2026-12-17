@@ -627,15 +627,20 @@ describe("gemini-3.5-transcribe", () => {
         speechRegions: [],
       }),
     ).toEqual({ utterances: [], audioSeconds: 1 });
-    // NUL and lone surrogates never reach Postgres.
-    const odd = part("spk:0", [["Hi\u0000\ud800", "0.100s", "0.300s"]]);
+    // NUL and lone surrogates never reach Postgres, in the text or the
+    // speaker's label.
+    const odd = part("spk:0\u0000\ud800", [
+      ["Hi\u0000\ud800", "0.100s", "0.300s"],
+    ]);
     odd.audioTranscription.text = "Hi\u0000\ud800";
-    expect(
-      parseTranscribeResponse(reply([odd]), {
-        offsetMs: 0,
-        speechRegions: [{ startMs: 0, endMs: 1_000 }],
-      }).utterances[0]!.text,
-    ).toBe("Hi\ufffd");
+    const [heard] = parseTranscribeResponse(reply([odd]), {
+      offsetMs: 0,
+      speechRegions: [{ startMs: 0, endMs: 1_000 }],
+    }).utterances;
+    expect([heard!.text, heard!.speakerLabel]).toEqual([
+      "Hi\ufffd",
+      "spk:0\ufffd",
+    ]);
   });
 
   test("refuses truncated, blocked and malformed replies", () => {

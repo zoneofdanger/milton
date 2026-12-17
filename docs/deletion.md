@@ -130,9 +130,8 @@ covers:
   the account row, refuses to run until that is on record; after the erase, a
   post-erase sweep must report nothing left before native cleanup. Each call names the
   deletion, which the worker checks before acting. A call works until it is done or its
-  budget is spent and then answers not finished; the job calls again in the same run
-  while its deadline allows a whole call, else in its next run
-  ([voice](voice.md#deletion)). Not finished leaves the deletion incomplete but not
+  budget is spent and then answers not finished; the job calls each phase once a run,
+  so it goes on in the next run ([voice](voice.md#deletion)). Not finished leaves the deletion incomplete but not
   failed, and logs no error. A purge that fails (no answer, a 5xx, an answer it cannot
   read) leaves the operation incomplete and retryable, logged as unexpected. Each step
   is called until it finishes, and is then recorded done once per operation and never

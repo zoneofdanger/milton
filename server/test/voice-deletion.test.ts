@@ -4,7 +4,7 @@
 // record in milton_app.voice_purge, and a purge that fails stops the deletion
 // before anything is erased. The worker runs in process over a stand-in
 // Cloud Storage; fictional people and words only.
-import { expect, setSystemTime, spyOn, test } from "bun:test";
+import { expect, spyOn, test } from "bun:test";
 import { sql } from "drizzle-orm";
 import { appFor, browser, deletionFixture, operationIn } from "./auth-fixtures";
 import type { VoicePurgeConfig } from "../src/config";
@@ -12,7 +12,6 @@ import { finishStalled, type FinishConfig } from "../scripts/finish";
 import { createVoiceWorker } from "../src/voice/worker";
 import { voiceStore } from "../src/voice/store";
 import { WORKER_SECRET_HEADER } from "../src/voice/tasks";
-import { PURGE_BUDGET_MS } from "../src/voice/purge-client";
 import {
   fakeGcs,
   fakeProvider,
@@ -46,11 +45,10 @@ async function voiceDeletion() {
   );
   // Every purge call, with whether the account's row still existed then.
   const calls: { phase: string; account: number }[] = [];
-  // down: no answer. answers: replies given instead of the worker's, each
-  // after `spend` ms of the call's time.
+  // down: no answer. answers: replies given instead of the worker's.
   const state = {
     down: false,
-    answers: [] as { body: unknown; spend: number }[],
+    answers: [] as unknown[],
   };
   const voicePurge: VoicePurgeConfig = {
     url: "http://127.0.0.1:9",
@@ -65,9 +63,8 @@ async function voiceDeletion() {
         ).length,
       });
       const given = state.answers.shift();
-      if (!given) return worker(new Request(input, init));
-      setSystemTime(new Date(Date.now() + given.spend));
-      return Response.json(given.body);
+      if (given === undefined) return worker(new Request(input, init));
+      return Response.json(given);
     },
   };
   // A finalized recording's audio and an upload still open.
@@ -227,7 +224,7 @@ test("voice stops at the person's confirmation, before any milton-finish run: a 
   }
 }, 30000);
 
-test("not finished is no error: a call that spent its budget is made again in the run, a sooner one (an old worker's answers) waits for the next run, and nothing is logged", async () => {
+test("not finished is no error: the phase waits for the next run, one call a run, and nothing is logged", async () => {
   const { fixture, calls, state, confirm, finish, purgeRow } =
     await voiceDeletion();
   const errors = spyOn(console, "error");
@@ -235,31 +232,19 @@ test("not finished is no error: a call that spent its budget is made again in th
   try {
     expect((await confirm()).status).toBe(202);
     // A worker from before this change: { finished: false, more: true } and
-    // { remaining: 0 } are not finished, and come back at once.
-    state.answers = [
-      { body: { finished: false, more: true }, spend: 0 },
-      { body: { remaining: 0 }, spend: 0 },
-    ];
+    // { remaining: 0 } are not finished.
+    state.answers = [{ finished: false, more: true }, { remaining: 0 }];
     expect(await finish()).toEqual({ found: 1, finished: 0, failed: 0 });
     expect(await finish()).toEqual({ found: 1, finished: 0, failed: 0 });
     expect(calls.map((c) => c.phase)).toEqual(["pre-erase", "pre-erase"]);
     expect(await purgeRow()).toEqual({ pre: false, purged: false });
     expect((await fixture.remains()).account).toBe(1);
-    // A call that worked its whole budget: called again at once.
-    calls.length = 0;
-    state.answers = [{ body: { finished: false }, spend: PURGE_BUDGET_MS }];
     expect(await finish()).toEqual({ found: 1, finished: 1, failed: 0 });
-    expect(calls.map((c) => c.phase)).toEqual([
-      "pre-erase",
-      "pre-erase",
-      "post-erase",
-    ]);
     expect(errors).not.toHaveBeenCalled();
     for (const spy of others)
       for (const [line] of spy.mock.calls)
         expect(String(line)).not.toMatch(/ERROR|unexpected_error/);
   } finally {
-    setSystemTime();
     errors.mockRestore();
     for (const spy of others) spy.mockRestore();
     await fixture.dispose();

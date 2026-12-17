@@ -469,8 +469,7 @@ found. A 5xx means something is wrong.
   any other readable 2xx, or Cloud Run's 429 with no instance free, is not finished. It
   waits at most `PURGE_TIMEOUT_MS` and starts no call that could end after
   `RUN_DEADLINE_MS` (`server/scripts/finish.ts`).
-- A call that worked its whole budget is made again at once while the deadline allows;
-  a sooner answer waits for the job's next run.
+- Each phase gets one call a run; not finished goes on in the job's next run.
 - Not finished is expected and logs nothing; a deletion unfinished for 24 hours pages
   through `lifecycle_stalled`.
 - The orphan sweep is the last backstop for an object that appeared late.

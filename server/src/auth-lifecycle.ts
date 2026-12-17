@@ -6,7 +6,6 @@ import type {
   VoicePurgeConfig,
 } from "./config";
 import {
-  PURGE_BUDGET_MS,
   PURGE_TIMEOUT_MS,
   voicePurgeClient,
   type PurgePhase,
@@ -354,24 +353,18 @@ async function voicePurgeRequired(
 /** The voice purge as milton-finish runs it: the worker's client, and the
  * time (epoch ms) no call of it may end after. */
 type PurgeRun = { call: VoicePurge; until: number };
-/** One purge phase in one advance, called again while it answers not
- * finished after working its whole budget (PURGE_BUDGET_MS), so it stopped
- * with work left, and another call can end by `until`. An answer sooner
- * (Cloud Run had no instance free, objects the worker could not delete, a
- * worker from before this budget) would only come again at once, so the
- * phase waits for the deletion's next attempt. Whether it finished. */
+/** One purge phase in one advance: one call, made only if it can end by
+ * `until`. Not finished (its budget spent, Cloud Run had no instance free,
+ * objects the worker could not delete) waits for the deletion's next
+ * attempt, so a larger account takes another run. Whether it finished. */
 async function purgePhase(
   purge: PurgeRun,
   operationId: string,
   userId: string,
   phase: PurgePhase,
 ) {
-  while (Date.now() + PURGE_TIMEOUT_MS <= purge.until) {
-    const began = Date.now();
-    if (await purge.call(operationId, userId, phase)) return true;
-    if (Date.now() - began < PURGE_BUDGET_MS) return false;
-  }
-  return false;
+  if (Date.now() + PURGE_TIMEOUT_MS > purge.until) return false;
+  return purge.call(operationId, userId, phase);
 }
 /** Voice's pre-erase, called until finished and then recorded, once per
  * deletion: the worker marks the account deleting (no voice write or stage

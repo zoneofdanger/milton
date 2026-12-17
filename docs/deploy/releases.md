@@ -148,7 +148,7 @@ Peter's go, in this order:
    `ENABLED` and aimed at the worker, the bucket's one-day rules for `staging/` and
    `stt-raw/`, its soft delete at 0 and versioning off, public access prevention
    `enforced` and uniform access on, the reap job sending the worker secret header,
-   and who may read or write the bucket's objects; each service's latest ready
+   and every grant on the bucket; each service's latest ready
    revision serving all traffic is checked too, so run it again after the traffic
    moves); a line it cannot settle stops the release. Until step 12 is applied it
    prints two lines for Gemini's read (the conditional grant missing, the

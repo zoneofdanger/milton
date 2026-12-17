@@ -474,8 +474,9 @@ test("the reap job must send the worker's secret, and the bucket must grant obje
     `bucket milton-voice-app: does not grant roles/storage.objectViewer to ${gemini.member} under condition "gemini-reads-sent-audio"`,
     `bucket milton-voice-app: also grants roles/storage.objectViewer to ${gemini.member} unconditionally`,
   ]);
-  // A condition of the same title that reads more, an extra reader and a
-  // custom role are named; a role that cannot read objects is not.
+  // A condition of the same title that reads more, an extra reader, a
+  // custom role and any other role (this one lists every object's name)
+  // are named.
   const wider = live();
   const bindings = (wider.bucketPolicy as any).bindings;
   bindings.find((b: any) => b.condition).condition.expression =
@@ -496,6 +497,7 @@ test("the reap job must send the worker's secret, and the bucket must grant obje
     `bucket milton-voice-app: also grants roles/storage.objectViewer to ${gemini.member} under condition "gemini-reads-sent-audio" with another expression than the file's`,
     "bucket milton-voice-app: also grants roles/storage.objectViewer to allUsers unconditionally",
     "bucket milton-voice-app: also grants projects/fictional/roles/reader to user:fictional@example.com unconditionally",
+    "bucket milton-voice-app: also grants roles/storage.legacyBucketReader to user:fictional@example.com unconditionally",
   ]);
   // A policy that could not be read grants nothing the file declares.
   expect(drift(settings, { ...live(), bucketPolicy: {} })).toHaveLength(

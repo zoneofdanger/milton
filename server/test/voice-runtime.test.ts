@@ -127,6 +127,11 @@ test("milton-finish's constants are the declared job's, and one run fits a voice
   // the worker's request outlasts the call.
   expect(PURGE_BUDGET_MS).toBeGreaterThan(ACCOUNT_SETTLE_SECONDS * 1000);
   expect(PURGE_TIMEOUT_MS).toBeLessThan(worker.timeoutSeconds * 1000);
+  // A row batch begun just before the budget ran out ends before the client
+  // stops waiting.
+  expect(PURGE_BUDGET_MS + VOICE_STATEMENT_TIMEOUT_MS).toBeLessThan(
+    PURGE_TIMEOUT_MS,
+  );
   // The operation a run starts first: Stripe's step, a whole pre-erase call,
   // the erase and a whole post-erase call, by the purge's deadline; what
   // follows its last call fits in the rest of the task's time.

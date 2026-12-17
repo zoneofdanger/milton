@@ -105,6 +105,9 @@ export async function finishStalled(
   config: FinishConfig,
   { clock = () => Date.now() }: { clock?: () => number } = {},
 ): Promise<FinishResult> {
+  // The purge's deadline is on the real clock, as purgePhase reads it, from
+  // the run's start.
+  const until = Date.now() + RUN_DEADLINE_MS;
   const started = clock();
   const db = database(config);
   const rows = z
@@ -115,8 +118,7 @@ export async function finishStalled(
         stalledOperations(config.issuer, Math.floor(started / TURN_MS)),
       ),
     );
-  // The purge's deadline is on the real clock, as purgePhase reads it.
-  const purge = finishPurge(config.voicePurge, Date.now() + RUN_DEADLINE_MS);
+  const purge = finishPurge(config.voicePurge, until);
   let finished = 0;
   let failed = 0;
   for (const row of rows) {

@@ -574,11 +574,11 @@ reason.
   with no pre-erase" branch: removing it changes deletion, worth doing only once the
   fence has run in production.
 - A window's count of unreadable replies stays in its `stt-raw/` marker, keyed by the
-  person's Retry count, apart from the recording's `attempts`: a long call's tries
-  end with progress and spend no slot, so one window that is unreadable every time
-  needs a count of its own to end. Folding it into `attempts` (every unreadable reply
-  spends a slot) is simpler and changes when a long call fails; reconsider it with
-  measurements from real long calls.
+  person's Retry count, apart from the recording's `attempts`: it ends a window that
+  is unreadable every time after `UNREADABLE_TRIES` paid calls for each Retry, instead
+  of one paid call on every try of the whole schedule. Folding it into `attempts`
+  (every unreadable reply spends a slot) is simpler and changes when a long call
+  fails; reconsider it with measurements from real long calls.
 - The drift script compares `milton-finish`'s task timeout, retries, schedule and
   trigger state, not its trigger's target or service accounts: a trigger that cannot
   start the job is caught by the missed-run alert within 45 minutes, and the script

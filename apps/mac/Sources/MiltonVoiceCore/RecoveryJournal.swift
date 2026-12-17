@@ -311,6 +311,7 @@ public final class RecoveryJournal: @unchecked Sendable {
       server_id TEXT PRIMARY KEY, account TEXT NOT NULL, title TEXT, recorded_at TEXT,
       reason TEXT NOT NULL, tried_at REAL NOT NULL, local_id TEXT);
     CREATE INDEX library_items_newest ON library_items(account, deleted, recorded_at DESC, recording_id);
+    CREATE INDEX library_items_by_seq ON library_items(account, sync_seq);
     CREATE INDEX anchors_by_track ON anchors(recording_id, track, sample_index);
     CREATE INDEX recordings_by_state ON recordings(state, created_at);
     CREATE INDEX route_changes_by_recording ON route_changes(recording_id);

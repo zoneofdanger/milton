@@ -442,6 +442,9 @@ final class AppModel {
                         lastError = "Recording could not start, and its files could not be removed: \(Self.describe(error))"
                     }
                 }
+                // Whichever way it ended (discarded, held for Upload anyway or Discard, or
+                // listed as not yet deleted), an open menu or library shows it now.
+                await refreshLocal()
             }
         }
     }

@@ -329,14 +329,17 @@ export function createVoiceApi(config: VoiceApiConfig, deps: VoiceApiDeps) {
     }
   }
 
-  /** Ends sessions no row will track, best effort: a session left open
-   * can only write its staging object, which expires in a day and which
-   * finalize reads only at the generation it checked. */
+  /** Ends sessions no row will track, best effort and within the clean-up
+   * deadline: a session left open can only write its staging object, which
+   * expires in a day and which finalize reads only at the generation it
+   * checked. */
   async function endSessions(sessions: UploadSession[]) {
+    const signal = cleanupSignal();
     for (const uri of sessionUris(sessions))
-      await deps.gcs
-        .abortUploadSession(uri)
-        .catch((error) => logUnexpected("voice_abort_session", error));
+      await deps.gcs.abortUploadSession(uri, { signal }).catch((error) => {
+        if (!stoppedByBudget(error, signal.aborted))
+          logUnexpected("voice_abort_session", error);
+      });
   }
 
   app.post(

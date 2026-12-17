@@ -91,28 +91,6 @@ sheet, report, AI) and plain text on security screens and anything an AI reads.
       retired with that design. Full argument: PR #67 (closed unmerged) and its
       description's Round 2 section.
 
-- [ ] #50 (server, low, blocked: workers from before the voice hardening release)
-      **Simplify voice once the hardening release has settled.** Recorded 2026-12-17 from
-      the last review of the voice hardening branch; none of it is built.
-
-      - Once no worker from before that release can answer: move the storage purge out of
-        the account-deletion page request (the page answers 202 for an account with voice,
-        and `milton-finish` purges with one budget). Then delete what exists only for the
-        page's 60 s request: the `more` answer and the three answer shapes, the per-phase
-        call cap (`PURGE_CALLS_PER_PHASE`), `bounded()` and the statement-deadline logging
-        rule (`withStatementDeadline`), the step and clear margins (`PURGE_STEP_MIN_MS`,
-        `UPLOAD_CLEAR_MS`), `ERASE_MS`, and the "writing erased without a pre-erase" branch
-        once a read-only count shows none is left. Consider dropping the post-erase phase.
-      - Let the save of a reply that arrived use its own short bound instead of the
-        stage's abort signal.
-      - Re-check the time left right before a provider call.
-      - Pass the just-inserted speakers and segments to the chunk builder instead of
-        reading them back.
-      - Skip the orphan sweep for some hours after a full walk.
-      - Map speakers to short tags in the summary prompt.
-      - Decide the voice API's memory or concurrency: 512 MiB at concurrency 40 against
-        sync pages of 8 MiB each.
-
 - [ ] #36 (server, low, founder, blocked: a longer period of active users and usage)
       **Pool what people delete from AI drafts, opt-in.** Across accounts, count the phrases
       people remove between an AI's first draft and the final they accept. Plain code does the
@@ -147,6 +125,28 @@ sheet, report, AI) and plain text on security screens and anything an AI reads.
       Counted 2026-11-18 on Peter's 35 memos: 20 changed, but only one exact change
       recurred and no habit reached 15 examples, so the blocker is examples of one
       habit, not total memos.
+
+- [ ] #50 (server, low, blocked: workers from before the voice hardening release)
+      **Simplify voice once the hardening release has settled.** Recorded 2026-12-17 from
+      the last review of the voice hardening branch; none of it is built.
+
+      - Once no worker from before that release can answer: move the storage purge out of
+        the account-deletion page request (the page answers 202 for an account with voice,
+        and `milton-finish` purges with one budget). Then delete what exists only for the
+        page's 60 s request: the `more` answer and the three answer shapes, the per-phase
+        call cap (`PURGE_CALLS_PER_PHASE`), `bounded()` and the statement-deadline logging
+        rule (`withStatementDeadline`), the step and clear margins (`PURGE_STEP_MIN_MS`,
+        `UPLOAD_CLEAR_MS`), `ERASE_MS`, and the "writing erased without a pre-erase" branch
+        once a read-only count shows none is left. Consider dropping the post-erase phase.
+      - Let the save of a reply that arrived use its own short bound instead of the
+        stage's abort signal.
+      - Re-check the time left right before a provider call.
+      - Pass the just-inserted speakers and segments to the chunk builder instead of
+        reading them back.
+      - Skip the orphan sweep for some hours after a full walk.
+      - Map speakers to short tags in the summary prompt.
+      - Decide the voice API's memory or concurrency: 512 MiB at concurrency 40 against
+        sync pages of 8 MiB each.
 
 ## Agents find and set up Milton
 

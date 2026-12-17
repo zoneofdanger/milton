@@ -34,7 +34,8 @@
     "maxConcurrentDispatches": 2,
     "maxAttempts": 5,
     "minBackoff": "30s",
-    "maxBackoff": "300s"
+    "maxBackoff": "300s",
+    "state": "RUNNING"
   },
   "scheduler": {
     "name": "milton-voice-reap",
@@ -42,7 +43,17 @@
     "timeZone": "Etc/UTC",
     "attemptDeadline": "300s",
     "retryCount": 0,
+    "state": "ENABLED",
+    "httpMethod": "POST",
+    "target": "milton-voice-worker",
     "uri": "/internal/voice/reap",
     "invoker": "milton-voice-tasks@milton-510506.iam.gserviceaccount.com"
+  },
+  "bucket": {
+    "name": "milton-voice-app",
+    "deleteAfterDays": {
+      "staging/": 1,
+      "stt-raw/": 1
+    }
   }
 }

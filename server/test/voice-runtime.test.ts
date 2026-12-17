@@ -63,6 +63,13 @@ test("the committed voice settings hold every relation the code relies on", () =
     2_880_000,
   );
   expect(settings.scheduler.uri).toBe("/internal/voice/reap");
+  expect(settings.scheduler.target).toBe("milton-voice-worker");
+  // Kept windows and staged uploads go after a day; finalized audio has no
+  // rule (its retention is the code's).
+  expect(settings.bucket.deleteAfterDays).toEqual({
+    "staging/": 1,
+    "stt-raw/": 1,
+  });
   expect(worker.invokers).toContain(
     `serviceAccount:${settings.scheduler.invoker}`,
   );
@@ -75,8 +82,12 @@ test("the committed voice settings hold every relation the code relies on", () =
 });
 
 test("the drift check names each setting production does not hold, and never a value outside the file", () => {
-  const service = (s: (typeof settings.services)["milton-voice"]) => ({
+  const service = (
+    s: (typeof settings.services)["milton-voice"],
+    url: string,
+  ) => ({
     service: {
+      status: { url },
       metadata: {
         annotations: {
           "run.googleapis.com/ingress": s.ingress,
@@ -108,8 +119,11 @@ test("the drift check names each setting production does not hold, and never a v
   });
   const live = (): Described => ({
     services: {
-      "milton-voice": service(api),
-      "milton-voice-worker": service(worker),
+      "milton-voice": service(api, "https://milton-voice-fictional.a.run.app"),
+      "milton-voice-worker": service(
+        worker,
+        "https://milton-voice-worker-fictional.a.run.app",
+      ),
     },
     queue: {
       name: `projects/${settings.project}/locations/${settings.region}/queues/${settings.queue.name}`,
@@ -128,11 +142,26 @@ test("the drift check names each setting production does not hold, and never a v
       timeZone: "Etc/UTC",
       attemptDeadline: "300s",
       retryConfig: { maxBackoffDuration: "3600s" },
+      state: "ENABLED",
       httpTarget: {
         uri: "https://milton-voice-worker-fictional.a.run.app/internal/voice/reap",
         httpMethod: "POST",
         headers: { "X-Voice-Worker-Secret": "fictional-secret-never-printed" },
-        oidcToken: { serviceAccountEmail: settings.scheduler.invoker },
+        oidcToken: {
+          serviceAccountEmail: settings.scheduler.invoker,
+          audience: "https://milton-voice-worker-fictional.a.run.app",
+        },
+      },
+    },
+    bucket: {
+      name: settings.bucket.name,
+      lifecycle_config: {
+        rule: [
+          {
+            action: { type: "Delete" },
+            condition: { age: 1, matchesPrefix: ["staging/", "stt-raw/"] },
+          },
+        ],
       },
     },
   });
@@ -153,17 +182,40 @@ test("the drift check names each setting production does not hold, and never a v
   (changed.scheduler as any).schedule = "*/30 * * * *";
   (changed.scheduler as any).httpTarget.headers["X-Voice-Worker-Secret"] =
     "another-fictional-secret";
+  (changed.queue as any).state = "PAUSED";
+  (changed.scheduler as any).state = "PAUSED";
+  (changed.scheduler as any).httpTarget.oidcToken.audience =
+    "https://milton-voice-fictional.a.run.app";
+  (changed.bucket as any).lifecycle_config.rule[0].condition.matchesPrefix = [
+    "staging/",
+  ];
   const lines = drift(settings, changed);
   expect(lines).toEqual([
     "milton-voice-worker: concurrency is 4, the file says 1",
     "milton-voice-worker: maxInstances is 10, the file says 3",
     `milton-voice-worker: invokers is ${JSON.stringify(["allUsers", ...[...worker.invokers].sort()])}, the file says ${JSON.stringify(worker.invokers)}`,
     "queue milton-voice: maxAttempts is 100, the file says 5",
+    'queue milton-voice: state is "PAUSED", the file says "RUNNING"',
     'scheduler milton-voice-reap: schedule is "*/30 * * * *", the file says "*/5 * * * *"',
+    'scheduler milton-voice-reap: state is "PAUSED", the file says "ENABLED"',
+    "scheduler milton-voice-reap: OIDC audience is not milton-voice-worker's URL",
+    'bucket milton-voice-app: lifecycle is ["Delete staging/ after 1 days"], the file says ["Delete staging/ after 1 days","Delete stt-raw/ after 1 days"]',
+  ]);
+  // A job aimed at another host, or no audience (the target URI is used).
+  const elsewhere = live();
+  (elsewhere.scheduler as any).httpTarget.uri =
+    "https://milton-voice-fictional.a.run.app/internal/voice/reap";
+  delete (elsewhere.scheduler as any).httpTarget.oidcToken.audience;
+  expect(drift(settings, elsewhere)).toEqual([
+    'scheduler milton-voice-reap: target is "another host", the file says "milton-voice-worker"',
+    "scheduler milton-voice-reap: OIDC audience is not milton-voice-worker's URL",
   ]);
   expect(lines.join("\n")).not.toContain("secret");
+  expect(lines.join("\n")).not.toContain("run.app");
   expect(drift(settings, { ...live(), services: {} })).toEqual([
     "milton-voice: not described",
     "milton-voice-worker: not described",
+    'scheduler milton-voice-reap: target is "another host", the file says "milton-voice-worker"',
+    "scheduler milton-voice-reap: OIDC audience is not milton-voice-worker's URL",
   ]);
 });

@@ -311,26 +311,29 @@ Live since 2026-12-16 ([voice](../voice.md); what serves now is in
   internal-and-cloud-load-balancing like app and MCP. `allUsers` may invoke it; the API
   checks the Milton Voice token itself (it takes no connection key, so it keeps no
   per-caller attempt limit). Its `VOICE_ORIGIN` is also the token audience auth issues
-  for, `https://voice.meetmilton.com`; an `MCP_RESOURCE` left in its secret is unused. 512 MiB, 1 CPU, concurrency 40, 60 s, 0 to 3 instances.
+  for, `https://voice.meetmilton.com`; an `MCP_RESOURCE` left in its secret is unused. Its
+  size, concurrency, timeout and instances are in `server/deploy/voice-runtime.json`.
 - **`milton-voice-worker`** (`node server/dist/voice-worker.js`, as
-  `milton-voice-worker@`) is private, with concurrency 1, 4 GiB of memory, 2 CPUs and a
-  900 s request timeout: a 4-hour call's two tracks of samples and four transcription
-  windows fit in one instance ([voice](../voice.md#the-worker)). Its ingress is `all`, because Cloud
+  `milton-voice-worker@`) is private, one request per instance, sized so a 4-hour call's
+  two tracks of samples and four transcription windows fit in one instance
+  ([voice](../voice.md#the-worker); the numbers are in `voice-runtime.json`). Its ingress is `all`, because Cloud
   Tasks, Cloud Scheduler and the other services call its `run.app` address; only
   `milton-voice-tasks@` (tasks and the reap job), `milton-app@` and `milton-admit@`
   (deletion's purge) hold `roles/run.invoker`.
 - **The settings the worker relies on** (each service's instances, timeout,
-  concurrency, ingress and invokers, the queue's dispatch cap and retries, the reap
-  job) are recorded in `server/deploy/voice-runtime.json`, which a test holds to the
-  code's constants and `server/scripts/voice-runtime.ts` compares with production
-  ([releases](releases.md#before-a-release)).
+  concurrency, ingress and invokers; the queue's dispatch cap, retries and state; the
+  reap job's schedule, deadline, retries, state, method, target and OIDC audience; the
+  bucket's lifecycle rules) are recorded in `server/deploy/voice-runtime.json`, which a
+  test holds to the code's constants and `server/scripts/voice-runtime.ts` compares with
+  production ([releases](releases.md#before-a-release)). This page does not repeat its
+  numbers.
 - **Scale to zero (Peter, 2026-12-16):** neither voice service keeps a warm instance, so
   the first request after idle waits for a start.
 - **Bucket `milton-voice-app`** (`us-east4`, uniform access, public access prevention
   enforced, no soft delete): `audio/` holds finalized tracks until their recording or
   account is deleted, with no lifecycle rule in v0 (Peter, 2026-12-16); objects under
   `staging/` and `stt-raw/` (provider windows and each window's transcript, kept so a
-  retry does not pay again) are deleted after one day. Both voice service accounts hold
+  retry does not pay again) are deleted by the lifecycle rules in `voice-runtime.json`. Both voice service accounts hold
   `roles/storage.objectAdmin` on it, and the Vertex AI Service Agent
   (`service-419545871671@gcp-sa-aiplatform.iam.gserviceaccount.com`)
   `roles/storage.objectViewer`, so Gemini can read a track sent as its `gs://` object.
@@ -355,13 +358,14 @@ Live since 2026-12-16 ([voice](../voice.md); what serves now is in
   share `stt-raw/<account>/<recording>/`; the `.flac` suffix does. Until the lead
   applies it, the bucket-wide grant stands.
 
-- **Queue `milton-voice`** (Cloud Tasks, `us-east4`): at most 2 dispatches at once, 5
-  attempts, 30 s to 300 s backoff. Both voice service accounts may enqueue
+- **Queue `milton-voice`** (Cloud Tasks, `us-east4`; dispatch cap, attempts and backoff
+  in `voice-runtime.json`). Both voice service accounts may enqueue
   (`roles/cloudtasks.enqueuer` on the queue) and act as `milton-voice-tasks@`
   (`roles/iam.serviceAccountUser`), whose OIDC token each task carries.
 - **Vertex AI:** `milton-voice-worker@` holds `roles/aiplatform.user` on the project.
-- **Scheduler `milton-voice-reap`** (`*/5 * * * *` UTC, 300 s deadline) POSTs
-  `/internal/voice/reap` with an OIDC token for the worker as `milton-voice-tasks@` and
+- **Scheduler `milton-voice-reap`** (schedule and deadline in `voice-runtime.json`) POSTs
+  `/internal/voice/reap` to the worker's own `run.app` URL with an OIDC token whose
+  audience is that URL, as `milton-voice-tasks@`, and
   the worker secret in `X-Voice-Worker-Secret`. A paused job cannot be run by hand:
   resume it first.
 - **Secrets:** `milton-voice-env` / `milton-voice-key` and `milton-voice-worker-env` /

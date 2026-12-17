@@ -133,7 +133,10 @@ signed for distribution yet; the voice API it calls has been live since 2026-12-
   chose it: if another account has signed in by the time the request would go out, nothing
   is sent (another account's 404 would only say it has no such recording) and it says so.
   A deletion Milton confirmed whose transcript sync wrote is still in place says "Deleted
-  on Milton; its transcript on this Mac will be removed at the next sync." A detail Milton cannot send says so with Try again, and
+  on Milton; its transcript on this Mac will be removed at the next sync." The ids checked
+  are the ones the deletion itself reports deleted (`DeleteOutcome.deletedIDs`), so Delete
+  everywhere on a held row (whose recording may already have a transcript, if finalize's
+  answer was lost and a sync brought it) is checked too. A detail Milton cannot send says so with Try again, and
   a detail already shown stays. Retry acts on the audio this Mac
   still holds when it holds it; otherwise, for a recording Milton reports as `failed` or
   `quota_paused`, it calls `POST /v1/recordings/:id/retry` and says what Milton answered:

@@ -227,14 +227,24 @@ public actor LocalStore {
 
     /// What Delete everywhere came to, for the control the person used.
     public enum DeleteOutcome: Sendable, Equatable {
-        /// Deleted on Milton (or already gone there), and this Mac's copy with it.
-        case deleted
+        /// Deleted on Milton (or already gone there), and this Mac's copy with it. `ids`: the
+        /// recordings on Milton deleted or found gone, whose transcripts on this Mac go at
+        /// the next sync.
+        case deleted(ids: [String])
         /// Deleted on Milton, but this Mac's copy could not all be removed yet (why): it stays
         /// listed as being cleaned up, and every pass tries again.
-        case deletedLeavingLocal(String)
+        case deletedLeavingLocal(String, ids: [String])
         /// Not deleted on Milton (why): the recording is still there, and shown. `localRemoved`:
         /// this Mac's copy was discarded before Milton was asked.
         case notDeleted(String, localRemoved: Bool = false)
+
+        /// The recordings on Milton this deletion deleted or found already gone.
+        public var deletedIDs: [String] {
+            switch self {
+            case .deleted(let ids), .deletedLeavingLocal(_, let ids): ids
+            case .notDeleted: []
+            }
+        }
     }
 
     /// Why an action made for one account did nothing: the account signed in changed first.
@@ -342,10 +352,14 @@ public actor LocalStore {
         if case .some(.some(let rec)) = try? journal.recording(localID), rec.serverID == chosen { return outcome }
         let other = await deleteEverywhere(serverID: chosen, account: account)
         switch (outcome, other) {
-        case (.notDeleted, _), (_, .deleted): return outcome
-        case (_, .deletedLeavingLocal): return outcome
-        case (.deleted, .notDeleted(let why, _)), (.deletedLeavingLocal, .notDeleted(let why, _)):
-            return .notDeleted(why, localRemoved: outcome == .deleted)
+        case (.notDeleted, _): return outcome
+        case (.deleted, .notDeleted(let why, _)): return .notDeleted(why, localRemoved: true)
+        case (.deletedLeavingLocal, .notDeleted(let why, _)): return .notDeleted(why)
+        default:
+            // Both deleted on Milton: done, with this Mac's copy left if either left some.
+            let ids = outcome.deletedIDs + other.deletedIDs
+            for case .deletedLeavingLocal(let why, _) in [outcome, other] { return .deletedLeavingLocal(why, ids: ids) }
+            return .deleted(ids: ids)
         }
     }
 
@@ -448,7 +462,7 @@ public actor LocalStore {
         } catch {
             return .notDeleted(Self.describe(error), localRemoved: removed)
         }
-        return leftHere.map { .deletedLeavingLocal($0) } ?? .deleted
+        return leftHere.map { .deletedLeavingLocal($0, ids: [serverID]) } ?? .deleted(ids: [serverID])
     }
 
     /// An error in words for the person: the API's message, the app's own wording, or the system's.

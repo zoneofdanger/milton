@@ -712,9 +712,9 @@ final class LocalStoreTests: TempDirTestCase {
         XCTAssertEqual(try j.recordings(in: [.discarded]).map(\.id), [held.id])
 
         outcome = await store.deleteEverywhere(serverID: serverID, account: accountA)
-        XCTAssertEqual(outcome, .deleted)
+        XCTAssertEqual(outcome, .deleted(ids: [serverID]))
         outcome = await store.deleteEverywhere(serverID: "abcdef12-3456-4789-8abc-def012345678", account: accountA)
-        XCTAssertEqual(outcome, .deleted, "already gone on Milton")
+        XCTAssertEqual(outcome, .deleted(ids: ["abcdef12-3456-4789-8abc-def012345678"]), "already gone on Milton")
         XCTAssertEqual(api.requests.map(\.httpMethod), ["DELETE", "DELETE", "DELETE"])
     }
 
@@ -740,7 +740,7 @@ final class LocalStoreTests: TempDirTestCase {
         XCTAssertEqual(s.stillOnMilton.first?.account, accountA)
 
         outcome = await store.deleteEverywhere(serverID: serverID, account: accountA)
-        XCTAssertEqual(outcome, .deleted)
+        XCTAssertEqual(outcome, .deleted(ids: [serverID]))
         s = try await store.snapshot()
         XCTAssertEqual(s.stillOnMilton, [], "deleted on Milton: no longer listed")
 
@@ -787,7 +787,9 @@ final class LocalStoreTests: TempDirTestCase {
     /// Delete everywhere on a held row names the recording by its local id. Its server id
     /// changed after the row was drawn (here an upload session expired): the id it has now is
     /// deleted on Milton, never the one the row showed, this Mac's copy is discarded, and no
-    /// upload of it starts again.
+    /// upload of it starts again. The outcome names the id deleted, so the app finds that
+    /// recording's transcript still in the transcripts folder (a finalize whose answer was
+    /// lost, then a sync) and says it goes at the next sync rather than calling it done.
     func testDeleteEverywhereOnAHeldRowDeletesTheIdTheRecordingHasNow() async throws {
         let j = try RecoveryJournal(directory: tmp)
         let api = ScriptedTransport([(200, [:], json(["recording_id": "x", "deleted": true]))])
@@ -796,9 +798,17 @@ final class LocalStoreTests: TempDirTestCase {
         let drawn = try XCTUnwrap(j.recording(held.id)) // the row as drawn
         let now = try j.reassignForReupload(held.id, expecting: drawn.serverID, reason: .staleUpload)
         XCTAssertNotEqual(now, drawn.serverID)
+        let root = tmp.appendingPathComponent("Transcripts")
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        try Data("# Vendor sync".utf8).write(to: root.appendingPathComponent("vendor-sync.md"))
+        try j.upsertManifest(.init(recordingID: now, relativePath: "vendor-sync.md", lastSyncedSHA256: nil, syncSeq: 1,
+                                   tombstoned: false, tombstonedLocalEdit: false),
+                             in: .init(account: accountA, root: root.standardizedFileURL.path))
 
         let outcome = await store.deleteEverywhere(localID: drawn.id, account: accountA)
-        XCTAssertEqual(outcome, .deleted)
+        XCTAssertEqual(outcome, .deleted(ids: [now]))
+        let awaiting = await store.transcriptAwaitsDeletion(now, account: accountA, root: root)
+        XCTAssertTrue(awaiting, "its transcript is still in the folder until a sync brings the deletion")
         XCTAssertEqual(api.requests.map { "\($0.httpMethod ?? "") \($0.url?.lastPathComponent ?? "")" }, ["DELETE \(now)"])
         XCTAssertEqual(try j.recording(held.id)?.state, .discarded)
         XCTAssertEqual(try j.localAudioFiles(held.id), [])

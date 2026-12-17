@@ -1912,6 +1912,47 @@ test("a window whose reply is cut off is split into three pieces at its pauses, 
   }
 });
 
+test("a try that ended on a paid reply it could not read uses a slot, though it kept other windows", async () => {
+  const f = await voiceFixture();
+  const quiet = spyOn(console, "log").mockImplementation(() => {});
+  try {
+    const { token } = await f.account("voice-unreadable");
+    const transcribe = f.provider.provider.transcribeTrack;
+    // One window cut off and split into pieces (as above): the first piece
+    // is kept, the second's reply arrives and cannot be read, every time.
+    f.provider.provider.transcribeTrack = async (input) => {
+      if (input.durationMs > 120_000)
+        throw new TranscriptionError("truncated", false, undefined, true);
+      if (input.durationMs === 120_000)
+        throw new TranscriptionError(
+          "malformed_response",
+          true,
+          undefined,
+          true,
+        );
+      return transcribe(input);
+    };
+    const long = toneFlac(180_000, [
+      [100, 40_000],
+      [41_000, 80_000],
+      [81_000, 120_000],
+      [121_000, 170_000],
+      [171_000, 178_000],
+    ]);
+    const { id } = await f.upload(token, { mic: long });
+    await f.call(token, "POST", `/v1/recordings/${id}/finalize`);
+    expect((await f.runTask(0)).body).toEqual({ status: "retry" });
+    expect(
+      await f.local.db.query(
+        sql`SELECT attempts,error_code FROM voice_recordings WHERE id=${id}`,
+      ),
+    ).toEqual([{ attempts: 1, error_code: "malformed_response" }]);
+  } finally {
+    quiet.mockRestore();
+    await f.local.dispose();
+  }
+});
+
 test("a usage write that keeps failing loses no transcript, only its count, and logs one line naming nothing", async () => {
   const f = await voiceFixture();
   const quiet = spyOn(console, "error").mockImplementation(() => {});

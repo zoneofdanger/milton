@@ -480,7 +480,12 @@ export function createVoiceWorker(
     } catch (error) {
       // Deleted, closing or taken over meanwhile: nothing more to do.
       if (error instanceof LeaseLostError) return discarded();
-      const progress = kept > 0;
+      // New windows kept waive the retry slot, unless the try ended on a
+      // paid reply it could not read: no marker is kept for one, so a
+      // window unreadable every time would be paid for on every try while
+      // the others finish, using no slot (store.ts, release).
+      const progress =
+        kept > 0 && !(error instanceof TranscriptionError && error.replied);
       // Out of time: not a failure. With new windows kept the next try is
       // due at once; with none, the try is spent like an error's.
       if (error instanceof DeadlineError)

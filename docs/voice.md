@@ -362,7 +362,11 @@ once its windows end (detached, not left for the collector).
   `next_attempt_at`; nothing else decides when a stage runs. A try that fails on an
   error that may pass and kept no new window (made no progress) uses the next slot of
   `RETRY_SECONDS` (together long enough for a blip, an outage or a spent daily quota
-  to pass): its next try is recorded under a new
+  to pass). A try that ended on a paid reply it could not read (`malformed_response`
+  after the reply arrived, for which no marker is kept) uses one even if it kept new
+  windows, so a window whose reply is unreadable every time is paid for at most once a
+  slot; new windows waive the slot only for a try that ended on the deadline or an
+  unpaid error. Its next try is recorded under a new
   stage version, due then, and enqueued with Cloud Tasks' `scheduleTime` at that
   moment. The recording keeps its status (`transcribing` or `summarizing`; no new
   status) and records the code. Once every slot is used it fails. A refused file, a

@@ -23,7 +23,7 @@ import {
 import { authAdmission, trialFingerprints } from "../src/auth-admission";
 import { lifecycle } from "../src/auth-lifecycle";
 import { beginLogin } from "../src/auth-oidc";
-import { accessSummary } from "../src/auth-assistants";
+import { accessSummary, clientLabel } from "../src/auth-assistants";
 import { ensureSubscription } from "../src/stripe";
 import { trialStatus } from "../src/store/trials";
 import { backfillSubscriptions } from "../scripts/backfill-subscriptions";
@@ -877,6 +877,15 @@ test("access per device names each access once, with its device count", () => {
   expect(accessSummary({ voice: 2, write: 0, read: 0 })).toBe(
     "Full control of Milton Voice on 2 devices",
   );
+});
+
+test("two Milton Voice clients show the end of their client ids, one shows none", () => {
+  const voice = { client_id: "kQ8vZ2pLxR4mN7", voice: 1, write: 0, read: 0 };
+  expect(clientLabel(voice)).toBe("Milton Voice");
+  expect(clientLabel(voice, 2)).toBe("Milton Voice (…xR4mN7)");
+  expect(
+    clientLabel({ client_id: "https://muse.example/client", read: 1 }, 2),
+  ).toBe("muse.example");
 });
 
 test("authenticated admission requires verified provider IDs, converges and preserves trial eligibility without merging ownership", async () => {

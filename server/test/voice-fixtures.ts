@@ -47,8 +47,15 @@ export function fakeGcs() {
     string,
     { object: string; size: number; aborted: boolean }
   >();
-  /** Set to make every abort fail, as an outage would. */
-  const faults = { abort: false };
+  /** Set to make every abort fail, as an outage would; `stall` makes every
+   * delete and abort never answer, ending only when its signal aborts, as a
+   * stalled fetch does. */
+  const faults = { abort: false, stall: false };
+  const stalled = (signal?: AbortSignal) =>
+    new Promise<never>((_, reject) => {
+      signal?.throwIfAborted();
+      signal?.addEventListener("abort", () => reject(signal.reason));
+    });
   /** Objects one deletePrefix call deletes before it reports what remains
    * (the real client's DELETE_PREFIX_LIMIT); set lower to leave some. */
   const limits = { deletePrefix: Number.POSITIVE_INFINITY };
@@ -59,7 +66,8 @@ export function fakeGcs() {
       sessions.set(uri, { object, size, aborted: false });
       return uri;
     },
-    async abortUploadSession(uri) {
+    async abortUploadSession(uri, { signal } = {}) {
+      if (faults.stall) await stalled(signal);
       if (faults.abort) throw new GoogleError("storage_error", 503);
       const session = sessions.get(uri);
       if (session) session.aborted = true;
@@ -98,7 +106,8 @@ export function fakeGcs() {
         throw new GoogleError("storage_error", 412);
       put(to, bytes);
     },
-    async deleteObject(object) {
+    async deleteObject(object, { signal } = {}) {
+      if (faults.stall) await stalled(signal);
       objects.delete(object);
     },
     async listObjects(
@@ -128,6 +137,7 @@ export function fakeGcs() {
     async deletePrefix(prefix, { signal, onDeleted } = {}) {
       // Stopped by its signal before each delete, as the real client's
       // calls are.
+      if (faults.stall) await stalled(signal);
       let deleted = 0;
       for (const name of [...objects.keys()].sort())
         if (name.startsWith(prefix) && deleted < limits.deletePrefix) {

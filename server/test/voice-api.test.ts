@@ -85,10 +85,12 @@ async function voiceFixture({
   windowConcurrency,
   now,
   sleep,
+  cleanupTimeoutMs,
 }: {
   windowConcurrency?: number;
   now?: () => number;
   sleep?: (ms: number) => Promise<void>;
+  cleanupTimeoutMs?: number;
 } = {}) {
   const local = await localStore();
   await appSchema(local.pg);
@@ -126,6 +128,7 @@ async function voiceFixture({
     gcs: gcs.client,
     tasks: tasks.queue,
     verify: fixture.verify,
+    ...(cleanupTimeoutMs ? { cleanupTimeoutMs } : {}),
   };
   const api = createVoiceApi(config, deps);
   // A pre-erase's waits for writes in flight, taken at once.
@@ -2374,6 +2377,42 @@ test("a removal stands when storage can't be cleared, and the reaper finishes it
     expect(f.gcs.objects.has(foreign)).toBe(true);
   } finally {
     quiet.mockRestore();
+    await f.local.dispose();
+  }
+});
+
+test("storage that never answers after a commit holds no answer past the clean-up deadline: finalize and a removal answer 200, and the removal still owes its clear", async () => {
+  const f = await voiceFixture({ cleanupTimeoutMs: 50 });
+  const errors = spyOn(console, "error").mockImplementation(() => {});
+  try {
+    const { userId, token } = await f.account("voice-stalled-cleanup");
+    const { id } = await f.upload(token, { mic });
+    f.gcs.faults.stall = true;
+    const finalized = await f.call(
+      token,
+      "POST",
+      `/v1/recordings/${id}/finalize`,
+    );
+    expect(finalized.status).toBe(200);
+    expect(finalized.body.status).toBe("transcribing");
+    // The staged copy outlived the deadline; staging/'s rule takes it.
+    expect(f.gcs.under(`staging/${userId}/${id}/`)).toHaveLength(1);
+    expect((await f.call(token, "DELETE", `/v1/recordings/${id}`)).status).toBe(
+      200,
+    );
+    expect(
+      (
+        await f.local.db.query<{ cleared: unknown }>(
+          sql`SELECT storage_cleared_at AS cleared FROM voice_recordings WHERE id=${id}`,
+        )
+      )[0]!.cleared,
+    ).toBeNull();
+    expect(
+      errors.mock.calls.map((c) => JSON.parse(String(c[0])).where),
+    ).toEqual(["voice_clear_storage"]);
+  } finally {
+    f.gcs.faults.stall = false;
+    errors.mockRestore();
     await f.local.dispose();
   }
 });

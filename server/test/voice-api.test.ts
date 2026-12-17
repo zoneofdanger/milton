@@ -1025,6 +1025,16 @@ test("pre-erase stops publishing, ends uploads and empties storage; post-erase c
     ).toBe(0);
     // Only recordings with a try to fence move on; a ready one is not rewritten.
     expect(await versions()).toBe(readyVersions);
+    // And only at the first marking: a call while writes settle rewrites none.
+    const fenced = async () =>
+      (
+        await f.local.db.query<{ v: string }>(
+          sql`SELECT string_agg(stage_version::text||updated_at::text,',' ORDER BY id) AS v FROM voice_recordings WHERE user_id=${userId}`,
+        )
+      )[0]!.v;
+    const once = await fenced();
+    expect(await purge("pre-erase")).toEqual({ finished: false });
+    expect(await fenced()).toBe(once);
     await f.local.db.query(
       sql`UPDATE voice_accounts SET writes_settle_at=now()-interval '1 second' WHERE user_id=${userId}`,
     );

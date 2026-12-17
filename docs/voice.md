@@ -506,8 +506,9 @@ spend without bound.
   writing erased with no pre-erase on record; post-erase: writing erased). Account
   deletion calls the worker twice:
   - pre-erase, after Stripe and before the account's rows are erased: the account is
-    marked `deleting` and the stage version of every recording leased or in a stage
-    moves on, so no request writes and no stage publishes from then on; every open
+    marked `deleting` and, at that first marking only, the stage version of every
+    recording leased or in a stage moves on, so no request writes and no stage
+    publishes from then on (and no try takes a lease, so later calls fence nothing); every open
     upload session is ended through the same bounded pool as deletes
     (`DELETE_CONCURRENCY`), and each recording's sessions are forgotten as soon as all
     of its own are ended (a failed abort fails the call, the rest kept for its retry),

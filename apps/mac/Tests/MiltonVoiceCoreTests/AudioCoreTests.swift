@@ -119,17 +119,21 @@ final class AudioCoreTests: TempDirTestCase {
 
     // MARK: Clock alignment
 
-    func testAnchorsEveryTenSecondsAndMeasuredPPM() {
+    func testAnchorsEveryTenSecondsCarryTheDeviceClock() {
         var t = ClockAnchorTracker()
         let ppm = 37.0
         var host: Double = 1000
-        var anchors = 0
+        var anchors: [ClockAnchor] = []
         for i in 0..<3600 { // 1 h of 1 s buffers on a device clock 37 ppm fast
-            if t.onBuffer(at: Int64(i) * 16_000, hostTime: HostClock.ticks(seconds: host)) != nil { anchors += 1 }
+            if let a = t.onBuffer(at: Int64(i) * 16_000, hostTime: HostClock.ticks(seconds: host)) { anchors.append(a) }
             host += 1 / (1 + ppm * 1e-6)
         }
-        XCTAssertEqual(anchors, 360)
-        XCTAssertEqual(t.measuredPPM ?? 0, ppm, accuracy: 0.5)
+        XCTAssertEqual(anchors.count, 360)
+        XCTAssertEqual(anchors.map(\.sampleIndex), (0..<360).map { Int64($0) * 160_000 })
+        // The anchors hold the device's rate: the timeline they make runs 37 ppm fast.
+        let (f, l) = (anchors.first!, anchors.last!)
+        let measured = (Double(l.sampleIndex - f.sampleIndex) / PCM.sampleRate / (l.hostSeconds - f.hostSeconds) - 1) * 1e6
+        XCTAssertEqual(measured, ppm, accuracy: 0.5)
     }
 
     /// Two device clocks at +/-40 ppm with slow thermal wander, anchored every 10 s with

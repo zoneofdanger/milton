@@ -120,7 +120,6 @@ extension AnchorTimeline {
 public struct ClockAnchorTracker: Sendable {
     public var interval: Double
     private var nextAnchorAt: Int64 = 0
-    public private(set) var anchors: [ClockAnchor] = []
     public init(interval: Double = 10) { self.interval = interval }
 
     /// Call before appending a converted buffer whose first sample will be the track's sample
@@ -129,20 +128,11 @@ public struct ClockAnchorTracker: Sendable {
     public mutating func onBuffer(at sampleIndex: Int64, hostTime: UInt64) -> ClockAnchor? {
         guard sampleIndex >= nextAnchorAt else { return nil }
         nextAnchorAt = sampleIndex + Int64(interval * PCM.sampleRate)
-        let a = ClockAnchor(sampleIndex: sampleIndex, hostSeconds: HostClock.seconds(hostTime))
-        anchors.append(a)
-        return a
+        return ClockAnchor(sampleIndex: sampleIndex, hostSeconds: HostClock.seconds(hostTime))
     }
 
     /// Anchors the next buffer whatever the interval: a new device means a new clock.
     public mutating func anchorNext() { nextAnchorAt = 0 }
-
-    /// Measured clock rate against the host clock, in ppm (positive: the device runs fast).
-    public var measuredPPM: Double? {
-        guard let f = anchors.first, let l = anchors.last, l.sampleIndex > f.sampleIndex else { return nil }
-        let deviceSec = Double(l.sampleIndex - f.sampleIndex) / PCM.sampleRate
-        return (deviceSec / (l.hostSeconds - f.hostSeconds) - 1) * 1e6
-    }
 }
 
 /// Server limits the app must stay inside (packages/voice types.ts).

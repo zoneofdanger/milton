@@ -225,6 +225,15 @@ public enum CrashRecovery {
         return out
     }
 
+    /// Whether any segment holds or held audio: frames the journal counted, or a file on disk
+    /// with at least one whole frame.
+    static func hasAudio(_ segs: [RecoveryJournal.SegmentRow]) -> Bool {
+        segs.contains { s in
+            s.framesDurable > 0 || (s.framesFinal ?? 0) > 0
+                || (FileManager.default.fileExists(atPath: s.path) && ((try? CAFSegment.inspect(URL(fileURLWithPath: s.path)).frames) ?? 1) > 0)
+        }
+    }
+
     /// Checks every segment first without changing a file, then holds the recording as
     /// `damaged` (`interrupted`, or `crash_recovery` with what is missing or changed), its
     /// files untouched. With `acceptDamage` (the person chose to upload what is there) the
@@ -260,6 +269,12 @@ public enum CrashRecovery {
                 }
             default: continue
             }
+        }
+        if !acceptDamage && !hasAudio(segs) {
+            // Nothing was ever written (stopped while its devices were starting): nothing to
+            // hold, so it is sealed and packaging closes it as holding no audio.
+            try journal.setState(id, .sealed, from: [.recording], reason: "crash_recovery")
+            return r
         }
         if !acceptDamage {
             if r.damaged {

@@ -484,7 +484,16 @@ public actor UploadManager {
             guard let current = try journal.recording(rec.id), [.uploaded, .quotaPaused].contains(current.state) else {
                 throw VoiceError.stateChanged(rec.id)
             }
-            try journal.deleteLocalAudio(rec.id)
+            // Milton first, then this Mac: the audio is deleted here only once Milton has
+            // accepted it. If its files cannot all go, it stays `uploaded` and says so; the
+            // next pass asks finalize again (Milton answers the same) and deletes the rest.
+            do { try journal.deleteLocalAudio(rec.id) } catch {
+                let why = "On Milton, but this Mac's copy of its audio could not be removed yet: \(error.localizedDescription)"
+                // Paused no longer: Milton accepted it, so the upload pass finishes it.
+                _ = try? journal.setState(rec.id, .uploaded, from: [.quotaPaused])
+                try? journal.backOff(rec.id, error: why, now: now())
+                return .preserved(why)
+            }
             try journal.setState(rec.id, .finalized, from: [.uploaded, .quotaPaused], serverStatus: response.status)
             try journal.clearBackoff(rec.id)
             return .finalizedAndDeleted(status: response.status)

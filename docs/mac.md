@@ -321,7 +321,10 @@ signed for distribution yet; the voice API it calls has been live since 2026-12-
   id); otherwise it is held for the person.
 - Local audio is deleted only when `POST …/finalize` answers 200 for this recording's own
   id with `transcribing`, `transcript_ready`, `summarizing`, `ready` or `summary_failed`.
-  Anything else keeps it. A network error, a 5xx or a 429 waits and retries with backoff
+  Anything else keeps it. If, after that answer, its files cannot all be removed, it waits
+  to upload with "On Milton, but this Mac's copy of its audio could not be removed yet"
+  and the reason, and the next pass asks finalize again (Milton answers the same) and
+  removes the rest. A network error, a 5xx or a 429 waits and retries with backoff
   (1 minute doubling to 1 hour); a refused credential signs out (see Sign-in) and keeps
   the recording as it is; a refusal retrying cannot fix (another 4xx, such as
   `invalid_flac` or a CRC mismatch, `failed`, or a failed check) is held

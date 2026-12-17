@@ -528,8 +528,8 @@ export async function recordingContents(
       sql`SELECT recording_id,speaker_id,seq,start_ms,end_ms,text,bleed_suppressed FROM voice_segments WHERE user_id=${userId} AND recording_id=${ids} ORDER BY recording_id,seq`,
     ),
     await db.query<SummaryRow & { recording_id: string }>(
-      // The newest version: since this release a recording keeps one row,
-      // but one written before it may have kept older ones.
+      // The newest version: a publish leaves one row, but a recording
+      // last summarized before publishing replaced its rows may hold several.
       sql`SELECT DISTINCT ON (recording_id) recording_id,version,markdown,structured_json->>'tldr' AS tldr FROM voice_summaries WHERE user_id=${userId} AND recording_id=${ids} ORDER BY recording_id,version DESC`,
     ),
   ];

@@ -623,7 +623,7 @@ were still held as the next track was read. The peak falls while the second trac
 decodes, its file and samples beside about 240 MB of what the first track's windows left
 for the collector (more windows leave more, hence the last column). On macOS the allocator keeps freed pages,
 so the same run shows 1.5 to 1.8 GB there (and the first table's 2.3 to 2.8 GB, measured
-on Bun before this change). The order cost no wall time to measure: 95.8 s against
+on Bun before tracks were read one at a time). The order cost no wall time to measure: 95.8 s against
 95.5 s (compressed) and 48.2 s against 46.9 s (verbatim), decode dominating under
 emulation. By arithmetic it costs at most one partly filled round of provider calls for
 each track of more than one window, and a cut-off window's pieces run without the other

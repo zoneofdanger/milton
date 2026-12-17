@@ -14,10 +14,10 @@ import { metadataIdToken } from "./google";
 export type PurgePhase = "pre-erase" | "post-erase";
 /** finished: false is an expected answer, not a failure: the phase goes on
  * at the deletion's next attempt. `more`: the worker stopped with work left
- * (its budget spent after it deleted something, or objects remaining), so
+ * after it deleted something (its budget spent, or objects remaining), so
  * another call now would go on with it; absent while writes settle, when the
- * call ran out having deleted nothing, and when Cloud Run had no instance
- * free (429), so a caller never calls again at once on any of those. */
+ * call deleted nothing, and when Cloud Run had no instance free (429), so a
+ * caller never calls again at once on any of those. */
 export type VoicePurge = (
   operationId: string,
   userId: string,
@@ -45,11 +45,8 @@ export const purgeUnavailable = () =>
 /** The worker's two answers, both 200: `{ finished: false }`, the call did
  * what it could and the phase goes on (`more: true` when its budget ran out
  * after it deleted something; without it, a write may still land or the call
- * got nowhere); or `{ remaining }`,
- * the objects of the account its sweep left, where 0 means the phase is
- * done. An app revision before `finished` existed cannot read the first, so
- * it stops the deletion rather than go on (docs/deploy/releases.md); one
- * before `more` ignores it and calls again at the next attempt. */
+ * got nowhere); or `{ remaining }`, the objects of the account its sweep
+ * left after it deleted some, where 0 means the phase is done. */
 const answer = z.union([
   z.object({ finished: z.literal(false), more: z.literal(true).optional() }),
   z.object({ remaining: z.number().int().min(0) }),

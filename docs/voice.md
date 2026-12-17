@@ -557,6 +557,10 @@ reason.
   `tldr`, though only `tldr` is read.
 - `store_config.voice_enabled` stays until a later dropping migration, once the app's
   rollback floor has passed this release.
+- Suppressed mic echoes are not stored, so a wrong echo call cannot be undone once the
+  audio is deleted.
+- `milton-finish` waits `MIN_AGE_MINUTES` before taking any operation, voice deletions
+  included.
 
 ## Tunables
 

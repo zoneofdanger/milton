@@ -540,6 +540,48 @@ public final class RecoveryJournal: @unchecked Sendable {
             case mayHave
         }
 
+        /// What the person's upload button on this recording does, by its state and why it is
+        /// held: the one answer the held row, the library's detail and the uploader's Retry
+        /// all read, so a button is shown only for an action that can succeed. Nil when none
+        /// can: being recorded, accepted, being removed or closed, or held `no_local_audio`
+        /// (neither Milton nor this Mac has its audio; only Discard is left).
+        public var uploadAction: UploadAction? {
+            switch state {
+            case .sealed, .encoded, .uploading, .uploaded: .uploadNow
+            case .quotaPaused: .retryPaused
+            case .needsAttention where holdReason == .retryLimit: .uploadAgain
+            case .needsAttention where serverStatus == "failed" && finalizeAttempted: .retryOnMilton
+            case .needsAttention: .resume
+            case .damaged: .uploadAnyway
+            case .deletedOnServer: holdReason == .noLocalAudio ? nil : .uploadAgain
+            case .recording, .finalized, .discarding, .discarded: nil
+            }
+        }
+
+        public enum UploadAction: Sendable, Equatable {
+            /// Waiting on the uploader: try now, with no wait.
+            case uploadNow
+            /// Paused over quota on Milton: ask finalize again.
+            case retryPaused
+            /// Failed on Milton: ask Milton to transcribe its copy again.
+            case retryOnMilton
+            /// Held after a refusal: go on from where it stopped.
+            case resume
+            /// Milton will not transcribe its copy, or has none: send this Mac's as a new recording.
+            case uploadAgain
+            /// Damaged: accept the loss and send what is there.
+            case uploadAnyway
+
+            public var label: String {
+                switch self {
+                case .uploadNow: "Upload now"
+                case .uploadAgain: "Upload again"
+                case .uploadAnyway: "Upload anyway"
+                case .retryPaused, .retryOnMilton, .resume: "Retry"
+                }
+            }
+        }
+
         public var miltonCopy: MiltonCopy {
             if state == .deletedOnServer { return .gone }
             if finalizeAttempted || state == .quotaPaused || serverStatus == "failed" { return .mayHave }

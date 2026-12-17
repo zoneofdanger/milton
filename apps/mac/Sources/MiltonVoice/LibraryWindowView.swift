@@ -299,7 +299,11 @@ struct RecordingDetailView: View {
             Button("Re-summarize") { let account = model.accountKey; run { await model.resummarize(id, account: account) } }
                 .disabled(!(d.status == "ready" || d.status == "summary_failed"))
             if let h = held {
-                Button(AppModel.retryLabel(h)) { let localID = h.id, account = model.accountKey; run { await model.retry(localID, account: account) } }
+                // This Mac's recording behind it decides (`Recording.uploadAction`): none when no
+                // upload of it can succeed.
+                if let action = h.uploadAction {
+                    Button(action.label) { let localID = h.id, account = model.accountKey; run { await model.retry(localID, account: account) } }
+                }
             } else if d.status == "failed" || d.status == "quota_paused" {
                 Button("Retry") { let account = model.accountKey; run { await model.retryOnServer(id, account: account) } }
             }

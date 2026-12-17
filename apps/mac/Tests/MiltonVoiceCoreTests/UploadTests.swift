@@ -525,6 +525,37 @@ final class UploadTests: TempDirTestCase {
         XCTAssertEqual(pending, [:])
     }
 
+    /// The upload action a recording offers comes from one place (`Recording.uploadAction`),
+    /// for every state and hold reason it can be in, and Retry refuses what none is offered
+    /// for: one held `no_local_audio` (neither Milton nor this Mac has its audio) gets no
+    /// Upload again, keeps its id and sends nothing.
+    func testOnlyAnActionThatCanSucceedIsOffered() async throws {
+        let j = try RecoveryJournal(directory: tmp)
+        let backend = FakeVoiceBackend()
+        let s = try makeSealedRecording(j, seconds: 1)
+        typealias A = RecoveryJournal.Recording.UploadAction
+        let table: [(RecordingState, HoldReason?, String?, Bool, A?)] = [
+            (.recording, nil, nil, false, nil), (.sealed, nil, nil, false, .uploadNow), (.encoded, nil, nil, false, .uploadNow),
+            (.uploading, nil, nil, false, .uploadNow), (.uploaded, nil, nil, true, .uploadNow), (.finalized, nil, nil, true, nil),
+            (.quotaPaused, nil, "quota_paused", true, .retryPaused), (.needsAttention, nil, nil, false, .resume),
+            (.needsAttention, nil, "failed", true, .retryOnMilton), (.needsAttention, .retryLimit, "failed", true, .uploadAgain),
+            (.damaged, nil, nil, false, .uploadAnyway), (.deletedOnServer, nil, nil, true, .uploadAgain),
+            (.deletedOnServer, .audioGone, nil, true, .uploadAgain), (.deletedOnServer, .uploadGone, nil, true, .uploadAgain),
+            (.deletedOnServer, .noLocalAudio, nil, true, nil), (.discarding, nil, nil, false, nil), (.discarded, nil, nil, false, nil),
+        ]
+        for (state, hold, status, asked, action) in table {
+            try j.run("UPDATE recordings SET state=?, hold_reason=?, server_status=?, finalize_attempted=? WHERE id=?",
+                      [.text(state.rawValue), .opt(hold?.rawValue), .opt(status), .int(asked ? 1 : 0), .text(s.id)])
+            XCTAssertEqual(try XCTUnwrap(j.recording(s.id)).uploadAction, action, "\(state) \(hold?.rawValue ?? "")")
+        }
+        try j.run("UPDATE recordings SET state='deleted_on_server', hold_reason='no_local_audio' WHERE id=?", [.text(s.id)])
+        let o = await makeManager(j, backend).retry(s.id, accountKey: "key:a")
+        XCTAssertEqual(o, .preserved("no_local_audio"))
+        XCTAssertEqual(try j.recording(s.id)?.serverID, s.id, "no new id")
+        XCTAssertEqual(try j.recording(s.id)?.state, .deletedOnServer)
+        XCTAssertEqual(backend.requestCount, 0)
+    }
+
     /// An upload session found gone never starts the upload over on its own once finalize
     /// was asked: here finalize answered `upload_incomplete`, the person then deleted the
     /// recording on the web, and the status probe's 404 arrives after sync has held it as

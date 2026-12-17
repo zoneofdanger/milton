@@ -100,21 +100,24 @@ public actor UploadManager {
         guard rec.accountKey != nil else { return .preserved("recorded while signed out") }
         guard rec.accountKey == accountKey else { return .preserved("belongs to another account") }
         guard running[id] == nil else { return .preserved("already uploading") }
+        // The action its button offered (`Recording.uploadAction`); none is refused here too.
+        guard let action = rec.uploadAction else {
+            return .preserved(rec.holdReason == .noLocalAudio ? HoldReason.noLocalAudio.rawValue : rec.state.rawValue)
+        }
         do {
-            switch rec.state {
-            case .quotaPaused: return await process(id, expectedAccountKey: accountKey, ask: .finalizePaused)
-            case .needsAttention where rec.holdReason == .retryLimit:
-                // Milton will never transcribe its copy: Upload again sends this Mac's as a new recording.
+            switch action {
+            case .retryPaused: return await process(id, expectedAccountKey: accountKey, ask: .finalizePaused)
+            case .uploadAgain:
+                // Milton will never transcribe its copy, or has none: this Mac's goes as a new recording.
                 try journal.reassignForReupload(id, expecting: rec.serverID, reason: .uploadAgain)
-            case .needsAttention where rec.serverStatus == "failed" && rec.finalizeAttempted:
+            case .retryOnMilton:
                 // Milton holds it as failed: finalize would only answer `failed` again.
                 return await process(id, expectedAccountKey: accountKey, ask: .retryOnServer)
-            case .needsAttention: try journal.resumeFromAttention(id)
-            case .deletedOnServer: try journal.reassignForReupload(id, expecting: rec.serverID, reason: .uploadAgain)
-            case .damaged:
+            case .resume: try journal.resumeFromAttention(id)
+            case .uploadAnyway:
                 let journal = journal
                 _ = try await FileWork.run { cancel in try CrashRecovery.recover(journal, id, acceptDamage: true, cancel: cancel) }
-            default: try journal.clearBackoff(id)
+            case .uploadNow: try journal.clearBackoff(id)
             }
         } catch is CancellationError {
             return .preserved("cancelled")

@@ -77,22 +77,25 @@ The sections below rely on these rather than restate them.
 ## Recording states
 
 `state` (`RecordingState`), checked by the journal's schema. Every listed recording also
-offers Reveal Audio.
+offers Reveal Audio. The upload button is the one action that can succeed, from one function
+the held row, the library's detail and the uploader's Retry all read
+(`Recording.uploadAction`); `sealed_reason` never changes it. One made signed out offers Add
+to this account instead, and another account's none.
 
-| State               | Meaning                                                               | Actions                        |
-| ------------------- | --------------------------------------------------------------------- | ------------------------------ |
-| `recording`         | Being written, or left open by a crash until recovery holds it        | Discard, if no writer holds it |
-| `sealed`            | Whole on disk, waiting to be encoded                                  | Upload now, Discard            |
-| `encoded`           | FLACs proved, waiting for upload sessions                             | Upload now, Discard            |
-| `uploading`         | Upload sessions open on Milton                                        | Upload now, Discard            |
-| `uploaded`          | Every byte sent; finalize next                                        | Upload now, Discard            |
-| `finalized`         | Milton accepted it; its audio is deleted here                         | Remove again, if some is left  |
-| `quota_paused`      | Milton holds it, over this period's hours                             | Retry, Discard                 |
-| `needs_attention`   | A refusal retrying cannot fix (another 4xx, `failed`, a failed check) | Retry or Upload again, Discard |
-| `damaged`           | Cut short, or audio missing or changed; files as found                | Upload anyway, Discard         |
-| `deleted_on_server` | Finalize was asked and Milton's copy is gone                          | Upload again, Discard          |
-| `discarding`        | Discarded or deleted, but some files could not be removed             | Delete again                   |
-| `discarded`         | Closed                                                                | —                              |
+| State               | Meaning                                                               | Actions                                                 |
+| ------------------- | --------------------------------------------------------------------- | ------------------------------------------------------- |
+| `recording`         | Being written, or left open by a crash until recovery holds it        | Discard, if no writer holds it                          |
+| `sealed`            | Whole on disk, waiting to be encoded                                  | Upload now, Discard                                     |
+| `encoded`           | FLACs proved, waiting for upload sessions                             | Upload now, Discard                                     |
+| `uploading`         | Upload sessions open on Milton                                        | Upload now, Discard                                     |
+| `uploaded`          | Every byte sent; finalize next                                        | Upload now, Discard                                     |
+| `finalized`         | Milton accepted it; its audio is deleted here                         | Remove again, if some is left                           |
+| `quota_paused`      | Milton holds it, over this period's hours                             | Retry, Discard                                          |
+| `needs_attention`   | A refusal retrying cannot fix (another 4xx, `failed`, a failed check) | Retry (Upload again if `retry_limit`), Discard          |
+| `damaged`           | Cut short, or audio missing or changed; files as found                | Upload anyway, Discard                                  |
+| `deleted_on_server` | Finalize was asked and Milton's copy is gone                          | Upload again, Discard; only Discard if `no_local_audio` |
+| `discarding`        | Discarded or deleted, but some files could not be removed             | Delete again                                            |
+| `discarded`         | Closed                                                                | —                                                       |
 
 `sealed` to `uploaded` wait on the uploader with backoff (`pendingUpload`); `quota_paused`,
 `damaged`, `needs_attention` and `deleted_on_server` wait for the person (`needingPerson`).

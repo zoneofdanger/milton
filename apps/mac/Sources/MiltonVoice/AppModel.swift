@@ -821,6 +821,10 @@ final class AppModel {
         case "unknown recording": "This recording is no longer on this Mac."
         case "reupload": "Not uploaded: starting it again under a new id failed too. It is kept on this Mac and tried again later."
         case RecordingState.recording.rawValue: "Not uploaded: it is still being recorded or saved on this Mac."
+        case HoldReason.noLocalAudio.rawValue:
+            "Neither Milton nor this Mac has its audio any more, so there is nothing to upload. Discard removes it from this list."
+        case RecordingState.finalized.rawValue: "It is already on Milton."
+        case RecordingState.discarding.rawValue, RecordingState.discarded.rawValue: "Not uploaded: it was discarded."
         case "verification: " + Packager.noAudio:
             "None of its audio is left on this Mac, so there is nothing to upload. It is removed from this list."
         default: "Not uploaded: \(why). It is kept on this Mac."
@@ -911,16 +915,6 @@ final class AppModel {
         case .sealFailed: "Cut short when saving failed"
         case .packaging: "Audio missing or changed"
         default: "Cut short, with audio missing or changed"
-        }
-    }
-
-    static func retryLabel(_ r: RecoveryJournal.Recording) -> String {
-        switch r.state {
-        case .damaged: "Upload anyway"
-        case .deletedOnServer: "Upload again"
-        case .needsAttention where r.holdReason == .retryLimit: "Upload again"
-        case .sealed, .encoded, .uploading, .uploaded: "Upload now"
-        default: "Retry"
         }
     }
 

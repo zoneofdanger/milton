@@ -2,8 +2,9 @@ import MiltonVoiceCore
 import SwiftUI
 
 /// One recording held on this Mac for the person (paused over quota, upload stopped, damaged
-/// by a crash, or deleted on Milton), with what it waits for and what they can do: Retry (or
-/// Upload anyway / Upload again), Reveal Audio, and Discard after a confirmation. A recording
+/// by a crash, or deleted on Milton), with what it waits for and what they can do: its upload
+/// action when one can succeed (`Recording.uploadAction`), Reveal Audio, and Discard after a
+/// confirmation. A recording
 /// made while signed out offers "Add to this account" instead of Retry. One whose discard
 /// could not delete every file says why and offers Delete again. What each action came to is
 /// shown under the row, and its buttons are off while one runs; both are kept in the model
@@ -84,8 +85,8 @@ struct HeldRecordingRow: View {
                         run { await model.answerUnowned(add: true, ids: [id], question: false, account: account) }
                     }
                     .disabled(model.accountKey == nil)
-                } else if !otherAccount {
-                    Button(AppModel.retryLabel(recording)) { let id = recording.id, account = model.accountKey; run { await model.retry(id, account: account) } }
+                } else if !otherAccount, let action = recording.uploadAction {
+                    Button(action.label) { let id = recording.id, account = model.accountKey; run { await model.retry(id, account: account) } }
                 }
                 Button("Reveal Audio") { let id = recording.id; run { await model.revealAudio(id) } }
                 Spacer()

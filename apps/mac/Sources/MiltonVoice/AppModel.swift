@@ -4,19 +4,28 @@ import MiltonVoiceCore
 import Observation
 import SwiftUI
 
-/// The app's one coordinator: capture, the journal, uploads, transcript sync, auth, sleep and
-/// wake, and permission state, published to the menu bar, pill, library and settings.
+/// The app's one coordinator: capture, uploads, transcript sync, auth, sleep and wake, and
+/// permission state, published to the menu bar, pill, library and settings. It holds no
+/// journal: every journal read and write goes through `LocalStore` and is awaited, so the
+/// main actor never waits on a disk sync (the capture path writes from its own queues).
 @MainActor @Observable
 final class AppModel {
     // MARK: Wiring
 
-    let journal: RecoveryJournal?
+    /// The journal's one way in; nil until it has opened (or if it could not).
+    private(set) var store: LocalStore?
     let auth: AuthStore
-    private(set) var api: VoiceAPIClient
-    private(set) var uploads: UploadManager?
+    let api: VoiceAPIClient
+    private var uploads: UploadManager? { store?.uploads }
     private(set) var sync: TranscriptSyncEngine?
-    /// Sign-in and Milton's account check, as `AccountSession` runs them.
-    private var account: AccountSession { AccountSession(auth: auth, api: api, journal: journal) }
+    /// Bumped on every change of folder or account, so a sync engine made for an older one is dropped.
+    @ObservationIgnored private var syncGeneration = 0
+    /// Sign-in and Milton's account check, as `AccountSession` runs them (with the journal
+    /// once it is open).
+    private var account: AccountSession { store?.account ?? AccountSession(auth: auth, api: api, journal: nil) }
+    /// Orders snapshots: one that finishes after a newer one was asked for is dropped.
+    @ObservationIgnored private var refreshAsked = 0
+    @ObservationIgnored private var refreshShown = 0
     @ObservationIgnored private var sleepController: SleepSealController?
     @ObservationIgnored private var capture: CaptureEngine?
     @ObservationIgnored private var session: RecordingSession?
@@ -30,15 +39,12 @@ final class AppModel {
     /// sleep seal queued), by recording: Quit waits for them. Crash recovery and Upload
     /// anyway refuse a recording its writer still holds (`RecoveryJournal.requireNoWriter`).
     @ObservationIgnored private var ending: [String: Task<Void, Never>] = [:]
-    /// The crash recovery pass in flight: passes run one at a time, off the main actor, and
-    /// Start waits for the last one before its recording exists, so none sees a live one.
-    @ObservationIgnored private var recovery: Task<Void, Never>?
     /// Held for the life of the app: one running copy per user (MiltonVoiceApp). The journal
     /// opens only through it.
     @ObservationIgnored private let instanceLock: InstanceLock?
     /// Why this copy cannot record or open its recordings at all (the instance lock or the
     /// journal could not be opened): shown for as long as the app runs, with Start off.
-    let unavailable: String?
+    private(set) var unavailable: String?
     @ObservationIgnored var pill: FloatingPillController?
 
     // MARK: Published state
@@ -85,9 +91,15 @@ final class AppModel {
     var unowned: [RecoveryJournal.Recording] = []
     /// The once-per-sign-in question: add the recordings made while signed out to this account?
     var askToAddUnowned = false
+    /// Transcripts that failed for good in this folder.
+    var parkedTranscripts = 0
     var settings: VoiceSettings?
     var transcriptsFolder: URL {
-        didSet { UserDefaults.standard.set(transcriptsFolder.path, forKey: "transcriptsFolder"); rebuildSync() }
+        didSet {
+            UserDefaults.standard.set(transcriptsFolder.path, forKey: "transcriptsFolder")
+            sync?.invalidate() // at once: no page of the old folder's sync writes after this
+            Task { await rebuildSync() }
+        }
     }
 
     var permissionProblem: String? {
@@ -106,52 +118,58 @@ final class AppModel {
         let transport = URLSessionTransport()
         auth = AuthStore(keychain: SystemKeychainStore(), oauth: OAuthClient(transport: transport))
         // A configured address is used only on meetmilton.com over HTTPS (loopback in debug).
-        let client = VoiceAPIClient(baseURL: VoiceEndpoints.baseURL(configured: defaults.string(forKey: "voiceAPIBaseURL")),
-                                    transport: transport, auth: auth)
-        api = client
+        api = VoiceAPIClient(baseURL: VoiceEndpoints.baseURL(configured: defaults.string(forKey: "voiceAPIBaseURL")),
+                             transport: transport, auth: auth)
         switch instance {
         case .failure(let error):
             instanceLock = nil
-            journal = nil
             unavailable = "Milton Voice could not check that no other copy of it is running (\(Self.describe(error))), so it "
                 + "is not recording or touching your recordings. Quit and open it again."
         case .success(let lock):
             instanceLock = lock
-            do {
-                let j = try RecoveryJournal(holding: lock)
-                journal = j
-                uploads = UploadManager(journal: j, api: client, storage: URLSessionTransport(timeout: 120))
-                unavailable = nil
-            } catch {
-                journal = nil
-                unavailable = "The recording journal could not open: \(Self.describe(error))"
-            }
+            unavailable = nil
         }
-        rebuildSync()
         sleepController = SleepSealController(
             onWillSleep: { [weak self] in MainActor.assumeIsolated { self?.sealForSleep() } },
             onWake: { [weak self] in Task { @MainActor in await self?.recoverAndUpload() } })
         Task { await self.launch() }
     }
 
-    private func rebuildSync() {
-        guard let journal else { return }
+    /// A transcript sync for the chosen folder and the active account, replacing the one in
+    /// use; one made for a folder or account changed since is dropped.
+    private func rebuildSync() async {
         if let previous = sync {
             previous.invalidate()
+            sync = nil
             Task { await previous.cancel() }
         }
-        _ = try? journal.activateSyncRoot(transcriptsFolder.standardizedFileURL.path)
-        sync = TranscriptSyncEngine(journal: journal, api: api, root: transcriptsFolder, activateRootOnStart: false)
+        guard let store else { return }
+        syncGeneration += 1
+        let generation = syncGeneration
+        do {
+            let engine = try await store.syncEngine(root: transcriptsFolder)
+            if generation == syncGeneration { sync = engine } else { engine.invalidate() }
+        } catch {
+            lastError = "Could not switch transcript sync to this folder: \(Self.describe(error))"
+        }
     }
 
-    /// At launch: restore the sign-in, recover anything a crash left open, then upload, sync
-    /// and refresh.
+    /// At launch: open the journal (off the main actor), restore the sign-in, recover anything
+    /// a crash left open, then upload, sync and refresh.
     private func launch() async {
-        if let id = await account.state().accountKey {
-            do { _ = try journal?.activateAccount(id) } catch {
+        if let lock = instanceLock {
+            do {
+                store = try await LocalStore.open(holding: lock, auth: auth, api: api, storage: URLSessionTransport(timeout: 120))
+            } catch {
+                unavailable = "The recording journal could not open: \(Self.describe(error))"
+            }
+        }
+        if let id = await account.state().accountKey, let store {
+            do { try await store.activateAccount(id) } catch {
                 lastError = "Could not switch to this account: \(Self.describe(error))"
             }
         }
+        await rebuildSync()
         await showAuthState()
         await recoverAndUpload()
         background = Task { [weak self] in
@@ -162,24 +180,28 @@ final class AppModel {
         }
     }
 
-    /// Reads what the menu and library show from the journal. A journal that cannot be read
-    /// says so rather than showing nothing held.
-    func refreshLocal() {
+    /// Reads what the menu and library show from the journal (`LocalStore.snapshot`). A
+    /// journal that cannot be read says so rather than showing nothing held.
+    func refreshLocal() async {
         micPermission = CapturePermissions.microphone
-        libraryRevision &+= 1
-        guard let journal else { return }
+        guard let store else { return }
+        refreshAsked += 1
+        let asked = refreshAsked
         do {
-            recent = try journal.library(limit: 5)
-            let needing = try journal.recordings(in: RecordingState.needingPerson)
-            let pending = try journal.recordings(in: RecordingState.pendingUpload)
-            unowned = (needing + pending).filter { $0.accountKey == nil }
-            attention = needing.filter { $0.accountKey != nil && (accountKey == nil || $0.accountKey == accountKey) }
-            otherAccount = accountKey == nil ? [] : (needing + pending).filter { $0.accountKey != nil && $0.accountKey != accountKey }
-            askToAddUnowned = try accountKey != nil && !unowned.isEmpty && journal.meta(AccountSession.unownedAskedKey) != accountKey
-            cleanup = try journal.recordings(in: [.discarding])
+            let s = try await store.snapshot()
+            guard asked > refreshShown else { return } // a newer snapshot is already shown
+            refreshShown = asked
+            recent = s.recent
+            attention = s.attention
+            otherAccount = s.otherAccount
+            cleanup = s.cleanup
+            unowned = s.unowned
+            askToAddUnowned = s.askToAddUnowned
+            parkedTranscripts = s.parkedTranscripts
         } catch {
             lastError = "Could not read the recordings on this Mac: \(Self.describe(error)). What is listed may be out of date."
         }
+        libraryRevision &+= 1
     }
 
     /// The credential can vanish under us (an expired grant, or one the voice API refused):
@@ -200,8 +222,8 @@ final class AppModel {
         signedIn = state.signedIn ? "Signed in with Milton" : nil
         if state.accountKey != accountKey {
             accountKey = state.accountKey
-            if accountKey != nil { rebuildSync() } // that account's own sync state
-            refreshLocal() // that account's own library
+            if accountKey != nil { await rebuildSync() } // that account's own sync state
+            await refreshLocal() // that account's own library
         }
     }
 
@@ -216,7 +238,7 @@ final class AppModel {
     func toggleRecording() { isRecording ? stop(reason: "user_stop") : start() }
 
     func start() {
-        guard !isRecording, !isStarting, !isQuitting, let journal else { return }
+        guard !isRecording, !isStarting, !isQuitting, let store else { return }
         isStarting = true
         starting = Task {
             defer { isStarting = false }
@@ -231,8 +253,9 @@ final class AppModel {
                     lastError = "Recording did not start: \(lastError ?? "recordings left open could not be checked")"
                     return
                 }
+                guard !isQuitting else { return } // the app is ending: nothing new starts
                 // Unowned when no account is confirmed: it waits for the person to add it.
-                let s = try RecordingSession(journal: journal, captureMode: captureMode, accountKey: accountKey)
+                let s = try await store.newRecording(captureMode: captureMode, accountKey: accountKey)
                 created = s
                 let engine = CaptureEngine(session: s, onEvent: eventSink(for: s.id))
                 session = s // before start, so its first events are this recording's
@@ -253,7 +276,7 @@ final class AppModel {
                 // Start failed before the recording began: close it so it is never uploaded,
                 // and leave none of its files behind.
                 if let s = created, let uploads {
-                    _ = try? s.sealAll(reason: "start_failed")
+                    _ = try? await Self.offMain { _ = try? s.sealAll(reason: "start_failed") }
                     do { try await uploads.discard(s.id, reason: "start_failed") } catch {
                         lastError = "Recording could not start, and its files could not be removed: \(Self.describe(error))"
                     }
@@ -305,8 +328,9 @@ final class AppModel {
     /// still ending has sealed. Nothing starts after it is called.
     func sealBeforeQuit() async {
         isQuitting = true
-        await starting?.value
-        stop(reason: "quit")
+        stop(reason: "quit") // a recording running now stops before anything is awaited
+        await starting?.value // a start in flight starts nothing new once quitting
+        stop(reason: "quit") // one whose devices were already starting when Quit came
         if !ending.isEmpty { statusLine = "Saving the recording…" }
         for t in Array(ending.values) { await t.value }
     }
@@ -408,7 +432,7 @@ final class AppModel {
                 lastError = "Could not check for discarded recordings still on this Mac: \(Self.describe(error))"
             }
         }
-        refreshLocal()
+        await refreshLocal()
         // The held credential (one Milton has not confirmed yet, offline at sign-in, or a
         // relaunch) is checked first; uploads go only to the account Milton confirmed.
         if !confirmed { await verifyAccount() }
@@ -420,7 +444,7 @@ final class AppModel {
         do {
             let results = try await uploads.processPending(accountKey: accountKey)
             await refreshAuthState()
-            refreshLocal()
+            await refreshLocal()
             let kept = results.values.filter { if case .preserved = $0 { true } else { false } }.count
             let held = attention.count + unowned.count
             statusLine = kept > 0 ? "\(kept) waiting to upload"
@@ -439,29 +463,11 @@ final class AppModel {
     /// otherwise be listed nowhere.
     @discardableResult
     private func recoverLeftOpen() async -> Bool {
-        guard let journal else { return false }
-        let prior = recovery
-        let failed = Set(failedCaptures.keys)
-        let pass = Task { () -> Result<Set<String>, Error> in
-            await prior?.value
-            do { return .success(try await Self.offMain {
-                var marked = Set<String>()
-                for id in failed {
-                    try journal.run("""
-                      UPDATE recordings SET state='damaged', sealed_reason='capture_failed', updated_at=? WHERE id=? AND state IN ('recording','sealed')
-                      """, [.real(Date().timeIntervalSince1970), .text(id)])
-                    marked.insert(id)
-                }
-                _ = try CrashRecovery.recoverAll(journal)
-                return marked
-            }) } catch { return .failure(error) }
-        }
-        recovery = Task { _ = await pass.value }
-        switch await pass.value {
-        case .success(let marked):
-            for id in marked { failedCaptures[id] = nil }
+        guard let store else { return false }
+        do {
+            for id in try await store.recoverLeftOpen(failedCaptures: Set(failedCaptures.keys)) { failedCaptures[id] = nil }
             return true
-        case .failure(let error):
+        } catch {
             lastError = "Could not check recordings left open on this Mac: \(Self.describe(error))"
             return false
         }
@@ -473,9 +479,8 @@ final class AppModel {
         guard signedIn != nil, let sync else { return }
         do {
             let r = try await sync.syncNow(retryParked: retryParked)
-            let parked = (try? journal.map {
-                try $0.parkedSyncItems(minAttempts: TranscriptSyncEngine.maxItemAttempts, in: $0.activeSyncScope()).count
-            }) ?? 0
+            await refreshLocal()
+            let parked = parkedTranscripts
             if parked > 0 {
                 lastError = "\(parked) transcript(s) could not be saved in the transcripts folder. Fix the problem, then "
                     + "choose Sync Now in Settings to try them again."
@@ -490,7 +495,7 @@ final class AppModel {
             lastError = why
         } catch { lastError = "Sync failed: \(Self.describe(error))" }
         await refreshAuthState()
-        refreshLocal()
+        await refreshLocal()
     }
 
     /// Retry on a held recording: finalize again (paused), ask Milton to transcribe its copy
@@ -518,21 +523,26 @@ final class AppModel {
     /// row (`only`). Only an account Milton confirmed (`AccountVerification`) can take them; a "no" leaves them unowned, and the question is not asked again until the next
     /// sign-in.
     func answerUnowned(add: Bool, only id: String? = nil) {
-        guard let journal, let accountKey else { lastError = "Sign in to add recordings to your account."; return }
-        do {
-            if add { try journal.claimUnowned(accountKey: accountKey, only: id) }
-            if id == nil { try journal.setMeta(AccountSession.unownedAskedKey, accountKey) }
-        } catch { lastError = "Could not add the recordings: \(Self.describe(error))" }
-        refreshLocal()
-        if add { Task { await recoverAndUpload() } }
+        guard let store, let accountKey else { lastError = "Sign in to add recordings to your account."; return }
+        Task {
+            do { try await store.claimUnowned(accountKey: accountKey, only: id, add: add, remember: id == nil) } catch {
+                lastError = "Could not add the recordings: \(Self.describe(error))"
+            }
+            await refreshLocal()
+            if add { await recoverAndUpload() }
+        }
     }
 
-    /// Shows a held recording's audio files in Finder.
+    /// Shows a held recording's audio files (or its folder, when none is left) in Finder.
     func revealAudio(_ localID: String) {
-        guard let journal else { return }
-        let files = ((try? journal.localAudioFiles(localID)) ?? []).map { URL(fileURLWithPath: $0) }
-        if files.isEmpty { NSWorkspace.shared.open(journal.recordingDirectory(localID)) } else {
-            NSWorkspace.shared.activateFileViewerSelecting(files)
+        guard let store else { return }
+        Task {
+            do {
+                let files = try await store.audioFiles(localID)
+                if files.count == 1, files[0].hasDirectoryPath { NSWorkspace.shared.open(files[0]) } else {
+                    NSWorkspace.shared.activateFileViewerSelecting(files)
+                }
+            } catch { lastError = "Could not find this recording's audio: \(Self.describe(error))" }
         }
     }
 
@@ -545,7 +555,7 @@ final class AppModel {
                 lastError = "Could not delete this recording from this Mac: \(Self.describe(error)). It stays listed, and "
                     + "Milton Voice keeps trying."
             }
-            refreshLocal()
+            await refreshLocal()
         }
     }
 
@@ -612,8 +622,8 @@ final class AppModel {
             case .active(let id, _, let s, let switched):
                 if switched && id == accountKey {
                     // The journal moved to the account already shown: its own sync state and library.
-                    rebuildSync()
-                    refreshLocal()
+                    await rebuildSync()
+                    await refreshLocal()
                 }
                 settings = s
             case .superseded:
@@ -637,16 +647,12 @@ final class AppModel {
     func signOut() {
         sync?.invalidate()
         Task {
-            await sync?.cancel()
             do { try await auth.signOut() } catch { lastError = "Could not sign out: \(Self.describe(error))" }
-            await showAuthState()
             settings = nil
-            if let journal {
-                try? journal.setMeta(AccountSession.unownedAskedKey, "")
-                _ = try? journal.activateSyncRoot(transcriptsFolder.standardizedFileURL.path)
-                sync = TranscriptSyncEngine(journal: journal, api: api, root: transcriptsFolder, activateRootOnStart: false)
-            }
-            refreshLocal()
+            try? await store?.forgetUnownedQuestion()
+            await rebuildSync()
+            await showAuthState()
+            await refreshLocal()
         }
     }
 
@@ -668,19 +674,19 @@ final class AppModel {
     // MARK: Library actions
 
     /// One page of the active account's library, newest first, with how many match in all.
-    func libraryPage(titleContains: String, statuses: [String]?, limit: Int) -> (rows: [RecoveryJournal.LibraryRow], total: Int) {
-        guard let journal else { return ([], 0) }
-        let rows = (try? journal.library(titleContains: titleContains, statuses: statuses, limit: limit)) ?? []
-        let total = (try? journal.libraryCount(titleContains: titleContains, statuses: statuses)) ?? rows.count
-        return (rows, total)
+    func libraryPage(titleContains: String, statuses: [String]?, limit: Int) async -> (rows: [RecoveryJournal.LibraryRow], total: Int) {
+        guard let store else { return ([], 0) }
+        do { return try await store.libraryPage(titleContains: titleContains, statuses: statuses, limit: limit) } catch {
+            lastError = "Could not read the library: \(Self.describe(error))"
+            return ([], 0)
+        }
     }
 
     /// The version of `id` the last sync applied (its library row's `sync_seq`), or nil once
     /// it is deleted or not in the active account's library, so an open detail reloads when a
     /// sync changes it and closes when it goes.
-    func libraryVersion(_ id: String) -> Int64? {
-        guard let row = try? journal?.libraryRow(id), !row.deleted else { return nil }
-        return row.syncSeq
+    func libraryVersion(_ id: String) async -> Int64? {
+        await store?.libraryVersion(id)
     }
 
     func detail(_ id: String) async -> RecordingDetail? {
@@ -711,11 +717,11 @@ final class AppModel {
     /// Deletes everywhere. Local audio of a recording not yet accepted is discarded first, so
     /// the tombstone the next sync brings never re-uploads it.
     func delete(_ id: String) async {
-        if let journal, let uploads {
+        if let store, let uploads {
             // Its local audio must be found (and discarded) first: deleting on Milton while it
             // is still unaccepted here would bring it back as a re-upload.
             let rec: RecoveryJournal.Recording?
-            do { rec = try journal.recording(serverID: id) } catch {
+            do { rec = try await store.recording(serverID: id) } catch {
                 lastError = "Not deleted: the recording journal could not be read (\(Self.describe(error)))."
                 return
             }
@@ -730,25 +736,29 @@ final class AppModel {
         await syncNow()
     }
 
-    func fileURL(_ id: String) -> URL? {
-        guard let rel = (try? journal?.manifest(id))??.relativePath else { return nil }
-        let url = transcriptsFolder.appendingPathComponent(rel)
-        return FileManager.default.fileExists(atPath: url.path) ? url : nil
+    /// The transcript file sync wrote for `id` in the transcripts folder, if it is there.
+    func fileURL(_ id: String) async -> URL? {
+        await store?.transcriptFile(id, root: transcriptsFolder)
     }
 
-    func revealInFinder(_ id: String) {
-        if let url = fileURL(id) { NSWorkspace.shared.activateFileViewerSelecting([url]) }
+    func revealInFinder(_ id: String) async {
+        if let url = await fileURL(id) { NSWorkspace.shared.activateFileViewerSelecting([url]) }
     }
 
-    func copyMarkdown(_ id: String) {
-        guard let url = fileURL(id), let text = try? String(contentsOf: url, encoding: .utf8) else { return }
+    func copyMarkdown(_ id: String) async {
+        guard let text = try? await store?.transcriptText(id, root: transcriptsFolder) else { return }
         NSPasteboard.general.clearContents()
         NSPasteboard.general.setString(text, forType: .string)
     }
 
+    /// Opens the transcripts folder, made first (off the main actor: it may be on a slow or
+    /// unmounted volume).
     func openTranscriptsFolder() {
-        try? FileManager.default.createDirectory(at: transcriptsFolder, withIntermediateDirectories: true)
-        NSWorkspace.shared.open(transcriptsFolder)
+        let folder = transcriptsFolder
+        Task {
+            _ = try? await Self.offMain { try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true) }
+            NSWorkspace.shared.open(folder)
+        }
     }
 
     func openPrivacySettings() {

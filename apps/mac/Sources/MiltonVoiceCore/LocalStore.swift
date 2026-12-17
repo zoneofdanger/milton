@@ -1,0 +1,168 @@
+import Foundation
+
+/// The app's one way to the journal. Journal calls take the journal's lock, which a write
+/// holds through SQLite's full-sync commit, so one stalled disk would freeze whatever called
+/// in; the app's coordinator runs on the main actor, so it holds no `RecoveryJournal` at all
+/// and reaches it only through this actor, whose every method runs on its own serial queue
+/// (blocking SQLite and file work stays off Swift's shared threads too). The compiler enforces
+/// it: from the main actor each call is an `await`, which suspends rather than blocks. What
+/// the app shows comes back as finished values (`Snapshot`).
+///
+/// The capture path keeps its own direct, synchronous access: a `RecordingSession` made here
+/// writes segments and anchors from the capture queue, never from the main actor.
+public actor LocalStore {
+    private let journal: RecoveryJournal
+    private let auth: AuthStore
+    private let api: VoiceAPIClient
+    private let queue: DispatchSerialQueue
+    /// Uploads, Discard and Delete everywhere: an actor of its own.
+    public nonisolated let uploads: UploadManager
+    /// Sign-in and Milton's account check (`AccountSession`), with this journal.
+    public nonisolated let account: AccountSession
+
+    public nonisolated var unownedExecutor: UnownedSerialExecutor { queue.asUnownedSerialExecutor() }
+
+    /// `journal` already open (tests); the app opens it with `open(holding:…)`.
+    public init(journal: RecoveryJournal, auth: AuthStore, api: VoiceAPIClient, storage: HTTPTransport,
+                queue: DispatchSerialQueue = DispatchSerialQueue(label: "com.meetmilton.voice.journal")) {
+        self.journal = journal
+        self.auth = auth
+        self.api = api
+        self.queue = queue
+        uploads = UploadManager(journal: journal, api: api, storage: storage)
+        account = AccountSession(auth: auth, api: api, journal: journal)
+    }
+
+    /// Opens the journal through the instance lock this copy holds, on the store's own queue
+    /// (opening creates the schema and syncs it to disk), never on the caller's thread.
+    public static func open(holding lock: InstanceLock, auth: AuthStore, api: VoiceAPIClient,
+                            storage: HTTPTransport) async throws -> LocalStore {
+        let queue = DispatchSerialQueue(label: "com.meetmilton.voice.journal")
+        let journal: RecoveryJournal = try await withCheckedThrowingContinuation { c in
+            queue.async { c.resume(with: Result { try RecoveryJournal(holding: lock) }) }
+        }
+        return LocalStore(journal: journal, auth: auth, api: api, storage: storage, queue: queue)
+    }
+
+    // MARK: What the app shows
+
+    /// Everything the menu and the library's "On this Mac" list show, read in one go.
+    public struct Snapshot: Sendable, Equatable {
+        /// The account Milton confirmed for the signed-in credential (`AuthStore`), which the
+        /// lists below were read for; nil when none is.
+        public var accountKey: String?
+        /// The five newest recordings of that account's library.
+        public var recent: [RecoveryJournal.LibraryRow] = []
+        /// That account's recordings held on this Mac for the person.
+        public var attention: [RecoveryJournal.Recording] = []
+        /// Recordings that belong to another account: kept, never uploaded here.
+        public var otherAccount: [RecoveryJournal.Recording] = []
+        /// Discarded or deleted, with files left that could not be removed yet.
+        public var cleanup: [RecoveryJournal.Recording] = []
+        /// Made while signed out: kept until the person adds them to an account.
+        public var unowned: [RecoveryJournal.Recording] = []
+        /// The once-per-sign-in question: add `unowned` to this account?
+        public var askToAddUnowned = false
+        /// Transcripts that failed for good in the active account and folder.
+        public var parkedTranscripts = 0
+    }
+
+    public func snapshot() async throws -> Snapshot {
+        let confirmed = await auth.verifiedAccountID()
+        var s = Snapshot(accountKey: confirmed)
+        s.recent = try journal.library(limit: 5)
+        let needing = try journal.recordings(in: RecordingState.needingPerson)
+        let pending = try journal.recordings(in: RecordingState.pendingUpload)
+        s.unowned = (needing + pending).filter { $0.accountKey == nil }
+        s.attention = needing.filter { $0.accountKey != nil && (confirmed == nil || $0.accountKey == confirmed) }
+        s.otherAccount = confirmed == nil ? [] : (needing + pending).filter { $0.accountKey != nil && $0.accountKey != confirmed }
+        s.askToAddUnowned = try confirmed != nil && !s.unowned.isEmpty && journal.meta(AccountSession.unownedAskedKey) != confirmed
+        s.cleanup = try journal.recordings(in: [.discarding])
+        s.parkedTranscripts = try journal.parkedSyncItems(minAttempts: TranscriptSyncEngine.maxItemAttempts,
+                                                          in: journal.activeSyncScope()).count
+        return s
+    }
+
+    /// One page of the active account's library, newest first, with how many match in all.
+    public func libraryPage(titleContains: String, statuses: [String]?, limit: Int) throws
+        -> (rows: [RecoveryJournal.LibraryRow], total: Int) {
+        let rows = try journal.library(titleContains: titleContains, statuses: statuses, limit: limit)
+        return (rows, try journal.libraryCount(titleContains: titleContains, statuses: statuses))
+    }
+
+    /// The version of `id` the last sync applied (its library row's `sync_seq`), or nil once
+    /// it is deleted or not in the active account's library.
+    public func libraryVersion(_ id: String) -> Int64? {
+        guard let row = try? journal.libraryRow(id), !row.deleted else { return nil }
+        return row.syncSeq
+    }
+
+    /// The transcript file sync wrote for `id` under `root`, if it is still there.
+    public func transcriptFile(_ id: String, root: URL) -> URL? {
+        guard let rel = (try? journal.manifest(id))??.relativePath else { return nil }
+        let url = root.appendingPathComponent(rel)
+        return FileManager.default.fileExists(atPath: url.path) ? url : nil
+    }
+
+    /// Its text, read here rather than on the caller's thread.
+    public func transcriptText(_ id: String, root: URL) throws -> String? {
+        guard let url = transcriptFile(id, root: root) else { return nil }
+        return try String(contentsOf: url, encoding: .utf8)
+    }
+
+    /// A held recording's audio files on disk, or its folder when none is left.
+    public func audioFiles(_ localID: String) throws -> [URL] {
+        let files = try journal.localAudioFiles(localID).map { URL(fileURLWithPath: $0) }
+        return files.isEmpty ? [journal.recordingDirectory(localID)] : files
+    }
+
+    /// The local recording a server id names, if this Mac holds one.
+    public func recording(serverID: String) throws -> RecoveryJournal.Recording? {
+        try journal.recording(serverID: serverID)
+    }
+
+    // MARK: Account and sync state
+
+    /// Makes `id` the active account (the library and sync state in use).
+    public func activateAccount(_ id: String) throws { try journal.activateAccount(id) }
+
+    /// A transcript sync for `root`, made the active folder first.
+    public func syncEngine(root: URL) throws -> TranscriptSyncEngine {
+        try journal.activateSyncRoot(root.standardizedFileURL.path)
+        return TranscriptSyncEngine(journal: journal, api: api, root: root, activateRootOnStart: false)
+    }
+
+    /// The person's answer to adding the recordings made while signed out: all of them, or
+    /// only `id`, to `accountKey`; `remember` notes the question as asked for that account.
+    public func claimUnowned(accountKey: String, only id: String?, add: Bool, remember: Bool) throws {
+        try journal.transaction {
+            if add { try journal.claimUnowned(accountKey: accountKey, only: id) }
+            if remember { try journal.setMeta(AccountSession.unownedAskedKey, accountKey) }
+        }
+    }
+
+    /// After a sign-out: the next sign-in asks about unowned recordings again.
+    public func forgetUnownedQuestion() throws { try journal.setMeta(AccountSession.unownedAskedKey, "") }
+
+    // MARK: Recording
+
+    /// A new recording's session, its row journaled; `accountKey` nil keeps it unowned.
+    public func newRecording(captureMode: CaptureMode, accountKey: String?) throws -> RecordingSession {
+        try RecordingSession(journal: journal, captureMode: captureMode, accountKey: accountKey)
+    }
+
+    /// Crash recovery (`CrashRecovery.recoverAll`), after marking `failedCaptures` damaged so
+    /// recovery never calls one merely interrupted. One pass at a time: the store runs one
+    /// call at a time, and this one never suspends. Returns the ids it marked.
+    public func recoverLeftOpen(failedCaptures: Set<String>) throws -> Set<String> {
+        var marked = Set<String>()
+        for id in failedCaptures {
+            try journal.run("""
+              UPDATE recordings SET state='damaged', sealed_reason='capture_failed', updated_at=? WHERE id=? AND state IN ('recording','sealed')
+              """, [.real(Date().timeIntervalSince1970), .text(id)])
+            marked.insert(id)
+        }
+        _ = try CrashRecovery.recoverAll(journal)
+        return marked
+    }
+}

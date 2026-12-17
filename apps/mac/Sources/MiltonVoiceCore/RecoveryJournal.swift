@@ -106,13 +106,14 @@ public final class RecoveryJournal: @unchecked Sendable {
     }
 
     /// The app's journal, in the folder of the instance lock this copy holds: the app opens
-    /// its journal only this way, so no copy without the lock ever reads or recovers it.
-    public convenience init(holding lock: InstanceLock) throws {
+    /// its journal only this way (`LocalStore.open`), so no copy without the lock ever reads
+    /// or recovers it, and none is ever called from the main actor.
+    convenience init(holding lock: InstanceLock) throws {
         try self.init(directory: lock.directory)
     }
 
-    /// `journal.db` under `directory` (the app goes through `init(holding:)`, tests pass a
-    /// temp folder).
+    /// `journal.db` under `directory` (the app goes through `LocalStore.open`; tests and the
+    /// crash writer pass a temp folder).
     /// A new file gets the whole schema at once. A file whose schema is not this build's
     /// (`schemaFingerprint`) is neither migrated nor deleted: opening it throws
     /// `VoiceError.journalFromAnotherBuild` and leaves it exactly as it was.

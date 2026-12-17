@@ -14,7 +14,8 @@ public final class RecordingSession: @unchecked Sendable {
     public let id: String
     public let captureMode: CaptureMode
     public let directory: URL
-    public let journal: RecoveryJournal
+    /// Internal: written from the capture queue; the app reaches the journal through `LocalStore`.
+    let journal: RecoveryJournal
     public let segmentFrames: Int64
     public var writeGranularity = 0
     public var interWriteDelayMicros: UInt32 = 0

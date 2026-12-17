@@ -45,7 +45,9 @@ signed for distribution yet; the voice API it calls has been live since 2026-12-
   the app. Quit, logout, restart and shutdown all reach the app delegate's
   `applicationShouldTerminate`: with a recording open, starting or still sealing, it
   answers `.terminateLater`, stops the recording (after a start in flight settles), waits
-  for every seal, then replies so the system goes on (`QuitSeal`). It waits at most 5 s:
+  for every seal, then replies so the system goes on (`QuitSeal`). Quit stops a running
+  recording before it awaits anything, and a start still in flight starts nothing once
+  the app is ending. It waits at most 5 s:
   the sleep seal's 0.2 s and 2 s budgets with room for the journal commit and a slow
   disk's full fsync, short because a logout or shutdown waits on it. A seal still running
   then is let go, and crash recovery holds that recording at next launch ("Cut short").
@@ -166,6 +168,14 @@ signed for distribution yet; the voice API it calls has been live since 2026-12-
   never seals the first copy's live recording. The journal opens only through that held
   lock: if the lock file cannot be opened or locked, the app says why, keeps Start off and
   opens no journal, so it neither recovers, records nor uploads until it is opened again.
+- The app's main actor never calls the journal. A journal write holds the journal's lock
+  through SQLite's full-sync commit, so one stalled disk would otherwise freeze the menu,
+  Stop, the sleep seal and the quit reply. The app's coordinator holds no journal: it
+  reaches it only through `LocalStore`, an actor whose every call runs on its own serial
+  queue (opening the journal at launch included) and returns finished values to show, so
+  from the main actor each call is an `await` that suspends rather than blocks. Stop, the
+  sleep seal and the quit reply await no journal call before doing what has the deadline.
+  Only the capture path writes the journal directly, from its own queues.
 - The journal is SQLite (`~/Library/Application Support/MiltonVoice/journal.db`, WAL,
   `synchronous=FULL`, `fullfsync` and `checkpoint_fullfsync` on), in a folder excluded from
   Time Machine. It holds recordings, segments, anchors, device restarts, upload sessions with

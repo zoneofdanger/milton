@@ -322,3 +322,40 @@ final class CrashRecoveryTests: TempDirTestCase {
         XCTAssertTrue(TestSignal.matches(track: "mic", Array(decoded[32_000...]), from: 32_000), "later audio keeps its place")
     }
 }
+
+/// What the app reads and writes through `LocalStore`, the one way its main actor reaches
+/// the journal.
+final class LocalStoreTests: TempDirTestCase {
+    let accountA = "0b6c9e44-2f1d-4c8a-9e57-3a1b2c3d4e5f"
+
+    /// A store over `j`, with an auth store signed in and confirmed as `account` (nil: signed out).
+    static func store(_ j: RecoveryJournal, account: String?) async throws -> (LocalStore, AuthStore) {
+        let auth = AuthStore(keychain: InMemoryKeychainStore(), oauth: OAuthClient(transport: ScriptedTransport([])))
+        if let account {
+            try await auth.signIn(tokens: liveTokens("at-1"))
+            try await auth.bindAccount(account, generation: await auth.authGeneration)
+            try j.activateAccount(account)
+        }
+        let api = VoiceAPIClient(baseURL: URL(string: "https://voice.test")!, transport: ScriptedTransport([]), auth: auth)
+        return (LocalStore(journal: j, auth: auth, api: api, storage: ScriptedTransport([])), auth)
+    }
+
+    /// While a journal write holds the journal (as one stalled in its full-sync commit does),
+    /// the app's read waits on the store's queue and the main actor stays free; the read
+    /// finishes once the write does. Made the old way, straight from the main actor
+    /// (`journal.library(limit: 5)` as the app's refresh did), the same read blocks it.
+    @MainActor
+    func testTheMainActorNeverWaitsOnTheJournal() async throws {
+        let j = try RecoveryJournal(directory: tmp)
+        let (store, _) = try await Self.store(j, account: accountA)
+        await withCheckedContinuation { (held: CheckedContinuation<Void, Never>) in
+            DispatchQueue.global().async { try? j.transaction { held.resume(); Thread.sleep(forTimeInterval: 1) } }
+        }
+        let t0 = Date()
+        let read = Task { try await store.snapshot() } // on the main actor, as the app calls it
+        await Task.yield()
+        XCTAssertLessThan(Date().timeIntervalSince(t0), 0.3, "the main actor ran on while the journal was held")
+        _ = try await read.value
+        XCTAssertGreaterThan(Date().timeIntervalSince(t0), 0.7, "the read waited for the write, off the main actor")
+    }
+}

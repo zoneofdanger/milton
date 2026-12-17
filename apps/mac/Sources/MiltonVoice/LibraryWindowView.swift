@@ -36,17 +36,19 @@ struct LibraryWindowView: View {
 
     private struct Query: Equatable { var search: String; var filter: Filter; var limit: Int; var revision: Int }
 
-    private func reload() {
-        (rows, total) = model.libraryPage(titleContains: search, statuses: filter.statuses, limit: limit)
-        followSelection()
+    private func reload() async {
+        (rows, total) = await model.libraryPage(titleContains: search, statuses: filter.statuses, limit: limit)
+        await followSelection()
     }
 
     /// Keeps the open recording in step with the journal: a newer version reloads its detail,
     /// and one deleted (here, on the web or by another sync) or gone with an account switch
     /// is closed.
-    private func followSelection() {
+    private func followSelection() async {
         guard let id = selection else { selectedVersion = nil; return }
-        if let v = model.libraryVersion(id) { selectedVersion = v } else {
+        let v = await model.libraryVersion(id)
+        guard id == selection else { return } // the person chose another meanwhile
+        if let v { selectedVersion = v } else {
             selection = nil
             selectedVersion = nil
         }
@@ -94,9 +96,9 @@ struct LibraryWindowView: View {
         }
         .background(Theme.ground)
         .frame(minWidth: 760, minHeight: 480)
-        .task { model.refreshLocal() }
-        .task(id: Query(search: search, filter: filter, limit: limit, revision: model.libraryRevision)) { reload() }
-        .onChange(of: selection) { followSelection() }
+        .task { await model.refreshLocal() }
+        .task(id: Query(search: search, filter: filter, limit: limit, revision: model.libraryRevision)) { await reload() }
+        .task(id: selection) { await followSelection() }
         .onChange(of: search) { limit = Self.pageSize }
         .onChange(of: filter) { limit = Self.pageSize }
     }
@@ -113,6 +115,8 @@ struct RecordingDetailView: View {
     @State private var loading = true
     /// What the last Retry on Milton's copy came to.
     @State private var retryNote: String?
+    /// The transcript file sync wrote for it, if it is in the transcripts folder.
+    @State private var file: URL?
 
     var held: RecoveryJournal.Recording? { model.attention.first { $0.serverID == id } }
 
@@ -156,14 +160,15 @@ struct RecordingDetailView: View {
     private func load() async {
         loading = true
         detail = await model.detail(id)
+        file = await model.fileURL(id)
         names = Dictionary(uniqueKeysWithValues: (detail?.speakers ?? []).map { ($0.id, $0.displayName ?? "") })
         loading = false
     }
 
     @ViewBuilder private func actions(_ d: RecordingDetail) -> some View {
         HStack {
-            Button("Copy Markdown") { model.copyMarkdown(id) }.disabled(model.fileURL(id) == nil)
-            Button("Reveal in Finder") { model.revealInFinder(id) }.disabled(model.fileURL(id) == nil)
+            Button("Copy Markdown") { Task { await model.copyMarkdown(id) } }.disabled(file == nil)
+            Button("Reveal in Finder") { Task { await model.revealInFinder(id) } }.disabled(file == nil)
             Button("Re-summarize") { Task { await model.resummarize(id); await load() } }
                 .disabled(!(d.status == "ready" || d.status == "summary_failed"))
             if let h = held {

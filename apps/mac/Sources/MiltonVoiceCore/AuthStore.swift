@@ -806,7 +806,8 @@ public enum AccountVerification {
 public struct AccountSession: Sendable {
     public let auth: AuthStore
     public let api: VoiceAPIClient
-    public let journal: RecoveryJournal?
+    /// Internal: the app reaches the journal only through `LocalStore`.
+    let journal: RecoveryJournal?
     /// The journal note naming the account last asked about the recordings made while signed
     /// out; a new sign-in clears it, so that question is asked again.
     public static let unownedAskedKey = "unowned_asked_account"

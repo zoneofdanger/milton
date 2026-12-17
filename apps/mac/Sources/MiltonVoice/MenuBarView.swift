@@ -24,7 +24,7 @@ struct MenuBarView: View {
             }
             .buttonStyle(.plain)
             .keyboardShortcut("r")
-            .disabled(model.isStarting || model.isQuitting || model.journal == nil)
+            .disabled(model.isStarting || model.isQuitting || model.store == nil)
 
             if let why = model.unavailable {
                 Text(why).font(.caption).foregroundStyle(Theme.stampRed)
@@ -108,7 +108,7 @@ struct MenuBarView: View {
         .frame(width: 300)
         .background(Theme.surface)
         .foregroundStyle(Theme.ink)
-        .onAppear { model.refreshLocal() }
+        .task { await model.refreshLocal() }
     }
 
     private func openSettings() {

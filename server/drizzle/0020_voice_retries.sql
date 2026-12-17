@@ -32,9 +32,10 @@
 -- passes: the counters start at 0) and CREATE INDEX reads voice_recordings five times,
 -- voice_segments, voice_usage_reservations and voice_chunks once each (SHARE lock:
 -- writes to them wait until commit), all small at v0 volume; the new table is empty but
--- for its row. A query that holds one of the two tables and waits for the other (search
--- takes voice_chunks first, a publish voice_recordings first) can deadlock with this;
--- Postgres ends one of them. The 5 s lock_timeout and 30 s statement_timeout are set
+-- for its row. It takes its tables in the order every voice query and transaction does
+-- (users, voice_accounts, voice_recordings, then the tables under a recording;
+-- docs/database.md), so it waits behind them rather than in a cycle with one; if a
+-- deadlock still happens, Postgres ends one of them. The 5 s lock_timeout and 30 s statement_timeout are set
 -- inside the migration's transaction, because Neon drops the limits a client passes at
 -- connect. A lock not free in time, or a deadlock, fails this migration and its journal
 -- row together, and it is run again. Grants: only the legacy group's default

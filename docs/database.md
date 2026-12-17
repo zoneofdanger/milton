@@ -182,6 +182,14 @@ UPDATE(last_used_at)` on `connection_keys`, which owner file `020` revokes; on t
   order: native functions never touch app tables, and sign-in reads its identity and
   releases it before admission locks the account. A start that waits past the 10 s lock
   limit is refused with nothing written ([deletion](deletion.md#account-deletion)).
+- Voice takes its tables in one order: `users`, then `voice_accounts`, then
+  `voice_recordings`, then the tables under a recording (`voice_speakers`,
+  `voice_segments`, `voice_summaries`, `voice_chunks`, `voice_usage_reservations`).
+  Every transaction locks the account (`users`, then its `voice_accounts` row) before a
+  recording and a recording before its rows, and every read joining them names them in
+  that order in its `FROM`, since PostgreSQL takes a query's table locks in the order it
+  reads them. A migration that locks voice tables (`0020`, `0021`) takes them in the
+  same order, so it waits behind running work instead of deadlocking with it.
 - A signed-in page runs its independent reads at once, each borrowing its own
   connection (at most 5 per request, on `/assistants`); no operation borrows while
   holding one, so a full pool makes reads wait, never deadlock.
@@ -326,12 +334,14 @@ UPDATE(last_used_at)` on `connection_keys`, which owner file `020` revokes; on t
   owner file `017-memo-roles.sql` restates the surviving memo table grants afterwards.
 - The voice release runs Drizzle `0019`, owner files `018` and `019`, then native
   `012`, in the order in [migrations](deploy/migrations.md#the-voice-release).
-- `0020_voice_retries` adds four `voice_recordings` columns with constant or stable
+- `0020_voice_retries` adds five `voice_recordings` columns with constant or stable
   defaults, so no row is rewritten: `attempts` and `next_attempt_at` (a stage's one
   retry schedule: failed tries without progress, and when the next try is due; the
   default stamps existing rows with the migration's time), `person_retries` and
-  `resummarize_requests` (the person's own requests), a check that the three counters
-  are non-negative, the reaper's `voice_recordings_due` index, the two retention
+  `resummarize_requests` (the person's own requests), `status_changed_at` (retention's
+  clock, stamped with the migration's time), and `voice_accounts.writes_settle_at` (the
+  deletion purge's settle time); a check that the three counters
+  are non-negative, the reaper's `voice_recordings_due` index, the three retention
   indexes above, the open-reservations index and `voice_segments_speaker` (on
   `voice_segments`, a SHARE lock while it builds), and creates the one-row
   `voice_reaper` table (where the orphan sweep stopped; it holds no account). Then

@@ -797,7 +797,7 @@ export function voiceStore(db: StoreDatabase, userId: string) {
       const row = (
         await db.query(
           sql`SELECT ${R_COLUMNS},(u.status='active' AND NOT coalesce(a.deleting,false)) AS open
-            FROM voice_recordings r JOIN users u ON u.id=r.user_id LEFT JOIN voice_accounts a ON a.user_id=r.user_id
+            FROM users u LEFT JOIN voice_accounts a ON a.user_id=u.id JOIN voice_recordings r ON r.user_id=u.id
             WHERE r.user_id=${userId} AND r.id=${id}`,
         )
       )[0];
@@ -1487,7 +1487,7 @@ export function voiceWorkerStore(db: StoreDatabase) {
      * Checked before every provider call and window write. */
     async leaseActive(lease: Lease) {
       const rows = await db.query(
-        sql`SELECT 1 FROM voice_recordings r JOIN users u ON u.id=r.user_id JOIN voice_accounts a ON a.user_id=r.user_id
+        sql`SELECT 1 FROM users u JOIN voice_accounts a ON a.user_id=u.id JOIN voice_recordings r ON r.user_id=u.id
           WHERE r.user_id=${lease.userId} AND r.id=${lease.recordingId} AND r.lease_id=${lease.leaseId} AND r.stage_version=${lease.stageVersion}
           AND r.deleted_at IS NULL AND r.lease_expires_at>now() AND u.status='active' AND NOT a.deleting`,
       );
@@ -1704,8 +1704,7 @@ export function voiceWorkerStore(db: StoreDatabase) {
         user_id: string;
         id: string;
         stage_version: number;
-      }>(sql`SELECT r.user_id,r.id,r.stage_version FROM voice_recordings r
-        JOIN users u ON u.id=r.user_id JOIN voice_accounts a ON a.user_id=r.user_id
+      }>(sql`SELECT r.user_id,r.id,r.stage_version FROM users u JOIN voice_accounts a ON a.user_id=u.id JOIN voice_recordings r ON r.user_id=u.id
         WHERE ${DUE} AND u.status='active' AND NOT coalesce(a.deleting,false)
         ORDER BY r.next_attempt_at LIMIT ${limit}`);
     },
@@ -1773,8 +1772,7 @@ export function voiceWorkerStore(db: StoreDatabase) {
      * accounts not being deleted. */
     async staleUploads(limit: number) {
       return db.query<{ user_id: string; id: string }>(
-        sql`SELECT r.user_id,r.id FROM voice_recordings r
-          JOIN users u ON u.id=r.user_id JOIN voice_accounts a ON a.user_id=r.user_id
+        sql`SELECT r.user_id,r.id FROM users u JOIN voice_accounts a ON a.user_id=u.id JOIN voice_recordings r ON r.user_id=u.id
           WHERE r.deleted_at IS NULL AND r.status='uploading' AND r.updated_at<now()-make_interval(hours=>${STALE_UPLOAD_HOURS})
           AND u.status='active' AND NOT coalesce(a.deleting,false)
           ORDER BY r.updated_at LIMIT ${limit}`,
@@ -1807,8 +1805,7 @@ export function voiceWorkerStore(db: StoreDatabase) {
           id: string;
           upload_sessions: UploadSession[] | null;
         }>(
-          sql`SELECT r.user_id,r.id,r.upload_sessions FROM voice_recordings r
-            JOIN users u ON u.id=r.user_id JOIN voice_accounts a ON a.user_id=r.user_id
+          sql`SELECT r.user_id,r.id,r.upload_sessions FROM users u JOIN voice_accounts a ON a.user_id=u.id JOIN voice_recordings r ON r.user_id=u.id
             WHERE r.deleted_at IS NOT NULL AND r.storage_cleared_at IS NULL
             AND r.deleted_at<now()-make_interval(secs=>${RECORDING_SETTLE_SECONDS})
             AND u.status='active' AND NOT coalesce(a.deleting,false)
@@ -1875,8 +1872,7 @@ export function voiceWorkerStore(db: StoreDatabase) {
     async liveRecordings(pairs: { user_id: string; id: string }[]) {
       if (!pairs.length) return new Set<string>();
       const rows = await db.query<{ user_id: string; id: string }>(
-        sql`SELECT r.user_id,r.id FROM voice_recordings r
-          JOIN users u ON u.id=r.user_id JOIN voice_accounts a ON a.user_id=r.user_id
+        sql`SELECT r.user_id,r.id FROM users u JOIN voice_accounts a ON a.user_id=u.id JOIN voice_recordings r ON r.user_id=u.id
           JOIN jsonb_to_recordset(${JSON.stringify(pairs)}::jsonb) AS x(user_id text,id uuid) ON x.user_id=r.user_id AND x.id=r.id
           WHERE r.deleted_at IS NULL AND u.status='active' AND NOT coalesce(a.deleting,false)`,
       );

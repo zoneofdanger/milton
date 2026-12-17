@@ -98,6 +98,8 @@ struct HeldRecordingRow: View {
     private var discardMessage: String {
         switch recording.miltonCopy {
         case .none: "Milton never received this audio. Discarding deletes the only copy."
+        case .gone where recording.lastError == UploadManager.noLocalAudioReason:
+            "Neither Milton nor this Mac has this audio any more. Discarding removes it from this list."
         case .gone: "Milton no longer has this audio. Discarding deletes the only copy."
         case .mayHave where canDeleteEverywhere:
             "Milton may have this audio too. Discard removes only this Mac's copy; Delete everywhere also removes it from Milton."

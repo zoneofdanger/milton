@@ -371,7 +371,10 @@ signed for distribution yet; the voice API it calls has been live since 2026-12-
   on disk, backing off exponentially if it fails again. Once finalize has been asked, a
   missing server copy (a 404 from finalize, or a deletion from sync) may have been
   accepted and deleted elsewhere: the audio is kept as deleted on Milton for the person
-  to upload again or discard, never re-uploaded on its own.
+  to upload again or discard, never re-uploaded on its own. If this Mac no longer holds
+  any of its files either (an accepted finalize's cleanup that a crash cut off before the
+  recording was marked finalized, then a deletion on Milton), it is held saying so, for
+  Discard, rather than claiming the audio is still here.
 - Recordings belong to the account confirmed when they were made; one made signed out (or
   before Milton confirmed the sign-in) uploads only after the person adds it to an
   account. Only the signed-in account's recordings upload. Every voice API call names the

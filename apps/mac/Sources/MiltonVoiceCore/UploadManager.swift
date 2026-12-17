@@ -479,8 +479,13 @@ public actor UploadManager {
                 try journal.backOff(rec.id, error: e.code, now: now())
                 return .preserved(Self.describe(e))
             case (404, _) where askedBefore:
-                // Never re-uploaded on its own: the person may have deleted it elsewhere.
-                try journal.setState(rec.id, .deletedOnServer, from: [.uploaded, .quotaPaused], error: "deleted on the server")
+                // Never re-uploaded on its own: the person may have deleted it elsewhere. If
+                // this Mac holds none of its audio any more (an accepted finalize's cleanup
+                // that a crash cut off before the recording was marked finalized, then a
+                // deletion on Milton), it says so rather than claim the audio is still here.
+                let none = (try? journal.localAudioFiles(rec.id))?.isEmpty == true
+                try journal.setState(rec.id, .deletedOnServer, from: [.uploaded, .quotaPaused],
+                                     error: none ? Self.noLocalAudioReason : "deleted on the server")
                 return .preserved(RecordingState.deletedOnServer.rawValue)
             case (404, _):
                 // A stale upload the server reaped before finalize ever reached it.
@@ -525,6 +530,10 @@ public actor UploadManager {
         try journal.holdForAttention(rec.id, error: "finalize status \(response.status)")
         return .preserved("finalize status \(response.status)")
     }
+
+    /// Why a recording is held as deleted on the server when this Mac no longer has its audio
+    /// either: nothing can be uploaded again, and Discard closes it.
+    public static let noLocalAudioReason = "deleted on Milton, and this Mac no longer has its audio"
 
     /// Why a recording waits as deleted on the server when Milton no longer has its audio
     /// but this Mac's copy is intact: Upload again sends it as a new recording.

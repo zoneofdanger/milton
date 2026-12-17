@@ -725,6 +725,8 @@ final class AppModel {
         case .needsAttention: "Upload stopped" + (r.lastError.map { ": \($0)" } ?? "")
         case .deletedOnServer where r.lastError == UploadManager.audioGoneReason:
             "Milton no longer has its audio; this Mac's copy can be uploaded again as a new recording"
+        case .deletedOnServer where r.lastError == UploadManager.noLocalAudioReason:
+            "Deleted on Milton, and its audio is no longer on this Mac either; Discard removes it from this list"
         case .deletedOnServer: "Deleted on Milton; the audio is still on this Mac"
         case .discarding: "Could not be deleted from this Mac yet" + (r.lastError.map { ": \($0)" } ?? "")
         case .recording: "Being recorded, or still being saved on this Mac"

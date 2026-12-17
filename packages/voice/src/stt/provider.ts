@@ -57,7 +57,8 @@ export type TranscriptionErrorCode =
   | "too_long"
   | "http_error"
   | "malformed_response"
-  | "truncated"
+  /** The reply stopped at the model's output limit (MAX_TOKENS). */
+  | "cut_off"
   | "blocked";
 
 export class TranscriptionError extends Error {

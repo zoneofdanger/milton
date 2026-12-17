@@ -71,7 +71,7 @@ client. Both services serve in production; which revisions serve is in
     each publish and is served as the API's `summary.version`, the only part of the
     versioning the contract needs.
   - `0020` adds to `voice_recordings` a stage's one retry schedule, `attempts` (failed
-    tries without progress) and `next_attempt_at` (when its next try is due, served by
+    tries that used a slot) and `next_attempt_at` (when its next try is due, served by
     `voice_recordings_due`), and the person's own counts, `person_retries` and
     `resummarize_requests`.
   - `voice_reaper` (`0020`): one row (`singleton = 1`) holding where the orphan sweep
@@ -270,100 +270,84 @@ once its windows end (detached, not left for the collector).
   `discarded`), so a late or duplicate delivery never overwrites newer work. A task body
   that does not parse answers 200 (it never would on a retry) and prints one fixed line,
   `{"severity":"ERROR","message":"voice_task_invalid","stage":…}`, never its payload.
-- Transcribe reads each track and checks it is the file finalize recorded (its size
-  and STREAMINFO duration) before decoding, letting the file go once decoded and before
-  the next track is read, so a file is held beside samples only while it decodes. It
-  skips a track without speech, sends a track of at most a window's length with no long pause
-  at either end whole (as its `gs://` object), and otherwise verbatim FLAC windows
-  under `stt-raw/` (deleted once sent); a spliced window's pieces are joined into one
-  file, sent from 0, and every time in its reply is mapped back to the track. Windows go through a pool, `WINDOW_CONCURRENCY` at a time: a track with more than one
-  window runs its own (with any track waiting with one window) before the next track is
-  read; tracks with one window each (a window without a skip, kept as a copy of its
-  range) run together. A 4-hour dual-track call is about 52 to 100 windows, 14 to 26
-  rounds of provider calls; by the estimate below it takes several tries (each going on
-  at once from what the last kept), and none that long has been run. When one window
-  fails the pool starts no new window but lets
-  the ones already running finish and be kept; it aborts nothing itself. A window starts
-  only if the time left could plausibly carry its call (`WINDOW_CALL_BASE_MS` plus
-  `WINDOW_CALL_MS_PER_AUDIO_MINUTE` for each minute of its audio): an estimate from the
-  reply's size, given in their comment, not a measurement. When time runs out (a window not started for lack of
-  time, or calls stopped at the deadline) the try ends cleanly as `deadline`: what
-  finished is kept, and a try that kept a new window made progress, so its next try is
-  due at once (`continued`), uses no slot and prints nothing. A try out of time that
-  kept nothing uses a slot as `deadline`. A reply cut off at the model's output limit
-  (`truncated`) would be cut off again, so that window is split into pieces of at
-  most about half its audio, planned as a track's windows are (cut at pauses, sharing
-  30 s for stitching, so two pieces or more, often three), each kept under its part
-  number, transcribed one after the other and stitched; a piece cut off again is split
-  the same way while it sends at least `SPLIT_FLOOR_MS` (its comment gives the
-  reasoning, a judgement, not a measurement), and one shorter that is cut off fails. Any call whose successful reply arrived counts its
-  audio seconds as sent, whatever was wrong with the reply (cut off, blocked, unreadable,
-  or stopped by a deadline while its body was read), as the provider billed it; an
-  error status counts nothing. A cut-off window's or piece's kept marker sends a retry
-  straight to its pieces, so no try pays for the same cut-off call twice, and keeping
-  one where none was is progress, as a kept transcript is. A window or piece whose reply the model refused (`blocked`)
-  keeps a marker too, so a Retry within the bucket's one day fails it again without
-  paying for it again. Known limit: one blocked window fails the whole recording, the
-  rest of its transcript unpublished; publishing around a gap is not built, as a
-  transcript silently missing minutes is worse than a failure the person sees, and the
-  model is likely to refuse the same audio again (not observed: no blocked reply has
-  been seen). Then it stitches each track's speakers.
-  Each window's transcript is kept as it returns, under `stt-raw/` as JSON named by a
-  hash of the track's bytes, the provider and the window's bounds, so a retry of the
-  same audio and window (after another window's failure, a failed publish, a later try
-  or the person's Retry within the bucket's one day) reads it instead of paying again,
-  costing no provider seconds and counting none; another recording, track, window or
-  stored file never matches. These hold transcript text: a published transcript deletes
-  them, a recording's or account's deletion and retention clear them with its other
-  prefixes, the orphan sweep deletes any whose recording is not live, and the bucket
-  deletes any left after a day. Every `stt-raw/` write (a window's audio, a kept
-  transcript) checks the lease immediately before it and is given `STT_WRITE_TIMEOUT_MS` from before that
-  check, so a write for a recording or account being deleted
-  either fails the check or ends within a bound the deletion waits out. Their contents
-  are never logged; a kept transcript that cannot be written, or is found damaged, means a
-  retry pays for its window again, so that failure is logged by class and code
-  (`voice_keep_window`, `voice_read_window`). A kept transcript is read past fields this
-  revision does not know (one a later revision added), and used only when its `v` is
-  the version this revision writes (`KEPT_VERSION`); one of another version (after a
-  rollback) is paid for again without a line. A window paid for again where something
-  was kept, damaged or of another version, is not progress: only a window kept where
-  none was lets a retry go without using a slot, so a kept form a revision cannot read
-  costs one payment a try and ends with the schedule, never repeating until the
-  fair-use cap. Only a kept transcript not found or not usable is
-  transcribed again; any other failure to read one (an outage, the stage's deadline)
-  ends the try as that error, so a passing storage error never pays twice. A window's
-  own audio copy is deleted as the window ends, bounded by the stage and `WINDOW_COPY_DELETE_MS`, and a stage whose time runs out while it reads a track
-  ends as `deadline`, not as a storage error. Once every track is stitched it splits
-  their utterances into turns, then tags mic
-  bleed on each turn (`stt/energy-gate`), orders all turns by start time, and publishes
-  speakers, segments and chunks in one transaction. Before every track
-  read, window write and provider call it checks the lease still holds (recording
-  live, account active and not deleting); if not, it stops and answers `discarded`.
-  Each provider call's Gemini seconds are added to the reservation's period once its
-  reply is kept in `stt-raw/` (or its keep failed): kept first, so the usage write's
-  retries cannot push the keep past the stage's deadline and lose a paid window; counted
-  even if the keep found the lease lost or the recording is later deleted or fails. A
-  usage write that fails is tried `USAGE_WRITE_TRIES` times and never fails the window,
-  so the paid transcript is kept; its comment gives what a write that still fails
-  leaves out (an undercount, one `voice_usage` line) and what a lost reply counts twice.
-  The count is the fair-use cap's soft limit and a record of transcription's provider
-  spend (summary calls write none), and billing does not read it. A known gap of the
-  same kind: a call stopped before its reply arrived (the stage's deadline, a dropped
-  connection) counts nothing, though Vertex AI may bill the audio it read; no window
-  starts that its estimated time would carry past the deadline, which keeps it rare.
-  Not measured. Publishing settles only
-  the recorded seconds, on what the provider counted of the audio each window owns (the
-  30 s shared with the window before, sent twice for stitching, counted once; the
-  provider's own usage above counts everything sent) and never more than reserved. With
-  `delete_after_stt` the audio is then claimed, deleted with the windows, and recorded
-  gone (`storage_cleared_at`) only once all deletes succeeded; otherwise the reaper
-  finishes it.
+- Transcribe fails at once as `no_audio` on a recording with no tracks recorded.
+  Otherwise it works one track at a time:
+  - **Reading.** Each track is checked to be the file finalize recorded (its size, else
+    `truncated`, and its STREAMINFO duration) before it is decoded; the file goes once
+    decoded and the samples once the track's windows end. A track without speech is
+    skipped. A track of at most a window's length with no long pause at either end is
+    sent whole (its `gs://` object); otherwise each window is written as verbatim FLAC
+    under `stt-raw/` and its copy deleted as the window ends (within
+    `WINDOW_COPY_DELETE_MS`). A spliced window is sent as one file from 0, and its
+    reply's times are mapped back to the track.
+  - **The pool.** Windows run `WINDOW_CONCURRENCY` at a time: a track with more than one
+    window runs its own (with any track waiting with one window) before the next track
+    is read; tracks of one window each run together. A window starts only if the time
+    left could plausibly carry its call (`WINDOW_CALL_BASE_MS` plus
+    `WINDOW_CALL_MS_PER_AUDIO_MINUTE`, an estimate given in their comment, not a
+    measurement). When one window fails no new window starts, and those running finish
+    and are kept; the pool aborts nothing. A long call takes several tries, each going
+    on from what the last kept; none of the longest has been run.
+  - **Out of time.** A window not started for lack of time, or calls stopped at the
+    deadline (a track's read included), end the try as `deadline`, keeping what
+    finished: one that kept a new window goes on at once (`continued`), using no slot
+    and printing nothing; one that kept nothing uses a slot.
+  - **Cut off and refused.** A reply cut off at the model's output limit (`cut_off`)
+    would be cut off again, so its window is split into pieces of at most about half
+    its audio, planned as a track's windows are (cut at pauses, sharing the stitching
+    overlap), transcribed one after
+    the other, kept under their part numbers and stitched; a piece cut off again is
+    split the same way while it sends at least `SPLIT_FLOOR_MS` (a judgement given in
+    its comment), and one shorter fails. A cut-off window or piece keeps a marker that
+    sends a retry straight to its pieces, so no try pays for the same cut-off call
+    twice; keeping one where none was is progress, as a kept transcript is. A reply the
+    model refused (`blocked`) keeps a marker too, so a Retry within the bucket's one
+    day fails it again without paying. Known limit: one blocked window fails the whole
+    recording; publishing around a gap is not built, as a transcript silently missing
+    minutes is worse than a failure the person sees (no blocked reply has been seen).
+  - **Kept windows.** Each window's transcript is kept as it returns, under `stt-raw/`
+    as JSON named by a hash of the track's bytes, the provider and the window's bounds,
+    so a later try or the person's Retry within the bucket's one day reads it instead
+    of paying again, counting nothing; nothing else matches it. It is used only when its
+    `v` is `KEPT_VERSION` (fields it does not know are ignored); one not found, damaged
+    or of another version is paid for again, and that is not progress, so a form a
+    revision cannot read costs one payment a try and ends with the schedule. Any other
+    failure to read one ends the try as that error, so a passing storage error never
+    pays twice. A failure to write or read one is logged by class and code
+    (`voice_keep_window`, `voice_read_window`), never its contents. They go when the
+    transcript is published, with the recording's or account's deletion or retention,
+    by the orphan sweep, or by the bucket after a day.
+  - **The lease.** Before every track read, window write and provider call it checks
+    the lease still holds (recording live, account active and not deleting), else stops
+    and answers `discarded`. Each `stt-raw/` write is given `STT_WRITE_TIMEOUT_MS` from
+    before that check, so a deletion can wait out any write that passed it.
+  - **Usage.** A call whose successful reply arrived counts its audio seconds as sent,
+    whatever was wrong with the reply (cut off, blocked, unreadable, or stopped while its
+    body was read), as the provider billed it; an error status counts nothing. The
+    seconds are added to the reservation's period after the reply is kept (or its keep
+    failed), so the usage write cannot push a keep past the deadline, and count even if
+    the recording later goes. A usage write is tried `USAGE_WRITE_TRIES` times and never
+    fails the window; its comment gives what one that still fails, or a lost reply,
+    does to the count. The count is the fair-use cap's soft limit and a record of
+    transcription's provider spend (summary calls write none); billing does not read
+    it. Known gap, not measured: a call stopped before its reply arrived counts nothing,
+    though Vertex AI may bill the audio it read; the start estimate keeps it rare.
+  - **Publish.** Once every track's speakers are stitched it splits the utterances into
+    turns, tags mic bleed on each (`stt/energy-gate`), orders them by start time, and
+    publishes speakers, segments and chunks in one transaction. It settles the recorded
+    seconds on what the provider counted of the audio each window owns (the overlap
+    sent twice is counted once; the provider usage above counts everything sent), never
+    more than reserved. With `delete_after_stt` the audio is then claimed, deleted with
+    the windows, and recorded gone (`storage_cleared_at`) only once all deletes
+    succeeded; otherwise the reaper finishes it.
 - **One retry schedule.** Only errors that may pass later are retried: rate limits,
   a request timeout (408) and 5xx, a dropped, reset or refused connection to Vertex AI, Cloud Storage, Cloud
   Tasks or the metadata server (recorded as `network_error`), a deadline (`timeout`),
   a reply that could not be read or parsed, or that stopped for a reason other than the
-  model's own refusal (`OTHER`, unspecified; `malformed_response`), and a failed publish
-  (`publish_failed`). Only Vertex AI's content refusals are `blocked`, never retried:
+  model's own refusal (`OTHER`, unspecified; `malformed_response`), and a publish the
+  database could not take for now (unavailable or busy; `publish_failed`); a publish
+  refused for another reason (a constraint) would be again, so it fails at once with
+  the store's code (`check_violation` …). Only Vertex AI's content refusals are `blocked`, never retried:
   finish reasons `SAFETY`, `PROHIBITED_CONTENT`, `BLOCKLIST`, `SPII`, `RECITATION` and
   `MODEL_ARMOR` (`refusedFinish`), or a prompt blocked outright.
   Each error class that may pass says so in its own typed `retryable`. The recording
@@ -371,7 +355,11 @@ once its windows end (detached, not left for the collector).
   `next_attempt_at`; nothing else decides when a stage runs. A try that fails on an
   error that may pass and kept no new window (made no progress) uses the next slot of
   `RETRY_SECONDS` (together long enough for a blip, an outage or a spent daily quota
-  to pass): its next try is recorded under a new
+  to pass). A try that ended on a paid reply it could not read (`malformed_response`
+  after the reply arrived, for which no marker is kept) uses one even if it kept new
+  windows, so a window whose reply is unreadable every time is paid for at most once a
+  slot; new windows waive the slot only for a try that ended on the deadline or an
+  unpaid error. Its next try is recorded under a new
   stage version, due then, and enqueued with Cloud Tasks' `scheduleTime` at that
   moment. The recording keeps its status (`transcribing` or `summarizing`; no new
   status) and records the code. Once every slot is used it fails. A refused file, a
@@ -425,7 +413,10 @@ once its windows end (detached, not left for the collector).
     due prints `{"severity":"WARNING","message":"voice_stage_overdue","stage":…}` on each
     pass, which pages ([alerts](deploy/alerts.md)): every task
     is held up (a paused queue, a worker that answers the reaper but cannot run a
-    stage) or the queue is that far behind;
+    stage) or the queue is that far behind. A stage whose deliveries never take a
+    lease uses no slot, so it is enqueued again every round without end and pages on
+    every pass from its first hour; it ends only by a person's action (deleting the
+    recording) or an operator's;
   - tombstones up to a batch of uploads left in `uploading` over 24 hours;
   - clears up to a batch of tombstones' storage (sessions ended, prefixes deleted, a listing
     empty) and sets `storage_cleared_at`, only for tombstones deleted at least
@@ -513,14 +504,18 @@ spend without bound.
   (`operation_id`), and the worker answers 403 and touches nothing unless the database
   shows that deletion of that account at the phase's step (pre-erase: Stripe ended, or
   writing erased with no pre-erase on record; post-erase: writing erased). Account
-  deletion calls the worker twice:
+  deletion calls the worker in two phases, each called until it finishes (up to
+  `PURGE_CALLS_PER_PHASE` calls a phase in one attempt) and then recorded once:
   - pre-erase, after Stripe and before the account's rows are erased: the account is
-    marked `deleting` and the stage version of every recording leased or in a stage
-    moves on, so no request writes and no stage publishes from then on; every open
+    marked `deleting` and, at that first marking only, the stage version of every
+    recording leased or in a stage moves on, so no request writes and no stage
+    publishes from then on (and no try takes a lease, so later calls fence nothing); every open
     upload session is ended through the same bounded pool as deletes
     (`DELETE_CONCURRENCY`), and each recording's sessions are forgotten as soon as all
     of its own are ended (a failed abort fails the call, the rest kept for its retry),
-    so a retry does not start over. The marking also records whether a write could
+    so a retry does not start over. No abort starts in the last `UPLOAD_CLEAR_MS` of the
+    call's budget, and forgetting the ended sessions has that long of its own, so aborts
+    that landed are recorded even when the budget ran out around them. The marking also records whether a write could
     still be in flight: a stage holding a lease, an upload not yet finalized, an upload
     session a removed recording still holds (the reaper ends it later, so its bytes may
     still be landing however long ago it was removed), or a recording changed within
@@ -548,7 +543,8 @@ spend without bound.
     deletion's own transaction, a dozen statements each ended by the voice login's
     statement timeout, then the write's `STT_WRITE_TIMEOUT_MS` and the margin to land).
   - No call sleeps. Everything one call does, its storage calls and database
-    statements, ends within `PURGE_BUDGET_MS`: before each statement its timeout is set
+    statements, ends within `PURGE_BUDGET_MS` (forgetting ended upload sessions within
+    `UPLOAD_CLEAR_MS` after it): before each statement its timeout is set
     to what is left of the budget, and none starts once it is spent, so a transaction's
     statements together never outrun it (`transaction_timeout` would end the
     connection, not the statement); one that runs out answers `{"finished":false}`, keeping what it
@@ -559,9 +555,11 @@ spend without bound.
     the account or operation. Any other error answers 5xx even with the budget nearly
     spent, and so does a timeout or cancel with budget left (a metadata token's own 5 s,
     a statement cancelled for another reason), so a fault is never read as time. The
-    orphan sweep reads its own budget the same way. A
-    cancelled statement also prints the store's `unexpected_error` line with code
-    57014, as any database error does. The app waits at most `PURGE_TIMEOUT_MS` for an answer, so a
+    orphan sweep reads its own budget the same way. A statement cancelled at the
+    budget it was bounded by prints no store `unexpected_error` line (the store is told
+    its deadline: `withStatementDeadline`), so a purge out of time opens no release
+    gate; one cancelled with budget left prints it, code 57014, as any database error
+    does. The app waits at most `PURGE_TIMEOUT_MS` for an answer, so a
     person's request (milton-app's request timeout) holds both calls, and advancing an
     operation starts no purge call that could end after its caller's deadline:
     `APP_ADVANCE_MS` into a person's request, `RUN_DEADLINE_MS` into a `milton-finish`
@@ -644,7 +642,8 @@ Core Audio's own FLAC (the measurement used ffmpeg's encoder), the provider's ti
 10-minute window, and the model's output limit (its documentation, read on 2026-12-16,
 gives none for `gemini-3.5-transcribe`, so no `maxOutputTokens` is set; whether a dense
 window's transcript fits it is unknown) (a reply cut short is split and retried, [the
-worker](#the-worker)).
+worker](#the-worker)), and the summarizer's: a summary cut off at it fails
+(`truncated`) and is not retried shorter.
 
 ## Decided: kept as built
 
@@ -661,6 +660,14 @@ reason.
 - `voice_usage_reservations` stays its own table: a reservation is made at admission,
   settled at publish or failure and moved to the current period by a Retry, apart from
   the recording's row.
+- The purge keeps its three answer shapes (`{"remaining":n}`, `{"finished":false}`,
+  `{"finished":false,"more":true}`) and its callers' `PURGE_CALLS_PER_PHASE` cap until
+  the voice hardening release has passed; then one shape, `{finished, more}`, and no
+  call cap.
+- A summary cut off at the summarizer's output limit fails and is not retried shorter:
+  the limit is unmeasured ([above](#long-calls-measured-and-unmeasured)).
+- Every try reads and decodes every track, including tracks whose windows are all
+  kept: proportionate today ([above](#long-calls-measured-and-unmeasured)).
 
 ## Checks
 

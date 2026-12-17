@@ -652,7 +652,7 @@ describe("gemini-3.5-transcribe", () => {
       }
     };
     expect(code({ candidates: [{ finishReason: "MAX_TOKENS" }] })).toBe(
-      "truncated",
+      "cut_off",
     );
     expect(code({ candidates: [{ finishReason: "SAFETY" }] })).toBe("blocked");
     expect(code({ promptFeedback: { blockReason: "OTHER" } })).toBe("blocked");

@@ -122,6 +122,11 @@ test("page policies email only the ops channel, once per incident, and auto-clos
     expect(p.documentation?.mimeType).toBe("text/markdown");
     expect(p.documentation?.content).toContain("Check first");
     expect(p.documentation?.content).toContain("Reason:");
+    // The API refuses documentation over 8,192 characters or 10,240 UTF-8
+    // bytes, whichever is smaller (AlertPolicy.Documentation.content).
+    const content = p.documentation!.content;
+    expect([...content].length).toBeLessThanOrEqual(8192);
+    expect(Buffer.byteLength(content)).toBeLessThanOrEqual(10_240);
   }
 });
 

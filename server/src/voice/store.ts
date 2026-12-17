@@ -25,7 +25,11 @@ import {
   type SpeakerRole,
   type TrackRole,
 } from "@milton/voice/types";
-import type { StoreDatabase, StoreSession } from "../store/database";
+import {
+  withStatementDeadline,
+  type StoreDatabase,
+  type StoreSession,
+} from "../store/database";
 import { StoreError } from "../store/errors";
 import { accountUnavailable } from "../store/accounts";
 import { speakerName } from "./names";
@@ -1593,9 +1597,9 @@ export function voiceWorkerStore(db: StoreDatabase) {
     },
 
     /** The purge's first step: marks the account deleting, so no stage
-     * publishes and no request writes from here on, and moves on the stage
-     * version of every recording leased or in a stage (the rest have no try
-     * to fence). Records, once, at the first marking (writes_settle_at), when
+     * publishes and no request writes from here on, and at the first marking
+     * moves on the stage version of every recording leased or in a stage
+     * (the rest have no try to fence). Records, once, at the first marking (writes_settle_at), when
      * no write that passed its check before the marking can still land:
      * ACCOUNT_SETTLE_SECONDS from then if anything could have been in flight
      * (a lease recorded, an upload not yet finalized, an upload session a
@@ -1621,9 +1625,13 @@ export function voiceWorkerStore(db: StoreDatabase) {
         await tx.query(
           sql`INSERT INTO voice_accounts(user_id,deleting) VALUES(${userId},true) ON CONFLICT DO NOTHING`,
         );
-        await tx.query(
-          sql`SELECT 1 FROM voice_accounts WHERE user_id=${userId} FOR UPDATE`,
-        );
+        // The first marking records writes_settle_at; later calls find it.
+        const first =
+          (
+            await tx.query<{ first: boolean }>(
+              sql`SELECT writes_settle_at IS NULL AS first FROM voice_accounts WHERE user_id=${userId} FOR UPDATE`,
+            )
+          )[0]?.first === true;
         const settle = (
           await tx.query<{ ms: number }>(
             sql`UPDATE voice_accounts SET deleting=true,updated_at=now(),
@@ -1642,10 +1650,14 @@ export function voiceWorkerStore(db: StoreDatabase) {
         }>(
           sql`SELECT id,upload_sessions FROM voice_recordings WHERE user_id=${userId} AND upload_sessions IS NOT NULL`,
         );
-        await tx.query(
-          sql`UPDATE voice_recordings SET lease_id=NULL,lease_expires_at=NULL,stage_version=stage_version+1,updated_at=now()
-            WHERE user_id=${userId} AND (lease_id IS NOT NULL OR status IN ('transcribing','transcript_ready','summarizing'))`,
-        );
+        // Fenced once: from the marking no try takes a lease
+        // (lockVoiceAccount refuses a deleting account), so a later call
+        // would only rewrite the same rows again.
+        if (first)
+          await tx.query(
+            sql`UPDATE voice_recordings SET lease_id=NULL,lease_expires_at=NULL,stage_version=stage_version+1,updated_at=now()
+              WHERE user_id=${userId} AND (lease_id IS NOT NULL OR status IN ('transcribing','transcript_ready','summarizing'))`,
+          );
         return {
           settleMs: Number(settle?.ms ?? 0),
           sessions: rows.map((r) => ({
@@ -1943,12 +1955,15 @@ const DUE = sql`r.deleted_at IS NULL AND r.status IN ('transcribing','transcript
 function bounded(tx: StoreSession, deadlineAt: number): StoreSession {
   return {
     async query<Row extends Record<string, unknown>>(statement: SQL) {
-      const left = Math.floor(deadlineAt - Date.now());
+      // Rounded up, so a statement cancelled by it ends at or past the
+      // deadline, as the caller's check of its budget (and databaseFailure's)
+      // reads it: a cancel's reply comes at least `left` after this.
+      const left = Math.ceil(deadlineAt - Date.now());
       if (left <= 0) throw new DOMException("deadline passed", "TimeoutError");
       await tx.query(
         sql`SELECT set_config('statement_timeout',${String(left)},true)`,
       );
-      return tx.query<Row>(statement);
+      return withStatementDeadline(deadlineAt, () => tx.query<Row>(statement));
     },
   };
 }

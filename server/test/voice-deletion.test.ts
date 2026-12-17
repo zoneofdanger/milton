@@ -3,11 +3,11 @@
 // milton_app.voice_purge, and a purge that fails stops the deletion before
 // anything is erased. The worker runs in process over a stand-in Cloud
 // Storage; fictional people and words only.
-import { expect, spyOn, test } from "bun:test";
+import { expect, setSystemTime, spyOn, test } from "bun:test";
 import { sql } from "drizzle-orm";
 import { appFor, browser, deletionFixture, operationIn } from "./auth-fixtures";
 import type { VoicePurgeConfig } from "../src/config";
-import { PURGE_CALLS_PER_PHASE } from "../src/auth-lifecycle";
+import { APP_ADVANCE_MS, PURGE_CALLS_PER_PHASE } from "../src/auth-lifecycle";
 import { createVoiceWorker } from "../src/voice/worker";
 import { voiceStore } from "../src/voice/store";
 import {
@@ -43,9 +43,11 @@ async function voiceDeletion() {
   // outOfBudget and postOutOfBudget: pre-erase and post-erase calls
   // answered as a worker whose budget ran out after deleting something,
   // before the worker itself is called.
+  // late: the pre-erase answers once the request's time is spent.
   const state = {
     down: false,
     settling: false,
+    late: false,
     outOfBudget: 0,
     postOutOfBudget: 0,
   };
@@ -77,7 +79,10 @@ async function voiceDeletion() {
           await local.db.query(sql`SELECT 1 FROM users WHERE id=${userId}`)
         ).length,
       });
-      return worker(new Request(input, init));
+      const answer = await worker(new Request(input, init));
+      if (phase === "pre-erase" && state.late)
+        setSystemTime(new Date(Date.now() + APP_ADVANCE_MS));
+      return answer;
     },
   };
   // A finalized recording's audio and an upload still open.
@@ -252,6 +257,28 @@ test("a deletion whose voice writes are still settling is still finishing, not f
   } finally {
     errors.mockRestore();
     for (const spy of others) spy.mockRestore();
+    await fixture.dispose();
+  }
+}, 30000);
+
+test("a pre-erase that ends at the request's deadline leaves the erase to the next attempt", async () => {
+  const { fixture, calls, state, send, purgeRow } = await voiceDeletion();
+  try {
+    const before = await fixture.remains();
+    const operation = operationIn(await (await send("/account/delete")).text());
+    const confirm = { operation, confirm: "delete my account" };
+    state.late = true;
+    const late = await send("/account/delete", confirm);
+    setSystemTime();
+    expect(late.status).toBe(202);
+    expect(await purgeRow()).toEqual({ pre: true, purged: false });
+    expect((await fixture.remains()).account).toBe(before.account);
+    state.late = false;
+    expect((await send("/account/delete", confirm)).status).toBe(200);
+    expect(calls.map((c) => c.phase)).toEqual(["pre-erase", "post-erase"]);
+    expect((await fixture.remains()).account).toBe(0);
+  } finally {
+    setSystemTime();
     await fixture.dispose();
   }
 }, 30000);

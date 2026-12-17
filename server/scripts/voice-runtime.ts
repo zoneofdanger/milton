@@ -132,10 +132,17 @@ export function serviceSettings(service: unknown, policy: unknown) {
     Math.max(0, ...scales("minScale")),
     maxInstances ?? Infinity,
   );
-  const invokers = ((obj(policy).bindings as Json[] | undefined) ?? [])
+  const bound = ((obj(policy).bindings as Json[] | undefined) ?? [])
     .filter((b) => obj(b).role === "roles/run.invoker")
-    .flatMap((b) => (obj(b).members as string[] | undefined) ?? [])
-    .sort();
+    .flatMap((b) => (obj(b).members as string[] | undefined) ?? []);
+  // With the invoker check disabled (`--no-invoker-iam-check`, which
+  // `run services describe` shows as this service annotation) anyone may
+  // call the service whatever the policy binds, so it reads as allUsers.
+  const open =
+    String(annotations["run.googleapis.com/invoker-iam-disabled"]) === "true";
+  const invokers = [
+    ...new Set([...bound, ...(open ? ["allUsers"] : [])]),
+  ].sort();
   return {
     serviceAccount: spec.serviceAccountName,
     cpu: limits.cpu,

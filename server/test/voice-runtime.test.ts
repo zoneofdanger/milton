@@ -15,8 +15,6 @@ import {
 import { DISPATCH_DEADLINE } from "../src/voice/tasks";
 import {
   ORPHAN_BUDGET_MS,
-  ORPHAN_MAX_PAGES,
-  ORPHAN_PAGE_SIZE,
   REAP_ITEMS_BUDGET_MS,
   STAGE_TAIL_MS,
   STAGE_TIMEOUT_MS,
@@ -68,10 +66,6 @@ test("the committed voice settings hold every relation the code relies on", () =
       VOICE_STATEMENT_TIMEOUT_MS,
   ).toBeLessThan(deadline * 1000);
   expect(deadline).toBeLessThanOrEqual(worker.timeoutSeconds);
-  // ORPHAN_PAGE_SIZE's comment: the orphan sweep walks 2.88 million objects a day.
-  expect(ORPHAN_MAX_PAGES * ORPHAN_PAGE_SIZE * (86_400 / period)).toBe(
-    2_880_000,
-  );
   expect(settings.scheduler.uri).toBe("/internal/voice/reap");
   expect(settings.scheduler.target).toBe("milton-voice-worker");
   // Kept windows and staged uploads go after a day; finalized audio has no
@@ -228,6 +222,16 @@ test("the drift check names each setting production does not hold, and never a v
     "scheduler milton-voice-reap: OIDC audience is not milton-voice-worker's URL",
   ]);
   expect(lines.join("\n")).not.toContain("secret");
+  // The invoker check disabled on the worker opens it to anyone, though its
+  // policy binds no allUsers; on the public API it changes nothing.
+  const unchecked = live();
+  for (const name of ["milton-voice", "milton-voice-worker"])
+    (unchecked.services[name]!.service as any).metadata.annotations[
+      "run.googleapis.com/invoker-iam-disabled"
+    ] = "true";
+  expect(drift(settings, unchecked)).toEqual([
+    `milton-voice-worker: invokers is ${JSON.stringify(["allUsers", ...[...worker.invokers].sort()])}, the file says ${JSON.stringify(worker.invokers)}`,
+  ]);
   expect(lines.join("\n")).not.toContain("run.app");
   expect(drift(settings, { ...live(), services: {} })).toEqual([
     "milton-voice: not described",

@@ -464,7 +464,7 @@ export async function transcribeRecording(
     const reused = await readKept(deps.gcs, kept, signal);
     // Cut off or refused on an earlier try: it would be again.
     if (typeof reused === "object" && "truncated" in reused)
-      throw new TranscriptionError("truncated", false);
+      throw new TranscriptionError("cut_off", false);
     if (typeof reused === "object" && "blocked" in reused)
       throw new TranscriptionError("blocked", false);
     if (typeof reused === "object") {
@@ -543,7 +543,7 @@ export async function transcribeRecording(
               await keep({ v: KEPT_VERSION, blocked: true });
             else if (
               error instanceof TranscriptionError &&
-              error.code === "truncated" &&
+              error.code === "cut_off" &&
               (await keep({ v: KEPT_VERSION, truncated: true })) &&
               reused === undefined
             )
@@ -613,7 +613,7 @@ export async function transcribeRecording(
     } catch (error) {
       const split =
         error instanceof TranscriptionError &&
-        error.code === "truncated" &&
+        error.code === "cut_off" &&
         sentMs(w) >= SPLIT_FLOOR_MS
           ? pieces(w, track.regions)
           : undefined;

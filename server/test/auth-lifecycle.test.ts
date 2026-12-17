@@ -660,10 +660,13 @@ test("the finish job reaches a deletion that 16 older, always-failing operations
       await local.db.query(
         sql`INSERT INTO milton_app.lifecycle(operation_id,issuer,subject,incarnation,user_id,kind,client_id,requester_hash,progress,created_at) VALUES(${crypto.randomUUID()}::uuid,${issuer},${`gone-${n}`},'f:1',${`m_gone_${n}`},'disconnect','https://assistant.example/client',${"b".repeat(64)},'refused',now()-interval '1 hour')`,
       );
-    // Turn 17 starts at the oldest (17 * 16 is a multiple of the 17 waiting):
-    // the 16 fill the run and the deletion gets no attempt.
+    // A turn that is a multiple of 17 starts at the oldest (its 16 times is
+    // a multiple of the 17 waiting): the 16 fill the run and the deletion
+    // gets no attempt. Turns on the real clock's scale, so each run's
+    // deadline (its start plus RUN_DEADLINE_MS) is still ahead.
+    const turn = 17 * Math.ceil(Date.now() / TURN_MS / 17);
     expect(
-      await finishStalled(local.config, { clock: () => 17 * TURN_MS }),
+      await finishStalled(local.config, { clock: () => turn * TURN_MS }),
     ).toEqual({
       found: 16,
       finished: 0,
@@ -674,7 +677,7 @@ test("the finish job reaches a deletion that 16 older, always-failing operations
     expect(await fixture.remains()).toMatchObject({ account: 1, writing: 1 });
     // The next turn starts 16 further along, at the deletion, and finishes it.
     expect(
-      await finishStalled(local.config, { clock: () => 18 * TURN_MS }),
+      await finishStalled(local.config, { clock: () => (turn + 1) * TURN_MS }),
     ).toEqual({
       found: 16,
       finished: 1,

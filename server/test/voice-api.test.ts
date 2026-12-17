@@ -42,6 +42,7 @@ import {
   SummarizeError,
 } from "@milton/voice/summarize/gemini-summarize";
 import { voiceTranscripts } from "../src/store/voice-mcp";
+import type { StoreSession } from "../src/store/database";
 import { createGeminiTranscriptionProvider } from "@milton/voice/stt/gemini-transcribe";
 import { WORKER_SECRET_HEADER } from "../src/voice/tasks";
 import { GoogleError } from "../src/voice/google";
@@ -317,7 +318,10 @@ test("a recording goes from upload to a summarized transcript, syncs, renames, a
       ],
     ]);
     // The same task again is a fenced no-op.
-    expect((await f.runTask(0)).body.status).not.toBe("transcript_ready");
+    expect(await f.runTask(0)).toEqual({
+      status: 200,
+      body: { status: "stale" },
+    });
     expect(f.tasks.queued[1]).toMatchObject({ stage: "summarize" });
     expect(await f.runTask(1)).toEqual({
       status: 200,
@@ -1024,6 +1028,16 @@ test("pre-erase stops publishing, ends uploads and empties storage; post-erase c
     ).toBe(0);
     // Only recordings with a try to fence move on; a ready one is not rewritten.
     expect(await versions()).toBe(readyVersions);
+    // And only at the first marking: a call while writes settle rewrites none.
+    const fenced = async () =>
+      (
+        await f.local.db.query<{ v: string }>(
+          sql`SELECT string_agg(stage_version::text||updated_at::text,',' ORDER BY id) AS v FROM voice_recordings WHERE user_id=${userId}`,
+        )
+      )[0]!.v;
+    const once = await fenced();
+    expect(await purge("pre-erase")).toEqual({ finished: false });
+    expect(await fenced()).toBe(once);
     await f.local.db.query(
       sql`UPDATE voice_accounts SET writes_settle_at=now()-interval '1 second' WHERE user_id=${userId}`,
     );
@@ -1033,8 +1047,17 @@ test("pre-erase stops publishing, ends uploads and empties storage; post-erase c
     // The upload not yet finalized is ended; finished ones have no session.
     expect(open.map((uri) => f.gcs.sessions.get(uri)!.aborted)).toEqual([true]);
     expect(f.gcs.objects.size).toBe(0);
-    // A stage leased before the purge cannot publish after it.
-    expect((await f.runTask(0)).body.status).not.toBe("transcript_ready");
+    // A stage queued before the purge does nothing after it: its task finds
+    // the account closing, and no transcript is published.
+    expect(await f.runTask(0)).toEqual({
+      status: 200,
+      body: { status: "account_unavailable" },
+    });
+    expect(
+      await f.local.db.query(
+        sql`SELECT 1 FROM voice_segments WHERE user_id=${userId}`,
+      ),
+    ).toEqual([]);
     // And the account takes no new writes, and answers no reads.
     expect((await f.call(token, "GET", "/v1/settings")).status).toBe(403);
     expect(
@@ -1090,6 +1113,26 @@ test("pre-erase stops publishing, ends uploads and empties storage; post-erase c
       });
     /** The clock moved past the call's budget, as the call runs. */
     const spent = () => setSystemTime(new Date(Date.now() + PURGE_BUDGET_MS));
+    const transaction = f.local.db.transaction;
+    /** The database cancels the call's first statement (after its timeout
+     * is set), once the budget is spent or with budget left. */
+    const cancelStatement = (spend: boolean) =>
+      cancelled.mockImplementationOnce(((work: (tx: StoreSession) => unknown) =>
+        transaction.call(f.local.db, (tx) => {
+          let n = 0;
+          return work({
+            query: async (statement) => {
+              if (n++ === 0) return tx.query(statement);
+              if (spend) spent();
+              throw cancel();
+            },
+          } as StoreSession) as Promise<never>;
+        })) as typeof transaction);
+    /** The store's unexpected_error lines for a cancelled statement. */
+    const cancelLines = () =>
+      logged.mock.calls.filter(([line]) =>
+        String(line).includes('"where":"store","class":"Error","code":"57014"'),
+      ).length;
     const status = async () =>
       (
         await f.worker(
@@ -1107,8 +1150,10 @@ test("pre-erase stops publishing, ends uploads and empties storage; post-erase c
     try {
       slow.mockRejectedValueOnce(timeout());
       expect(await status()).toBeGreaterThanOrEqual(500);
-      cancelled.mockRejectedValueOnce(cancel());
+      // Cancelled with budget left: a fault, logged as one.
+      cancelStatement(false);
       expect(await status()).toBeGreaterThanOrEqual(500);
+      expect(cancelLines()).toBe(1);
       // Out of time having deleted nothing: plain not finished, so the
       // caller stops rather than call again at once.
       slow.mockImplementationOnce(async () => {
@@ -1117,12 +1162,12 @@ test("pre-erase stops publishing, ends uploads and empties storage; post-erase c
       });
       expect(await purge("post-erase")).toEqual({ finished: false });
       setSystemTime();
-      cancelled.mockImplementationOnce(async () => {
-        spent();
-        throw cancel();
-      });
+      // Cancelled at the budget it was bounded by: expected, so only the
+      // WARNING line, never the store's ERROR line.
+      cancelStatement(true);
       expect(await purge("post-erase")).toEqual({ finished: false });
       setSystemTime();
+      expect(cancelLines()).toBe(1);
       // Out of time after deleting something: another call would go on.
       f.gcs.put(`audio/${userId}/${late}/part-again.flac`, mic);
       slow.mockImplementationOnce(async (_prefix, options) => {
@@ -1201,6 +1246,122 @@ test("a deletion waits for writes to settle while a removed recording still hold
     );
     expect(await response.json()).toEqual({ finished: false });
   } finally {
+    await f.local.dispose();
+  }
+});
+
+test("a pre-erase whose aborts run out its budget still records the uploads it ended, and answers an abort's fault as a fault", async () => {
+  const f = await voiceFixture();
+  const printed = spyOn(console, "log").mockImplementation(() => {});
+  const logged = spyOn(console, "error").mockImplementation(() => {});
+  const abort = spyOn(f.gcs.client, "abortUploadSession");
+  try {
+    const { userId, token } = await f.account("voice-purge-clear");
+    const first = await f.upload(token, { mic });
+    const before = new Set(f.gcs.sessions.keys());
+    await f.upload(token, { mic });
+    const lateUri = [...f.gcs.sessions.keys()].find((uri) => !before.has(uri))!;
+    await f.local.pg.exec(
+      `CREATE ROLE milton_voice_runtime; ${await Bun.file(new URL("../migrations/019-voice-purge.up.sql", import.meta.url)).text()}`,
+    );
+    const operationId = crypto.randomUUID();
+    await f.local.db.query(
+      sql`INSERT INTO milton_app.lifecycle(operation_id,issuer,subject,incarnation,user_id,requester_hash,kind,progress)
+        VALUES(${operationId}::uuid,'fixture','voice-purge-clear','1',${userId},${"0".repeat(64)},'delete','stripe-ended')`,
+    );
+    const preErase = async () => {
+      const response = await f.worker(
+        new Request("http://worker.example/internal/voice/purge-user", {
+          method: "POST",
+          headers: { Authorization: `Bearer ${PURGE_SECRET}` },
+          body: JSON.stringify({
+            operation_id: operationId,
+            user_id: userId,
+            phase: "pre-erase",
+          }),
+        }),
+      );
+      return { status: response.status, body: await response.json() };
+    };
+    const open = async () =>
+      (
+        await f.local.db.query<{ id: string }>(
+          sql`SELECT id FROM voice_recordings WHERE user_id=${userId} AND upload_sessions IS NOT NULL ORDER BY id`,
+        )
+      ).map((r) => r.id);
+    const sessions = (
+      await f.local.db.query<{ s: unknown }>(
+        sql`SELECT upload_sessions AS s FROM voice_recordings WHERE id=${first.id}`,
+      )
+    )[0]!.s;
+    // The later upload's abort runs past the budget: the first's, which
+    // landed, is still forgotten and counted, so the caller goes on.
+    const aborts = (late: () => Promise<void>) =>
+      abort.mockImplementation(async (uri) => {
+        if (uri !== lateUri) return;
+        // After the other abort has started.
+        await Bun.sleep(1);
+        setSystemTime(new Date(Date.now() + PURGE_BUDGET_MS));
+        await late();
+      });
+    aborts(async () => {
+      throw new DOMException("slow", "TimeoutError");
+    });
+    expect(await preErase()).toEqual({
+      status: 200,
+      body: { finished: false, more: true },
+    });
+    setSystemTime();
+    expect(await open()).not.toContain(first.id);
+    expect(await open()).toHaveLength(1);
+    // The same with a fault in the late abort: a fault, never not finished.
+    await f.local.db.query(
+      sql`UPDATE voice_recordings SET upload_sessions=${JSON.stringify(sessions)}::jsonb WHERE id=${first.id}`,
+    );
+    aborts(async () => {
+      throw new GoogleError("storage_error", 503);
+    });
+    expect((await preErase()).status).toBeGreaterThanOrEqual(500);
+    setSystemTime();
+    expect(await open()).not.toContain(first.id);
+  } finally {
+    setSystemTime();
+    abort.mockRestore();
+    logged.mockRestore();
+    printed.mockRestore();
+    await f.local.dispose();
+  }
+});
+
+test("a publish that breaks a constraint fails the stage at once with the store's code; it would fail on every try", async () => {
+  const f = await voiceFixture();
+  const printed = spyOn(console, "log").mockImplementation(() => {});
+  const logged = spyOn(console, "error").mockImplementation(() => {});
+  try {
+    const { token } = await f.account("voice-publish-refused");
+    await f.local.pg
+      .exec(`CREATE FUNCTION fictional_refuse() RETURNS trigger LANGUAGE plpgsql AS $$
+      BEGIN RAISE EXCEPTION 'fictional refusal' USING ERRCODE = '23514'; END $$;
+      CREATE TRIGGER fictional_refuse BEFORE INSERT ON voice_segments FOR EACH ROW EXECUTE FUNCTION fictional_refuse();`);
+    const { id } = await f.upload(token, { mic });
+    await f.call(token, "POST", `/v1/recordings/${id}/finalize`);
+    expect(await f.runTask(0)).toEqual({
+      status: 200,
+      body: { status: "failed" },
+    });
+    expect(
+      await f.local.db.query(
+        sql`SELECT status,attempts,error_code FROM voice_recordings WHERE id=${id}`,
+      ),
+    ).toEqual([
+      { status: "failed", attempts: 0, error_code: "check_violation" },
+    ]);
+    expect(printed.mock.calls.map(([line]) => String(line))).toContain(
+      stageFailedLine("transcribe", "check_violation"),
+    );
+  } finally {
+    logged.mockRestore();
+    printed.mockRestore();
     await f.local.dispose();
   }
 });
@@ -1694,7 +1855,7 @@ test("a window whose reply is cut off is split into three pieces at its pauses, 
     f.provider.provider.transcribeTrack = async (input) => {
       if (input.durationMs > 120_000) {
         f.provider.calls.push(input);
-        throw new TranscriptionError("truncated", false, undefined, true);
+        throw new TranscriptionError("cut_off", false, undefined, true);
       }
       if (input.durationMs === 120_000 && outage) {
         outage = false;
@@ -1739,7 +1900,7 @@ test("a window whose reply is cut off is split into three pieces at its pauses, 
     f.provider.provider.transcribeTrack = async (input) => {
       if (input.durationMs >= SPLIT_FLOOR_MS) {
         f.provider.calls.push(input);
-        throw new TranscriptionError("truncated", false, undefined, true);
+        throw new TranscriptionError("cut_off", false, undefined, true);
       }
       if (failOnce.delete(input.durationMs)) {
         f.provider.calls.push(input);
@@ -1780,7 +1941,7 @@ test("a window whose reply is cut off is split into three pieces at its pauses, 
     // A piece cut off below SPLIT_FLOOR_MS is a real failure.
     f.provider.provider.transcribeTrack = async (input) => {
       f.provider.calls.push(input);
-      throw new TranscriptionError("truncated", false, undefined, true);
+      throw new TranscriptionError("cut_off", false, undefined, true);
     };
     const cut = await f.upload(token, { mic: long });
     await f.call(token, "POST", `/v1/recordings/${cut.id}/finalize`);
@@ -1790,6 +1951,53 @@ test("a window whose reply is cut off is split into three pieces at its pauses, 
     expect(f.provider.calls.slice(-2).map((c) => c.durationMs)).toEqual([
       180_000, 80_505,
     ]);
+    // Recorded as cut off, apart from a short file's `truncated`.
+    expect(
+      await f.local.db.query(
+        sql`SELECT error_code FROM voice_recordings WHERE id=${cut.id}`,
+      ),
+    ).toEqual([{ error_code: "cut_off" }]);
+  } finally {
+    quiet.mockRestore();
+    await f.local.dispose();
+  }
+});
+
+test("a try that ended on a paid reply it could not read uses a slot, though it kept other windows", async () => {
+  const f = await voiceFixture();
+  const quiet = spyOn(console, "log").mockImplementation(() => {});
+  try {
+    const { token } = await f.account("voice-unreadable");
+    const transcribe = f.provider.provider.transcribeTrack;
+    // One window cut off and split into pieces (as above): the first piece
+    // is kept, the second's reply arrives and cannot be read, every time.
+    f.provider.provider.transcribeTrack = async (input) => {
+      if (input.durationMs > 120_000)
+        throw new TranscriptionError("cut_off", false, undefined, true);
+      if (input.durationMs === 120_000)
+        throw new TranscriptionError(
+          "malformed_response",
+          true,
+          undefined,
+          true,
+        );
+      return transcribe(input);
+    };
+    const long = toneFlac(180_000, [
+      [100, 40_000],
+      [41_000, 80_000],
+      [81_000, 120_000],
+      [121_000, 170_000],
+      [171_000, 178_000],
+    ]);
+    const { id } = await f.upload(token, { mic: long });
+    await f.call(token, "POST", `/v1/recordings/${id}/finalize`);
+    expect((await f.runTask(0)).body).toEqual({ status: "retry" });
+    expect(
+      await f.local.db.query(
+        sql`SELECT attempts,error_code FROM voice_recordings WHERE id=${id}`,
+      ),
+    ).toEqual([{ attempts: 1, error_code: "malformed_response" }]);
   } finally {
     quiet.mockRestore();
     await f.local.dispose();

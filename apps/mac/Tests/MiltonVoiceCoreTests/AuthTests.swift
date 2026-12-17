@@ -1,3 +1,4 @@
+import Network
 import XCTest
 @testable import MiltonVoiceCore
 
@@ -377,6 +378,33 @@ final class AuthTests: XCTestCase {
         do { try await late.value; XCTFail("the late sign-in was kept") } catch is CancellationError {}
         XCTAssertNil(try stored(keychain))
         XCTAssertEqual(server.tokenCalls, 2, "the late code was exchanged, and its tokens dropped")
+    }
+
+    /// The browser's callback can reach the loopback listener in several TCP deliveries: the
+    /// request line is read to its end before it is parsed, so a split one still signs in. A
+    /// connection that closes before a whole line is closed unanswered and the sign-in keeps
+    /// waiting for its callback.
+    func testACallbackSplitAcrossDeliveriesStillSignsIn() async throws {
+        let server = try LoopbackRedirectServer(expectedState: "state-fictional")
+        try await server.start()
+        /// Sends `parts` on one connection, a pause between them, then ends it.
+        func send(_ parts: [String]) async throws {
+            let conn = NWConnection(host: "127.0.0.1", port: NWEndpoint.Port(rawValue: server.port)!, using: .tcp)
+            conn.start(queue: DispatchQueue(label: "test-callback"))
+            defer { conn.cancel() }
+            for (i, part) in parts.enumerated() {
+                try await withCheckedThrowingContinuation { (c: CheckedContinuation<Void, Error>) in
+                    conn.send(content: Data(part.utf8), isComplete: i == parts.count - 1,
+                              completion: .contentProcessed { e in if let e { c.resume(throwing: e) } else { c.resume() } })
+                }
+                try await Task.sleep(nanoseconds: 100_000_000) // delivered on its own
+            }
+        }
+        let waiting = Task { try await server.waitForCallback(timeout: 10) }
+        try await send(["GET /callback?code=code-stray&st"]) // ends before its line does
+        try await send(["GET /callb", "ack?code=code-fictional&state=state-fictional HT", "TP/1.1\r\nHost: 127.0.0.1\r\n\r\n"])
+        let callback = try await waiting.value
+        XCTAssertEqual(callback, .init(code: "code-fictional", state: "state-fictional", error: nil), "the cut-off connection took nothing")
     }
 
     /// Discovery must name the configured issuer, and every endpoint must be HTTPS on the

@@ -349,30 +349,69 @@ public final class LoopbackRedirectServer: @unchecked Sendable {
         }
     }
 
+    /// The most a connection may send before its request line ends: the browser's callback
+    /// line is the path with the code and state, well under 2 KiB, so 16 KiB holds any real
+    /// one while bounding what a stray connection makes this keep.
+    static let maxRequestLine = 16_384
+    /// How long a connection has to send its whole request line: a browser sends it at once,
+    /// and one that stalls is closed rather than held, leaving the sign-in waiting.
+    static let requestLineTimeout: TimeInterval = 5
+
+    /// Reads up to the end of the request line, however TCP splits it, then answers. A
+    /// connection that closes, fails, stalls or sends too much before a whole line is closed
+    /// unanswered and leaves the sign-in waiting for its callback.
     private func accept(_ conn: NWConnection) {
+        let reading = Reading()
         conn.start(queue: queue)
-        conn.receive(minimumIncompleteLength: 1, maximumLength: 16_384) { [weak self] data, _, _, _ in
-            guard let self else { return }
-            let head = String(decoding: data ?? Data(), as: UTF8.self)
-            let target = head.split(separator: " ", maxSplits: 2).dropFirst().first.map(String.init) ?? ""
-            let comps = URLComponents(string: "http://127.0.0.1\(target)")
-            guard comps?.path == "/callback" else {
-                self.respond(conn, status: "404 Not Found", body: "Not found.")
-                return
-            }
-            let item = { (n: String) in comps?.queryItems?.first { $0.name == n }?.value }
-            let cb = Callback(code: item("code"), state: item("state"), error: item("error"))
-            if let expected = self.expectedState, cb.state != expected {
-                self.respond(conn, status: "400 Bad Request", body: "This sign-in link is not the one Milton Voice is waiting for.")
-                return
-            }
-            self.respond(conn, status: "200 OK", body: cb.code != nil
-                // Only the approval has arrived: the token exchange, the Keychain and Milton's
-                // account check are still to come, and the app says how they went.
-                ? "Milton Voice received your approval. Return to Milton Voice to finish signing in; you can close this tab."
-                : "Sign-in did not finish. Return to Milton Voice and try again.")
-            self.finish(.success(cb))
+        queue.asyncAfter(deadline: .now() + Self.requestLineTimeout) {
+            if !reading.done { reading.done = true; conn.cancel() }
         }
+        read(conn, Data(), reading)
+    }
+
+    /// Whether a connection is still sending its request line; touched on `queue` only.
+    private final class Reading: @unchecked Sendable { var done = false }
+
+    private func read(_ conn: NWConnection, _ have: Data, _ reading: Reading) {
+        conn.receive(minimumIncompleteLength: 1, maximumLength: Self.maxRequestLine - have.count) { [weak self] data, _, isComplete, error in
+            guard !reading.done else { return }
+            let head = have + (data ?? Data())
+            guard let self else { reading.done = true; conn.cancel(); return }
+            if let end = head.firstIndex(of: UInt8(ascii: "\n")) {
+                reading.done = true
+                var line = head[head.startIndex..<end]
+                if line.last == UInt8(ascii: "\r") { line = line.dropLast() }
+                self.answer(conn, requestLine: String(decoding: line, as: UTF8.self))
+            } else if isComplete || error != nil || head.count >= Self.maxRequestLine {
+                reading.done = true
+                conn.cancel()
+            } else {
+                self.read(conn, head, reading)
+            }
+        }
+    }
+
+    /// Answers one request line (`GET <target> HTTP/1.1`): only `/callback` with the expected
+    /// state ends the sign-in.
+    private func answer(_ conn: NWConnection, requestLine: String) {
+        let target = requestLine.split(separator: " ", maxSplits: 2).dropFirst().first.map(String.init) ?? ""
+        let comps = URLComponents(string: "http://127.0.0.1\(target)")
+        guard comps?.path == "/callback" else {
+            respond(conn, status: "404 Not Found", body: "Not found.")
+            return
+        }
+        let item = { (n: String) in comps?.queryItems?.first { $0.name == n }?.value }
+        let cb = Callback(code: item("code"), state: item("state"), error: item("error"))
+        if let expected = expectedState, cb.state != expected {
+            respond(conn, status: "400 Bad Request", body: "This sign-in link is not the one Milton Voice is waiting for.")
+            return
+        }
+        respond(conn, status: "200 OK", body: cb.code != nil
+            // Only the approval has arrived: the token exchange, the Keychain and Milton's
+            // account check are still to come, and the app says how they went.
+            ? "Milton Voice received your approval. Return to Milton Voice to finish signing in; you can close this tab."
+            : "Sign-in did not finish. Return to Milton Voice and try again.")
+        finish(.success(cb))
     }
 
     private func respond(_ conn: NWConnection, status: String, body: String) {

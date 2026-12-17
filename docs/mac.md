@@ -539,7 +539,9 @@ signed for distribution yet; the voice API it calls has been live since 2026-12-
   voice resource only when its registration asks), the authorize page in the browser with
   `resource=https://voice.meetmilton.com` (no trailing slash) and scopes
   `offline_access milton:voice`, and a listener on `http://127.0.0.1:<port>/callback` that
-  answers a callback with another `state` 400 and keeps waiting. The page shown after a
+  answers a callback with another `state` 400 and keeps waiting. It reads each connection
+  until its request line ends, however TCP splits it (at most 16 KiB, within 5 s); one that
+  closes, stalls or sends more first is closed unanswered and the sign-in keeps waiting. The page shown after a
   good callback says the app received the approval and to return to it to finish
   signing in, since the code exchange and account check are still to come. The code exchange and
   every refresh send the same resource. Discovery must name the issuer

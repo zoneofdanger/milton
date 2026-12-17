@@ -142,6 +142,27 @@ final class CrashRecoveryTests: TempDirTestCase {
         Bundle(for: Self.self).bundleURL.deletingLastPathComponent().appendingPathComponent("MiltonVoiceCrashWriter")
     }
 
+    /// A seal that fails (here its segment cannot be read back to hash) stays failed: the
+    /// recording is held as cut short, never sealed as whole, and a second seal throws again
+    /// instead of reporting success.
+    func testAFailedSealStaysFailedAndHoldsTheRecording() throws {
+        let j = try RecoveryJournal(directory: tmp)
+        let s = try RecordingSession(journal: j, captureMode: .micOnly, segmentSeconds: 1)
+        try s.append(track: "mic", samples: TestSignal.block(track: "mic", from: 0, count: 8_000)) // one open segment
+        let path = try XCTUnwrap(j.segments(s.id).first).path
+        try FileManager.default.setAttributes([.posixPermissions: 0o200], ofItemAtPath: path)
+        defer { try? FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: path) }
+
+        XCTAssertThrowsError(try s.sealAll(reason: "user_stop"))
+        let rec = try XCTUnwrap(j.recording(s.id))
+        XCTAssertEqual(rec.state, .damaged)
+        XCTAssertEqual(rec.sealedReason, RecordingSession.sealFailed)
+        XCTAssertTrue(rec.lastError?.hasPrefix("saving it failed") == true)
+        XCTAssertThrowsError(try s.sealAll(reason: "user_stop"), "a second seal does not report success")
+        XCTAssertEqual(try j.recording(s.id)?.state, .damaged)
+        XCTAssertFalse(j.isBeingWritten(s.id))
+    }
+
     /// A real child process writing both tracks is SIGKILLed mid-segment. Recovery holds the
     /// recording for the person; once they choose Upload anyway it keeps every whole frame (at
     /// least the journal's durable mark), seals the torn segment, and the recording encodes to

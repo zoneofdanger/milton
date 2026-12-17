@@ -554,6 +554,7 @@ final class AppModel {
         case .damaged: (r.sealedReason == "capture_failed" ? "Recording stopped early"
             : r.sealedReason == CaptureEngine.sleepInterrupted ? "Cut short when the Mac slept"
             : r.sealedReason == CrashRecovery.interrupted ? "Cut short"
+            : r.sealedReason == RecordingSession.sealFailed ? "Cut short when saving failed"
             : r.sealedReason == "packaging" ? "Audio missing or changed"
             : "Cut short, with audio missing or changed") + (r.lastError.map { ": \($0)" } ?? "")
         case .needsAttention where r.serverStatus == "failed": "Transcription failed on Milton" + (r.lastError.map { " (\($0))" } ?? "")

@@ -109,6 +109,11 @@ signed for distribution yet; the voice API it calls has been live since 2026-12-
   inputs stop, what is queued is written, each segment is sealed as far as the disk
   allows, and the recording is marked `damaged` ("Recording stopped early" and the
   reason) for the person to Upload anyway or Discard.
+- A seal that fails (a segment that cannot be synced or read back to hash, or the journal
+  refusing the commit) stays failed: Stop shows the error, the recording is marked
+  `damaged` ("Cut short when saving failed") for Upload anyway or Discard, and a second
+  seal throws the same error instead of reporting success. If the journal refuses even that
+  mark, the recording stays `recording` and crash recovery holds it.
 - An engine configuration change (a new input device or format) replaces the old tap and
   converter with ones for the new format, and the engine restarts. On the capture queue,
   after the old device's last buffer, the old converter's tail is written and the new

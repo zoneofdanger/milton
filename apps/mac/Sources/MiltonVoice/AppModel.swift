@@ -129,7 +129,8 @@ final class AppModel {
     /// Transcripts that failed for good in this folder.
     var parkedTranscripts = 0
     /// This account's recordings the person chose to delete everywhere that Milton has not
-    /// deleted (`LocalStore.StillOnMilton`), kept in the journal until deleted or dismissed.
+    /// confirmed deleting (`LocalStore.StillOnMilton`), kept in the journal from before the
+    /// deletion starts until Milton confirms it, a sync shows it deleted, or it is dismissed.
     var stillOnMilton: [LocalStore.StillOnMilton] = []
     var settings: VoiceSettings?
 
@@ -942,7 +943,7 @@ final class AppModel {
         await refreshAuthState()
         await syncNow()
         await refreshLocal() // a sync that cannot run leaves the list as the deletion left it
-        let listed = stillOnMilton.contains { $0.serverID == id } ? " It stays listed as still on Milton." : ""
+        let listed = stillOnMilton.contains { $0.serverID == id } ? " It stays listed until Milton confirms the deletion." : ""
         switch outcome {
         case .deleted: return .ok
         case .deletedLeavingLocal(let why):

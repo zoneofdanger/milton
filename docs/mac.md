@@ -109,11 +109,15 @@ signed for distribution yet; the voice API it calls has been live since 2026-12-
   says why beside the actions, including when this Mac's copy was already discarded or is
   still being written, which is left alone with nothing deleted
   (`LocalStore.deleteEverywhere`). Wherever Delete everywhere was chosen (here or in a held
-  recording's Discard question), one that failed once Milton was asked, or was stopped
-  by an account change, is kept in the journal (`LocalStore.StillOnMilton`, a `meta`
-  note) and listed under On this Mac and in the menu as still on Milton, with why,
-  Delete on Milton again (as the account it was chosen for) and Dismiss, until it is
-  deleted there, a sync shows it deleted, or the person dismisses it. Delete is made for the account shown when the person
+  recording's Discard question), once its checks pass its intent is committed to the
+  journal with a full sync (`LocalStore.StillOnMilton`, a `meta` note saying "no answer
+  from Milton yet") before this Mac's copy is discarded and before the DELETE is sent, so
+  a quit, crash or power cut while it is in flight leaves it listed at the next launch.
+  It is listed under On this Mac and in the menu as not confirmed on Milton, with why (a
+  failure writes its reason there; an account change that stopped it says so), Delete on
+  Milton again (as the account it was chosen for) and Dismiss, until Milton confirms the
+  deletion (or answers 404), a sync brings its tombstone, or the person dismisses it. If
+  the note cannot be written, nothing is deleted and it says so. Delete is made for the account shown when the person
   chose it: if another account has signed in by the time the request would go out, nothing
   is sent (another account's 404 would only say it has no such recording) and it says so. A detail Milton cannot send says so with Try again, and
   a detail already shown stays. Retry acts on the audio this Mac
@@ -575,6 +579,6 @@ Checked only by hand or not at all, because tests cannot reach the hardware or s
   when the instance lock cannot be taken are checked only by building it; the app has not
   been launched in this work. The decisions behind them run in `MiltonVoiceCore` and are
   tested there (which library may be shown, the upload status counts, Delete
-  everywhere's outcome and the still-on-Milton entry it leaves); the detail's reload and
+  everywhere's outcome and the entry it keeps from before it starts); the detail's reload and
   close, which control a result belongs to, and the mapping of outcomes to words, are not;
 - notarization, Developer ID signing and the app's look on screen.

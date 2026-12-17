@@ -106,9 +106,10 @@ struct HeldRecordingRow: View {
     }
 }
 
-/// A recording the person chose to delete everywhere that Milton has not deleted
-/// (`LocalStore.StillOnMilton`): why, Delete on Milton again (as the account it was chosen
-/// for), and Dismiss, which leaves it on Milton and stops listing it.
+/// A recording the person chose to delete everywhere that Milton has not confirmed deleting
+/// (`LocalStore.StillOnMilton`: in flight, cut off by a quit or crash, failed, or stopped by
+/// an account change): why, Delete on Milton again (as the account it was chosen for), and
+/// Dismiss, which stops listing it (Milton keeps it if it was not deleted).
 struct StillOnMiltonRow: View {
     @Bindable var model: AppModel
     let item: LocalStore.StillOnMilton
@@ -122,7 +123,7 @@ struct StillOnMiltonRow: View {
                 Text(item.recordedAt.flatMap(ISO8601.date)?.formatted(date: .abbreviated, time: .shortened) ?? "")
                     .font(Theme.mono(10)).foregroundStyle(Theme.muted)
             }
-            Text("Still on Milton: Delete everywhere did not delete it there (\(item.reason)).")
+            Text("Delete everywhere is not confirmed on Milton (\(item.reason)).")
                 .font(.caption).foregroundStyle(Theme.stampRed).lineLimit(3)
             HStack(spacing: 10) {
                 Button("Delete on Milton again") {

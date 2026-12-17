@@ -358,7 +358,7 @@ final class LocalStoreTests: TempDirTestCase {
     let accountA = "0b6c9e44-2f1d-4c8a-9e57-3a1b2c3d4e5f"
 
     /// A store over `j`, with an auth store signed in and confirmed as `account` (nil: signed out).
-    static func store(_ j: RecoveryJournal, account: String?, api transport: ScriptedTransport = ScriptedTransport([]))
+    static func store(_ j: RecoveryJournal, account: String?, api transport: HTTPTransport = ScriptedTransport([]))
         async throws -> (LocalStore, AuthStore) {
         let auth = AuthStore(keychain: InMemoryKeychainStore(), oauth: OAuthClient(transport: ScriptedTransport([])))
         if let account {
@@ -459,6 +459,34 @@ final class LocalStoreTests: TempDirTestCase {
         try await store.dismissStillOnMilton(onlyOnMilton)
         s = try await store.snapshot()
         XCTAssertEqual(s.stillOnMilton, [])
+    }
+
+    /// Delete everywhere notes its intent before it touches anything: while the DELETE is in
+    /// flight (this Mac's copy already discarded), a relaunch at that moment reads the entry
+    /// from the journal and lists it as not confirmed, with Delete on Milton again. When the
+    /// request then fails, the entry says why.
+    func testDeleteEverywhereIsNotedBeforeAnythingIsDeleted() async throws {
+        let j = try RecoveryJournal(directory: tmp)
+        let held = try makeSealedRecording(j, seconds: 1, accountKey: accountA)
+        let serverID = try XCTUnwrap(j.recording(held.id)).serverID
+        actor Seen { var listed: [LocalStore.StillOnMilton] = []; func set(_ l: [LocalStore.StillOnMilton]) { listed = l } }
+        let seen = Seen(), dir = tmp!, a = accountA
+        let inFlight = OnRequest { _ in
+            // The app ends here, before Milton answers: what does the next launch show?
+            let (relaunched, _) = try await LocalStoreTests.store(try RecoveryJournal(directory: dir), account: a)
+            await seen.set(try await relaunched.snapshot().stillOnMilton)
+            throw URLError(.networkConnectionLost)
+        }
+        let (store, _) = try await Self.store(j, account: accountA, api: inFlight)
+        let outcome = await store.deleteEverywhere(serverID: serverID, account: accountA)
+
+        let listed = await seen.listed
+        XCTAssertEqual(listed.map(\.serverID), [serverID], "listed at launch while the DELETE was in flight")
+        XCTAssertEqual(listed.first?.reason, LocalStore.deletionUnconfirmed)
+        guard case .notDeleted(_, localRemoved: true) = outcome else { return XCTFail("\(outcome)") }
+        let after = try await store.snapshot().stillOnMilton
+        XCTAssertEqual(after.map(\.serverID), [serverID])
+        XCTAssertNotEqual(after.first?.reason, LocalStore.deletionUnconfirmed, "the failure's reason replaces it")
     }
 
     /// Delete everywhere is made for the account the person acted as. When another account

@@ -98,6 +98,13 @@ final class ScriptedTransport: HTTPTransport, @unchecked Sendable {
     }
 }
 
+/// Answers each request with `body`, which may await or throw.
+final class OnRequest: HTTPTransport, @unchecked Sendable {
+    let body: @Sendable (URLRequest) async throws -> (Data, HTTPURLResponse)
+    init(_ body: @escaping @Sendable (URLRequest) async throws -> (Data, HTTPURLResponse)) { self.body = body }
+    func send(_ request: URLRequest) async throws -> (Data, HTTPURLResponse) { try await body(request) }
+}
+
 /// Milton's `GET /v1/sync` for tests: each request answers the next item queued with
 /// `serve` (or nothing new), as one page whose next cursor is the newest seen.
 final class SyncFeed: HTTPTransport, @unchecked Sendable {

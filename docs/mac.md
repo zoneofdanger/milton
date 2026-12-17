@@ -216,8 +216,12 @@ signed for distribution yet; the voice API it calls has been live since 2026-12-
   from the main actor each call is an `await` that suspends rather than blocks. Stop, the
   sleep seal and the quit reply await no journal call before doing what has the deadline.
   Only the capture path writes the journal directly, from its own queues.
-- No journal call or long file work runs on Swift's shared cooperative threads either. The
-  uploader and the transcript sync are actors on serial queues of their own. Packaging,
+- No journal call, Keychain call or long file work runs on Swift's shared cooperative
+  threads either: each runs on a serial queue its owner keeps for it. `LocalStore`, the
+  uploader, the transcript sync and the auth store are actors on queues of their own (the
+  auth store's holds every Keychain call and the journal writes a sign-in makes: switching
+  the active account and asking again about recordings made while signed out), and the
+  capture path writes from the capture queues. Packaging,
   crash recovery and file digests (on a 4-hour call, about a gigabyte read and hashed) run
   on a dispatch queue of their own (`FileWork`), so the actor that asked stays free: a
   Discard or Delete everywhere during packaging cancels it, packaging stops at its next

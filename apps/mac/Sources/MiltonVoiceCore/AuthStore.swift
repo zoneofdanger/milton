@@ -442,8 +442,15 @@ public extension AuthProviding {
 /// The account a credential signs in as is the Milton account id `GET /v1/settings` names
 /// (`AccountVerification`), kept with the credential in its one Keychain item: two browser
 /// sign-ins to the same account are the same account.
+///
+/// The actor runs on a serial queue of its own: every Keychain call and the journal work it
+/// does for the account check (`bindAccount`, `serially`) blocks that queue only, never one
+/// of Swift's shared threads, so a Keychain or a journal that stalls never starves the rest
+/// of the app.
 public actor AuthStore: AuthProviding {
     public static let account = "credential"
+    private let queue = DispatchSerialQueue(label: "com.meetmilton.voice.auth")
+    public nonisolated var unownedExecutor: UnownedSerialExecutor { queue.asUnownedSerialExecutor() }
     private let keychain: KeychainStore
     private let oauth: OAuthClient
     private let now: @Sendable () -> Date
@@ -510,6 +517,10 @@ public actor AuthStore: AuthProviding {
     public func bindAccount(_ id: String, generation: UInt64) throws -> Bool {
         try bindAccount(id, generation: generation) { true } ?? false
     }
+
+    /// Runs `body` on this store's own queue (blocking work the sign-in path must do, such as
+    /// a journal write), never on the caller's shared thread.
+    public func serially<T: Sendable>(_ body: @Sendable () throws -> T) throws -> T { try body() }
 
     private func save(_ c: Credential) throws {
         current = c
@@ -834,7 +845,7 @@ public struct AccountSession: Sendable {
     /// becomes the active account at once. Throws as `AccountVerification.verify` does.
     public func signInWithBrowser(open: @Sendable (URL) -> Void) async throws -> AccountVerification.Outcome {
         try await auth.signInWithBrowser(open: open)
-        try journal?.setMeta(Self.unownedAskedKey, "")
+        if let journal { try await auth.serially { try journal.setMeta(Self.unownedAskedKey, "") } }
         return try await confirm() ?? .superseded
     }
 

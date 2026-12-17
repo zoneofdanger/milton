@@ -583,13 +583,12 @@ export function createVoiceWorker(
    * the sessions are forgotten and its recordings deleted in batches
    * (PURGE_ROW_BATCH). It answers not finished, keeping what it did: 200
    * { finished: false, more: true } when its budget ran out with work left
-   * (another call may go on at once), 200 { finished: false } while a write
+   * (another call may go on at once); 200 { finished: false } while a write
    * that passed its check before the marking could still land (store.ts,
-   * markDeleting; a call before then would only wait), and
-   * { remaining: n } when objects were left: its caller records the
-   * pre-erase, and erases the
-   * account, only once it answers { remaining: 0 }, so the erase never
-   * waits inside a request. post-erase (once its rows are gone) sweeps at
+   * markDeleting; a call before then can only sweep again); and
+   * { remaining: n } when objects were left. Its caller records the
+   * pre-erase, and erases the account, only once it answers
+   * { remaining: 0 }, so the erase never waits inside a request. post-erase (once its rows are gone) sweeps at
    * once, until nothing is left, and says how much remains. Every step
    * shares one budget (PURGE_BUDGET_MS), and running out of it is not
    * finished. Not finished is expected (a deletion with a recording in

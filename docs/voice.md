@@ -678,8 +678,8 @@ reason.
 - `list_transcripts` reads an account's recordings through `voice_recordings_by_user`
   (`user_id`, `recorded_at`), stepping past tombstones, and breaks ties on `recorded_at`
   by id. No partial index for live recordings is added until such a scan is measured
-  slow: the table already carries ten other indexes besides its keys, each a cost on
-  every write.
+  slow: the table already carries an index for each of its other scans besides its
+  keys, each a cost on every write.
 - `voice_summaries.structured_json` keeps the reply's `title` and `speaker_suggestions`
   beside `tldr`, though only `tldr` is read from it.
 - `store_config.voice_enabled` is unread and stays until a later dropping migration,

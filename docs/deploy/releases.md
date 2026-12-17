@@ -175,8 +175,10 @@ Peter's go, in this order:
    MCP grants are unchanged; owner files 018 to 020 make none of those.
 7. **Admission, app and MCP**, then **`milton-e2e-daily` and `milton-finish`**, on the
    same image, as [the server image](#server-image-app-mcp-admission-and-the-jobs)
-   steps 2 to 5 give. Note the UTC time: the release gate counts from it. From here
-   the app's request stops a voice account's deletion after Stripe (202) and only
+   steps 2 to 5 give, `milton-finish`'s update also raising its task timeout
+   (`--task-timeout=600s`, as `voice-runtime.json`'s `finishJob` says; the new code's
+   run deadline assumes it). Note the UTC time: the release gate counts from it. From
+   here the app's request stops a voice account's deletion after Stripe (202) and only
    `milton-finish` calls the purge. They move before the worker because the old client
    cannot read the new worker's `{"finished":true}`. The new client counts a phase
    finished only on that answer, so until step 8 every answer of the old worker (its

@@ -67,6 +67,16 @@ export type VoiceRuntime = {
     uri: string;
     invoker: string;
   };
+  /** milton-finish, the voice purge's one caller: its task timeout and
+   * schedule, which server/scripts/finish.ts's constants assume
+   * (voice-runtime.test.ts). Not compared with production here; it is set
+   * as docs/deploy/cloud.md gives. */
+  finishJob: {
+    name: string;
+    taskTimeoutSeconds: number;
+    schedule: string;
+    timeZone: string;
+  };
   bucket: {
     name: string;
     /** Each prefix's lifecycle rule: deleted this many days after it was

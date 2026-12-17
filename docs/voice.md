@@ -553,9 +553,11 @@ spend without bound.
     the account or operation. Any other error answers 5xx even with the budget nearly
     spent, and so does a timeout or cancel with budget left (a metadata token's own 5 s,
     a statement cancelled for another reason), so a fault is never read as time. The
-    orphan sweep reads its own budget the same way. A
-    cancelled statement also prints the store's `unexpected_error` line with code
-    57014, as any database error does. The app waits at most `PURGE_TIMEOUT_MS` for an answer, so a
+    orphan sweep reads its own budget the same way. A statement cancelled at the
+    budget it was bounded by prints no store `unexpected_error` line (the store is told
+    its deadline: `withStatementDeadline`), so a purge out of time opens no release
+    gate; one cancelled with budget left prints it, code 57014, as any database error
+    does. The app waits at most `PURGE_TIMEOUT_MS` for an answer, so a
     person's request (milton-app's request timeout) holds both calls, and advancing an
     operation starts no purge call that could end after its caller's deadline:
     `APP_ADVANCE_MS` into a person's request, `RUN_DEADLINE_MS` into a `milton-finish`

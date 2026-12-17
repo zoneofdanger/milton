@@ -185,6 +185,12 @@ UPDATE(last_used_at)` on `connection_keys`, which owner file `020` revokes; on t
   auth close their pools on `SIGTERM`/`SIGINT` after in-flight requests, with an 8 s
   force-exit deadline; the `milton-finish` job, which connects as the app's login with
   admission's payload, closes its pools when its run ends.
+- A database error the store does not map (`databaseFailure`) is logged once as
+  `unexpected_error` (class and code) and answered as unavailable. One exception: a
+  statement cancelled (SQLSTATE 57014) at or past a deadline its caller set as that
+  statement's timeout (`withStatementDeadline`; only the voice purge's bounded
+  statements, [voice](voice.md#deletion)) is not logged, as that caller answers it.
+  The same cancel with time left is.
 - Starting a deletion or disconnect holds the app's account lock (`users`, `FOR UPDATE`)
   and then native refusal's user lock (`milton_auth."user"`, inside
   `milton_guard.begin_operation`) in one transaction. No path takes them in the other

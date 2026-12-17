@@ -25,7 +25,11 @@ import {
   type SpeakerRole,
   type TrackRole,
 } from "@milton/voice/types";
-import type { StoreDatabase, StoreSession } from "../store/database";
+import {
+  withStatementDeadline,
+  type StoreDatabase,
+  type StoreSession,
+} from "../store/database";
 import { StoreError } from "../store/errors";
 import { accountUnavailable } from "../store/accounts";
 import { speakerName } from "./names";
@@ -1944,12 +1948,15 @@ const DUE = sql`r.deleted_at IS NULL AND r.status IN ('transcribing','transcript
 function bounded(tx: StoreSession, deadlineAt: number): StoreSession {
   return {
     async query<Row extends Record<string, unknown>>(statement: SQL) {
-      const left = Math.floor(deadlineAt - Date.now());
+      // Rounded up, so a statement cancelled by it ends at or past the
+      // deadline, as the caller's check of its budget (and databaseFailure's)
+      // reads it: a cancel's reply comes at least `left` after this.
+      const left = Math.ceil(deadlineAt - Date.now());
       if (left <= 0) throw new DOMException("deadline passed", "TimeoutError");
       await tx.query(
         sql`SELECT set_config('statement_timeout',${String(left)},true)`,
       );
-      return tx.query<Row>(statement);
+      return withStatementDeadline(deadlineAt, () => tx.query<Row>(statement));
     },
   };
 }

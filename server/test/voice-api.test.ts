@@ -42,6 +42,7 @@ import {
   SummarizeError,
 } from "@milton/voice/summarize/gemini-summarize";
 import { voiceTranscripts } from "../src/store/voice-mcp";
+import type { StoreSession } from "../src/store/database";
 import { createGeminiTranscriptionProvider } from "@milton/voice/stt/gemini-transcribe";
 import { WORKER_SECRET_HEADER } from "../src/voice/tasks";
 import { GoogleError } from "../src/voice/google";
@@ -1090,6 +1091,26 @@ test("pre-erase stops publishing, ends uploads and empties storage; post-erase c
       });
     /** The clock moved past the call's budget, as the call runs. */
     const spent = () => setSystemTime(new Date(Date.now() + PURGE_BUDGET_MS));
+    const transaction = f.local.db.transaction;
+    /** The database cancels the call's first statement (after its timeout
+     * is set), once the budget is spent or with budget left. */
+    const cancelStatement = (spend: boolean) =>
+      cancelled.mockImplementationOnce(((work: (tx: StoreSession) => unknown) =>
+        transaction.call(f.local.db, (tx) => {
+          let n = 0;
+          return work({
+            query: async (statement) => {
+              if (n++ === 0) return tx.query(statement);
+              if (spend) spent();
+              throw cancel();
+            },
+          } as StoreSession) as Promise<never>;
+        })) as typeof transaction);
+    /** The store's unexpected_error lines for a cancelled statement. */
+    const cancelLines = () =>
+      logged.mock.calls.filter(([line]) =>
+        String(line).includes('"where":"store","class":"Error","code":"57014"'),
+      ).length;
     const status = async () =>
       (
         await f.worker(
@@ -1107,8 +1128,10 @@ test("pre-erase stops publishing, ends uploads and empties storage; post-erase c
     try {
       slow.mockRejectedValueOnce(timeout());
       expect(await status()).toBeGreaterThanOrEqual(500);
-      cancelled.mockRejectedValueOnce(cancel());
+      // Cancelled with budget left: a fault, logged as one.
+      cancelStatement(false);
       expect(await status()).toBeGreaterThanOrEqual(500);
+      expect(cancelLines()).toBe(1);
       // Out of time having deleted nothing: plain not finished, so the
       // caller stops rather than call again at once.
       slow.mockImplementationOnce(async () => {
@@ -1117,12 +1140,12 @@ test("pre-erase stops publishing, ends uploads and empties storage; post-erase c
       });
       expect(await purge("post-erase")).toEqual({ finished: false });
       setSystemTime();
-      cancelled.mockImplementationOnce(async () => {
-        spent();
-        throw cancel();
-      });
+      // Cancelled at the budget it was bounded by: expected, so only the
+      // WARNING line, never the store's ERROR line.
+      cancelStatement(true);
       expect(await purge("post-erase")).toEqual({ finished: false });
       setSystemTime();
+      expect(cancelLines()).toBe(1);
       // Out of time after deleting something: another call would go on.
       f.gcs.put(`audio/${userId}/${late}/part-again.flac`, mic);
       slow.mockImplementationOnce(async (_prefix, options) => {

@@ -1,3 +1,4 @@
+import { AsyncLocalStorage } from "node:async_hooks";
 import type { SQL } from "drizzle-orm";
 import {
   verifiedDatabaseOptions,
@@ -264,7 +265,17 @@ export function databaseFailure(error: unknown): StoreError {
     }
     error = "cause" in error ? error.cause : undefined;
   }
-  logUnexpected("store", logged);
+  const cancelled =
+    typeof logged === "object" &&
+    logged !== null &&
+    "code" in logged &&
+    logged.code === "57014";
+  // A statement cancelled once its caller's own deadline came
+  // (withStatementDeadline) is that caller's to answer, not unexpected.
+  // Any other cancel, or one with time left, is logged as every failure is.
+  const deadlineAt = statementDeadline.getStore();
+  if (!(cancelled && deadlineAt !== undefined && Date.now() >= deadlineAt))
+    logUnexpected("store", logged);
   const failure = new StoreError(
     "store_unavailable",
     "The memo store is unavailable. Try again.",
@@ -272,13 +283,19 @@ export function databaseFailure(error: unknown): StoreError {
   // A statement the server cancelled (statement_timeout, or a cancel
   // request): still unavailable to every caller, and marked so one that set
   // the timeout itself can tell it ran out of time (statementCancelled).
-  return typeof logged === "object" &&
-    logged !== null &&
-    "code" in logged &&
-    logged.code === "57014"
-    ? attachErrorReason(failure, STATEMENT_CANCELLED)
-    : failure;
+  return cancelled ? attachErrorReason(failure, STATEMENT_CANCELLED) : failure;
 }
+
+/** The deadline (epoch ms) of the statement `run` issues, for a caller that
+ * sets that statement's timeout to the time left before it (voice/store.ts,
+ * bounded, the purge's only): a cancel at or past it is not logged as
+ * unexpected by databaseFailure, as the caller answers it (worker.ts,
+ * voice_purge_out_of_time). Every other statement's cancel still is. */
+const statementDeadline = new AsyncLocalStorage<number>();
+export const withStatementDeadline = <T>(
+  deadlineAt: number,
+  run: () => Promise<T>,
+) => statementDeadline.run(deadlineAt, run);
 
 const STATEMENT_CANCELLED = "statement_cancelled";
 /** Whether `error` is a statement the database cancelled (SQLSTATE 57014,

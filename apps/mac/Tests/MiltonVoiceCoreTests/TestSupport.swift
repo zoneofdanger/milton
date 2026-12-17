@@ -1,6 +1,7 @@
 import Foundation
 import XCTest
 @testable import MiltonVoiceCore
+import MiltonVoiceTestSupport
 
 /// A fresh temporary directory per test, removed afterwards.
 class TempDirTestCase: XCTestCase {
@@ -12,16 +13,78 @@ class TempDirTestCase: XCTestCase {
     override func tearDownWithError() throws { try? FileManager.default.removeItem(at: tmp) }
 }
 
-/// A fixed bearer, for tests that are not about auth.
+/// Whole-buffer FLAC conveniences: the app streams (`FLACCodec.Encoder`,
+/// `forEachDecodedChunk`) and never holds a track in memory.
+extension FLACCodec {
+    static func encode(_ samples: [Int16], to url: URL) throws {
+        let e = try Encoder(url: url)
+        try e.write(samples)
+        e.finish()
+    }
+
+    static func decode(_ url: URL) throws -> [Int16] {
+        var all: [Int16] = []
+        try forEachDecodedChunk(url) { all += $0 }
+        return all
+    }
+}
+
+/// A whole segment's samples at once: the app reads segments only through packaging's
+/// streaming `TrackReader`.
+extension CAFSegment {
+    static func readSamples(_ url: URL) throws -> [Int16] {
+        PCM.samples(fromLittleEndian: Data(try Data(contentsOf: url).dropFirst(Int(CAFSegmentWriter.headerBytes))))
+    }
+}
+
+/// The journal's per-account reads and writes for the active account and folder, as the
+/// tests set them up. The app always names the account (see `RecoveryJournal.lastSyncSeq`).
+extension RecoveryJournal {
+    /// How SQLite runs `library` with these filters, one line per step.
+    func libraryQueryPlan(titleContains: String? = nil, statuses: [String]? = nil) throws -> [String] {
+        let (filter, args) = libraryFilter(account: try activeSyncScope().account, includeDeleted: false,
+                                           titleContains: titleContains, statuses: statuses)
+        return try query("EXPLAIN QUERY PLAN " + Self.librarySQL(filter), args + [.int(200), .int(0)]).compactMap { $0[3].text }
+    }
+    func lastSyncSeq() throws -> Int64 { try lastSyncSeq(in: activeSyncScope()) }
+    func setLastSyncSeq(_ v: Int64) throws { try setLastSyncSeq(v, in: activeSyncScope()) }
+    func manifest(_ id: String) throws -> ManifestRow? { try manifest(id, in: activeSyncScope()) }
+    func upsertManifest(_ m: ManifestRow) throws { try upsertManifest(m, in: activeSyncScope()) }
+    func upsertLibrary(_ r: LibraryRow) throws { try upsertLibrary(r, account: activeSyncScope().account) }
+    func library(titleContains: String? = nil, statuses: [String]? = nil, limit: Int? = nil, offset: Int = 0) throws -> [LibraryRow] {
+        try library(account: activeSyncScope().account, titleContains: titleContains, statuses: statuses, limit: limit, offset: offset)
+    }
+    func libraryCount(titleContains: String? = nil, statuses: [String]? = nil) throws -> Int {
+        try libraryCount(account: activeSyncScope().account, titleContains: titleContains, statuses: statuses)
+    }
+    /// A clock anchor written straight into the journal, for a recording the test has
+    /// already sealed (a live session journals its own at each checkpoint).
+    func insertAnchor(_ id: String, track: String, sampleIndex: Int64, hostTime: UInt64) throws {
+        try run("INSERT INTO anchors(recording_id, track, sample_index, host_time) VALUES(?,?,?,?)",
+                [.text(id), .text(track), .int(sampleIndex), .int(Int64(bitPattern: hostTime))])
+    }
+}
+
+/// For tests of the refresh itself: a request made for whatever credential is signed in now.
+extension AuthStore {
+    func bearer() async throws -> String { try await bearer(for: .credential(generation: authGeneration)) }
+    func refreshAfterUnauthorized(rejected: String) async throws -> String? {
+        try await refreshAfterUnauthorized(rejected: rejected, for: .credential(generation: authGeneration))
+    }
+}
+
+/// A fixed bearer, for tests that are not about auth: with `accountKey` set, only requests
+/// made for that account get it; without, requests for any account do.
 struct StaticAuth: AuthProviding {
-    var token = "mk_fictionaltestkey0001"
+    var token = "at-fictional-test"
     var accountKey: String?
     func activeAccountKey() async -> String? { accountKey ?? "key:a" }
-    func bearer(forAccount expectedAccountKey: String?) async throws -> String {
-        if let accountKey, let expectedAccountKey, accountKey != expectedAccountKey { throw VoiceError.accountChanged }
+    func bearer(for owner: RequestOwner) async throws -> String {
+        if let accountKey, case .account(let expected) = owner, expected != accountKey { throw VoiceError.accountChanged }
         return token
     }
-    func refreshAfterUnauthorized(rejected: String, forAccount expectedAccountKey: String?) async throws -> String? { nil }
+    func refreshAfterUnauthorized(rejected: String, for owner: RequestOwner) async throws -> String? { nil }
+    func credentialRejected(bearer: String) async -> Bool { false }
 }
 
 func http(_ url: URL?, _ status: Int, _ headers: [String: String] = [:]) -> HTTPURLResponse {
@@ -49,6 +112,39 @@ final class ScriptedTransport: HTTPTransport, @unchecked Sendable {
     }
 }
 
+/// Answers each request with `body`, which may await or throw.
+final class OnRequest: HTTPTransport, @unchecked Sendable {
+    let body: @Sendable (URLRequest) async throws -> (Data, HTTPURLResponse)
+    init(_ body: @escaping @Sendable (URLRequest) async throws -> (Data, HTTPURLResponse)) { self.body = body }
+    func send(_ request: URLRequest) async throws -> (Data, HTTPURLResponse) { try await body(request) }
+}
+
+/// Milton's `GET /v1/sync` for tests: each request answers the next item queued with
+/// `serve` (or nothing new), as one page whose next cursor is the newest seen.
+final class SyncFeed: HTTPTransport, @unchecked Sendable {
+    private let lock = NSLock()
+    private var queued: [SyncItem] = []
+    func serve(_ item: SyncItem) { lock.withLock { queued.append(item) } }
+
+    func send(_ request: URLRequest) async throws -> (Data, HTTPURLResponse) {
+        let after = URLComponents(url: request.url!, resolvingAgainstBaseURL: false)?.queryItems?
+            .first { $0.name == "after_seq" }?.value.flatMap { Int64($0) } ?? 0
+        let items: [SyncItem] = lock.withLock { defer { queued.removeAll() }; return queued }
+        var page: [[String: Any]] = []
+        for i in items {
+            var o: [String: Any] = ["id": i.id, "sync_seq": i.syncSeq, "deleted": i.deleted]
+            o["status"] = i.status
+            o["title"] = i.title
+            o["recorded_at"] = i.recordedAt
+            o["duration_ms"] = i.durationMs
+            o["markdown"] = i.markdown
+            page.append(o)
+        }
+        let next = max(after, items.map(\.syncSeq).max() ?? after)
+        return (json(["items": page, "next_seq": next, "has_more": false]), http(request.url, 200))
+    }
+}
+
 /// In-process stand-in for the voice API and Cloud Storage's resumable upload protocol,
 /// checking what finalize checks (object present, size, CRC32C, 16 kHz mono 16-bit FLAC).
 /// No sockets: `swift test` never reaches a real server.
@@ -62,11 +158,28 @@ final class FakeVoiceBackend: HTTPTransport, @unchecked Sendable {
     private(set) var objects: [String: Data] = [:]
     private(set) var created: [[String: Any]] = []
     private(set) var log: [String] = []
+    /// The bearer of every `DELETE /v1/recordings/:id`, in order.
+    private(set) var deletesBy: [String] = []
     private(set) var requestCount = 0
     private(set) var chunkPuts = 0
     private(set) var statusProbes = 0
     private(set) var injectedDisconnects = 0
     var finalizeMode: FinalizeMode = .status("transcribing")
+    /// How `POST /v1/recordings/:id/retry` answers: a status and its body.
+    var retryAnswer: (Int, [String: String]) = (404, ["error": "not_found"])
+    /// The account `GET /v1/settings` names.
+    var settingsAccountID = "6f1d2c3b-4a5e-4f60-8172-839405162738"
+    /// Per bearer, the account `GET /v1/settings` names instead.
+    var settingsByBearer: [String: String] = [:]
+    /// Bearers whose `GET /v1/settings` answer names no account.
+    var bearersWithoutAccount: Set<String> = []
+    /// Bearers every voice API route refuses, with the status: 401 `invalid_token` (revoked,
+    /// or not a voice credential) or 403 `insufficient_scope`.
+    var refusedBearers: [String: Int] = [:]
+    /// Runs while a `GET /v1/settings` is in flight, before it is answered.
+    var whileSettingsInFlight: (@Sendable () async -> Void)?
+    /// Runs while a chunk PUT is in flight, before Cloud Storage answers it.
+    var whileChunkPutInFlight: (@Sendable () async -> Void)?
     /// Cut the Nth chunk PUT (1-based) after this many bytes; the server keeps whole 256 KiB units.
     var disconnectOnChunkPut: Int?
     var disconnectAfterBytes = 3 * 1024 * 1024 + 1000
@@ -84,7 +197,12 @@ final class FakeVoiceBackend: HTTPTransport, @unchecked Sendable {
 
     private func note(_ s: String) { log.append(s) }
 
-    func send(_ request: URLRequest) async throws -> (Data, HTTPURLResponse) { try lock.withLock { try handle(request) } }
+    func send(_ request: URLRequest) async throws -> (Data, HTTPURLResponse) {
+        if request.url?.path == "/v1/settings", let hook = lock.withLock({ whileSettingsInFlight }) { await hook() }
+        if request.url?.host == "storage.googleapis.com", request.httpBody?.isEmpty == false,
+           let hook = lock.withLock({ whileChunkPutInFlight }) { await hook() }
+        return try lock.withLock { try handle(request) }
+    }
     private func handle(_ request: URLRequest) throws -> (Data, HTTPURLResponse) {
         requestCount += 1
         let url = request.url!
@@ -94,6 +212,19 @@ final class FakeVoiceBackend: HTTPTransport, @unchecked Sendable {
             return (json(["error": "invalid_token", "message": "Sign in to Milton again."]), http(url, 401))
         }
         let path = url.path
+        let bearer = String(request.value(forHTTPHeaderField: "Authorization")!.dropFirst(7))
+        if let status = refusedBearers[bearer] {
+            let code = status == 403 ? "insufficient_scope" : "invalid_token"
+            return (json(["error": code, "message": "Sign in to Milton again."]), http(url, status))
+        }
+        if method == "GET", path == "/v1/settings" {
+            // Shaped as server/src/voice/store.ts answers it, with `account_id`.
+            var body: [String: Any] = ["default_audio_retention": "keep", "mcp_transcripts_enabled": true,
+                                       "quota": ["allowed_seconds": 18_000, "used_seconds": 600, "reserved_seconds": 0,
+                                                 "remaining_seconds": 17_400, "period_key": "early:2026-12"]]
+            if !bearersWithoutAccount.contains(bearer) { body["account_id"] = settingsByBearer[bearer] ?? settingsAccountID }
+            return (json(body), http(url, 200))
+        }
         if method == "POST", path == "/v1/recordings" {
             let body = (try JSONSerialization.jsonObject(with: request.httpBody ?? Data())) as! [String: Any]
             created.append(body)
@@ -109,6 +240,11 @@ final class FakeVoiceBackend: HTTPTransport, @unchecked Sendable {
             }
             note("create \(id) -> 201")
             return (json(["recording_id": id, "upload_sessions": out, "remaining_seconds": 3600]), http(url, 201))
+        }
+        if method == "POST", path.hasPrefix("/v1/recordings/"), path.hasSuffix("/retry") {
+            let (status, body) = retryAnswer
+            note("retry -> \(status) \(body["status"] ?? body["error"] ?? "")")
+            return (json(body), http(url, status))
         }
         if method == "POST", path.hasPrefix("/v1/recordings/"), path.hasSuffix("/finalize") {
             let id = String(path.dropFirst("/v1/recordings/".count).dropLast("/finalize".count))
@@ -132,6 +268,7 @@ final class FakeVoiceBackend: HTTPTransport, @unchecked Sendable {
             note("finalize -> 200 \(status)")
             return (json(["recording_id": finalizeAnswersFor ?? id, "status": status, "remaining_seconds": 3000]), http(url, 200))
         }
+        if method == "DELETE", path.hasPrefix("/v1/recordings/") { deletesBy.append(bearer) } // a recording this bearer's account lacks
         return (json(["error": "not_found", "message": "Not found."]), http(url, 404))
     }
 
@@ -210,9 +347,11 @@ final class FakeVoiceBackend: HTTPTransport, @unchecked Sendable {
     }
 }
 
-/// Records a sealed recording of the test signal: `seconds` of each track.
-func makeSealedRecording(_ j: RecoveryJournal, seconds: Double, mode: CaptureMode = .micOnly, segmentSeconds: Double = 30) throws -> RecordingSession {
-    let s = try RecordingSession(journal: j, captureMode: mode, segmentSeconds: segmentSeconds)
+/// Records a sealed recording of the test signal: `seconds` of each track, made by the tests'
+/// default account (`StaticAuth`'s "key:a"); nil makes it while signed out.
+func makeSealedRecording(_ j: RecoveryJournal, seconds: Double, mode: CaptureMode = .micOnly, segmentSeconds: Double = 30,
+                         accountKey: String? = "key:a") throws -> RecordingSession {
+    let s = try RecordingSession(journal: j, captureMode: mode, segmentSeconds: segmentSeconds, accountKey: accountKey)
     var i: Int64 = 0
     let total = Int64(seconds * PCM.sampleRate)
     while i < total {
@@ -220,15 +359,34 @@ func makeSealedRecording(_ j: RecoveryJournal, seconds: Double, mode: CaptureMod
         for t in s.tracks { try s.append(track: t, samples: TestSignal.block(track: t, from: i, count: n)) }
         i += Int64(n)
     }
-    try s.sealAll(reason: "user_stop")
+    try s.sealAll(reason: .userStop)
     return s
 }
 
-/// A connection key in Milton's exact format (`mk_<22>_<43>`), fictional.
-let fictionalConnectionKey = "mk_fictionalReadWrite0001_fictionalSecretValueForTestsOnly00000000001"
+/// A browser sign-in's tokens, good for an hour, with `access` as the bearer.
+func liveTokens(_ access: String) -> OAuthTokens {
+    OAuthTokens(accessToken: access, refreshToken: "rt-\(access)", expiresAt: Date().addingTimeInterval(3600),
+                scope: "offline_access milton:voice", clientID: "client-fictional-1",
+                tokenEndpoint: "https://auth.test/api/auth/oauth2/token")
+}
 
-/// An unsigned compact JWS carrying `claims`, as the auth service's access tokens look.
-func fakeJWT(_ claims: [String: Any]) -> String {
-    func b64(_ d: Data) -> String { PKCE.base64url(d) }
-    return "\(b64(Data(#"{"alg":"none"}"#.utf8))).\(b64(json(claims))).sig"
+/// In-memory Keychain for tests: counts writes and can fail the next one.
+final class InMemoryKeychainStore: KeychainStore, @unchecked Sendable {
+    private let lock = NSLock()
+    private var items: [String: Data] = [:]
+    private(set) var writeCount = 0
+    var failNextWrites = 0
+
+    init() {}
+
+    func read(account: String) throws -> Data? { lock.lock(); defer { lock.unlock() }; return items[account] }
+
+    func write(_ data: Data, account: String) throws {
+        lock.lock(); defer { lock.unlock() }
+        if failNextWrites > 0 { failNextWrites -= 1; throw VoiceError.auth("keychain write failed (test)") }
+        items[account] = data
+        writeCount += 1
+    }
+
+    func delete(account: String) throws { lock.lock(); defer { lock.unlock() }; items[account] = nil }
 }

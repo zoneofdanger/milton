@@ -7,13 +7,20 @@ import Foundation
 public enum FLACCodec {
     public static let int16Format = AVAudioFormat(commonFormat: .pcmFormatInt16, sampleRate: PCM.sampleRate, channels: 1, interleaved: true)!
 
+    /// Core Audio's FLAC encoder writes no audio frame for a stream shorter than one block:
+    /// 4,607 samples give a 42-byte file (the signature and STREAMINFO only) that no decoder
+    /// opens, and 4,608 or more encode and decode whole (measured on macOS 27.2). Packaging
+    /// pads a shorter track with silence to this length.
+    public static let blockFrames: Int64 = 4_608
+
     /// Streaming encoder: feed samples in any number of pieces, then `finish()`.
     public final class Encoder {
         private var file: AVAudioFile?
         public private(set) var samplesWritten: Int64 = 0
 
+        /// Writes a new file at `url`. It never deletes anything first: the caller names a path
+        /// of its own (packaging encodes beside the FLAC it may replace, never over it).
         public init(url: URL) throws {
-            try? FileManager.default.removeItem(at: url)
             let settings: [String: Any] = [
                 AVFormatIDKey: kAudioFormatFLAC,
                 AVSampleRateKey: PCM.sampleRate,
@@ -48,12 +55,6 @@ public enum FLACCodec {
         deinit { finish() }
     }
 
-    public static func encode(_ samples: [Int16], to url: URL) throws {
-        let e = try Encoder(url: url)
-        try e.write(samples)
-        e.finish()
-    }
-
     /// Streams decoded samples in pieces of at most `chunkFrames`.
     public static func forEachDecodedChunk(_ url: URL, chunkFrames: AVAudioFrameCount = 65_536,
                                            _ body: ([Int16]) throws -> Void) throws {
@@ -69,18 +70,13 @@ public enum FLACCodec {
         }
     }
 
-    public static func decode(_ url: URL) throws -> [Int16] {
-        var all: [Int16] = []
-        try forEachDecodedChunk(url) { all += $0 }
-        return all
-    }
-
     /// SHA-256 of the decoded PCM (little-endian bytes): compared with the source's to prove
     /// an encode lossless without holding either in memory.
-    public static func decodedPCMDigest(_ url: URL) throws -> (sha256: String, samples: Int64) {
+    public static func decodedPCMDigest(_ url: URL, cancel: Cancellation) throws -> (sha256: String, samples: Int64) {
         var sha = SHA256()
         var n: Int64 = 0
         try forEachDecodedChunk(url) { s in
+            try cancel.check()
             sha.update(data: PCM.littleEndianBytes(s[...]))
             n += Int64(s.count)
         }

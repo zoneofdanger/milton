@@ -3,6 +3,7 @@
 // test SIGKILLs it. Usage: MiltonVoiceCrashWriter <journal-dir> <recording-id>
 import Foundation
 import MiltonVoiceCore
+import MiltonVoiceTestSupport
 
 let args = CommandLine.arguments
 guard args.count == 3 else {
@@ -12,9 +13,12 @@ guard args.count == 3 else {
 do {
     let journal = try RecoveryJournal(directory: URL(fileURLWithPath: args[1]))
     let session = try RecordingSession(journal: journal, id: args[2], captureMode: .dualTrack, segmentSeconds: 2)
-    // An odd write size with a pause between writes, so the kill can land mid-frame.
+    // An odd write size with a pause between writes, so the kill can land mid-frame. Debug
+    // builds only (as the tests run): a release build has no such controls.
+    #if DEBUG
     session.writeGranularity = 1001
     session.interWriteDelayMicros = 1_500
+    #endif
     var index: Int64 = 0
     var iteration = 0
     print("READY"); fflush(stdout)
@@ -26,7 +30,7 @@ do {
             // One host time for both tracks: they share a clock here, so packaging (which maps
             // the system track onto the mic's timeline) must leave the signal untouched.
             let host = HostClock.now
-            for track in session.tracks { try session.addAnchor(track: track, sampleIndex: index, hostTime: host) }
+            for track in session.tracks { session.addAnchor(track: track, sampleIndex: index, hostTime: host) }
         }
         index += 1600
         iteration += 1

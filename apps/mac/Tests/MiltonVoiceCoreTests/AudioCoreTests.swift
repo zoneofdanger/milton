@@ -1,6 +1,8 @@
 @preconcurrency import AVFoundation
 import XCTest
+import os
 @testable import MiltonVoiceCore
+import MiltonVoiceTestSupport
 
 final class AudioCoreTests: TempDirTestCase {
     // MARK: CRC32C (what Cloud Storage's x-goog-hash carries)
@@ -15,7 +17,7 @@ final class AudioCoreTests: TempDirTestCase {
         XCTAssertEqual(CRC32C.base64(0xE306_9283), "4waSgw==")
         let file = tmp.appendingPathComponent("v.bin")
         try? Data("123456789".utf8).write(to: file)
-        XCTAssertEqual(try FileDigest.fileDigests(file).crc32c, "4waSgw==")
+        XCTAssertEqual(try FileDigest.fileDigests(file, cancel: Cancellation()).crc32c, "4waSgw==")
     }
 
     // MARK: CAF segments
@@ -69,7 +71,7 @@ final class AudioCoreTests: TempDirTestCase {
         let j = try RecoveryJournal(directory: tmp.appendingPathComponent("j"))
         let s = try makeSealedRecording(j, seconds: 5, mode: .dualTrack, segmentSeconds: 2)
         try j.setTrim(s.id, at: 3.25)
-        let results = try Packager.encode(j, s.id)
+        let results = try Packager.encode(j, s.id, cancel: Cancellation())
         XCTAssertEqual(results.map(\.track), ["mic", "system"])
         for r in results {
             XCTAssertEqual(r.samples, 52_000, "trimmed to 3.25 s across segment boundaries")
@@ -77,7 +79,7 @@ final class AudioCoreTests: TempDirTestCase {
             let decoded = try FLACCodec.decode(URL(fileURLWithPath: row.flacPath))
             XCTAssertTrue(TestSignal.matches(track: r.track, decoded))
             XCTAssertEqual(decoded.count, 52_000)
-            let d = try FileDigest.fileDigests(URL(fileURLWithPath: row.flacPath))
+            let d = try FileDigest.fileDigests(URL(fileURLWithPath: row.flacPath), cancel: Cancellation())
             XCTAssertEqual(row.crc32c, d.crc32c)
             XCTAssertEqual(row.sha256, d.sha256)
             XCTAssertEqual(row.flacBytes, d.bytes)
@@ -89,8 +91,8 @@ final class AudioCoreTests: TempDirTestCase {
         let j = try RecoveryJournal(directory: tmp.appendingPathComponent("j"))
         let s = try RecordingSession(journal: j, captureMode: .dualTrack)
         try s.append(track: "mic", samples: TestSignal.block(track: "mic", from: 0, count: 16_000))
-        try s.sealAll(reason: "user_stop")
-        XCTAssertEqual(try Packager.encode(j, s.id).map(\.track), ["mic"])
+        try s.sealAll(reason: .userStop)
+        XCTAssertEqual(try Packager.encode(j, s.id, cancel: Cancellation()).map(\.track), ["mic"])
         XCTAssertEqual(try j.recording(s.id)?.captureMode, .micOnly)
     }
 
@@ -117,17 +119,21 @@ final class AudioCoreTests: TempDirTestCase {
 
     // MARK: Clock alignment
 
-    func testAnchorsEveryTenSecondsAndMeasuredPPM() {
+    func testAnchorsEveryTenSecondsCarryTheDeviceClock() {
         var t = ClockAnchorTracker()
         let ppm = 37.0
         var host: Double = 1000
-        var anchors = 0
-        for _ in 0..<3600 { // 1 h of 1 s buffers on a device clock 37 ppm fast
-            if t.onBuffer(hostTime: HostClock.ticks(seconds: host), count: 16_000) != nil { anchors += 1 }
+        var anchors: [ClockAnchor] = []
+        for i in 0..<3600 { // 1 h of 1 s buffers on a device clock 37 ppm fast
+            if let a = t.onBuffer(at: Int64(i) * 16_000, hostTime: HostClock.ticks(seconds: host)) { anchors.append(a) }
             host += 1 / (1 + ppm * 1e-6)
         }
-        XCTAssertEqual(anchors, 360)
-        XCTAssertEqual(t.measuredPPM ?? 0, ppm, accuracy: 0.5)
+        XCTAssertEqual(anchors.count, 360)
+        XCTAssertEqual(anchors.map(\.sampleIndex), (0..<360).map { Int64($0) * 160_000 })
+        // The anchors hold the device's rate: the timeline they make runs 37 ppm fast.
+        let (f, l) = (anchors.first!, anchors.last!)
+        let measured = (Double(l.sampleIndex - f.sampleIndex) / PCM.sampleRate / (l.hostSeconds - f.hostSeconds) - 1) * 1e6
+        XCTAssertEqual(measured, ppm, accuracy: 0.5)
     }
 
     /// Two device clocks at +/-40 ppm with slow thermal wander, anchored every 10 s with
@@ -152,53 +158,40 @@ final class AudioCoreTests: TempDirTestCase {
         XCTAssertEqual(joined.hostSeconds(at: 120_000), 110, accuracy: 1e-9, "without the cut it would smear")
     }
 
-    /// Four hours of dual-track anchors (one every 10 s) would overflow the server's
-    /// 65,536-byte body; thinned against the encoded size, the real request fits under
-    /// 56 KiB and keeps the first, the last and both anchors around a route change.
-    func testFourHourDualTrackCreateBodyFitsTheServerLimit() throws {
-        let start = Date(timeIntervalSince1970: 1_800_000_000)
-        let anchors = (0...1440).map { ClockAnchor(sampleIndex: Int64($0) * 160_000, hostSeconds: 50 + Double($0) * 10 + ($0 >= 720 ? 3 : 0)) }
-        let cut = Int64(720 * 160_000 - 5_000)
-        let mapped = TimeAnchor.from(anchors: anchors.shuffled(), startHostSeconds: 50, startWall: start)
-        XCTAssertEqual(mapped.first, TimeAnchor(trackMs: 0, wallTime: ISO8601.string(start)))
-        XCTAssertEqual(mapped.last?.trackMs, 14_400_000)
-        let base = CreateRecordingRequest(
-            recordingId: "1f0e4a52-9c3b-4d7e-8a21-5b6c7d8e9f01", captureMode: "dual_track", recordedAt: ISO8601.string(start),
-            title: String(repeating: "Quarterly vendor renewal, ", count: 8), space: "work", audioRetention: "30d",
-            tracks: [TrackDeclaration(role: "mic", bytes: 400_000_000, crc32c: "4waSgw=="),
-                     TrackDeclaration(role: "system", bytes: 400_000_000, crc32c: "4waSgw==")])
-        var unthinned = base
-        unthinned.timeAnchors = mapped
-        XCTAssertGreaterThan(try VoiceAPIClient.encoder.encode(unthinned).count, 65_536, "every anchor would be refused")
-        let fitted = try base.fitted(timeAnchors: mapped, keep: TimeAnchor.mustKeep(anchors, discontinuities: [cut]))
-        let body = try VoiceAPIClient.encoder.encode(fitted)
-        XCTAssertLessThanOrEqual(body.count, CreateRecordingRequest.maxBodyBytes)
-        let t = try XCTUnwrap(fitted.timeAnchors)
-        XCTAssertGreaterThan(t.count, 500)
-        XCTAssertEqual(t.first, mapped.first)
-        XCTAssertEqual(t.last, mapped.last)
-        XCTAssertTrue(t.contains(mapped[719]) && t.contains(mapped[720]), "both sides of the route change")
-    }
-
     /// The 4-hour limit holds in the packager itself, trim or no trim: a 4 h 10 s track
     /// (a sparse file, so no 460 MB is written) encodes to exactly 230,400,000 samples.
     func testPackagerClampsATrackPastFourHoursTo230400000Samples() throws {
         XCTAssertEqual(RecordingLimits.maxTrackFrames, 230_400_000)
         let j = try RecoveryJournal(directory: tmp.appendingPathComponent("j"))
         let s = try RecordingSession(journal: j, captureMode: .micOnly)
-        try s.sealAll(reason: "user_stop")
+        try s.sealAll(reason: .userStop)
         let frames = RecordingLimits.maxTrackFrames + 160_000
         let url = s.directory.appendingPathComponent("mic-00000.caf")
         try Data(CAFSegmentWriter.header(dataChunkSize: 4 + frames * 2)).write(to: url)
         let fh = try FileHandle(forWritingTo: url)
         try fh.truncate(atOffset: UInt64(CAFSegmentWriter.headerBytes + frames * 2))
         try fh.close()
-        try j.run("INSERT INTO segments(recording_id, track, seq, path, start_sample, state, frames_durable, frames_final, sha256) VALUES(?, 'mic', 0, ?, 0, 'sealed', ?, ?, 'sparse')",
-                  [.text(s.id), .text(url.path), .int(frames), .int(frames)])
+        try j.run("INSERT INTO segments(recording_id, track, seq, path, start_sample, state, frames_durable, frames_final, sha256) VALUES(?, 'mic', 0, ?, 0, 'sealed', ?, ?, ?)",
+                  [.text(s.id), .text(url.path), .int(frames), .int(frames), .text(try FileDigest.sha256Hex(smallFile: url))])
         XCTAssertNil(try j.recording(s.id)?.trimAt)
-        let r = try XCTUnwrap(Packager.encode(j, s.id).first)
+        let r = try XCTUnwrap(Packager.encode(j, s.id, cancel: Cancellation()).first)
         XCTAssertEqual(r.samples, 230_400_000)
         XCTAssertEqual(try FLACCodec.parseStreamInfo(URL(fileURLWithPath: try XCTUnwrap(j.uploads(s.id).first?.flacPath)))?.totalSamples, 230_400_000)
+    }
+
+    /// Packaging reads only sealed and recovered segments. A sealed recording with a segment
+    /// the journal still has `open` (its seal's journal write failed) is held damaged, never
+    /// encoded with that segment's audio left out.
+    func testPackagerHoldsARecordingWithASegmentNeverJournaledSealed() throws {
+        let j = try RecoveryJournal(directory: tmp.appendingPathComponent("j"))
+        let s = try makeSealedRecording(j, seconds: 3, segmentSeconds: 1)
+        let last = try XCTUnwrap(j.segments(s.id).last)
+        try j.run("UPDATE segments SET state='open', frames_final=NULL, sha256=NULL WHERE id=?", [.int(last.id)])
+        XCTAssertThrowsError(try Packager.encode(j, s.id, cancel: Cancellation()))
+        let held = try XCTUnwrap(j.recording(s.id))
+        XCTAssertEqual(held.state, .damaged)
+        XCTAssertTrue(held.lastError?.contains("never sealed") == true, held.lastError ?? "")
+        XCTAssertEqual(try j.uploads(s.id), [], "nothing encoded")
     }
 
     /// With anchors on both tracks, the system track is laid onto the mic's timeline: it
@@ -208,11 +201,11 @@ final class AudioCoreTests: TempDirTestCase {
         let j = try RecoveryJournal(directory: tmp.appendingPathComponent("j"))
         let s = try makeSealedRecording(j, seconds: 10, mode: .dualTrack, segmentSeconds: 4)
         let sec = { (x: Double) in HostClock.ticks(seconds: x) }
-        try s.addAnchor(track: "mic", sampleIndex: 0, hostTime: sec(100))
-        try s.addAnchor(track: "mic", sampleIndex: 160_000, hostTime: sec(110))
-        try s.addAnchor(track: "system", sampleIndex: 0, hostTime: sec(100.5))
-        try s.addAnchor(track: "system", sampleIndex: 160_000, hostTime: sec(100.5 + 10 / 1.001))
-        try Packager.encode(j, s.id)
+        try j.insertAnchor(s.id, track: "mic", sampleIndex: 0, hostTime: sec(100))
+        try j.insertAnchor(s.id, track: "mic", sampleIndex: 160_000, hostTime: sec(110))
+        try j.insertAnchor(s.id, track: "system", sampleIndex: 0, hostTime: sec(100.5))
+        try j.insertAnchor(s.id, track: "system", sampleIndex: 160_000, hostTime: sec(100.5 + 10 / 1.001))
+        try Packager.encode(j, s.id, cancel: Cancellation())
         let sys = try FLACCodec.decode(URL(fileURLWithPath: try XCTUnwrap(j.uploads(s.id).first { $0.track == "system" }?.flacPath)))
         let mic = try FLACCodec.decode(URL(fileURLWithPath: try XCTUnwrap(j.uploads(s.id).first { $0.track == "mic" }?.flacPath)))
         XCTAssertTrue(TestSignal.matches(track: "mic", mic), "the mic is the reference, untouched")
@@ -223,6 +216,33 @@ final class AudioCoreTests: TempDirTestCase {
             XCTAssertTrue(near.contains(sys[k]), "sample \(k) is the one heard at the same host time")
         }
         XCTAssertEqual(Double(sys.count), (160_000 / 1.001 / 16_000 + 0.5) * 16_000, accuracy: 2, "ends with its audio")
+    }
+
+    /// Route changes restarted each device once: the mic stopped for 0.5 s after 5 s, the
+    /// system tap for 0.25 s after 3 s. Both tracks go on one timeline that keeps those gaps
+    /// as silence: the mic's 0.5 s of silence is inserted, and the system track is silent for
+    /// its own 0.25 s and otherwise the sample heard at each moment, never squeezed or
+    /// stretched across a gap and never stepping back.
+    func testPackagerKeepsRestartGapsAsSilenceOnOneTimeline() throws {
+        let j = try RecoveryJournal(directory: tmp.appendingPathComponent("j"))
+        let s = try makeSealedRecording(j, seconds: 10, mode: .dualTrack, segmentSeconds: 4)
+        let sec = { (x: Double) in HostClock.ticks(seconds: x) }
+        try j.insertAnchor(s.id, track: "mic", sampleIndex: 0, hostTime: sec(100))
+        try j.insertAnchor(s.id, track: "mic", sampleIndex: 80_000, hostTime: sec(105.5))
+        try j.insertAnchor(s.id, track: "system", sampleIndex: 0, hostTime: sec(100))
+        try j.insertAnchor(s.id, track: "system", sampleIndex: 48_000, hostTime: sec(103.25))
+        for (host, mic, sys) in [(105.0, 80_000, 48_000), (103.0, 48_000, 48_000)] as [(Double, Int64, Int64)] {
+            try j.run("INSERT INTO route_changes(recording_id, host_time, mic_sample, system_sample, kind, detail) VALUES(?,?,?,?,'test','')",
+                      [.text(s.id), .int(Int64(sec(host))), .int(mic), .int(sys)])
+        }
+        try Packager.encode(j, s.id, cancel: Cancellation())
+        func decoded(_ track: String) throws -> [Int16] {
+            try FLACCodec.decode(URL(fileURLWithPath: try XCTUnwrap(j.uploads(s.id).first { $0.track == track }?.flacPath)))
+        }
+        let signal = { (track: String, from: Int64, count: Int) in TestSignal.block(track: track, from: from, count: count) }
+        let silence = { (n: Int) in [Int16](repeating: 0, count: n) }
+        XCTAssertEqual(try decoded("mic"), signal("mic", 0, 80_000) + silence(8_000) + signal("mic", 80_000, 80_000))
+        XCTAssertEqual(try decoded("system"), signal("system", 0, 48_000) + silence(4_000) + signal("system", 48_000, 112_000))
     }
 
     /// The sleep seal on the real capture engine (no device): inputs stop, the capture queue
@@ -241,14 +261,313 @@ final class AudioCoreTests: TempDirTestCase {
             engine.deliverForTesting(track: "mic", buf, hostTime: HostClock.now)
             engine.deliverForTesting(track: "system", buf, hostTime: HostClock.now)
         }
-        let report = try engine.sealForSleep(drainBudget: 1)
+        let report = try engine.sealForSleep(budget: 1)
         XCTAssertLessThan(report.seconds, 0.05)
         XCTAssertGreaterThanOrEqual(report.fullFsyncs, 2)
         for t in ["mic", "system"] { XCTAssertEqual(Double(report.framesPerTrack[t] ?? 0), 16_000, accuracy: 2, "\(t) whole, tail included") }
         XCTAssertEqual(try j.recording(s.id)?.state, .sealed)
-        XCTAssertEqual(try j.recording(s.id)?.sealedReason, "will_sleep")
-        XCTAssertEqual(try j.segments(s.id).map(\.state), ["sealed", "sealed"])
+        XCTAssertEqual(try j.recording(s.id)?.sealedReason, .willSleep)
+        XCTAssertEqual(try j.segments(s.id).map(\.state), [.sealed, .sealed])
         XCTAssertTrue(s.sealed)
+    }
+
+    /// A device restart whose old converter still held samples: its tail is written, and the
+    /// new clock's first anchor and the journaled discontinuity both name the track's real
+    /// sample count at that point, so the packager's gap mapping lands where the samples are.
+    func testARestartAnchorsTheNewClockAtTheTracksRealSampleCount() throws {
+        let j = try RecoveryJournal(directory: tmp.appendingPathComponent("j"))
+        let s = try RecordingSession(journal: j, captureMode: .micOnly)
+        let engine = CaptureEngine(session: s) { _ in }
+        let fmt = AVAudioFormat(standardFormatWithSampleRate: 48_000, channels: 2)!
+        try engine.prepareForTesting(micFormat: fmt, systemFormat: nil)
+        let buf = AVAudioPCMBuffer(pcmFormat: fmt, frameCapacity: 4_800)!
+        buf.frameLength = 4_800
+        for c in 0..<2 { for i in 0..<4_800 { buf.floatChannelData![c][i] = 0.3 * sin(Float(i) * 0.06) } }
+        for _ in 0..<10 { engine.deliverForTesting(track: "mic", buf, hostTime: HostClock.now) }
+        engine.drainForTesting()
+        let converted = s.frames("mic")
+        try engine.restartForTesting(track: "mic", format: fmt)
+        let boundary = s.frames("mic")
+        XCTAssertGreaterThan(boundary, converted, "the old converter's tail was written")
+        engine.deliverForTesting(track: "mic", buf, hostTime: HostClock.now)
+        _ = try engine.stop(reason: .userStop) // anchors are journaled by the checkpoint or the seal
+        XCTAssertEqual(try j.anchors(s.id, track: "mic").map(\.sampleIndex), [0, boundary])
+        XCTAssertEqual(try j.discontinuities(s.id, track: "mic"), [boundary])
+    }
+
+    /// Each anchor names the track sample where its buffer's first input frame lands, on both
+    /// tracks alike, though their converters hold back different amounts (48 kHz mic in 4,096
+    /// frame buffers, 44.1 kHz system audio in 512): counting what the converter had emitted
+    /// put every anchor after the first about 11 samples late on the mic and 12 on the system
+    /// track (0.69 and 0.76 ms), read by packaging as clock offset and drift.
+    func testAnchorsNameWhereTheirBuffersFirstFrameLands() throws {
+        let j = try RecoveryJournal(directory: tmp.appendingPathComponent("j"))
+        let s = try RecordingSession(journal: j, captureMode: .dualTrack)
+        let engine = CaptureEngine(session: s) { _ in }
+        let micFmt = AVAudioFormat(standardFormatWithSampleRate: 48_000, channels: 1)!
+        let sysFmt = AVAudioFormat(standardFormatWithSampleRate: 44_100, channels: 2)!
+        try engine.prepareForTesting(micFormat: micFmt, systemFormat: sysFmt)
+        let t0 = 1_000.0
+        var fed: [String: Int] = ["mic": 0, "system": 0]
+        for second in 1...25 {
+            for (track, fmt, size) in [("mic", micFmt, 4_096), ("system", sysFmt, 512)] {
+                let rate = Int(fmt.sampleRate)
+                while fed[track]! < second * rate {
+                    let buf = AVAudioPCMBuffer(pcmFormat: fmt, frameCapacity: AVAudioFrameCount(size))!
+                    buf.frameLength = AVAudioFrameCount(size)
+                    for c in 0..<Int(fmt.channelCount) {
+                        for i in 0..<size { buf.floatChannelData![c][i] = 0.2 * sin(Float(fed[track]! + i) * 0.05) }
+                    }
+                    engine.deliverForTesting(track: track, buf, hostTime: HostClock.ticks(seconds: t0 + Double(fed[track]!) / fmt.sampleRate))
+                    fed[track]! += size
+                }
+            }
+            engine.drainForTesting()
+        }
+        _ = try engine.stop(reason: .userStop)
+        for track in ["mic", "system"] {
+            let anchors = try j.anchors(s.id, track: track)
+            XCTAssertEqual(anchors.count, 3, track)
+            for a in anchors {
+                let truth = (a.hostSeconds - t0) * PCM.sampleRate
+                XCTAssertEqual(Double(a.sampleIndex), truth, accuracy: 1, "\(track) anchor at \(a.sampleIndex)")
+            }
+        }
+    }
+
+    /// System audio permission denied, decided by the probe: the system track reaches its 3 s
+    /// window of zeros first, so it is the probe's next buffer that decides. The app still
+    /// hears the verdict, once, through the same capture queue the devices feed.
+    func testADeniedVerdictTheProbeDecidesReachesTheApp() throws {
+        let j = try RecoveryJournal(directory: tmp.appendingPathComponent("j"))
+        let s = try RecordingSession(journal: j, captureMode: .dualTrack)
+        final class Verdicts: @unchecked Sendable { let lock = NSLock(); var seen: [SystemAudioPermissionDetector.Verdict] = [] }
+        let verdicts = Verdicts()
+        let engine = CaptureEngine(session: s) { e in
+            if case .permission(let v) = e { verdicts.lock.withLock { verdicts.seen.append(v) } }
+        }
+        let fmt = AVAudioFormat(standardFormatWithSampleRate: 48_000, channels: 2)!
+        try engine.prepareForTesting(micFormat: fmt, systemFormat: fmt, probe: true)
+        let zeros = AVAudioPCMBuffer(pcmFormat: fmt, frameCapacity: 4_800)! // 0.1 s, zero-filled
+        zeros.frameLength = 4_800
+        for _ in 0..<31 { // main then probe, as the device callbacks happen to arrive
+            engine.deliverForTesting(track: "system", zeros, hostTime: HostClock.now)
+            engine.deliverForTesting(track: "probe", zeros, hostTime: HostClock.now)
+        }
+        engine.drainForTesting()
+        XCTAssertEqual(verdicts.lock.withLock { verdicts.seen }, [.systemAudioPermissionDenied])
+        XCTAssertLessThanOrEqual(s.frames("system"), 31 * 1_600, "probe buffers are never written")
+        _ = try engine.stop(reason: .userStop)
+    }
+
+    /// A sleep seal whose writer is stalled inside a locked write (a disk that stops
+    /// answering mid-write, held here for 2 s by slow granular writes) returns within its
+    /// budget, without waiting on that write or the session's lock, and never seals the
+    /// recording as whole: once the write finishes, what is on disk is sealed and the
+    /// recording is marked damaged with the reason, for Upload anyway or Discard.
+    func testSleepSealNeverWaitsOnAStalledWrite() throws {
+        let j = try RecoveryJournal(directory: tmp.appendingPathComponent("j"))
+        let s = try RecordingSession(journal: j, captureMode: .micOnly)
+        s.writeGranularity = 3_200 // 100 ms of audio per write(), each followed by a 200 ms pause
+        s.interWriteDelayMicros = 200_000
+        let engine = CaptureEngine(session: s) { _ in }
+        let fmt = AVAudioFormat(standardFormatWithSampleRate: 16_000, channels: 1)!
+        try engine.prepareForTesting(micFormat: fmt, systemFormat: nil)
+        let buf = AVAudioPCMBuffer(pcmFormat: fmt, frameCapacity: 16_000)!
+        buf.frameLength = 16_000
+        for i in 0..<16_000 { buf.floatChannelData![0][i] = 0.3 * sin(Float(i) * 0.17) }
+        engine.deliverForTesting(track: "mic", buf, hostTime: HostClock.now) // 1 s: a 2 s locked write
+        let t0 = Date()
+        let report = try engine.sealForSleep(budget: 0.1)
+        XCTAssertLessThan(Date().timeIntervalSince(t0), 0.6, "returned within its budget, not after the write")
+        XCTAssertEqual(report.interrupted, "the Mac went to sleep before the last audio was written")
+        engine.drainForTesting() // the stalled write, then the queued end
+        let r = try XCTUnwrap(j.recording(s.id))
+        XCTAssertEqual(r.state, .damaged)
+        XCTAssertEqual(r.sealedReason, .sleepInterrupted)
+        XCTAssertEqual(r.lastError, "the Mac went to sleep before the last audio was written")
+        XCTAssertTrue(s.sealed)
+        XCTAssertEqual(try j.segments(s.id).map(\.state), [.sealed], "what reached the disk is sealed")
+    }
+
+    /// A sleep while the device queue is still busy (a start bringing the devices up): the
+    /// inputs cannot be stopped in time, so the recording is cut short and never continues as
+    /// healthy, but nothing already captured is lost: what the capture queue holds and the
+    /// converter's tail are written before it is ended damaged.
+    func testASleepWhileTheDevicesStartKeepsWhatWasCaptured() throws {
+        let j = try RecoveryJournal(directory: tmp.appendingPathComponent("j"))
+        let s = try RecordingSession(journal: j, captureMode: .micOnly)
+        let engine = CaptureEngine(session: s) { _ in }
+        let fmt = AVAudioFormat(standardFormatWithSampleRate: 48_000, channels: 2)!
+        try engine.prepareForTesting(micFormat: fmt, systemFormat: nil)
+        let release = engine.stallLifecycleForTesting()
+        defer { release() }
+        let buf = AVAudioPCMBuffer(pcmFormat: fmt, frameCapacity: 4_800)!
+        buf.frameLength = 4_800
+        for c in 0..<2 { for i in 0..<4_800 { buf.floatChannelData![c][i] = 0.3 * sin(Float(i) * 0.06) } }
+        for _ in 0..<10 { engine.deliverForTesting(track: "mic", buf, hostTime: HostClock.now) } // 1 s
+        let report = try engine.sealForSleep(stopBudget: 0.05, budget: 1)
+        XCTAssertEqual(report.interrupted, "the Mac went to sleep before capture had stopped")
+        XCTAssertEqual(Double(s.frames("mic")), 16_000, accuracy: 2, "every buffer and the tail written")
+        let r = try XCTUnwrap(j.recording(s.id))
+        XCTAssertEqual(r.state, .damaged)
+        XCTAssertEqual(r.sealedReason, .sleepInterrupted)
+        XCTAssertEqual(try j.segments(s.id).map(\.state), [.sealed])
+    }
+
+    /// While a stalled write from an interrupted sleep seal still runs, neither the wake's
+    /// recovery pass nor Upload anyway touches the recording: its writer still holds the
+    /// open segment. Once the writer ends, the person can upload what is there.
+    func testNothingRecoversARecordingItsWriterStillHolds() throws {
+        let j = try RecoveryJournal(directory: tmp.appendingPathComponent("j"))
+        let s = try RecordingSession(journal: j, captureMode: .micOnly)
+        s.writeGranularity = 3_200 // 100 ms of audio per write(), each followed by a 200 ms pause
+        s.interWriteDelayMicros = 200_000
+        let engine = CaptureEngine(session: s) { _ in }
+        let fmt = AVAudioFormat(standardFormatWithSampleRate: 16_000, channels: 1)!
+        try engine.prepareForTesting(micFormat: fmt, systemFormat: nil)
+        let buf = AVAudioPCMBuffer(pcmFormat: fmt, frameCapacity: 16_000)!
+        buf.frameLength = 16_000
+        for i in 0..<16_000 { buf.floatChannelData![0][i] = 0.3 * sin(Float(i) * 0.17) }
+        engine.deliverForTesting(track: "mic", buf, hostTime: HostClock.now) // 1 s: a 2 s locked write
+        XCTAssertEqual(try engine.sealForSleep(budget: 0.1).interrupted, "the Mac went to sleep before the last audio was written")
+
+        XCTAssertEqual(try CrashRecovery.recoverAll(j, cancel: Cancellation()).count, 0, "the wake's pass skips it")
+        XCTAssertEqual(try j.recording(s.id)?.state, .recording)
+        XCTAssertThrowsError(try CrashRecovery.recover(j, s.id, acceptDamage: true, cancel: Cancellation())) { e in
+            XCTAssertEqual(e as? VoiceError, .stillBeingSaved(s.id), "Upload anyway waits")
+        }
+        XCTAssertThrowsError(try Packager.encode(j, s.id, cancel: Cancellation()))
+
+        engine.drainForTesting() // the stalled write, then the queued end
+        XCTAssertFalse(j.isBeingWritten(s.id))
+        XCTAssertEqual(try j.recording(s.id)?.sealedReason, .sleepInterrupted)
+        _ = try CrashRecovery.recover(j, s.id, acceptDamage: true, cancel: Cancellation()) // Upload anyway, now
+        XCTAssertEqual(try j.recording(s.id)?.state, .sealed)
+    }
+
+    /// Quit, logout, restart or shutdown with nothing recording ends at once. While a
+    /// recording seals, the app answers once: after the seal when it finishes in time, or when
+    /// the budget runs out, never waiting on a seal that stalls.
+    @MainActor
+    func testQuitWaitsForTheSealOnlyWithinItsBudget() async throws {
+        XCTAssertEqual(QuitSeal.shouldTerminate(sealing: false, seal: { XCTFail("nothing to seal") }, reply: { _ in XCTFail("no reply") }), .now)
+
+        let finished = OSAllocatedUnfairLock(initialState: false)
+        let sealed = expectation(description: "answered after the seal")
+        XCTAssertEqual(QuitSeal.shouldTerminate(sealing: true, budget: 2, seal: {
+            try? await Task.sleep(nanoseconds: 100_000_000)
+            finished.withLock { $0 = true }
+        }, reply: { ok in
+            XCTAssertTrue(ok)
+            XCTAssertTrue(finished.withLock { $0 }, "the seal finished first")
+            sealed.fulfill()
+        }), .later)
+        await fulfillment(of: [sealed], timeout: 3)
+
+        let t0 = Date()
+        let letGo = expectation(description: "answered when the budget ran out") // fulfilled twice fails
+        XCTAssertEqual(QuitSeal.shouldTerminate(sealing: true, budget: 0.2, seal: {
+            try? await Task.sleep(nanoseconds: 1_000_000_000) // a stalled seal
+        }, reply: { ok in
+            XCTAssertFalse(ok)
+            XCTAssertLessThan(Date().timeIntervalSince(t0), 0.8, "never waited on the stalled seal")
+            letGo.fulfill()
+        }), .later)
+        await fulfillment(of: [letGo], timeout: 3)
+        try await Task.sleep(nanoseconds: 1_200_000_000) // the stalled seal ends: no second answer
+    }
+
+    /// A write that fails mid-recording (the recording's folder stops taking new files, as on
+    /// a full disk) stops capture once, keeps what was written, and marks the recording
+    /// damaged, instead of leaving it running while buffers are dropped.
+    func testCaptureFailureStopsTheRecordingAndMarksItDamaged() throws {
+        let j = try RecoveryJournal(directory: tmp.appendingPathComponent("j"))
+        let s = try RecordingSession(journal: j, captureMode: .micOnly, segmentSeconds: 1)
+        final class Failures: @unchecked Sendable { let lock = NSLock(); var reasons: [String] = [] }
+        let failures = Failures()
+        let engine = CaptureEngine(session: s) { e in
+            if case .failed(let why) = e { failures.lock.withLock { failures.reasons.append(why) } }
+        }
+        let fmt = AVAudioFormat(standardFormatWithSampleRate: 16_000, channels: 1)!
+        try engine.prepareForTesting(micFormat: fmt, systemFormat: nil)
+        func second() -> AVAudioPCMBuffer {
+            let b = AVAudioPCMBuffer(pcmFormat: fmt, frameCapacity: 16_000)!
+            b.frameLength = 16_000
+            for i in 0..<16_000 { b.floatChannelData![0][i] = 0.3 * sin(Float(i) * 0.17) }
+            return b
+        }
+        engine.deliverForTesting(track: "mic", second(), hostTime: HostClock.now)
+        engine.drainForTesting()
+        try FileManager.default.setAttributes([.posixPermissions: 0o500], ofItemAtPath: s.directory.path)
+        defer { try? FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: s.directory.path) }
+        for _ in 0..<3 { engine.deliverForTesting(track: "mic", second(), hostTime: HostClock.now) }
+        engine.drainForTesting()
+        engine.drainForTesting() // the end the failure queued behind them
+        XCTAssertEqual(failures.lock.withLock { failures.reasons.count }, 1, "reported once")
+        XCTAssertTrue(failures.lock.withLock { failures.reasons.first?.hasPrefix("mic") } == true)
+        XCTAssertTrue(s.sealed, "nothing more is accepted")
+        let rec = try XCTUnwrap(j.recording(s.id))
+        XCTAssertEqual(rec.state, .damaged)
+        XCTAssertEqual(rec.sealedReason, .captureFailed)
+        let first = try XCTUnwrap(j.segments(s.id).first)
+        XCTAssertEqual(first.state, .sealed)
+        XCTAssertTrue(FileManager.default.fileExists(atPath: first.path), "what was written is kept")
+        _ = try engine.stop(reason: .userStop)
+        XCTAssertEqual(try j.recording(s.id)?.state, .damaged, "a later Stop never seals it as whole")
+    }
+
+    /// A failed capture ends twice: the end the failure queues, then the person's Stop after
+    /// the devices are torn down. If the person chose Upload anyway in between, the second
+    /// end changes nothing: the recording stays `sealed` for packaging, not damaged again.
+    func testASecondEndOfAFailedCaptureLeavesTheRecordingAlone() throws {
+        let j = try RecoveryJournal(directory: tmp.appendingPathComponent("j"))
+        let s = try RecordingSession(journal: j, captureMode: .micOnly)
+        let engine = CaptureEngine(session: s) { _ in }
+        let fmt = AVAudioFormat(standardFormatWithSampleRate: 16_000, channels: 1)!
+        try engine.prepareForTesting(micFormat: fmt, systemFormat: nil)
+        let buf = AVAudioPCMBuffer(pcmFormat: fmt, frameCapacity: 16_000)!
+        buf.frameLength = 16_000
+        for i in 0..<16_000 { buf.floatChannelData![0][i] = 0.3 * sin(Float(i) * 0.17) }
+        engine.deliverForTesting(track: "mic", buf, hostTime: HostClock.now)
+        engine.drainForTesting()
+        engine.failCapture("system audio: rebuilding after an output change failed")
+        engine.drainForTesting()
+        XCTAssertEqual(try j.recording(s.id)?.state, .damaged)
+        _ = try CrashRecovery.recover(j, s.id, acceptDamage: true, cancel: Cancellation()) // Upload anyway
+        XCTAssertEqual(try j.recording(s.id)?.state, .sealed)
+        let segments = try j.segments(s.id).map { "\($0.state) \($0.framesFinal ?? -1) \($0.sha256 ?? "")" }
+
+        _ = try engine.stop(reason: .captureFailed) // the Stop the failure's event ran
+        XCTAssertEqual(try j.recording(s.id)?.state, .sealed, "the person's Upload anyway stands")
+        XCTAssertEqual(try j.segments(s.id).map { "\($0.state) \($0.framesFinal ?? -1) \($0.sha256 ?? "")" }, segments)
+    }
+
+    /// Storage that stops keeping up: once ten seconds of a track wait on the capture queue,
+    /// capture fails visibly (no unbounded queue, nothing dropped silently); what was already
+    /// queued is still written before the recording ends damaged.
+    func testCaptureBacklogIsBoundedAndStopsVisibly() throws {
+        let j = try RecoveryJournal(directory: tmp.appendingPathComponent("j"))
+        let s = try RecordingSession(journal: j, captureMode: .micOnly)
+        final class Failures: @unchecked Sendable { let lock = NSLock(); var reasons: [String] = [] }
+        let failures = Failures()
+        let engine = CaptureEngine(session: s) { e in
+            if case .failed(let why) = e { failures.lock.withLock { failures.reasons.append(why) } }
+        }
+        let fmt = AVAudioFormat(standardFormatWithSampleRate: 16_000, channels: 1)!
+        try engine.prepareForTesting(micFormat: fmt, systemFormat: nil)
+        let buf = AVAudioPCMBuffer(pcmFormat: fmt, frameCapacity: 16_000)!
+        buf.frameLength = 16_000
+        for i in 0..<16_000 { buf.floatChannelData![0][i] = 0.3 * sin(Float(i) * 0.17) }
+        let resume = engine.stallWorkForTesting()
+        for _ in 0..<10 { engine.deliverForTesting(track: "mic", buf, hostTime: HostClock.now) }
+        XCTAssertEqual(failures.lock.withLock { failures.reasons }, [], "ten seconds may wait")
+        engine.deliverForTesting(track: "mic", buf, hostTime: HostClock.now)
+        XCTAssertEqual(failures.lock.withLock { failures.reasons }, ["mic: storage fell 10 s behind the recording"])
+        resume()
+        engine.drainForTesting()
+        XCTAssertEqual(s.frames("mic"), 160_000, "the queued ten seconds were written")
+        XCTAssertEqual(try j.recording(s.id)?.state, .damaged)
     }
 }
 

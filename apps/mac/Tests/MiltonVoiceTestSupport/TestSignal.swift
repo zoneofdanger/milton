@@ -2,7 +2,7 @@ import Foundation
 
 /// A random-access deterministic signal for tests and the crash-test helper: sample i of a
 /// track is a pure function of (track, i), so a recovered file can be checked sample by
-/// sample without keeping a copy. Never used for capture.
+/// sample without keeping a copy. Never linked into the app.
 public enum TestSignal {
     public static func sample(track: String, index: Int64) -> Int16 {
         var z = UInt64(bitPattern: index) &* 2 &+ (track == "mic" ? 0 : 1) &+ 0x5EED

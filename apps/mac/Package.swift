@@ -34,11 +34,17 @@ let package = Package(
         // Test helper only, never bundled: writes a recording until the crash test SIGKILLs it.
         .executableTarget(
             name: "MiltonVoiceCrashWriter",
-            dependencies: ["MiltonVoiceCore"]
+            dependencies: ["MiltonVoiceCore", "MiltonVoiceTestSupport"]
+        ),
+        // What the tests and the crash writer share (the deterministic test signal): never
+        // linked into the app.
+        .target(
+            name: "MiltonVoiceTestSupport",
+            path: "Tests/MiltonVoiceTestSupport"
         ),
         .testTarget(
             name: "MiltonVoiceCoreTests",
-            dependencies: ["MiltonVoiceCore", "MiltonVoiceCrashWriter"]
+            dependencies: ["MiltonVoiceCore", "MiltonVoiceCrashWriter", "MiltonVoiceTestSupport"]
         ),
     ]
 )

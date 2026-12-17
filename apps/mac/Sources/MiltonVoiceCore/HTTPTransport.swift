@@ -41,15 +41,17 @@ public struct URLSessionTransport: HTTPTransport {
     }
 }
 
-/// Which hosts the app may send a token or audio to. Production allows only HTTPS on
-/// `meetmilton.com` for the voice API and Cloud Storage's resumable upload prefix for audio;
-/// loopback HTTP is allowed only in a debug build or when a test asks for it.
+/// Which hosts the app may send a token or audio to. A release build sends the token only to
+/// the default voice API and audio only under Cloud Storage's resumable upload prefix; a
+/// debug build may be pointed at another Milton host or at loopback HTTP.
 public enum VoiceEndpoints {
     public static let defaultBaseURL = URL(string: "https://voice.meetmilton.com")!
     /// Every resumable upload session URL the voice API hands out starts with this.
     public static let uploadPrefix = "https://storage.googleapis.com/upload/storage/v1/b/"
 
-    public static var loopbackAllowedByBuild: Bool {
+    /// Whether this build honours a configured voice API address: a debug build only, so no
+    /// setting can send a release build's requests, with the person's token, anywhere else.
+    public static var configurableByBuild: Bool {
         #if DEBUG
         true
         #else
@@ -67,12 +69,13 @@ public enum VoiceEndpoints {
         return host == "meetmilton.com" || host.hasSuffix(".meetmilton.com")
     }
 
-    /// The voice API base URL from a configured value (UserDefaults `voiceAPIBaseURL`): used
-    /// only when it passes the rules above, else the default.
-    public static func baseURL(configured: String?, allowLoopback: Bool = loopbackAllowedByBuild) -> URL {
-        guard let s = configured, let url = URL(string: s), url.query == nil, url.fragment == nil else { return defaultBaseURL }
-        if isMiltonHTTPS(url) || (allowLoopback && isLoopbackHTTP(url)) { return url }
-        return defaultBaseURL
+    /// The voice API base URL. A debug build uses a configured value (UserDefaults
+    /// `voiceAPIBaseURL`) that is HTTPS on Milton's domain or loopback HTTP; anything else,
+    /// and every value in a release build, gives the default.
+    public static func baseURL(configured: String?, debugBuild: Bool = configurableByBuild) -> URL {
+        guard debugBuild, let s = configured, let url = URL(string: s), url.query == nil, url.fragment == nil,
+              isMiltonHTTPS(url) || isLoopbackHTTP(url) else { return defaultBaseURL }
+        return url
     }
 
     /// A Cloud Storage resumable session URL (or, when allowed, a loopback mock).

@@ -151,3 +151,20 @@ final class PermissionProbeTests: XCTestCase {
         XCTAssertEqual(d.verdict, .systemAudioPermissionDenied)
     }
 }
+
+/// Which device change rebuilds what. The rebuild itself needs real devices (docs/mac.md
+/// lists it as unverified); the decision is checked here.
+final class RouteResponseTests: XCTestCase {
+    func testOutputChangeRebuildsTheSystemTapOnlyWhenItsDeviceIsNoLongerTheDefault() {
+        func r(_ kind: String, _ system: Bool, _ tap: String?, _ now: String?) -> CaptureEngine.RouteResponse {
+            CaptureEngine.response(to: kind, capturesSystem: system, tapOutputUID: tap, currentOutputUID: now)
+        }
+        XCTAssertEqual(r("default_output_changed", true, "speakers", "headphones"), .rebuildSystem, "headphones plugged in")
+        XCTAssertEqual(r("default_system_output_changed", true, "headphones", "speakers"), .rebuildSystem, "headphones removed")
+        XCTAssertEqual(r("default_output_changed", true, "headphones", nil), .rebuildSystem, "no output left: the rebuild fails visibly")
+        XCTAssertEqual(r("default_output_changed", true, "speakers", "speakers"), .none, "the tap's device is still the default")
+        XCTAssertEqual(r("default_output_changed", false, nil, "headphones"), .none, "mic only")
+        XCTAssertEqual(r("default_input_changed", true, "speakers", "headphones"), .none, "the engine's own change covers the input")
+        XCTAssertEqual(r("engine_configuration_change", true, "speakers", "speakers"), .rebuildMic)
+    }
+}

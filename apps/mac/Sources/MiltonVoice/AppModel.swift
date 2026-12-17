@@ -146,11 +146,9 @@ final class AppModel {
     /// Transcripts that failed for good in this folder.
     var parkedTranscripts = 0
     /// This account's recordings the person chose to delete everywhere that Milton has not
-    /// confirmed deleting (`LocalStore.StillOnMilton`), kept in the journal from before the
-    /// deletion starts until Milton confirms it, a sync shows it deleted, or it is dismissed.
-    var stillOnMilton: [LocalStore.StillOnMilton] = []
-    /// Notes of such deletions that cannot be read (`Snapshot.unreadableStillOnMilton`).
-    var unreadableStillOnMilton: [LocalStore.UnreadableStillOnMilton] = []
+    /// confirmed deleting (`RecoveryJournal.StillOnMilton`), kept in the journal from before
+    /// the deletion starts until Milton confirms it, a sync shows it deleted, or it is dismissed.
+    var stillOnMilton: [RecoveryJournal.StillOnMilton] = []
     var settings: VoiceSettings?
 
     // MARK: What the person's actions came to
@@ -341,7 +339,6 @@ final class AppModel {
             askToAddUnowned = s.askToAddUnowned
             parkedTranscripts = s.parkedTranscripts
             stillOnMilton = s.stillOnMilton
-            unreadableStillOnMilton = s.unreadableStillOnMilton
             problems[.recordings] = nil
         } catch {
             problems[.recordings] = "Could not read the recordings on this Mac: \(Self.describe(error)). What is listed may be out of date."
@@ -1139,7 +1136,7 @@ final class AppModel {
     }
 
     /// Delete on Milton again, for an entry still on Milton: as the account it was chosen for.
-    func deleteOnMiltonAgain(_ item: LocalStore.StillOnMilton) async -> ActionResult {
+    func deleteOnMiltonAgain(_ item: RecoveryJournal.StillOnMilton) async -> ActionResult {
         guard let store else { return .failed("Not deleted: the recordings on this Mac cannot be read.") }
         let id = item.serverID
         return await delete({ $0.serverID == id }, account: item.account) {
@@ -1151,7 +1148,7 @@ final class AppModel {
     /// (`.ok`) only once a sync has brought the tombstone of every recording Milton deleted
     /// (`DeleteOutcome.deletedIDs`, whatever ids the caller knew), so no transcript of them is
     /// left in the transcripts folder; otherwise it says that one goes at the next sync.
-    private func delete(_ entry: (LocalStore.StillOnMilton) -> Bool, account: String,
+    private func delete(_ entry: (RecoveryJournal.StillOnMilton) -> Bool, account: String,
                         _ deletion: () async -> LocalStore.DeleteOutcome) async -> ActionResult {
         let outcome = await deletion()
         await refreshAuthState()

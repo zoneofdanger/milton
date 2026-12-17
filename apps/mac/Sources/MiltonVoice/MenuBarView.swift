@@ -75,7 +75,6 @@ struct MenuBarView: View {
             ActionNote(result: model.notes["unowned"])
             ForEach(model.outcomes) { OutcomeRow(model: model, outcome: $0) }
             ForEach(model.stillOnMilton) { StillOnMiltonRow(model: model, item: $0) }
-            ForEach(model.unreadableStillOnMilton) { UnreadableStillOnMiltonRow(model: model, item: $0) }
             ForEach(model.cleanup + model.attention + model.unowned, id: \.id) { r in
                 HeldRecordingRow(model: model, recording: r)
             }

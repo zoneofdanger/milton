@@ -850,14 +850,6 @@ final class LocalStoreTests: TempDirTestCase {
         try await store.dismissStillOnMilton(onlyOnMilton)
         s = try await store.snapshot()
         XCTAssertEqual(s.stillOnMilton, [])
-
-        // A note that cannot be read is listed by its key, never dropped, until dismissed.
-        try j.setMeta(LocalStore.stillOnMiltonKey + onlyOnMilton, "{not json")
-        s = try await store.snapshot()
-        XCTAssertEqual(s.unreadableStillOnMilton.map(\.serverID), [onlyOnMilton])
-        try await store.dismissStillOnMilton(onlyOnMilton)
-        s = try await store.snapshot()
-        XCTAssertEqual(s.unreadableStillOnMilton, [])
     }
 
     /// Delete everywhere notes its intent before it touches anything: while the DELETE is in
@@ -868,7 +860,7 @@ final class LocalStoreTests: TempDirTestCase {
         let j = try RecoveryJournal(directory: tmp)
         let held = try makeSealedRecording(j, seconds: 1, accountKey: accountA)
         let serverID = try XCTUnwrap(j.recording(held.id)).serverID
-        actor Seen { var listed: [LocalStore.StillOnMilton] = []; func set(_ l: [LocalStore.StillOnMilton]) { listed = l } }
+        actor Seen { var listed: [RecoveryJournal.StillOnMilton] = []; func set(_ l: [RecoveryJournal.StillOnMilton]) { listed = l } }
         let seen = Seen(), dir = tmp!, a = accountA
         let inFlight = OnRequest { _ in
             // The app ends here, before Milton answers: what does the next launch show?

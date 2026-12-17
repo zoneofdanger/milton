@@ -285,6 +285,9 @@ public final class RecoveryJournal: @unchecked Sendable {
       account TEXT NOT NULL, recording_id TEXT NOT NULL, sync_seq INTEGER NOT NULL, status TEXT,
       title TEXT, recorded_at TEXT, duration_ms INTEGER, deleted INTEGER NOT NULL DEFAULT 0,
       PRIMARY KEY(account, recording_id));
+    CREATE TABLE still_on_milton(
+      server_id TEXT PRIMARY KEY, account TEXT NOT NULL, title TEXT, recorded_at TEXT,
+      reason TEXT NOT NULL, tried_at REAL NOT NULL, local_id TEXT);
     CREATE INDEX library_items_newest ON library_items(account, deleted, recorded_at DESC, recording_id);
     CREATE INDEX anchors_by_track ON anchors(recording_id, track, sample_index);
     CREATE INDEX recordings_by_state ON recordings(state, created_at);
@@ -411,19 +414,6 @@ public final class RecoveryJournal: @unchecked Sendable {
 
     public func setMeta(_ key: String, _ value: String) throws {
         try run("INSERT INTO meta(key, value) VALUES(?, ?) ON CONFLICT(key) DO UPDATE SET value=excluded.value", [.text(key), .text(value)])
-    }
-
-    /// Every note whose key starts with `prefix`, by key.
-    public func meta(withPrefix prefix: String) throws -> [String: String] {
-        var out: [String: String] = [:]
-        for row in try query("SELECT key, value FROM meta WHERE substr(key, 1, ?) = ?", [.int(Int64(prefix.utf8.count)), .text(prefix)]) {
-            if let k = row[0].text, let v = row[1].text { out[k] = v }
-        }
-        return out
-    }
-
-    public func deleteMeta(_ key: String) throws {
-        try run("DELETE FROM meta WHERE key=?", [.text(key)])
     }
 
     /// The account and transcripts folder one transcript sync state belongs to. Each pair keeps
@@ -1167,6 +1157,53 @@ public final class RecoveryJournal: @unchecked Sendable {
             tombstoned_local_edit=excluded.tombstoned_local_edit, updated_at=excluded.updated_at
           """, [.text(sc.account), .text(sc.root), .text(m.recordingID), .text(m.relativePath), .opt(m.lastSyncedSHA256),
                 .int(m.syncSeq), .int(m.tombstoned ? 1 : 0), .int(m.tombstonedLocalEdit ? 1 : 0), .real(Date().timeIntervalSince1970)])
+    }
+
+    // MARK: Deletions Milton has not confirmed
+
+    /// A recording the person chose to delete everywhere that Milton has not confirmed
+    /// deleting: the request is in flight or the app ended before its answer, it failed, or
+    /// an account change stopped it. A row of its own (`still_on_milton`), not part of the
+    /// recording or library row the person pressed Delete in, which the deletion itself can
+    /// remove (this Mac's copy is discarded before Milton is asked). Written before anything
+    /// is deleted, and listed for `account` until a Delete everywhere of it succeeds, a sync
+    /// shows it deleted on Milton, or the person dismisses it (`LocalStore.deleteEverywhere`).
+    public struct StillOnMilton: Sendable, Equatable, Identifiable {
+        public var serverID: String
+        /// The account the deletion was made for, and is retried as.
+        public var account: String
+        public var title: String?
+        public var recordedAt: String?
+        /// Why Milton has not deleted it, in words (`LocalStore.deletionUnconfirmed` until it
+        /// answers).
+        public var reason: String
+        /// When it was last tried (seconds since 1970): orders the list.
+        public var triedAt: Double
+        /// The local recording it was chosen on, when this Mac held one: a held row finds its
+        /// entry by it, whatever server id the recording had when the row was drawn.
+        public var localID: String?
+        public var id: String { serverID }
+    }
+
+    /// Writes the note for its server id, replacing any earlier one.
+    public func noteStillOnMilton(_ e: StillOnMilton) throws {
+        try run("INSERT OR REPLACE INTO still_on_milton(server_id, account, title, recorded_at, reason, tried_at, local_id) VALUES(?,?,?,?,?,?,?)",
+                [.text(e.serverID), .text(e.account), .opt(e.title), .opt(e.recordedAt), .text(e.reason), .real(e.triedAt), .opt(e.localID)])
+    }
+
+    /// `account`'s notes, oldest try first.
+    public func stillOnMilton(account: String) throws -> [StillOnMilton] {
+        try query("""
+          SELECT server_id, account, title, recorded_at, reason, tried_at, local_id FROM still_on_milton
+          WHERE account=? ORDER BY tried_at, server_id
+          """, [.text(account)]).map {
+            StillOnMilton(serverID: $0[0].text!, account: $0[1].text!, title: $0[2].text, recordedAt: $0[3].text,
+                          reason: $0[4].text!, triedAt: $0[5].real!, localID: $0[6].text)
+        }
+    }
+
+    public func clearStillOnMilton(_ serverID: String) throws {
+        try run("DELETE FROM still_on_milton WHERE server_id=?", [.text(serverID)])
     }
 
     // MARK: Library cache (what sync last said about each recording, per account)

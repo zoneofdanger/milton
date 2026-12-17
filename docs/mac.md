@@ -324,15 +324,14 @@ only in its own state.
   file that cannot be removed leaves the recording `discarding` with the reason, tried
   again every pass.
 - Delete everywhere reads the recording's server id now, notes the deletion for it
-  (`StillOnMilton`, "no answer from Milton yet") and marks it `discarding` in one fully
+  (a `still_on_milton` row, "no answer from Milton yet") and marks it `discarding` in one fully
   synced transaction, then discards this Mac's copy and sends the DELETE
   (`LocalStore.deleteEverywhere`). If the id the person chose under differs by then, it is
   noted in the same transaction and deleted too. If the note cannot be written, nothing is
   deleted.
 - A note is listed as not confirmed on Milton, with why, Delete on Milton again and
   Dismiss, until Milton confirms (or answers 404), a sync brings its tombstone, or the
-  person dismisses it. One that cannot be read back is listed by its key's id, saying to
-  check Milton.
+  person dismisses it.
 - The library's Delete takes this path when this Mac holds the recording; otherwise it
   deletes the server id chosen, with any local recording that still has that id once its
   upload has stopped. A deletion whose transcript sync wrote says "Deleted on Milton; its

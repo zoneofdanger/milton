@@ -137,12 +137,12 @@ struct HeldRecordingRow: View {
 }
 
 /// A recording the person chose to delete everywhere that Milton has not confirmed deleting
-/// (`LocalStore.StillOnMilton`: in flight, cut off by a quit or crash, failed, or stopped by
+/// (`RecoveryJournal.StillOnMilton`: in flight, cut off by a quit or crash, failed, or stopped by
 /// an account change): why, Delete on Milton again (as the account it was chosen for), and
 /// Dismiss, which stops listing it (Milton keeps it if it was not deleted).
 struct StillOnMiltonRow: View {
     @Bindable var model: AppModel
-    let item: LocalStore.StillOnMilton
+    let item: RecoveryJournal.StillOnMilton
     private var key: String { "milton:\(item.serverID)" }
 
     var body: some View {
@@ -168,28 +168,6 @@ struct StillOnMiltonRow: View {
             .font(.caption.weight(.semibold))
             .controlSize(.small)
             .disabled(model.isBusy(key))
-            ActionNote(result: model.notes[key])
-        }
-    }
-}
-
-/// A note of a Delete everywhere Milton has not confirmed that cannot be read
-/// (`LocalStore.UnreadableStillOnMilton`): its account and details are lost, so it names the
-/// recording by id for the person to check on Milton, with Dismiss.
-struct UnreadableStillOnMiltonRow: View {
-    @Bindable var model: AppModel
-    let item: LocalStore.UnreadableStillOnMilton
-    private var key: String { "milton:\(item.serverID)" }
-
-    var body: some View {
-        VStack(alignment: .leading, spacing: 4) {
-            Text("A Delete everywhere may not be confirmed on Milton, but this Mac's note of it cannot be read (recording "
-                + "\(item.serverID)). Check your recordings on Milton, then Dismiss.")
-                .font(.caption).foregroundStyle(Theme.stampRed).lineLimit(4)
-            Button("Dismiss") { model.perform(key, title: "Recording") { await model.dismissStillOnMilton(item.serverID) } }
-                .font(.caption.weight(.semibold))
-                .controlSize(.small)
-                .disabled(model.isBusy(key))
             ActionNote(result: model.notes[key])
         }
     }

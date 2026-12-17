@@ -91,12 +91,8 @@ public actor LocalStore {
         /// Transcripts that failed for good in the active account and folder.
         public var parkedTranscripts = 0
         /// That account's recordings the person chose to delete everywhere that Milton has
-        /// not confirmed deleting (`StillOnMilton`), oldest first.
-        public var stillOnMilton: [StillOnMilton] = []
-        /// Notes of such a deletion that cannot be read, whatever their account: listed by
-        /// key until dismissed, never dropped (each is the only record that a deletion on
-        /// Milton is unconfirmed).
-        public var unreadableStillOnMilton: [UnreadableStillOnMilton] = []
+        /// not confirmed deleting (`RecoveryJournal.StillOnMilton`), oldest first.
+        public var stillOnMilton: [RecoveryJournal.StillOnMilton] = []
 
         /// What the menu's upload status says once no upload pass is running. It counts every
         /// recording on this Mac that is not yet safely on Milton, due or not, so nothing
@@ -134,14 +130,12 @@ public actor LocalStore {
             try journal.parkedSyncItems(minAttempts: TranscriptSyncEngine.maxItemAttempts,
                                         in: .init(account: $0, root: journal.syncRoot() ?? "")).count
         } ?? 0
-        let notes = try stillOnMilton()
-        s.unreadableStillOnMilton = notes.unreadable
         if let shown {
-            for item in notes.readable where item.account == shown {
+            for item in try journal.stillOnMilton(account: shown) {
                 // A tombstone sync brought: deleted on Milton after all (say on the web). Its
                 // note goes; if that write fails, it is simply not listed and goes next time.
                 if try journal.libraryRow(item.serverID, account: shown)?.deleted == true {
-                    try? journal.deleteMeta(Self.stillOnMiltonKey + item.serverID)
+                    try? journal.clearStillOnMilton(item.serverID)
                 } else { s.stillOnMilton.append(item) }
             }
         }
@@ -257,58 +251,10 @@ public actor LocalStore {
     /// Why an action made for one account did nothing: the account signed in changed first.
     public static let accountChangedReason = "the Milton account signed in changed, so nothing was sent for it"
 
-    /// A recording the person chose to delete everywhere that Milton has not confirmed
-    /// deleting: the request is in flight or the app ended before its answer, it failed, or
-    /// an account change stopped it. Kept in the journal (its `meta` notes, so the journal's
-    /// schema is unchanged), not in the row or detail the person pressed Delete in, which the
-    /// deletion itself can remove (this Mac's copy is discarded before Milton is asked).
-    /// Written before anything is deleted, and listed for `account` until a Delete
-    /// everywhere of it succeeds, a sync shows it deleted on Milton, or the person dismisses
-    /// it.
-    public struct StillOnMilton: Sendable, Equatable, Codable, Identifiable {
-        public var serverID: String
-        /// The account the deletion was made for, and is retried as.
-        public var account: String
-        public var title: String?
-        public var recordedAt: String?
-        /// Why Milton has not deleted it, in words (`deletionUnconfirmed` until it answers).
-        public var reason: String
-        /// When it was last tried (seconds since 1970): orders the list.
-        public var triedAt: Double
-        /// The local recording it was chosen on, when this Mac held one: a held row finds its
-        /// entry by it, whatever server id the recording had when the row was drawn.
-        public var localID: String?
-        public var id: String { serverID }
-    }
-
-    /// A `StillOnMilton` note that cannot be decoded (damaged, or written in another shape):
-    /// its account and details are unknown, so it is listed by the recording id its key
-    /// names, for the person to check on Milton and Dismiss.
-    public struct UnreadableStillOnMilton: Sendable, Equatable, Identifiable {
-        /// The recording on Milton its key names.
-        public var serverID: String
-        public var id: String { serverID }
-    }
-
-    static let stillOnMiltonKey = "still_on_milton:"
-
-    /// Every note, oldest first; one that cannot be decoded is returned as unreadable, never
-    /// dropped.
-    private func stillOnMilton() throws -> (readable: [StillOnMilton], unreadable: [UnreadableStillOnMilton]) {
-        var readable: [StillOnMilton] = []
-        var unreadable: [UnreadableStillOnMilton] = []
-        for (key, value) in try journal.meta(withPrefix: Self.stillOnMiltonKey) {
-            if let entry = try? JSONDecoder().decode(StillOnMilton.self, from: Data(value.utf8)) { readable.append(entry) } else {
-                unreadable.append(UnreadableStillOnMilton(serverID: String(key.dropFirst(Self.stillOnMiltonKey.count))))
-            }
-        }
-        return (readable.sorted { $0.triedAt < $1.triedAt }, unreadable.sorted { $0.serverID < $1.serverID })
-    }
-
-    /// The person's Dismiss on a "still on Milton" entry, readable or not: it is no longer
-    /// listed (Milton keeps the recording).
+    /// The person's Dismiss on a "still on Milton" entry: it is no longer listed (Milton
+    /// keeps the recording).
     public func dismissStillOnMilton(_ serverID: String) throws {
-        try journal.deleteMeta(Self.stillOnMiltonKey + serverID)
+        try journal.clearStillOnMilton(serverID)
     }
 
     /// Deletes a recording everywhere, for `account`: the account shown when the person
@@ -321,7 +267,7 @@ public actor LocalStore {
     /// failure, never a success.
     ///
     /// The intent is kept in the journal before anything is touched: once the checks pass, a
-    /// `StillOnMilton` entry ("not confirmed yet", `deletionUnconfirmed`) is committed with a
+    /// `StillOnMilton` row ("not confirmed yet", `deletionUnconfirmed`) is committed with a
     /// full sync before this Mac's copy is discarded and before the DELETE is sent, so a
     /// quit, crash or power cut while it is in flight leaves it listed at the next launch
     /// with Delete on Milton again, never a local copy gone and nothing said. A failure then
@@ -345,9 +291,9 @@ public actor LocalStore {
         guard deleting.insert(serverID).inserted else { return .notDeleted("its deletion is already under way") }
         defer { deleting.remove(serverID) }
         let known = (try? journal.libraryRow(serverID, account: account)) ?? nil
-        let entry = StillOnMilton(serverID: serverID, account: account, title: known?.title, recordedAt: known?.recordedAt,
-                                  reason: Self.deletionUnconfirmed, triedAt: Date().timeIntervalSince1970)
-        do { try Self.note(entry, journal) } catch { return Self.notNoted(error) }
+        let entry = RecoveryJournal.StillOnMilton(serverID: serverID, account: account, title: known?.title, recordedAt: known?.recordedAt,
+                                                  reason: Self.deletionUnconfirmed, triedAt: Date().timeIntervalSince1970)
+        do { try journal.noteStillOnMilton(entry) } catch { return Self.notNoted(error) }
         guard await auth.verifiedAccountID() == account else { return finish(entry, .notDeleted(Self.accountChangedReason)) }
         return finish(entry, await deleteOnMilton(serverID, account: account, removed: false, leftHere: nil))
     }
@@ -405,12 +351,12 @@ public actor LocalStore {
             start = try await uploads.discardForDeletion(localID) { rec in
                 if let expecting, rec.serverID != expecting { throw GivenAnotherID() }
                 guard rec.accountKey == account else { throw OtherAccount() }
-                try Self.note(Self.heldEntry(rec, account: account, journal), journal)
+                try journal.noteStillOnMilton(Self.heldEntry(rec, account: account, journal))
                 if let other, other != rec.serverID {
                     let known = (try? journal.libraryRow(other, account: account)) ?? nil
-                    try Self.note(StillOnMilton(serverID: other, account: account, title: known?.title ?? rec.title,
-                                                recordedAt: known?.recordedAt ?? rec.recordedAt, reason: Self.deletionUnconfirmed,
-                                                triedAt: Date().timeIntervalSince1970), journal)
+                    try journal.noteStillOnMilton(.init(serverID: other, account: account, title: known?.title ?? rec.title,
+                                                        recordedAt: known?.recordedAt ?? rec.recordedAt, reason: Self.deletionUnconfirmed,
+                                                        triedAt: Date().timeIntervalSince1970))
                 }
             }
         } catch is GivenAnotherID {
@@ -447,29 +393,25 @@ public actor LocalStore {
     }
 
     /// A held recording's entry, not confirmed yet, under the server id it has now.
-    static func heldEntry(_ rec: RecoveryJournal.Recording, account: String, _ journal: RecoveryJournal) -> StillOnMilton {
+    static func heldEntry(_ rec: RecoveryJournal.Recording, account: String, _ journal: RecoveryJournal) -> RecoveryJournal.StillOnMilton {
         let known = (try? journal.libraryRow(rec.serverID, account: account)) ?? nil
-        return StillOnMilton(serverID: rec.serverID, account: account, title: known?.title ?? rec.title,
-                             recordedAt: known?.recordedAt ?? rec.recordedAt, reason: deletionUnconfirmed,
-                             triedAt: Date().timeIntervalSince1970, localID: rec.id)
-    }
-
-    static func note(_ entry: StillOnMilton, _ journal: RecoveryJournal) throws {
-        try journal.setMeta(stillOnMiltonKey + entry.serverID, String(decoding: try JSONEncoder().encode(entry), as: UTF8.self))
+        return .init(serverID: rec.serverID, account: account, title: known?.title ?? rec.title,
+                     recordedAt: known?.recordedAt ?? rec.recordedAt, reason: deletionUnconfirmed,
+                     triedAt: Date().timeIntervalSince1970, localID: rec.id)
     }
 
     /// The entry once Milton has answered: cleared when it deleted the recording (a failed
     /// write leaves it listed as not confirmed until sync brings the tombstone, Delete on
     /// Milton again answers 404, or the person dismisses it), and otherwise given why (a
     /// failed write leaves "not confirmed yet", which is still true).
-    private func finish(_ entry: StillOnMilton, _ outcome: DeleteOutcome) -> DeleteOutcome {
+    private func finish(_ entry: RecoveryJournal.StillOnMilton, _ outcome: DeleteOutcome) -> DeleteOutcome {
         switch outcome {
-        case .deleted, .deletedLeavingLocal: try? journal.deleteMeta(Self.stillOnMiltonKey + entry.serverID)
+        case .deleted, .deletedLeavingLocal: try? journal.clearStillOnMilton(entry.serverID)
         case .notDeleted(let why, _):
             var e = entry
             e.reason = why
             e.triedAt = Date().timeIntervalSince1970
-            try? Self.note(e, journal)
+            try? journal.noteStillOnMilton(e)
         }
         return outcome
     }

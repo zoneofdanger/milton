@@ -79,10 +79,13 @@ export function sttRawPrefix(userId: string, recordingId: string) {
   checked(userId, recordingId);
   return `stt-raw/${userId}/${recordingId}/`;
 }
+/** The bucket's top-level prefixes, each {prefix}/{account}/{recording}/:
+ * every object the voice services write is under one. */
+export const VOICE_PREFIXES = ["staging", "audio", "stt-raw"] as const;
 /** Every prefix holding one account's objects. */
 export function accountPrefixes(userId: string) {
   checked(userId);
-  return [`staging/${userId}/`, `audio/${userId}/`, `stt-raw/${userId}/`];
+  return VOICE_PREFIXES.map((prefix) => `${prefix}/${userId}/`);
 }
 /** Every prefix holding one recording's objects. */
 export function recordingPrefixes(userId: string, recordingId: string) {

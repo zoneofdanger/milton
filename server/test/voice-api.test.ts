@@ -1840,9 +1840,14 @@ test("a removal stands when storage can't be cleared, and the reaper finishes it
     // Audio no recording owns.
     const orphan = `audio/${userId}/${crypto.randomUUID()}/mic.flac`;
     const fresh = `audio/${userId}/${crypto.randomUUID()}/mic.flac`;
+    // The same shape under a prefix the voice services never write: not
+    // theirs to judge, however old.
+    const foreign = `exports/${userId}/${crypto.randomUUID()}/mic.flac`;
     f.gcs.put(orphan, mic);
     f.gcs.put(fresh, mic);
+    f.gcs.put(foreign, mic);
     f.gcs.age(orphan, 11 * 60 * 1000);
+    f.gcs.age(foreign, 11 * 60 * 1000);
     const reap = () =>
       f.worker(
         new Request("http://worker.example/internal/voice/reap", {
@@ -1911,6 +1916,7 @@ test("a removal stands when storage can't be cleared, and the reaper finishes it
     ).toMatchObject({ status: 409, body: { error: "audio_gone" } });
     expect(f.gcs.objects.has(orphan)).toBe(false);
     expect(f.gcs.objects.has(fresh)).toBe(true);
+    expect(f.gcs.objects.has(foreign)).toBe(true);
   } finally {
     quiet.mockRestore();
     await f.local.dispose();

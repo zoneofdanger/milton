@@ -26,6 +26,7 @@ import { logUnexpected } from "../error-log";
 import { GoogleError, networkFailure } from "./google";
 import {
   accountPrefixes,
+  VOICE_PREFIXES,
   clearRecordingStorage,
   DELETE_CONCURRENCY,
   recordingPrefixes,
@@ -153,6 +154,8 @@ export const REAP_ITEMS_BUDGET_MS = 150_000;
  * The cost is an undercount: the usage is the quota's soft cap and a
  * record of provider spend, and billing does not read it (docs/voice.md). */
 export const USAGE_WRITE_TRIES = 3;
+/** The only objects the orphan sweep may delete: the voice services' own. */
+const ORPHAN_PREFIXES = new Set<string>(VOICE_PREFIXES);
 /** An object younger than this may belong to a recording whose create or
  * finalize is still committing; the orphan sweep leaves it. */
 export const ORPHAN_GRACE_MS = 10 * 60 * 1000;
@@ -794,9 +797,13 @@ export function createVoiceWorker(
           .filter((item) => item.name !== from)
           .map((item) => {
             const updated = item.updated ? Date.parse(item.updated) : NaN;
-            const [, userId, recordingId] = item.name.split("/");
+            const [prefix, userId, recordingId] = item.name.split("/");
+            // Only the voice services' own prefixes: anything else in the
+            // bucket is not theirs to judge.
             const candidate =
               updated < cutoff &&
+              !!prefix &&
+              ORPHAN_PREFIXES.has(prefix) &&
               !!userId &&
               !!recordingId &&
               ACCOUNT_ID.test(userId) &&

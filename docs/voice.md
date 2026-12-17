@@ -431,7 +431,8 @@ once its windows end (detached, not left for the collector).
     where the last pass stopped (up to 10 pages of 1,000 objects, 200 deletes or 60 s
     per pass) and deletes objects older than 10 minutes (a create or finalize may still
     be committing) whose recording is not live on an active account, 16 at a time
-    (`DELETE_CONCURRENCY`). The 60 s bounds every list and delete call and is checked
+    (`DELETE_CONCURRENCY`); an object under any other top-level prefix (`VOICE_PREFIXES`
+    names the three) is never a candidate, whatever its name. The 60 s bounds every list and delete call and is checked
     before each delete starts; a page that comes back empty does not count toward the
     10, so only the 60 s bounds a run of them.
     The last object name it examined is kept in `voice_reaper.orphan_cursor`, saved even

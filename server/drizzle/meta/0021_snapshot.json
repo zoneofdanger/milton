@@ -1262,6 +1262,12 @@
           "notNull": true,
           "default": false
         },
+        "writes_settle_at": {
+          "name": "writes_settle_at",
+          "type": "timestamp with time zone",
+          "primaryKey": false,
+          "notNull": false
+        },
         "updated_at": {
           "name": "updated_at",
           "type": "timestamp with time zone",
@@ -1625,6 +1631,13 @@
           "primaryKey": false,
           "notNull": false
         },
+        "status_changed_at": {
+          "name": "status_changed_at",
+          "type": "timestamp with time zone",
+          "primaryKey": false,
+          "notNull": true,
+          "default": "now()"
+        },
         "storage_cleared_at": {
           "name": "storage_cleared_at",
           "type": "timestamp with time zone",
@@ -1736,7 +1749,7 @@
           "name": "voice_recordings_paused",
           "columns": [
             {
-              "expression": "finalized_at",
+              "expression": "status_changed_at",
               "isExpression": false,
               "asc": true,
               "nulls": "last"
@@ -1774,7 +1787,7 @@
           "name": "voice_recordings_delete_after_stt",
           "columns": [
             {
-              "expression": "updated_at",
+              "expression": "status_changed_at",
               "isExpression": false,
               "asc": true,
               "nulls": "last"
@@ -1782,6 +1795,22 @@
           ],
           "isUnique": false,
           "where": "\"voice_recordings\".\"deleted_at\" IS NULL AND \"voice_recordings\".\"audio_tracks\" IS NOT NULL AND \"voice_recordings\".\"storage_cleared_at\" IS NULL AND \"voice_recordings\".\"audio_retention\" = 'delete_after_stt'",
+          "concurrently": false,
+          "method": "btree",
+          "with": {}
+        },
+        "voice_recordings_audio_claimed": {
+          "name": "voice_recordings_audio_claimed",
+          "columns": [
+            {
+              "expression": "updated_at",
+              "isExpression": false,
+              "asc": true,
+              "nulls": "last"
+            }
+          ],
+          "isUnique": false,
+          "where": "\"voice_recordings\".\"deleted_at\" IS NULL AND \"voice_recordings\".\"audio_tracks\" IS NULL AND \"voice_recordings\".\"storage_cleared_at\" IS NULL AND \"voice_recordings\".\"status\" <> 'uploading'",
           "concurrently": false,
           "method": "btree",
           "with": {}
@@ -2124,12 +2153,6 @@
           "primaryKey": false,
           "notNull": false
         },
-        "is_current": {
-          "name": "is_current",
-          "type": "boolean",
-          "primaryKey": false,
-          "notNull": true
-        },
         "markdown": {
           "name": "markdown",
           "type": "text",
@@ -2150,30 +2173,7 @@
           "default": "now()"
         }
       },
-      "indexes": {
-        "voice_summaries_current": {
-          "name": "voice_summaries_current",
-          "columns": [
-            {
-              "expression": "user_id",
-              "isExpression": false,
-              "asc": true,
-              "nulls": "last"
-            },
-            {
-              "expression": "recording_id",
-              "isExpression": false,
-              "asc": true,
-              "nulls": "last"
-            }
-          ],
-          "isUnique": true,
-          "where": "\"voice_summaries\".\"is_current\"",
-          "concurrently": false,
-          "method": "btree",
-          "with": {}
-        }
-      },
+      "indexes": {},
       "foreignKeys": {
         "voice_summaries_recording_fk": {
           "name": "voice_summaries_recording_fk",
@@ -2193,13 +2193,12 @@
       },
       "compositePrimaryKeys": {},
       "uniqueConstraints": {
-        "voice_summaries_version": {
-          "name": "voice_summaries_version",
+        "voice_summaries_recording": {
+          "name": "voice_summaries_recording",
           "nullsNotDistinct": false,
           "columns": [
             "user_id",
-            "recording_id",
-            "version"
+            "recording_id"
           ]
         }
       },

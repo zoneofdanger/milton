@@ -3,23 +3,29 @@
 -- voice_accounts.byok_stt_provider and byok_stt_model, voice_recordings.used_byok,
 -- voice_usage_periods.byok_seconds and the byok_key_error status), named people
 -- (voice_people and voice_speakers.person_id), per-track jobs (voice_stt_jobs), the
--- never-read voice_recordings.time_anchors, language_mode and requested_template_id
--- and voice_summaries.template_id, voice_recordings.summarize_attempts (replaced in 0020
--- by attempts, and with it its term in the voice_recordings_counters check), the
+-- never-read voice_recordings.time_anchors, language_mode and requested_template_id and
+-- voice_summaries.template_id, voice_recordings.summarize_attempts (replaced in 0020 by
+-- attempts, and with it its term in the voice_recordings_counters check), the
 -- never-read voice_chunks.speaker_ids, the GIN index voice_chunks_speaker_names, which
--- the speaker filter (lower() of each name) cannot use, and the index
+-- the speaker filter (lower() of each name) cannot use, the index
 -- voice_recordings_active_stage, which no query uses since 0020 (voice_recordings_due
--- serves the reaper).
+-- serves the reaper), and the summary versioning nothing needs:
+-- voice_summaries.is_current (code reads the newest version and inserts without it
+-- since 0020 gave it a default), its partial unique index voice_summaries_current and
+-- the unique constraint voice_summaries_version on (user_id, recording_id, version). A
+-- recording keeps one summary, so voice_summaries_recording, unique on (user_id,
+-- recording_id), replaces both; version stays, as the voice API serves it as
+-- summary.version.
 -- Release order, fixed: Drizzle 0020 and owner file 020; then the voice API and worker
 -- from the release that stopped using these; then this, in a migrate run of its own:
 -- 0020 and 0021 are never applied by one run, since this file merges only after that
 -- release's code (its code-stopped-by line names that merged PR). The voice release
 -- before that reads or writes them (the own-provider settings in every account lock,
--- voice_stt_jobs in every stage, time_anchors at create, summarize_attempts and
--- speaker_ids), so applying this first breaks the code that serves. Once this is
--- applied that release is no longer a rollback target: the voice API and worker never
--- roll back below the release that stopped using these (docs/deploy/migrations.md, "The
--- voice cleanup"). App, MCP and auth read none of it.
+-- voice_stt_jobs in every stage, time_anchors at create, summarize_attempts,
+-- speaker_ids and is_current), so applying this first breaks the code that serves. Once
+-- this is applied that release is no longer a rollback target: the voice API and worker
+-- never roll back below the release that stopped using these
+-- (docs/deploy/migrations.md, "The voice cleanup"). App, MCP and auth read none of it.
 -- Data destroyed, none of it read by any code: every row of voice_byok_keys (none can
 -- exist: no Cloud KMS key was ever configured, so storing one answered 503), of
 -- voice_people (none can exist: nothing inserts one) and of voice_stt_jobs (one per
@@ -31,8 +37,12 @@
 -- mic-clock anchors, stored at create and never read); language_mode,
 -- requested_template_id and template_id (never written: NULL); summarize_attempts (a
 -- count of summary tries); voice_chunks.speaker_ids (the speaker ids of a chunk, which
--- speaker_names and voice_segments also hold). No transcript, summary, speaker name,
--- audio location or usage count is touched.
+-- speaker_names and voice_segments also hold); voice_summaries.is_current (true on
+-- every row the code reads); and every summary of a recording older than its newest
+-- version (the release before the voice hardening release kept a replaced summary with
+-- is_current false; since that release publishing deletes them, and no code reads one:
+-- the newest version is the one every release served). No transcript, served summary,
+-- speaker name, audio location or usage count is touched.
 -- Preflight, read only, must return 0 (the status check is re-added without
 -- byok_key_error, and a row holding it would fail this migration whole):
 --   SELECT count(*) FROM voice_recordings WHERE status = 'byok_key_error';
@@ -54,8 +64,9 @@
 -- limits are set inside the transaction (Neon drops the limits a client passes at
 -- connect). A lock not free in time, or a deadlock with work that broke the order,
 -- fails this migration and its journal row together, changing nothing; it is run again.
--- The re-added checks scan voice_recordings and voice_usage_periods once. Rollback is
--- the pre-migration snapshot; there is no down script. Nothing touches neon_auth.
+-- The re-added checks scan voice_recordings and voice_usage_periods once, and the new
+-- unique constraint voice_summaries once. Rollback is the pre-migration snapshot; there
+-- is no down script. Nothing touches neon_auth.
 SET LOCAL lock_timeout = '5s';
 --> statement-breakpoint
 SET LOCAL statement_timeout = '30s';
@@ -103,6 +114,16 @@ ALTER TABLE "voice_recordings" ADD CONSTRAINT "voice_recordings_status" CHECK ("
 ALTER TABLE "voice_recordings" ADD CONSTRAINT "voice_recordings_counters" CHECK ("voice_recordings"."sync_seq" >= 1 AND "voice_recordings"."stage_version" >= 0 AND ("voice_recordings"."duration_ms" IS NULL OR "voice_recordings"."duration_ms" >= 0));
 --> statement-breakpoint
 ALTER TABLE "voice_summaries" DROP COLUMN "template_id";
+--> statement-breakpoint
+ALTER TABLE "voice_summaries" DROP CONSTRAINT "voice_summaries_version";
+--> statement-breakpoint
+DROP INDEX "voice_summaries_current";
+--> statement-breakpoint
+ALTER TABLE "voice_summaries" DROP COLUMN "is_current";
+--> statement-breakpoint
+DELETE FROM "voice_summaries" AS "older" USING "voice_summaries" AS "newer" WHERE "newer"."user_id" = "older"."user_id" AND "newer"."recording_id" = "older"."recording_id" AND "newer"."version" > "older"."version";
+--> statement-breakpoint
+ALTER TABLE "voice_summaries" ADD CONSTRAINT "voice_summaries_recording" UNIQUE("user_id","recording_id");
 --> statement-breakpoint
 ALTER TABLE "voice_usage_periods" DROP CONSTRAINT "voice_usage_periods_seconds";
 --> statement-breakpoint

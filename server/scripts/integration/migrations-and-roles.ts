@@ -964,13 +964,13 @@ export const migrationsAndRolesStages: readonly IntegrationStage<ServerIntegrati
           (
             await owner.query(
               `SELECT relname FROM pg_class WHERE relnamespace='public'::regnamespace
-               AND relname IN ('voice_byok_keys','voice_people','voice_stt_jobs','voice_chunks_speaker_names')
+               AND relname IN ('voice_byok_keys','voice_people','voice_stt_jobs','voice_chunks_speaker_names','voice_summaries_current','voice_summaries_version')
                UNION ALL SELECT table_name||'.'||column_name FROM information_schema.columns
-               WHERE table_schema='public' AND table_name||'.'||column_name IN ('voice_accounts.byok_stt_provider','voice_accounts.byok_stt_model','voice_recordings.requested_template_id','voice_recordings.language_mode','voice_recordings.used_byok','voice_recordings.time_anchors','voice_speakers.person_id','voice_summaries.template_id','voice_usage_periods.byok_seconds')`,
+               WHERE table_schema='public' AND table_name||'.'||column_name IN ('voice_accounts.byok_stt_provider','voice_accounts.byok_stt_model','voice_recordings.requested_template_id','voice_recordings.language_mode','voice_recordings.used_byok','voice_recordings.time_anchors','voice_speakers.person_id','voice_summaries.template_id','voice_summaries.is_current','voice_usage_periods.byok_seconds')`,
             )
           ).rows,
           [],
-          "0021 dropped three tables, nine columns and one index",
+          "0021 dropped three tables, ten columns and three indexes",
         );
         // Memos (017-memo-roles.sql after 0018): exactly the privileges 017
         // grants on the four surviving memo tables, and no runtime can change

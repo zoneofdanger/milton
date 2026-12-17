@@ -817,11 +817,9 @@ export const voiceChunks = pgTable(
     ),
   ],
 );
-// A recording's summary: publishing a new version deletes the older one, so
-// there is at most one row. version rises with each, as the voice API's
-// summary.version does. Code reads the newest version and never names
-// is_current, template_id or the two unique indexes on version and
-// is_current: is_current takes its default (0020) until 0021 drops them.
+// A recording's summary: publishing a new version replaces the older one in
+// one transaction, so there is at most one row (voice_summaries_recording,
+// 0021). version rises with each, as the voice API's summary.version does.
 export const voiceSummaries = pgTable(
   "voice_summaries",
   {
@@ -830,16 +828,12 @@ export const voiceSummaries = pgTable(
     recordingId: uuid("recording_id").notNull(),
     version: integer("version").notNull(),
     model: text("model"),
-    isCurrent: boolean("is_current").notNull().default(true),
     markdown: text("markdown").notNull(),
     structuredJson: jsonb("structured_json"),
     createdAt: createdAt(),
   },
   (t) => [
-    unique("voice_summaries_version").on(t.userId, t.recordingId, t.version),
-    uniqueIndex("voice_summaries_current")
-      .on(t.userId, t.recordingId)
-      .where(sql`${t.isCurrent}`),
+    unique("voice_summaries_recording").on(t.userId, t.recordingId),
     foreignKey({
       name: "voice_summaries_recording_fk",
       columns: [t.userId, t.recordingId],

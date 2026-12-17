@@ -360,7 +360,9 @@ UPDATE(last_used_at)` on `connection_keys`, which owner file `020` revokes; on t
 - `0021_voice_drop_unused` drops the voice objects no code used (listed in
   [voice](voice.md#tables)) after the code that stopped using them serves, in the order
   in [migrations](deploy/migrations.md#the-voice-cleanup); it re-adds the recording
-  status and usage-seconds checks without the dropped value and column.
+  status and usage-seconds checks without the dropped value and column, and makes
+  `voice_summaries` unique on `(user_id, recording_id)` after deleting any older
+  summary of a recording.
 - The unread `deleted_identities` table (`0005`), the legacy mapping table
   `milton_app.legacy_mapping` (owner file `008`), the generated `payload_bytes` columns (`0006`), the daily allowance's
   `usage_daily` table and `daily_calls` key (`0008`) and the app session's stored native

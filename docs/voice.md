@@ -65,10 +65,11 @@ client. Both services serve in production; which revisions serve is in
     `voice_chunks_tsv` on `tsv` alone, which read every account's, is dropped. The
     speaker filter compares each name in lower case on the account's chunks the query
     already matched, so it has no index of its own.
-  - `voice_summaries`: a recording's summary, one row per recording (`voice_summaries_recording`,
-    unique on `(user_id, recording_id)`, since `0021`); publishing a new version replaces
-    it in the same transaction. `version` rises with each publish and is served as the
-    API's `summary.version`, the only part of the versioning the contract needs.
+  - `voice_summaries`: a recording's summary, one row per recording
+    (`voice_summaries_recording`, unique on `(user_id, recording_id)` since `0021`);
+    publishing a new version replaces it in the same transaction. `version` rises with
+    each publish and is served as the API's `summary.version`, the only part of the
+    versioning the contract needs.
   - `0020` adds to `voice_recordings` a stage's one retry schedule, `attempts` (failed
     tries without progress) and `next_attempt_at` (when its next try is due, served by
     `voice_recordings_due`), and the person's own counts, `person_retries` and

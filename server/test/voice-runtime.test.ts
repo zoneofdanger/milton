@@ -222,6 +222,16 @@ test("the drift check names each setting production does not hold, and never a v
     "scheduler milton-voice-reap: OIDC audience is not milton-voice-worker's URL",
   ]);
   expect(lines.join("\n")).not.toContain("secret");
+  // The invoker check disabled on the worker opens it to anyone, though its
+  // policy binds no allUsers; on the public API it changes nothing.
+  const unchecked = live();
+  for (const name of ["milton-voice", "milton-voice-worker"])
+    (unchecked.services[name]!.service as any).metadata.annotations[
+      "run.googleapis.com/invoker-iam-disabled"
+    ] = "true";
+  expect(drift(settings, unchecked)).toEqual([
+    `milton-voice-worker: invokers is ${JSON.stringify(["allUsers", ...[...worker.invokers].sort()])}, the file says ${JSON.stringify(worker.invokers)}`,
+  ]);
   expect(lines.join("\n")).not.toContain("run.app");
   expect(drift(settings, { ...live(), services: {} })).toEqual([
     "milton-voice: not described",

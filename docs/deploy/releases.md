@@ -197,7 +197,7 @@ Peter's go, in this order:
     the same six scopes, and MCP grants are unchanged.
 11. **The alerts**: `bun server/scripts/monitoring.ts`, then `--apply`
     ([alerts](alerts.md)): the waiting and overdue metrics and the worker policy's
-    conditions. Then `bun server/scripts/voice-runtime.ts` again: a deploy's flags can
+    conditions and documentation (the plan shows both). Then `bun server/scripts/voice-runtime.ts` again: a deploy's flags can
     change the settings it checks.
 12. **The Gemini IAM condition** ([below](#narrowing-what-gemini-can-read)), if not
     already applied.

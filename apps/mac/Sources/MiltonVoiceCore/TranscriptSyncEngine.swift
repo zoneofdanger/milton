@@ -282,9 +282,9 @@ public actor TranscriptSyncEngine {
                         unseen.remove(item.id)
                         guard try stillValid() else { return report }
                         do {
-                            let manifest = try apply(item, into: &report, scope: scope)
+                            let applied = try apply(item, into: &report, scope: scope)
                             if !(try bookkeep(scope) {
-                                try record(item, manifest, scope)
+                                try record(item, applied, scope)
                                 try journal.clearSyncFailure(item.id, in: scope)
                             }) { return report }
                         } catch VoiceError.accountChanged {
@@ -313,9 +313,9 @@ public actor TranscriptSyncEngine {
             for item in page.items {
                 guard try stillValid() else { return report }
                 do {
-                    let manifest = try apply(item, into: &report, scope: scope)
+                    let applied = try apply(item, into: &report, scope: scope)
                     if !(try bookkeep(scope) {
-                        try record(item, manifest, scope)
+                        try record(item, applied, scope)
                         try journal.clearSyncFailure(item.id, in: scope)
                     }) { return report }
                 } catch VoiceError.accountChanged {
@@ -369,42 +369,58 @@ public actor TranscriptSyncEngine {
         try journal.withoutCommitBarrier { try journal.ifSyncScope(scope, body) }
     }
 
+    /// What applying an item left for its bookkeeping (`record`): the manifest its file left,
+    /// and the library row's sequence `apply` already read (only this engine writes either
+    /// table, one run at a time, so the read still holds when `record` writes).
+    private struct Applied {
+        var manifest: RecoveryJournal.ManifestRow?
+        var librarySeq: Int64?
+    }
+
     private func apply(_ item: SyncItem, into report: inout Report,
-                       scope: RecoveryJournal.SyncScope) throws -> RecoveryJournal.ManifestRow? {
+                       scope: RecoveryJournal.SyncScope) throws -> Applied? {
         // The id names a file path and a journal row: only a lowercase UUID is accepted.
         guard VoiceAPIClient.isRecordingID(item.id) else { report.skipped.append(item.id); return nil }
+        let existing = try journal.manifest(item.id, in: scope)
+        let lib = try journal.libraryRow(item.id, account: scope.account)
+        var applied = Applied(librarySeq: lib?.syncSeq)
         // Never go back: an item no newer than what was applied for this recording is stale,
         // and so is one older than a deletion of it the library holds (a tombstone leaves no
         // manifest when sync never wrote its file, and a deleted recording never comes back).
-        if let m = try journal.manifest(item.id, in: scope), item.syncSeq <= m.syncSeq { report.unchanged += 1; return nil }
-        if let lib = try journal.libraryRow(item.id, account: scope.account), lib.deleted, item.syncSeq < lib.syncSeq {
+        if let m = existing, item.syncSeq <= m.syncSeq { report.unchanged += 1; return applied }
+        if let lib, lib.deleted, item.syncSeq < lib.syncSeq {
             report.unchanged += 1
-            return nil
+            return applied
         }
         guard !isInvalidated, !Task.isCancelled else { throw VoiceError.accountChanged }
-        if item.deleted { return try tombstone(item, into: &report, scope: scope) }
-        guard let markdown = item.markdown else { return nil }
-        return try write(markdown, item, into: &report, scope: scope)
+        if item.deleted {
+            applied.manifest = try tombstone(item, existing, into: &report, scope: scope)
+        } else if let markdown = item.markdown {
+            applied.manifest = try write(markdown, item, existing, into: &report, scope: scope)
+        }
+        return applied
     }
 
     /// An item's library row (when newer than the one held) and the manifest its file
-    /// left (`manifest`), written inside the item's one bookkeeping transaction.
-    private func record(_ item: SyncItem, _ manifest: RecoveryJournal.ManifestRow?, _ scope: RecoveryJournal.SyncScope) throws {
+    /// left, written inside the item's one bookkeeping transaction. `applied`: what `apply`
+    /// read and left; nil (it failed) reads the library row here.
+    private func record(_ item: SyncItem, _ applied: Applied?, _ scope: RecoveryJournal.SyncScope) throws {
         guard VoiceAPIClient.isRecordingID(item.id) else { return }
-        if item.syncSeq > (try journal.librarySyncSeq(item.id, account: scope.account) ?? 0) {
+        let held = try applied.map { $0.librarySeq } ?? journal.librarySyncSeq(item.id, account: scope.account)
+        if item.syncSeq > (held ?? 0) {
             try journal.upsertLibrary(.init(id: item.id, syncSeq: item.syncSeq, status: item.deleted ? "deleted" : item.status,
                                             title: item.title, recordedAt: item.recordedAt, durationMs: item.durationMs,
                                             deleted: item.deleted), account: scope.account)
         }
-        if let manifest { try journal.upsertManifest(manifest, in: scope) }
+        if let manifest = applied?.manifest { try journal.upsertManifest(manifest, in: scope) }
     }
 
     // MARK: Writes
 
-    /// Writes the item's file; returns the manifest to record for it.
-    private func write(_ markdown: String, _ item: SyncItem, into report: inout Report,
+    /// Writes the item's file; returns the manifest to record for it. `existing`: its manifest
+    /// as `apply` read it.
+    private func write(_ markdown: String, _ item: SyncItem, _ existing: RecoveryJournal.ManifestRow?, into report: inout Report,
                        scope: RecoveryJournal.SyncScope) throws -> RecoveryJournal.ManifestRow {
-        let existing = try journal.manifest(item.id, in: scope)
         let rel = existing?.relativePath ?? Self.relativePath(recordedAt: item.recordedAt.flatMap(ISO8601.date) ?? now(),
                                                              recordingID: item.id, timeZone: timeZone)
         let url = root.appendingPathComponent(rel)
@@ -702,7 +718,8 @@ public actor TranscriptSyncEngine {
     // MARK: Tombstones
 
     /// Applies a deletion; returns the manifest to record, if sync ever wrote its file.
-    private func tombstone(_ item: SyncItem, into report: inout Report,
+    /// `existing`: its manifest as `apply` read it.
+    private func tombstone(_ item: SyncItem, _ existing: RecoveryJournal.ManifestRow?, into report: inout Report,
                            scope: RecoveryJournal.SyncScope) throws -> RecoveryJournal.ManifestRow? {
         // Audio the server never accepted is the only copy: never delete it. Upload it again
         // only if finalize was never asked; otherwise the person may have deleted it
@@ -730,7 +747,7 @@ public actor TranscriptSyncEngine {
                 break
             } catch VoiceError.stateChanged { continue }
         }
-        guard var m = try journal.manifest(item.id, in: scope) else { return nil }
+        guard var m = existing else { return nil }
         m.syncSeq = item.syncSeq
         let url = root.appendingPathComponent(m.relativePath)
         // Absent only when the system says so (`FileProbe`): a file that cannot be looked at

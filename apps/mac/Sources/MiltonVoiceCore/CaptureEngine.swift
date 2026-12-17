@@ -657,7 +657,10 @@ public final class CaptureEngine: @unchecked Sendable {
         guard !writeFailed, let c = track == "mic" ? micConverter : sysConverter else { return }
         do {
             let tail = try c.flush()
-            if !tail.isEmpty { try session.append(track: track, samples: PCM.toInt16(tail)) }
+            guard !tail.isEmpty else { return }
+            try session.append(track: track, samples: PCM.toInt16(tail))
+            // The silence detector's clock counts the same samples the recording does.
+            if track == "mic" { pendingMic.append(tail, cap: Self.fifoCapSamples) } else { pendingSys.append(tail, cap: Self.fifoCapSamples) }
         } catch {
             writeFailed = true
             failCapture("\(track) flush: \(error)")

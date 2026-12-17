@@ -629,6 +629,22 @@ gives none for `gemini-3.5-transcribe`, so no `maxOutputTokens` is set; whether 
 window's transcript fits it is unknown) (a reply cut short is split and retried, [the
 worker](#the-worker)).
 
+## Decided: kept as built
+
+Raised in review and kept on purpose (2026-12-16); raise one again only with a new
+reason.
+
+- The worker and purge secrets stay two, each with its `_PREVIOUS`: a worker secret
+  (Cloud Tasks, the reap job) never opens the purge, and a rotation refuses no call.
+- `voice_reaper` and its `orphan_cursor` stay: each pass resumes the bucket walk where
+  the last stopped, so the whole bucket is walked within a day.
+- The surrogate `id` columns on `voice_segments`, `voice_chunks` and `voice_summaries`
+  stay until there is a reason to rewrite those tables.
+- `voice_summaries.version` stays while the API serves it as `summary.version`.
+- `voice_usage_reservations` stays its own table: a reservation is made at admission,
+  settled at publish or failure and moved to the current period by a Retry, apart from
+  the recording's row.
+
 ## Checks
 
 - `server/test/voice-api.test.ts` runs the API and worker on PGlite through stand-ins for

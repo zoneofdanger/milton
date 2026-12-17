@@ -115,7 +115,8 @@ export async function finishStalled(
         stalledOperations(config.issuer, Math.floor(started / TURN_MS)),
       ),
     );
-  const purge = finishPurge(config.voicePurge, started + RUN_DEADLINE_MS);
+  // The purge's deadline is on the real clock, as purgePhase reads it.
+  const purge = finishPurge(config.voicePurge, Date.now() + RUN_DEADLINE_MS);
   let finished = 0;
   let failed = 0;
   for (const row of rows) {

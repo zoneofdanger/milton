@@ -484,6 +484,28 @@ final class TranscriptSyncTests: TempDirTestCase {
         XCTAssertNil(try j.librarySyncSeq(id, account: "key:a"), "the changed recording is not in the journal yet")
     }
 
+    /// A background pass whose first page applies a recording and whose second page throws
+    /// leaves no report, yet changed the journal: the app reads it again. Only a pass that went
+    /// through and touched nothing skips the read.
+    func testABackgroundPassThatFailedPartWayStillRefreshes() async throws {
+        let j = try RecoveryJournal(directory: tmp.appendingPathComponent("j"))
+        let page1: [String: Any] = ["next_seq": 1, "has_more": true, "items": [
+            ["id": id, "sync_seq": 1, "deleted": false, "status": "ready", "recorded_at": recordedAt, "markdown": "md\n"],
+        ]]
+        // Page two's request finds no answer: the transport throws.
+        let t = ScriptedTransport([(200, [:], json(page1))])
+        let e = try engine(j, api: VoiceAPIClient(baseURL: URL(string: "https://voice.test")!, transport: t, auth: StaticAuth()))
+        let report = try? await e.syncNow(pageSize: 1)
+        XCTAssertNil(report, "page two threw")
+        XCTAssertEqual(try j.librarySyncSeq(id, account: "key:a"), 1, "page one applied")
+        XCTAssertTrue(TranscriptSyncEngine.Report.shouldRefresh(background: true, report: report))
+        let idle = try await engine(j, api: VoiceAPIClient(baseURL: URL(string: "https://voice.test")!,
+                                                          transport: ScriptedTransport([(200, [:], json(["next_seq": 1, "has_more": false, "items": [Any]()]))]),
+                                                          auth: StaticAuth())).syncNow()
+        XCTAssertFalse(TranscriptSyncEngine.Report.shouldRefresh(background: true, report: idle))
+        XCTAssertTrue(TranscriptSyncEngine.Report.shouldRefresh(background: false, report: idle))
+    }
+
     /// Sync Now's replay of a parked item starts just before it, not at 0, and stops once
     /// every parked item has come by, instead of walking every page up to the cursor.
     func testSyncNowReplaysOnlyUntilEveryParkedItemHasComeBy() async throws {

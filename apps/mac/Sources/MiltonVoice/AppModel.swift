@@ -756,8 +756,8 @@ final class AppModel {
     /// where it kept an edit of the person's is listed until they dismiss it (`noteKeptEdits`).
     /// `retryParked`: the person's Sync Now, which tries transcripts that failed for good again.
     /// `background`: the idle pass's sync, which has just read the journal itself
-    /// (`recoverAndUpload`), so a sync that touched nothing (or none that could run) reads
-    /// nothing again; any other reads the journal once after, whatever it came to.
+    /// (`recoverAndUpload`), so a sync that went through and touched nothing reads nothing
+    /// again; any other (one that failed part way included) reads the journal once after.
     /// Nothing that did not run, could not be built or stopped part way is ever said as done.
     @discardableResult
     func syncNow(retryParked: Bool = false, background: Bool = false) async -> SyncRun {
@@ -772,12 +772,12 @@ final class AppModel {
         if let sync {
             do { pass = .success(try await sync.syncNow(retryParked: retryParked)) } catch { pass = .failure(error) }
         } else { pass = nil }
-        // One read after, on success and failure alike (except a background sync that read
-        // nothing new): an account change here reads that account's library itself
-        // (`showAuthState`).
+        // One read after, on success and failure alike (except a background sync that went
+        // through and touched nothing): an account change here reads that account's library
+        // itself (`showAuthState`).
         await refreshAuthState()
         let report = try? pass?.get()
-        if !(background && (report?.touchedNothing ?? true)) { await refreshLocal() }
+        if TranscriptSyncEngine.Report.shouldRefresh(background: background, report: report) { await refreshLocal() }
         // Where it kept the person's edits is listed for the account it synced, whichever is
         // shown by now.
         if let report { noteKeptEdits(report, account: account) }

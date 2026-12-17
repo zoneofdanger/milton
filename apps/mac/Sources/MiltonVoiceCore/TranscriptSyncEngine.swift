@@ -65,6 +65,14 @@ public actor TranscriptSyncEngine {
         /// was kept. What the app shows needs no new read after it.
         public var touchedNothing: Bool { items == 0 && displacedEdits.isEmpty }
 
+        /// Whether the app reads the journal again after a sync (`AppModel.syncNow`): always,
+        /// except after the idle pass's (`background`, which read it just before) when a pass
+        /// that went through says it touched nothing. A pass that failed (`report` nil) may
+        /// have applied pages before it threw, so it reads.
+        public static func shouldRefresh(background: Bool, report: Report?) -> Bool {
+            !(background && report?.touchedNothing == true)
+        }
+
         /// Two passes of one run as one report.
         mutating func add(_ o: Report) {
             written += o.written

@@ -3,7 +3,8 @@
  * retried (docs/deletion.md, "Finishing what stalled"). It reads this issuer's
  * operations past `pending` and not complete that began more than 10 minutes
  * ago, at most 16 a run, and advances each with the step code a person's retry
- * runs, starting none after BUDGET_MS. Runs take turns through the operations,
+ * runs, starting none after BUDGET_MS. It is the voice purge's one caller: a
+ * deletion that needs the purge goes past Stripe's step only here. Runs take turns through the operations,
  * oldest first, so ones that keep failing cannot hold the rest back. It runs
  * with the admission service's settings: the app's database login and Stripe's
  * API key.
@@ -17,12 +18,7 @@
  * 1 when it cannot start or cannot read the operations. */
 import { sql } from "drizzle-orm";
 import { z } from "zod";
-import {
-  advanceOperation,
-  ERASE_MS,
-  type AdvanceConfig,
-} from "../src/auth-lifecycle";
-import { PURGE_TIMEOUT_MS } from "../src/voice/purge-client";
+import { advanceOperation, type AdvanceConfig } from "../src/auth-lifecycle";
 import { admitRuntimeConfig } from "../src/config";
 import { loadEnvironment } from "../src/environment";
 import { logUnexpected } from "../src/error-log";
@@ -35,20 +31,14 @@ export const MIN_AGE_MINUTES = 10;
 export const BATCH = 16;
 /** The job's task timeout (docs/deploy/cloud.md). */
 export const TASK_TIMEOUT_MS = 300_000;
-/** No voice purge call starts that could end after this, 20 s inside the
- * task timeout (advanceOperation's deadline). */
-export const RUN_DEADLINE_MS = TASK_TIMEOUT_MS - 20_000;
-/** No operation starts after this. One operation needs at least Stripe's
- * phase, a few calls of at most 5 s each (about 20 s), two voice purge calls
- * of at most PURGE_TIMEOUT_MS each and, between them, the erase's ERASE_MS,
- * which it starts only with that left; so one started by this can finish by
- * RUN_DEADLINE_MS. A purge call that ran
- * out of its budget after deleting something is called again while the
- * deadline leaves room, up to PURGE_CALLS_PER_PHASE a phase
- * (auth-lifecycle.ts, purgePhase), so a large account may take most of the
- * run, and the operations after it wait for the next one. */
-export const BUDGET_MS =
-  RUN_DEADLINE_MS - 20_000 - 2 * PURGE_TIMEOUT_MS - ERASE_MS;
+/** No voice purge call starts that could end after this (advanceOperation's
+ * purgeUntil). The 60 s left of the task timeout hold what an operation does
+ * after its last purge call: the erase (two Stripe calls of 5 s, the account
+ * lock's 10 s wait, the delete's 20 s statement timeout) and native cleanup. */
+export const RUN_DEADLINE_MS = TASK_TIMEOUT_MS - 60_000;
+/** No operation starts after this: one started by then finishes Stripe's
+ * phase (a few calls of at most 5 s, about 20 s) by RUN_DEADLINE_MS. */
+export const BUDGET_MS = RUN_DEADLINE_MS - 20_000;
 /** Incomplete past this, an operation pages (milton-finish). */
 export const STALLED_HOURS = 24;
 /** The schedule's period. Each period is one turn, and each turn starts 16

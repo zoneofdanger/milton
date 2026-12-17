@@ -9,17 +9,29 @@ import assert from "node:assert/strict";
 import { createHash, randomUUID } from "node:crypto";
 import { readFileSync } from "node:fs";
 import pg from "pg";
+import type { SQL } from "drizzle-orm";
+import { PgDialect } from "drizzle-orm/pg-core";
 import {
   AUTH_ORIGIN,
   ISSUER,
   VOICE_RESOURCE,
 } from "../../../apps/auth/src/config";
-import { connections } from "../../src/auth-lifecycle";
+import { advanceOperation, connections } from "../../src/auth-lifecycle";
+import type { VoicePurgeConfig } from "../../src/config";
+import { RUN_DEADLINE_MS } from "../finish";
 import { lookupIdentityAccount } from "../../src/store";
 import { createConnectionKey } from "../../src/store/connection-keys";
-import { postgresDatabase } from "../../src/store/database";
+import {
+  postgresDatabase,
+  type StoreDatabase,
+  type StoreSession,
+} from "../../src/store/database";
 import { createVoiceApi, voiceTokenVerifier } from "../../src/voice/api";
-import { voiceStore, voiceWorkerStore } from "../../src/voice/store";
+import {
+  ACCOUNT_SETTLE_SECONDS,
+  voiceStore,
+  voiceWorkerStore,
+} from "../../src/voice/store";
 import { WORKER_SECRET_HEADER } from "../../src/voice/tasks";
 import { createVoiceWorker } from "../../src/voice/worker";
 import {
@@ -50,6 +62,7 @@ const words = {
 
 /** The voice API and worker on the voice login, over one stand-in bucket. */
 function voiceServices(ctx: ServerIntegrationContext) {
+  const waits: number[] = [];
   const gcs = fakeGcs();
   const tasks = fakeTasks();
   const config = {
@@ -87,6 +100,8 @@ function voiceServices(ctx: ServerIntegrationContext) {
         markdown: "## Notes\n\n- The Juniper budget moved.",
         speakerSuggestions: [],
       })).summarizer,
+      // A pre-erase's wait for writes in flight, recorded and taken at once.
+      sleep: async (ms) => void waits.push(ms),
     },
   );
   const call = async (
@@ -153,7 +168,7 @@ function voiceServices(ctx: ServerIntegrationContext) {
     assert.equal(finalized.body.status, "transcribing");
     return id;
   };
-  return { gcs, tasks, api, worker, call, drain, record };
+  return { gcs, tasks, api, worker, call, drain, record, waits };
 }
 
 /** A Milton Voice sign-in by the person signed in to native in `jar`, sent
@@ -311,6 +326,52 @@ export const voiceStages: readonly IntegrationStage<ServerIntegrationContext>[] 
           [id],
         );
         assert.match(synced.body.items[0].markdown, /Juniper budget/);
+        // A deletion that commits on another connection between a sync
+        // page's row read and its content read: the page reads one snapshot,
+        // so it serves the recording whole and the next page its tombstone,
+        // never `ready` with the empty transcript the deletion leaves.
+        const gone = await voice.record(mac.token);
+        assert.deepEqual(await voice.drain(), ["transcript_ready", "ready"]);
+        const dialect = new PgDialect();
+        const base = postgresDatabase(ctx.url("voice"));
+        let deleted = false;
+        const hooked = (session: StoreSession): StoreSession => ({
+          query: async (statement: SQL) => {
+            if (
+              !deleted &&
+              dialect.sqlToQuery(statement).sql.includes("FROM voice_segments")
+            ) {
+              deleted = true;
+              await voiceStore(
+                postgresDatabase(ctx.url("voice")),
+                userId,
+              ).remove(gone);
+            }
+            return session.query(statement);
+          },
+        });
+        const racing: StoreDatabase = {
+          ...hooked(base),
+          transaction: (work) => base.transaction((tx) => work(hooked(tx))),
+          withConnection: (work) => work(racing),
+        };
+        const racingStore = voiceStore(racing, userId);
+        const page = await racingStore.sync(synced.body.next_seq, 50);
+        assert(deleted, "the deletion ran between the page's reads");
+        assert.deepEqual(
+          page.items.map((i) => [i.id, i.deleted]),
+          [[gone, false]],
+        );
+        assert.match(
+          (page.items[0] as { markdown: string }).markdown,
+          /Juniper budget/,
+          "a recording deleted mid-page is served whole",
+        );
+        const after = await racingStore.sync(page.next_seq, 50);
+        assert.deepEqual(
+          after.items.map((i) => [i.id, i.deleted]),
+          [[gone, true]],
+        );
         const settings = await voice.call(mac.token, "GET", "/v1/settings");
         assert.equal(settings.body.account_id, userId);
         assert(!("can_write" in settings.body));
@@ -626,7 +687,7 @@ export const voiceStages: readonly IntegrationStage<ServerIntegrationContext>[] 
     {
       name: "voice-deletion-purge",
       description:
-        "account deletion with voice: pre-erase on the voice login marks the account deleting before its rows go, so a stage leased before it cannot publish and no upload lands; the erase waits for it; post-erase sweeps until nothing is left; a purge outage erases nothing; another account's voice rows and audio stay",
+        "account deletion with voice: the person's request ends Stripe and stops; milton-finish's step runs pre-erase on the voice login, which marks the account deleting before its rows go, so a stage leased before it cannot publish and no upload lands, and waits out writes in flight; the erase waits for it; post-erase sweeps until nothing is left; a purge outage erases nothing; another account's voice rows and audio stay",
       run: async (ctx) => {
         await ctx.ensureAppServices();
         const { owner, config } = ctx;
@@ -731,7 +792,7 @@ export const voiceStages: readonly IntegrationStage<ServerIntegrationContext>[] 
           });
           assert("lease" in leased, "the stage leases the recording");
           let stalePublish: unknown = "not tried";
-          config.voicePurge = {
+          const voicePurge: VoicePurgeConfig = {
             url: "http://127.0.0.1:9",
             secret: PURGE_SECRET,
             fetch: async (input, init) => {
@@ -763,11 +824,24 @@ export const voiceStages: readonly IntegrationStage<ServerIntegrationContext>[] 
             },
           };
 
+          // The person's request ends Stripe and stops, calling no worker.
+          const operation = randomUUID();
+          const started = await a.deletions.run("delete", operation);
+          assert.equal(started.failed, false);
+          assert.equal(started.operation.progress, "stripe-ended");
+          assert.deepEqual(calls, []);
+          assert.equal(await a.erased(), false, "nothing erased yet");
+          // milton-finish's step for it.
+          const finish = () =>
+            advanceOperation(
+              { ...config, voicePurge },
+              started.operation,
+              undefined,
+              Date.now() + RUN_DEADLINE_MS,
+            );
           // The purge is down: the deletion stops before erasing anything.
           state.down = true;
-          const operation = randomUUID();
-          const stopped = await a.deletions.run("delete", operation);
-          assert.equal(stopped.failed, true);
+          await assert.rejects(finish(), { code: "voice_purge_unavailable" });
           assert.equal(await a.erased(), false, "nothing erased");
           assert.equal(
             (
@@ -780,22 +854,14 @@ export const voiceStages: readonly IntegrationStage<ServerIntegrationContext>[] 
           );
           state.down = false;
           // A lease and an open upload were in flight at the marking, so the
-          // pre-erase answers not finished (200) until their writes can no
-          // longer land (ACCOUNT_SETTLE_SECONDS): still finishing, not
-          // failed, and nothing erased yet.
-          const settling = await a.deletions.run("delete", operation);
-          assert.equal(settling.failed, false);
-          assert.equal(settling.operation.progress, "stripe-ended");
-          assert.equal(await a.erased(), false, "nothing erased yet");
-          // That time has passed.
-          await owner.query(
-            "UPDATE voice_accounts SET writes_settle_at=now() WHERE user_id=$1",
-            [a.userId],
+          // pre-erase waits ACCOUNT_SETTLE_SECONDS before it sweeps.
+          const done = await finish();
+          assert.equal(done.progress, "complete");
+          assert.deepEqual(
+            voice.waits.map((ms) => Math.round(ms / 1000)),
+            [ACCOUNT_SETTLE_SECONDS],
           );
-          const done = await a.deletions.run("delete", operation);
-          assert.equal(done.operation.progress, "complete");
           assert.deepEqual(calls, [
-            { phase: "pre-erase", account: 1 },
             { phase: "pre-erase", account: 1 },
             { phase: "post-erase", account: 0 },
           ]);
@@ -847,7 +913,6 @@ export const voiceStages: readonly IntegrationStage<ServerIntegrationContext>[] 
             false,
           );
         } finally {
-          delete config.voicePurge;
           billing.fetch = shared;
         }
       },

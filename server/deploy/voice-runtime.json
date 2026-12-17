@@ -58,6 +58,24 @@
     "softDeleteRetentionSeconds": 0,
     "versioningEnabled": false,
     "publicAccessPrevention": "enforced",
-    "uniformBucketLevelAccess": true
+    "uniformBucketLevelAccess": true,
+    "objectAccess": [
+      {
+        "role": "roles/storage.objectAdmin",
+        "member": "serviceAccount:milton-voice@milton-510506.iam.gserviceaccount.com"
+      },
+      {
+        "role": "roles/storage.objectAdmin",
+        "member": "serviceAccount:milton-voice-worker@milton-510506.iam.gserviceaccount.com"
+      },
+      {
+        "role": "roles/storage.objectViewer",
+        "member": "serviceAccount:service-419545871671@gcp-sa-aiplatform.iam.gserviceaccount.com",
+        "condition": {
+          "title": "gemini-reads-sent-audio",
+          "expression": "resource.type == \"storage.googleapis.com/Object\" && (resource.name.startsWith(\"projects/_/buckets/milton-voice-app/objects/audio/\") || (resource.name.startsWith(\"projects/_/buckets/milton-voice-app/objects/stt-raw/\") && resource.name.endsWith(\".flac\")))"
+        }
+      }
+    ]
   }
 }

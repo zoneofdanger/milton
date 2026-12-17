@@ -6,6 +6,7 @@ import type {
   VoicePurgeConfig,
 } from "./config";
 import {
+  PURGE_BUDGET_MS,
   PURGE_TIMEOUT_MS,
   voicePurgeClient,
   type PurgePhase,
@@ -18,13 +19,9 @@ import {
   StoreError,
   type StoreBindings,
 } from "./store";
-import {
-  DEFAULT_STATEMENT_TIMEOUT_MS,
-  type StoreDatabase,
-  type StoreSession,
-} from "./store/database";
+import type { StoreDatabase, StoreSession } from "./store/database";
 import type { PageContext, SessionUser } from "./auth-session";
-import { endStripeCustomer, STRIPE_TIMEOUT_MS } from "./stripe";
+import { endStripeCustomer } from "./stripe";
 import { hash } from "./auth-oidc";
 import { invalid, unavailable } from "./auth-authority";
 import { AuthError } from "./token";
@@ -106,24 +103,6 @@ export async function connections(config: RuntimeConfig, user: SessionUser) {
   return { items: [...clients.values()], full: parsed.data.length === 64 };
 }
 type Kind = Operation["kind"];
-/** How long a person's request may spend on an operation, from when it
- * begins to find or start it: 50 s of milton-app's 60 s request timeout
- * (server/deploy/app.service.json), the rest for reading the form before
- * and the page after. */
-export const APP_ADVANCE_MS = 50_000;
-/** What the erase (the transaction that deletes the account's rows) needs
- * before its caller's deadline, so it starts only with this left: Stripe's
- * calls (a customer linked meanwhile is ended inside it: a DELETE and, if
- * that fails, the GET that confirms it) and the account's delete under the
- * app login's statement timeout. Its other statements take milliseconds,
- * except that the user's SELECT ... FOR UPDATE can wait the login's 10 s
- * lock_timeout behind a memo save. The request can then run past
- * APP_ADVANCE_MS: started with ERASE_MS left, at most 50 - 30 = 20 s into
- * it, the erase ends by 20 + 10 (Stripe) + 10 (the lock) + 20 (the delete) =
- * 60 s after the advance began, 10 s past APP_ADVANCE_MS, into the 10 s kept
- * for the form and page: inside milton-app's 60 s unless every one of those
- * bounds is reached at once. */
-export const ERASE_MS = 2 * STRIPE_TIMEOUT_MS + DEFAULT_STATEMENT_TIMEOUT_MS;
 /** What a lifecycle page provides: the browser's session token and its
  * sign-in checks. */
 export type LifecycleContext = Pick<
@@ -148,12 +127,11 @@ export function lifecycle({
     },
     /** Resumes this session's operation `id`, or starts it for the signed-in
      * person (deletion after a fresh sign-in; disconnect for the listed
-     * `connection`), then advances it as far as it can go. A failed step
-     * returns the operation as it stands, with `failed`, for a retry page. */
+     * `connection`), then advances it as far as a request goes: a deletion
+     * that needs the voice purge stops after Stripe's step, for milton-finish
+     * to finish. A failed step returns the operation as it stands, with
+     * `failed`, for a retry page. */
     async run(kind: Kind, id: string, connection?: string | null) {
-      // From before the operation is found or started, which count against
-      // the request's time too.
-      const deadlineAt = Date.now() + APP_ADVANCE_MS;
       let op = await findOperation(config, token, id, kind);
       if (!op) {
         const user = await signedIn();
@@ -171,14 +149,9 @@ export function lifecycle({
       let latest = op;
       try {
         return {
-          operation: await advanceOperation(
-            config,
-            op,
-            (next) => {
-              latest = next;
-            },
-            deadlineAt,
-          ),
+          operation: await advanceOperation(config, op, (next) => {
+            latest = next;
+          }),
           failed: false,
         };
       } catch (error) {
@@ -378,57 +351,37 @@ async function voicePurgeRequired(
   )[0];
   return row?.required !== false;
 }
-/** The voice purge as one advance calls it: a call starts only when it can
- * end (PURGE_TIMEOUT_MS) by `deadlineAt`, its caller's own deadline, so a
- * request or job never outlasts its timeout waiting on one; past it the
- * phase is not finished, and the deletion's next attempt goes on. */
-function deadlinePurge(config: AdvanceConfig, deadlineAt: number): VoicePurge {
-  if (!config.voicePurge) throw unavailable();
-  const purge = voicePurgeClient(config.voicePurge);
-  return async (...args) => {
-    if (Date.now() + PURGE_TIMEOUT_MS > deadlineAt) return { finished: false };
-    return purge(...args);
-  };
-}
-/** Purge calls one phase makes in one advance, at most. A call that
- * answers `more` (it deleted something and has work left) is followed by
- * another, which deadlinePurge already bounds by the caller's deadline; this
- * bounds it again, so a worker that keeps answering `more` with little done
- * cannot hold a milton-finish run on one operation: 4 calls of at most
- * PURGE_TIMEOUT_MS are 2 minutes of the run's RUN_DEADLINE_MS, and at about
- * 6,000 objects a call (PURGE_BUDGET_MS, worker.ts) a large account still
- * finishes in a few runs. */
-export const PURGE_CALLS_PER_PHASE = 4;
-/** One purge phase, called until it is finished in this advance. A call
- * that ran out of its budget after deleting something, or left objects
- * (`more`), is followed by another while the caller's deadline leaves room
- * for one (deadlinePurge), up to PURGE_CALLS_PER_PHASE, so a large account
- * takes one milton-finish run or a few rather than one per 20 s slice; any
- * other not-finished answer (writes settling, a call that ran out having
- * deleted nothing, a worker with no instance free) ends the attempt. Whether
- * the phase finished. */
+/** The voice purge as milton-finish runs it: the worker's client, and the
+ * time (epoch ms) no call of it may end after. */
+type PurgeRun = { call: VoicePurge; until: number };
+/** One purge phase in one advance, called again while it answers not
+ * finished after working its whole budget (PURGE_BUDGET_MS), so it stopped
+ * with work left, and another call can end by `until`. An answer sooner
+ * (Cloud Run had no instance free, objects the worker could not delete, a
+ * worker from before this budget) would only come again at once, so the
+ * phase waits for the deletion's next attempt. Whether it finished. */
 async function purgePhase(
-  purge: VoicePurge,
+  purge: PurgeRun,
   operationId: string,
   userId: string,
   phase: PurgePhase,
 ) {
-  for (let call = 1; ; call++) {
-    const answer = await purge(operationId, userId, phase);
-    if (answer.finished) return true;
-    if (!answer.more || call >= PURGE_CALLS_PER_PHASE) return false;
+  while (Date.now() + PURGE_TIMEOUT_MS <= purge.until) {
+    const began = Date.now();
+    if (await purge.call(operationId, userId, phase)) return true;
+    if (Date.now() - began < PURGE_BUDGET_MS) return false;
   }
+  return false;
 }
 /** Voice's pre-erase, called until finished and then recorded, once per
- * deletion: the worker marks the account
- * deleting (no voice write or stage publish lands after it), ends its open
- * uploads and deletes its stored audio and rows, and is finished only once
- * no write in flight before the marking can still land (purgePhase). Whether
+ * deletion: the worker marks the account deleting (no voice write or stage
+ * publish lands after it), ends its open uploads, waits out writes in
+ * flight before the marking and deletes its stored audio and rows. Whether
  * it is recorded. */
 async function voicePreErase(
   config: AdvanceConfig,
   op: Operation,
-  purge: VoicePurge,
+  purge: PurgeRun,
 ) {
   const row = await voicePurgeRow(config, op);
   if (row.pre_erased_at) return true;
@@ -448,10 +401,11 @@ export async function advanceOperation(
   config: AdvanceConfig,
   original: Pick<Operation, "operation_id" | "requester_hash">,
   onProgress: ((op: Operation) => void) | undefined,
-  /** When the caller must be done (epoch ms): no voice purge call starts
-   * that could end later. Required, so a pre-erase called again while it
-   * answers `more` (voicePreErase) is always bounded by it. */
-  deadlineAt: number,
+  /** Given only by milton-finish, the voice purge's one caller: no purge
+   * call starts that could end after this (epoch ms). Without it (a
+   * person's request) a deletion that needs the purge stops after Stripe's
+   * step, not finished, and milton-finish goes on. */
+  purgeUntil?: number,
 ) {
   const read = async () =>
     operationSchema.parse(
@@ -487,7 +441,12 @@ export async function advanceOperation(
     // Fails closed before any further step: an account that may hold voice
     // storage is never erased, nor its deletion completed, without the purge.
     const voiceRequired = await voicePurgeRequired(config, op);
-    if (voiceRequired && !config.voicePurge) throw unavailable();
+    if (voiceRequired && purgeUntil !== undefined && !config.voicePurge)
+      throw unavailable();
+    const purge =
+      voiceRequired && purgeUntil !== undefined && config.voicePurge
+        ? { call: voicePurgeClient(config.voicePurge), until: purgeUntil }
+        : undefined;
     // The billing store's calls, inside this phase's transaction.
     const scoped = (connection: StoreDatabase, tx: StoreSession) => ({
       ...config,
@@ -517,21 +476,19 @@ export async function advanceOperation(
       }),
     );
     if (stripeEnded) op = note({ ...op, progress: "stripe-ended" });
+    // A person's request goes no further for an account that needs the
+    // purge: not finished, not failed, and milton-finish goes on.
+    if (voiceRequired && !purge) return read();
     // Before the account's rows go: once they are erased nothing can find
     // the account's open uploads. Skipped once writing is erased. Not
-    // finished (writes still settling, rows left, no time): the deletion
-    // stands where it is, incomplete but not failed, and its next attempt
-    // (a retry or milton-finish) goes on.
+    // finished (rows or objects left, no time): the deletion stands where
+    // it is, incomplete but not failed, and its next attempt goes on.
     if (
-      voiceRequired &&
+      purge &&
       (await read()).progress === "stripe-ended" &&
-      !(await voicePreErase(config, op, deadlinePurge(config, deadlineAt)))
+      !(await voicePreErase(config, op, purge))
     )
       return read();
-    // A pre-erase that ended too near the caller's deadline leaves no time
-    // for the erase (ERASE_MS): not finished, and the next attempt
-    // (milton-finish, or the person's retry) goes on from here.
-    if (Date.now() + ERASE_MS > deadlineAt) return read();
     let writingErased = false;
     await database(config).withConnection((connection) =>
       connection.transaction(async (tx) => {
@@ -556,10 +513,10 @@ export async function advanceOperation(
         // Never erased before voice's pre-erase is recorded, rechecked with
         // the account locked, so no voice row made meanwhile slips past.
         if (voiceRequired || (await voicePurgeRequired(config, current, tx))) {
-          const purge = await tx.query(
+          const preErased = await tx.query(
             sql`SELECT 1 FROM milton_app.voice_purge WHERE operation_id=${op.operation_id}::uuid AND pre_erased_at IS NOT NULL`,
           );
-          if (!purge.length) throw unavailable();
+          if (!preErased.length) throw unavailable();
         }
         await tx.query(sql`DELETE FROM users WHERE id=${current.user_id}`);
         await tx.query(
@@ -577,11 +534,9 @@ export async function advanceOperation(
       throw unavailable();
     // After the erase: sweep what a stage or upload wrote meanwhile, until
     // nothing of the account is left in voice storage.
-    if (voiceRequired && op.progress === "writing-erased") {
-      if (!config.voicePurge) throw unavailable();
+    if (purge && op.progress === "writing-erased") {
       const row = await voicePurgeRow(config, op);
       if (!row.storage_purged_at) {
-        const purge = deadlinePurge(config, deadlineAt);
         // Writing erased with no pre-erase on record: only the callers
         // before this release make that, when, configured for the purge,
         // they treat a deletion erased without one (its account never used
@@ -592,8 +547,8 @@ export async function advanceOperation(
         // and no such deletion is left, this, the worker's admission of it
         // (verifyPurgeOperation) and markDeleting's no-account answer can go.
         if (!(await voicePreErase(config, op, purge))) return read();
-        // Objects left (more than the calls this attempt makes delete, or
-        // written meanwhile): not finished, as above; the next attempt sweeps
+        // Objects left (more than this attempt's calls delete, or ones the
+        // worker could not): not finished, as above; the next attempt sweeps
         // again.
         if (
           !(await purgePhase(purge, op.operation_id, row.user_id, "post-erase"))

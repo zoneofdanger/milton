@@ -25,11 +25,7 @@ import {
   type SpeakerRole,
   type TrackRole,
 } from "@milton/voice/types";
-import {
-  withStatementDeadline,
-  type StoreDatabase,
-  type StoreSession,
-} from "../store/database";
+import { type StoreDatabase, type StoreSession } from "../store/database";
 import { StoreError } from "../store/errors";
 import { accountUnavailable } from "../store/accounts";
 import { speakerName } from "./names";
@@ -994,63 +990,75 @@ export function voiceStore(db: StoreDatabase, userId: string) {
     },
 
     /** Changes since `afterSeq`, oldest first: each recording as it is now
-     * (with its Markdown once its transcript is readable) or its tombstone. */
+     * (with its Markdown once its transcript is readable) or its tombstone.
+     * The page's rows and their content are read in one read-only
+     * REPEATABLE READ transaction, so one snapshot: a recording deleted
+     * between the two reads is served whole, and its tombstone comes on a
+     * later page, never served ready with the empty transcript its
+     * deletion leaves (which the Mac app would write as a file). */
     async sync(
       afterSeq: number,
       limit: number,
       { maxBytes = 8 * 1024 * 1024 }: { maxBytes?: number } = {},
     ) {
       await store.assertReadable();
-      const rows = (
-        await db.query(
-          sql`SELECT ${RECORDING_COLUMNS} FROM voice_recordings WHERE user_id=${userId} AND sync_seq>${afterSeq} ORDER BY sync_seq LIMIT ${limit + 1}`,
-        )
-      ).map(asRecording);
-      const items: SyncItem[] = [];
-      let bytes = 0;
-      let contents = new Map<string, RecordingContent>();
-      const page = rows.slice(0, limit);
-      for (const [i, row] of page.entries()) {
-        // The next readable recordings' content, read together.
-        if (
-          !row.deleted_at &&
-          READABLE.includes(row.status) &&
-          !contents.has(row.id)
-        )
-          contents = await recordingContents(
-            db,
-            userId,
-            page
-              .slice(i)
-              .filter((r) => !r.deleted_at && READABLE.includes(r.status))
-              .slice(0, SYNC_CONTENT_BATCH)
-              .map((r) => r.id),
-          );
-        const item: SyncItem = row.deleted_at
-          ? { id: row.id, sync_seq: row.sync_seq, deleted: true }
-          : {
-              id: row.id,
-              sync_seq: row.sync_seq,
-              deleted: false,
-              status: row.status,
-              title: row.title,
-              recorded_at: row.recorded_at.toISOString(),
-              duration_ms: row.duration_ms,
-              ...(READABLE.includes(row.status)
-                ? { markdown: renderRecordingWith(row, contents.get(row.id)!) }
-                : {}),
-            };
-        const size = Buffer.byteLength(JSON.stringify(item));
-        if (items.length && bytes + size > maxBytes) break;
-        items.push(item);
-        bytes += size;
-      }
-      const last = items.at(-1);
-      return {
-        items,
-        next_seq: last ? last.sync_seq : afterSeq,
-        has_more: items.length < rows.length,
-      };
+      return db.transaction(async (tx) => {
+        await tx.query(
+          sql`SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY`,
+        );
+        const rows = (
+          await tx.query(
+            sql`SELECT ${RECORDING_COLUMNS} FROM voice_recordings WHERE user_id=${userId} AND sync_seq>${afterSeq} ORDER BY sync_seq LIMIT ${limit + 1}`,
+          )
+        ).map(asRecording);
+        const items: SyncItem[] = [];
+        let bytes = 0;
+        let contents = new Map<string, RecordingContent>();
+        const page = rows.slice(0, limit);
+        for (const [i, row] of page.entries()) {
+          // The next readable recordings' content, read together.
+          if (
+            !row.deleted_at &&
+            READABLE.includes(row.status) &&
+            !contents.has(row.id)
+          )
+            contents = await recordingContents(
+              tx,
+              userId,
+              page
+                .slice(i)
+                .filter((r) => !r.deleted_at && READABLE.includes(r.status))
+                .slice(0, SYNC_CONTENT_BATCH)
+                .map((r) => r.id),
+            );
+          const item: SyncItem = row.deleted_at
+            ? { id: row.id, sync_seq: row.sync_seq, deleted: true }
+            : {
+                id: row.id,
+                sync_seq: row.sync_seq,
+                deleted: false,
+                status: row.status,
+                title: row.title,
+                recorded_at: row.recorded_at.toISOString(),
+                duration_ms: row.duration_ms,
+                ...(READABLE.includes(row.status)
+                  ? {
+                      markdown: renderRecordingWith(row, contents.get(row.id)!),
+                    }
+                  : {}),
+              };
+          const size = Buffer.byteLength(JSON.stringify(item));
+          if (items.length && bytes + size > maxBytes) break;
+          items.push(item);
+          bytes += size;
+        }
+        const last = items.at(-1);
+        return {
+          items,
+          next_seq: last ? last.sync_seq : afterSeq,
+          has_more: items.length < rows.length,
+        };
+      });
     },
 
     /** One recording with its speakers, current summary and segments. */
@@ -1443,7 +1451,12 @@ export function voiceWorkerStore(db: StoreDatabase) {
      * new windows and stopped at its deadline): the next try is due now, no
      * slot used. `retry` (an error that may pass): due RETRY_SECONDS[0] later
      * if it kept new windows, no slot used; otherwise due after the next slot
-     * of the schedule, or failed once every slot is used. `failed`:
+     * of the schedule, or failed once every slot is used. A retry whose try
+     * met an unreadable reply (`unreadable`, the highest count a window
+     * reached: transcribe.ts, UNREADABLE_TRIES) is due after
+     * RETRY_SECONDS[count - 1] instead, with or without new windows kept, so
+     * that window's calls are spaced alike in a short call and a long one;
+     * whether it uses a slot is decided as above. `failed`:
      * transcription fails (its seconds go back) or the summary fails, the
      * transcript staying readable (failStage, whose status it returns). A next try takes a new stage version, so
      * its task has a name of its own and any older task is stale. Null, with nothing recorded, when the lease no longer holds or
@@ -1454,6 +1467,7 @@ export function voiceWorkerStore(db: StoreDatabase) {
       outcome: "continue" | "retry" | "failed",
       code: string,
       progress = false,
+      unreadable = 0,
     ): Promise<NextTry | { failed: RecordingStatus } | null> {
       return db.transaction(async (tx) => {
         if (!(await lockIfLive(tx, lease.userId))) return null;
@@ -1461,11 +1475,29 @@ export function voiceWorkerStore(db: StoreDatabase) {
         if (!row) return null;
         if (outcome === "continue")
           return scheduleNext(tx, stage, row, 0, false, null);
+        const unreadableWait =
+          unreadable > 0
+            ? RETRY_SECONDS[Math.min(unreadable, RETRY_SECONDS.length) - 1]
+            : undefined;
         if (outcome === "retry" && progress)
-          return scheduleNext(tx, stage, row, RETRY_SECONDS[0], false, code);
+          return scheduleNext(
+            tx,
+            stage,
+            row,
+            unreadableWait ?? RETRY_SECONDS[0],
+            false,
+            code,
+          );
         const wait = RETRY_SECONDS[row.attempts];
         if (outcome === "retry" && wait !== undefined)
-          return scheduleNext(tx, stage, row, wait, true, code);
+          return scheduleNext(
+            tx,
+            stage,
+            row,
+            unreadableWait ?? wait,
+            true,
+            code,
+          );
         return {
           failed: await failStage(
             tx,
@@ -1563,27 +1595,24 @@ export function voiceWorkerStore(db: StoreDatabase) {
     /** Whether a purge request names a real deletion of this account at the
      * step its phase belongs to. pre-erase: the account's Stripe ended and
      * writing not yet erased, or erased before any pre-erase was recorded;
-     * post-erase: writing erased. By `deadlineAt` (bounded). */
+     * post-erase: writing erased. */
     async verifyPurgeOperation(
       operationId: string,
       userId: string,
       phase: "pre-erase" | "post-erase",
-      deadlineAt: number,
     ) {
-      const row = await bounded(db, deadlineAt, async (tx) => {
-        return (
-          await tx.query<{
-            kind: string;
-            user_id: string;
-            progress: string;
-            pre_erased: boolean;
-          }>(
-            sql`SELECT l.kind,l.user_id,l.progress,(p.pre_erased_at IS NOT NULL) AS pre_erased
+      const row = (
+        await db.query<{
+          kind: string;
+          user_id: string;
+          progress: string;
+          pre_erased: boolean;
+        }>(
+          sql`SELECT l.kind,l.user_id,l.progress,(p.pre_erased_at IS NOT NULL) AS pre_erased
             FROM milton_app.lifecycle l LEFT JOIN milton_app.voice_purge p ON p.operation_id=l.operation_id
             WHERE l.operation_id=${operationId}::uuid`,
-          )
-        )[0];
-      });
+        )
+      )[0];
       if (!row || row.kind !== "delete" || row.user_id !== userId) return false;
       return phase === "pre-erase"
         ? row.progress === "stripe-ended" ||
@@ -1604,10 +1633,9 @@ export function voiceWorkerStore(db: StoreDatabase) {
      * stay recorded until clearUploadSessions forgets them after their aborts
      * succeeded, so a failed abort is retried. Works on a closed account;
      * nothing when the account is already gone (its rows erased before any
-     * pre-erase, under an earlier configuration). By `deadlineAt`
-     * (bounded). */
-    async markDeleting(userId: string, deadlineAt: number) {
-      return bounded(db, deadlineAt, async (tx) => {
+     * pre-erase, under an earlier configuration). */
+    async markDeleting(userId: string) {
+      return db.transaction(async (tx) => {
         const user = await tx.query(
           sql`SELECT 1 FROM users WHERE id=${userId} FOR NO KEY UPDATE`,
         );
@@ -1666,9 +1694,9 @@ export function voiceWorkerStore(db: StoreDatabase) {
      * them (by cascade) their transcripts, speakers, summaries, chunks and
      * reservations, in one statement under the account's lock, so the
      * erase's single cascade from users has little left. The number
-     * deleted; 0 once none is left. By `deadlineAt` (bounded). */
-    async deleteRecordings(userId: string, limit: number, deadlineAt: number) {
-      return bounded(db, deadlineAt, async (tx) => {
+     * deleted; 0 once none is left. */
+    async deleteRecordings(userId: string, limit: number) {
+      return db.transaction(async (tx) => {
         const user = await tx.query(
           sql`SELECT 1 FROM users WHERE id=${userId} FOR NO KEY UPDATE`,
         );
@@ -1685,18 +1713,11 @@ export function voiceWorkerStore(db: StoreDatabase) {
     },
 
     /** Forgets the upload sessions of these recordings of a deleting
-     * account, once every one of theirs was ended, by `deadlineAt`
-     * (bounded). */
-    async clearUploadSessions(
-      userId: string,
-      recordingIds: string[],
-      deadlineAt: number,
-    ) {
-      await bounded(db, deadlineAt, async (tx) => {
-        await tx.query(
-          sql`UPDATE voice_recordings SET upload_sessions=NULL,updated_at=now() WHERE user_id=${userId} AND id=ANY(${sql.param(recordingIds)}::uuid[])`,
-        );
-      });
+     * account, once every one of theirs was ended. */
+    async clearUploadSessions(userId: string, recordingIds: string[]) {
+      await db.query(
+        sql`UPDATE voice_recordings SET upload_sessions=NULL,updated_at=now() WHERE user_id=${userId} AND id=ANY(${sql.param(recordingIds)}::uuid[])`,
+      );
     },
 
     /** Stages overdue (DUE): due over REAP_MARGIN_SECONDS ago with no live
@@ -1936,48 +1957,6 @@ const PAST_RETENTION = sql`r.deleted_at IS NULL AND (
 const DUE = sql`r.deleted_at IS NULL AND r.status IN ('transcribing','transcript_ready','summarizing')
   AND r.next_attempt_at<now()-make_interval(secs=>${REAP_MARGIN_SECONDS})
   AND (r.lease_id IS NULL OR r.lease_expires_at<now())`;
-
-/** A transaction whose every statement ends by `deadlineAt` (epoch ms), so
- * its statements together never outrun it: before each, the statement
- * timeout is set to the time left (below the login's own 30 s), and at or
- * past the deadline none starts (a TimeoutError). A purge's database steps
- * then fit its budget (worker.ts, PURGE_BUDGET_MS). Not transaction_timeout,
- * which bounds the transaction in one setting but, run out, terminates the
- * connection (FATAL) rather than cancelling a statement.
- * The COMMIT runs under the login's own timeout, set back after the last
- * statement: left at that statement's few milliseconds, a commit's flush
- * would be cancelled, throwing away statements that all finished to save no
- * time, and logged as a fault though the call answers as if it ran out. */
-async function bounded<T>(
-  db: StoreDatabase,
-  deadlineAt: number,
-  work: (tx: StoreSession) => Promise<T>,
-): Promise<T> {
-  // Every statement the transaction sends (BEGIN, each set_config and
-  // statement, the reset, COMMIT or ROLLBACK) runs under the deadline, so a
-  // cancel of any of them past it is the caller's to answer, not a fault.
-  return withStatementDeadline(deadlineAt, () =>
-    db.transaction(async (raw) => {
-      const result = await work({
-        async query<Row extends Record<string, unknown>>(statement: SQL) {
-          // Rounded up, so a statement cancelled by it ends at or past the
-          // deadline, as the caller's check of its budget (and
-          // databaseFailure's) reads it: a cancel's reply comes at least
-          // `left` after this.
-          const left = Math.ceil(deadlineAt - Date.now());
-          if (left <= 0)
-            throw new DOMException("deadline passed", "TimeoutError");
-          await raw.query(
-            sql`SELECT set_config('statement_timeout',${String(left)},true)`,
-          );
-          return raw.query<Row>(statement);
-        },
-      });
-      await raw.query(sql`SET LOCAL statement_timeout TO DEFAULT`);
-      return result;
-    }),
-  );
-}
 
 /** Records a stage's next try under a new version, its lease let go: due
  * `waitSeconds` from now, using a slot of the schedule when `counted`, with

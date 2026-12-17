@@ -1,19 +1,17 @@
-// Account deletion with voice: the worker's pre-erase runs before the
-// account's rows are erased and its post-erase sweep after, each on record in
-// milton_app.voice_purge, and a purge that fails stops the deletion before
-// anything is erased. The worker runs in process over a stand-in Cloud
-// Storage; fictional people and words only.
+// Account deletion with voice: a person's request ends Stripe and stops;
+// milton-finish, the purge's one caller, runs the worker's pre-erase before
+// the account's rows are erased and its post-erase sweep after, each on
+// record in milton_app.voice_purge, and a purge that fails stops the deletion
+// before anything is erased. The worker runs in process over a stand-in
+// Cloud Storage; fictional people and words only.
 import { expect, setSystemTime, spyOn, test } from "bun:test";
 import { sql } from "drizzle-orm";
 import { appFor, browser, deletionFixture, operationIn } from "./auth-fixtures";
 import type { VoicePurgeConfig } from "../src/config";
-import {
-  APP_ADVANCE_MS,
-  ERASE_MS,
-  PURGE_CALLS_PER_PHASE,
-} from "../src/auth-lifecycle";
+import { finishStalled, type FinishConfig } from "../scripts/finish";
 import { createVoiceWorker } from "../src/voice/worker";
 import { voiceStore } from "../src/voice/store";
+import { PURGE_BUDGET_MS } from "../src/voice/purge-client";
 import {
   fakeGcs,
   fakeProvider,
@@ -40,21 +38,18 @@ async function voiceDeletion() {
       summarizer: fakeSummarizer(() => {
         throw new Error("not called");
       }).summarizer,
+      // The wait for writes in flight taken at once; voice-api.test.ts
+      // checks it.
+      sleep: async () => {},
     },
   );
   // Every purge call, with whether the account's row still existed then.
   const calls: { phase: string; account: number }[] = [];
-  // outOfBudget and postOutOfBudget: pre-erase and post-erase calls
-  // answered as a worker whose budget ran out after deleting something,
-  // before the worker itself is called.
-  // late: the pre-erase answers with less of the request's time left than
-  // the erase needs.
+  // down: no answer. answers: replies given instead of the worker's, each
+  // after `spend` ms of the call's time.
   const state = {
     down: false,
-    settling: false,
-    late: false,
-    outOfBudget: 0,
-    postOutOfBudget: 0,
+    answers: [] as { body: unknown; spend: number }[],
   };
   const voicePurge: VoicePurgeConfig = {
     url: "http://127.0.0.1:9",
@@ -62,32 +57,16 @@ async function voiceDeletion() {
     async fetch(input, init) {
       if (state.down) throw new TypeError("fictional network failure");
       const { phase } = JSON.parse(String(init.body)) as { phase: string };
-      if (phase === "pre-erase" && state.outOfBudget > 0) {
-        state.outOfBudget--;
-        calls.push({ phase, account: 1 });
-        return Response.json({ finished: false, more: true });
-      }
-      if (phase === "post-erase" && state.postOutOfBudget > 0) {
-        state.postOutOfBudget--;
-        calls.push({ phase, account: 0 });
-        return Response.json({ finished: false, more: true });
-      }
-      // The settle wait (ACCOUNT_SETTLE_SECONDS) taken as already passed,
-      // unless the test is settling; voice-api.test.ts checks the wait.
-      if (phase === "pre-erase" && !state.settling)
-        await local.db.query(
-          sql`UPDATE voice_accounts SET writes_settle_at=now()-interval '1 minute' WHERE user_id=${userId}`,
-        );
       calls.push({
         phase,
         account: (
           await local.db.query(sql`SELECT 1 FROM users WHERE id=${userId}`)
         ).length,
       });
-      const answer = await worker(new Request(input, init));
-      if (phase === "pre-erase" && state.late)
-        setSystemTime(new Date(Date.now() + APP_ADVANCE_MS - ERASE_MS));
-      return answer;
+      const given = state.answers.shift();
+      if (!given) return worker(new Request(input, init));
+      setSystemTime(new Date(Date.now() + given.spend));
+      return Response.json(given.body);
     },
   };
   // A finalized recording's audio and an upload still open.
@@ -127,7 +106,23 @@ async function voiceDeletion() {
     `staging/${userId}/${open}/mic.flac`,
     new Uint8Array(50),
   );
-  const send = browser(appFor({ ...local.config, voicePurge }), fixture.jar);
+  const send = browser(appFor(local.config), fixture.jar);
+  /** The person confirms the deletion: their request ends Stripe and
+   * answers 202 without calling the worker. */
+  const confirm = async () => {
+    const operation = operationIn(await (await send("/account/delete")).text());
+    return send("/account/delete", { operation, confirm: "delete my account" });
+  };
+  /** A milton-finish run, once the operation is old enough for it. */
+  const finish = async (
+    config: FinishConfig = { ...local.config, voicePurge },
+  ) => {
+    await local.db.query(
+      sql`UPDATE milton_app.lifecycle SET created_at=least(created_at,now()-interval '11 minutes')`,
+    );
+    const { found, finished, failed } = await finishStalled(config);
+    return { found, finished, failed };
+  };
   const purgeRow = async () =>
     (
       await local.db.query<{ pre: boolean; purged: boolean }>(
@@ -140,23 +135,30 @@ async function voiceDeletion() {
     calls,
     state,
     send,
+    confirm,
+    finish,
     purgeRow,
     open,
     worker,
-    voicePurge,
     userId,
   };
 }
 
-test("account deletion purges voice storage around the erase and records both steps", async () => {
-  const { fixture, gcs, calls, send, purgeRow, open } = await voiceDeletion();
+test("a person's request ends Stripe and answers 202 without the worker; milton-finish purges voice storage around the erase and records both steps", async () => {
+  const { fixture, gcs, calls, confirm, finish, purgeRow, open } =
+    await voiceDeletion();
   try {
-    const operation = operationIn(await (await send("/account/delete")).text());
-    const done = await send("/account/delete", {
-      operation,
-      confirm: "delete my account",
-    });
-    expect(done.status).toBe(200);
+    const before = await fixture.remains();
+    const started = await confirm();
+    expect(started.status).toBe(202);
+    const page = await started.text();
+    expect(page).toContain(
+      "Milton finishes it on its own within about half an hour; you need do nothing more.",
+    );
+    expect(page).not.toContain("Retry deletion");
+    expect(calls).toEqual([]);
+    expect(await fixture.remains()).toEqual({ ...before, customer: null });
+    expect(await finish()).toEqual({ found: 1, finished: 1, failed: 0 });
     expect(calls).toEqual([
       { phase: "pre-erase", account: 1 },
       { phase: "post-erase", account: 0 },
@@ -178,130 +180,86 @@ test("account deletion purges voice storage around the erase and records both st
   }
 }, 30000);
 
-test("a purge phase that ran out of budget with work left is called again at once, up to its cap, and the next attempt goes on", async () => {
-  const { fixture, calls, state, send, purgeRow } = await voiceDeletion();
+test("not finished is no error: a call that spent its budget is made again in the run, a sooner one (an old worker's answers) waits for the next run, and nothing is logged", async () => {
+  const { fixture, calls, state, confirm, finish, purgeRow } =
+    await voiceDeletion();
+  const errors = spyOn(console, "error");
+  const others = [spyOn(console, "warn"), spyOn(console, "log")];
   try {
-    state.outOfBudget = PURGE_CALLS_PER_PHASE + 1;
-    state.postOutOfBudget = 1;
-    const operation = operationIn(await (await send("/account/delete")).text());
-    const confirm = { operation, confirm: "delete my account" };
-    const first = await send("/account/delete", confirm);
-    expect(first.status).toBe(202);
-    expect(calls.map((c) => c.phase)).toEqual(
-      Array(PURGE_CALLS_PER_PHASE).fill("pre-erase"),
-    );
+    expect((await confirm()).status).toBe(202);
+    // A worker from before this change: { finished: false, more: true } and
+    // { remaining: 0 } are not finished, and come back at once.
+    state.answers = [
+      { body: { finished: false, more: true }, spend: 0 },
+      { body: { remaining: 0 }, spend: 0 },
+    ];
+    expect(await finish()).toEqual({ found: 1, finished: 0, failed: 0 });
+    expect(await finish()).toEqual({ found: 1, finished: 0, failed: 0 });
+    expect(calls.map((c) => c.phase)).toEqual(["pre-erase", "pre-erase"]);
+    expect(await purgeRow()).toEqual({ pre: false, purged: false });
+    expect((await fixture.remains()).account).toBe(1);
+    // A call that worked its whole budget: called again at once.
     calls.length = 0;
-    const done = await send("/account/delete", confirm);
-    expect(done.status).toBe(200);
+    state.answers = [{ body: { finished: false }, spend: PURGE_BUDGET_MS }];
+    expect(await finish()).toEqual({ found: 1, finished: 1, failed: 0 });
     expect(calls.map((c) => c.phase)).toEqual([
       "pre-erase",
       "pre-erase",
       "post-erase",
-      "post-erase",
     ]);
-    expect(await purgeRow()).toEqual({ pre: true, purged: true });
-  } finally {
-    await fixture.dispose();
-  }
-}, 30000);
-
-test("a voice purge that fails stops the deletion before anything is erased; a retry finishes it", async () => {
-  const { fixture, gcs, calls, state, send, purgeRow } = await voiceDeletion();
-  const quiet = spyOn(console, "error").mockImplementation(() => {});
-  try {
-    const before = await fixture.remains();
-    const operation = operationIn(await (await send("/account/delete")).text());
-    const confirm = { operation, confirm: "delete my account" };
-    state.down = true;
-    const stopped = await send("/account/delete", confirm);
-    expect(stopped.status).toBe(503);
-    expect(await fixture.remains()).toEqual({ ...before, customer: null });
-    expect(await purgeRow()).toEqual({ pre: false, purged: false });
-    expect(gcs.objects.size).toBe(3);
-    state.down = false;
-    const done = await send("/account/delete", confirm);
-    expect(done.status).toBe(200);
-    expect(calls.map((c) => c.phase)).toEqual(["pre-erase", "post-erase"]);
-    expect(await purgeRow()).toEqual({ pre: true, purged: true });
-    expect((await fixture.remains()).account).toBe(0);
-    expect(gcs.objects.size).toBe(0);
-  } finally {
-    quiet.mockRestore();
-    await fixture.dispose();
-  }
-}, 30000);
-
-test("a deletion whose voice writes are still settling is still finishing, not failed: 202 and no ERROR-level line", async () => {
-  const { fixture, gcs, calls, state, send, purgeRow } = await voiceDeletion();
-  const errors = spyOn(console, "error");
-  const others = [spyOn(console, "warn"), spyOn(console, "log")];
-  try {
-    const before = await fixture.remains();
-    const operation = operationIn(await (await send("/account/delete")).text());
-    const confirm = { operation, confirm: "delete my account" };
-    // An upload is open, so the pre-erase waits for writes in flight.
-    state.settling = true;
-    const waiting = await send("/account/delete", confirm);
-    expect(waiting.status).toBe(202);
-    expect(await waiting.text()).toContain("Account deletion is incomplete.");
     expect(errors).not.toHaveBeenCalled();
     for (const spy of others)
       for (const [line] of spy.mock.calls)
         expect(String(line)).not.toMatch(/ERROR|unexpected_error/);
-    expect(await purgeRow()).toEqual({ pre: false, purged: false });
-    expect((await fixture.remains()).account).toBe(before.account);
-    state.settling = false;
-    expect((await send("/account/delete", confirm)).status).toBe(200);
-    expect(calls.map((c) => c.phase)).toEqual([
-      "pre-erase",
-      "pre-erase",
-      "post-erase",
-    ]);
-    expect(await purgeRow()).toEqual({ pre: true, purged: true });
-    expect(gcs.objects.size).toBe(0);
   } finally {
+    setSystemTime();
     errors.mockRestore();
     for (const spy of others) spy.mockRestore();
     await fixture.dispose();
   }
 }, 30000);
 
-test("a pre-erase that ends with too little of the request's time left for the erase leaves it to the next attempt", async () => {
-  const { fixture, calls, state, send, purgeRow } = await voiceDeletion();
+test("a voice purge that fails stops the deletion before anything is erased, logged; the next run finishes it", async () => {
+  const { fixture, gcs, calls, state, confirm, finish, purgeRow } =
+    await voiceDeletion();
+  const logged = spyOn(console, "error").mockImplementation(() => {});
   try {
+    expect((await confirm()).status).toBe(202);
     const before = await fixture.remains();
-    const operation = operationIn(await (await send("/account/delete")).text());
-    const confirm = { operation, confirm: "delete my account" };
-    state.late = true;
-    const late = await send("/account/delete", confirm);
-    setSystemTime();
-    expect(late.status).toBe(202);
-    expect(await purgeRow()).toEqual({ pre: true, purged: false });
-    expect((await fixture.remains()).account).toBe(before.account);
-    state.late = false;
-    expect((await send("/account/delete", confirm)).status).toBe(200);
+    state.down = true;
+    expect(await finish()).toEqual({ found: 1, finished: 0, failed: 1 });
+    expect(String(logged.mock.calls.at(-1)?.[0])).toContain(
+      "voice_purge_unavailable",
+    );
+    expect(await fixture.remains()).toEqual(before);
+    expect(await purgeRow()).toEqual({ pre: false, purged: false });
+    expect(gcs.objects.size).toBe(3);
+    state.down = false;
+    expect(await finish()).toEqual({ found: 1, finished: 1, failed: 0 });
     expect(calls.map((c) => c.phase)).toEqual(["pre-erase", "post-erase"]);
+    expect(await purgeRow()).toEqual({ pre: true, purged: true });
     expect((await fixture.remains()).account).toBe(0);
+    expect(gcs.objects.size).toBe(0);
   } finally {
-    setSystemTime();
+    logged.mockRestore();
     await fixture.dispose();
   }
 }, 30000);
 
 test("deletion fails closed: no purge configured, a failed abort or a forged purge erases nothing", async () => {
-  const { fixture, gcs, send, purgeRow, worker, voicePurge, userId } =
+  const { fixture, gcs, confirm, finish, purgeRow, worker, userId } =
     await voiceDeletion();
   const quiet = spyOn(console, "error").mockImplementation(() => {});
   try {
+    expect((await confirm()).status).toBe(202);
     const before = await fixture.remains();
     // The account touched voice: without the purge its deletion refuses.
-    const unconfigured = browser(appFor(fixture.local.config), fixture.jar);
-    const operation = operationIn(
-      await (await unconfigured("/account/delete")).text(),
-    );
-    const confirm = { operation, confirm: "delete my account" };
-    expect((await unconfigured("/account/delete", confirm)).status).toBe(503);
-    expect((await fixture.remains()).account).toBe(before.account);
+    expect(await finish(fixture.local.config)).toEqual({
+      found: 1,
+      finished: 0,
+      failed: 1,
+    });
+    expect(await fixture.remains()).toEqual(before);
     // A purge with the task secret, or naming no deletion, touches nothing.
     const purge = (secret: string, operationId: string) =>
       worker(
@@ -320,15 +278,15 @@ test("deletion fails closed: no purge configured, a failed abort or a forged pur
     expect(gcs.objects.size).toBe(3);
     // An upload that cannot be ended stops the deletion, its session kept.
     gcs.faults.abort = true;
-    expect((await send("/account/delete", confirm)).status).toBe(503);
+    expect(await finish()).toEqual({ found: 1, finished: 0, failed: 1 });
     expect(await purgeRow()).toEqual({ pre: false, purged: false });
+    expect(await fixture.remains()).toEqual(before);
     const [kept] = await fixture.local.db.query<{ n: number }>(
       sql`SELECT count(*)::int AS n FROM voice_recordings WHERE upload_sessions IS NOT NULL`,
     );
     expect(Number(kept!.n)).toBe(1);
     gcs.faults.abort = false;
-    expect(voicePurge.secret).toBe(PURGE_SECRET);
-    expect((await send("/account/delete", confirm)).status).toBe(200);
+    expect(await finish()).toEqual({ found: 1, finished: 1, failed: 0 });
     expect((await fixture.remains()).account).toBe(0);
     expect(gcs.objects.size).toBe(0);
   } finally {
@@ -337,39 +295,28 @@ test("deletion fails closed: no purge configured, a failed abort or a forged pur
   }
 }, 30000);
 
-test("an account that never used voice is deleted without the worker; a voice row made before the erase stops it until the purge runs", async () => {
+test("an account that never used voice is deleted in the request without the worker; a voice row made before the erase stops it until milton-finish purges", async () => {
   const quiet = spyOn(console, "error").mockImplementation(() => {});
-  // No voice row: the purge is configured, but nothing calls it.
+  // No voice row: the request deletes it whole.
   const plain = await deletionFixture();
   try {
-    const calls: string[] = [];
-    const voicePurge: VoicePurgeConfig = {
-      url: "http://127.0.0.1:9",
-      secret: PURGE_SECRET,
-      async fetch() {
-        calls.push("purge");
-        throw new TypeError("fictional network failure");
-      },
-    };
-    const send = browser(
-      appFor({ ...plain.local.config, voicePurge }),
-      plain.jar,
-    );
+    const send = browser(appFor(plain.local.config), plain.jar);
     const operation = operationIn(await (await send("/account/delete")).text());
     const done = await send("/account/delete", {
       operation,
       confirm: "delete my account",
     });
     expect(done.status).toBe(200);
-    expect(calls).toEqual([]);
     expect((await plain.remains()).account).toBe(0);
   } finally {
     await plain.dispose();
   }
   // A voice row committed after the first check but before the erase (here
   // queued while Stripe's step holds the database): the erase's recheck,
-  // under the account's lock, refuses; the next attempt purges, then erases.
-  const { fixture, calls, send, purgeRow, userId } = await voiceDeletion();
+  // under the account's lock, refuses; the retry stops after Stripe, and
+  // milton-finish purges, then erases.
+  const { fixture, calls, send, finish, purgeRow, userId } =
+    await voiceDeletion();
   try {
     await fixture.local.db.query(
       sql`DELETE FROM voice_recordings WHERE user_id=${userId}`,
@@ -386,14 +333,39 @@ test("an account that never used voice is deleted without the worker; a voice ro
     const confirm = { operation, confirm: "delete my account" };
     expect((await send("/account/delete", confirm)).status).toBe(503);
     expect((await fixture.remains()).account).toBe(1);
-    expect(calls).toEqual([]);
     fixture.stripe.onDelete = async () => {};
-    expect((await send("/account/delete", confirm)).status).toBe(200);
+    expect((await send("/account/delete", confirm)).status).toBe(202);
+    expect(calls).toEqual([]);
+    expect(await finish()).toEqual({ found: 1, finished: 1, failed: 0 });
     expect(calls.map((c) => c.phase)).toEqual(["pre-erase", "post-erase"]);
     expect(await purgeRow()).toEqual({ pre: true, purged: true });
     expect((await fixture.remains()).account).toBe(0);
   } finally {
     quiet.mockRestore();
+    await fixture.dispose();
+  }
+}, 30000);
+
+test("writing erased with no pre-erase on record, as callers before this purge could leave it: milton-finish runs both phases, then finishes", async () => {
+  const { fixture, gcs, calls, confirm, finish, purgeRow, userId } =
+    await voiceDeletion();
+  try {
+    expect((await confirm()).status).toBe(202);
+    await fixture.local.db.query(
+      sql`INSERT INTO milton_app.voice_purge(operation_id,user_id) SELECT operation_id,user_id FROM milton_app.lifecycle`,
+    );
+    await fixture.local.db.query(sql`DELETE FROM users WHERE id=${userId}`);
+    await fixture.local.db.query(
+      sql`UPDATE milton_app.lifecycle SET progress='writing-erased'`,
+    );
+    expect(await finish()).toEqual({ found: 1, finished: 1, failed: 0 });
+    expect(calls).toEqual([
+      { phase: "pre-erase", account: 0 },
+      { phase: "post-erase", account: 0 },
+    ]);
+    expect(await purgeRow()).toEqual({ pre: true, purged: true });
+    expect(gcs.objects.size).toBe(0);
+  } finally {
     await fixture.dispose();
   }
 }, 30000);

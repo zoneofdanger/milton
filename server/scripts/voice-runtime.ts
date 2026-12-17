@@ -1,20 +1,22 @@
 // The voice services' safety settings as code: server/deploy/voice-runtime.json
 // holds what the worker's correctness relies on (one request per instance, its
 // request timeout, the queue's dispatch cap, retries and state, the reap job's
-// schedule, state, method and target, and the bucket's one-day deletes of
-// staging/ and stt-raw/, soft delete and versioning off, public access
-// prevented and uniform access), and server/test/voice-runtime.test.ts checks every
-// relation the code assumes against it. This compares the file with
-// production, read only: each service, its invokers, the queue, the reap job
-// and the bucket through `gcloud ... describe --format=json`, and prints one
-// line per setting that differs, never a value outside the file (the job's
-// headers hold the worker secret; the worker's run.app address is printed
-// only as "the worker's URL"). Exit 0 when all match, 1 on drift, 2 when
-// gcloud could not be read.
+// schedule, state, method, target and secret header, and the bucket's one-day
+// deletes of staging/ and stt-raw/, soft delete and versioning off, public
+// access prevented, uniform access and who may read or write its objects),
+// and server/test/voice-runtime.test.ts checks every relation the code
+// assumes against it. This compares the file with production, read only:
+// each service, its invokers, the queue, the reap job, the bucket and its
+// IAM policy through `gcloud ... --format=json`, and prints one line per
+// setting that differs, never a secret (the job's headers hold the worker
+// secret: only whether it is sent is read) and never the worker's run.app
+// address (printed only as "the worker's URL"). Exit 0 when all match, 1 on
+// drift, 2 when gcloud could not be read.
 //
 //   bun server/scripts/voice-runtime.ts            # release checklist, read only
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
+import { WORKER_SECRET_HEADER } from "../src/voice/tasks";
 
 export const SETTINGS_FILE = join(
   import.meta.dir,
@@ -82,20 +84,64 @@ export type VoiceRuntime = {
     publicAccessPrevention: string;
     /** true: IAM alone grants access, never a per-object ACL. */
     uniformBucketLevelAccess: boolean;
+    /** Every grant of a role that reads or writes objects (OBJECT_ROLES),
+     * one member each: production must hold exactly these. */
+    objectAccess: ObjectGrant[];
   };
+};
+export type ObjectGrant = {
+  role: string;
+  member: string;
+  condition?: { title: string; expression: string };
 };
 
 export const loadVoiceRuntime = (file = SETTINGS_FILE) =>
   JSON.parse(readFileSync(file, "utf8")) as VoiceRuntime;
 
-/** What gcloud answered, as JSON, for one service, its IAM policy, the queue
- * and the job. */
+/** What gcloud answered, as JSON, for one service, its IAM policy, the queue,
+ * the job, the bucket and the bucket's IAM policy. */
 export type Described = {
   services: Record<string, { service: unknown; policy: unknown }>;
   queue: unknown;
   scheduler: unknown;
   bucket: unknown;
+  bucketPolicy: unknown;
 };
+
+/** Cloud Storage's predefined roles that read or write object data
+ * (cloud.google.com/storage/docs/access-control/iam-roles): a grant of any
+ * other storage role cannot reach a recording's audio or transcript. A
+ * custom role (projects/… or organizations/…) is compared too, as its
+ * permissions cannot be read from the policy. */
+const OBJECT_ROLES = new Set([
+  "roles/storage.admin",
+  "roles/storage.objectAdmin",
+  "roles/storage.objectUser",
+  "roles/storage.objectCreator",
+  "roles/storage.objectViewer",
+  "roles/storage.legacyBucketOwner",
+  "roles/storage.legacyBucketWriter",
+  "roles/storage.legacyObjectOwner",
+  "roles/storage.legacyObjectReader",
+]);
+const objectRole = (role: string) =>
+  OBJECT_ROLES.has(role) ||
+  role.startsWith("projects/") ||
+  role.startsWith("organizations/");
+/** Convenience members (projectOwner:, projectEditor:, projectViewer:)
+ * that a bucket is created with: they name the project's own owners,
+ * editors and viewers, whose access comes from the project's roles, which no
+ * bucket policy grants or takes away, so they are not compared. */
+const convenience = (member: string) =>
+  /^project(Owner|Editor|Viewer):/.test(member);
+/** A condition's expression with its whitespace made canonical, as a
+ * folded YAML file or the console may wrap it. */
+const canonical = (expression: string) =>
+  expression
+    .replace(/\s+/g, " ")
+    .replace(/\( /g, "(")
+    .replace(/ \)/g, ")")
+    .trim();
 
 type Json = Record<string, any>;
 const obj = (v: unknown): Json =>
@@ -218,8 +264,11 @@ export function drift(desired: VoiceRuntime, live: Described): string[] {
       );
     // spec.template is the latest created revision: one that failed to start
     // leaves the one before ready and serving, so the settings above are a
-    // revision that serves nothing.
-    if (status.latestCreatedRevisionName !== latest)
+    // revision that serves nothing. A status without the field cannot say,
+    // and says so rather than reading as not ready.
+    if (status.latestCreatedRevisionName === undefined)
+      out.push(`${name}: the status has no latestCreatedRevisionName`);
+    else if (status.latestCreatedRevisionName !== latest)
       out.push(`${name}: the latest revision is not ready`);
   }
   const queue = obj(live.queue);
@@ -271,6 +320,15 @@ export function drift(desired: VoiceRuntime, live: Described): string[] {
   if (!matched || audience.replace(/\/$/, "") !== matched)
     out.push(
       `scheduler ${desired.scheduler.name}: OIDC audience is not ${named}'s URL`,
+    );
+  // Without the worker's secret every reap answers 401. Only whether one is
+  // sent is read; its value is never printed or compared.
+  const secret = Object.entries(obj(target.headers)).find(
+    ([key]) => key.toLowerCase() === WORKER_SECRET_HEADER,
+  )?.[1];
+  if (typeof secret !== "string" || !secret.length)
+    out.push(
+      `scheduler ${desired.scheduler.name}: sends no ${WORKER_SECRET_HEADER} header`,
     );
   const bucket = obj(live.bucket);
   // gcloud's standard form, or the API's (--raw).
@@ -339,6 +397,64 @@ export function drift(desired: VoiceRuntime, live: Described): string[] {
     out.push(
       `bucket ${desired.bucket.name}: lifecycle is ${JSON.stringify([...rules].sort())}, the file says ${JSON.stringify([...want].sort())}`,
     );
+  // Who may read or write objects: each grant production holds of a role
+  // that reaches object data, against the file's, its condition compared by
+  // title and expression. One missing and one extra each get a line.
+  const granted: ObjectGrant[] = (
+    (obj(live.bucketPolicy).bindings as Json[] | undefined) ?? []
+  ).flatMap((binding) => {
+    const b = obj(binding);
+    const role = String(b.role ?? "");
+    if (!objectRole(role)) return [];
+    const condition = obj(b.condition);
+    return ((b.members as string[] | undefined) ?? [])
+      .filter((member) => !convenience(member))
+      .map((member) => ({
+        role,
+        member,
+        ...(b.condition
+          ? {
+              condition: {
+                title: String(condition.title ?? ""),
+                expression: String(condition.expression ?? ""),
+              },
+            }
+          : {}),
+      }));
+  });
+  const key = (g: ObjectGrant) =>
+    JSON.stringify([
+      g.role,
+      g.member,
+      g.condition?.title ?? null,
+      g.condition ? canonical(g.condition.expression) : null,
+    ]);
+  const declared = new Set(desired.bucket.objectAccess.map(key));
+  const held = new Set(granted.map(key));
+  const titles = new Map(
+    desired.bucket.objectAccess.flatMap((g) =>
+      g.condition
+        ? [[g.condition.title, canonical(g.condition.expression)]]
+        : [],
+    ),
+  );
+  const told = (g: ObjectGrant) =>
+    `${g.role} to ${g.member} ${
+      !g.condition
+        ? "unconditionally"
+        : `under condition "${g.condition.title}"${
+            titles.has(g.condition.title) &&
+            titles.get(g.condition.title) !== canonical(g.condition.expression)
+              ? " with another expression than the file's"
+              : ""
+          }`
+    }`;
+  for (const g of desired.bucket.objectAccess)
+    if (!held.has(key(g)))
+      out.push(`bucket ${desired.bucket.name}: does not grant ${told(g)}`);
+  for (const g of granted)
+    if (!declared.has(key(g)))
+      out.push(`bucket ${desired.bucket.name}: also grants ${told(g)}`);
   return out;
 }
 
@@ -403,6 +519,13 @@ if (import.meta.main) {
         "storage",
         "buckets",
         "describe",
+        `gs://${desired.bucket.name}`,
+        ...where,
+      ]),
+      bucketPolicy: gcloud([
+        "storage",
+        "buckets",
+        "get-iam-policy",
         `gs://${desired.bucket.name}`,
         ...where,
       ]),

@@ -45,10 +45,9 @@ covers:
   checking its recording and account are still live and ends within a bound of that
   check, and the deletion confirms the storage gone only from a sweep begun after any
   such write could land. For an account, the pre-erase marks it deleting and, when
-  anything could have been in flight, is not finished until `ACCOUNT_SETTLE_SECONDS`
-  have passed since that marking (the longest such write plus a margin; it sweeps and
-  deletes nothing until then, and the call after them sweeps), and the post-erase
-  sweeps once more after the erase; for a
+  anything could have been in flight, waits until `ACCOUNT_SETTLE_SECONDS` have passed
+  since that marking (the longest such write plus a margin) before it sweeps or deletes
+  anything, and the post-erase sweeps once more after the erase; for a
   recording, the reaper's clear begins `RECORDING_SETTLE_SECONDS` after it was deleted
   (both in `server/src/voice/store.ts`; [voice](voice.md#deletion)).
 
@@ -117,30 +116,29 @@ covers:
   lifecycle operation, whose five progress states are unchanged.
 - The voice storage purge runs when the database shows voice could hold the account's
   storage (a `voice_accounts` row, which every voice write follows, or a purge already
-  begun); an account that never used voice is deleted without it. A required purge that
-  is not configured (`VOICE_WORKER_URL`, `VOICE_PURGE_SECRET`) fails the deletion closed,
-  erasing nothing. The
-  step after Stripe first asks the worker to pre-erase (mark the account's voice
-  `deleting`, end every upload session, delete its stored audio), and the erase, after
-  locking the account row, refuses to run until that is on record; the pre-erase is not finished
-  until no write in flight before the marking can still land (`ACCOUNT_SETTLE_SECONDS`
-  after the marking, and at once when nothing was in flight); after the erase, a post-erase sweep must report nothing
-  left before native cleanup. No call waits inside a request: each ends within its
-  caller's timeout or answers not finished, and the next attempt goes on; a pre-erase
-  that ends with less than the erase needs (`ERASE_MS`, beside it) before its caller's
-  deadline (`APP_ADVANCE_MS` from when a person's request begins to find or start it, `RUN_DEADLINE_MS`
-  into a `milton-finish` run) leaves the erase to the next attempt the same way. Each call names the
-  deletion, which the worker checks before acting. Not finished (writes still settling,
-  more to delete than one call does, objects left after a sweep) is expected; a
-  call that ran out of its budget after deleting something is called again at once
-  while the caller's deadline allows, up to a few calls an attempt
-  ([voice](voice.md#deletion)). Not finished leaves the
-  deletion incomplete but not failed, the retry page answers 202 instead of 503, and
-  neither the app nor `milton-finish` logs an error for it. A purge that fails (no
-  answer, a 5xx, an answer it cannot read) leaves the operation incomplete and
-  retryable, logged as unexpected. Each step is called until it finishes, and is then
-  recorded done once per operation and never called again for it
-  ([voice](voice.md#deletion)).
+  begun); an account that never used voice is deleted without it, within the person's
+  request. For one that needs it, the person's request ends Stripe and stops there,
+  answering 202; only `milton-finish` calls the worker
+  ([below](#finishing-what-stalled)). A required purge that is not configured on the
+  job (`VOICE_WORKER_URL`, `VOICE_PURGE_SECRET`) fails the deletion closed, erasing
+  nothing. The job first asks the worker to pre-erase (mark the account's voice
+  `deleting`, end every upload session, wait until no write in flight before the marking
+  can still land, `ACCOUNT_SETTLE_SECONDS` after it and at once when nothing was in
+  flight, then delete its stored audio and voice rows), and the erase, after locking
+  the account row, refuses to run until that is on record; after the erase, a
+  post-erase sweep must report nothing left before native cleanup. Each call names the
+  deletion, which the worker checks before acting. A call works until it is done or its
+  budget is spent and then answers not finished; the job calls again in the same run
+  while its deadline allows a whole call, else in its next run
+  ([voice](voice.md#deletion)). Not finished leaves the deletion incomplete but not
+  failed, and logs no error. A purge that fails (no answer, a 5xx, an answer it cannot
+  read) leaves the operation incomplete and retryable, logged as unexpected. Each step
+  is called until it finishes, and is then recorded done once per operation and never
+  called again for it.
+- So a voice account's deletion completes in the first `milton-finish` run that takes
+  it, 10 to 25 minutes after the person confirmed, unless that run cannot finish it
+  (storage larger than its calls delete, more than 16 operations waiting, a failure);
+  each later run, 15 minutes on, continues it.
 - No sign-in recreates a deleted account: once the deletion is past `pending`,
   admission makes no account for that identity, even for a sign-in native read before
   the refusal ([accounts](accounts.md#admission)).
@@ -178,7 +176,9 @@ in. So the Cloud Run job `milton-finish` (`server/scripts/finish.ts`, every 15 m
   request still at work), at most 16, and advances each with the same step code a
   person's retry runs, starting none after `BUDGET_MS` and no voice purge call that
   could end after `RUN_DEADLINE_MS`, inside its task timeout (`TASK_TIMEOUT_MS`, all in
-  `server/scripts/finish.ts`). It selects by progress, never by
+  `server/scripts/finish.ts`). It is the voice purge's only caller: a deletion that
+  needs the purge goes past Stripe's step only here, so the person's request leaves it
+  at `stripe-ended`, which this selects. It selects by progress, never by
   account, and every step stays pinned to the row's own identity and incarnation.
 - Runs take turns. The operations are ordered oldest first, and each quarter-hour's run
   starts 16 further along, wrapping round. So when more than 16 wait, each gets a run
@@ -202,8 +202,12 @@ in. So the Cloud Run job `milton-finish` (`server/scripts/finish.ts`, every 15 m
   `{"severity":"ERROR","message":"lifecycle_stalled","count":n}`, which pages
   ([alerts](deploy/alerts.md)). It exits 0 when single operations fail (a Stripe outage
   fails them for a while) and 1 when it cannot start or cannot read the operations.
-- The retry pages say the person can leave: "Retry to finish, or close this page: Milton
-  keeps retrying on its own until it is done." A row still at `pending`, written before
+- The retry pages, after a step failed (503), say the person can leave: "Retry to
+  finish, or close this page: Milton keeps retrying on its own until it is done." A
+  deletion that failed nothing but is left to this job (its voice purge, or native rows
+  left after the request's calls) answers 202 with no Retry button: "Account deletion
+  has started. Access has been stopped. Milton finishes it on its own within about half
+  an hour; you need do nothing more." A row still at `pending`, written before
   starting became one transaction (2026-12-09), keeps the old wording, since the job does
   not continue it; the code that advances one stays.
 

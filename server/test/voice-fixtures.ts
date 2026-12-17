@@ -166,18 +166,20 @@ export function fakeGcs() {
   };
 }
 
-/** Every enqueue as asked, with the name Cloud Tasks would give it. */
+/** Every task created, with the name Cloud Tasks gives it. A name already
+ * used is refused (false) and queues nothing, as Cloud Tasks answers 409 for
+ * a name it holds or held recently. */
 export function fakeTasks() {
   const queued: { stage: Stage; task: StageTask; at?: Date; name: string }[] =
     [];
+  // Kept apart from `queued`, which a caller may drain as tasks run.
+  const names = new Set<string>();
   const queue: TaskQueue = {
     async enqueue(stage, task, { at, round } = {}) {
-      queued.push({
-        stage,
-        task,
-        ...(at ? { at } : {}),
-        name: taskName(stage, task, round),
-      });
+      const name = taskName(stage, task, round);
+      if (names.has(name)) return false;
+      names.add(name);
+      queued.push({ stage, task, ...(at ? { at } : {}), name });
       return true;
     },
   };

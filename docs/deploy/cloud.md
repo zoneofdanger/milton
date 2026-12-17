@@ -145,8 +145,9 @@ mail records stay unchanged. Validate URL maps with
 `gcloud compute url-maps validate --global --load-balancing-scheme=EXTERNAL_MANAGED --source=<file>`
 before importing them; adding a `tests:` list (host, path, `expectedOutputUrl`,
 `expectedRedirectResponseCode`) to a scratch copy checks where each host goes. ⚠
-`https-routing.yaml` does not hold the `auth.meetmilton.com` host rule: it sends every
-host but app to `milton-mcp`, so importing it as it is would route the auth host to MCP.
+`https-routing.yaml` does not hold the `auth.meetmilton.com` host rule: it sends app to
+`milton-app`, voice to `milton-voice` and every other host to `milton-mcp`, so importing
+it as it is would route the auth host to MCP.
 Export the live map first and work from that.
 
 **DMARC (Peter's go, 2026-11-09):** Cloudflare DMARC Management is enabled for
@@ -320,12 +321,17 @@ Live since 2026-12-16 ([voice](../voice.md); what serves now is in
   the queue's dispatches plus one for a reap pass and one for a purge call
   ([voice](../voice.md#the-worker); the numbers are in `voice-runtime.json`). Its ingress is `all`, because Cloud
   Tasks, Cloud Scheduler and the other services call its `run.app` address; only
-  `milton-voice-tasks@` (tasks and the reap job), `milton-app@` and `milton-admit@`
-  (deletion's purge) hold `roles/run.invoker`.
+  `milton-voice-tasks@` (tasks and the reap job), `milton-admit@` (deletion's purge,
+  which only `milton-finish` calls) and `milton-app@` hold `roles/run.invoker`. The
+  app no longer calls the worker; its binding stays for a rollback of the voice
+  hardening release and goes with that release's last step
+  ([releases](releases.md#the-voice-hardening-release-0020)).
 - **The settings the worker relies on** (each service's instances, timeout,
   concurrency, ingress and invokers; the queue's dispatch cap, retries and state; the
-  reap job's schedule, deadline, retries, state, method, target and OIDC audience; the
-  bucket's lifecycle rules, soft delete, versioning, public access prevention and uniform access)
+  reap job's schedule, deadline, retries, state, method, target, OIDC audience and that
+  it sends the worker secret header; the bucket's lifecycle rules, soft delete,
+  versioning, public access prevention, uniform access and every grant of a role that
+  reads or writes its objects, Gemini's with its condition)
   are recorded in `server/deploy/voice-runtime.json`, which a
   test holds to the code's constants and `server/scripts/voice-runtime.ts` compares with
   production ([releases](releases.md#before-a-release)). This page does not repeat its
@@ -344,7 +350,8 @@ Live since 2026-12-16 ([voice](../voice.md); what serves now is in
   the window transcripts kept under `stt-raw/` (JSON). The worker hands Gemini only
   FLAC: a whole track as `audio/<account>/<recording>/<track>.flac` (`audioObject` in
   `server/src/voice/gcs.ts`) or a window as
-  `stt-raw/<account>/<recording>/<track>-<n>[.<half>].flac` (`sttRawObject`); every
+  `stt-raw/<account>/<recording>/<track>-<n>[.<part>]-<hash>.flac` (`sttRawObject`,
+  the hash of the track's bytes, provider and window bounds); every
   kept transcript under the same `stt-raw/` prefix ends in `.json`
   (`sttResultObject`). So the binding is due to carry this IAM condition (title
   `gemini-reads-sent-audio`), applied as a release step
@@ -359,7 +366,7 @@ Live since 2026-12-16 ([voice](../voice.md); what serves now is in
 
   A prefix alone cannot leave the kept transcripts out, as windows and transcripts
   share `stt-raw/<account>/<recording>/`; the `.flac` suffix does. Until the lead
-  applies it, the bucket-wide grant stands.
+  applies it, the bucket-wide grant stands, and the drift check reports it.
 
 - **Queue `milton-voice`** (Cloud Tasks, `us-east4`; dispatch cap, attempts and backoff
   in `voice-runtime.json`). Both voice service accounts may enqueue
@@ -375,8 +382,10 @@ Live since 2026-12-16 ([voice](../voice.md); what serves now is in
 - **Secrets:** `milton-voice-env` / `milton-voice-key` and `milton-voice-worker-env` /
   `milton-voice-worker-key`, each readable only by its own service account. Two shared
   values never equal each other: `VOICE_WORKER_SECRET` (Cloud Tasks and the reap job)
-  and `VOICE_PURGE_SECRET` (app, admission and `milton-finish`, for deletion's purge);
-  the worker holds both, the others only the purge secret with `VOICE_WORKER_URL`.
+  and `VOICE_PURGE_SECRET` (admission's configuration, which `milton-finish` runs
+  with, for deletion's purge); the worker holds both, admission and the job only the
+  purge secret with `VOICE_WORKER_URL`. The app's mount of the two is unread since
+  the voice hardening release and goes with that release's last step.
   To rotate the worker secret without refusing tasks already queued under it (they
   carry it in their headers) or the reap job: give the worker the new value as
   `VOICE_WORKER_SECRET` and the old one as `VOICE_WORKER_SECRET_PREVIOUS` (optional; 32
@@ -387,10 +396,10 @@ Live since 2026-12-16 ([voice](../voice.md); what serves now is in
   `VOICE_WORKER_SECRET_PREVIOUS` from the worker. The secret is taken only in that
   header, never as a bearer. The purge secret rotates the same way: the worker gets the
   new value as `VOICE_PURGE_SECRET` and the old one as `VOICE_PURGE_SECRET_PREVIOUS`
-  (optional; 32 to 512 characters, never a worker secret), so it admits both; then the
-  app, admission and `milton-finish` get the new `VOICE_PURGE_SECRET`; then, once all
-  three serve it, remove `VOICE_PURGE_SECRET_PREVIOUS` from the worker. A deletion
-  whose purge is refused meanwhile stops with a 503 and finishes on a later attempt.
+  (optional; 32 to 512 characters, never a worker secret), so it admits both; then
+  admission and `milton-finish` get the new `VOICE_PURGE_SECRET`; then, once both
+  serve it, remove `VOICE_PURGE_SECRET_PREVIOUS` from the worker. A deletion whose
+  purge is refused meanwhile stays incomplete and finishes in a later run.
   The voice services use no Cloud KMS key: own-provider keys were removed, and none was
   ever stored.
 - **Edge:** serverless NEG and backend `milton-voice` (with the HSTS header), URL-map

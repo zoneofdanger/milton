@@ -11,6 +11,7 @@ import {
   LEASE_SECONDS,
   OVERDUE_LINE_SECONDS,
   REAP_MARGIN_SECONDS,
+  RETRY_SECONDS,
 } from "../src/voice/store";
 import { DISPATCH_DEADLINE } from "../src/voice/tasks";
 import {
@@ -74,6 +75,15 @@ test("the committed voice settings hold every relation the code relies on", () =
     "staging/": 1,
     "stt-raw/": 1,
   });
+  // A kept window outlives the stage's whole schedule: every slot's wait
+  // plus each of its tries at their longest. One the bucket deleted first
+  // reads as never kept and is paid for again, as progress. (Tries that keep
+  // new windows use no slot, so a long call can run past this; the person's
+  // Retry starts the schedule again.)
+  expect(
+    RETRY_SECONDS.reduce((sum, s) => sum + s, 0) * 1000 +
+      (RETRY_SECONDS.length + 1) * STAGE_TIMEOUT_MS,
+  ).toBeLessThan(settings.bucket.deleteAfterDays["stt-raw/"]! * 86_400_000);
   expect(worker.invokers).toContain(
     `serviceAccount:${settings.scheduler.invoker}`,
   );
@@ -180,6 +190,54 @@ const live = (): Described => ({
       ],
     },
   },
+  // As `gcloud storage buckets get-iam-policy` answers once the release
+  // step has narrowed Gemini's read; the bucket's own convenience grants
+  // beside them.
+  bucketPolicy: {
+    version: 3,
+    etag: "CAE=",
+    bindings: [
+      ...[...new Set(settings.bucket.objectAccess.map((g) => g.role))].flatMap(
+        (role) => {
+          const grants = settings.bucket.objectAccess.filter(
+            (g) => g.role === role && !g.condition,
+          );
+          return grants.length
+            ? [{ role, members: grants.map((g) => g.member).reverse() }]
+            : [];
+        },
+      ),
+      ...settings.bucket.objectAccess.flatMap((g) =>
+        g.condition
+          ? [
+              {
+                role: g.role,
+                members: [g.member],
+                // Wrapped, as a folded YAML file leaves it.
+                condition: {
+                  title: g.condition.title,
+                  description: "Only the FLAC the voice worker hands Gemini",
+                  expression: g.condition.expression
+                    .replace(" && (", " &&\n(")
+                    .replace(" || (", " ||\n  ( "),
+                },
+              },
+            ]
+          : [],
+      ),
+      {
+        role: "roles/storage.legacyBucketOwner",
+        members: [
+          `projectEditor:${settings.project}`,
+          `projectOwner:${settings.project}`,
+        ],
+      },
+      {
+        role: "roles/storage.legacyBucketReader",
+        members: [`projectViewer:${settings.project}`],
+      },
+    ],
+  },
 });
 
 test("the drift check names each setting production does not hold, and never a value outside the file", () => {
@@ -241,6 +299,12 @@ test("the drift check names each setting production does not hold, and never a v
   ).status.latestCreatedRevisionName = "fictional-00003";
   expect(drift(settings, failed)).toEqual([
     "milton-voice: the latest revision is not ready",
+  ]);
+  // A status without the field is named as such, not as not ready.
+  delete (failed.services["milton-voice"]!.service as any).status
+    .latestCreatedRevisionName;
+  expect(drift(settings, failed)).toEqual([
+    "milton-voice: the status has no latestCreatedRevisionName",
   ]);
   expect(lines.join("\n")).not.toContain("secret");
   // The invoker check disabled on the worker opens it to anyone, though its
@@ -347,4 +411,58 @@ test("the reap job may call any of the worker's listed addresses, with that addr
     "bucket milton-voice-app: versioningEnabled is true, the file says false",
   ]);
   expect(lines.join("\n")).not.toContain("run.app");
+});
+
+test("the reap job must send the worker's secret, and the bucket must grant object access to exactly the file's members, Gemini's read only under its condition", () => {
+  // The header's name in any case; its value is never printed.
+  const lower = live();
+  const headers = (lower.scheduler as any).httpTarget.headers;
+  delete headers["X-Voice-Worker-Secret"];
+  headers["x-voice-worker-secret"] = "fictional-secret-never-printed";
+  expect(drift(settings, lower)).toEqual([]);
+  headers["x-voice-worker-secret"] = "";
+  expect(drift(settings, lower)).toEqual([
+    "scheduler milton-voice-reap: sends no x-voice-worker-secret header",
+  ]);
+  delete (lower.scheduler as any).httpTarget.headers;
+  expect(drift(settings, lower)).toEqual([
+    "scheduler milton-voice-reap: sends no x-voice-worker-secret header",
+  ]);
+  // Before the release step: Gemini's read is bucket-wide, which is drift.
+  const gemini = settings.bucket.objectAccess.find((g) => g.condition)!;
+  const before = live();
+  const policy = before.bucketPolicy as any;
+  const viewer = policy.bindings.find((b: any) => b.condition);
+  delete viewer.condition;
+  expect(drift(settings, before)).toEqual([
+    `bucket milton-voice-app: does not grant roles/storage.objectViewer to ${gemini.member} under condition "gemini-reads-sent-audio"`,
+    `bucket milton-voice-app: also grants roles/storage.objectViewer to ${gemini.member} unconditionally`,
+  ]);
+  // A condition of the same title that reads more, an extra reader and a
+  // custom role are named; a role that cannot read objects is not.
+  const wider = live();
+  const bindings = (wider.bucketPolicy as any).bindings;
+  bindings.find((b: any) => b.condition).condition.expression =
+    'resource.type == "storage.googleapis.com/Object"';
+  bindings.push(
+    { role: "roles/storage.objectViewer", members: ["allUsers"] },
+    {
+      role: "projects/fictional/roles/reader",
+      members: ["user:fictional@example.com"],
+    },
+    {
+      role: "roles/storage.legacyBucketReader",
+      members: ["user:fictional@example.com"],
+    },
+  );
+  expect(drift(settings, wider)).toEqual([
+    `bucket milton-voice-app: does not grant roles/storage.objectViewer to ${gemini.member} under condition "gemini-reads-sent-audio"`,
+    `bucket milton-voice-app: also grants roles/storage.objectViewer to ${gemini.member} under condition "gemini-reads-sent-audio" with another expression than the file's`,
+    "bucket milton-voice-app: also grants roles/storage.objectViewer to allUsers unconditionally",
+    "bucket milton-voice-app: also grants projects/fictional/roles/reader to user:fictional@example.com unconditionally",
+  ]);
+  // A policy that could not be read grants nothing the file declares.
+  expect(drift(settings, { ...live(), bucketPolicy: {} })).toHaveLength(
+    settings.bucket.objectAccess.length,
+  );
 });

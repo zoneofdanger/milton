@@ -85,12 +85,13 @@ const KEPT_VERSION = 1;
  * time costs at most 5 paid calls (one more for each Retry while its count is
  * kept) rather than one on every try of the whole schedule. An unreadable
  * reply usually reads on the next call, so one costs its try nothing more.
- * Why 5: a short call makes no other progress, so its tries follow the
- * schedule (store.ts, RETRY_SECONDS) from its first: 0 s, 30 s, 2.5 min,
- * 17.5 min and about 77 min. Five ride out a provider answering broken
- * replies for over an hour, where 3 (2.5 min) failed every short call in
- * flight during a few minutes of it; a 5xx outage still gets the whole
- * schedule. */
+ * Why 5: a try that ends with an unreadable reply waits by that window's own
+ * count (store.ts, release: RETRY_SECONDS[count - 1]), whatever else the try
+ * kept, so the window's calls fall at 0 s, 30 s, 2.5 min, 17.5 min and about
+ * 77 min in a short call and a long one alike. Five ride out a provider
+ * answering broken replies for over an hour, where 3 (2.5 min) failed every
+ * call in flight during a few minutes of it; a 5xx outage still gets the
+ * whole schedule. */
 export const UNREADABLE_TRIES = 5;
 
 /** A window's kept transcript, as stored under stt-raw/ (sttResultObject);
@@ -409,6 +410,10 @@ export async function transcribeRecording(
      * (never over a kept form this revision cannot use): the try's progress,
      * which a retry does not pay for again. */
     onWindowKept?: () => void;
+    /** Called with a window's count of unreadable replies (UNREADABLE_TRIES)
+     * each time one arrives, this one included: the try's wait follows the
+     * highest (store.ts, release). */
+    onUnreadable?: (count: number) => void;
     /** Whether the stage's lease still holds; asked before every window
      * written and every provider call. */
     verifyActive?: () => Promise<boolean>;
@@ -539,6 +544,10 @@ export async function transcribeRecording(
       return reused.utterances;
     }
     const unreadable = typeof reused === "object" ? reused.unreadable : 0;
+    // Its last allowed reply kept while a sibling's error that may pass
+    // ended the try: it fails now, paying for nothing more.
+    if (unreadable >= UNREADABLE_TRIES)
+      throw new TranscriptionError("malformed_response", false);
     if (part && !timeFor(sentMs(w))) throw new DeadlineError();
     // A whole track in one window is sent as uploaded; a window of a
     // longer one is written as its own file for the provider to read.
@@ -607,6 +616,7 @@ export async function transcribeRecording(
           // marker is progress, as a kept transcript is: no try pays for
           // that call again. An unreadable count is not: a window
           // unreadable every time would then waive slots until it ran out.
+          // Its count sets the try's wait (onUnreadable).
           try {
             if (error instanceof TranscriptionError && error.code === "blocked")
               await keep({ v: KEPT_VERSION, blocked: true });
@@ -614,6 +624,7 @@ export async function transcribeRecording(
               error instanceof TranscriptionError &&
               error.code === "malformed_response"
             ) {
+              deps.onUnreadable?.(unreadable + 1);
               await keep({ v: KEPT_VERSION, unreadable: unreadable + 1 });
               if (unreadable + 1 >= UNREADABLE_TRIES)
                 throw new TranscriptionError(

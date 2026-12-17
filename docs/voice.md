@@ -108,8 +108,9 @@ client. Both services serve in production; which revisions serve is in
   `018` and `012` granted on them), and may run only the native `binding_status` check.
 - MCP may read transcripts, speakers, summaries and chunks, and whether the account
   lets AIs read them; never usage or an operational column.
-- The app reads only `voice_accounts.user_id` (which accounts touched voice, so deletion
-  can fail closed) and records the purge in `milton_app.voice_purge`.
+- The app's login (the app and `milton-finish`) reads only `voice_accounts.user_id`
+  (which accounts touched voice, so deletion can fail closed) and records the purge in
+  `milton_app.voice_purge`.
 - The voice login reads, never writes, the deletion a purge names: `kind`, `user_id`
   and `progress` of `milton_app.lifecycle`, and the account and step times of
   `milton_app.voice_purge` (owner file 019).
@@ -132,7 +133,8 @@ statement timeout (its pool sets the same 30 s).
   `invalid_token`, as a missing or expired token does, with the message "Sign in to
   Milton Voice again." and
   `WWW-Authenticate: Bearer error="invalid_token", scope="milton:voice"` (a request
-  with no `Authorization` header gets the bare `Bearer scope="milton:voice"`). A voice
+  with no `Authorization` header gets the bare `Bearer scope="milton:voice"` and
+  `unauthorized` in the body). A voice
   token without `milton:voice` answers 403 `insufficient_scope`. Every route needs the
   same token; there is no read-only access. Errors are JSON: `{error, message, …}`.
 - `POST /v1/recordings` takes the Mac app's recording id, capture mode, recording time,
@@ -211,7 +213,9 @@ statement timeout (its pool sets the same 30 s).
   person or stage makes takes the account's next `sync_seq`. The readable recordings'
   speakers, segments and summaries are read 10 recordings at a time
   (`SYNC_CONTENT_BATCH`), three queries a batch, and rendering stops at the byte
-  budget. A summarize stage moving a recording to `summarizing` takes a new `sync_seq` on purpose: the Mac app
+  budget. A page's rows and their content are read in one read-only `REPEATABLE READ`
+  transaction, so a recording deleted between the two reads is served whole and its
+  tombstone comes on a later page, never `ready` with an empty transcript. A summarize stage moving a recording to `summarizing` takes a new `sync_seq` on purpose: the Mac app
   shows the status and files `summarizing` under processing. Whether AIs may read
   transcripts (`mcp_transcripts_enabled`) does not touch the API: AIs reach transcripts
   only through MCP's tools, which enforce it, and the Mac app keeps syncing.
@@ -311,10 +315,14 @@ once its windows end (detached, not left for the collector).
     twice; keeping one where none was is progress, as a kept transcript is. A reply the
     model refused (`blocked`) keeps a marker too, so a Retry within the bucket's one
     day fails it again without paying. A paid reply that could not be read
-    (`malformed_response`) keeps a count of such replies for that window and audio; it
-    is tried again like any error that may pass, and the `UNREADABLE_TRIES`th fails the
-    recording, not retried, so a window unreadable every time costs at most that many
-    paid calls (and one more for each Retry while the count is kept). The count is not progress. Known limit: one blocked window fails the whole
+    (`malformed_response`) keeps a count of such replies for that window and audio. The
+    try's next is due after `RETRY_SECONDS[count - 1]` (the highest count a window
+    reached in it), whether or not it kept other windows, so the window's calls are
+    spaced the same in a short call and a long one (0 s, 30 s, 2.5 min, 17.5 min, about
+    77 min); the count is not progress, so the try uses a slot unless it kept new
+    windows. The `UNREADABLE_TRIES`th fails the recording, not retried, so a window
+    unreadable every time costs at most that many paid calls (and one more for each
+    Retry while the count is kept). Known limit: one blocked window fails the whole
     recording; publishing around a gap is not built, as a transcript silently missing
     minutes is worse than a failure the person sees (no blocked reply has been seen).
   - **Kept windows.** Each window's transcript is kept as it returns, under `stt-raw/`
@@ -503,109 +511,88 @@ spend without bound.
   that row (each voice request takes the account's `users` row lock and inserts it first;
   an upload session is made only after the recording's create commits), so an account
   without one holds no voice storage, and its deletion makes no purge call, configured
-  or not. A required purge without its configuration (`VOICE_WORKER_URL` and
-  `VOICE_PURGE_SECRET` on the app and admission services, all or nothing) fails the
-  deletion closed: nothing is erased and the operation is never marked complete. The
-  erase rechecks this inside its transaction after locking the account's `users` row,
-  which a voice request's lock conflicts with, so a row committed after the first check
-  stops the erase until the pre-erase is on record, and a request still waiting for the
-  lock finds no account once the erase commits. Each call names the deletion
-  (`operation_id`), and the worker answers 403 and touches nothing unless the database
-  shows that deletion of that account at the phase's step (pre-erase: Stripe ended, or
-  writing erased with no pre-erase on record; post-erase: writing erased). Account
-  deletion calls the worker in two phases, each called until it finishes (up to
-  `PURGE_CALLS_PER_PHASE` calls a phase in one attempt) and then recorded once:
+  or not, and completes in the person's request.
+- Only `milton-finish` calls the purge. For an account that needs it, the person's
+  request ends Stripe and stops (202); the job does the rest
+  ([deletion](deletion.md#finishing-what-stalled)). A required purge without its
+  configuration on the job (`VOICE_WORKER_URL` and `VOICE_PURGE_SECRET`, admission's
+  payload, all or nothing) fails the deletion closed: nothing is erased and the
+  operation is never marked complete. The erase rechecks the requirement inside its
+  transaction after locking the account's `users` row, which a voice request's lock
+  conflicts with, so a row committed after the first check stops the erase until the
+  pre-erase is on record, and a request still waiting for the lock finds no account once
+  the erase commits. Each call names the deletion (`operation_id`), and the worker
+  answers 403 and touches nothing unless the database shows that deletion of that
+  account at the phase's step (pre-erase: Stripe ended, or writing erased with no
+  pre-erase on record; post-erase: writing erased). Two phases, each called until it
+  finishes and then recorded once:
   - pre-erase, after Stripe and before the account's rows are erased: the account is
     marked `deleting` and, at that first marking only, the stage version of every
     recording leased or in a stage moves on, so no request writes and no stage
-    publishes from then on (and no try takes a lease, so later calls fence nothing); every open
-    upload session is ended through the same bounded pool as deletes
-    (`DELETE_CONCURRENCY`), and each recording's sessions are forgotten as soon as all
-    of its own are ended (a failed abort fails the call, the rest kept for its retry),
-    so a retry does not start over. No abort starts in the last `UPLOAD_CLEAR_MS` of the
-    call's budget, and forgetting the ended sessions has that long of its own, so aborts
-    that landed are recorded even when the budget ran out around them; as that bound is
-    its own, its failure (its own timeout included) is a fault, answered 5xx. The marking also records whether a write could
-    still be in flight: a stage holding a lease, an upload not yet finalized, an upload
-    session a removed recording still holds (the reaper ends it later, so its bytes may
-    still be landing however long ago it was removed), or a recording changed within
-    `ACCOUNT_SETTLE_SECONDS`. If so, the account's `voice_accounts.writes_settle_at` is
-    set that far ahead (`ACCOUNT_SETTLE_SECONDS` bounds the longest write that passed
-    its check before the marking: a stage's `stt-raw/` write, `STT_WRITE_TIMEOUT_MS`, or
-    a finalize request's copies into `audio/`, bounded by the voice API's request
-    timeout, `API_REQUEST_TIMEOUT_MS`, plus a margin for Cloud Storage to finish a
-    request already sent; chosen, not measured), and until then the call answers 200
-    `{"finished":false}` there, sweeping and deleting nothing, since a later write
-    would need another sweep anyway. With nothing in flight it is the marking itself.
-    Once settled, its `staging/`, `audio/` and `stt-raw/` objects are deleted
-    (`DELETE_CONCURRENCY` at once, up to `DELETE_PREFIX_LIMIT` a prefix a call; the first
-    failed delete fails the call), then its recordings in batches of `PURGE_ROW_BATCH`,
-    each statement taking their transcripts, speakers, summaries, chunks and
-    reservations with them through the foreign keys' indexes, so the erase's one
-    cascade from `users` (the app login's statement timeout) has little left on a
-    large account. The erase refuses to run until the pre-erase is on record.
-  - post-erase, once the rows are gone: nothing can still land, so it makes one
-    sweep of those prefixes at once and answers what remains (`{"remaining":n}`, or
-    `{"finished":false}` when objects remain and it deleted none); the deletion goes on
-    only when nothing does. So once an account's deletion completes no object of it
-    exists or can appear; a recording's deletion is confirmed the same way, from a
-    clear begun at least `RECORDING_SETTLE_SECONDS` after `deleted_at` (it bounds the
-    deletion's own transaction, a dozen statements each ended by the voice login's
-    statement timeout, then the write's `STT_WRITE_TIMEOUT_MS` and the margin to land).
-  - No call sleeps. Everything one call does, its storage calls and database
-    statements, ends within `PURGE_BUDGET_MS` (forgetting ended upload sessions within
-    `UPLOAD_CLEAR_MS` after it): before each statement its timeout is set
-    to what is left of the budget, and none starts once it is spent, so a transaction's
-    statements together never outrun it (`transaction_timeout` would end the
-    connection, not the statement); its COMMIT runs under the login's own timeout, set
-    back after the last statement, so a commit is never cancelled at the few
-    milliseconds that statement had (why, beside `bounded`). After its first statement, no database step (the
-    marking, a batch of recordings) starts with less than `PURGE_STEP_MIN_MS` left, as
-    one bounded by a few milliseconds would only be cancelled and rolled back (the
-    margin's reason is beside it). One that runs out answers `{"finished":false}`, keeping what it
-    did, and is retried. Running out means the budget is spent, and the call stopped by
-    it: between steps (or under that margin before one), a storage call (`TimeoutError` or `AbortError`), or a statement
-    the database cancelled (SQLSTATE 57014, which the store marks: `statementCancelled`);
-    each prints one WARNING line, `voice_purge_out_of_time` with the phase only, never
-    the account or operation. Any other error answers 5xx even with the budget nearly
-    spent, and so does a timeout or cancel with budget left (a metadata token's own 5 s,
-    a statement cancelled for another reason), so a fault is never read as time. The
-    orphan sweep reads its own budget the same way. A statement cancelled at the
-    budget it was bounded by prints no store `unexpected_error` line (the store is told
-    its deadline for the whole transaction, each `set_config`, the reset and a ROLLBACK
-    included: `withStatementDeadline`), so a purge out of time opens no release
-    gate; one cancelled with budget left prints it, code 57014, as any database error
-    does. The app waits at most `PURGE_TIMEOUT_MS` for an answer, so a
-    person's request (milton-app's request timeout) holds both calls, and advancing an
-    operation starts no purge call that could end after its caller's deadline:
-    `APP_ADVANCE_MS` from when a person's request begins to find or start the operation, `RUN_DEADLINE_MS` into a `milton-finish`
-    run (under its `TASK_TIMEOUT_MS`), which starts no operation after `BUDGET_MS`
-    (room for one operation: Stripe's calls, two purge calls and the erase's `ERASE_MS`). A call of either
-    phase that ran out of its budget after deleting something (objects or rows) answers
-    `{"finished":false,"more":true}` (objects left after it deleted some, `{"remaining":n}`,
-    is read the same way), and its caller calls again at once while its deadline leaves room for another
-    call, up to `PURGE_CALLS_PER_PHASE` calls a phase in one advance, so a large account finishes
-    in one `milton-finish` run or a few rather than one slice per run. One that ran out
-    having deleted nothing (a storage call that hung, a database too slow), or left
-    objects it could not delete, answers `{"finished":false}` alone, as waiting for writes to settle does; that, or a 429,
-    ends the attempt, as another call at once could only wait or hang again. A deletion
-    stopped this way is not finished and its next attempt goes on.
+    publishes from then on (and no try takes a lease, so later calls fence nothing).
+    Every open upload session is ended through the same bounded pool as deletes
+    (`DELETE_CONCURRENCY`), and each recording's sessions are forgotten once all of its
+    own are ended, also when another abort failed (a failed abort fails the call, the
+    rest kept for its retry), so a retry does not start over. The marking also records
+    whether a write could still be in flight: a stage holding a lease, an upload not yet
+    finalized, an upload session a removed recording still holds (the reaper ends it
+    later, so its bytes may still be landing however long ago it was removed), or a
+    recording changed within `ACCOUNT_SETTLE_SECONDS`. If so, the account's
+    `voice_accounts.writes_settle_at` is set that far ahead (`ACCOUNT_SETTLE_SECONDS`
+    bounds the longest write that passed its check before the marking: a stage's
+    `stt-raw/` write, `STT_WRITE_TIMEOUT_MS`, or a finalize request's copies into
+    `audio/`, bounded by the voice API's request timeout, `API_REQUEST_TIMEOUT_MS`,
+    plus a margin for Cloud Storage to finish a request already sent; chosen, not
+    measured), and the call waits until then before it sweeps or deletes anything, as a
+    later write would need another sweep; with less of its budget left than that, it
+    answers not finished at once. With nothing in flight it is the marking itself.
+    Then its `staging/`, `audio/` and `stt-raw/` objects are deleted (`DELETE_CONCURRENCY`
+    at once, up to `DELETE_PREFIX_LIMIT` a prefix a pass; the first failed delete fails
+    the call), then its recordings in batches of `PURGE_ROW_BATCH`, each statement taking
+    their transcripts, speakers, summaries, chunks and reservations with them through
+    the foreign keys' indexes, so the erase's one cascade from `users` (the app login's
+    statement timeout) has little left on a large account. The erase refuses to run
+    until the pre-erase is on record.
+  - post-erase, once the rows are gone: nothing can still land, so it deletes those
+    prefixes at once; the deletion goes on only when nothing is left. So once an
+    account's deletion completes no object of it exists or can appear; a recording's
+    deletion is confirmed the same way, from a clear begun at least
+    `RECORDING_SETTLE_SECONDS` after `deleted_at` (it bounds the deletion's own
+    transaction, a dozen statements each ended by the voice login's statement timeout,
+    then the write's `STT_WRITE_TIMEOUT_MS` and the margin to land).
+  - A call answers 200 `{"finished":true}` once nothing is left, or 200
+    `{"finished":false}`, keeping what it did, when its `PURGE_BUDGET_MS` is spent
+    (checked between passes and batches; its statements run under the voice login's
+    own timeout) or a pass left objects it deleted none of. The job waits at most
+    `PURGE_TIMEOUT_MS` for an answer (the budget, a batch begun just before it ran out,
+    the ID token and the reply; the reasons are beside both, in `purge-client.ts`) and
+    starts no call that could end after the run's `RUN_DEADLINE_MS`. A call that
+    answered not finished after working its whole budget is made again at once while
+    that deadline allows; a sooner one (objects it could not delete, Cloud Run's 429 when
+    no worker instance is free) waits for the job's next run, as another call now would
+    answer the same.
+  - The client counts a phase finished only on `{"finished":true}`: any other 2xx body
+    it can read is not finished, so a worker from before this answer (`{"remaining":n}`,
+    `{"finished":false,"more":true}`) is never taken as done
+    ([releases](deploy/releases.md#the-voice-hardening-release-0020)).
   - Not finished is expected, not a fault: the worker answers it 200 (a 5xx from the
-    purge route means something is wrong), and Cloud Run's 429, no worker instance free,
-    is read the same way, as the worker did nothing; the app and `milton-finish` leave the
-    deletion incomplete but not failed, logging nothing: the person gets the "Finish
-    account deletion" page with 202, and the job counts it neither finished nor failed.
-    One that stays unfinished pages through `lifecycle_stalled` once it is 24 hours old
+    purge route means something is wrong), and `milton-finish` counts the deletion
+    neither finished nor failed, logging nothing. One that stays unfinished pages
+    through `lifecycle_stalled` once it is 24 hours old
     ([deletion](deletion.md#finishing-what-stalled)).
   - The last backstop is the orphan sweep: an object of a deleted account that still
     appeared (a Cloud Storage request that outlived its bound) is found within a day by
     the reaper's walk of the bucket and deleted.
 - `milton_app.voice_purge` (owner file `019-voice-purge.up.sql`) keeps, per deletion
   operation, the account id and when the pre-erase and the post-erase sweep finished,
-  so a retry (the person's or `milton-finish`'s) resumes where it stopped. It cascades
-  from the lifecycle operation, not from `users`, so the sweep can still find the
-  account's storage after its rows are gone. The lifecycle's five progress states do
-  not change. A purge that fails leaves the operation incomplete and retryable.
+  so the job's next run resumes where it stopped. It cascades from the lifecycle
+  operation, not from `users`, so the sweep can still find the account's storage after
+  its rows are gone. The lifecycle's five progress states do not change. A purge that
+  fails leaves the operation incomplete and retryable.
+- Writing erased with no pre-erase on record is a state only callers from before the
+  voice hardening release make; the job runs the pre-erase for it (the worker admits it
+  at that step, and the marking answers at once for an account already gone), then
+  the post-erase.
 - For a `run.app` worker the purge call carries a Google ID token in
   `X-Serverless-Authorization` for Cloud Run's invoker check.
 
@@ -684,13 +671,8 @@ reason.
 - `voice_usage_reservations` stays its own table: a reservation is made at admission,
   settled at publish or failure and moved to the current period by a Retry, apart from
   the recording's row.
-- The purge runs inside the person's deletion request, with its budget, margins and
-  call cap, and keeps its three answer shapes (`{"remaining":n}`, `{"finished":false}`,
-  `{"finished":false,"more":true}`) and its callers' `PURGE_CALLS_PER_PHASE` cap until
-  the voice hardening release has passed; then one shape, `{finished, more}`, no call
-  cap, and, if it still earns it, purging only from `milton-finish`.
 - `milton-voice-worker` scales from zero, so a purge call that waits on a cold start can
-  time out at its client; the deletion's next attempt finishes it.
+  time out at its client; the job's next run finishes it.
 - The reaper takes the account's and the row's locks to recheck a stage that is only
   waiting its turn, which it then leaves alone (at most `REAP_BATCH` a pass); no
   contention has been measured.
@@ -736,18 +718,23 @@ reason.
   audio and an orphan cleared; paused audio kept), and a dual-track call returned as
   one part per track stored as alternating turns, with an echo on the mic tagged as
   bleed on its own.
-- `server/test/voice-deletion.test.ts` runs account deletion through the app with the
-  worker behind its purge: pre-erase while the account exists, post-erase after, both on
-  record, a purge outage that erases nothing until a retry finishes, and deletion failing
-  closed without the purge configured, on a failed upload abort, or for a forged purge.
+- `server/test/voice-deletion.test.ts` runs account deletion through the app and
+  `milton-finish` with the worker behind its purge: the person's request answering 202
+  without calling it, pre-erase while the account exists, post-erase after, both on
+  record, a call made again in the run only after its whole budget (an old worker's
+  answers waiting for the next run), a purge outage that erases nothing and is logged
+  until the next run finishes, deletion failing closed without the purge configured, on
+  a failed upload abort, or for a forged purge, and writing erased with no pre-erase on
+  record.
 - `server/test/voice-adapters.test.ts` drives the real Google adapters against a
   stand-in `fetch`: Cloud Storage (head, a pinned range, a two-call rewrite, an upload
   session refused outside Cloud Storage, errors carrying only a status, and a prefix
   clear deleting 16 at once that fails on any refused delete), the Cloud Tasks task
   (name, secret header, OIDC audience, 409 as already queued), the metadata access
   and ID tokens (cached until 5 minutes before expiry, bad answers refused), the
-  purge call (its secret and a `run.app` worker's ID token; any failure one retryable
-  refusal), and both services' settings refusing startup when malformed.
+  purge call (its secret and a `run.app` worker's ID token; finished only on
+  `{"finished":true}`, an old worker's answers and a 429 not finished, any failure one
+  retryable refusal), and both services' settings refusing startup when malformed.
 - `server/test/voice-mcp.test.ts` calls the transcript tools through the MCP server: the
   tool lists, paging by cursor, search by speaker, pages under their byte limits that
   move past an oversized line, a first page whose summary leaves no room for a segment,
@@ -760,12 +747,13 @@ reason.
   `milton_mcp_runtime`, a second account with its own voice sign-in seeing nothing,
   disconnecting Milton Voice on Connected AIs ending its token, composite
   keys refusing cross-account rows even for the owner, and each login refused what its
-  grants leave out) and `voice-deletion-purge` (a deletion stopped by a purge outage
-  erases nothing; then pre-erase, a stage leased before it refused its publish, the erase,
+  grants leave out) and `voice-deletion-purge` (the person's request stops after
+  Stripe; a purge outage in the job's step erases nothing; then pre-erase with its wait
+  for writes in flight, a stage leased before it refused its publish, the erase,
   post-erase, and another account's rows, audio and upload untouched). Two deletion
-  stages elsewhere in the rehearsal delete accounts holding voice rows, so they run a
-  stand-in purge; `stripe-delete-retry-cleanup` first checks the deletion fails closed
-  without it.
+  stages elsewhere in the rehearsal delete accounts holding voice rows, so they run the
+  job's step with a stand-in purge; `stripe-delete-retry-cleanup` first checks it fails
+  closed without one.
 
 ## The voice package
 

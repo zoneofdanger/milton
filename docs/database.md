@@ -195,11 +195,8 @@ UPDATE(last_used_at)` on `connection_keys`, which owner file `020` revokes; on t
   force-exit deadline; the `milton-finish` job, which connects as the app's login with
   admission's payload, closes its pools when its run ends.
 - A database error the store does not map (`databaseFailure`) is logged once as
-  `unexpected_error` (class and code) and answered as unavailable. One exception: a
-  statement cancelled (SQLSTATE 57014) at or past a deadline its caller set as that
-  statement's timeout (`withStatementDeadline`; only the voice purge's bounded
-  statements, [voice](voice.md#deletion)) is not logged, as that caller answers it.
-  The same cancel with time left is. An unmapped data exception or integrity error
+  `unexpected_error` (class and code) and answered as unavailable. An unmapped data
+  exception or integrity error
   (SQLSTATE class 22 or 23) is still answered as unavailable, but marked
   (`dataRejected`) so the voice worker fails a publish it would refuse on every try.
 - Starting a deletion or disconnect holds the app's account lock (`users`, `FOR UPDATE`)

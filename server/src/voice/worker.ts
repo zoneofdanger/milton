@@ -511,7 +511,8 @@ export function createVoiceWorker(
       )
         logUnexpected("voice_transcribe", error);
       // Only what may pass later is tried again; a refused file, a blocked
-      // reply, a piece cut off below SPLIT_FLOOR_MS or a 4xx fails at once.
+      // reply, a piece cut off below SPLIT_FLOOR_MS, a window whose
+      // unreadable replies reach UNREADABLE_TRIES or a 4xx fails at once.
       return stageEnded(
         lease,
         "transcribe",

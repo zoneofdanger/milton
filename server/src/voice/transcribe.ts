@@ -404,9 +404,10 @@ export async function transcribeRecording(
     deadlineAt?: number;
     /** The clock deadlineAt is read against; tests set it. */
     now?: () => number;
-    /** Called as each newly paid window's transcript is kept where nothing
-     * was kept before: the try's progress, which a retry does not pay for
-     * again. */
+    /** Called as each newly paid window's transcript, or a cut-off window's
+     * marker, is kept over nothing or over an earlier unreadable count
+     * (never over a kept form this revision cannot use): the try's progress,
+     * which a retry does not pay for again. */
     onWindowKept?: () => void;
     /** Whether the stage's lease still holds; asked before every window
      * written and every provider call. */

@@ -76,7 +76,7 @@ client. Both services serve in production; which revisions serve is in
     a default by `0020`), `template_id` or the unique indexes on `version` and
     `is_current`; `0021` drops them.
   - `0020` adds to `voice_recordings` a stage's one retry schedule, `attempts` (failed
-    tries without progress) and `next_attempt_at` (when its next try is due, served by
+    tries that used a slot) and `next_attempt_at` (when its next try is due, served by
     `voice_recordings_due`), and the person's own counts, `person_retries` and
     `resummarize_requests`; `summarize_attempts` (`0019`) is unused.
   - `voice_reaper` (`0020`): one row (`singleton = 1`) holding where the orphan sweep

@@ -66,6 +66,46 @@ final class UploadTests: TempDirTestCase {
         XCTAssertEqual(try j.recording(s.id)?.state, .finalized)
     }
 
+    /// Cloud Storage took the first chunk, but the app stopped before committing its offset (a
+    /// crash, or a power cut losing the commit): the journal still says 0. The next drive asks
+    /// the session what it holds before sending, so no byte goes twice and none is skipped.
+    func testResumedUploadAsksTheSessionFirstEvenAtOffsetZero() async throws {
+        let j = try RecoveryJournal(directory: tmp)
+        let backend = FakeVoiceBackend()
+        final class StopAfterFirstChunk: HTTPTransport, @unchecked Sendable {
+            struct Stopped: Error {}
+            let inner: FakeVoiceBackend
+            let lock = NSLock()
+            var stopped = false
+            var bytesSent: Int64 = 0
+            init(_ inner: FakeVoiceBackend) { self.inner = inner }
+            func send(_ request: URLRequest) async throws -> (Data, HTTPURLResponse) {
+                let result = try await inner.send(request)
+                guard let body = request.httpBody, !body.isEmpty else { return result }
+                let stopNow = lock.withLock { () -> Bool in
+                    bytesSent += Int64(body.count)
+                    defer { stopped = true }
+                    return !stopped
+                }
+                if stopNow { throw Stopped() } // taken by Cloud Storage, never answered here
+                return result
+            }
+        }
+        let storage = StopAfterFirstChunk(backend)
+        let api = VoiceAPIClient(baseURL: URL(string: "https://voice.test")!, transport: backend, auth: StaticAuth())
+        let manager = UploadManager(journal: j, api: api, storage: storage, pause: { _ in })
+        await manager.setChunkSize(256 * 1024)
+        let s = try makeSealedRecording(j, seconds: 20) // about 640 KB: three chunks
+        _ = await manager.process(s.id, accountKey: "key:a")
+        XCTAssertEqual(try j.uploads(s.id).map(\.confirmedOffset), [0])
+        XCTAssertEqual(backend.sessions.values.first?.data.count, 256 * 1024, "Cloud Storage holds the first chunk")
+
+        let outcome = await manager.process(s.id, accountKey: "key:a")
+        XCTAssertEqual(outcome, .finalizedAndDeleted(status: "transcribing"))
+        let size = try XCTUnwrap(backend.created.first?["tracks"] as? [[String: Any]]).first?["bytes"] as? Int64
+        XCTAssertEqual(storage.lock.withLock { storage.bytesSent }, size, "every byte sent exactly once")
+    }
+
     func testCreatePayloadMatchesTheVoiceAPI() async throws {
         let j = try RecoveryJournal(directory: tmp)
         let backend = FakeVoiceBackend()

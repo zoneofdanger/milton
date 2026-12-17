@@ -312,6 +312,9 @@ signed for distribution yet; the voice API it calls has been live since 2026-12-
 - `POST /v1/recordings` declares each track's size and CRC32C. Each track then goes to its
   Cloud Storage resumable session in 8 MiB `PUT`s (`Content-Range`), the last carrying
   `x-goog-hash: crc32c=`; a dropped connection is resumed from a `bytes */N` probe (308).
+  A session opened before the current pass (after a crash, sleep or relaunch) is probed
+  the same way before anything is sent, whatever offset the journal holds, since Cloud
+  Storage may have taken a chunk whose offset was never committed: no byte goes twice.
   More than three 308s in a row that do not move the offset stop the upload. The Mac
   never sends its sign-in to Cloud Storage.
 - Audio goes only to a session URL starting

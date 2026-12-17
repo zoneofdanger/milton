@@ -171,6 +171,8 @@ public actor UploadManager {
         /// The FLACs this drive encoded, with the digests encoding proved: uploading them in the
         /// same drive reads no file twice. A later drive (or a relaunch) hashes them from disk.
         var encoded: [String: Packager.TrackResult] = [:]
+        /// Whether this drive opened the upload sessions: only then is nothing on them yet.
+        var opened = false
         let journal = journal
         for _ in 0..<10 {
             // Discard cancelled this drive: whatever it was doing, it stops here.
@@ -188,9 +190,10 @@ public actor UploadManager {
                     encoded = Dictionary(results.map { ($0.track, $0) }, uniquingKeysWith: { $1 })
                 case .encoded:
                     try await register(rec, accountKey: owner)
+                    opened = true
                 case .uploading:
                     for row in try journal.uploads(id) where row.state != "uploaded" {
-                        try await upload(rec, row, accountKey: owner, encoded: encoded[row.track])
+                        try await upload(rec, row, accountKey: owner, encoded: encoded[row.track], resumed: !opened)
                         if Task.isCancelled { return .preserved("cancelled") }
                     }
                     try journal.setState(id, .uploaded, from: [.uploading])
@@ -367,9 +370,13 @@ public actor UploadManager {
         }
     }
 
-    /// `encoded`: what this drive's own encode proved of the file, if it made it.
+    /// `encoded`: what this drive's own encode proved of the file, if it made it. `resumed`:
+    /// the session was opened before this drive, so it may hold bytes the journal never
+    /// recorded (a crash or power cut after Cloud Storage took a chunk, before its offset
+    /// was committed): it is asked what it holds before anything is sent, whatever offset
+    /// the journal has, so no byte is sent twice and none skipped.
     private func upload(_ rec: RecoveryJournal.Recording, _ row: RecoveryJournal.UploadRow, accountKey: String,
-                        encoded: Packager.TrackResult?) async throws {
+                        encoded: Packager.TrackResult?, resumed: Bool) async throws {
         _ = try pinned(row.uploadURL)
         // The file must be the one encoded: same size and SHA-256. Just encoded in this drive,
         // its digests are known and only its size is checked; otherwise it is hashed again.
@@ -383,8 +390,9 @@ public actor UploadManager {
             guard d.bytes == row.flacBytes, d.sha256 == row.sha256 else { throw FLACChanged() }
         }
         let total = row.flacBytes
-        var offset = row.confirmedOffset
-        if offset > 0 {
+        // A session this drive opened holds nothing yet; any other starts where it says.
+        var offset: Int64 = 0
+        if resumed {
             if !(await api.isActiveAccount(accountKey)) { throw VoiceError.accountChanged }
             guard let next = try await probe(row.uploadURL, total: total) else { return try finish(rec.id, row.track, total) }
             offset = next

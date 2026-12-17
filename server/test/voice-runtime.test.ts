@@ -535,6 +535,15 @@ test("the reap job must send the worker's secret, and the bucket must grant obje
       role: "roles/storage.legacyBucketReader",
       members: ["user:fictional@example.com"],
     },
+    // A convenience member is skipped only in its default pair.
+    {
+      role: "roles/storage.objectAdmin",
+      members: [`projectViewer:${settings.project}`],
+    },
+    {
+      role: "roles/storage.legacyBucketOwner",
+      members: ["projectEditor:another-fictional-project"],
+    },
   );
   expect(drift(settings, wider)).toEqual([
     `bucket milton-voice-app: does not grant roles/storage.objectViewer to ${gemini.member} under condition "gemini-reads-sent-audio"`,
@@ -542,6 +551,8 @@ test("the reap job must send the worker's secret, and the bucket must grant obje
     "bucket milton-voice-app: also grants roles/storage.objectViewer to allUsers unconditionally",
     "bucket milton-voice-app: also grants projects/fictional/roles/reader to user:fictional@example.com unconditionally",
     "bucket milton-voice-app: also grants roles/storage.legacyBucketReader to user:fictional@example.com unconditionally",
+    `bucket milton-voice-app: also grants roles/storage.objectAdmin to projectViewer:${settings.project} unconditionally`,
+    "bucket milton-voice-app: also grants roles/storage.legacyBucketOwner to projectEditor:another-fictional-project unconditionally",
   ]);
   // A policy that could not be read grants nothing the file declares.
   expect(drift(settings, { ...live(), bucketPolicy: {} })).toHaveLength(

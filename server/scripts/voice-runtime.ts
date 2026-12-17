@@ -99,8 +99,9 @@ export type VoiceRuntime = {
     publicAccessPrevention: string;
     /** true: IAM alone grants access, never a per-object ACL. */
     uniformBucketLevelAccess: boolean;
-    /** Every grant on the bucket, one member each, but the project's
-     * convenience members: production must hold exactly these. */
+    /** Every grant on the bucket, one member each, but the default
+     * convenience grants it was created with: production must hold exactly
+     * these. */
     objectAccess: ObjectGrant[];
   };
 };
@@ -126,12 +127,19 @@ export type Described = {
   bucketPolicy: unknown;
 };
 
-/** Convenience members (projectOwner:, projectEditor:, projectViewer:)
- * that a bucket is created with: they name the project's own owners,
- * editors and viewers, whose access comes from the project's roles, which no
- * bucket policy grants or takes away, so they are not compared. */
-const convenience = (member: string) =>
-  /^project(Owner|Editor|Viewer):/.test(member);
+/** The grants a bucket is created with, to the project's convenience
+ * members: legacyBucketOwner to projectOwner:<project> and
+ * projectEditor:<project>, legacyBucketReader to projectViewer:<project>,
+ * unconditionally. They name the project's own owners, editors and viewers,
+ * whose access comes from the project's roles, so they are not compared.
+ * Only these exact pairs: a convenience member given another role, another
+ * project's or under a condition is a grant like any other. */
+const conventional = (project: string) =>
+  new Set([
+    `roles/storage.legacyBucketOwner projectOwner:${project}`,
+    `roles/storage.legacyBucketOwner projectEditor:${project}`,
+    `roles/storage.legacyBucketReader projectViewer:${project}`,
+  ]);
 /** A condition's expression with its whitespace made canonical, as a
  * folded YAML file or the console may wrap it. */
 const canonical = (expression: string) =>
@@ -442,6 +450,7 @@ export function drift(desired: VoiceRuntime, live: Described): string[] {
   // any role (a bucket role can list every object's name), against the
   // file's, its condition compared by title and expression. One missing and
   // one extra each get a line.
+  const defaults = conventional(desired.project);
   const granted: ObjectGrant[] = (
     (obj(live.bucketPolicy).bindings as Json[] | undefined) ?? []
   ).flatMap((binding) => {
@@ -449,7 +458,7 @@ export function drift(desired: VoiceRuntime, live: Described): string[] {
     const role = String(b.role ?? "");
     const condition = obj(b.condition);
     return ((b.members as string[] | undefined) ?? [])
-      .filter((member) => !convenience(member))
+      .filter((member) => b.condition || !defaults.has(`${role} ${member}`))
       .map((member) => ({
         role,
         member,

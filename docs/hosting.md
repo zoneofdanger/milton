@@ -259,9 +259,10 @@ All under `server/scripts/`.
   bucket's IAM policy (`gcloud storage buckets get-iam-policy`): every grant, of any
   role (a bucket role can list every object's name), must be one the file's
   `objectAccess` lists, member, role and condition title and expression alike, and
-  each listed must be held; the project's
-  convenience members (`projectOwner:` and the like) are not compared, as their
-  access comes from the project) with production through `gcloud … --format=json`,
+  each listed must be held; only the bucket's default convenience grants are not
+  compared (`roles/storage.legacyBucketOwner` to `projectOwner:` and `projectEditor:`,
+  `roles/storage.legacyBucketReader` to `projectViewer:`, of the file's project and
+  unconditional), as their access comes from the project) with production through `gcloud … --format=json`,
   read only, printing one line per setting that differs (never the job's secret
   header); exit 1 on
   drift, 2 when gcloud cannot be read. `server/test/voice-runtime.test.ts` checks every

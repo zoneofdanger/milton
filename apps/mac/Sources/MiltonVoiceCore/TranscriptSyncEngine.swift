@@ -546,7 +546,7 @@ public actor TranscriptSyncEngine {
         for _ in 0..<3 {
             guard let rec = try journal.recording(serverID: item.id),
                   (RecordingState.holdingUnacceptedAudio + [.quotaPaused, .needsAttention]).contains(rec.state),
-                  !(try journal.localAudioFiles(rec.id)).isEmpty else { break }
+                  try Self.mayHoldAudio(journal, rec.id) else { break }
             do {
                 if rec.finalizeAttempted {
                     try journal.setState(rec.id, .deletedOnServer, from: [rec.state], error: "deleted on the server")
@@ -582,6 +582,16 @@ public actor TranscriptSyncEngine {
         }
         m.tombstoned = true
         return m
+    }
+
+    /// Whether this Mac may still hold the recording's audio: a folder or file that cannot be
+    /// looked at may, so the audio is protected as if it were there (one unreadable folder
+    /// never fails the transcript item either). A journal error still throws.
+    static func mayHoldAudio(_ journal: RecoveryJournal, _ id: String) throws -> Bool {
+        do { return !(try journal.localAudioFiles(id)).isEmpty } catch let e as VoiceError {
+            if case .sqlite = e { throw e }
+            return true
+        } catch { return true }
     }
 
     private func moveToTrash(_ url: URL) throws -> URL {

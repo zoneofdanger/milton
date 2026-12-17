@@ -546,7 +546,7 @@ signed for distribution yet; the voice API it calls has been live since 2026-12-
   flagged `tombstoned_local_edit`. The file is hashed again after the move, so one saved in
   between goes back in place (or, if a new file took the place meanwhile, stays in `.trash`
   and is reported there) rather than being trashed as unedited. Audio the journal still holds under that id is never
-  deleted: uploaded again under a new id if finalize was never asked (the Mac was offline
+  deleted (a recording folder that cannot be looked at counts as holding audio): uploaded again under a new id if finalize was never asked (the Mac was offline
   over a day and the server reaped the stale upload), otherwise kept as deleted on Milton
   (see Upload). Deleting from the app discards the local audio first, so its own deletion
   is never re-uploaded.

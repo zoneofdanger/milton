@@ -45,7 +45,7 @@ public final class RecordingSession: @unchecked Sendable {
     /// checkpoint that holds the lock finishes, and from then on nothing more is written and
     /// the seal marks the recording damaged.
     public struct Interruption: Sendable, Equatable {
-        public var reason: String
+        public var reason: SealedReason
         public var error: String
     }
     private let interruption = OSAllocatedUnfairLock<Interruption?>(initialState: nil)
@@ -56,8 +56,6 @@ public final class RecordingSession: @unchecked Sendable {
     /// the second the person may already have chosen Upload anyway, so the recording is
     /// `sealed` again and being packaged: a second end must not mark it damaged.
     private var ended: Result<SealReport, Error>?
-    /// The sealed reason of a recording whose seal failed: held damaged, cut short.
-    public static let sealFailed = "seal_failed"
     public var tracks: [String] { captureMode.tracks }
 
     public init(journal: RecoveryJournal, id: String = UUID().uuidString.lowercased(), captureMode: CaptureMode = .dualTrack,
@@ -204,7 +202,7 @@ public final class RecordingSession: @unchecked Sendable {
     /// checkpointed, and the seal that follows marks the recording damaged with this reason.
     /// Takes no lock but its own and does no disk work, so it is safe on a deadline. The first
     /// reason given is kept.
-    public func interrupt(reason: String, error: String) {
+    public func interrupt(reason: SealedReason, error: String) {
         interruption.withLock { if $0 == nil { $0 = Interruption(reason: reason, error: error) } }
     }
 
@@ -215,7 +213,7 @@ public final class RecordingSession: @unchecked Sendable {
     /// already moved past `sealed`), so it is never packaged as whole. Once per session: a
     /// recording that already ended (`ended`) is left as it is.
     @discardableResult
-    public func fail(reason: String, error: String) throws -> SealReport {
+    public func fail(reason: SealedReason, error: String) throws -> SealReport {
         let t0 = monotonicSeconds()
         lock.lock(); defer { lock.unlock() }
         if let ended { return try ended.get() }
@@ -234,18 +232,18 @@ public final class RecordingSession: @unchecked Sendable {
         return try result.get()
     }
 
-    private func markDamagedLocked(reason: String, error: String) throws {
+    private func markDamagedLocked(reason: SealedReason, error: String) throws {
         try journal.run("""
           UPDATE recordings SET state='damaged', sealed_reason=?, last_error=?, updated_at=?
           WHERE id=? AND state IN ('recording','sealed')
-          """, [.text(reason), .text(error), .real(Date().timeIntervalSince1970), .text(id)])
+          """, [.text(reason.rawValue), .text(error), .real(Date().timeIntervalSince1970), .text(id)])
     }
 
     /// Local-only seal: F_FULLFSYNC, patch the CAF headers, commit the journal. Makes no
     /// network call. A recording interrupted meanwhile (`interrupt`) is ended damaged instead,
     /// never sealed as whole. Once per session, as `fail`.
     @discardableResult
-    public func sealAll(reason: String, trimAt: Double? = nil) throws -> SealReport {
+    public func sealAll(reason: SealedReason, trimAt: Double? = nil) throws -> SealReport {
         if let i = interruption.withLock({ $0 }) { return try fail(reason: i.reason, error: i.error) }
         let t0 = monotonicSeconds()
         lock.lock(); defer { lock.unlock() }
@@ -274,7 +272,7 @@ public final class RecordingSession: @unchecked Sendable {
             // the journal refuses even that, it stays `recording` and recovery holds it.
             ended = .failure(error)
             journalPendingAnchorsLocked()
-            try? markDamagedLocked(reason: Self.sealFailed, error: "saving it failed: \(error)")
+            try? markDamagedLocked(reason: .sealFailed, error: "saving it failed: \(error)")
             throw error
         }
         let report = SealReport(seconds: monotonicSeconds() - t0, segmentsSealed: n, fullFsyncs: fs, framesPerTrack: totals)
@@ -288,9 +286,6 @@ public final class RecordingSession: @unchecked Sendable {
 /// never sealed, so it was cut short at a moment nothing recorded, and is never presented as
 /// whole. The person's Upload anyway (`acceptDamage`) recovers and seals what is there.
 public enum CrashRecovery {
-    /// The sealed reason of a recording that was never sealed but lost nothing on disk.
-    public static let interrupted = "interrupted"
-
     public struct Report: Sendable {
         public var recordingID: String
         public var segmentsChecked = 0
@@ -424,7 +419,7 @@ public enum CrashRecovery {
         if !acceptDamage && r.unreadableSegments == 0 && provenEmpty(segs) {
             // Nothing was ever written (stopped while its devices were starting): nothing to
             // hold, so it is sealed and packaging closes it as holding no audio.
-            try journal.setState(id, .sealed, from: [.recording], reason: "crash_recovery")
+            try journal.setState(id, .sealed, from: [.recording], reason: .crashRecovery)
             return r
         }
         if acceptDamage && r.unreadableSegments > 0 {
@@ -437,9 +432,9 @@ public enum CrashRecovery {
         }
         if !acceptDamage {
             if r.damaged {
-                try journal.setState(id, .damaged, from: [.recording], reason: "crash_recovery", error: problems.joined(separator: "; "))
+                try journal.setState(id, .damaged, from: [.recording], reason: .crashRecovery, error: problems.joined(separator: "; "))
             } else {
-                try journal.setState(id, .damaged, from: [.recording], reason: interrupted,
+                try journal.setState(id, .damaged, from: [.recording], reason: .interrupted,
                                      error: "Milton Voice or the Mac stopped during the recording")
             }
             return r
@@ -465,7 +460,7 @@ public enum CrashRecovery {
             r.segmentsRecovered += 1
             r.framesPerTrack[s.track, default: 0] += frames
         }
-        try journal.setState(id, .sealed, from: [.recording, .damaged], reason: acceptDamage && r.damaged ? "damage_accepted" : "crash_recovery")
+        try journal.setState(id, .sealed, from: [.recording, .damaged], reason: acceptDamage && r.damaged ? .damageAccepted : .crashRecovery)
         return r
     }
 }
@@ -571,13 +566,13 @@ public enum Packager {
         // files are kept and it is held damaged, since finalize would delete the folder.
         let frameCounts = Dictionary(grouping: segs, by: \.track).mapValues { $0.reduce(Int64(0)) { $0 + ($1.framesFinal ?? 0) } }
         func holdUnreadable(_ why: String) throws -> Never {
-            try journal.setState(id, .damaged, from: [.sealed], reason: "packaging", error: why)
+            try journal.setState(id, .damaged, from: [.sealed], reason: .packaging, error: why)
             throw VoiceError.verification(why)
         }
         // What the person accepted with Upload anyway (`damage_accepted`): a segment whose
         // audio is gone is gone, so it is never a reason to hold the recording again. Holding
         // it would only loop, since the next Upload anyway finds the same loss.
-        let accepted = rec.sealedReason == "damage_accepted"
+        let accepted = rec.sealedReason == .damageAccepted
         /// Whether `s` gives this recording no audio to send: provably empty (`provenEmpty`),
         /// or, once the damage is accepted, a sealed or recovered segment whose place on its
         /// track holds no frame (recovery found none in its file, or it was sealed empty) or
@@ -605,7 +600,7 @@ public enum Packager {
             }
             // No track has any audio (nothing was captured, or all of it is lost and the
             // person accepted that): nothing to keep or send, so the recording closes.
-            try journal.discard(id, reason: "no_audio")
+            try journal.discard(id, reason: .noAudio)
             throw VoiceError.verification(Self.noAudio)
         }
         if rec.captureMode == .dualTrack, (frameCounts["system"] ?? 0) == 0 {
@@ -659,9 +654,9 @@ public enum Packager {
         // accepted the damage: finalize would delete it with the folder. Held, kept as found,
         // with the system's reason, for Reveal Audio, Upload anyway (once readable) or Discard.
         if !unreadable.isEmpty { try holdUnreadable(unreadable.joined(separator: "; ")) }
-        if !problems.isEmpty && rec.sealedReason != "damage_accepted" {
+        if !problems.isEmpty && rec.sealedReason != .damageAccepted {
             let why = problems.joined(separator: "; ")
-            try journal.setState(id, .damaged, from: [.sealed], reason: "packaging", error: why)
+            try journal.setState(id, .damaged, from: [.sealed], reason: .packaging, error: why)
             throw VoiceError.verification("segments missing or changed: \(why)")
         }
         var alignment: (reference: ClockLayout, system: [ClockPiece])?

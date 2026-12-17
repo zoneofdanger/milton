@@ -629,7 +629,7 @@ public final class CaptureEngine: @unchecked Sendable {
         guard first else { return }
         onEvent(.failed(reason))
         lifecycle.async { [self] in teardownLocked() }
-        work.async { [self] in _ = try? endLocked(reason: "capture_failed", trimAt: nil) }
+        work.async { [self] in _ = try? endLocked(reason: .captureFailed, trimAt: nil) }
     }
 
     /// Feeds the shared detector aligned frames; a track not captured, or stalled while the
@@ -709,7 +709,7 @@ public final class CaptureEngine: @unchecked Sendable {
     /// Ends the recording (work queue): the converters' tails written, then sealed; or, once
     /// capture has failed, sealed as far as the disk allows and marked `damaged`, so nothing
     /// presents it as whole. Idempotent.
-    private func endLocked(reason: String, trimAt: Double?) throws -> RecordingSession.SealReport {
+    private func endLocked(reason: SealedReason, trimAt: Double?) throws -> RecordingSession.SealReport {
         drainConverter("mic")
         drainConverter("system")
         return try sealLocked(reason: reason, trimAt: trimAt)
@@ -717,8 +717,8 @@ public final class CaptureEngine: @unchecked Sendable {
 
     /// Seals, or after a failure ends the recording damaged. Safe off the work queue (the
     /// session locks itself).
-    private func sealLocked(reason: String, trimAt: Double?) throws -> RecordingSession.SealReport {
-        if let why = failure.withLock({ $0 }) { return try session.fail(reason: "capture_failed", error: why) }
+    private func sealLocked(reason: SealedReason, trimAt: Double?) throws -> RecordingSession.SealReport {
+        if let why = failure.withLock({ $0 }) { return try session.fail(reason: .captureFailed, error: why) }
         return try session.sealAll(reason: reason, trimAt: trimAt)
     }
 
@@ -747,7 +747,7 @@ public final class CaptureEngine: @unchecked Sendable {
     /// Stops capture, drains the converters so each track's last samples reach disk, and
     /// seals. `trimAt` (seconds) comes from an auto-stop or the cap; nil keeps everything up
     /// to the 4-hour limit.
-    public func stop(reason: String, trimAt: Double? = nil) throws -> RecordingSession.SealReport {
+    public func stop(reason: SealedReason, trimAt: Double? = nil) throws -> RecordingSession.SealReport {
         lifecycle.sync { teardownLocked() }
         return try work.sync { try endLocked(reason: reason, trimAt: trimAt) }
     }
@@ -792,9 +792,9 @@ public final class CaptureEngine: @unchecked Sendable {
                 if let cutShort { // everything captured so far written first, then cut short
                     drainConverter("mic")
                     drainConverter("system")
-                    session.interrupt(reason: Self.sleepInterrupted, error: cutShort)
+                    session.interrupt(reason: .sleepInterrupted, error: cutShort)
                 }
-                return try endLocked(reason: "will_sleep", trimAt: nil)
+                return try endLocked(reason: .willSleep, trimAt: nil)
             }
             ended.signal()
         }
@@ -810,8 +810,8 @@ public final class CaptureEngine: @unchecked Sendable {
     /// Cuts the recording short without waiting on the capture queue or the session's lock,
     /// and queues its end there (a second end behind one already queued changes nothing).
     private func interruptForSleep(_ why: String, since t0: Double) -> RecordingSession.SealReport {
-        session.interrupt(reason: Self.sleepInterrupted, error: why)
-        work.async { [self] in _ = try? endLocked(reason: "will_sleep", trimAt: nil) }
+        session.interrupt(reason: .sleepInterrupted, error: why)
+        work.async { [self] in _ = try? endLocked(reason: .willSleep, trimAt: nil) }
         return RecordingSession.SealReport(seconds: monotonicSeconds() - t0, segmentsSealed: 0, fullFsyncs: 0,
                                            framesPerTrack: [:], interrupted: why)
     }
@@ -819,9 +819,6 @@ public final class CaptureEngine: @unchecked Sendable {
     /// Blocks until the capture queue has run everything given to it, the end an interrupted
     /// sleep seal queued included. Never call it on a thread with a deadline.
     public func waitUntilEnded() { work.sync {} }
-
-    /// The sealed reason of a recording the Mac's sleep cut short.
-    public static let sleepInterrupted = "sleep_interrupted"
 
     // MARK: Tests
 

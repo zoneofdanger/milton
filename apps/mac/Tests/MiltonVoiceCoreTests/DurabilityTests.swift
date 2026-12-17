@@ -93,7 +93,7 @@ final class JournalTests: TempDirTestCase {
         try s.checkpoint()
         XCTAssertEqual(try journaled(), [0])
         s.addAnchor(track: "mic", sampleIndex: 16_000, hostTime: 2_000)
-        try s.sealAll(reason: "user_stop")
+        try s.sealAll(reason: .userStop)
         XCTAssertEqual(try journaled(), [0, 16_000])
         s.addAnchor(track: "mic", sampleIndex: 32_000, hostTime: 3_000)
         XCTAssertEqual(try journaled(), [0, 16_000], "nothing after the end")
@@ -110,7 +110,7 @@ final class JournalTests: TempDirTestCase {
             try s.append(track: "mic", samples: TestSignal.block(track: "mic", from: 0, count: 16_000))
             s.addAnchor(track: "mic", sampleIndex: 16_000, hostTime: 2_000)
             try s.addDiscontinuity(track: "mic", kind: "default_input_changed", detail: "test", hostTime: 2_000)
-            try s.sealAll(reason: "user_stop")
+            try s.sealAll(reason: .userStop)
             return s
         }
         let gone = try clocked(), kept = try clocked()
@@ -120,7 +120,7 @@ final class JournalTests: TempDirTestCase {
             }
         }
         XCTAssertEqual(try rows(gone.id), [1, 2, 1])
-        XCTAssertTrue(try j.discard(gone.id, reason: "user_discard"))
+        XCTAssertTrue(try j.discard(gone.id, reason: .discarded))
         XCTAssertEqual(try rows(gone.id), [0, 0, 0])
         XCTAssertEqual(try rows(kept.id), [1, 2, 1])
 
@@ -170,7 +170,7 @@ final class JournalTests: TempDirTestCase {
                                     storage: backend, pause: { _ in })
         try FileManager.default.setAttributes([.posixPermissions: 0o500], ofItemAtPath: s.directory.path)
         defer { try? FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: s.directory.path) }
-        do { try await manager.discard(s.id, reason: "discarded"); XCTFail("the files could not have gone") } catch {}
+        do { try await manager.discard(s.id, reason: .discarded); XCTFail("the files could not have gone") } catch {}
         let rec = try XCTUnwrap(j.recording(s.id))
         XCTAssertEqual(rec.state, .discarding)
         XCTAssertNotNil(rec.lastError, "the reason is kept for the person")
@@ -184,7 +184,7 @@ final class JournalTests: TempDirTestCase {
         let done = try await manager.finishPendingDiscards()
         XCTAssertEqual(done, [:])
         XCTAssertEqual(try j.recording(s.id)?.state, .discarded)
-        XCTAssertEqual(try j.recording(s.id)?.sealedReason, "discarded")
+        XCTAssertEqual(try j.recording(s.id)?.sealedReason, .discarded)
         XCTAssertFalse(FileManager.default.fileExists(atPath: s.directory.path))
         XCTAssertEqual(backend.requestCount, 0)
     }
@@ -206,12 +206,12 @@ final class CrashRecoveryTests: TempDirTestCase {
         try FileManager.default.setAttributes([.posixPermissions: 0o200], ofItemAtPath: path)
         defer { try? FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: path) }
 
-        XCTAssertThrowsError(try s.sealAll(reason: "user_stop"))
+        XCTAssertThrowsError(try s.sealAll(reason: .userStop))
         let rec = try XCTUnwrap(j.recording(s.id))
         XCTAssertEqual(rec.state, .damaged)
-        XCTAssertEqual(rec.sealedReason, RecordingSession.sealFailed)
+        XCTAssertEqual(rec.sealedReason, .sealFailed)
         XCTAssertTrue(rec.lastError?.hasPrefix("saving it failed") == true)
-        XCTAssertThrowsError(try s.sealAll(reason: "user_stop"), "a second seal does not report success")
+        XCTAssertThrowsError(try s.sealAll(reason: .userStop), "a second seal does not report success")
         XCTAssertEqual(try j.recording(s.id)?.state, .damaged)
         XCTAssertFalse(j.isBeingWritten(s.id))
     }
@@ -236,7 +236,7 @@ final class CrashRecoveryTests: TempDirTestCase {
         signal(SIGXFSZ, oldHandler)
         XCTAssertEqual(s.frames("mic"), 16_500)
 
-        let report = try s.fail(reason: "capture_failed", error: "disk full")
+        let report = try s.fail(reason: .captureFailed, error: "disk full")
         XCTAssertEqual(report.framesPerTrack["mic"], 16_500)
         let seg = try XCTUnwrap(j.segments(s.id).first)
         XCTAssertEqual(seg.framesFinal, 16_500)
@@ -286,7 +286,7 @@ final class CrashRecoveryTests: TempDirTestCase {
             XCTAssertEqual(reports[0].lostBelowDurableMark, 0)
             // Never sealed, so cut short at a moment nothing recorded: held for the person.
             XCTAssertEqual(try j.recording(id)?.state, .damaged)
-            XCTAssertEqual(try j.recording(id)?.sealedReason, CrashRecovery.interrupted)
+            XCTAssertEqual(try j.recording(id)?.sealedReason, .interrupted)
             XCTAssertTrue(try j.segments(id).contains { $0.state == "open" }, "no file touched until the person chooses")
             _ = try CrashRecovery.recover(j, id, acceptDamage: true, cancel: Cancellation()) // Upload anyway
             XCTAssertEqual(try j.recording(id)?.state, .sealed)
@@ -637,7 +637,7 @@ final class LocalStoreTests: TempDirTestCase {
         XCTAssertTrue(held.lastError?.contains("cannot be read") == true, held.lastError ?? "")
         XCTAssertEqual(try j.segments(bad.id).map(\.state), ["sealed", "open"], "nothing recovered from it")
         XCTAssertEqual(try j.recording(good.id)?.state, .damaged)
-        XCTAssertEqual(try j.recording(good.id)?.sealedReason, CrashRecovery.interrupted)
+        XCTAssertEqual(try j.recording(good.id)?.sealedReason, .interrupted)
         let after = try await store.snapshot()
         XCTAssertEqual(after.leftOpen, [])
         let next = try await store.newRecording(captureMode: .micOnly, accountKey: accountA)
@@ -945,7 +945,7 @@ final class LocalStoreTests: TempDirTestCase {
         XCTAssertEqual(Set(s.waiting.map(\.id)), [due.id, backingOff.id], "backing off still waits")
         XCTAssertEqual(s.attention.map(\.id), [paused.id])
         XCTAssertEqual(s.uploadStatus(signedIn: true), "2 waiting to upload, 1 held on this Mac")
-        for r in [due, backingOff, paused] { try j.discard(r.id, reason: "discarded") }
+        for r in [due, backingOff, paused] { try j.discard(r.id, reason: .discarded) }
         s = try await store.snapshot()
         XCTAssertEqual(s.uploadStatus(signedIn: true), "All recordings uploaded")
         _ = try makeSealedRecording(j, seconds: 1, accountKey: accountA)

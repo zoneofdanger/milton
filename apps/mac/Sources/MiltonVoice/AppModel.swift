@@ -393,7 +393,7 @@ final class AppModel {
 
     // MARK: Recording
 
-    func toggleRecording() { isRecording ? stop(reason: "user_stop") : start() }
+    func toggleRecording() { isRecording ? stop(reason: .userStop) : start() }
 
     func start() {
         guard !isRecording, !isStarting, !isQuitting, let store else { return }
@@ -440,7 +440,7 @@ final class AppModel {
                     // are stopped and its end awaited here, tracked like any capture ending.
                     session = nil
                     if lastError == nil { lastError = "Recording stopped: the Mac went to sleep as it was starting." }
-                    endOffMain(s.id) { _ = try? await Self.offMain { try engine.stop(reason: "will_sleep") } }
+                    endOffMain(s.id) { _ = try? await Self.offMain { try engine.stop(reason: .willSleep) } }
                     return
                 }
                 capture = engine
@@ -466,7 +466,7 @@ final class AppModel {
                         if let engine {
                             engine.failCapture(why)
                             engine.waitUntilEnded()
-                        } else { _ = try? s.fail(reason: "capture_failed", error: why) }
+                        } else { _ = try? s.fail(reason: .captureFailed, error: why) }
                     }
                     do {
                         if try await !store.closeFailedStart(s.id) {
@@ -493,7 +493,7 @@ final class AppModel {
 
     /// Stops recording at once in the UI; the engine stops and seals off the main actor
     /// (draining and F_FULLFSYNC can wait on a slow or stalled disk), then uploads.
-    func stop(reason: String, trimAt: Double? = nil) {
+    func stop(reason: SealedReason, trimAt: Double? = nil) {
         guard isRecording, let engine = capture, let id = session?.id else { return }
         isRecording = false
         pill?.hide()
@@ -529,13 +529,13 @@ final class AppModel {
     /// still ending has sealed. Nothing starts after it is called.
     func sealBeforeQuit() async {
         isQuitting = true
-        stop(reason: "quit") // a recording running now stops before anything is awaited
+        stop(reason: .quit) // a recording running now stops before anything is awaited
         // A start still checking recordings left open starts nothing once quitting, so Quit
         // never waits on that hashing: its own pass is cancelled and it is not awaited. One
         // already making its recording is waited for, then stopped.
         starting?.cancel()
         if startMakingRecording { await starting?.value }
-        stop(reason: "quit") // one whose devices were already starting when Quit came
+        stop(reason: .quit) // one whose devices were already starting when Quit came
         savingForQuit = !ending.isEmpty
         for t in Array(ending.values) { await t.value }
     }
@@ -590,14 +590,14 @@ final class AppModel {
             switch e {
             case .warningStarted: startCountdown(remaining)
             case .warningCancelled: clearCountdown()
-            case .autoStop(_, let trimAt): stop(reason: "silence_auto_stop", trimAt: trimAt)
-            case .capReached: stop(reason: "four_hour_cap", trimAt: RecordingLimits.maxRecordingSeconds)
+            case .autoStop(_, let trimAt): stop(reason: .silenceAutoStop, trimAt: trimAt)
+            case .capReached: stop(reason: .fourHourCap, trimAt: RecordingLimits.maxRecordingSeconds)
             }
         }
     }
 
     private func captureFailed(_ why: String) {
-        stop(reason: "capture_failed")
+        stop(reason: .captureFailed)
         lastError = "Recording stopped: \(why). What was recorded is kept on this Mac; choose Upload anyway or Discard."
     }
 
@@ -852,7 +852,7 @@ final class AppModel {
         guard let uploads else { return .failed("The recordings on this Mac cannot be read.") }
         let result: ActionResult
         do {
-            result = try await uploads.discard(localID, reason: "discarded") ? .ok
+            result = try await uploads.discard(localID, reason: .discarded) ? .ok
                 : .failed("Not discarded: it changed meanwhile (it may have finished uploading). Its status is shown above.")
         } catch VoiceError.stillBeingSaved {
             result = .failed(VoiceError.stillBeingSaved(localID).description)
@@ -869,24 +869,19 @@ final class AppModel {
         if leftOpen { return "Left open when Milton Voice or the Mac stopped, and not checked yet" }
         return switch r.state {
         case .quotaPaused: "Paused: over this period's hours"
-        case .damaged: (r.sealedReason == "capture_failed" ? "Recording stopped early"
-            : r.sealedReason == CaptureEngine.sleepInterrupted ? "Cut short when the Mac slept"
-            : r.sealedReason == CrashRecovery.interrupted ? "Cut short"
-            : r.sealedReason == RecordingSession.sealFailed ? "Cut short when saving failed"
-            : r.sealedReason == "packaging" ? "Audio missing or changed"
-            : "Cut short, with audio missing or changed") + (r.lastError.map { ": \($0)" } ?? "")
-        case .needsAttention where r.serverStatus == "failed" && r.lastError == UploadManager.retryLimitReason:
+        case .damaged: damaged(r.sealedReason) + (r.lastError.map { ": \($0)" } ?? "")
+        case .needsAttention where r.holdReason == .retryLimit:
             "Transcription failed on Milton, and Milton has retried it as many times as it allows; Upload again sends this "
                 + "Mac's copy as a new recording"
         case .needsAttention where r.serverStatus == "failed": "Transcription failed on Milton" + (r.lastError.map { " (\($0))" } ?? "")
         case .needsAttention: "Upload stopped" + (r.lastError.map { ": \($0)" } ?? "")
-        case .deletedOnServer where r.lastError == UploadManager.audioGoneReason:
-            "Milton no longer has its audio; this Mac's copy can be uploaded again as a new recording"
-        case .deletedOnServer where r.lastError == UploadManager.uploadGoneReason:
-            "Milton no longer has its upload (it may have been deleted there); Upload again sends this Mac's copy as a new recording"
-        case .deletedOnServer where r.lastError == UploadManager.noLocalAudioReason:
-            "Deleted on Milton, and its audio is no longer on this Mac either; Discard removes it from this list"
-        case .deletedOnServer: "Deleted on Milton; the audio is still on this Mac"
+        case .deletedOnServer: switch r.holdReason {
+            case .audioGone: "Milton no longer has its audio; this Mac's copy can be uploaded again as a new recording"
+            case .uploadGone:
+                "Milton no longer has its upload (it may have been deleted there); Upload again sends this Mac's copy as a new recording"
+            case .noLocalAudio: "Deleted on Milton, and its audio is no longer on this Mac either; Discard removes it from this list"
+            case .retryLimit, nil: "Deleted on Milton; the audio is still on this Mac"
+            }
         case .discarding: "Could not be deleted from this Mac yet" + (r.lastError.map { ": \($0)" } ?? "")
         case .finalized: (r.lastError ?? RecoveryJournal.acceptedAudioLeft) + ". Milton Voice keeps trying"
         case .recording: "Being recorded, or still being saved on this Mac"
@@ -898,11 +893,23 @@ final class AppModel {
         }
     }
 
+    /// How a damaged recording came to be held, by why it was (`SealedReason`).
+    private static func damaged(_ why: SealedReason?) -> String {
+        switch why {
+        case .captureFailed: "Recording stopped early"
+        case .sleepInterrupted: "Cut short when the Mac slept"
+        case .interrupted: "Cut short"
+        case .sealFailed: "Cut short when saving failed"
+        case .packaging: "Audio missing or changed"
+        default: "Cut short, with audio missing or changed"
+        }
+    }
+
     static func retryLabel(_ r: RecoveryJournal.Recording) -> String {
         switch r.state {
         case .damaged: "Upload anyway"
         case .deletedOnServer: "Upload again"
-        case .needsAttention where r.serverStatus == "failed" && r.lastError == UploadManager.retryLimitReason: "Upload again"
+        case .needsAttention where r.holdReason == .retryLimit: "Upload again"
         case .sealed, .encoded, .uploading, .uploaded: "Upload now"
         default: "Retry"
         }

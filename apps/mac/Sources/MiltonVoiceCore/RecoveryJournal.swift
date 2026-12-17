@@ -48,6 +48,53 @@ public enum RecordingState: String, Sendable, CaseIterable {
     public static let needingPerson: [RecordingState] = [.quotaPaused, .damaged, .needsAttention, .deletedOnServer]
 }
 
+/// Why a recording ended, was held damaged or was closed (`sealed_reason`): a closed set the
+/// journal's schema checks, so code that branches on it never meets a value it does not know.
+public enum SealedReason: String, Sendable, CaseIterable {
+    // Sealed whole.
+    case userStop = "user_stop", silenceAutoStop = "silence_auto_stop", fourHourCap = "four_hour_cap"
+    case quit, willSleep = "will_sleep"
+    /// Crash recovery sealed it (nothing was written, or Upload anyway found nothing lost), or
+    /// held it damaged with audio missing or changed.
+    case crashRecovery = "crash_recovery"
+    /// The person's Upload anyway sealed a damaged recording: packaging never holds it again
+    /// for a loss they accepted.
+    case damageAccepted = "damage_accepted"
+    // Held damaged.
+    /// Capture failed mid-recording: "Recording stopped early".
+    case captureFailed = "capture_failed"
+    /// The sleep seal could not finish in time: "Cut short when the Mac slept".
+    case sleepInterrupted = "sleep_interrupted"
+    /// Never sealed (a crash or power cut) but nothing on disk was lost: "Cut short".
+    case interrupted
+    /// The seal itself failed: "Cut short when saving failed".
+    case sealFailed = "seal_failed"
+    /// Packaging found a segment missing or changed: "Audio missing or changed".
+    case packaging
+    // Closed.
+    case discarded, deleted, startFailed = "start_failed", noAudio = "no_audio"
+}
+
+/// Why a held recording is held, where what Retry does or what the person is told depends on
+/// it (`hold_reason`). Set and cleared by the same guarded transition that moves the
+/// recording into or out of its held state; the schema allows each only in its own state,
+/// so a recording that leaves that state can never keep it. `last_error` is only words for
+/// the person, and no code compares it.
+public enum HoldReason: String, Sendable, CaseIterable {
+    /// `needs_attention`: Milton failed it and has retried it as many times as it allows, so
+    /// Retry is Upload again, which sends this Mac's copy as a new recording.
+    case retryLimit = "retry_limit"
+    /// `deleted_on_server`: Milton no longer has its audio; this Mac's copy is intact.
+    case audioGone = "audio_gone"
+    /// `deleted_on_server`: its upload session went after finalize was asked.
+    case uploadGone = "upload_gone"
+    /// `deleted_on_server`: this Mac no longer has its audio either; only Discard is left.
+    case noLocalAudio = "no_local_audio"
+
+    /// The one state a recording held for this reason is in.
+    public var state: RecordingState { self == .retryLimit ? .needsAttention : .deletedOnServer }
+}
+
 public enum CaptureMode: String, Sendable, Codable, CaseIterable {
     case dualTrack = "dual_track", micOnly = "mic_only"
     public var tracks: [String] { self == .dualTrack ? ["mic", "system"] : ["mic"] }
@@ -170,6 +217,8 @@ public final class RecoveryJournal: @unchecked Sendable {
         }
     }
 
+    /// The `sealed_reason` and `hold_reason` checks are written from `SealedReason` and
+    /// `HoldReason` themselves, so the schema always allows exactly the values the code knows.
     static let schema = """
     CREATE TABLE meta(key TEXT PRIMARY KEY, value TEXT NOT NULL);
     CREATE TABLE recordings(
@@ -181,10 +230,14 @@ public final class RecoveryJournal: @unchecked Sendable {
       capture_mode TEXT NOT NULL CHECK (capture_mode IN ('dual_track','mic_only')),
       recorded_at TEXT NOT NULL,
       title TEXT, space TEXT, audio_retention TEXT,
-      trim_at REAL, sealed_reason TEXT, last_error TEXT, server_status TEXT,
+      trim_at REAL, sealed_reason TEXT CHECK (sealed_reason IN (\(SealedReason.allCases.map { "'\($0.rawValue)'" }.joined(separator: ",")))),
+      last_error TEXT, server_status TEXT,
       account_key TEXT,
       finalize_attempted INTEGER NOT NULL DEFAULT 0,
-      attempts INTEGER NOT NULL DEFAULT 0, next_attempt_at REAL, resume_state TEXT);
+      attempts INTEGER NOT NULL DEFAULT 0, next_attempt_at REAL, resume_state TEXT,
+      hold_reason TEXT,
+      CHECK (hold_reason IS NULL OR \(HoldReason.allCases.map { "(hold_reason='\($0.rawValue)' AND state='\($0.state.rawValue)')" }
+          .joined(separator: " OR "))));
     CREATE TABLE segments(
       id INTEGER PRIMARY KEY AUTOINCREMENT,
       recording_id TEXT NOT NULL REFERENCES recordings(id),
@@ -455,7 +508,8 @@ public final class RecoveryJournal: @unchecked Sendable {
         public var space: String?
         public var audioRetention: AudioRetention?
         public var trimAt: Double?
-        public var sealedReason: String?
+        public var sealedReason: SealedReason?
+        /// Words for the person; no decision reads it (`holdReason` does).
         public var lastError: String?
         public var serverStatus: String?
         public var createdAt: Double
@@ -466,6 +520,8 @@ public final class RecoveryJournal: @unchecked Sendable {
         public var nextAttemptAt: Double?
         /// Where a recording held for attention stopped, and resumes on Retry.
         public var resumeState: RecordingState?
+        /// Why it is held, where that decides what Retry does or says (`HoldReason`).
+        public var holdReason: HoldReason?
 
         /// Whether Milton has, or may have, a copy of this recording's audio: what Discard,
         /// which removes only this Mac's files, can truthfully say about them.
@@ -488,16 +544,17 @@ public final class RecoveryJournal: @unchecked Sendable {
         }
     }
 
-    static let recordingColumns = "id, server_id, state, capture_mode, recorded_at, title, space, audio_retention, trim_at, sealed_reason, last_error, server_status, created_at, account_key, finalize_attempted, attempts, next_attempt_at, resume_state"
+    static let recordingColumns = "id, server_id, state, capture_mode, recorded_at, title, space, audio_retention, trim_at, sealed_reason, last_error, server_status, created_at, account_key, finalize_attempted, attempts, next_attempt_at, resume_state, hold_reason"
 
     private func recording(_ r: [SQLValue]) -> Recording {
         Recording(id: r[0].text!, serverID: r[1].text!, state: RecordingState(rawValue: r[2].text!) ?? .sealed,
                   captureMode: CaptureMode(rawValue: r[3].text!) ?? .micOnly, recordedAt: r[4].text!,
                   title: r[5].text, space: r[6].text,
                   audioRetention: r[7].text.flatMap(AudioRetention.init(rawValue:)), trimAt: r[8].real,
-                  sealedReason: r[9].text, lastError: r[10].text, serverStatus: r[11].text, createdAt: r[12].real ?? 0,
+                  sealedReason: r[9].text.flatMap(SealedReason.init(rawValue:)), lastError: r[10].text, serverStatus: r[11].text, createdAt: r[12].real ?? 0,
                   directory: recordingDirectory(r[0].text!), accountKey: r[13].text, finalizeAttempted: r[14].int == 1,
-                  attempts: Int(r[15].int ?? 0), nextAttemptAt: r[16].real, resumeState: r[17].text.flatMap(RecordingState.init(rawValue:)))
+                  attempts: Int(r[15].int ?? 0), nextAttemptAt: r[16].real, resumeState: r[17].text.flatMap(RecordingState.init(rawValue:)),
+                  holdReason: r[18].text.flatMap(HoldReason.init(rawValue:)))
     }
 
     public func recordingDirectory(_ id: String) -> URL {
@@ -643,7 +700,7 @@ public final class RecoveryJournal: @unchecked Sendable {
     public func resumeFromAttention(_ id: String) throws {
         let n = try change("""
           UPDATE recordings SET state=COALESCE(resume_state, 'sealed'), resume_state=NULL, attempts=0, next_attempt_at=NULL,
-            last_error=NULL, updated_at=? WHERE id=? AND state='needs_attention'
+            last_error=NULL, hold_reason=NULL, updated_at=? WHERE id=? AND state='needs_attention'
           """, [.real(Date().timeIntervalSince1970), .text(id)])
         guard n == 1 else { throw VoiceError.stateChanged(id) }
     }
@@ -672,14 +729,15 @@ public final class RecoveryJournal: @unchecked Sendable {
     /// Moves `id` to `state`, only from one of the states in `from`. Every state change names
     /// what it expects, so one made after an `await` never overwrites what Discard, Delete or
     /// another step did meanwhile: if the recording is in none of them, nothing changes and
-    /// this throws `VoiceError.stateChanged`.
-    public func setState(_ id: String, _ state: RecordingState, from: [RecordingState], reason: String? = nil,
-                         error: String? = nil, serverStatus: String? = nil) throws {
+    /// this throws `VoiceError.stateChanged`. `hold`: why it is held in `state`, set in this
+    /// same step; every move without one clears it.
+    public func setState(_ id: String, _ state: RecordingState, from: [RecordingState], reason: SealedReason? = nil,
+                         error: String? = nil, serverStatus: String? = nil, hold: HoldReason? = nil) throws {
         let n = try change("""
           UPDATE recordings SET state=?, sealed_reason=COALESCE(?, sealed_reason), last_error=?,
-            server_status=COALESCE(?, server_status), updated_at=? WHERE id=? AND state IN (\(Self.placeholders(from.count)))
-          """, [.text(state.rawValue), .opt(reason), .opt(error), .opt(serverStatus), .real(Date().timeIntervalSince1970), .text(id)]
-            + from.map { .text($0.rawValue) })
+            server_status=COALESCE(?, server_status), hold_reason=?, updated_at=? WHERE id=? AND state IN (\(Self.placeholders(from.count)))
+          """, [.text(state.rawValue), .opt(reason?.rawValue), .opt(error), .opt(serverStatus), .opt(hold?.rawValue),
+                .real(Date().timeIntervalSince1970), .text(id)] + from.map { .text($0.rawValue) })
         guard n == 1 else { throw VoiceError.stateChanged(id) }
     }
 
@@ -701,7 +759,7 @@ public final class RecoveryJournal: @unchecked Sendable {
     /// writing or sealing is refused (`stillBeingSaved`): its files are never deleted under
     /// its writer.
     @discardableResult
-    public func discard(_ id: String, reason: String?) throws -> Bool {
+    public func discard(_ id: String, reason: SealedReason?) throws -> Bool {
         try requireNoWriter(id)
         do { try setState(id, .discarding, from: Self.discardable, reason: reason) } catch VoiceError.stateChanged { return false }
         try finishDiscard(id)
@@ -726,7 +784,7 @@ public final class RecoveryJournal: @unchecked Sendable {
     /// delete on Milton, whatever ids the recording had before. Refuses one being written
     /// (`stillBeingSaved`) and one not in the journal. `marked` false: nothing to discard here
     /// (finalized or already discarded); then nothing was changed but the note.
-    public func beginDeletion(_ id: String, reason: String, note: (Recording) throws -> Void) throws -> (recording: Recording, marked: Bool) {
+    public func beginDeletion(_ id: String, reason: SealedReason, note: (Recording) throws -> Void) throws -> (recording: Recording, marked: Bool) {
         try requireNoWriter(id)
         return try transaction {
             guard let rec = try recording(id) else { throw VoiceError.io("the recording is no longer on this Mac") }
@@ -798,7 +856,7 @@ public final class RecoveryJournal: @unchecked Sendable {
                              WHEN state='needs_attention' AND resume_state IN ('uploading','uploaded') THEN 'encoded'
                              WHEN state='needs_attention' THEN COALESCE(resume_state, 'sealed') ELSE state END,
                 finalize_attempted=0, \(backoffClause) resume_state=NULL,
-                server_status=NULL, last_error=NULL, updated_at=?
+                server_status=NULL, last_error=NULL, hold_reason=NULL, updated_at=?
               WHERE id=? AND server_id=? AND state IN (\(Self.placeholders(states.count)))\(reason.automatic ? " AND finalize_attempted=0" : "")
               """, [.text(newID), .real(Date().timeIntervalSince1970), .text(id), .text(serverID)] + states.map { .text($0.rawValue) })
             guard n == 1 else { throw VoiceError.stateChanged(id) }
@@ -809,13 +867,13 @@ public final class RecoveryJournal: @unchecked Sendable {
 
     /// An upload session gone (`sessionGone`) for a recording whose finalize was asked before:
     /// Milton may have had it and the person deleted it there, so it is never uploaded again
-    /// on its own. Held as `deleted_on_server` (Upload again is the person's), only while it
+    /// on its own. Held as `deleted_on_server` for `uploadGone` (Upload again is the person's), only while it
     /// is still uploading under `serverID`; `stateChanged` otherwise.
-    public func holdUploadGone(_ id: String, expecting serverID: String, reason: String) throws {
+    public func holdUploadGone(_ id: String, expecting serverID: String) throws {
         let n = try change("""
-          UPDATE recordings SET state='deleted_on_server', last_error=?, updated_at=?
+          UPDATE recordings SET state='deleted_on_server', hold_reason='\(HoldReason.uploadGone.rawValue)', last_error=NULL, updated_at=?
           WHERE id=? AND server_id=? AND state IN ('uploading','uploaded') AND finalize_attempted=1
-          """, [.text(reason), .real(Date().timeIntervalSince1970), .text(id), .text(serverID)])
+          """, [.real(Date().timeIntervalSince1970), .text(id), .text(serverID)])
         guard n == 1 else { throw VoiceError.stateChanged(id) }
     }
 
@@ -827,7 +885,7 @@ public final class RecoveryJournal: @unchecked Sendable {
     public func holdDamagedForReupload(_ id: String, expecting serverID: String, error: String) throws {
         let n = try change("""
           UPDATE recordings SET state='damaged', sealed_reason='packaging', server_id=?, finalize_attempted=0,
-            server_status=NULL, resume_state=NULL, last_error=?, attempts=0, next_attempt_at=NULL, updated_at=?
+            server_status=NULL, resume_state=NULL, hold_reason=NULL, last_error=?, attempts=0, next_attempt_at=NULL, updated_at=?
           WHERE id=? AND server_id=? AND state='needs_attention'
           """, [.text(UUID().uuidString.lowercased()), .text(error), .real(Date().timeIntervalSince1970), .text(id), .text(serverID)])
         guard n == 1 else { throw VoiceError.stateChanged(id) }

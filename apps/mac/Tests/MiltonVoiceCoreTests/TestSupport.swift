@@ -359,7 +359,7 @@ func makeSealedRecording(_ j: RecoveryJournal, seconds: Double, mode: CaptureMod
         for t in s.tracks { try s.append(track: t, samples: TestSignal.block(track: t, from: i, count: n)) }
         i += Int64(n)
     }
-    try s.sealAll(reason: "user_stop")
+    try s.sealAll(reason: .userStop)
     return s
 }
 

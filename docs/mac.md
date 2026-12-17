@@ -310,7 +310,13 @@ signed for distribution yet; the voice API it calls has been live since 2026-12-
   Time Machine. It holds recordings, segments, anchors, device restarts, upload sessions with
   their confirmed offsets, each FLAC's size, SHA-256 and CRC32C, and per account and
   transcripts folder the sync cursor, manifest and failed items. It holds no token or key.
-  Once a recording's audio is gone (finalized, or discarded), every file first, its
+  What decides Retry and the words a held recording shows is a closed set the schema
+  checks, never free text: why it ended or was held damaged (`sealed_reason`,
+  `SealedReason`), and why it is held where that matters (`hold_reason`, `HoldReason`:
+  Milton's retry limit, or deleted on Milton because its audio or upload is gone there or
+  this Mac has none either), set and cleared in the same guarded step that moves it into or
+  out of that state and allowed by the schema only there. A recording's last error is
+  only words for the person; no code compares it. Once a recording's audio is gone (finalized, or discarded), every file first, its
   segment, anchor, device-restart and upload rows are deleted in one transaction, so the
   journal does not grow with every recording ever made and keeps no upload session URL
   (the capability to write to that session) after it is done; the recording row stays.

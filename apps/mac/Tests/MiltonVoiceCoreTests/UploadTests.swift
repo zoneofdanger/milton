@@ -43,7 +43,7 @@ final class UploadTests: TempDirTestCase {
         XCTAssertGreaterThanOrEqual(seal.fullFsyncs, 1)
         XCTAssertEqual(backend.requestCount, before, "no network call while sealing for sleep")
         XCTAssertEqual(try j.recording(s.id)?.state, .sealed)
-        XCTAssertEqual(try j.recording(s.id)?.sealedReason, "will_sleep")
+        XCTAssertEqual(try j.recording(s.id)?.sealedReason, .willSleep)
         XCTAssertFalse(try CAFSegment.recover(URL(fileURLWithPath: j.segments(s.id).last!.path)).wasUnsealed, "header patched")
 
         center.post(name: NSWorkspace.didWakeNotification, object: nil)
@@ -214,7 +214,7 @@ final class UploadTests: TempDirTestCase {
         let o = await manager.retry(gone.id, accountKey: "key:a")
         XCTAssertEqual(o, .preserved("audio_gone"))
         XCTAssertEqual(try j.recording(gone.id)?.state, .deletedOnServer)
-        XCTAssertEqual(try j.recording(gone.id)?.lastError, UploadManager.audioGoneReason)
+        XCTAssertEqual(try j.recording(gone.id)?.holdReason, .audioGone)
         XCTAssertEqual(try j.localAudioFiles(gone.id).count, 2, "kept")
         backend.finalizeMode = .status("transcribing")
         let again = await manager.retry(gone.id, accountKey: "key:a")
@@ -236,7 +236,11 @@ final class UploadTests: TempDirTestCase {
         backend.retryAnswer = (429, ["error": "retry_limit", "message": "Limit."])
         let limit = await manager.retry(limited.id, accountKey: "key:a")
         XCTAssertEqual(limit, .preserved("retry_limit"))
-        XCTAssertEqual(try j.recording(limited.id)?.lastError, UploadManager.retryLimitReason)
+        XCTAssertEqual(try j.recording(limited.id)?.holdReason, .retryLimit)
+        // What Retry does reads the hold, never the words: a later error written over them
+        // changes nothing, and the schema refuses a hold outside its own state.
+        try j.setError(limited.id, "a later error")
+        XCTAssertThrowsError(try j.run("UPDATE recordings SET state='sealed' WHERE id=?", [.text(limited.id)]))
         backend.finalizeMode = .status("transcribing")
         let again = await manager.retry(limited.id, accountKey: "key:a")
         XCTAssertEqual(again, .finalizedAndDeleted(status: "transcribing"), "Upload again, not another retry Milton would refuse")
@@ -401,7 +405,7 @@ final class UploadTests: TempDirTestCase {
         XCTAssertTrue(try j.activateAccount("key:a"))
         let a = try RecordingSession(journal: j, captureMode: .micOnly, accountKey: "key:a")
         try a.append(track: "mic", samples: TestSignal.block(track: "mic", from: 0, count: 16_000))
-        try a.sealAll(reason: "user_stop")
+        try a.sealAll(reason: .userStop)
         try j.setLastSyncSeq(9)
         try j.upsertLibrary(.init(id: a.id, syncSeq: 9, status: "ready", title: "A's call", recordedAt: nil, durationMs: nil, deleted: false))
         try j.upsertManifest(.init(recordingID: a.id, relativePath: "2026/12/a.md", lastSyncedSHA256: nil, syncSeq: 9, tombstoned: false, tombstonedLocalEdit: false))
@@ -549,7 +553,7 @@ final class UploadTests: TempDirTestCase {
             let rec = try XCTUnwrap(j.recording(s.id))
             XCTAssertEqual(rec.state, .deletedOnServer)
             XCTAssertEqual(rec.serverID, s.id, "never given a new id on its own")
-            XCTAssertEqual(rec.lastError, tombstoned ? "deleted on the server" : UploadManager.uploadGoneReason)
+            XCTAssertEqual(rec.holdReason, tombstoned ? nil : .uploadGone)
             XCTAssertEqual(backend.created.count, created, "not registered again")
             XCTAssertEqual(try j.localAudioFiles(s.id).count, 2)
         }
@@ -575,7 +579,7 @@ final class UploadTests: TempDirTestCase {
             try await Task.sleep(nanoseconds: 1_000_000)
         }
         let started = Date()
-        let discarded = try await manager.discard(s.id, reason: "discarded")
+        let discarded = try await manager.discard(s.id, reason: .discarded)
         let waited = Date().timeIntervalSince(started)
         XCTAssertTrue(discarded)
         XCTAssertLessThan(waited, 0.1, "Discard waited \(waited) s for packaging")
@@ -597,7 +601,7 @@ final class UploadTests: TempDirTestCase {
         let s1 = try makeSealedRecording(j, seconds: 1)
         backend.whileChunkPutInFlight = { [backend] in
             backend.whileChunkPutInFlight = nil
-            _ = try? j.discard(s1.id, reason: "discarded")
+            _ = try? j.discard(s1.id, reason: .discarded)
         }
         let o1 = await manager.process(s1.id, accountKey: "key:a")
         XCTAssertEqual(o1, .preserved("changed meanwhile"))
@@ -609,7 +613,7 @@ final class UploadTests: TempDirTestCase {
         let s2 = try makeSealedRecording(j, seconds: 1)
         backend.whileChunkPutInFlight = { [backend] in
             backend.whileChunkPutInFlight = nil
-            pending.discard = Task { try await manager.discard(s2.id, reason: "discarded") }
+            pending.discard = Task { try await manager.discard(s2.id, reason: .discarded) }
             // Cut short when the Discard reaches the uploader and cancels this drive.
             try? await Task.sleep(nanoseconds: 2_000_000_000)
         }
@@ -654,7 +658,7 @@ final class UploadTests: TempDirTestCase {
         let s = try makeSealedRecording(j, seconds: 1)
         final class Pending: @unchecked Sendable { var discard: Task<Bool, Error>? }
         let pending = Pending()
-        storage.onFirstPut = { pending.discard = Task { try await manager.discard(s.id, reason: "discarded") } }
+        storage.onFirstPut = { pending.discard = Task { try await manager.discard(s.id, reason: .discarded) } }
         let outcome = await manager.process(s.id, accountKey: "key:a")
         XCTAssertEqual(outcome, .preserved("cancelled"))
         let discarded = try await XCTUnwrap(pending.discard).value

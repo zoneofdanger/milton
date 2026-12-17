@@ -91,7 +91,7 @@ final class AudioCoreTests: TempDirTestCase {
         let j = try RecoveryJournal(directory: tmp.appendingPathComponent("j"))
         let s = try RecordingSession(journal: j, captureMode: .dualTrack)
         try s.append(track: "mic", samples: TestSignal.block(track: "mic", from: 0, count: 16_000))
-        try s.sealAll(reason: "user_stop")
+        try s.sealAll(reason: .userStop)
         XCTAssertEqual(try Packager.encode(j, s.id, cancel: Cancellation()).map(\.track), ["mic"])
         XCTAssertEqual(try j.recording(s.id)?.captureMode, .micOnly)
     }
@@ -164,7 +164,7 @@ final class AudioCoreTests: TempDirTestCase {
         XCTAssertEqual(RecordingLimits.maxTrackFrames, 230_400_000)
         let j = try RecoveryJournal(directory: tmp.appendingPathComponent("j"))
         let s = try RecordingSession(journal: j, captureMode: .micOnly)
-        try s.sealAll(reason: "user_stop")
+        try s.sealAll(reason: .userStop)
         let frames = RecordingLimits.maxTrackFrames + 160_000
         let url = s.directory.appendingPathComponent("mic-00000.caf")
         try Data(CAFSegmentWriter.header(dataChunkSize: 4 + frames * 2)).write(to: url)
@@ -266,7 +266,7 @@ final class AudioCoreTests: TempDirTestCase {
         XCTAssertGreaterThanOrEqual(report.fullFsyncs, 2)
         for t in ["mic", "system"] { XCTAssertEqual(Double(report.framesPerTrack[t] ?? 0), 16_000, accuracy: 2, "\(t) whole, tail included") }
         XCTAssertEqual(try j.recording(s.id)?.state, .sealed)
-        XCTAssertEqual(try j.recording(s.id)?.sealedReason, "will_sleep")
+        XCTAssertEqual(try j.recording(s.id)?.sealedReason, .willSleep)
         XCTAssertEqual(try j.segments(s.id).map(\.state), ["sealed", "sealed"])
         XCTAssertTrue(s.sealed)
     }
@@ -290,7 +290,7 @@ final class AudioCoreTests: TempDirTestCase {
         let boundary = s.frames("mic")
         XCTAssertGreaterThan(boundary, converted, "the old converter's tail was written")
         engine.deliverForTesting(track: "mic", buf, hostTime: HostClock.now)
-        _ = try engine.stop(reason: "user_stop") // anchors are journaled by the checkpoint or the seal
+        _ = try engine.stop(reason: .userStop) // anchors are journaled by the checkpoint or the seal
         XCTAssertEqual(try j.anchors(s.id, track: "mic").map(\.sampleIndex), [0, boundary])
         XCTAssertEqual(try j.discontinuities(s.id, track: "mic"), [boundary])
     }
@@ -324,7 +324,7 @@ final class AudioCoreTests: TempDirTestCase {
             }
             engine.drainForTesting()
         }
-        _ = try engine.stop(reason: "user_stop")
+        _ = try engine.stop(reason: .userStop)
         for track in ["mic", "system"] {
             let anchors = try j.anchors(s.id, track: track)
             XCTAssertEqual(anchors.count, 3, track)
@@ -357,7 +357,7 @@ final class AudioCoreTests: TempDirTestCase {
         engine.drainForTesting()
         XCTAssertEqual(verdicts.lock.withLock { verdicts.seen }, [.systemAudioPermissionDenied])
         XCTAssertLessThanOrEqual(s.frames("system"), 31 * 1_600, "probe buffers are never written")
-        _ = try engine.stop(reason: "user_stop")
+        _ = try engine.stop(reason: .userStop)
     }
 
     /// A sleep seal whose writer is stalled inside a locked write (a disk that stops
@@ -384,7 +384,7 @@ final class AudioCoreTests: TempDirTestCase {
         engine.drainForTesting() // the stalled write, then the queued end
         let r = try XCTUnwrap(j.recording(s.id))
         XCTAssertEqual(r.state, .damaged)
-        XCTAssertEqual(r.sealedReason, CaptureEngine.sleepInterrupted)
+        XCTAssertEqual(r.sealedReason, .sleepInterrupted)
         XCTAssertEqual(r.lastError, "the Mac went to sleep before the last audio was written")
         XCTAssertTrue(s.sealed)
         XCTAssertEqual(try j.segments(s.id).map(\.state), ["sealed"], "what reached the disk is sealed")
@@ -411,7 +411,7 @@ final class AudioCoreTests: TempDirTestCase {
         XCTAssertEqual(Double(s.frames("mic")), 16_000, accuracy: 2, "every buffer and the tail written")
         let r = try XCTUnwrap(j.recording(s.id))
         XCTAssertEqual(r.state, .damaged)
-        XCTAssertEqual(r.sealedReason, CaptureEngine.sleepInterrupted)
+        XCTAssertEqual(r.sealedReason, .sleepInterrupted)
         XCTAssertEqual(try j.segments(s.id).map(\.state), ["sealed"])
     }
 
@@ -441,7 +441,7 @@ final class AudioCoreTests: TempDirTestCase {
 
         engine.drainForTesting() // the stalled write, then the queued end
         XCTAssertFalse(j.isBeingWritten(s.id))
-        XCTAssertEqual(try j.recording(s.id)?.sealedReason, CaptureEngine.sleepInterrupted)
+        XCTAssertEqual(try j.recording(s.id)?.sealedReason, .sleepInterrupted)
         _ = try CrashRecovery.recover(j, s.id, acceptDamage: true, cancel: Cancellation()) // Upload anyway, now
         XCTAssertEqual(try j.recording(s.id)?.state, .sealed)
     }
@@ -509,11 +509,11 @@ final class AudioCoreTests: TempDirTestCase {
         XCTAssertTrue(s.sealed, "nothing more is accepted")
         let rec = try XCTUnwrap(j.recording(s.id))
         XCTAssertEqual(rec.state, .damaged)
-        XCTAssertEqual(rec.sealedReason, "capture_failed")
+        XCTAssertEqual(rec.sealedReason, .captureFailed)
         let first = try XCTUnwrap(j.segments(s.id).first)
         XCTAssertEqual(first.state, "sealed")
         XCTAssertTrue(FileManager.default.fileExists(atPath: first.path), "what was written is kept")
-        _ = try engine.stop(reason: "user_stop")
+        _ = try engine.stop(reason: .userStop)
         XCTAssertEqual(try j.recording(s.id)?.state, .damaged, "a later Stop never seals it as whole")
     }
 
@@ -538,7 +538,7 @@ final class AudioCoreTests: TempDirTestCase {
         XCTAssertEqual(try j.recording(s.id)?.state, .sealed)
         let segments = try j.segments(s.id).map { "\($0.state) \($0.framesFinal ?? -1) \($0.sha256 ?? "")" }
 
-        _ = try engine.stop(reason: "capture_failed") // the Stop the failure's event ran
+        _ = try engine.stop(reason: .captureFailed) // the Stop the failure's event ran
         XCTAssertEqual(try j.recording(s.id)?.state, .sealed, "the person's Upload anyway stands")
         XCTAssertEqual(try j.segments(s.id).map { "\($0.state) \($0.framesFinal ?? -1) \($0.sha256 ?? "")" }, segments)
     }

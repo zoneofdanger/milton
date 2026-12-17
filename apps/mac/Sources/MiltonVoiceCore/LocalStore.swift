@@ -517,7 +517,7 @@ public actor LocalStore {
     /// deleted, and tried again).
     public func closeFailedStart(_ id: String) async throws -> Bool {
         guard CrashRecovery.provenEmpty(try journal.segments(id)) else { return false }
-        _ = try await uploads.discard(id, reason: "start_failed") // false: already closed
+        _ = try await uploads.discard(id, reason: .startFailed) // false: already closed
         return true
     }
 

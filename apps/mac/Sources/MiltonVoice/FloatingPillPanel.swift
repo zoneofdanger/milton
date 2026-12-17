@@ -79,7 +79,7 @@ struct PillView: View {
                         .buttonStyle(.plain).font(Theme.mono(10, weight: .semibold)).foregroundStyle(.white)
                         .help("Keep recording")
                 }
-                Button { model.stop(reason: "user_stop") } label: {
+                Button { model.stop(reason: .userStop) } label: {
                     RoundedRectangle(cornerRadius: 2).fill(.white).frame(width: 10, height: 10)
                         .padding(6).background(Circle().fill(Theme.stampRed))
                 }

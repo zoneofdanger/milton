@@ -325,7 +325,7 @@ Live since 2026-12-16 ([voice](../voice.md); what serves now is in
 - **The settings the worker relies on** (each service's instances, timeout,
   concurrency, ingress and invokers; the queue's dispatch cap, retries and state; the
   reap job's schedule, deadline, retries, state, method, target and OIDC audience; the
-  bucket's lifecycle rules, soft delete, public access prevention and uniform access)
+  bucket's lifecycle rules, soft delete, versioning, public access prevention and uniform access)
   are recorded in `server/deploy/voice-runtime.json`, which a
   test holds to the code's constants and `server/scripts/voice-runtime.ts` compares with
   production ([releases](releases.md#before-a-release)). This page does not repeat its
@@ -333,7 +333,7 @@ Live since 2026-12-16 ([voice](../voice.md); what serves now is in
 - **Scale to zero (Peter, 2026-12-16):** neither voice service keeps a warm instance, so
   the first request after idle waits for a start.
 - **Bucket `milton-voice-app`** (`us-east4`, uniform access, public access prevention
-  enforced, no soft delete): `audio/` holds finalized tracks until their recording or
+  enforced, no soft delete, no versioning): `audio/` holds finalized tracks until their recording or
   account is deleted, with no lifecycle rule in v0 (Peter, 2026-12-16); objects under
   `staging/` and `stt-raw/` (provider windows and each window's transcript, kept so a
   retry does not pay again) are deleted by the lifecycle rules in `voice-runtime.json`. Both voice service accounts hold

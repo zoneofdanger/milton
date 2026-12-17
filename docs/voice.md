@@ -71,7 +71,7 @@ client. Both services serve in production; which revisions serve is in
     each publish and is served as the API's `summary.version`, the only part of the
     versioning the contract needs.
   - `0020` adds to `voice_recordings` a stage's one retry schedule, `attempts` (failed
-    tries that used a slot) and `next_attempt_at` (when its next try is due, served by
+    tries without progress) and `next_attempt_at` (when its next try is due, served by
     `voice_recordings_due`), and the person's own counts, `person_retries` and
     `resummarize_requests`.
   - `voice_reaper` (`0020`): one row (`singleton = 1`) holding where the orphan sweep
@@ -277,8 +277,9 @@ once its windows end (detached, not left for the collector).
     decoded and the samples once the track's windows end. A track without speech is
     skipped. A track of at most a window's length with no long pause at either end is
     sent whole (its `gs://` object); otherwise each window is written as verbatim FLAC
-    under `stt-raw/` and its copy deleted as the window ends (within
-    `WINDOW_COPY_DELETE_MS`). A spliced window is sent as one file from 0, and its
+    under `stt-raw/`, named with the same hash of its bounds as its kept transcript (so a
+    piece never shares its parent's name, and a late delete of one cannot remove
+    another), and its copy deleted as the window ends (within `WINDOW_COPY_DELETE_MS`). A spliced window is sent as one file from 0, and its
     reply's times are mapped back to the track: a time on the splice that ends a range
     begun before it stays before the pause, one that starts a range after it, and a
     range of no length there (a word missing a timestamp) stays beside what came just
@@ -307,7 +308,11 @@ once its windows end (detached, not left for the collector).
     sends a retry straight to its pieces, so no try pays for the same cut-off call
     twice; keeping one where none was is progress, as a kept transcript is. A reply the
     model refused (`blocked`) keeps a marker too, so a Retry within the bucket's one
-    day fails it again without paying. Known limit: one blocked window fails the whole
+    day fails it again without paying. A paid reply that could not be read
+    (`malformed_response`) keeps a count of such replies for that window and audio; it
+    is tried again like any error that may pass, and the `UNREADABLE_TRIES`th fails the
+    recording, not retried, so a window unreadable every time costs at most that many
+    paid calls (and one more for each Retry while the count is kept). The count is not progress. Known limit: one blocked window fails the whole
     recording; publishing around a gap is not built, as a transcript silently missing
     minutes is worse than a failure the person sees (no blocked reply has been seen).
   - **Kept windows.** Each window's transcript is kept as it returns, under `stt-raw/`
@@ -351,8 +356,9 @@ once its windows end (detached, not left for the collector).
   a reply that could not be read or parsed, or that stopped for a reason other than the
   model's own refusal (`OTHER`, unspecified; `malformed_response`), and a publish the
   database could not take for now (unavailable or busy; `publish_failed`); a publish
-  refused for another reason (a constraint) would be again, so it fails at once with
-  the store's code (`check_violation` …). Only Vertex AI's content refusals are `blocked`, never retried:
+  the database refused for its data (SQLSTATE class 22 or 23: a constraint or a data
+  exception) would be again, so it fails at once, with the store's code where it has
+  one (`unique_violation`, `check_violation`), else `publish_failed`. Only Vertex AI's content refusals are `blocked`, never retried:
   finish reasons `SAFETY`, `PROHIBITED_CONTENT`, `BLOCKLIST`, `SPII`, `RECITATION` and
   `MODEL_ARMOR` (`refusedFinish`), or a prompt blocked outright.
   Each error class that may pass says so in its own typed `retryable`. The recording
@@ -360,11 +366,7 @@ once its windows end (detached, not left for the collector).
   `next_attempt_at`; nothing else decides when a stage runs. A try that fails on an
   error that may pass and kept no new window (made no progress) uses the next slot of
   `RETRY_SECONDS` (together long enough for a blip, an outage or a spent daily quota
-  to pass). A try that ended on a paid reply it could not read (`malformed_response`
-  after the reply arrived, for which no marker is kept) uses one even if it kept new
-  windows, so a window whose reply is unreadable every time is paid for at most once a
-  slot; new windows waive the slot only for a try that ended on the deadline or an
-  unpaid error. Its next try is recorded under a new
+  to pass); one that kept new windows uses none, whatever error ended it. Its next try is recorded under a new
   stage version, due then, and enqueued with Cloud Tasks' `scheduleTime` at that
   moment. The recording keeps its status (`transcribing` or `summarizing`; no new
   status) and records the code. Once every slot is used it fails. A refused file, a
@@ -520,7 +522,8 @@ spend without bound.
     of its own are ended (a failed abort fails the call, the rest kept for its retry),
     so a retry does not start over. No abort starts in the last `UPLOAD_CLEAR_MS` of the
     call's budget, and forgetting the ended sessions has that long of its own, so aborts
-    that landed are recorded even when the budget ran out around them. The marking also records whether a write could
+    that landed are recorded even when the budget ran out around them; as that bound is
+    its own, its failure (its own timeout included) is a fault, answered 5xx. The marking also records whether a write could
     still be in flight: a stage holding a lease, an upload not yet finalized, an upload
     session a removed recording still holds (the reaper ends it later, so its bytes may
     still be landing however long ago it was removed), or a recording changed within
@@ -539,8 +542,8 @@ spend without bound.
     reservations with them through the foreign keys' indexes, so the erase's one
     cascade from `users` (the app login's statement timeout) has little left on a
     large account. The erase refuses to run until the pre-erase is on record.
-  - post-erase, once the rows are gone: nothing can still land, so it makes up to
-    `POST_ERASE_SWEEPS` sweeps of those prefixes at once and answers what remains (`{"remaining":n}`, or
+  - post-erase, once the rows are gone: nothing can still land, so it makes one
+    sweep of those prefixes at once and answers what remains (`{"remaining":n}`, or
     `{"finished":false}` when objects remain and it deleted none); the deletion goes on
     only when nothing does. So once an account's deletion completes no object of it
     exists or can appear; a recording's deletion is confirmed the same way, from a
@@ -552,7 +555,9 @@ spend without bound.
     `UPLOAD_CLEAR_MS` after it): before each statement its timeout is set
     to what is left of the budget, and none starts once it is spent, so a transaction's
     statements together never outrun it (`transaction_timeout` would end the
-    connection, not the statement). After its first statement, no database step (the
+    connection, not the statement); its COMMIT runs under the login's own timeout, set
+    back after the last statement, so a commit is never cancelled at the few
+    milliseconds that statement had (why, beside `bounded`). After its first statement, no database step (the
     marking, a batch of recordings) starts with less than `PURGE_STEP_MIN_MS` left, as
     one bounded by a few milliseconds would only be cancelled and rolled back (the
     margin's reason is beside it). One that runs out answers `{"finished":false}`, keeping what it
@@ -570,9 +575,9 @@ spend without bound.
     does. The app waits at most `PURGE_TIMEOUT_MS` for an answer, so a
     person's request (milton-app's request timeout) holds both calls, and advancing an
     operation starts no purge call that could end after its caller's deadline:
-    `APP_ADVANCE_MS` into a person's request, `RUN_DEADLINE_MS` into a `milton-finish`
+    `APP_ADVANCE_MS` from when a person's request begins to find or start the operation, `RUN_DEADLINE_MS` into a `milton-finish`
     run (under its `TASK_TIMEOUT_MS`), which starts no operation after `BUDGET_MS`
-    (room for one operation: Stripe's calls and two purge calls). A call of either
+    (room for one operation: Stripe's calls, two purge calls and the erase's `ERASE_MS`). A call of either
     phase that ran out of its budget after deleting something (objects or rows) answers
     `{"finished":false,"more":true}` (objects left after it deleted some, `{"remaining":n}`,
     is read the same way), and its caller calls again at once while its deadline leaves room for another
@@ -651,7 +656,7 @@ Core Audio's own FLAC (the measurement used ffmpeg's encoder), the provider's ti
 gives none for `gemini-3.5-transcribe`, so no `maxOutputTokens` is set; whether a dense
 window's transcript fits it is unknown) (a reply cut short is split and retried, [the
 worker](#the-worker)), and the summarizer's: a summary cut off at it fails
-(`truncated`) and is not retried shorter. For the summarizer, Gemini's documentation
+(`cut_off`) and is not retried shorter. For the summarizer, Gemini's documentation
 (ai.google.dev, read 2026-12-16; no Vertex AI page for the model was found) says thinking
 tokens count against `maxOutputTokens`, and gives output limits only for
 `gemini-4-argon` (32,768 a non-streaming request on one page, 65,536 on another), none
@@ -676,10 +681,16 @@ reason.
 - `voice_usage_reservations` stays its own table: a reservation is made at admission,
   settled at publish or failure and moved to the current period by a Retry, apart from
   the recording's row.
-- The purge keeps its three answer shapes (`{"remaining":n}`, `{"finished":false}`,
+- The purge runs inside the person's deletion request, with its budget, margins and
+  call cap, and keeps its three answer shapes (`{"remaining":n}`, `{"finished":false}`,
   `{"finished":false,"more":true}`) and its callers' `PURGE_CALLS_PER_PHASE` cap until
-  the voice hardening release has passed; then one shape, `{finished, more}`, and no
-  call cap.
+  the voice hardening release has passed; then one shape, `{finished, more}`, no call
+  cap, and, if it still earns it, purging only from `milton-finish`.
+- `milton-voice-worker` scales from zero, so a purge call that waits on a cold start can
+  time out at its client; the deletion's next attempt finishes it.
+- The reaper takes the account's and the row's locks to recheck a stage that is only
+  waiting its turn, which it then leaves alone (at most `REAP_BATCH` a pass); no
+  contention has been measured.
 - A summary cut off at the summarizer's output limit fails and is not retried shorter:
   the limit is unmeasured ([above](#long-calls-measured-and-unmeasured)).
 - Every try reads and decodes every track, including tracks whose windows are all
@@ -687,8 +698,12 @@ reason.
 - `list_transcripts` reads an account's recordings through `voice_recordings_by_user`
   (`user_id`, `recorded_at`), stepping past tombstones, and breaks ties on `recorded_at`
   by id. No partial index for live recordings is added until such a scan is measured
-  slow: the table already carries an index for each of its other scans besides its
-  keys, each a cost on every write.
+  slow, as each index is a cost on every write. The four partial indexes `0020` adds
+  for the reaper (`voice_recordings_due`, `_paused`, `_delete_after_stt`,
+  `_audio_claimed`) were added before any scan was measured, and stay: each reaper scan
+  runs every 5 minutes across every account, and without its index would read the
+  whole table, which grows with every account's history; `list_transcripts` reads one
+  account's rows, already narrowed by its index.
 - `voice_summaries.structured_json` keeps the reply's `title` and `speaker_suggestions`
   beside `tldr`, though only `tldr` is read from it.
 - `store_config.voice_enabled` is unread and stays until a later dropping migration,
@@ -849,7 +864,7 @@ fetches, so they make no network or paid call.
   backslash alone does not stop a bare URL, `www.` host or email: renderers that find
   them after parsing (remark-gfm's kind) see the escaped character again; checked on
   2026-12-16 with `satteri` 0.11.7, the GitHub-flavored renderer the site's Astro
-  already installs, which links all three through a backslash and none through a joiner. A blocked or truncated
+  already installs, which links all three through a backslash and none through a joiner. A blocked or cut-off
   reply is refused; a malformed or empty one is retried.
 - `markdown`: the file a recording syncs to, `YYYY/MM/YYYY-MM-DD-HHmm-<id>.md` in the
   person's time zone, where `<id>` is the first 8 characters of the recording id, so a

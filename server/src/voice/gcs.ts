@@ -42,35 +42,44 @@ const windowName = (role: TrackRole, window: number, part?: number) => {
     throw new Error("invalid window part");
   return `${role}-${window}${part ? `.${part}` : ""}`;
 };
-/** One provider window of a long track, deleted once transcribed. */
-export function sttRawObject(
+/** A window's object in stt-raw/. `key` hashes the track's bytes, the
+ * provider and the window's bounds, so another recording, track, window or
+ * stored file never matches, and a piece never shares its parent's name
+ * (pieces of each split are numbered from 1 again). */
+const windowObject = (
   userId: string,
   recordingId: string,
   role: TrackRole,
   window: number,
-  part?: number,
-) {
+  key: string,
+  part: number | undefined,
+  extension: "flac" | "json",
+) => {
   checked(userId, recordingId);
-  return `stt-raw/${userId}/${recordingId}/${windowName(role, window, part)}.flac`;
-}
-/** One window's transcript as the provider returned it, kept so a retry of
- * the same audio and window re-uses it instead of paying again. `key` hashes
- * the track's bytes, the provider and the window's bounds, so another
- * recording, track, window or stored file never matches. It holds transcript
- * text: removed once the transcript is published, with the recording's or
- * account's storage, and by the bucket's one-day rule. */
-export function sttResultObject(
+  if (!/^[0-9a-f]{32}$/.test(key)) throw new Error("invalid window key");
+  return `stt-raw/${userId}/${recordingId}/${windowName(role, window, part)}-${key}.${extension}`;
+};
+/** One provider window of a long track, deleted once transcribed. */
+export const sttRawObject = (
   userId: string,
   recordingId: string,
   role: TrackRole,
   window: number,
   key: string,
   part?: number,
-) {
-  checked(userId, recordingId);
-  if (!/^[0-9a-f]{32}$/.test(key)) throw new Error("invalid window key");
-  return `stt-raw/${userId}/${recordingId}/${windowName(role, window, part)}-${key}.json`;
-}
+) => windowObject(userId, recordingId, role, window, key, part, "flac");
+/** One window's transcript as the provider returned it, kept so a retry of
+ * the same audio and window re-uses it instead of paying again. It holds
+ * transcript text: removed once the transcript is published, with the
+ * recording's or account's storage, and by the bucket's one-day rule. */
+export const sttResultObject = (
+  userId: string,
+  recordingId: string,
+  role: TrackRole,
+  window: number,
+  key: string,
+  part?: number,
+) => windowObject(userId, recordingId, role, window, key, part, "json");
 /** Every stt-raw/ object of one recording: its windows and their results. */
 export function sttRawPrefix(userId: string, recordingId: string) {
   checked(userId, recordingId);

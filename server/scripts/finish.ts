@@ -3,7 +3,7 @@
  * retried (docs/deletion.md, "Finishing what stalled"). It reads this issuer's
  * operations past `pending` and not complete that began more than 10 minutes
  * ago, at most 16 a run, and advances each with the step code a person's retry
- * runs, starting none after 200 s (BUDGET_MS). Runs take turns through the operations,
+ * runs, starting none after BUDGET_MS. Runs take turns through the operations,
  * oldest first, so ones that keep failing cannot hold the rest back. It runs
  * with the admission service's settings: the app's database login and Stripe's
  * API key.
@@ -17,7 +17,11 @@
  * 1 when it cannot start or cannot read the operations. */
 import { sql } from "drizzle-orm";
 import { z } from "zod";
-import { advanceOperation, type AdvanceConfig } from "../src/auth-lifecycle";
+import {
+  advanceOperation,
+  ERASE_MS,
+  type AdvanceConfig,
+} from "../src/auth-lifecycle";
 import { PURGE_TIMEOUT_MS } from "../src/voice/purge-client";
 import { admitRuntimeConfig } from "../src/config";
 import { loadEnvironment } from "../src/environment";
@@ -35,14 +39,16 @@ export const TASK_TIMEOUT_MS = 300_000;
  * task timeout (advanceOperation's deadline). */
 export const RUN_DEADLINE_MS = TASK_TIMEOUT_MS - 20_000;
 /** No operation starts after this. One operation needs at least Stripe's
- * two phases, a few calls of at most 5 s each (about 20 s), and two voice
- * purge calls of at most PURGE_TIMEOUT_MS (30 s) each, about 80 s; so one
- * started by 200 s can finish by the 280 s deadline. A purge call that ran
+ * phase, a few calls of at most 5 s each (about 20 s), two voice purge calls
+ * of at most PURGE_TIMEOUT_MS each and, between them, the erase's ERASE_MS,
+ * which it starts only with that left; so one started by this can finish by
+ * RUN_DEADLINE_MS. A purge call that ran
  * out of its budget after deleting something is called again while the
  * deadline leaves room, up to PURGE_CALLS_PER_PHASE a phase
  * (auth-lifecycle.ts, purgePhase), so a large account may take most of the
  * run, and the operations after it wait for the next one. */
-export const BUDGET_MS = RUN_DEADLINE_MS - 20_000 - 2 * PURGE_TIMEOUT_MS;
+export const BUDGET_MS =
+  RUN_DEADLINE_MS - 20_000 - 2 * PURGE_TIMEOUT_MS - ERASE_MS;
 /** Incomplete past this, an operation pages (milton-finish). */
 export const STALLED_HOURS = 24;
 /** The schedule's period. Each period is one turn, and each turn starts 16

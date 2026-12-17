@@ -47,8 +47,6 @@ export interface TrackTranscript {
 export interface TranscriptionProvider {
   /** Names the provider in a stored window's key (transcribe.ts). */
   readonly id: string;
-  /** Longest audio one request may carry, if the provider has a limit. */
-  readonly maxRequestMs?: number;
   transcribeTrack(input: TranscribeTrackInput): Promise<TrackTranscript>;
 }
 

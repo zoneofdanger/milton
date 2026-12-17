@@ -41,7 +41,7 @@ export const stripeFailed = (reason: StripeReason) =>
 // Stripe's API version, pinned so the shapes read here never move with the
 // account's default. Periods live on subscription items from 2025-03-31 on.
 const STRIPE_VERSION = "2026-10-28.endive";
-const STRIPE_TIMEOUT_MS = 5000;
+export const STRIPE_TIMEOUT_MS = 5000;
 
 // One call to the Stripe API with the restricted key. Client responses never
 // include Stripe's status, body or request values; logs attach only a fixed,

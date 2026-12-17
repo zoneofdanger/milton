@@ -90,7 +90,13 @@ const service = (
   url: string,
 ) => ({
   service: {
-    status: { url },
+    status: {
+      url,
+      latestReadyRevisionName: "fictional-00002",
+      traffic: [
+        { revisionName: "fictional-00002", percent: 100, latestRevision: true },
+      ],
+    },
     metadata: {
       annotations: {
         "run.googleapis.com/ingress": s.ingress,
@@ -200,11 +206,15 @@ test("the drift check names each setting production does not hold, and never a v
   (changed.bucket as any).lifecycle_config.rule[0].condition.matchesPrefix = [
     "staging/",
   ];
+  // Deployed with --no-traffic and the move forgotten: the revision before
+  // still serves everything.
+  workerLive.status.latestReadyRevisionName = "fictional-00003";
   const lines = drift(settings, changed);
   expect(lines).toEqual([
     "milton-voice-worker: concurrency is 4, the file says 1",
     `milton-voice-worker: maxInstances is 10, the file says ${worker.maxInstances}`,
     `milton-voice-worker: invokers is ${JSON.stringify(["allUsers", ...[...worker.invokers].sort()])}, the file says ${JSON.stringify(worker.invokers)}`,
+    "milton-voice-worker: the latest ready revision serves 0 percent of traffic, not 100",
     "queue milton-voice: maxAttempts is 100, the file says 5",
     'queue milton-voice: state is "PAUSED", the file says "RUNNING"',
     'scheduler milton-voice-reap: schedule is "*/30 * * * *", the file says "*/5 * * * *"',
@@ -268,7 +278,7 @@ test("with instance bounds on both the service and its revision, the ones bindin
   );
 });
 
-test("the reap job may call any of the worker's listed addresses, with that address as its audience; the bucket keeps no soft-deleted copies, no public objects and no ACLs, and its rules delete on age and prefix alone", () => {
+test("the reap job may call any of the worker's listed addresses, with that address as its audience; the bucket keeps no soft-deleted copies or old versions, no public objects and no ACLs, and its rules delete on age and prefix alone", () => {
   // Cloud Run lists both address forms; the job calls the deterministic one.
   const deterministic =
     "https://milton-voice-worker-123456789012.us-east4.run.app";
@@ -296,6 +306,7 @@ test("the reap job may call any of the worker's listed addresses, with that addr
   const bucket = live();
   const b = bucket.bucket as any;
   b.soft_delete_policy.retentionDurationSeconds = "604800";
+  b.versioning_enabled = true;
   b.public_access_prevention = "inherited";
   b.uniform_bucket_level_access = false;
   b.lifecycle_config.rule[0].condition.createdBefore = "2026-12-01";
@@ -303,6 +314,7 @@ test("the reap job may call any of the worker's listed addresses, with that addr
   const lines = drift(settings, bucket);
   expect(lines).toEqual([
     "bucket milton-voice-app: softDeleteRetentionSeconds is 604800, the file says 0",
+    "bucket milton-voice-app: versioningEnabled is true, the file says false",
     'bucket milton-voice-app: publicAccessPrevention is "inherited", the file says "enforced"',
     "bucket milton-voice-app: uniformBucketLevelAccess is false, the file says true",
     'bucket milton-voice-app: lifecycle conditions other than age and matchesPrefix: ["createdBefore","matchesStorageClass"]',
@@ -319,5 +331,9 @@ test("the reap job may call any of the worker's listed addresses, with that addr
     uniformBucketLevelAccess: { enabled: true },
   };
   expect(drift(settings, raw)).toEqual([]);
+  r.versioning = { enabled: true };
+  expect(drift(settings, raw)).toEqual([
+    "bucket milton-voice-app: versioningEnabled is true, the file says false",
+  ]);
   expect(lines.join("\n")).not.toContain("run.app");
 });

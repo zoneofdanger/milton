@@ -26,7 +26,7 @@ import {
 } from "@milton/voice/types";
 import { bodyJson, boundRequest, loggedFront, rebuildRequest } from "../http";
 import { database, StoreError, type StoreBindings } from "../store";
-import { statementCancelled } from "../store/database";
+import { dataRejected, statementCancelled } from "../store/database";
 import { logUnexpected } from "../error-log";
 import { GoogleError, networkFailure } from "./google";
 import {
@@ -100,22 +100,13 @@ export const STAGE_TAIL_MS = 30_000 + 60_000 + 80_000;
 /** Every storage delete after a publish (the windows' copies and, under
  * delete_after_stt, the audio) shares this; what is left is the reaper's. */
 export const CLEANUP_STORAGE_MS = 40_000;
-/** Post-erase sweeps of every prefix before it reports what remains. The
- * pre-erase was recorded only once no write in flight could still land
- * (store.ts, ACCOUNT_SETTLE_SECONDS), so nothing new should appear; another
- * sweep covers a prefix past DELETE_PREFIX_LIMIT (gcs.ts). Five bound one
- * call, inside its budget (PURGE_BUDGET_MS); an account too large for them
- * answers with objects remaining, or not finished, and the deletion's next
- * attempt goes on from there. Both are 200s: only a fault answers 5xx. */
-export const POST_ERASE_SWEEPS = 5;
 /** Everything one purge call does, its storage calls and its database
  * statements (each statement's timeout set to what is left of it before it
  * runs, and none started once it is spent: store.ts, bounded), happens
- * within this, but for forgetting ended upload sessions (UPLOAD_CLEAR_MS); a
- * call that runs out answers 200 { finished: false, more: true }, keeping
- * what it did, and its caller calls again while its own deadline allows,
- * else at the deletion's next attempt. The check of the deletion it names is its first
- * statement. Sized from the shortest caller: milton-app's 60 s
+ * within this, but for forgetting ended upload sessions (UPLOAD_CLEAR_MS)
+ * and a step's COMMIT; a call that runs out answers not finished, keeping
+ * what it did (purge says which answer). The check of the deletion it names
+ * is its first statement. Sized from the shortest caller: milton-app's 60 s
  * request may make two purge calls (pre-erase and post-erase) besides
  * Stripe's, so each must fit 30 s with its answer (purge-client.ts,
  * PURGE_TIMEOUT_MS); 20 s leaves 10 s of that for the statement running at
@@ -150,10 +141,10 @@ export const PURGE_ROW_BATCH = 50;
  * a batch of PURGE_ROW_BATCH) starts with less than this of PURGE_BUDGET_MS
  * left: such a step's statements would be bounded by the few milliseconds
  * left, so it would almost always be cancelled and rolled back, work wasted.
- * Ten times the slowest measured batch (200 ms, above), a margin for Neon's
- * slower storage and a cold cache. A step started with this much left that
- * still runs out is cut off at the budget as before. The call answers not
- * finished instead, keeping what it did, and the next call goes on. */
+ * Ten times the slowest measured batch (above), a margin for Neon's slower
+ * storage and a cold cache. A step started with this much left that still
+ * runs out is cut off at the budget. The call answers not finished instead,
+ * keeping what it did, and the next call goes on. */
 export const PURGE_STEP_MIN_MS = 2_000;
 /** Recordings one reap pass looks at, of each kind. */
 export const REAP_BATCH = 50;
@@ -436,15 +427,18 @@ export function createVoiceWorker(
   }
 
   /** Ends a stage whose publish failed: a database that may answer later
-   * (retryable: unavailable or busy) is tried again like a provider outage,
-   * as publish_failed; anything else (a constraint the transcript breaks)
-   * would fail again on every try, so it fails at once with its code. */
+   * (unavailable or busy) is tried again like a provider outage, as
+   * publish_failed; a publish refused for its data (a constraint or data
+   * exception the transcript breaks) would be on every try, so it fails at
+   * once, with the store's code where it has one. */
   async function publishFailed(
     lease: Lease,
     stage: "transcribe" | "summarize",
     error: unknown,
   ) {
     logUnexpected("voice_publish", error);
+    if (dataRejected(error))
+      return stageEnded(lease, stage, "failed", "publish_failed");
     return retryable(error)
       ? stageEnded(lease, stage, "retry", "publish_failed")
       : stageEnded(lease, stage, "failed", errorCode(error));
@@ -498,12 +492,9 @@ export function createVoiceWorker(
     } catch (error) {
       // Deleted, closing or taken over meanwhile: nothing more to do.
       if (error instanceof LeaseLostError) return discarded();
-      // New windows kept waive the retry slot, unless the try ended on a
-      // paid reply it could not read: no marker is kept for one, so a
-      // window unreadable every time would be paid for on every try while
-      // the others finish, using no slot (store.ts, release).
-      const progress =
-        kept > 0 && !(error instanceof TranscriptionError && error.replied);
+      // New windows kept waive the retry slot (store.ts, release); a window
+      // unreadable every time is bounded by its own count (UNREADABLE_TRIES).
+      const progress = kept > 0;
       // Out of time: not a failure. With new windows kept the next try is
       // due at once; with none, the try is spent like an error's.
       if (error instanceof DeadlineError)
@@ -636,8 +627,8 @@ export function createVoiceWorker(
    * when objects were left after it deleted some (none left, 0; none
    * deleted, plain not finished). Its caller records the pre-erase, and erases the
    * account, only once it answers { remaining: 0 }, so the erase never waits
-   * inside a request. post-erase (once its rows are gone) sweeps at once,
-   * until nothing is left, and says how much remains. Every step
+   * inside a request. post-erase (once its rows are gone) sweeps once, at
+   * once, and says how much remains. Every step
    * shares one budget (PURGE_BUDGET_MS), and running out of it is not
    * finished. Not finished is expected (a deletion with a recording in
    * flight waits ACCOUNT_SETTLE_SECONDS), so it is a 200, never an ERROR
@@ -656,18 +647,18 @@ export function createVoiceWorker(
     // ended.
     let progress = 0;
     const deleted = () => void progress++;
-    // Out of time: `more` says another call now would go on with the work,
-    // which only a call that deleted something shows. One that deleted
-    // nothing (a storage call that hung, a database too slow) answers plain
-    // not finished, as waiting for writes to settle does, so its caller
-    // stops rather than call again at once, and the deletion's next attempt
-    // tries again.
+    // Out of time: `more` only after progress, as only then would another
+    // call at once get further; with none (a storage call that hung, a
+    // database too slow) its caller stops, and the next attempt tries again.
     const outOfBudget = () => {
       console.log(purgeOutOfTimeLine(phase));
       return reply(
         progress > 0 ? { finished: false, more: true } : { finished: false },
       );
     };
+    // Forgetting ended upload sessions has a bound of its own, not the
+    // budget's, so its failure, its own timeout included, is a fault.
+    let unclear: unknown;
     try {
       // Only a deletion of this account at this phase's step: anything else
       // touches nothing.
@@ -704,11 +695,9 @@ export function createVoiceWorker(
         } catch (error) {
           failure = error;
         }
-        // The clear has its own bound, so sessions already ended are
-        // forgotten (and counted) even when the aborts ran to the budget's
-        // end. Of what the aborts and the clear threw, a fault is answered
-        // before a budget stop, so neither hides a fault of the other.
-        let unclear: unknown;
+        // Sessions already ended are forgotten (and counted) even when the
+        // aborts ran to the budget's end. An abort's fault is answered first,
+        // then the clear's, then an abort stopped by the budget.
         if (ended.length)
           try {
             await store.clearUploadSessions(
@@ -720,33 +709,26 @@ export function createVoiceWorker(
           } catch (error) {
             unclear = error;
           }
-        const thrown = [failure, unclear].filter((e) => e !== undefined);
-        if (thrown.length)
-          throw (
-            thrown.find((e) => !stoppedByBudget(e, spent(), true)) ?? thrown[0]
-          );
+        if (failure !== undefined && !stoppedByBudget(failure, spent(), true))
+          throw failure;
+        if (unclear !== undefined) throw unclear;
+        if (failure !== undefined) throw failure;
         if (!complete) return outOfBudget();
         // Writes that passed their check before the marking may still land:
         // not finished until they cannot, and nothing swept or deleted
         // before then, as a later call would have to sweep again.
         if (marked.settleMs > 0) return unfinished();
       }
+      // One sweep: a prefix past DELETE_PREFIX_LIMIT (gcs.ts) answers
+      // what remains, and the caller calls again.
       let remaining = 0;
-      for (
-        let sweep = 0;
-        sweep < (phase === "pre-erase" ? 1 : POST_ERASE_SWEEPS);
-        sweep++
-      ) {
-        remaining = 0;
-        for (const prefix of accountPrefixes(userId))
-          remaining += (
-            await deps.gcs.deletePrefix(prefix, {
-              signal: budget,
-              onDeleted: deleted,
-            })
-          ).remaining;
-        if (remaining === 0) break;
-      }
+      for (const prefix of accountPrefixes(userId))
+        remaining += (
+          await deps.gcs.deletePrefix(prefix, {
+            signal: budget,
+            onDeleted: deleted,
+          })
+        ).remaining;
       if (phase === "pre-erase") {
         // A batch short of full was the last.
         for (;;) {
@@ -771,7 +753,11 @@ export function createVoiceWorker(
       // Not finished, and the caller calls again. Anything else is a fault:
       // a refusal or an outage near the budget's end, or a timeout or cancel
       // with budget left, is still a 5xx.
-      if (!stoppedByBudget(error, spent(), true)) throw error;
+      if (
+        (unclear !== undefined && error === unclear) ||
+        !stoppedByBudget(error, spent(), true)
+      )
+        throw error;
       return outOfBudget();
     }
   }

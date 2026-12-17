@@ -56,6 +56,7 @@
       "stt-raw/": 1
     },
     "softDeleteRetentionSeconds": 0,
+    "versioningEnabled": false,
     "publicAccessPrevention": "enforced",
     "uniformBucketLevelAccess": true
   }

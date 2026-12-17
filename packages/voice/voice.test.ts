@@ -855,7 +855,7 @@ describe("gemini-4-hydrogen summaries", () => {
     });
   });
 
-  test("refuses empty, truncated and malformed replies", () => {
+  test("refuses empty, cut-off and malformed replies", () => {
     const code = (json: unknown) => {
       try {
         parseSummaryResponse(json, speakers);
@@ -872,7 +872,7 @@ describe("gemini-4-hydrogen summaries", () => {
       "malformed_response",
     );
     expect(code({ candidates: [{ finishReason: "MAX_TOKENS" }] })).toBe(
-      "truncated",
+      "cut_off",
     );
     expect(code({ promptFeedback: { blockReason: "SAFETY" } })).toBe("blocked");
     const retryable = (json: unknown) => {

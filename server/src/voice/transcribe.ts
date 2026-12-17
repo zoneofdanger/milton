@@ -80,15 +80,23 @@ const callMs = (audioMs: number) =>
  * window or an utterance) needs no new version; changing what a field means
  * does. */
 const KEPT_VERSION = 1;
+/** Paid replies a window (or piece) may return that cannot be read before it
+ * fails, not retryable: each is a paid call. An unreadable reply usually
+ * reads on the next call, so one costs its try nothing more; one unreadable
+ * every time would otherwise be paid for on every try. */
+export const UNREADABLE_TRIES = 3;
+
 /** A window's kept transcript, as stored under stt-raw/ (sttResultObject);
  * or, for a window whose reply was cut off, that it was, so a retry goes
  * straight to its pieces instead of paying for the cut-off call again; or,
  * for a window (or piece) the model refused to transcribe (blocked), that it
- * did, so a retry fails it again without paying for it again. Unknown keys
- * are dropped as it is read (z.object), never refused. */
+ * did, so a retry fails it again without paying for it again; or how many of
+ * its paid replies could not be read (UNREADABLE_TRIES). Unknown keys are
+ * dropped as it is read (z.object), never refused. */
 const keptWindow = z.union([
   z.object({ v: z.literal(KEPT_VERSION), truncated: z.literal(true) }),
   z.object({ v: z.literal(KEPT_VERSION), blocked: z.literal(true) }),
+  z.object({ v: z.literal(KEPT_VERSION), unreadable: z.int().min(1) }),
   z.object({
     v: z.literal(KEPT_VERSION),
     audioSeconds: z.number().min(0),
@@ -497,17 +505,18 @@ export async function transcribeRecording(
     part?: number,
   ): Promise<TranscribedUtterance[]> => {
     // The same file, provider and window bounds: nothing else may match.
+    const key = createHash("sha256")
+      .update(
+        `${track.hash}\n${deps.provider.id}\n${w.startMs}\n${w.endMs}${w.skip ? `\n${w.skip.startMs}\n${w.skip.endMs}` : ""}`,
+      )
+      .digest("hex")
+      .slice(0, 32);
     const kept = sttResultObject(
       recording.userId,
       recording.recordingId,
       track.role,
       n,
-      createHash("sha256")
-        .update(
-          `${track.hash}\n${deps.provider.id}\n${w.startMs}\n${w.endMs}${w.skip ? `\n${w.skip.startMs}\n${w.skip.endMs}` : ""}`,
-        )
-        .digest("hex")
-        .slice(0, 32),
+      key,
       part,
     );
     const reused = await readKept(deps.gcs, kept, signal);
@@ -516,11 +525,12 @@ export async function transcribeRecording(
       throw new TranscriptionError("cut_off", false);
     if (typeof reused === "object" && "blocked" in reused)
       throw new TranscriptionError("blocked", false);
-    if (typeof reused === "object") {
+    if (typeof reused === "object" && "utterances" in reused) {
       // Paid and counted on an earlier try: no provider call, no usage.
       track.seconds += reused.audioSeconds * owned(w, owns);
       return reused.utterances;
     }
+    const unreadable = typeof reused === "object" ? reused.unreadable : 0;
     if (part && !timeFor(sentMs(w))) throw new DeadlineError();
     // A whole track in one window is sent as uploaded; a window of a
     // longer one is written as its own file for the provider to read.
@@ -533,6 +543,7 @@ export async function transcribeRecording(
           recording.recordingId,
           track.role,
           n,
+          key,
           part,
         );
     /** A kept reply, written as a guarded write. A lost lease (the
@@ -585,16 +596,29 @@ export async function transcribeRecording(
         if (replyArrived(error)) {
           const seconds = sentMs(w) / 1000;
           // Its marker kept first, as a transcript is (below). A cut-off
-          // marker kept where nothing was is progress, as a kept transcript
-          // is: no try pays for that call again.
+          // marker is progress, as a kept transcript is: no try pays for
+          // that call again. An unreadable count is not: a window
+          // unreadable every time would then waive slots until it ran out.
           try {
             if (error instanceof TranscriptionError && error.code === "blocked")
               await keep({ v: KEPT_VERSION, blocked: true });
             else if (
               error instanceof TranscriptionError &&
+              error.code === "malformed_response"
+            ) {
+              await keep({ v: KEPT_VERSION, unreadable: unreadable + 1 });
+              if (unreadable + 1 >= UNREADABLE_TRIES)
+                throw new TranscriptionError(
+                  "malformed_response",
+                  false,
+                  undefined,
+                  true,
+                );
+            } else if (
+              error instanceof TranscriptionError &&
               error.code === "cut_off" &&
               (await keep({ v: KEPT_VERSION, truncated: true })) &&
-              reused === undefined
+              reused !== "unusable"
             )
               deps.onWindowKept?.();
           } finally {
@@ -607,11 +631,10 @@ export async function transcribeRecording(
       const utterances = sent.toTrack(transcript.utterances);
       // Kept first, before anything else can fail or wait, so a later
       // failure (another window, the publish) does not throw it away, and the
-      // usage write's retries (USAGE_WRITE_TRIES, up to about 1.5 s of waits
-      // and three statements) cannot push it past the stage's deadline. Then
-      // counted, whatever the keep did (it throws only for a lost lease), so
-      // the paid seconds count even if the recording went away meanwhile;
-      // the count never throws.
+      // usage write's retries (USAGE_WRITE_TRIES) cannot push it past the
+      // stage's deadline. Then counted, whatever the keep did (it throws only
+      // for a lost lease), so the paid seconds count even if the recording
+      // went away meanwhile; the count never throws.
       let windowKept;
       try {
         windowKept = await keep({
@@ -622,11 +645,10 @@ export async function transcribeRecording(
       } finally {
         await deps.onProviderUsage?.(transcript.audioSeconds);
       }
-      // Progress only when nothing was kept before: a kept window this
-      // revision cannot use is paid for again on every try, and were each
-      // counted as progress the retries would never use a slot (store.ts,
-      // release) and repeat until the fair-use cap.
-      if (windowKept && reused === undefined) deps.onWindowKept?.();
+      // Not progress over a kept window this revision cannot use: that is
+      // paid for again on every try, and were each counted as progress the
+      // retries would never use a slot (store.ts, release).
+      if (windowKept && reused !== "unusable") deps.onWindowKept?.();
       return utterances;
     } finally {
       // Bounded by the stage and WINDOW_COPY_DELETE_MS; a copy left behind is

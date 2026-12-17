@@ -237,7 +237,6 @@ export function createGeminiTranscriptionProvider(
   const url = geminiTranscribeUrl(options.project, model);
   return {
     id: GEMINI_PROVIDER_ID,
-    maxRequestMs: GEMINI_CHUNK_MAX_MS,
     async transcribeTrack(input): Promise<TrackTranscript> {
       if (input.durationMs > GEMINI_CHUNK_MAX_MS)
         throw new TranscriptionError("too_long");

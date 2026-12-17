@@ -853,7 +853,6 @@ export function voiceStore(db: StoreDatabase, userId: string) {
       status: RecordingStatus;
       stage_version: number;
       queued: boolean;
-      stage?: "transcribe";
     }> {
       return db.transaction(async (tx) => {
         const { account, testAccount } = await lockVoiceAccount(tx, userId);
@@ -879,10 +878,7 @@ export function voiceStore(db: StoreDatabase, userId: string) {
           testAccount,
           account.voice_test_enabled,
         );
-        return {
-          ...(await admit(tx, row, row.audio_tracks, quota)),
-          stage: "transcribe" as const,
-        };
+        return admit(tx, row, row.audio_tracks, quota);
       });
     },
 
@@ -1574,8 +1570,7 @@ export function voiceWorkerStore(db: StoreDatabase) {
       phase: "pre-erase" | "post-erase",
       deadlineAt: number,
     ) {
-      const row = await db.transaction(async (raw) => {
-        const tx = bounded(raw, deadlineAt);
+      const row = await bounded(db, deadlineAt, async (tx) => {
         return (
           await tx.query<{
             kind: string;
@@ -1612,8 +1607,7 @@ export function voiceWorkerStore(db: StoreDatabase) {
      * pre-erase, under an earlier configuration). By `deadlineAt`
      * (bounded). */
     async markDeleting(userId: string, deadlineAt: number) {
-      return db.transaction(async (raw) => {
-        const tx = bounded(raw, deadlineAt);
+      return bounded(db, deadlineAt, async (tx) => {
         const user = await tx.query(
           sql`SELECT 1 FROM users WHERE id=${userId} FOR NO KEY UPDATE`,
         );
@@ -1674,8 +1668,7 @@ export function voiceWorkerStore(db: StoreDatabase) {
      * erase's single cascade from users has little left. The number
      * deleted; 0 once none is left. By `deadlineAt` (bounded). */
     async deleteRecordings(userId: string, limit: number, deadlineAt: number) {
-      return db.transaction(async (raw) => {
-        const tx = bounded(raw, deadlineAt);
+      return bounded(db, deadlineAt, async (tx) => {
         const user = await tx.query(
           sql`SELECT 1 FROM users WHERE id=${userId} FOR NO KEY UPDATE`,
         );
@@ -1699,8 +1692,7 @@ export function voiceWorkerStore(db: StoreDatabase) {
       recordingIds: string[],
       deadlineAt: number,
     ) {
-      await db.transaction(async (raw) => {
-        const tx = bounded(raw, deadlineAt);
+      await bounded(db, deadlineAt, async (tx) => {
         await tx.query(
           sql`UPDATE voice_recordings SET upload_sessions=NULL,updated_at=now() WHERE user_id=${userId} AND id=ANY(${sql.param(recordingIds)}::uuid[])`,
         );
@@ -1945,27 +1937,47 @@ const DUE = sql`r.deleted_at IS NULL AND r.status IN ('transcribing','transcript
   AND r.next_attempt_at<now()-make_interval(secs=>${REAP_MARGIN_SECONDS})
   AND (r.lease_id IS NULL OR r.lease_expires_at<now())`;
 
-/** `tx` with every statement ending by `deadlineAt` (epoch ms), so one
- * transaction's statements together never outrun it: before each, the
- * statement timeout is set to the time left (below the login's own 30 s), and
- * at or past the deadline none starts (a TimeoutError). A purge's database
- * steps then fit its budget (worker.ts, PURGE_BUDGET_MS). Not
- * transaction_timeout, which bounds the transaction in one setting but, run
- * out, terminates the connection (FATAL) rather than cancelling a statement. */
-function bounded(tx: StoreSession, deadlineAt: number): StoreSession {
-  return {
-    async query<Row extends Record<string, unknown>>(statement: SQL) {
-      // Rounded up, so a statement cancelled by it ends at or past the
-      // deadline, as the caller's check of its budget (and databaseFailure's)
-      // reads it: a cancel's reply comes at least `left` after this.
-      const left = Math.ceil(deadlineAt - Date.now());
-      if (left <= 0) throw new DOMException("deadline passed", "TimeoutError");
-      await tx.query(
-        sql`SELECT set_config('statement_timeout',${String(left)},true)`,
-      );
-      return withStatementDeadline(deadlineAt, () => tx.query<Row>(statement));
-    },
-  };
+/** A transaction whose every statement ends by `deadlineAt` (epoch ms), so
+ * its statements together never outrun it: before each, the statement
+ * timeout is set to the time left (below the login's own 30 s), and at or
+ * past the deadline none starts (a TimeoutError). A purge's database steps
+ * then fit its budget (worker.ts, PURGE_BUDGET_MS). Not transaction_timeout,
+ * which bounds the transaction in one setting but, run out, terminates the
+ * connection (FATAL) rather than cancelling a statement.
+ * The COMMIT runs under the login's own timeout, set back after the last
+ * statement: left at that statement's few milliseconds, a commit's flush
+ * would be cancelled, throwing away statements that all finished to save no
+ * time, and logged as a fault though the call answers as if it ran out. */
+async function bounded<T>(
+  db: StoreDatabase,
+  deadlineAt: number,
+  work: (tx: StoreSession) => Promise<T>,
+): Promise<T> {
+  return db.transaction(async (raw) => {
+    const result = await work({
+      async query<Row extends Record<string, unknown>>(statement: SQL) {
+        // Rounded up, so a statement cancelled by it ends at or past the
+        // deadline, as the caller's check of its budget (and
+        // databaseFailure's) reads it: a cancel's reply comes at least
+        // `left` after this.
+        const left = Math.ceil(deadlineAt - Date.now());
+        if (left <= 0)
+          throw new DOMException("deadline passed", "TimeoutError");
+        await raw.query(
+          sql`SELECT set_config('statement_timeout',${String(left)},true)`,
+        );
+        return withStatementDeadline(deadlineAt, () =>
+          raw.query<Row>(statement),
+        );
+      },
+    });
+    // Under the last statement's timeout still, so like it: a cancel past the
+    // deadline is the caller's to answer.
+    await withStatementDeadline(deadlineAt, () =>
+      raw.query(sql`SET LOCAL statement_timeout TO DEFAULT`),
+    );
+    return result;
+  });
 }
 
 /** Records a stage's next try under a new version, its lease let go: due

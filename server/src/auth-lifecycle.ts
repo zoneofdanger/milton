@@ -18,9 +18,13 @@ import {
   StoreError,
   type StoreBindings,
 } from "./store";
-import type { StoreDatabase, StoreSession } from "./store/database";
+import {
+  DEFAULT_STATEMENT_TIMEOUT_MS,
+  type StoreDatabase,
+  type StoreSession,
+} from "./store/database";
 import type { PageContext, SessionUser } from "./auth-session";
-import { endStripeCustomer } from "./stripe";
+import { endStripeCustomer, STRIPE_TIMEOUT_MS } from "./stripe";
 import { hash } from "./auth-oidc";
 import { invalid, unavailable } from "./auth-authority";
 import { AuthError } from "./token";
@@ -102,9 +106,17 @@ export async function connections(config: RuntimeConfig, user: SessionUser) {
   return { items: [...clients.values()], full: parsed.data.length === 64 };
 }
 type Kind = Operation["kind"];
-/** How long a person's request may spend advancing an operation: 50 s of
- * milton-app's 60 s request timeout (server/deploy/app.service.json). */
+/** How long a person's request may spend on an operation, from when it
+ * begins to find or start it: 50 s of milton-app's 60 s request timeout
+ * (server/deploy/app.service.json), the rest for reading the form before
+ * and the page after. */
 export const APP_ADVANCE_MS = 50_000;
+/** What the erase (the transaction that deletes the account's rows) needs
+ * before its caller's deadline, so it starts only with this left: Stripe's
+ * calls (a customer linked meanwhile is ended inside it: a DELETE and, if
+ * that fails, the GET that confirms it) and the account's delete under the
+ * app login's statement timeout. Its other statements take milliseconds. */
+export const ERASE_MS = 2 * STRIPE_TIMEOUT_MS + DEFAULT_STATEMENT_TIMEOUT_MS;
 /** What a lifecycle page provides: the browser's session token and its
  * sign-in checks. */
 export type LifecycleContext = Pick<
@@ -132,6 +144,9 @@ export function lifecycle({
      * `connection`), then advances it as far as it can go. A failed step
      * returns the operation as it stands, with `failed`, for a retry page. */
     async run(kind: Kind, id: string, connection?: string | null) {
+      // From before the operation is found or started, which count against
+      // the request's time too.
+      const deadlineAt = Date.now() + APP_ADVANCE_MS;
       let op = await findOperation(config, token, id, kind);
       if (!op) {
         const user = await signedIn();
@@ -155,9 +170,7 @@ export function lifecycle({
             (next) => {
               latest = next;
             },
-            // Inside the app's 60 s request, with 10 s for what ran before
-            // and the page after.
-            Date.now() + APP_ADVANCE_MS,
+            deadlineAt,
           ),
           failed: false,
         };
@@ -508,10 +521,10 @@ export async function advanceOperation(
       !(await voicePreErase(config, op, deadlinePurge(config, deadlineAt)))
     )
       return read();
-    // A pre-erase that ended near the caller's deadline leaves no time for
-    // the erase and the cleanup after it: not finished, and the next attempt
+    // A pre-erase that ended too near the caller's deadline leaves no time
+    // for the erase (ERASE_MS): not finished, and the next attempt
     // (milton-finish, or the person's retry) goes on from here.
-    if (Date.now() >= deadlineAt) return read();
+    if (Date.now() + ERASE_MS > deadlineAt) return read();
     let writingErased = false;
     await database(config).withConnection((connection) =>
       connection.transaction(async (tx) => {

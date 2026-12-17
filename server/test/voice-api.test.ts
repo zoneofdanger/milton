@@ -735,13 +735,14 @@ test("only a Milton Voice token gets in: no connection key, no AI's token, and t
       ).toBe(401);
     }
     // In the Mac app's words, not an AI's; with no credential sent, a bare
-    // challenge (RFC 6750 section 3.1).
-    for (const [authorization, challenge] of [
+    // challenge and no token error (RFC 6750 section 3.1).
+    for (const [authorization, challenge, error] of [
       [
         "Bearer not-a-token",
         `Bearer error="invalid_token", scope="milton:voice"`,
+        "invalid_token",
       ],
-      [undefined, `Bearer scope="milton:voice"`],
+      [undefined, `Bearer scope="milton:voice"`, "unauthorized"],
     ] as const) {
       const response = await f.api(
         new Request("https://voice.example/v1/sync", {
@@ -756,7 +757,7 @@ test("only a Milton Voice token gets in: no connection key, no AI's token, and t
         status: 401,
         challenge,
         body: {
-          error: "invalid_token",
+          error,
           message: "Sign in to Milton Voice again.",
         },
       });

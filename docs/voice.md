@@ -123,7 +123,8 @@ statement timeout (its pool sets the same 30 s).
   `invalid_token`, as a missing or expired token does, with the message "Sign in to
   Milton Voice again." and
   `WWW-Authenticate: Bearer error="invalid_token", scope="milton:voice"` (a request
-  with no `Authorization` header gets the bare `Bearer scope="milton:voice"`). A voice
+  with no `Authorization` header gets the bare `Bearer scope="milton:voice"` and
+  `unauthorized` in the body). A voice
   token without `milton:voice` answers 403 `insufficient_scope`. Every route needs the
   same token; there is no read-only access. Errors are JSON: `{error, message, …}`.
 - `POST /v1/recordings` takes the Mac app's recording id, capture mode, recording time,

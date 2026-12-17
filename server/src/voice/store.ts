@@ -32,8 +32,9 @@ import {
 } from "../store/database";
 import { StoreError } from "../store/errors";
 import { accountUnavailable } from "../store/accounts";
+import { deletionBegun } from "../store/billing";
 import { speakerName } from "./names";
-import { API_REQUEST_TIMEOUT_MS } from "./config";
+import { ACCOUNT_SETTLE_SECONDS } from "./config";
 
 /** A track the Mac app declared at create, and its upload session. */
 export interface UploadSession {
@@ -144,24 +145,6 @@ export const REAP_ROUND_SECONDS = 900;
  * cannot run a stage, or a backlog the 2-dispatch cap cannot clear in an
  * hour (more than 8 full-length stages of 15 minutes ahead of it). */
 export const OVERDUE_LINE_SECONDS = 3600;
-/** Each stt-raw/ write a stage makes (a window's audio, its kept
- * transcript) gets this long, counted from before the lease check that
- * admits it (transcribe.ts), so nothing a stage writes can land long after a
- * deletion it did not see. A 10-minute window is about 19 MB, which needs
- * about 1 MB/s to finish in time; Cloud Run reaches Cloud Storage in its own
- * region far faster (not measured here). A write cut off by it is a
- * retryable timeout. */
-export const STT_WRITE_TIMEOUT_MS = 20_000;
-/** How long after an account is marked deleting a write that passed its
- * check before then may still land: the longest such write, a stage's
- * stt-raw/ write (STT_WRITE_TIMEOUT_MS, 20 s) or a finalize copying into
- * audio/ (bounded by the API's request timeout, API_REQUEST_TIMEOUT_MS,
- * 60 s, from before its check), plus 10 s for Cloud Storage to finish a
- * request already sent (chosen, not measured): 70 s. The pre-erase waits it
- * out, by answering "not finished" until it has passed, only when something
- * could have been in flight when it marked the account (markDeleting). */
-export const ACCOUNT_SETTLE_SECONDS =
-  Math.max(STT_WRITE_TIMEOUT_MS, API_REQUEST_TIMEOUT_MS) / 1000 + 10;
 /** The same for one recording's deletion, counted from its deleted_at, which
  * is when the deletion's transaction began, not when it committed: that
  * transaction is about a dozen statements, each ended by the voice login's
@@ -315,7 +298,7 @@ type Locked = { testAccount: boolean; account: AccountRow };
  * Voice stops there, not at the pre-erase's deleting mark, which
  * milton-finish makes 10 to 25 minutes later. The voice login reads
  * lifecycle's kind, user_id and progress (owner file 019). */
-const DELETION_CONFIRMED = sql`EXISTS(SELECT 1 FROM milton_app.lifecycle dl WHERE dl.user_id=u.id AND dl.kind='delete' AND dl.progress<>'pending')`;
+const DELETION_CONFIRMED = deletionBegun(sql`u.id`);
 /** Whether the account `u`, with its voice_accounts row `a` if any, may use
  * voice: active, not marked deleting and no deletion confirmed. Every voice
  * gate tests it, lockVoiceAccount included. */
@@ -323,27 +306,33 @@ const OPEN = sql`(u.status='active' AND NOT coalesce(a.deleting,false) AND NOT $
 
 /** The lock every voice writer takes first: the active account's users row,
  * then its voice_accounts row (made on first use). Refuses a closed account
- * or one whose deletion has begun. */
+ * or one whose deletion has begun. The deletion is read by the statement
+ * after the users lock, not the one taking it: under READ COMMITTED a
+ * statement's subqueries read its snapshot, taken before a lock it waited
+ * for, so a writer queued behind the request confirming the deletion (it
+ * holds the users row while it writes the lifecycle row) would miss it. */
 export async function lockVoiceAccount(
   tx: StoreSession,
   userId: string,
 ): Promise<Locked> {
   const user = (
-    await tx.query<{ usable: boolean; test_account: boolean }>(
-      sql`SELECT u.status='active' AND NOT ${DELETION_CONFIRMED} AS usable,test_account FROM users u WHERE id=${userId} FOR NO KEY UPDATE OF u`,
+    await tx.query<{ active: boolean; test_account: boolean }>(
+      sql`SELECT u.status='active' AS active,test_account FROM users u WHERE id=${userId} FOR NO KEY UPDATE OF u`,
     )
   )[0];
-  if (!user?.usable) throw accountUnavailable();
+  if (!user?.active) throw accountUnavailable();
   await tx.query(
     sql`INSERT INTO voice_accounts(user_id) VALUES(${userId}) ON CONFLICT DO NOTHING`,
   );
   const account = (
-    await tx.query<AccountRow>(
-      sql`SELECT last_sync_seq,default_audio_retention,mcp_transcripts_enabled,voice_test_enabled,deleting FROM voice_accounts WHERE user_id=${userId} FOR UPDATE`,
+    await tx.query<AccountRow & { confirmed: boolean }>(
+      sql`SELECT last_sync_seq,default_audio_retention,mcp_transcripts_enabled,voice_test_enabled,deleting,${deletionBegun(userId)} AS confirmed FROM voice_accounts WHERE user_id=${userId} FOR UPDATE`,
     )
   )[0];
-  if (!account || account.deleting) throw accountUnavailable();
-  return { testAccount: user.test_account, account };
+  if (!account || account.deleting || account.confirmed)
+    throw accountUnavailable();
+  const { confirmed: _, ...row } = account;
+  return { testAccount: user.test_account, account: row };
 }
 
 /** The next sync sequence; the caller holds the voice_accounts lock. */
@@ -996,9 +985,9 @@ export function voiceStore(db: StoreDatabase, userId: string) {
     /** Checks that the account is active and not being deleted. Only the
      * person's own Mac app reads here, so the switch for AIs (which MCP's
      * transcript tools enforce) does not apply. */
-    async assertReadable() {
+    async assertReadable(session: StoreSession = db) {
       const row = (
-        await db.query<{ active: boolean }>(
+        await session.query<{ active: boolean }>(
           sql`SELECT ${OPEN} AS active
             FROM users u LEFT JOIN voice_accounts a ON a.user_id=u.id WHERE u.id=${userId}`,
         )
@@ -1018,8 +1007,8 @@ export function voiceStore(db: StoreDatabase, userId: string) {
       limit: number,
       { maxBytes = 8 * 1024 * 1024 }: { maxBytes?: number } = {},
     ) {
-      await store.assertReadable();
       return readSnapshot(db, async (tx) => {
+        await store.assertReadable(tx);
         const rows = (
           await tx.query(
             sql`SELECT ${RECORDING_COLUMNS} FROM voice_recordings WHERE user_id=${userId} AND sync_seq>${afterSeq} ORDER BY sync_seq LIMIT ${limit + 1}`,
@@ -1080,11 +1069,13 @@ export function voiceStore(db: StoreDatabase, userId: string) {
      * the reads never serves a `ready` recording with no segments or
      * another version's summary. */
     async detail(id: string) {
-      await store.assertReadable();
-      const { row, content } = await readSnapshot(db, async (tx) => ({
-        row: await live(tx, id),
-        content: await recordingContent(tx, userId, id),
-      }));
+      const { row, content } = await readSnapshot(db, async (tx) => {
+        await store.assertReadable(tx);
+        return {
+          row: await live(tx, id),
+          content: await recordingContent(tx, userId, id),
+        };
+      });
       return {
         id: row.id,
         sync_seq: row.sync_seq,

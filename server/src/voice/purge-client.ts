@@ -9,7 +9,7 @@
 import { workerTarget, type VoicePurgeConfig } from "../config";
 import { StoreError } from "../store/errors";
 import { metadataIdToken } from "./google";
-import { ACCOUNT_SETTLE_SECONDS } from "./store";
+import { ACCOUNT_SETTLE_SECONDS } from "./config";
 
 export type PurgePhase = "pre-erase" | "post-erase";
 /** Whether the phase finished. Not finished is an expected answer, not a
@@ -26,8 +26,9 @@ export type VoicePurge = (
 export const PURGE_BUDGET_MS = ACCOUNT_SETTLE_SECONDS * 1000 + 20_000;
 /** A purge call, its ID token included, ends within this: the budget, a
  * batch begun just before it ran out (a prefix's deletes, about 30 s at
- * DELETE_CONCURRENCY, or a statement under the voice login's 30 s timeout)
- * and 10 s for the token and reply. Well inside the worker's 900 s request
+ * DELETE_CONCURRENCY and stopped 30 s past the budget, worker.ts
+ * PURGE_PREFIX_GRACE_MS, or a statement under the voice login's 30 s
+ * timeout) and 10 s for the token and reply. Well inside the worker's 900 s request
  * timeout (server/deploy/voice-runtime.json); milton-finish starts a call
  * only when it can end by its RUN_DEADLINE_MS (voice-runtime.test.ts checks
  * both). A call that outlasts it

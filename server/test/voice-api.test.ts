@@ -28,7 +28,6 @@ import {
 } from "../src/voice/worker";
 import {
   voiceWorkerStore,
-  ACCOUNT_SETTLE_SECONDS,
   RECORDING_SETTLE_SECONDS,
   REAP_MARGIN_SECONDS,
   RETRY_SECONDS,
@@ -49,7 +48,10 @@ import { createGeminiTranscriptionProvider } from "@milton/voice/stt/gemini-tran
 import { taskName, WORKER_SECRET_HEADER } from "../src/voice/tasks";
 import { GoogleError } from "../src/voice/google";
 import { PURGE_BUDGET_MS } from "../src/voice/purge-client";
-import type { VoiceApiConfig } from "../src/voice/config";
+import {
+  ACCOUNT_SETTLE_SECONDS,
+  type VoiceApiConfig,
+} from "../src/voice/config";
 import type { StoreSession } from "../src/store/database";
 import { localStore } from "./local-store";
 import { appSchema } from "./auth-fixtures";
@@ -2484,10 +2486,10 @@ test("a sync reads its recordings' content a batch at a time, each recording's o
       )) as typeof transaction;
     const synced = await f.call(token, "GET", "/v1/sync?after_seq=0&limit=50");
     f.local.db.transaction = transaction;
-    // Two to reach the page (the token, the access check); then, in one
-    // snapshot, its isolation, the page and three per batch of content: not
-    // three per recording.
-    expect([queries.mock.calls.length, inside]).toEqual([2, 1 + 1 + 2 * 3]);
+    // One to reach the page (the token); then, in one snapshot, its
+    // isolation, the access check, the page and three per batch of content:
+    // not three per recording.
+    expect([queries.mock.calls.length, inside]).toEqual([1, 1 + 1 + 1 + 2 * 3]);
     queries.mockRestore();
     expect(synced.body.items.map((i: any) => i.id)).toEqual(ids);
     for (const item of synced.body.items) {

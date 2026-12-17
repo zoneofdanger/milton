@@ -52,8 +52,10 @@
   "finishJob": {
     "name": "milton-finish",
     "taskTimeoutSeconds": 600,
+    "maxRetries": 0,
     "schedule": "5,20,35,50 * * * *",
-    "timeZone": "Etc/UTC"
+    "timeZone": "Etc/UTC",
+    "triggerState": "ENABLED"
   },
   "bucket": {
     "name": "milton-voice-app",

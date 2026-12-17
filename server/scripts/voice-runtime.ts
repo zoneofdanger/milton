@@ -1,13 +1,14 @@
 // The voice services' safety settings as code: server/deploy/voice-runtime.json
 // holds what the worker's correctness relies on (one request per instance, its
 // request timeout, the queue's dispatch cap, retries and state, the reap job's
-// schedule, state, method, target and secret header, and the bucket's one-day
-// deletes of staging/ and stt-raw/, soft delete and versioning off, public
-// access prevented, uniform access and every grant on it),
+// schedule, state, method, target and secret header, milton-finish's task
+// timeout, retries and trigger, and the bucket's one-day deletes of staging/
+// and stt-raw/, soft delete and versioning off, public access prevented,
+// uniform access and every grant on it),
 // and server/test/voice-runtime.test.ts checks every relation the code
 // assumes against it. This compares the file with production, read only:
-// each service, its invokers, the queue, the reap job, the bucket and its
-// IAM policy through `gcloud ... --format=json`, and prints one line per
+// each service, its invokers, the queue, the reap job, milton-finish and its
+// trigger, the bucket and its IAM policy through `gcloud ... --format=json`, and prints one line per
 // setting that differs, never a secret (the job's headers hold the worker
 // secret: only whether it is sent is read) and never the worker's run.app
 // address (printed only as "the worker's URL"). Exit 0 when all match, 1 on
@@ -68,14 +69,18 @@ export type VoiceRuntime = {
     invoker: string;
   };
   /** milton-finish, the voice purge's one caller: its task timeout and
-   * schedule, which server/scripts/finish.ts's constants assume
-   * (voice-runtime.test.ts). Not compared with production here; it is set
-   * as docs/deploy/cloud.md gives. */
+   * its trigger's schedule, which server/scripts/finish.ts's constants
+   * assume (voice-runtime.test.ts), as docs/deploy/cloud.md sets them. */
   finishJob: {
     name: string;
     taskTimeoutSeconds: number;
+    /** 0: a failed run is not retried at once; the next trigger runs it. */
+    maxRetries: number;
+    /** The Cloud Scheduler trigger, of the same name. */
     schedule: string;
     timeZone: string;
+    /** ENABLED: a paused trigger runs no finish pass. */
+    triggerState: string;
   };
   bucket: {
     name: string;
@@ -94,8 +99,9 @@ export type VoiceRuntime = {
     publicAccessPrevention: string;
     /** true: IAM alone grants access, never a per-object ACL. */
     uniformBucketLevelAccess: boolean;
-    /** Every grant on the bucket, one member each, but the project's
-     * convenience members: production must hold exactly these. */
+    /** Every grant on the bucket, one member each, but the default
+     * convenience grants it was created with: production must hold exactly
+     * these. */
     objectAccess: ObjectGrant[];
   };
 };
@@ -109,21 +115,31 @@ export const loadVoiceRuntime = (file = SETTINGS_FILE) =>
   JSON.parse(readFileSync(file, "utf8")) as VoiceRuntime;
 
 /** What gcloud answered, as JSON, for one service, its IAM policy, the queue,
- * the job, the bucket and the bucket's IAM policy. */
+ * the reap job, milton-finish and its trigger, the bucket and the bucket's IAM
+ * policy. */
 export type Described = {
   services: Record<string, { service: unknown; policy: unknown }>;
   queue: unknown;
   scheduler: unknown;
+  finishJob: unknown;
+  finishTrigger: unknown;
   bucket: unknown;
   bucketPolicy: unknown;
 };
 
-/** Convenience members (projectOwner:, projectEditor:, projectViewer:)
- * that a bucket is created with: they name the project's own owners,
- * editors and viewers, whose access comes from the project's roles, which no
- * bucket policy grants or takes away, so they are not compared. */
-const convenience = (member: string) =>
-  /^project(Owner|Editor|Viewer):/.test(member);
+/** The grants a bucket is created with, to the project's convenience
+ * members: legacyBucketOwner to projectOwner:<project> and
+ * projectEditor:<project>, legacyBucketReader to projectViewer:<project>,
+ * unconditionally. They name the project's own owners, editors and viewers,
+ * whose access comes from the project's roles, so they are not compared.
+ * Only these exact pairs: a convenience member given another role, another
+ * project's or under a condition is a grant like any other. */
+const conventional = (project: string) =>
+  new Set([
+    `roles/storage.legacyBucketOwner projectOwner:${project}`,
+    `roles/storage.legacyBucketOwner projectEditor:${project}`,
+    `roles/storage.legacyBucketReader projectViewer:${project}`,
+  ]);
 /** A condition's expression with its whitespace made canonical, as a
  * folded YAML file or the console may wrap it. */
 const canonical = (expression: string) =>
@@ -320,6 +336,49 @@ export function drift(desired: VoiceRuntime, live: Described): string[] {
     out.push(
       `scheduler ${desired.scheduler.name}: sends no ${WORKER_SECRET_HEADER} header`,
     );
+  // milton-finish (a Cloud Run job, as `run jobs describe` gives it: the
+  // task's settings sit at spec.template.spec.template.spec) and its trigger.
+  const finish = obj(live.finishJob);
+  const task = obj(obj(obj(obj(obj(finish.spec).template).spec).template).spec);
+  const trigger = obj(live.finishTrigger);
+  const wantFinish = desired.finishJob;
+  compare(
+    `job ${wantFinish.name}`,
+    {
+      name: wantFinish.name,
+      taskTimeoutSeconds: wantFinish.taskTimeoutSeconds,
+      maxRetries: wantFinish.maxRetries,
+    },
+    {
+      name: obj(finish.metadata).name,
+      // The v1 API gives an int64 as a string.
+      taskTimeoutSeconds:
+        task.timeoutSeconds === undefined
+          ? undefined
+          : Number(task.timeoutSeconds),
+      // Absent is not read as Cloud Run's default (3): it prints as null,
+      // for the release to look at.
+      maxRetries:
+        task.maxRetries === undefined ? undefined : Number(task.maxRetries),
+    },
+  );
+  compare(
+    `scheduler ${wantFinish.name}`,
+    {
+      name: wantFinish.name,
+      schedule: wantFinish.schedule,
+      timeZone: wantFinish.timeZone,
+      triggerState: wantFinish.triggerState,
+    },
+    {
+      name: String(trigger.name ?? "")
+        .split("/")
+        .at(-1),
+      schedule: trigger.schedule,
+      timeZone: trigger.timeZone,
+      triggerState: trigger.state,
+    },
+  );
   const bucket = obj(live.bucket);
   // gcloud's standard form, or the API's (--raw).
   const iam = obj(bucket.iamConfiguration);
@@ -391,6 +450,7 @@ export function drift(desired: VoiceRuntime, live: Described): string[] {
   // any role (a bucket role can list every object's name), against the
   // file's, its condition compared by title and expression. One missing and
   // one extra each get a line.
+  const defaults = conventional(desired.project);
   const granted: ObjectGrant[] = (
     (obj(live.bucketPolicy).bindings as Json[] | undefined) ?? []
   ).flatMap((binding) => {
@@ -398,7 +458,7 @@ export function drift(desired: VoiceRuntime, live: Described): string[] {
     const role = String(b.role ?? "");
     const condition = obj(b.condition);
     return ((b.members as string[] | undefined) ?? [])
-      .filter((member) => !convenience(member))
+      .filter((member) => b.condition || !defaults.has(`${role} ${member}`))
       .map((member) => ({
         role,
         member,
@@ -502,6 +562,22 @@ if (import.meta.main) {
         "jobs",
         "describe",
         desired.scheduler.name,
+        ...where,
+        `--location=${desired.region}`,
+      ]),
+      finishJob: gcloud([
+        "run",
+        "jobs",
+        "describe",
+        desired.finishJob.name,
+        ...where,
+        `--region=${desired.region}`,
+      ]),
+      finishTrigger: gcloud([
+        "scheduler",
+        "jobs",
+        "describe",
+        desired.finishJob.name,
         ...where,
         `--location=${desired.region}`,
       ]),

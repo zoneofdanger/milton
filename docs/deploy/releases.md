@@ -150,10 +150,11 @@ Peter's go, in this order:
    `enforced` and uniform access on, the reap job sending the worker secret header,
    and every grant on the bucket; each service's latest ready
    revision serving all traffic is checked too, so run it again after the traffic
-   moves); a line it cannot settle stops the release. Here it prints three expected
-   lines: `milton-voice-worker: maxInstances is 3, the file says 4` (step 8 settles
-   it) and two for Gemini's read, the conditional grant missing and the bucket-wide
-   one extra (step 12 settles them).
+   moves); a line it cannot settle stops the release. Here it prints four expected
+   lines: `job milton-finish: taskTimeoutSeconds is 300, the file says 600` (step 7
+   settles it), `milton-voice-worker: maxInstances is 3, the file says 4` (step 8
+   settles it) and two for Gemini's read, the conditional grant missing and the
+   bucket-wide one extra (step 12 settles them).
 2. **Snapshot**, then check `btree_gin` is available, as
    [migrations](migrations.md#the-voice-release) gives: one row, or stop.
 3. **Drizzle `0020_voice_retries`** as `neondb_owner`: additive (and it replaces

@@ -252,15 +252,17 @@ All under `server/scripts/`.
   queue's dispatch cap and retries, the `milton-voice-reap` job, whose target and
   audience may be any URL the worker's `run.googleapis.com/urls` annotation lists and
   which must send a non-empty `X-Voice-Worker-Secret` header (name in any case; only
-  its presence is read), the bucket's lifecycle rules, which may condition only on age
+  its presence is read), `milton-finish`'s task timeout and retries and its trigger's
+  schedule, time zone and state, the bucket's lifecycle rules, which may condition only on age
   and prefix, soft delete retention, object versioning (off: a deleted object would
   stay as a noncurrent version), public access prevention and uniform access, and the
   bucket's IAM policy (`gcloud storage buckets get-iam-policy`): every grant, of any
   role (a bucket role can list every object's name), must be one the file's
   `objectAccess` lists, member, role and condition title and expression alike, and
-  each listed must be held; the project's
-  convenience members (`projectOwner:` and the like) are not compared, as their
-  access comes from the project) with production through `gcloud … --format=json`,
+  each listed must be held; only the bucket's default convenience grants are not
+  compared (`roles/storage.legacyBucketOwner` to `projectOwner:` and `projectEditor:`,
+  `roles/storage.legacyBucketReader` to `projectViewer:`, of the file's project and
+  unconditional), as their access comes from the project) with production through `gcloud … --format=json`,
   read only, printing one line per setting that differs (never the job's secret
   header); exit 1 on
   drift, 2 when gcloud cannot be read. `server/test/voice-runtime.test.ts` checks every

@@ -449,9 +449,13 @@ export function createVoiceApi(config: VoiceApiConfig, deps: VoiceApiDeps) {
             .recording(id)
             .then((now) => !now || now.deleted_at !== null)
             .catch(() => false));
-        if (gone)
+        if (gone) {
+          const cleanup = cleanupSignal();
           for (const object of copied)
-            await deps.gcs.deleteObject(object).catch(() => {});
+            await deps.gcs
+              .deleteObject(object, { signal: cleanup })
+              .catch(() => {});
+        }
         throw error;
       }
       if (result.queued)

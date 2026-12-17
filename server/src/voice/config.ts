@@ -50,6 +50,24 @@ export const API_REQUEST_TIMEOUT_MS = 60_000;
 export const WORKER_REQUEST_TIMEOUT_MS = 900_000;
 /** milton_voice_runtime's own statement timeout (018-voice-roles.sql). */
 export const VOICE_STATEMENT_TIMEOUT_MS = 30_000;
+/** Each stt-raw/ write a stage makes (a window's audio, its kept
+ * transcript) gets this long, counted from before the lease check that
+ * admits it (transcribe.ts), so nothing a stage writes can land long after a
+ * deletion it did not see. A 10-minute window is about 19 MB, which needs
+ * about 1 MB/s to finish in time; Cloud Run reaches Cloud Storage in its own
+ * region far faster (not measured here). A write cut off by it is a
+ * retryable timeout. */
+export const STT_WRITE_TIMEOUT_MS = 20_000;
+/** How long after an account is marked deleting a write that passed its
+ * check before then may still land: the longest such write, a stage's
+ * stt-raw/ write (STT_WRITE_TIMEOUT_MS, 20 s) or a finalize copying into
+ * audio/ (bounded by the API's request timeout, API_REQUEST_TIMEOUT_MS,
+ * 60 s, from before its check), plus 10 s for Cloud Storage to finish a
+ * request already sent (chosen, not measured): 70 s. The pre-erase waits it
+ * out, by answering "not finished" until it has passed, only when something
+ * could have been in flight when it marked the account (markDeleting). */
+export const ACCOUNT_SETTLE_SECONDS =
+  Math.max(STT_WRITE_TIMEOUT_MS, API_REQUEST_TIMEOUT_MS) / 1000 + 10;
 
 const refuse = () =>
   new StoreError(

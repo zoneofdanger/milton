@@ -40,11 +40,8 @@ import { sttRawObject, sttResultObject, type GcsClient } from "./gcs";
 import { GoogleError } from "./google";
 import { inPool } from "./pool";
 import { logUnexpected } from "../error-log";
-import {
-  STT_WRITE_TIMEOUT_MS,
-  type AudioTrack,
-  type TranscriptResult,
-} from "./store";
+import { STT_WRITE_TIMEOUT_MS } from "./config";
+import { type AudioTrack, type TranscriptResult } from "./store";
 
 const SAMPLES_PER_MS = SAMPLE_RATE_HZ / 1000;
 /** Windows transcribed at once in one pool (a track's own, or every track's
@@ -102,8 +99,10 @@ export const UNREADABLE_TRIES = 5;
  * for a window (or piece) the model refused to transcribe (blocked), that it
  * did, so a retry fails it again without paying for it again; or how many of
  * its paid replies could not be read (UNREADABLE_TRIES) since the person's
- * Retry numbered `retries` (none: read as another Retry's). Unknown keys are
- * dropped as it is read (z.object), never refused. */
+ * Retry numbered `retries` (none: read as another Retry's; optional because
+ * production holds markers written before the field for stt-raw/'s one day
+ * after the release). Unknown keys are dropped as it is read (z.object),
+ * never refused. */
 const keptWindow = z.union([
   z.object({ v: z.literal(KEPT_VERSION), truncated: z.literal(true) }),
   z.object({ v: z.literal(KEPT_VERSION), blocked: z.literal(true) }),

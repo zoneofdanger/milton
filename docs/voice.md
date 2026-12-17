@@ -52,7 +52,8 @@ Each is stated here once.
 - **Deleting stops writes.** Once an account's deletion is confirmed (its lifecycle
   operation past `pending`) or it is marked `deleting`, no request writes, no stage
   takes a lease or publishes, the reaper skips it, and every route answers 403
-  `account_unavailable`.
+  `account_unavailable`. A writer reads the deletion in a statement after it holds the
+  users row, so one queued behind the request confirming it sees it.
 - **Deletion fails closed.** A deletion that needs the purge is not erased until the
   pre-erase is on record, and not completed until the post-erase finds nothing left.
 - **Storage confirmed gone.** `storage_cleared_at` is set only once every object and
@@ -227,7 +228,9 @@ once readable, or `{id, sync_seq, deleted: true}`; then `next_seq` and `has_more
 
 - Content is read in batches of `SYNC_CONTENT_BATCH` recordings.
 - A page is read in one read-only `REPEATABLE READ` transaction, so a recording deleted
-  mid-page is served whole and its tombstone comes later, never `ready` and empty.
+  mid-page is served whole and its tombstone comes later, never `ready` and empty. The
+  check that the account may read is that transaction's first statement, so it and the
+  page see one moment.
 - Entering `summarizing` takes a new `sync_seq`, so the Mac app shows it.
 - `mcp_transcripts_enabled` does not touch the API.
 
@@ -470,7 +473,8 @@ Two phases, each called until finished and then recorded once:
   prefixes at once, and the deletion goes on only when nothing is left.
 
 **Answers.** 200 `{"finished":true}` once nothing is left; 200 `{"finished":false}`,
-keeping what it did, when `PURGE_BUDGET_MS` is spent or a pass deleted none of what it
+keeping what it did, when `PURGE_BUDGET_MS` is spent, a prefix's deletes ran
+`PURGE_PREFIX_GRACE_MS` past it and were stopped, or a pass deleted none of what it
 found. A 5xx means something is wrong.
 
 - The client (`purge-client.ts`) counts a phase finished only on `{"finished":true}`;
@@ -566,6 +570,10 @@ reason.
   audio is deleted.
 - `milton-finish` waits `MIN_AGE_MINUTES` before taking any operation, voice deletions
   included.
+- The pre-erase's settle wait (`writes_settle_at` and its sleep) stays until the voice
+  hardening release has served without a rollback, then goes with the "writing erased
+  with no pre-erase" branch: removing it changes deletion, worth doing only once the
+  fence has run in production.
 
 ## Tunables
 
@@ -573,6 +581,10 @@ Each constant's comment gives its derivation. What sizes it:
 
 - `server/src/voice/config.ts`: `API_REQUEST_TIMEOUT_MS`, `WORKER_REQUEST_TIMEOUT_MS`
   and `VOICE_STATEMENT_TIMEOUT_MS` match Cloud Run's timeouts and the login's.
+  `STT_WRITE_TIMEOUT_MS`: a window's copy at modest throughput.
+  `ACCOUNT_SETTLE_SECONDS`: the longest write that passed its check (that, or a
+  finalize's copies under the API's timeout) plus a chosen margin to land. They sit
+  here, not in the store, so the purge client's callers do not load the voice store.
 - `server/src/voice/store.ts`:
   - `RETRY_SECONDS`: outlasts a blip, an outage or a spent daily quota, bounded.
   - `MAX_PERSON_RETRIES`, `MAX_RESUMMARIZE_REQUESTS`: one recording's paid reruns.
@@ -582,18 +594,16 @@ Each constant's comment gives its derivation. What sizes it:
   - `REAP_MARGIN_SECONDS`: an enqueue right after its commit. `REAP_ROUND_SECONDS`:
     under the hour Cloud Tasks holds a given-up name. `OVERDUE_LINE_SECONDS`: longer
     than replacing a lost task takes.
-  - `STT_WRITE_TIMEOUT_MS`: a window's copy at modest throughput.
-    `ACCOUNT_SETTLE_SECONDS`: the longest write that passed its check (that, or a
-    finalize's copies under the API's timeout) plus a chosen margin to land.
-    `RECORDING_SETTLE_SECONDS`: a recording deletion's transaction under the statement
-    timeout, plus a write and that margin.
+  - `RECORDING_SETTLE_SECONDS`: a recording deletion's transaction under the statement
+    timeout, plus a write and the settle margin.
   - `MAX_PENDING_RECORDINGS`, `MAX_TRIAL_PAUSED_RECORDINGS`: audio one account can keep
     for `PAUSED_AUDIO_DAYS`, and its storage cost.
 - `server/src/voice/worker.ts`:
   - `STAGE_TIMEOUT_MS`, `STAGE_TAIL_MS`, `CLEANUP_STORAGE_MS`: inside the request
     timeout (tested).
   - `PURGE_ROW_BATCH`: one statement far inside the statement timeout (measured
-    locally).
+    locally). `PURGE_PREFIX_GRACE_MS`: one prefix's deletes begun as the budget ran
+    out.
   - `REAP_ITEMS_BUDGET_MS`, `ORPHAN_BUDGET_MS`: inside Cloud Scheduler's deadline.
   - `ORPHAN_PAGE_SIZE` (Cloud Storage's largest page), `ORPHAN_MAX_PAGES`: the bucket
     walked within a day. `ORPHAN_DELETE_CAP`: what a misjudging pass could remove.

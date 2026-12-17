@@ -3,6 +3,7 @@
 // compares them with production, on fixture gcloud answers.
 import { expect, test } from "bun:test";
 import {
+  ACCOUNT_SETTLE_SECONDS,
   API_REQUEST_TIMEOUT_MS,
   VOICE_STATEMENT_TIMEOUT_MS,
   WORKER_REQUEST_TIMEOUT_MS,
@@ -16,6 +17,7 @@ import {
 import { DISPATCH_DEADLINE } from "../src/voice/tasks";
 import {
   ORPHAN_BUDGET_MS,
+  PURGE_PREFIX_GRACE_MS,
   REAP_ITEMS_BUDGET_MS,
   STAGE_TAIL_MS,
   STAGE_TIMEOUT_MS,
@@ -27,13 +29,13 @@ import {
 } from "../scripts/voice-runtime";
 import {
   ERASE_MS,
+  MIN_AGE_MINUTES,
   RUN_DEADLINE_MS,
   STRIPE_STEP_MS,
   TASK_TIMEOUT_MS,
   TURN_MS,
 } from "../scripts/finish";
 import { PURGE_BUDGET_MS, PURGE_TIMEOUT_MS } from "../src/voice/purge-client";
-import { ACCOUNT_SETTLE_SECONDS } from "../src/voice/store";
 
 const settings = loadVoiceRuntime();
 const api = settings.services["milton-voice"];
@@ -118,10 +120,18 @@ test("milton-finish's constants are the declared job's, and one run fits a voice
   expect(TURN_MS).toBe(15 * 60_000);
   // A run ends before the next begins.
   expect(TASK_TIMEOUT_MS).toBeLessThan(TURN_MS);
+  // The job takes up a deletion only once it is older than the time a
+  // voice write that passed its check before the confirmation can take to
+  // land, which the pre-erase's settle wait leans on.
+  expect(MIN_AGE_MINUTES * 60).toBeGreaterThan(ACCOUNT_SETTLE_SECONDS);
   // A call's budget covers the pre-erase's wait for writes in flight, and
   // the worker's request outlasts the call.
   expect(PURGE_BUDGET_MS).toBeGreaterThan(ACCOUNT_SETTLE_SECONDS * 1000);
   expect(PURGE_TIMEOUT_MS).toBeLessThan(worker.timeoutSeconds * 1000);
+  // A prefix's deletes are stopped before the client stops waiting.
+  expect(PURGE_BUDGET_MS + PURGE_PREFIX_GRACE_MS).toBeLessThan(
+    PURGE_TIMEOUT_MS,
+  );
   // The operation a run starts first: Stripe's step, a whole pre-erase call,
   // the erase and a whole post-erase call, by the purge's deadline; what
   // follows its last call fits in the rest of the task's time.
@@ -208,6 +218,36 @@ const live = (): Described => ({
         audience: "https://milton-voice-worker-fictional.a.run.app",
       },
     },
+  },
+  // As `gcloud run jobs describe` and `gcloud scheduler jobs describe`
+  // answer once the release has raised the task timeout.
+  finishJob: {
+    apiVersion: "run.googleapis.com/v1",
+    kind: "Job",
+    metadata: { name: settings.finishJob.name },
+    spec: {
+      template: {
+        spec: {
+          parallelism: 1,
+          taskCount: 1,
+          template: {
+            spec: {
+              maxRetries: 0,
+              timeoutSeconds: "600",
+              serviceAccountName:
+                "milton-admit@fictional.iam.gserviceaccount.com",
+            },
+          },
+        },
+      },
+    },
+  },
+  finishTrigger: {
+    name: `projects/${settings.project}/locations/${settings.region}/jobs/${settings.finishJob.name}`,
+    schedule: "5,20,35,50 * * * *",
+    timeZone: "Etc/UTC",
+    attemptDeadline: "30s",
+    state: "ENABLED",
   },
   bucket: {
     name: settings.bucket.name,
@@ -298,6 +338,12 @@ test("the drift check names each setting production does not hold, and never a v
   (changed.scheduler as any).state = "PAUSED";
   (changed.scheduler as any).httpTarget.oidcToken.audience =
     "https://milton-voice-fictional.a.run.app";
+  // The release step that raises milton-finish's timeout missed, a retry
+  // left on, and its trigger paused.
+  const task = (changed.finishJob as any).spec.template.spec.template.spec;
+  task.timeoutSeconds = "300";
+  task.maxRetries = 3;
+  (changed.finishTrigger as any).state = "PAUSED";
   (changed.bucket as any).lifecycle_config.rule[0].condition.matchesPrefix = [
     "staging/",
   ];
@@ -316,6 +362,9 @@ test("the drift check names each setting production does not hold, and never a v
     'scheduler milton-voice-reap: schedule is "*/30 * * * *", the file says "*/5 * * * *"',
     'scheduler milton-voice-reap: state is "PAUSED", the file says "ENABLED"',
     "scheduler milton-voice-reap: OIDC audience is not milton-voice-worker's URL",
+    "job milton-finish: taskTimeoutSeconds is 300, the file says 600",
+    "job milton-finish: maxRetries is 3, the file says 0",
+    'scheduler milton-finish: triggerState is "PAUSED", the file says "ENABLED"',
     'bucket milton-voice-app: lifecycle is ["Delete staging/ after 1 days"], the file says ["Delete staging/ after 1 days","Delete stt-raw/ after 1 days"]',
   ]);
   // A job aimed at another host, or no audience (the target URI is used).
@@ -491,6 +540,15 @@ test("the reap job must send the worker's secret, and the bucket must grant obje
       role: "roles/storage.legacyBucketReader",
       members: ["user:fictional@example.com"],
     },
+    // A convenience member is skipped only in its default pair.
+    {
+      role: "roles/storage.objectAdmin",
+      members: [`projectViewer:${settings.project}`],
+    },
+    {
+      role: "roles/storage.legacyBucketOwner",
+      members: ["projectEditor:another-fictional-project"],
+    },
   );
   expect(drift(settings, wider)).toEqual([
     `bucket milton-voice-app: does not grant roles/storage.objectViewer to ${gemini.member} under condition "gemini-reads-sent-audio"`,
@@ -498,6 +556,8 @@ test("the reap job must send the worker's secret, and the bucket must grant obje
     "bucket milton-voice-app: also grants roles/storage.objectViewer to allUsers unconditionally",
     "bucket milton-voice-app: also grants projects/fictional/roles/reader to user:fictional@example.com unconditionally",
     "bucket milton-voice-app: also grants roles/storage.legacyBucketReader to user:fictional@example.com unconditionally",
+    `bucket milton-voice-app: also grants roles/storage.objectAdmin to projectViewer:${settings.project} unconditionally`,
+    "bucket milton-voice-app: also grants roles/storage.legacyBucketOwner to projectEditor:another-fictional-project unconditionally",
   ]);
   // A policy that could not be read grants nothing the file declares.
   expect(drift(settings, { ...live(), bucketPolicy: {} })).toHaveLength(

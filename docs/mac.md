@@ -37,8 +37,8 @@ The sections below rely on these rather than restate them.
 - **Audio on disk is never made worse by a later step.** Recovery, packaging and upload
   read audio and write beside it. Only the person's Upload anyway repairs an open segment,
   and only Milton's acceptance or the person's Discard deletes audio
-  (`RecoveryJournal.DeletionGround`). A close no one asked for (`no_audio`, `start_failed`)
-  deletes only once the folder itself shows no audio: each file gone or a `.caf` no longer
+  (`RecoveryJournal.DeletionGround`). Any other close (`no_audio`, `start_failed`, or one
+  with no reason) deletes only once the folder itself shows no audio: each file gone or a `.caf` no longer
   than its header. A FLAC, any other file or one that cannot be looked at holds it
   `damaged`, files untouched. A FLAC is renamed into place only once proved; a failed or
   cancelled step removes only its own file.

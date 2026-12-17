@@ -74,10 +74,11 @@ public enum SealedReason: String, Sendable, CaseIterable {
     // Closed.
     case discarded, deleted, startFailed = "start_failed", noAudio = "no_audio"
 
-    /// Closed by Milton Voice with no one asking: a start that failed, or a recording with no
-    /// audio. Its files are deleted only once the folder proves it holds none
-    /// (`RecoveryJournal.DeletionGround.provedEmpty`).
-    public var closesOnItsOwn: Bool { self == .startFailed || self == .noAudio }
+    /// The person asked for its files to go: their Discard, or Delete everywhere. Only these
+    /// delete without proof (`RecoveryJournal.DeletionGround.personAsked`). Any other reason,
+    /// or none, is a close no one asked for (packaging's no audio, a failed start): its files
+    /// are deleted only once the folder proves it holds none (`DeletionGround.provedEmpty`).
+    public var personAsked: Bool { self == .discarded || self == .deleted }
 }
 
 /// Why a held recording is held, where what Retry does or what the person is told depends on
@@ -815,8 +816,8 @@ public final class RecoveryJournal: @unchecked Sendable {
     public static let discardable: [RecordingState] = [.recording, .sealed, .encoded, .uploading, .uploaded, .quotaPaused,
                                                        .damaged, .needsAttention, .deletedOnServer, .discarding]
 
-    /// The person's Discard, or Delete everywhere; or, with a reason that `closesOnItsOwn`, a
-    /// close no one asked for, whose files go only once its folder proves it holds no audio
+    /// The person's Discard, or Delete everywhere; or, with a reason that is not
+    /// `personAsked`, a close no one asked for, whose files go only once its folder proves it holds no audio
     /// (`finishDiscard`; otherwise it is held damaged). The intent is journaled first
     /// (`discarding`), so any step of an upload still finishing finds it changed and stops,
     /// and a crash or a file that will not go leaves it listed and retried rather than
@@ -834,14 +835,14 @@ public final class RecoveryJournal: @unchecked Sendable {
         return true
     }
 
-    /// Deletes the files of a recording marked `discarding`, then marks it `discarded`. One
-    /// closed on its own (`SealedReason.closesOnItsOwn`: packaging's no audio, a failed start)
+    /// Deletes the files of a recording marked `discarding`, then marks it `discarded`. Only
+    /// the person's Discard and Delete everywhere (`SealedReason.personAsked`) need no proof.
+    /// Any other close (packaging's no audio, a failed start, or one with no reason at all)
     /// is deleted only once its folder proves it holds no audio; otherwise it is held damaged,
     /// files untouched, and this throws `keptHoldingAudio`, so the caller's mistake is seen.
-    /// The person's Discard and Delete everywhere set their own reason, and need no proof.
     func finishDiscard(_ id: String) throws {
-        let automatic = try recording(id)?.sealedReason?.closesOnItsOwn ?? false
-        do { try deleteLocalAudio(id, automatic ? .provedEmpty : .personAsked) } catch VoiceError.keptHoldingAudio(let file) {
+        let asked = try recording(id)?.sealedReason?.personAsked ?? false
+        do { try deleteLocalAudio(id, asked ? .personAsked : .provedEmpty) } catch VoiceError.keptHoldingAudio(let file) {
             let refused = VoiceError.keptHoldingAudio(file)
             let held: SealedReason = try recording(id)?.sealedReason == .startFailed ? .captureFailed : .packaging
             try setState(id, .damaged, from: [.discarding], reason: held, error: refused.description)

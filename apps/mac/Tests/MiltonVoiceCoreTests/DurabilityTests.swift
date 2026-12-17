@@ -110,6 +110,19 @@ final class JournalTests: TempDirTestCase {
         XCTAssertFalse(FileManager.default.fileExists(atPath: s.directory.path))
     }
 
+    /// Only the person's Discard or Delete everywhere deletes without proof: a recording
+    /// `discarding` with no reason (none is made today) whose folder holds audio is held
+    /// damaged, its files kept as found.
+    func testADiscardWithNoReasonIsHeldWhileItsFolderHoldsAudio() throws {
+        let j = try RecoveryJournal(directory: tmp.appendingPathComponent("j"))
+        let s = try makeSealedRecording(j, seconds: 1)
+        try j.run("UPDATE recordings SET state='discarding', sealed_reason=NULL WHERE id=?", [.text(s.id)])
+        let seg = URL(fileURLWithPath: try XCTUnwrap(j.segments(s.id).first).path)
+        XCTAssertThrowsError(try j.discard(s.id, reason: nil)) { XCTAssertEqual($0 as? VoiceError, .keptHoldingAudio(seg.lastPathComponent)) }
+        XCTAssertEqual(try j.recording(s.id)?.state, .damaged)
+        XCTAssertTrue(FileManager.default.fileExists(atPath: seg.path), "kept as found")
+    }
+
     /// A clock anchor costs no full-sync commit of its own: the next checkpoint journals it
     /// with the durable frame counts, and the seal journals any the last checkpoint missed.
     func testAnchorsAreJournaledByTheCheckpointAndTheSeal() throws {

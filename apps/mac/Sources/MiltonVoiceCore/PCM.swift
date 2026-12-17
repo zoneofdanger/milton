@@ -21,7 +21,7 @@ public enum VoiceError: Error, CustomStringConvertible, Equatable {
     /// The transcripts folder is on a volume that cannot swap files atomically or rename
     /// without replacing (`TranscriptSyncEngine.checkFolder`): sync writes nothing there.
     case transcriptsFolderUnsupported
-    /// A close no one asked for (`SealedReason.closesOnItsOwn`) was refused: the recording's
+    /// A close no one asked for (not `SealedReason.personAsked`) was refused: the recording's
     /// folder may still hold audio (the file named), so it is held damaged, files untouched.
     case keptHoldingAudio(String)
     public var description: String {

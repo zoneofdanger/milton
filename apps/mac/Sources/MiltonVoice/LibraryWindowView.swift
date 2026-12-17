@@ -125,9 +125,14 @@ struct RecordingDetailView: View {
     @State private var detail: RecordingDetail?
     /// Why the detail could not be loaded: shown in place of it.
     @State private var loadError: String?
-    /// Speaker names the person typed and has not had accepted yet, by speaker: kept across
-    /// reloads until Milton's name for that speaker is what they typed.
-    @State private var drafts: [String: String] = [:]
+    /// Speaker names the person submitted and Milton does not hold yet, by speaker: kept
+    /// across reloads until Milton's name for that speaker is what they submitted. What they
+    /// are still typing is each field's own (`SpeakerNameField`), so a keystroke redraws that
+    /// field, not this whole detail and its transcript.
+    @State private var submitted: [String: String] = [:]
+    /// The summary's Markdown and its parsed text, parsed when a load brings a new summary,
+    /// not on every redraw.
+    @State private var summary: (markdown: String, text: AttributedString)?
     /// What Delete acts on, fixed when the person chose Delete… and shown by the question
     /// until they answer it: nothing about it is looked up again when they confirm.
     @State private var deleteTarget: DeleteTarget?
@@ -241,8 +246,8 @@ struct RecordingDetailView: View {
             if let tldr = d.summary?.tldr {
                 section("TL;DR") { Text(tldr) }
             }
-            if let md = d.summary?.markdown {
-                section("Summary") { Text(Self.inertMarkdown(md)).textSelection(.enabled) }
+            if let summary {
+                section("Summary") { Text(summary.text).textSelection(.enabled) }
             }
             section("Speakers") { speakers(d) }
             sectionTitle("Transcript")
@@ -264,8 +269,11 @@ struct RecordingDetailView: View {
             if let shown = detail, d.syncSeq < shown.syncSeq { return } // older than what is shown
             detail = d
             loadError = nil
-            // A typed name stays until Milton holds it; one Milton now holds is no longer a draft.
-            for s in d.speakers where drafts[s.id] == (s.displayName ?? "") { drafts[s.id] = nil }
+            if let md = d.summary?.markdown {
+                if summary?.markdown != md { summary = (md, Self.inertMarkdown(md)) }
+            } else { summary = nil }
+            // A submitted name stays until Milton holds it; one Milton now holds is no longer pending.
+            for s in d.speakers where submitted[s.id] == (s.displayName ?? "") { submitted[s.id] = nil }
         case .failure(let f):
             // A detail already shown stays; the failure is said above it.
             loadError = f.message
@@ -328,12 +336,10 @@ struct RecordingDetailView: View {
         ForEach(d.speakers) { s in
             HStack(alignment: .firstTextBaseline) {
                 Text(Self.label(s)).frame(width: 110, alignment: .leading)
-                TextField("Name", text: Binding(get: { drafts[s.id] ?? s.displayName ?? "" }, set: { drafts[s.id] = $0 }))
-                    .textFieldStyle(.roundedBorder).frame(maxWidth: 180)
-                    .onSubmit {
-                        let typed = drafts[s.id] ?? s.displayName ?? ""
-                        rename(s.id, to: typed.isEmpty ? nil : typed)
-                    }
+                SpeakerNameField(shown: submitted[s.id] ?? s.displayName ?? "") { typed in
+                    submitted[s.id] = typed
+                    rename(s.id, to: typed.isEmpty ? nil : typed)
+                }
                 if let suggested = s.suggestedName, s.displayName == nil {
                     Button("Accept \"\(suggested)\"") { rename(s.id, to: suggested) }
                     .controlSize(.small)
@@ -356,5 +362,25 @@ struct RecordingDetailView: View {
                 + Text(seg.text))
                 .textSelection(.enabled)
         }
+    }
+}
+
+/// One speaker's name field. What the person is typing is this view's own state, so each
+/// keystroke redraws only this field; `shown` (what they last submitted, else Milton's name)
+/// is the detail's, and fills the field whenever nothing is being typed.
+private struct SpeakerNameField: View {
+    let shown: String
+    let onSubmit: (String) -> Void
+    /// Typed and not submitted yet; nil shows `shown`.
+    @State private var typing: String?
+
+    var body: some View {
+        TextField("Name", text: Binding(get: { typing ?? shown }, set: { typing = $0 }))
+            .textFieldStyle(.roundedBorder).frame(maxWidth: 180)
+            .onSubmit {
+                let typed = typing ?? shown
+                typing = nil
+                onSubmit(typed)
+            }
     }
 }

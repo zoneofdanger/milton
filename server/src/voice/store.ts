@@ -29,6 +29,7 @@ import type { StoreDatabase, StoreSession } from "../store/database";
 import { StoreError } from "../store/errors";
 import { accountUnavailable } from "../store/accounts";
 import { speakerName } from "./names";
+import { API_REQUEST_TIMEOUT_MS } from "./config";
 
 /** A track the Mac app declared at create, and its upload session. */
 export interface UploadSession {
@@ -146,13 +147,16 @@ export const OVERDUE_LINE_SECONDS = 3600;
  * region far faster (not measured here). A write cut off by it is a
  * retryable timeout. */
 export const STT_WRITE_TIMEOUT_MS = 20_000;
-/** How long after a deletion is on record a write that passed its lease
- * check may still land: the write's own STT_WRITE_TIMEOUT_MS, plus 10 s for
- * Cloud Storage to finish a request already sent (chosen, not measured).
- * Account deletion: counted from voice_purge.pre_erased_at, recorded only
- * after the account was marked deleting, so the post-erase sweep waits until
- * then before it sweeps. */
-export const ACCOUNT_SETTLE_SECONDS = STT_WRITE_TIMEOUT_MS / 1000 + 10;
+/** How long after an account is marked deleting a write that passed its
+ * check before then may still land: the longest such write, a stage's
+ * stt-raw/ write (STT_WRITE_TIMEOUT_MS, 20 s) or a finalize copying into
+ * audio/ (bounded by the API's request timeout, API_REQUEST_TIMEOUT_MS,
+ * 60 s, from before its check), plus 10 s for Cloud Storage to finish a
+ * request already sent (chosen, not measured): 70 s. The pre-erase waits it
+ * out, by answering "not finished" until it has passed, only when something
+ * could have been in flight when it marked the account (markDeleting). */
+export const ACCOUNT_SETTLE_SECONDS =
+  Math.max(STT_WRITE_TIMEOUT_MS, API_REQUEST_TIMEOUT_MS) / 1000 + 10;
 /** The same for one recording's deletion, counted from its deleted_at, which
  * is when the deletion's transaction began, not when it committed: that
  * transaction is about a dozen statements, each ended by the voice login's
@@ -1543,24 +1547,28 @@ export function voiceWorkerStore(db: StoreDatabase) {
     /** Whether a purge request names a real deletion of this account at the
      * step its phase belongs to. pre-erase: the account's Stripe ended and
      * writing not yet erased, or erased before any pre-erase was recorded;
-     * post-erase: writing erased. */
+     * post-erase: writing erased. Within `timeoutMs`. */
     async verifyPurgeOperation(
       operationId: string,
       userId: string,
       phase: "pre-erase" | "post-erase",
+      timeoutMs: number,
     ) {
-      const row = (
-        await db.query<{
-          kind: string;
-          user_id: string;
-          progress: string;
-          pre_erased: boolean;
-        }>(
-          sql`SELECT l.kind,l.user_id,l.progress,(p.pre_erased_at IS NOT NULL) AS pre_erased
+      const row = await db.transaction(async (tx) => {
+        await boundStatements(tx, timeoutMs);
+        return (
+          await tx.query<{
+            kind: string;
+            user_id: string;
+            progress: string;
+            pre_erased: boolean;
+          }>(
+            sql`SELECT l.kind,l.user_id,l.progress,(p.pre_erased_at IS NOT NULL) AS pre_erased
             FROM milton_app.lifecycle l LEFT JOIN milton_app.voice_purge p ON p.operation_id=l.operation_id
             WHERE l.operation_id=${operationId}::uuid`,
-        )
-      )[0];
+          )
+        )[0];
+      });
       if (!row || row.kind !== "delete" || row.user_id !== userId) return false;
       return phase === "pre-erase"
         ? row.progress === "stripe-ended" ||
@@ -1568,40 +1576,43 @@ export function voiceWorkerStore(db: StoreDatabase) {
         : row.progress === "writing-erased";
     },
 
-    /** How long the post-erase sweep must still wait (ms) before no write
-     * that passed a lease check before the account was marked deleting can
-     * land: until pre_erased_at plus ACCOUNT_SETTLE_SECONDS, or the whole
-     * of it when no pre-erase is on record. */
-    async purgeSettleMs(operationId: string) {
-      const row = (
-        await db.query<{ ms: number }>(
-          sql`SELECT greatest(0,extract(epoch FROM coalesce((SELECT pre_erased_at FROM milton_app.voice_purge WHERE operation_id=${operationId}::uuid),now())+make_interval(secs=>${ACCOUNT_SETTLE_SECONDS})-now())*1000)::int AS ms`,
-        )
-      )[0];
-      return Number(row?.ms ?? ACCOUNT_SETTLE_SECONDS * 1000);
-    },
-
     /** The purge's first step: marks the account deleting, so no stage
      * publishes and no request writes from here on, and returns the upload
-     * sessions still open. The sessions stay recorded until
+     * sessions still open and how long (ms) until no write that passed its
+     * check before the marking can still land. That time is recorded once,
+     * at the first marking (writes_settle_at): ACCOUNT_SETTLE_SECONDS from
+     * then if anything could have been in flight (a lease recorded, an
+     * upload not yet finalized, or a recording changed within that time),
+     * else the marking itself. The sessions stay recorded until
      * clearUploadSessions, after every abort succeeded, so a failed abort is
      * retried. Works on a closed account; nothing when the account is
-     * already gone. */
-    async markDeleting(userId: string) {
+     * already gone (its rows erased before any pre-erase, under an earlier
+     * configuration). Each statement ends within `timeoutMs`. */
+    async markDeleting(userId: string, timeoutMs: number) {
       return db.transaction(async (tx) => {
+        await boundStatements(tx, timeoutMs);
         const user = await tx.query(
           sql`SELECT 1 FROM users WHERE id=${userId} FOR NO KEY UPDATE`,
         );
-        if (!user.length) return { sessions: [] as string[] };
+        if (!user.length) return { sessions: [] as string[], settleMs: 0 };
         await tx.query(
           sql`INSERT INTO voice_accounts(user_id,deleting) VALUES(${userId},true) ON CONFLICT DO NOTHING`,
         );
         await tx.query(
           sql`SELECT 1 FROM voice_accounts WHERE user_id=${userId} FOR UPDATE`,
         );
-        await tx.query(
-          sql`UPDATE voice_accounts SET deleting=true,updated_at=now() WHERE user_id=${userId}`,
-        );
+        const settle = (
+          await tx.query<{ ms: number }>(
+            sql`UPDATE voice_accounts SET deleting=true,updated_at=now(),
+              writes_settle_at=coalesce(writes_settle_at,now()+CASE WHEN EXISTS(
+                SELECT 1 FROM voice_recordings WHERE user_id=${userId} AND (lease_id IS NOT NULL
+                  OR (status='uploading' AND deleted_at IS NULL)
+                  OR updated_at>now()-make_interval(secs=>${ACCOUNT_SETTLE_SECONDS})))
+                THEN make_interval(secs=>${ACCOUNT_SETTLE_SECONDS}) ELSE interval '0' END)
+              WHERE user_id=${userId}
+              RETURNING greatest(0,ceil(extract(epoch FROM writes_settle_at-now())*1000))::int AS ms`,
+          )
+        )[0];
         const rows = await tx.query<{
           upload_sessions: UploadSession[] | null;
         }>(
@@ -1612,17 +1623,32 @@ export function voiceWorkerStore(db: StoreDatabase) {
         );
         return {
           sessions: rows.flatMap((r) => sessionUris(r.upload_sessions)),
+          settleMs: Number(settle?.ms ?? 0),
         };
       });
+    },
+
+    /** How long (ms) until no write that passed its check before the
+     * account was marked deleting can still land (markDeleting); 0 once that
+     * has passed or when the account is gone. */
+    async settleMs(userId: string) {
+      const row = (
+        await db.query<{ ms: number }>(
+          sql`SELECT greatest(0,ceil(extract(epoch FROM writes_settle_at-now())*1000))::int AS ms FROM voice_accounts WHERE user_id=${userId}`,
+        )
+      )[0];
+      return Number(row?.ms ?? 0);
     },
 
     /** Deletes up to `limit` of a deleting account's recordings, and with
      * them (by cascade) their transcripts, speakers, summaries, chunks and
      * reservations, in one statement under the account's lock, so the
      * erase's single cascade from users has little left. The number
-     * deleted; 0 once none is left. */
-    async deleteRecordings(userId: string, limit: number) {
+     * deleted; 0 once none is left. Each statement ends within
+     * `timeoutMs`. */
+    async deleteRecordings(userId: string, limit: number, timeoutMs: number) {
       return db.transaction(async (tx) => {
+        await boundStatements(tx, timeoutMs);
         const user = await tx.query(
           sql`SELECT 1 FROM users WHERE id=${userId} FOR NO KEY UPDATE`,
         );
@@ -1638,11 +1664,15 @@ export function voiceWorkerStore(db: StoreDatabase) {
       });
     },
 
-    /** Forgets a deleting account's upload sessions once all were ended. */
-    async clearUploadSessions(userId: string) {
-      await db.query(
-        sql`UPDATE voice_recordings SET upload_sessions=NULL,updated_at=now() WHERE user_id=${userId} AND upload_sessions IS NOT NULL`,
-      );
+    /** Forgets a deleting account's upload sessions once all were ended,
+     * within `timeoutMs`. */
+    async clearUploadSessions(userId: string, timeoutMs: number) {
+      await db.transaction(async (tx) => {
+        await boundStatements(tx, timeoutMs);
+        await tx.query(
+          sql`UPDATE voice_recordings SET upload_sessions=NULL,updated_at=now() WHERE user_id=${userId} AND upload_sessions IS NOT NULL`,
+        );
+      });
     },
 
     /** Stages overdue (DUE): due over REAP_MARGIN_SECONDS ago with no live
@@ -1882,6 +1912,15 @@ const PAST_RETENTION = sql`r.deleted_at IS NULL AND (
 const DUE = sql`r.deleted_at IS NULL AND r.status IN ('transcribing','transcript_ready','summarizing')
   AND r.next_attempt_at<now()-make_interval(secs=>${REAP_MARGIN_SECONDS})
   AND (r.lease_id IS NULL OR r.lease_expires_at<now())`;
+
+/** Ends each of the transaction's later statements within `ms` (at least
+ * 1 s), below the login's own 30 s: a purge's database steps then fit its
+ * budget (worker.ts, PURGE_BUDGET_MS). */
+async function boundStatements(tx: StoreSession, ms: number) {
+  await tx.query(
+    sql`SELECT set_config('statement_timeout',${String(Math.max(1000, Math.floor(ms)))},true)`,
+  );
+}
 
 /** Records a stage's next try under a new version, its lease let go: due
  * `waitSeconds` from now, using a slot of the schedule when `counted`, with

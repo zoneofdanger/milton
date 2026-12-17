@@ -28,7 +28,6 @@ import {
 } from "../src/voice/worker";
 import {
   voiceWorkerStore,
-  ACCOUNT_SETTLE_SECONDS,
   RECORDING_SETTLE_SECONDS,
   REAP_MARGIN_SECONDS,
   RETRY_SECONDS,
@@ -971,6 +970,12 @@ test("pre-erase stops publishing, ends uploads and empties storage; post-erase c
     expect(Number(await rows())).toBeGreaterThan(2 * PURGE_ROW_BATCH);
     // Not yet at its step: nothing is touched.
     expect(await purge("post-erase")).toEqual({ error: "forbidden" });
+    // An upload was open: the call does its work but is not finished until
+    // a write that passed its check before the marking could no longer land.
+    expect(await purge("pre-erase")).toEqual({ error: "purge_unfinished" });
+    await f.local.db.query(
+      sql`UPDATE voice_accounts SET writes_settle_at=now()-interval '1 second' WHERE user_id=${userId}`,
+    );
     expect(await purge("pre-erase")).toEqual({ remaining: 0 });
     // Its voice rows go in batches, so the erase's cascade has nothing left.
     expect(Number(await rows())).toBe(0);
@@ -995,15 +1000,12 @@ test("pre-erase stops publishing, ends uploads and empties storage; post-erase c
     await f.local.db.query(
       sql`UPDATE milton_app.lifecycle SET progress='writing-erased' WHERE operation_id=${operationId}::uuid`,
     );
-    // The sweep waits until no stage write that passed its lease check
-    // before the pre-erase can land: half a second is left here.
     await f.local.db.query(
       sql`INSERT INTO milton_app.voice_purge(operation_id,user_id,pre_erased_at)
-        VALUES(${operationId}::uuid,${userId},now()-make_interval(secs=>${ACCOUNT_SETTLE_SECONDS - 0.5}))`,
+        VALUES(${operationId}::uuid,${userId},now())`,
     );
-    const started = performance.now();
+    // Nothing can still land, so the sweep answers at once.
     expect(await purge("post-erase")).toEqual({ remaining: 0 });
-    expect(performance.now() - started).toBeGreaterThanOrEqual(400);
     // Objects that will not go: it gives up after its sweeps and says what
     // is left, so the deletion is not finished (auth-lifecycle.ts).
     const stuck = spyOn(f.gcs.client, "deletePrefix").mockResolvedValue({

@@ -1274,6 +1274,12 @@
           "notNull": true,
           "default": false
         },
+        "writes_settle_at": {
+          "name": "writes_settle_at",
+          "type": "timestamp with time zone",
+          "primaryKey": false,
+          "notNull": false
+        },
         "updated_at": {
           "name": "updated_at",
           "type": "timestamp with time zone",

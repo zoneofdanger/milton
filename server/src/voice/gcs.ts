@@ -435,10 +435,11 @@ export async function clearRecordingStorage(
   userId: string,
   recordingId: string,
   sessionUris: readonly string[],
+  options: CallOptions = {},
 ) {
-  for (const uri of sessionUris) await gcs.abortUploadSession(uri);
+  for (const uri of sessionUris) await gcs.abortUploadSession(uri, options);
   let remaining = 0;
   for (const prefix of recordingPrefixes(userId, recordingId))
-    remaining += (await gcs.deletePrefix(prefix)).remaining;
+    remaining += (await gcs.deletePrefix(prefix, options)).remaining;
   return remaining === 0;
 }

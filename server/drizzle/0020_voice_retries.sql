@@ -1,6 +1,8 @@
 -- Voice retries, retention and scale (docs/voice.md): four voice_recordings columns, one
--- check, six indexes, the one-row voice_reaper table, and voice_chunks' search index
--- replaced by one per account (the btree_gin extension).
+-- voice_accounts column, one check, six indexes, the one-row voice_reaper table, and
+-- voice_chunks' search index replaced by one per account (the btree_gin extension).
+-- voice_accounts.writes_settle_at is when no write that passed its check before an
+-- account was marked deleting can still land; the purge's first pre-erase sets it once.
 -- attempts and next_attempt_at are a stage's one retry schedule: the failed tries that
 -- made no progress, and when its next try is due; nothing else decides when a stage
 -- runs, and the reaper requeues a stage overdue with no live lease (voice_recordings_due
@@ -20,7 +22,8 @@
 -- for the existing rows), so no row is rewritten, and code before this release never
 -- reads them; traffic may stay open. Apply this, then owner file
 -- migrations/020-voice-retries-roles.sql, then release the code.
--- Locks: ADD COLUMN and ADD CONSTRAINT take ACCESS EXCLUSIVE on voice_recordings, and
+-- Locks: ADD COLUMN takes ACCESS EXCLUSIVE on voice_accounts and voice_recordings, ADD
+-- CONSTRAINT on voice_recordings, and
 -- DROP INDEX on voice_chunks, until commit; the check scans the table once (every row
 -- passes: the counters start at 0) and CREATE INDEX reads voice_recordings four times,
 -- voice_segments, voice_usage_reservations and voice_chunks once each (SHARE lock:
@@ -45,6 +48,7 @@ CREATE TABLE "voice_reaper" (
 	CONSTRAINT "voice_reaper_singleton" CHECK ("voice_reaper"."singleton" = 1)
 );
 --> statement-breakpoint
+ALTER TABLE "voice_accounts" ADD COLUMN "writes_settle_at" timestamp with time zone;--> statement-breakpoint
 ALTER TABLE "voice_recordings" ADD COLUMN "attempts" integer DEFAULT 0 NOT NULL;--> statement-breakpoint
 ALTER TABLE "voice_recordings" ADD COLUMN "next_attempt_at" timestamp with time zone DEFAULT now() NOT NULL;--> statement-breakpoint
 ALTER TABLE "voice_recordings" ADD COLUMN "person_retries" integer DEFAULT 0 NOT NULL;--> statement-breakpoint

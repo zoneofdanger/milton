@@ -3,7 +3,8 @@
 -- is rerun: 018 revokes all on the voice tables first, and these grants come after it).
 -- Rerunning converges. Rollback is the pre-migration snapshot; no down script.
 -- The voice API and worker write the 0020 columns: a stage's retry schedule (its failed
--- tries and when the next is due) and the person's own Retry and re-summarize counts. A
+-- tries and when the next is due), the person's own Retry and re-summarize counts, and
+-- when a deleting account's writes in flight have landed. A
 -- person's Retry reserves a recording's seconds again against the period current then,
 -- so a reservation's period_key may now change too. The worker's reaper reads and moves
 -- where its orphan sweep resumes (voice_reaper's one row, which 0020 made; never
@@ -18,6 +19,8 @@ BEGIN;
 REVOKE ALL ON public.connection_keys FROM milton_voice_runtime;
 GRANT UPDATE(attempts, next_attempt_at, person_retries, resummarize_requests)
  ON public.voice_recordings TO milton_voice_runtime;
+-- The purge's first pre-erase records when writes in flight have landed.
+GRANT UPDATE(writes_settle_at) ON public.voice_accounts TO milton_voice_runtime;
 GRANT UPDATE(period_key) ON public.voice_usage_reservations TO milton_voice_runtime;
 GRANT SELECT, UPDATE(orphan_cursor, updated_at) ON public.voice_reaper TO milton_voice_runtime;
 COMMIT;

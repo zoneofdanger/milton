@@ -115,9 +115,11 @@ covers:
   required purge that is not configured fails the deletion closed, erasing nothing. The
   step after Stripe first asks the worker to pre-erase (mark the account's voice
   `deleting`, end every upload session, delete its stored audio), and the erase, after
-  locking the account row, refuses to run until that is on record; after the erase, a
-  post-erase sweep, which first waits until 30 s after the pre-erase was recorded so
-  no stage write can still land, must report nothing left before native cleanup. Each call names the
+  locking the account row, refuses to run until that is on record; the pre-erase is not finished
+  until no write in flight before the marking can still land (70 s at most, and none
+  when nothing was in flight); after the erase, a post-erase sweep must report nothing
+  left before native cleanup. No call waits inside a request: each ends within its
+  caller's timeout or answers not finished, and the next attempt goes on. Each call names the
   deletion, which the worker checks before acting. A purge that fails leaves the
   operation incomplete and retryable, and both steps run at most once per operation
   ([voice](voice.md#deletion)).
@@ -156,7 +158,8 @@ in. So the Cloud Run job `milton-finish` (`server/scripts/finish.ts`, every 15 m
 - Each run reads this issuer's operations, deletions and disconnects alike, at `refused`,
   `stripe-ended` or `writing-erased` that began more than 10 minutes ago (clear of a
   request still at work), at most 16, and advances each with the same step code a
-  person's retry runs, starting none after 240 s. It selects by progress, never by
+  person's retry runs, starting none after 200 s and no voice purge call that could end
+  after 280 s, inside its 300 s task timeout. It selects by progress, never by
   account, and every step stays pinned to the row's own identity and incarnation.
 - Runs take turns. The operations are ordered oldest first, and each quarter-hour's run
   starts 16 further along, wrapping round. So when more than 16 wait, each gets a run

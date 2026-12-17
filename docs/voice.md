@@ -31,7 +31,8 @@ client. Both services serve in production; which revisions serve is in
     (`last_sync_seq`), default audio retention (`keep`, `30d` or `delete_after_stt`),
     an optional own speech-to-text provider and model, whether AIs may read transcripts
     (`mcp_transcripts_enabled`, on by default), `voice_test_enabled` (set only by the
-    owner, for test accounts) and `deleting`, which the purge sets first.
+    owner, for test accounts), `deleting`, which the purge sets first, and
+    `writes_settle_at` (`0020`), until when a write begun before that marking may land.
   - `voice_byok_keys`: a person's own provider key, envelope-encrypted (wrapped data
     key, ciphertext, 12-byte nonce) per (account, provider, key version), with only its
     last characters in the clear. A new key is a new version; revoking sets
@@ -389,8 +390,13 @@ again for its pieces, checked against the hash it was planned from.
     it began, so the next starts at the top. At one pass every 5 minutes that walks
     2.88 million objects a day, so the whole bucket is checked within a day up to that
     size.
-  - if any step or item threw (a lost enqueue, a storage or database error), finishes
-    the rest but answers 503 with its counts, so a reap that keeps failing stops the
+  - every step before the orphan sweep shares one 150 s deadline
+    (`REAP_ITEMS_BUDGET_MS`): its storage and task calls are bounded by it and no
+    item starts after it, the rest left for the next pass, so with a statement
+    already running (30 s) and the sweep's 60 s and last statement the pass ends by
+    270 s, inside Cloud Scheduler's 300 s attempt deadline;
+  - if any step or item threw (a lost enqueue, a storage or database error) or was
+    left for want of time, finishes the rest but answers 503 with its counts, so a reap that keeps failing stops the
     200s that page when missing ([alerts](deploy/alerts.md)). Cloud Scheduler does not
     retry a failed run (its retry count is 0, seen 2026-12-16); the next comes 5
     minutes later. A second pass would be harmless: each item commits on its own, and a
@@ -444,19 +450,35 @@ spend without bound.
     (`PURGE_ROW_BATCH`), each statement taking their transcripts, speakers, summaries,
     chunks and reservations with them through the foreign keys' indexes, so the
     erase's one cascade from `users` (20 s statement timeout) has little left on a
-    large account. After 45 s (`PURGE_ROW_BUDGET_MS`) a call with rows left answers 503
-    and is retried, keeping what it deleted.
-    The erase refuses to run until this is on record.
-  - post-erase, once the rows are gone: it first waits until 30 s after the pre-erase
-    was recorded (`ACCOUNT_SETTLE_SECONDS`: a stage write that passed its lease check
-    before the account was marked deleting ends within its 20 s, plus 10 s for Cloud
-    Storage to finish a request already sent, chosen, not measured; a post-erase that
-    comes later waits nothing), then makes up to 5 sweeps of those prefixes, answering
-    what remains; the deletion goes on only when nothing does. So once an account's
-    deletion completes no object of it exists or can appear; a recording's deletion is
-    confirmed the same way, from a clear begun at least 10 minutes after `deleted_at`
-    (`RECORDING_SETTLE_SECONDS`: its deletion's transaction, about a dozen statements of
-    at most 30 s each, commits within 360 s, then the write's 20 s and 10 s to land).
+    large account. The marking also records whether a write could still be in flight:
+    a stage holding a lease, an upload not yet finalized, or a recording changed in the
+    last 70 s. If so, the account's `voice_accounts.writes_settle_at` is set 70 s ahead
+    (`ACCOUNT_SETTLE_SECONDS`: the longest such write, a stage's `stt-raw/` write of
+    20 s or a finalize request's copies into `audio/`, bounded by the voice API's 60 s
+    request timeout, plus 10 s for Cloud Storage to finish a request already sent;
+    chosen, not measured), and the call answers 503 `purge_unfinished` until then; a
+    later call deletes again whatever landed. With nothing in flight it is 0 and the
+    call finishes at once. The erase refuses to run until this is on record.
+  - post-erase, once the rows are gone: nothing can still land, so it makes up to 5
+    sweeps of those prefixes at once and answers what remains; the deletion goes on
+    only when nothing does. So once an account's deletion completes no object of it
+    exists or can appear; a recording's deletion is confirmed the same way, from a
+    clear begun at least 10 minutes after `deleted_at` (`RECORDING_SETTLE_SECONDS`: its
+    deletion's transaction, about a dozen statements of at most 30 s each, commits
+    within 360 s, then the write's 20 s and 10 s to land).
+  - No call sleeps. Everything one call does, its storage calls and database
+    statements (each statement's timeout cut to what is left), ends within 20 s
+    (`PURGE_BUDGET_MS`); one that runs out answers 503 `purge_unfinished`, keeping
+    what it did, and is retried. The app waits at most 30 s for an answer
+    (`PURGE_TIMEOUT_MS`), so a person's request (milton-app's 60 s timeout) holds both
+    calls, and advancing an operation starts no purge call that could end after its
+    caller's deadline: 50 s into a person's request, 280 s into a `milton-finish` run
+    (task timeout 300 s), which starts no operation after 200 s (one operation is
+    Stripe's calls, about 20 s, and two purge calls of 30 s). A deletion stopped this
+    way is not finished and its next attempt goes on.
+  - The last backstop is the orphan sweep: an object of a deleted account that still
+    appeared (a Cloud Storage request that outlived its bound) is found within a day by
+    the reaper's walk of the bucket and deleted.
 - `milton_app.voice_purge` (owner file `019-voice-purge.up.sql`) keeps, per deletion
   operation, the account id and when the pre-erase and the post-erase sweep finished,
   so a retry (the person's or `milton-finish`'s) resumes where it stopped. It cascades

@@ -499,6 +499,10 @@ export const voiceAccounts = pgTable(
       .default(true),
     voiceTestEnabled: boolean("voice_test_enabled").notNull().default(false),
     deleting: boolean("deleting").notNull().default(false),
+    // When no write that passed its check before the account was marked
+    // deleting can still land (0020): set once, by the purge's first
+    // pre-erase, which answers "not finished" until then.
+    writesSettleAt: timestamp("writes_settle_at", { withTimezone: true }),
     updatedAt: timestamp("updated_at", { withTimezone: true })
       .notNull()
       .defaultNow(),

@@ -423,6 +423,24 @@ final class CrashRecoveryTests: TempDirTestCase {
         XCTAssertEqual(try FileManager.default.contentsOfDirectory(atPath: s.directory.path).filter { $0.contains("encoding") }, [])
     }
 
+    /// Every segment of one track lost, the damage accepted: that track goes as silence as long
+    /// as the other, so the other party's audio still uploads, on every retry alike.
+    func testATrackWithNoAudioLeftGoesAsSilenceOnceTheDamageIsAccepted() throws {
+        let j = try RecoveryJournal(directory: tmp)
+        let s = try makeSealedRecording(j, seconds: 3, mode: .dualTrack, segmentSeconds: 1)
+        for seg in try j.segments(s.id) where seg.track == "mic" { try FileManager.default.removeItem(atPath: seg.path) }
+        XCTAssertThrowsError(try Packager.encode(j, s.id, cancel: Cancellation()))
+        _ = try CrashRecovery.recover(j, s.id, acceptDamage: true, cancel: Cancellation()) // Upload anyway
+
+        XCTAssertEqual(try Packager.encode(j, s.id, cancel: Cancellation()).map(\.samples), [48_000, 48_000])
+        func decoded(_ track: String) throws -> [Int16] {
+            try FLACCodec.decode(URL(fileURLWithPath: try XCTUnwrap(j.uploads(s.id).first { $0.track == track }).flacPath))
+        }
+        XCTAssertEqual(try decoded("mic"), [Int16](repeating: 0, count: 48_000))
+        XCTAssertEqual(try decoded("system"), TestSignal.block(track: "system", from: 0, count: 48_000))
+        XCTAssertEqual(try j.recording(s.id)?.state, .encoded)
+    }
+
     /// Segments changed after sealing, their damage accepted: one now longer than its journaled
     /// frames gives only those (nothing after it moves later, so the end is not cut off), and
     /// one now shorter is followed by silence to its place's end.

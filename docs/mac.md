@@ -352,7 +352,10 @@ signed for distribution yet; the voice API it calls has been live since 2026-12-
   from its start to the next segment's start and at most its journaled frames: one that
   changed and now holds more gives only its first frames (what is past them is left out, so
   nothing after it moves later or is cut off at the 4-hour limit or the trim), and one that
-  holds less is followed by silence to its place's end. A segment file that is there but cannot be
+  holds less is followed by silence to its place's end. A track left with no audio at all
+  (every segment of it lost) goes as silence as long as the other track, so the other
+  side's audio still uploads and Milton finds no speech on the silent one; a recording with
+  no audio on any track is not uploaded. A segment file that is there but cannot be
   read is never encoded around, even after Upload anyway (finalize would delete it with the
   folder): the recording is held `damaged` with the system's reason and the file as found. Packaging deletes a recording as holding no
   audio (`no_audio`), or drops a dual-track recording's system track, only when the files

@@ -647,9 +647,30 @@ public enum Packager {
         // or not; a trim names a mic sample, which the common timeline may have moved later.
         let trimmed = trimFrames.map { alignment?.reference.outputIndex(ofSample: $0) ?? $0 }
         let maxFrames = min(trimmed ?? RecordingLimits.maxTrackFrames, RecordingLimits.maxTrackFrames)
+        // A track left with no audio at all (every segment of it lost) in a recording whose
+        // damage the person accepted is sent as silence as long as the other track, so the
+        // other party's audio still uploads and the transcript has no speech on this one (the
+        // server takes a silent track: it finds no speech in it and transcribes the other).
+        var silent: [String] = []
         for track in tracks {
             try cancel.check()
             if let kept = proved[track] { results.append(kept); continue }
+            do { results.append(try produce(track, silence: nil)) } catch is NoSamples {
+                guard rec.sealedReason == "damage_accepted" else { throw VoiceError.verification("no \(track) audio recorded") }
+                silent.append(track)
+            }
+        }
+        if !silent.isEmpty {
+            // No audio on any track: nothing to send, as before.
+            guard let length = results.map(\.samples).max(), length > 0 else { throw VoiceError.verification("no audio recorded") }
+            for track in silent { results.append(try produce(track, silence: length)) }
+            results.sort { a, b in tracks.firstIndex(of: a.track)! < tracks.firstIndex(of: b.track)! }
+        }
+        try journal.setState(id, .encoded, from: [.sealed])
+        return results
+
+        /// Encodes `track` (or `silence` samples of silence) to its FLAC and journals the proof.
+        func produce(_ track: String, silence: Int64?) throws -> TrackResult {
             let flac = rec.directory.appendingPathComponent("\(track).flac")
             // Encoded beside the FLAC, never over it: whatever is at `flac` stays until the new
             // file is proved and renamed over it. A failed or cancelled encode removes only
@@ -665,7 +686,7 @@ public enum Packager {
             let result: TrackResult
             do {
                 try? FileManager.default.removeItem(at: partial) // an earlier pass's, never proved
-                result = try encodeTrack(track, to: partial)
+                result = try encodeTrack(track, to: partial, silence: silence)
                 try Durable.replace(flac, with: partial)
             } catch {
                 try? FileManager.default.removeItem(at: partial)
@@ -674,12 +695,10 @@ public enum Packager {
             try journal.run("""
               UPDATE uploads SET flac_bytes=?, flac_sha256=?, crc32c=? WHERE recording_id=? AND track=?
               """, [.int(result.bytes), .text(result.sha256), .text(result.crc32c), .text(id), .text(track)])
-            results.append(result)
+            return result
         }
-        try journal.setState(id, .encoded, from: [.sealed])
-        return results
 
-        func encodeTrack(_ track: String, to flac: URL) throws -> TrackResult {
+        func encodeTrack(_ track: String, to flac: URL, silence: Int64?) throws -> TrackResult {
             let encoder = try FLACCodec.Encoder(url: flac)
             var source = SHA256()
             let reader = TrackReader(segs.filter { $0.track == track && present[$0.id] == true }
@@ -689,7 +708,13 @@ public enum Packager {
                 try encoder.write(chunk)
                 source.update(data: PCM.littleEndianBytes(chunk[...]))
             }
-            if track == "system", let alignment {
+            if var left = silence {
+                while left > 0 {
+                    let n = min(left, 65_536)
+                    try emit([Int16](repeating: 0, count: Int(n)))
+                    left -= n
+                }
+            } else if track == "system", let alignment {
                 try align(reader, reference: alignment.reference, track: alignment.system, maxFrames: maxFrames, emit)
             } else if let alignment {
                 try layOut(reader, alignment.reference, maxFrames: maxFrames, emit)
@@ -704,7 +729,7 @@ public enum Packager {
             }
             let written = encoder.samplesWritten
             encoder.finish()
-            guard written > 0 else { throw VoiceError.verification("no \(track) audio recorded") }
+            guard written > 0 else { throw NoSamples() }
             let decoded = try FLACCodec.decodedPCMDigest(flac, cancel: cancel)
             guard decoded.samples == written, decoded.sha256 == FileDigest.hex(source.finalize()) else {
                 throw VoiceError.verification("FLAC round trip mismatch on \(track)")
@@ -720,6 +745,9 @@ public enum Packager {
             return TrackResult(track: track, samples: written, bytes: d.bytes, crc32c: d.crc32c, sha256: d.sha256)
         }
     }
+
+    /// A track that gave no sample to encode.
+    struct NoSamples: Error {}
 
     /// The FLAC `row` names, when it is the one an earlier pass proved: its journaled size,
     /// SHA-256 and CRC32C (written only after the proof) match the file, and it is the voice

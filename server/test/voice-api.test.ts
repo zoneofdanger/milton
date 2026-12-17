@@ -50,6 +50,7 @@ import { taskName, WORKER_SECRET_HEADER } from "../src/voice/tasks";
 import { GoogleError } from "../src/voice/google";
 import { PURGE_BUDGET_MS } from "../src/voice/purge-client";
 import type { VoiceApiConfig } from "../src/voice/config";
+import type { StoreSession } from "../src/store/database";
 import { localStore } from "./local-store";
 import { appSchema } from "./auth-fixtures";
 import { issuer, origin, resource, tokenFixture } from "./mcp-fixtures";

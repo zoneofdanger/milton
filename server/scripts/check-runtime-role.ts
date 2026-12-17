@@ -6,7 +6,9 @@
 // purge names (milton_app.lifecycle and voice_purge, column-scoped) and no
 // connection key (neither the table nor connection_key_status), sets no
 // voice_test_enabled and reads no Stripe customer; MCP writes no voice table and
-// reads no upload session, speaker suggestion or usage; the app reads only
+// reads no upload session, speaker suggestion, usage, reservation, reaper cursor
+// or purge record (found by catalog, as MCP has no USAGE on milton_app to name
+// it); the app reads only
 // voice_accounts.user_id, so deletion can fail closed.
 // Only ok/fail is printed; no credentials or database errors reach the log.
 import { sql } from "drizzle-orm";
@@ -112,7 +114,7 @@ export async function checkProductRuntimeRole(
         AND NOT has_any_column_privilege('public.voice_usage_periods','SELECT')
         AND NOT has_any_column_privilege('public.voice_usage_reservations','SELECT')
         AND NOT has_any_column_privilege('public.voice_reaper','SELECT')
-        AND NOT has_any_column_privilege('milton_app.voice_purge','SELECT')))
+        AND NOT has_any_column_privilege((SELECT c.oid FROM pg_class c JOIN pg_namespace n ON n.oid=c.relnamespace WHERE n.nspname='milton_app' AND c.relname='voice_purge'),'SELECT')))
       AS scoped,
       EXISTS(SELECT 1 FROM pg_db_role_setting s JOIN pg_database d ON d.oid=s.setdatabase
         WHERE d.datname=current_database() AND s.setrole=r.oid

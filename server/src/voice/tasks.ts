@@ -1,6 +1,7 @@
 // The voice stage queue: Cloud Tasks delivers each transcribe and summarize
 // stage to the private worker, signed with an OIDC token for Cloud Run's
 // invoker check and carrying the worker secret as its second check.
+import { WORKER_REQUEST_TIMEOUT_MS } from "./config";
 import { GoogleError, type Fetch } from "./google";
 
 export const STAGES = ["transcribe", "summarize"] as const;
@@ -15,16 +16,22 @@ export interface StageTask {
 }
 
 export interface TaskQueue {
-  /** Queues one stage. A task already queued for this recording, stage and
-   * stage version is no error: its name is derived from them. */
-  enqueue(stage: Stage, task: StageTask): Promise<void>;
+  /** Queues one stage, delivered at `at` (Cloud Tasks' scheduleTime) or at
+   * once. A task already queued, or recently run, for this recording, stage
+   * and stage version is no error: its name is derived from them, and Cloud
+   * Tasks refuses a second task of one name (409). */
+  enqueue(
+    stage: Stage,
+    task: StageTask,
+    options?: { at?: Date },
+  ): Promise<void>;
 }
 
 /** The header Cloud Tasks deliveries carry the worker secret in: Cloud Tasks
  * writes its OIDC token into Authorization itself. */
 export const WORKER_SECRET_HEADER = "x-voice-worker-secret";
 /** Cloud Run's request timeout for the worker; Cloud Tasks waits as long. */
-export const DISPATCH_DEADLINE = "900s";
+export const DISPATCH_DEADLINE = `${WORKER_REQUEST_TIMEOUT_MS / 1000}s`;
 
 /** The Cloud Tasks REST API with the service account's token. */
 export function cloudTasks(options: {
@@ -42,7 +49,7 @@ export function cloudTasks(options: {
     throw new Error("invalid queue name");
   const doFetch = options.fetch ?? fetch;
   return {
-    async enqueue(stage, task) {
+    async enqueue(stage, task, { at } = {}) {
       const name = `${options.queue}/tasks/${task.recording_id}-${stage}-${task.stage_version}`;
       const response = await doFetch(
         `https://cloudtasks.googleapis.com/v2/${options.queue}/tasks`,
@@ -57,6 +64,7 @@ export function cloudTasks(options: {
           body: JSON.stringify({
             task: {
               name,
+              ...(at ? { scheduleTime: at.toISOString() } : {}),
               dispatchDeadline: DISPATCH_DEADLINE,
               httpRequest: {
                 url: `${options.workerUrl}/internal/voice/tasks/${stage}`,

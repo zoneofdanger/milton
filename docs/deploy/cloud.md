@@ -318,6 +318,11 @@ Live since 2026-12-16 ([voice](../voice.md); what serves now is in
   Tasks, Cloud Scheduler and the other services call its `run.app` address; only
   `milton-voice-tasks@` (tasks and the reap job), `milton-app@` and `milton-admit@`
   (deletion's purge) hold `roles/run.invoker`.
+- **The settings the worker relies on** (each service's instances, timeout,
+  concurrency, ingress and invokers, the queue's dispatch cap and retries, the reap
+  job) are recorded in `server/deploy/voice-runtime.json`, which a test holds to the
+  code's constants and `server/scripts/voice-runtime.ts` compares with production
+  ([releases](releases.md#before-a-release)).
 - **Scale to zero (Peter, 2026-12-16):** neither voice service keeps a warm instance, so
   the first request after idle waits for a start.
 - **Bucket `milton-voice-app`** (`us-east4`, uniform access, public access prevention
@@ -328,6 +333,27 @@ Live since 2026-12-16 ([voice](../voice.md); what serves now is in
   `roles/storage.objectAdmin` on it, and the Vertex AI Service Agent
   (`service-419545871671@gcp-sa-aiplatform.iam.gserviceaccount.com`)
   `roles/storage.objectViewer`, so Gemini can read a track sent as its `gs://` object.
+  That grant is bucket-wide today, so the agent could also read `staging/` uploads and
+  the window transcripts kept under `stt-raw/` (JSON). The worker hands Gemini only
+  FLAC: a whole track as `audio/<account>/<recording>/<track>.flac` (`audioObject` in
+  `server/src/voice/gcs.ts`) or a window as
+  `stt-raw/<account>/<recording>/<track>-<n>[.<half>].flac` (`sttRawObject`); every
+  kept transcript under the same `stt-raw/` prefix ends in `.json`
+  (`sttResultObject`). So the binding is due to carry this IAM condition (title
+  `gemini-reads-sent-audio`), applied as a release step
+  ([releases](releases.md#narrowing-what-gemini-can-read)):
+
+  ```text
+  resource.type == "storage.googleapis.com/Object" &&
+  (resource.name.startsWith("projects/_/buckets/milton-voice-app/objects/audio/") ||
+   (resource.name.startsWith("projects/_/buckets/milton-voice-app/objects/stt-raw/") &&
+    resource.name.endsWith(".flac")))
+  ```
+
+  A prefix alone cannot leave the kept transcripts out, as windows and transcripts
+  share `stt-raw/<account>/<recording>/`; the `.flac` suffix does. Until the lead
+  applies it, the bucket-wide grant stands.
+
 - **Queue `milton-voice`** (Cloud Tasks, `us-east4`): at most 2 dispatches at once, 5
   attempts, 30 s to 300 s backoff. Both voice service accounts may enqueue
   (`roles/cloudtasks.enqueuer` on the queue) and act as `milton-voice-tasks@`
@@ -349,8 +375,13 @@ Live since 2026-12-16 ([voice](../voice.md); what serves now is in
   new one; then the API's `VOICE_WORKER_SECRET` and the reap job's
   `X-Voice-Worker-Secret` header; then, once the queue holds no task enqueued before
   (`gcloud tasks list` shows none older than the API's release), remove
-  `VOICE_WORKER_SECRET_PREVIOUS` from the worker. The secret is still sent only in
-  that header.
+  `VOICE_WORKER_SECRET_PREVIOUS` from the worker. The secret is taken only in that
+  header, never as a bearer. The purge secret rotates the same way: the worker gets the
+  new value as `VOICE_PURGE_SECRET` and the old one as `VOICE_PURGE_SECRET_PREVIOUS`
+  (optional; 32 to 512 characters, never a worker secret), so it admits both; then the
+  app, admission and `milton-finish` get the new `VOICE_PURGE_SECRET`; then, once all
+  three serve it, remove `VOICE_PURGE_SECRET_PREVIOUS` from the worker. A deletion
+  whose purge is refused meanwhile stops with a 503 and finishes on a later attempt.
   The voice services use no Cloud KMS key: own-provider keys were removed, and none was
   ever stored.
 - **Edge:** serverless NEG and backend `milton-voice` (with the HSTS header), URL-map

@@ -178,7 +178,7 @@ test("the Cloud Storage adapter reads, pins, copies and refuses as the JSON API 
   expect(refused.retryable).toBe(false);
 });
 
-test("a stage task is named for its recording, stage and version, carries the worker secret and OIDC audience, and an existing one is no error", async () => {
+test("a stage task is named for its recording, stage and version, carries the worker secret and OIDC audience and its due time, and an existing one is no error", async () => {
   let status = 200;
   const { calls, fetch } = recorder(() => new Response("{}", { status }));
   const queue = cloudTasks({
@@ -214,6 +214,14 @@ test("a stage task is named for its recording, stage and version, carries the wo
   expect(
     JSON.parse(Buffer.from(sent.httpRequest.body, "base64").toString()),
   ).toEqual(task);
+  expect(sent.scheduleTime).toBeUndefined();
+  // A later try is delivered at its due time.
+  await queue.enqueue("transcribe", task, {
+    at: new Date("2026-12-16T20:30:00Z"),
+  });
+  expect(JSON.parse(String(calls[1]!.init.body)).task.scheduleTime).toBe(
+    "2026-12-16T20:30:00.000Z",
+  );
   status = 409;
   await queue.enqueue("transcribe", task);
   status = 503;
@@ -369,6 +377,8 @@ test("each voice service refuses to start on a missing or malformed setting", ()
     { VOICE_PURGE_SECRET: "w".repeat(40) },
     { VOICE_WORKER_SECRET_PREVIOUS: "short" },
     { VOICE_WORKER_SECRET_PREVIOUS: "p".repeat(40) },
+    { VOICE_PURGE_SECRET_PREVIOUS: "short" },
+    { VOICE_PURGE_SECRET_PREVIOUS: "w".repeat(40) },
     { VOICE_VERTEX_PROJECT: "Fictional" },
   ])
     expect(refused(() => voiceWorkerConfig({ ...worker, ...bad }))).toBe(

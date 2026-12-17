@@ -3,7 +3,8 @@
 // the role's own statement / 10 s lock timeouts in this database (app and MCP
 // 20 s, migrations/007-role-timeouts.up.sql; voice 30 s, 018-voice-roles.sql;
 // Neon drops the client's connect-time ones). Voice reads only the deletion a
-// purge names (milton_app.lifecycle and voice_purge, column-scoped); the app
+// purge names (milton_app.lifecycle and voice_purge, column-scoped) and no
+// connection key (neither the table nor connection_key_status); the app
 // reads only voice_accounts.user_id, so deletion can fail closed.
 // Only ok/fail is printed; no credentials or database errors reach the log.
 import { sql } from "drizzle-orm";
@@ -57,7 +58,7 @@ export async function checkProductRuntimeRole(
       AND NOT has_table_privilege((SELECT c.oid FROM pg_class c JOIN pg_namespace n ON n.oid=c.relnamespace WHERE n.nspname='milton_auth' AND c.relname='verification'),'SELECT')
       AND NOT has_table_privilege('milton_guard.authorization_binding','SELECT')
       AND has_function_privilege('milton_guard.binding_status(text,text,text,text[],text[])','EXECUTE')
-      AND has_function_privilege('milton_guard.connection_key_status(text,text,text)','EXECUTE')
+      AND has_function_privilege('milton_guard.connection_key_status(text,text,text)','EXECUTE')=${service !== "voice"}
       AND has_table_privilege((SELECT c.oid FROM pg_class c JOIN pg_namespace n ON n.oid=c.relnamespace WHERE n.nspname='milton_app' AND c.relname='session'),'SELECT')=${service === "app"}
       AND has_function_privilege('milton_guard.app_status(text,text,text,text,text,text)','EXECUTE')=${service === "app"}
       AND has_function_privilege('milton_guard.begin_operation(text,text,text,text,text)','EXECUTE')=${service === "app"}
@@ -74,7 +75,9 @@ export async function checkProductRuntimeRole(
         AND NOT has_any_column_privilege('milton_app.voice_purge','INSERT,UPDATE,REFERENCES')
         AND NOT has_table_privilege('milton_app.voice_purge','DELETE')
         AND NOT has_table_privilege('milton_app.lifecycle','DELETE')
-        AND has_column_privilege('public.voice_recordings','enqueued_at','UPDATE')
+        AND NOT has_any_column_privilege('public.connection_keys','SELECT,INSERT,UPDATE,REFERENCES')
+        AND NOT has_table_privilege('public.connection_keys','DELETE')
+        AND has_column_privilege('public.voice_recordings','next_attempt_at','UPDATE')
         AND has_column_privilege('public.voice_usage_reservations','period_key','UPDATE')
         AND has_column_privilege('public.voice_reaper','orphan_cursor','UPDATE')
         AND NOT has_table_privilege('public.voice_reaper','INSERT,DELETE')))

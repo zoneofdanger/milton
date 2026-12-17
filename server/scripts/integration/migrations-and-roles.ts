@@ -900,8 +900,9 @@ export const migrationsAndRolesStages: readonly IntegrationStage<ServerIntegrati
                 has_function_privilege('milton_voice_runtime','milton_guard.begin_operation(text,text,text,text,text)','EXECUTE') voice_lifecycle,
                 has_table_privilege('milton_voice_runtime','public.identities','SELECT') voice_identities,
                 has_table_privilege('milton_voice_runtime','public.store_config','SELECT') voice_store_config,
-                has_table_privilege('milton_voice_runtime','public.connection_keys','SELECT') voice_keys_read,
+                has_any_column_privilege('milton_voice_runtime','public.connection_keys','SELECT') voice_keys_read,
                 has_column_privilege('milton_voice_runtime','public.connection_keys','last_used_at','UPDATE') voice_keys_used,
+                has_function_privilege('milton_voice_runtime','milton_guard.connection_key_status(text,text,text)','EXECUTE') voice_key_status,
                 has_column_privilege('milton_voice_runtime','public.connection_keys','revoked_at','UPDATE') voice_keys_revoke,
                 has_table_privilege('milton_voice_runtime','public.identities','INSERT') voice_identities_insert,
                 (SELECT c.relowner::regrole::text FROM pg_class c WHERE c.oid='milton_app.voice_purge'::regclass) purge_owner`,
@@ -929,8 +930,9 @@ export const migrationsAndRolesStages: readonly IntegrationStage<ServerIntegrati
             voice_lifecycle: false,
             voice_identities: true,
             voice_store_config: true,
-            voice_keys_read: true,
-            voice_keys_used: true,
+            voice_keys_read: false,
+            voice_keys_used: false,
+            voice_key_status: false,
             voice_keys_revoke: false,
             voice_identities_insert: false,
             purge_owner: "milton_app_owner",
@@ -1212,11 +1214,12 @@ export const migrationsAndRolesStages: readonly IntegrationStage<ServerIntegrati
             }),
             (e) => e instanceof StoreError,
           );
-          // Restoring 007 drops the voice login's grant until 012 runs after
-          // it, as scripts/migrate.ts would.
+          // Restoring 007 drops the grants 012 makes and 013 narrows; they run
+          // after it, as scripts/migrate.ts would.
           for (const file of [
             "007-connection-key-status",
             "012-voice-auth-grants",
+            "013-voice-drop-key-status",
           ])
             await authOwner.query(
               readFileSync(
@@ -1491,13 +1494,16 @@ export const migrationsAndRolesStages: readonly IntegrationStage<ServerIntegrati
           `import assert from 'node:assert/strict'; import { createProvider } from ${JSON.stringify(new URL("../apps/auth/src/provider.ts", sourceRoot).href)}; import { readConfig } from ${JSON.stringify(new URL("../apps/auth/src/config.ts", sourceRoot).href)}; const service=createProvider(readConfig(process.env)); try { const r=await service.pool.query('select ssl from pg_stat_ssl where pid=pg_backend_pid()'); assert.equal(r.rows[0].ssl,true); } finally { await service.pool.end(); }`,
         ]);
         // A ledger from before native 007: the owner CLI applies only 007, and
-        // 012, which grants the voice login on the restored function.
+        // 012 and 013, which grant the voice login on the restored function
+        // and take the key check back.
         await authOwner.query(
           `DROP FUNCTION ${keyStatus}; create table milton_credential.migration_ledger(name text primary key)`,
         );
         for (const name of AUTH_MIGRATIONS.filter(
           (n) =>
-            n !== "007-connection-key-status" && n !== "012-voice-auth-grants",
+            n !== "007-connection-key-status" &&
+            n !== "012-voice-auth-grants" &&
+            n !== "013-voice-drop-key-status",
         ))
           await authOwner.query(
             "insert into milton_credential.migration_ledger values($1)",

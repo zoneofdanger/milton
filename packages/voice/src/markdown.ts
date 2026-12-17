@@ -19,25 +19,46 @@ export function yamlString(value: string): string {
     .replaceAll("\u0085", "\\u0085");
 }
 
-/** Inline Markdown with no markup of its own: one line, with the characters
- * that start emphasis, code, links or HTML escaped. */
-export function escapeInline(value: string): string {
+/** U+2060 WORD JOINER: invisible, and accepted by no GFM autolink rule. */
+const JOINER = "\u2060";
+
+/** Text in which no GitHub-flavored renderer finds a bare link: a word
+ * joiner goes inside each `://` (so `https://…`, `ftp://…`), between a
+ * `www` that starts a word and its `.`, and before each `@` (an email, and
+ * `mailto:` or `xmpp:` addresses). A backslash escape is not enough: renderers
+ * that look for these after parsing (remark-gfm and its kin) see the escaped
+ * character again and link it. A joiner already there stops another, so a
+ * second pass changes nothing. The text reads the same; a search for the
+ * exact address in the rendered file no longer matches. */
+export function unlinkable(value: string): string {
   return value
-    .replace(/[\p{Cc}\u2028\u2029]+/gu, " ")
-    .replace(/\s+/g, " ")
-    .trim()
-    .replace(/[\\`*_[\]<>#|]/g, (c) => `\\${c}`);
+    .replace(/:(?=\\?\/\\?\/)/g, `:${JOINER}`)
+    .replace(/(?<![\p{L}\p{N}_])(www)(?=\\?\.)/giu, `$1${JOINER}`)
+    .replace(/(?<![\u2060\\])(\\?)@/g, `${JOINER}$1@`);
+}
+
+/** Inline Markdown with no markup of its own: one line, with the characters
+ * that start emphasis, code, links or HTML escaped, and no bare link
+ * (unlinkable). */
+export function escapeInline(value: string): string {
+  return unlinkable(
+    value
+      .replace(/[\p{Cc}\u2028\u2029]+/gu, " ")
+      .replace(/\s+/g, " ")
+      .trim()
+      .replace(/[\\`*_[\]<>#|]/g, (c) => `\\${c}`),
+  );
 }
 
 /** An AI-written summary made inert: its headings, lists, emphasis, quotes
  * and code stay, but nothing in it can link, load or run once the file is
  * opened in another app (speech can put `![](https://…)` in a summary). Each
- * character that starts a link, image or reference definition (`[`, `]`),
- * raw HTML or an `<autolink>` (`<`), an email autolink (`@`), or a bare-URL
- * autolink (the `:` of `://`, the `.` of `www.`) is escaped with a
- * backslash, which renders as that character. A backslash pair already there
- * is kept as it is, so a second pass changes nothing: a summary stored inert
- * renders the same. Inside code a backslash shows, which costs only looks. */
+ * character that starts a link, image or reference definition (`[`, `]`) or
+ * raw HTML or an `<autolink>` (`<`) is escaped with a backslash, which
+ * renders as that character; bare URLs, `www.` hosts and emails get a word
+ * joiner (unlinkable). A backslash pair already there is kept as it is, so a
+ * second pass changes nothing: a summary stored inert renders the same.
+ * Inside code a backslash shows, which costs only looks. */
 export function inertMarkdown(value: string): string {
   let out = "";
   for (let i = 0; i < value.length; i++) {
@@ -47,16 +68,9 @@ export function inertMarkdown(value: string): string {
       i++;
       continue;
     }
-    const opens =
-      c === "[" ||
-      c === "]" ||
-      c === "<" ||
-      c === "@" ||
-      (c === ":" && value.startsWith("//", i + 1)) ||
-      (c === "." && /www$/i.test(value.slice(Math.max(0, i - 3), i)));
-    out += opens ? `\\${c}` : c;
+    out += c === "[" || c === "]" || c === "<" ? `\\${c}` : c;
   }
-  return out;
+  return unlinkable(out);
 }
 
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;

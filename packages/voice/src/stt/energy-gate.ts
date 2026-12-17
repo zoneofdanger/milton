@@ -36,18 +36,20 @@ export const BLEED_MIN_SHARE = 0.5;
 export const WINDOW_OVERLAP_MS = 30_000;
 
 /** Frame energies in dBFS: 10 log10 of the mean square of samples scaled to
- * [-1, 1), floored at -120 for digital silence. */
+ * [-1, 1), floored at -120 for digital silence. A typed array: a 4-hour
+ * track has 720,000 frames of 20 ms. */
 export function frameDbfs(
   pcm: Int16Array,
   frameMs: number,
   sampleRate = SAMPLE_RATE_HZ,
-): number[] {
+): Float64Array {
   const size = Math.round((frameMs / 1000) * sampleRate);
-  const out: number[] = [];
-  for (let i = 0; i + size <= pcm.length; i += size) {
+  const out = new Float64Array(Math.floor(pcm.length / size));
+  for (let f = 0; f < out.length; f++) {
     let sum = 0;
-    for (let k = 0; k < size; k++) sum += (pcm[i + k]! / 32768) ** 2;
-    out.push(10 * Math.log10(sum / size + 1e-12));
+    for (let k = f * size, end = k + size; k < end; k++)
+      sum += (pcm[k]! / 32768) ** 2;
+    out[f] = 10 * Math.log10(sum / size + 1e-12);
   }
   return out;
 }
@@ -102,14 +104,31 @@ export function overlapsSpeech(
   );
 }
 
-/** One request's audio: [startMs, endMs). It owns the utterances that start in
- * [ownedStartMs, ownedEndMs); the audio before ownedStartMs is shared with the
- * previous window, for stitching. */
+/** One request's audio: [startMs, endMs), less `skip` when it has one. It
+ * owns the utterances that start in [ownedStartMs, ownedEndMs); the audio
+ * before ownedStartMs is shared with the previous window, for stitching. */
 export interface TranscribeWindow extends TimeRange {
   ownedStartMs: number;
   ownedEndMs: number;
   hasSpeech: boolean;
+  /** A long pause right after the window's shared audio, not sent: the
+   * shared audio (the 30 s before the cut, which end in speech) is spliced
+   * to the speech after the pause. */
+  skip?: TimeRange;
 }
+
+/** The track-time ranges a window sends, in order. */
+export const windowPieces = (w: TranscribeWindow): TimeRange[] =>
+  w.skip
+    ? [
+        { startMs: w.startMs, endMs: w.skip.startMs },
+        { startMs: w.skip.endMs, endMs: w.endMs },
+      ]
+    : [{ startMs: w.startMs, endMs: w.endMs }];
+
+/** How much audio a window sends. */
+export const sentMs = (w: TranscribeWindow) =>
+  windowPieces(w).reduce((sum, p) => sum + p.endMs - p.startMs, 0);
 
 /** How far into a pause a cut falls after the speech before it (or the
  * pause's middle, when that is sooner). The next window's shared audio is the
@@ -120,15 +139,29 @@ export interface TranscribeWindow extends TimeRange {
  * keeps a word whose quiet end falls under the gate's threshold, or whose
  * timestamp runs late (the stitcher allows 250 ms), before the cut; a word
  * across the cut is split there by word start, so nothing is lost either
- * way. */
+ * way. The same second is kept before speech where a window's audio starts
+ * after a pause, for a quiet first word. */
 export const CUT_AFTER_SPEECH_MS = 1_000;
 
-/** Cuts a track into windows of at most maxWindowMs (overlap included), each
- * cut just after the speech before the latest pause that keeps the window
- * within bounds (CUT_AFTER_SPEECH_MS), or at the bound when speech never
- * pauses. A window with no speech region in the time it owns is marked, so
- * it is never sent: speech in its shared audio belongs to the window
- * before. */
+/** A pause at least this long is not sent where a window's audio would
+ * start or end in it: before the track's first speech, after its last, and
+ * after a cut, where the next window splices its shared audio to the speech
+ * after the pause. A shorter one is sent: skipping it saves less audio than
+ * the 30 s of shared audio the next window sends again anyway. A pause
+ * inside a window that is not cut there is still sent. */
+export const SKIP_PAUSE_MS = WINDOW_OVERLAP_MS;
+
+/** Cuts a track into windows that send at most maxWindowMs (shared audio
+ * included). Each cut falls just after the speech before a pause
+ * (CUT_AFTER_SPEECH_MS): at the last pause before the bound when no speech
+ * follows it before the bound, else at the latest pause in the window's
+ * second half, else at the bound when speech never pauses. A long pause
+ * (SKIP_PAUSE_MS) is never sent at a window's edge: the first window starts
+ * at the first speech, the last ends after the last, and a window after a
+ * cut at a pause starts its own audio at the next speech, its shared audio
+ * the 30 s before the cut spliced in front (skip). A window with no speech
+ * region in the time it owns is marked, so it is never sent: speech in its
+ * shared audio belongs to the window before. */
 export function planWindows(
   durationMs: number,
   regions: readonly TimeRange[],
@@ -137,6 +170,8 @@ export function planWindows(
   if (overlapMs * 2 >= maxWindowMs)
     throw new Error("overlap must be under half the window");
   const sorted = [...regions].sort((a, b) => a.startMs - b.startMs);
+  if (!sorted.length)
+    return [window(0, durationMs, 0, durationMs, undefined, sorted)];
   const gaps: number[] = [];
   const cutIn = (from: number, to: number) =>
     Math.min(Math.floor((from + to) / 2), from + CUT_AFTER_SPEECH_MS);
@@ -146,20 +181,47 @@ export function planWindows(
     speechEnd = Math.max(speechEnd, r.endMs);
   }
   if (durationMs > speechEnd) gaps.push(cutIn(speechEnd, durationMs));
+  /** Where audio worth sending resumes at or after t: a second before the
+   * next speech, or t itself when speech runs through it. */
+  const resumeAt = (t: number) => {
+    const next = sorted.find((r) => r.endMs > t);
+    return next ? Math.max(t, next.startMs - CUT_AFTER_SPEECH_MS) : durationMs;
+  };
+  // A long silence before the first speech or after the last is not sent.
+  const first = resumeAt(0);
+  const tail = Math.min(durationMs, speechEnd + CUT_AFTER_SPEECH_MS);
+  const end = durationMs - tail >= SKIP_PAUSE_MS ? tail : durationMs;
+  let start = first >= SKIP_PAUSE_MS ? first : 0;
+  let skip: TimeRange | undefined;
   const windows: TranscribeWindow[] = [];
   let owned = 0;
   while (true) {
-    const start = owned === 0 ? 0 : owned - overlapMs;
-    if (durationMs - start <= maxWindowMs) {
-      windows.push(window(start, durationMs, owned, durationMs, sorted));
+    // The window's own audio starts at `from`, after any shared audio
+    // spliced in front of it, which counts against the bound.
+    const lead = skip ? skip.startMs - start : 0;
+    const from = skip ? skip.endMs : start;
+    const limit = from + maxWindowMs - lead;
+    if (end <= limit) {
+      windows.push(window(start, end, owned, durationMs, skip, sorted));
       return windows;
     }
-    const limit = start + maxWindowMs;
-    const cut =
-      gaps.filter((g) => g > owned + maxWindowMs / 2 && g <= limit).at(-1) ??
-      limit;
-    windows.push(window(start, cut, owned, cut, sorted));
+    const before = gaps.filter((g) => g > owned && g <= limit);
+    const last = before.at(-1);
+    // Silence from the last pause to the bound: cut there, wherever it falls.
+    const quiet =
+      last !== undefined &&
+      !sorted.some((r) => r.startMs > last && r.startMs < limit);
+    const half =
+      from > owned ? from + (limit - from) / 2 : owned + maxWindowMs / 2;
+    const cut = quiet ? last : (before.filter((g) => g > half).at(-1) ?? limit);
+    windows.push(window(start, cut, owned, cut, skip, sorted));
     owned = cut;
+    const resume = resumeAt(cut);
+    skip =
+      resume - cut >= SKIP_PAUSE_MS
+        ? { startMs: cut, endMs: resume }
+        : undefined;
+    start = Math.max(0, cut - overlapMs);
   }
 }
 
@@ -168,6 +230,7 @@ function window(
   endMs: number,
   ownedStartMs: number,
   ownedEndMs: number,
+  skip: TimeRange | undefined,
   regions: readonly TimeRange[],
 ): TranscribeWindow {
   return {
@@ -180,6 +243,7 @@ function window(
       regions,
       0,
     ),
+    ...(skip ? { skip } : {}),
   };
 }
 
@@ -377,9 +441,10 @@ export function splitTurns(
   });
 }
 
-/** Per 20 ms frame of the system track, whether mic audio in that frame may
+/** Per 20 ms frame of the system track, 1 where mic audio in that frame may
  * be the call's own sound: system audio above the threshold in that frame or
- * in the lookback before it. */
+ * in the lookback before it; else 0. One byte a frame, held for the whole
+ * stage. */
 export function overlapTags(
   systemPcm: Int16Array,
   {
@@ -387,21 +452,23 @@ export function overlapTags(
     thresholdDbfs = BLEED_THRESHOLD_DBFS,
     lookbackMs = BLEED_LOOKBACK_MS,
   } = {},
-): boolean[] {
+): Uint8Array {
   const db = frameDbfs(systemPcm, BLEED_FRAME_MS, sampleRate);
   const lookback = Math.floor(lookbackMs / BLEED_FRAME_MS);
+  const tags = new Uint8Array(db.length);
   let lastActive = -Infinity;
-  return db.map((d, k) => {
-    if (d > thresholdDbfs) lastActive = k;
-    return k - lastActive <= lookback;
-  });
+  for (let k = 0; k < db.length; k++) {
+    if (db[k]! > thresholdDbfs) lastActive = k;
+    tags[k] = k - lastActive <= lookback ? 1 : 0;
+  }
+  return tags;
 }
 
 /** For each mic segment, whether it is bleed: at least minShare of its 20 ms
  * frames are tagged. Frames past the system track's end are untagged. */
 export function tagBleed(
   segments: readonly TimeRange[],
-  tags: readonly boolean[],
+  tags: Uint8Array,
   { minShare = BLEED_MIN_SHARE } = {},
 ): boolean[] {
   return segments.map(({ startMs, endMs }) => {

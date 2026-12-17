@@ -45,7 +45,16 @@ async function voiceDeletion() {
     secret: PURGE_SECRET,
     async fetch(input, init) {
       if (state.down) throw new TypeError("fictional network failure");
-      const { phase } = JSON.parse(String(init.body)) as { phase: string };
+      const { phase, operation_id } = JSON.parse(String(init.body)) as {
+        phase: string;
+        operation_id: string;
+      };
+      // The settle wait (ACCOUNT_SETTLE_SECONDS) taken as already passed;
+      // voice-api.test.ts checks the wait itself.
+      if (phase === "post-erase")
+        await local.db.query(
+          sql`UPDATE milton_app.voice_purge SET pre_erased_at=pre_erased_at-interval '1 minute' WHERE operation_id=${operation_id}::uuid`,
+        );
       calls.push({
         phase,
         account: (

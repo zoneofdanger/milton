@@ -9,22 +9,33 @@ import {
   lookupIdentityAccount,
   resolveIdentityAccount,
 } from "../src/store";
-import { createVoiceApi, type VoiceApiDeps } from "../src/voice/api";
+import {
+  createVoiceApi,
+  createVoiceApp,
+  type VoiceApiDeps,
+} from "../src/voice/api";
 import {
   createVoiceWorker,
   invalidTaskLine,
   ORPHAN_DELETE_CAP,
+  ORPHAN_MAX_PAGES,
+  PURGE_ROW_BATCH,
+  STAGE_TIMEOUT_MS,
   stageFailedLine,
+  stageOverdueLine,
   stageWaitingLine,
+  WAITING_LINE_SECONDS,
 } from "../src/voice/worker";
 import {
-  MAX_TRANSCRIBE_ATTEMPTS,
-  SLOW_RETRY_SECONDS,
+  voiceWorkerStore,
+  ACCOUNT_SETTLE_SECONDS,
+  RECORDING_SETTLE_SECONDS,
+  REAP_MARGIN_SECONDS,
+  RETRY_SECONDS,
   SYNC_CONTENT_BATCH,
 } from "../src/voice/store";
 import { transcribeRecording } from "../src/voice/transcribe";
 import { SummarizeError } from "@milton/voice/summarize/gemini-summarize";
-import { MAX_SUMMARIZE_ATTEMPTS } from "@milton/voice/types";
 import { WORKER_SECRET_HEADER } from "../src/voice/tasks";
 import type { VoiceApiConfig } from "../src/voice/config";
 import { localStore } from "./local-store";
@@ -59,7 +70,8 @@ const words = {
 
 async function voiceFixture({
   windowConcurrency,
-}: { windowConcurrency?: number } = {}) {
+  now,
+}: { windowConcurrency?: number; now?: () => number } = {}) {
   const local = await localStore();
   await appSchema(local.pg);
   // The voice API's own resource; its tokens carry only the voice scopes.
@@ -110,6 +122,7 @@ async function voiceFixture({
       provider: provider.provider,
       summarizer: summarizer.summarizer,
       ...(windowConcurrency ? { windowConcurrency } : {}),
+      ...(now ? { now } : {}),
     },
   );
   const account = async (subject: string) => {
@@ -332,10 +345,9 @@ test("a recording goes from upload to a summarized transcript, syncs, renames, a
     const detail = await f.call(token, "GET", `/v1/recordings/${id}`);
     expect(detail.body.segments.length).toBeGreaterThan(0);
     expect(
-      detail.body.segments.filter(
-        (s: any) => s.bleed_suppressed || s.text === "Fictional echo",
-      ),
+      detail.body.segments.filter((s: any) => s.text === "Fictional echo"),
     ).toEqual([]);
+    expect(detail.body.segments[0]).not.toHaveProperty("bleed_suppressed");
     const remote = detail.body.speakers.find((s: any) => s.role === "remote");
     expect(remote).toMatchObject({
       suggested_name: "Dana Ortiz",
@@ -360,6 +372,19 @@ test("a recording goes from upload to a summarized transcript, syncs, renames, a
     );
     expect(resynced.body.items).toHaveLength(1);
     expect(resynced.body.items[0].markdown).toContain("Dana Ortiz");
+
+    // A re-summary replaces the summary: the older version is deleted.
+    expect(
+      (await f.call(token, "POST", `/v1/recordings/${id}/resummarize`)).status,
+    ).toBe(202);
+    expect((await f.runTask(f.tasks.queued.length - 1)).body.status).toBe(
+      "ready",
+    );
+    expect(
+      await f.local.db.query(
+        sql`SELECT version FROM voice_summaries WHERE user_id=${userId} AND recording_id=${id}`,
+      ),
+    ).toEqual([{ version: 2 }]);
 
     const removed = await f.call(token, "DELETE", `/v1/recordings/${id}`);
     expect(removed).toEqual({
@@ -491,6 +516,21 @@ test("the fair-use cap allows twice the allowance with headroom, and stops any t
     await spent(0);
     expect((await retry()).body).toEqual({ status: "transcribing" });
     expect((await f.runTask(1)).body).toEqual({ status: "transcript_ready" });
+    // A try is checked against the period its seconds are charged to: one
+    // reserved in an earlier period at the cap starts nothing, though the
+    // current period has room.
+    const earlier = await f.upload(token, { mic });
+    await f.call(token, "POST", `/v1/recordings/${earlier.id}/finalize`);
+    await f.local.db.query(
+      sql`UPDATE voice_usage_reservations SET period_key='fixture-earlier' WHERE recording_id=${earlier.id}`,
+    );
+    await f.local.db.query(
+      sql`INSERT INTO voice_usage_periods(user_id,period_key,gemini_seconds) VALUES(${userId},'fixture-earlier',${3 * 18_000})`,
+    );
+    expect((await f.runTask(f.tasks.queued.length - 1)).body).toEqual({
+      status: "quota_paused",
+    });
+    expect(f.provider.calls).toHaveLength(1);
   } finally {
     await f.local.dispose();
   }
@@ -575,12 +615,12 @@ test("the person's Retry starts a failed recording again or rechecks a paused on
     // An outage that used the summary's automatic tries leaves the person's
     // re-summaries; those are limited on their own.
     await f.local.db.query(
-      sql`UPDATE voice_recordings SET status='summary_failed',summarize_attempts=${MAX_SUMMARIZE_ATTEMPTS} WHERE id=${id}`,
+      sql`UPDATE voice_recordings SET status='summary_failed',attempts=${RETRY_SECONDS.length} WHERE id=${id}`,
     );
     const resummarize = () =>
       f.call(token, "POST", `/v1/recordings/${id}/resummarize`);
     expect((await resummarize()).status).toBe(202);
-    expect(await column(id, "summarize_attempts")).toBe(0);
+    expect(await column(id, "attempts")).toBe(0);
     await f.local.db.query(
       sql`UPDATE voice_recordings SET status='ready',resummarize_requests=3 WHERE id=${id}`,
     );
@@ -588,6 +628,18 @@ test("the person's Retry starts a failed recording again or rechecks a paused on
       status: 429,
       body: { error: "summarize_limit" },
     });
+    // A summary is a paid call: an account whose plan ended gets none.
+    await f.local.db.query(
+      sql`UPDATE voice_recordings SET resummarize_requests=0 WHERE id=${id}`,
+    );
+    await f.local.db.query(
+      sql`UPDATE trial_accounts SET subscription_status='canceled' WHERE user_id=${userId}`,
+    );
+    expect(await resummarize()).toMatchObject({
+      status: 402,
+      body: { error: "subscription_required" },
+    });
+    expect(await column(id, "resummarize_requests")).toBe(0);
   } finally {
     await f.local.dispose();
   }
@@ -705,6 +757,55 @@ test("only a Milton Voice token gets in: no connection key, no AI's token, and t
     expect((await f.call(a.token, "GET", `/v1/recordings/${id}`)).status).toBe(
       200,
     );
+
+    // Each other write B might aim at A's recording answers exactly as for
+    // an id that does not exist, and changes nothing of A's.
+    await f.runTask(0);
+    await f.runTask(1);
+    const before = await f.call(a.token, "GET", `/v1/recordings/${id}`);
+    expect(before.body.status).toBe("ready");
+    const speaker = before.body.speakers[0].id;
+    const writes: [string, (target: string) => string, unknown?][] = [
+      ["POST", (r) => `/v1/recordings/${r}/finalize`],
+      ["POST", (r) => `/v1/recordings/${r}/cancel`],
+      ["POST", (r) => `/v1/recordings/${r}/retry`],
+      ["POST", (r) => `/v1/recordings/${r}/resummarize`],
+      [
+        "PATCH",
+        (r) => `/v1/recordings/${r}/speakers/${speaker}`,
+        { display_name: "Fictional Intruder" },
+      ],
+    ];
+    const queued = f.tasks.queued.length;
+    for (const [method, path, body] of writes) {
+      const absent = await f.call(
+        b.token,
+        method,
+        path(crypto.randomUUID()),
+        body,
+      );
+      expect(absent.status).toBe(404);
+      expect(await f.call(b.token, method, path(id), body)).toEqual(absent);
+    }
+    expect(f.tasks.queued).toHaveLength(queued);
+    expect(await f.call(a.token, "GET", `/v1/recordings/${id}`)).toEqual(
+      before,
+    );
+
+    // The service itself answers only for the voice host.
+    const app = createVoiceApp(f.config, {
+      gcs: f.gcs.client,
+      tasks: f.tasks.queue,
+      verify: f.fixture.verify,
+    });
+    const at = (host: string) =>
+      app(
+        new Request("https://voice.example/v1/sync", {
+          headers: { Host: host, Authorization: `Bearer ${a.token}` },
+        }),
+      );
+    expect((await at("voice.example")).status).toBe(200);
+    expect((await at("mcp.example")).status).toBe(403);
   } finally {
     await f.local.dispose();
   }
@@ -726,9 +827,10 @@ test("the worker admits only its secret and ends malformed tasks", async () => {
     expect(
       (await post({ [WORKER_SECRET_HEADER]: "x".repeat(40) })).status,
     ).toBe(401);
+    // The worker secret is taken only in its header, never as a bearer.
     expect(
       (await post({ Authorization: `Bearer ${WORKER_SECRET}` })).status,
-    ).toBe(200);
+    ).toBe(401);
     // The purge's secret opens no stage.
     expect((await post({ [WORKER_SECRET_HEADER]: PURGE_SECRET })).status).toBe(
       401,
@@ -744,20 +846,20 @@ test("the worker admits only its secret and ends malformed tasks", async () => {
     // Each malformed task prints one fixed line, never its payload.
     expect(printed.mock.calls.map(([line]) => String(line))).toEqual([
       invalidTaskLine("transcribe"),
-      invalidTaskLine("transcribe"),
     ]);
     const get = await f.worker(
       new Request("http://worker.example/internal/voice/reap"),
     );
     expect(get.status).toBe(405);
-    // Mid-rotation the worker admits the new secret and the one before it,
-    // and the purge secret still opens no stage.
+    // Mid-rotation a stage admits the new secret and the one before it; a
+    // wrong one and the purge secret still open nothing.
     const rotated = createVoiceWorker(
       {
         storeDatabase: f.local.db,
         workerSecret: "fictional-rotated-worker-secret-abcdefghij",
         previousWorkerSecret: WORKER_SECRET,
-        purgeSecret: PURGE_SECRET,
+        purgeSecret: "fictional-rotated-purge-secret-abcdefghijk",
+        previousPurgeSecret: PURGE_SECRET,
       },
       {
         gcs: f.gcs.client,
@@ -766,12 +868,13 @@ test("the worker admits only its secret and ends malformed tasks", async () => {
         summarizer: f.summarizer.summarizer,
       },
     );
-    const reap = async (secret: string) =>
+    const stage = async (secret: string) =>
       (
         await rotated(
-          new Request("http://worker.example/internal/voice/reap", {
+          new Request("http://worker.example/internal/voice/tasks/summarize", {
             method: "POST",
             headers: { [WORKER_SECRET_HEADER]: secret },
+            body: "{}",
           }),
         )
       ).status;
@@ -780,10 +883,32 @@ test("the worker admits only its secret and ends malformed tasks", async () => {
         [
           "fictional-rotated-worker-secret-abcdefghij",
           WORKER_SECRET,
+          "fictional-wrong-worker-secret-abcdefghijk",
           PURGE_SECRET,
-        ].map(reap),
+        ].map(stage),
       ),
-    ).toEqual([200, 200, 401]);
+    ).toEqual([200, 200, 401, 401]);
+    // So does a purge, with its own two (400: admitted, then refused for
+    // its empty body); a worker secret opens no purge.
+    const purgeStatus = async (secret: string) =>
+      (
+        await rotated(
+          new Request("http://worker.example/internal/voice/purge-user", {
+            method: "POST",
+            headers: { Authorization: `Bearer ${secret}` },
+            body: "{}",
+          }),
+        )
+      ).status;
+    expect(
+      await Promise.all(
+        [
+          "fictional-rotated-purge-secret-abcdefghijk",
+          PURGE_SECRET,
+          WORKER_SECRET,
+        ].map(purgeStatus),
+      ),
+    ).toEqual([400, 400, 401]);
   } finally {
     printed.mockRestore();
     await f.local.dispose();
@@ -822,15 +947,39 @@ test("pre-erase stops publishing, ends uploads and empties storage; post-erase c
           }),
         )
       ).json()) as { remaining?: number; error?: string };
+    // A large account: more recordings than one batch deletes, each with
+    // a speaker and a transcript.
+    await f.local.db.query(
+      sql`INSERT INTO voice_recordings(id,user_id,sync_seq,capture_mode,audio_retention,status,recorded_at)
+        SELECT gen_random_uuid(),${userId},1000+g,'mic_only','keep','ready',now() FROM generate_series(1,${2 * PURGE_ROW_BATCH + 5}) g`,
+    );
+    await f.local.db.query(
+      sql`INSERT INTO voice_speakers(id,user_id,recording_id,raw_label,role)
+        SELECT gen_random_uuid(),user_id,id,'A','remote' FROM voice_recordings WHERE user_id=${userId} AND sync_seq>1000`,
+    );
+    await f.local.db.query(
+      sql`INSERT INTO voice_segments(user_id,recording_id,speaker_id,seq,start_ms,end_ms,text)
+        SELECT user_id,recording_id,id,0,0,1000,'Fictional words.' FROM voice_speakers WHERE user_id=${userId}`,
+    );
+    const rows = async () =>
+      (
+        await f.local.db.query<{ n: number }>(
+          sql`SELECT (SELECT count(*) FROM voice_recordings WHERE user_id=${userId})+(SELECT count(*) FROM voice_segments WHERE user_id=${userId}) AS n`,
+        )
+      )[0]!.n;
+    expect(Number(await rows())).toBeGreaterThan(2 * PURGE_ROW_BATCH);
     // Not yet at its step: nothing is touched.
     expect(await purge("post-erase")).toEqual({ error: "forbidden" });
     expect(await purge("pre-erase")).toEqual({ remaining: 0 });
+    // Its voice rows go in batches, so the erase's cascade has nothing left.
+    expect(Number(await rows())).toBe(0);
     // The upload not yet finalized is ended; finished ones have no session.
     expect(open.map((uri) => f.gcs.sessions.get(uri)!.aborted)).toEqual([true]);
     expect(f.gcs.objects.size).toBe(0);
     // A stage leased before the purge cannot publish after it.
     expect((await f.runTask(0)).body.status).not.toBe("transcript_ready");
-    // And the account takes no new writes.
+    // And the account takes no new writes, and answers no reads.
+    expect((await f.call(token, "GET", "/v1/settings")).status).toBe(403);
     expect(
       await f.call(token, "POST", "/v1/recordings", {
         recording_id: crypto.randomUUID(),
@@ -845,7 +994,26 @@ test("pre-erase stops publishing, ends uploads and empties storage; post-erase c
     await f.local.db.query(
       sql`UPDATE milton_app.lifecycle SET progress='writing-erased' WHERE operation_id=${operationId}::uuid`,
     );
+    // The sweep waits until no stage write that passed its lease check
+    // before the pre-erase can land: half a second is left here.
+    await f.local.db.query(
+      sql`INSERT INTO milton_app.voice_purge(operation_id,user_id,pre_erased_at)
+        VALUES(${operationId}::uuid,${userId},now()-make_interval(secs=>${ACCOUNT_SETTLE_SECONDS - 0.5}))`,
+    );
+    const started = performance.now();
     expect(await purge("post-erase")).toEqual({ remaining: 0 });
+    expect(performance.now() - started).toBeGreaterThanOrEqual(400);
+    // Objects that will not go: it gives up after its sweeps and says what
+    // is left, so the deletion is not finished (auth-lifecycle.ts).
+    const stuck = spyOn(f.gcs.client, "deletePrefix").mockResolvedValue({
+      deleted: 0,
+      remaining: 1,
+    });
+    try {
+      expect((await purge("post-erase")).remaining).toBeGreaterThan(0);
+    } finally {
+      stuck.mockRestore();
+    }
   } finally {
     await f.local.dispose();
   }
@@ -886,9 +1054,34 @@ test("bodies are bounded before sign-in; create refuses no allowance, too many w
       status: 429,
       body: { error: "too_many_pending" },
     });
+    // A trial holds at most 2 paused: a third is refused at create, and a
+    // finalize that would pause past them changes nothing.
     await f.local.db.query(sql`UPDATE store_config SET trials_enabled=true`);
     await f.local.db.query(
-      sql`INSERT INTO trial_accounts(user_id,started_at,subscription_status) VALUES(${userId},now(),'canceled') ON CONFLICT (user_id) DO UPDATE SET subscription_status='canceled'`,
+      sql`INSERT INTO trial_accounts(user_id,started_at,subscription_status) VALUES(${userId},now(),'trialing')`,
+    );
+    await f.local.db.query(
+      sql`INSERT INTO voice_usage_periods(user_id,period_key,billed_seconds) VALUES(${userId},'trial',3600)`,
+    );
+    await f.local.db.query(
+      sql`DELETE FROM voice_recordings WHERE user_id=${userId} AND id<>${id} AND sync_seq>1002`,
+    );
+    await f.local.db.query(
+      sql`UPDATE voice_recordings SET status='quota_paused' WHERE user_id=${userId} AND id<>${id}`,
+    );
+    expect(await create(crypto.randomUUID())).toMatchObject({
+      status: 429,
+      body: { error: "too_many_pending" },
+    });
+    f.gcs.upload(made.body.upload_sessions[0].upload_url, mic);
+    expect(
+      await f.call(token, "POST", `/v1/recordings/${id}/finalize`),
+    ).toMatchObject({ status: 429, body: { error: "too_many_pending" } });
+    expect(
+      (await f.call(token, "GET", `/v1/recordings/${id}`)).body.status,
+    ).toBe("uploading");
+    await f.local.db.query(
+      sql`UPDATE trial_accounts SET subscription_status='canceled' WHERE user_id=${userId}`,
     );
     expect(await create(crypto.randomUUID())).toMatchObject({
       status: 402,
@@ -995,7 +1188,7 @@ test("a window transcribed once is kept until published: a retry re-uses it with
     expect(await gemini()).toBe(2);
     // The retry pays for the mic only, and counts only it.
     f.provider.provider.transcribeTrack = transcribe;
-    expect((await f.runTask(0)).body).toEqual({ status: "transcript_ready" });
+    expect((await f.runTask(1)).body).toEqual({ status: "transcript_ready" });
     expect(f.provider.calls.map((c) => c.trackRole)).toEqual(["system", "mic"]);
     expect(await gemini()).toBe(4);
     const [segments] = await f.local.db.query<{ n: number }>(
@@ -1012,11 +1205,221 @@ test("a window transcribed once is kept until published: a retry re-uses it with
     };
     const removed = await f.upload(token, { mic, system });
     await f.call(token, "POST", `/v1/recordings/${removed.id}/finalize`);
-    expect((await f.runTask(2)).body).toEqual({ status: "retry" });
+    expect((await f.runTask(f.tasks.queued.length - 1)).body).toEqual({
+      status: "retry",
+    });
     expect(f.gcs.under(`stt-raw/${userId}/${removed.id}/`)).toHaveLength(1);
     await f.call(token, "DELETE", `/v1/recordings/${removed.id}`);
     expect(f.gcs.under(`stt-raw/${userId}/${removed.id}/`)).toEqual([]);
   } finally {
+    await f.local.dispose();
+  }
+});
+
+test("a call that returns after its recording was deleted writes nothing, and the deletion is confirmed only once no such write can land", async () => {
+  const f = await voiceFixture();
+  try {
+    const { userId, token } = await f.account("voice-late-window");
+    const written: string[] = [];
+    const write = f.gcs.client.write;
+    f.gcs.client.write = async (object, bytes, options) => {
+      written.push(object);
+      return write(object, bytes, options);
+    };
+    const { id } = await f.upload(token, { mic });
+    await f.call(token, "POST", `/v1/recordings/${id}/finalize`);
+    // The person deletes the recording while its call is running.
+    const transcribe = f.provider.provider.transcribeTrack;
+    f.provider.provider.transcribeTrack = async (input) => {
+      const result = await transcribe(input);
+      await f.call(token, "DELETE", `/v1/recordings/${id}`);
+      return result;
+    };
+    expect((await f.runTask(0)).body).toEqual({ status: "discarded" });
+    expect(written.filter((o) => o.startsWith("stt-raw/"))).toEqual([]);
+    expect(f.gcs.under(`stt-raw/${userId}/${id}/`)).toEqual([]);
+    const cleared = async () =>
+      (
+        await f.local.db.query<{ at: Date | null }>(
+          sql`SELECT storage_cleared_at AS at FROM voice_recordings WHERE id=${id}`,
+        )
+      )[0]!.at;
+    const reap = async () =>
+      (await (
+        await f.worker(
+          new Request("http://worker.example/internal/voice/reap", {
+            method: "POST",
+            headers: { [WORKER_SECRET_HEADER]: WORKER_SECRET },
+          }),
+        )
+      ).json()) as { cleared: number };
+    // Confirmed gone only by a clear begun once no write that passed its
+    // check could still land.
+    expect(await cleared()).toBeNull();
+    expect((await reap()).cleared).toBe(0);
+    await f.local.db.query(
+      sql`UPDATE voice_recordings SET deleted_at=now()-make_interval(secs=>${RECORDING_SETTLE_SECONDS + 1}) WHERE id=${id}`,
+    );
+    expect((await reap()).cleared).toBe(1);
+    expect(await cleared()).not.toBeNull();
+  } finally {
+    await f.local.dispose();
+  }
+});
+
+test("a window that fails stops no sibling already in flight: its paid call finishes and is kept for the retry", async () => {
+  const f = await voiceFixture();
+  const quiet = spyOn(console, "error").mockImplementation(() => {});
+  try {
+    const { userId, token } = await f.account("voice-pool-siblings");
+    const transcribe = f.provider.provider.transcribeTrack;
+    let micFailed!: () => void;
+    const failedFirst = new Promise<void>((done) => (micFailed = done));
+    // The system window is still running when the mic's fails.
+    f.provider.provider.transcribeTrack = async (input) => {
+      if (input.trackRole === "mic") {
+        micFailed();
+        throw new TranscriptionError("http_error", true, 503);
+      }
+      await failedFirst;
+      input.signal?.throwIfAborted();
+      return transcribe(input);
+    };
+    const { id } = await f.upload(token, { mic, system });
+    await f.call(token, "POST", `/v1/recordings/${id}/finalize`);
+    expect((await f.runTask(0)).body).toEqual({ status: "retry" });
+    expect(f.gcs.under(`stt-raw/${userId}/${id}/`)).toEqual([
+      expect.stringMatching(/\/system-0-[0-9a-f]{32}\.json$/),
+    ]);
+  } finally {
+    quiet.mockRestore();
+    await f.local.dispose();
+  }
+});
+
+test("a try that runs out of time keeps what finished and goes on at once, using no slot and printing nothing; one that kept nothing uses a slot", async () => {
+  let clock = Date.now();
+  const f = await voiceFixture({ windowConcurrency: 1, now: () => clock });
+  const printed = spyOn(console, "log").mockImplementation(() => {});
+  try {
+    const { userId, token } = await f.account("voice-deadline");
+    const state = async (id: string) =>
+      (
+        await f.local.db.query<{ attempts: number; error_code: string | null }>(
+          sql`SELECT attempts,error_code FROM voice_recordings WHERE user_id=${userId} AND id=${id}`,
+        )
+      )[0]!;
+    const transcribe = f.provider.provider.transcribeTrack;
+    // The system window's call takes all but 20 s of the stage's time,
+    // too little for the mic's to start.
+    f.provider.provider.transcribeTrack = async (input) => {
+      const result = await transcribe(input);
+      clock += STAGE_TIMEOUT_MS - 20_000;
+      return result;
+    };
+    const { id } = await f.upload(token, { mic, system });
+    await f.call(token, "POST", `/v1/recordings/${id}/finalize`);
+    expect((await f.runTask(0)).body).toEqual({ status: "continued" });
+    expect(f.provider.calls.map((c) => c.trackRole)).toEqual(["system"]);
+    expect(f.tasks.queued.at(-1)!.at).toBeUndefined();
+    expect(await state(id)).toEqual({ attempts: 0, error_code: null });
+    expect(printed.mock.calls).toEqual([]);
+    // The next try goes on from there, re-using the system window.
+    f.provider.provider.transcribeTrack = transcribe;
+    expect((await f.runTask(f.tasks.queued.length - 1)).body).toEqual({
+      status: "transcript_ready",
+    });
+    expect(f.provider.calls.map((c) => c.trackRole)).toEqual(["system", "mic"]);
+    // Reading the tracks took the whole stage: nothing kept, a slot used.
+    const read = f.gcs.client.read;
+    f.gcs.client.read = async (object, options) => {
+      clock += STAGE_TIMEOUT_MS;
+      return read(object, options);
+    };
+    const slow = await f.upload(token, { mic });
+    await f.call(token, "POST", `/v1/recordings/${slow.id}/finalize`);
+    const index = f.tasks.queued.length - 1;
+    expect((await f.runTask(index)).body).toEqual({ status: "retry" });
+    expect(f.provider.calls).toHaveLength(2);
+    expect(await state(slow.id)).toEqual({
+      attempts: 1,
+      error_code: "deadline",
+    });
+    expect(f.tasks.queued.at(-1)!.at).toBeDefined();
+  } finally {
+    printed.mockRestore();
+    await f.local.dispose();
+  }
+});
+
+test("a window whose reply is cut off is split once into halves, stitched and kept, and not paid for whole again; a half cut off fails", async () => {
+  const f = await voiceFixture();
+  const quiet = spyOn(console, "log").mockImplementation(() => {});
+  try {
+    const { userId, token } = await f.account("voice-truncated");
+    const transcribe = f.provider.provider.transcribeTrack;
+    // Three minutes, one window; pauses at 60, 100 and 170 s, so the halves
+    // cut at the 100 s pause: [0, 100.5 s) and [70.5 s, 180 s).
+    const long = toneFlac(180_000, [
+      [100, 60_000],
+      [61_000, 100_000],
+      [101_000, 170_000],
+    ]);
+    let outage = true;
+    f.provider.provider.transcribeTrack = async (input) => {
+      if (input.durationMs > 120_000) {
+        f.provider.calls.push(input);
+        throw new TranscriptionError("truncated", false);
+      }
+      if (input.durationMs === 109_500 && outage) {
+        outage = false;
+        f.provider.calls.push(input);
+        throw new TranscriptionError("http_error", true, 503);
+      }
+      return transcribe(input);
+    };
+    const read = spyOn(f.gcs.client, "read");
+    const { id } = await f.upload(token, { mic: long });
+    await f.call(token, "POST", `/v1/recordings/${id}/finalize`);
+    // The first half is kept, so the outage on the second uses no slot.
+    expect((await f.runTask(0)).body).toEqual({ status: "retry" });
+    // A track sent whole lets its samples go once planned, so its halves
+    // read and decode it again.
+    const audio = `audio/${userId}/${id}/mic.flac`;
+    expect(read.mock.calls.filter(([o]) => o === audio).length).toBe(2);
+    const [row] = await f.local.db.query<{ attempts: number }>(
+      sql`SELECT attempts FROM voice_recordings WHERE id=${id}`,
+    );
+    expect(row!.attempts).toBe(0);
+    // The retry pays for the second half only.
+    expect((await f.runTask(1)).body).toEqual({ status: "transcript_ready" });
+    expect(f.provider.calls.map((c) => [c.offsetMs, c.durationMs])).toEqual([
+      [0, 180_000],
+      [0, 100_500],
+      [70_500, 109_500],
+      [70_500, 109_500],
+    ]);
+    const segments = await f.local.db.query<{ text: string }>(
+      sql`SELECT text FROM voice_segments WHERE user_id=${userId} AND recording_id=${id}`,
+    );
+    expect(segments.map((s) => s.text)).toEqual([
+      "Fictional mic words about lunch.",
+    ]);
+    // A half cut off again is a real failure.
+    f.provider.provider.transcribeTrack = async (input) => {
+      f.provider.calls.push(input);
+      throw new TranscriptionError("truncated", false);
+    };
+    const cut = await f.upload(token, { mic: long });
+    await f.call(token, "POST", `/v1/recordings/${cut.id}/finalize`);
+    expect((await f.runTask(f.tasks.queued.length - 1)).body).toEqual({
+      status: "failed",
+    });
+    expect(f.provider.calls.slice(4).map((c) => c.durationMs)).toEqual([
+      180_000, 100_500,
+    ]);
+  } finally {
+    quiet.mockRestore();
     await f.local.dispose();
   }
 });
@@ -1083,14 +1486,14 @@ test("a summary that fails for good prints one stage-failed line; a silent call 
     await f.call(token, "POST", `/v1/recordings/${spoken.id}/finalize`);
     expect((await f.runTask(2)).body).toEqual({ status: "transcript_ready" });
     // The transcript cannot be read (a database outage after the lease):
-    // the stage ends as a retry and lets its lease go.
+    // the stage ends as a retry, answered 200, and lets its lease go.
     const query = f.local.db.query;
     f.local.db.query = async () => {
       f.local.db.query = query;
       throw new Error("fictional connection reset");
     };
     expect(await f.runTask(3)).toEqual({
-      status: 503,
+      status: 200,
       body: { status: "retry" },
     });
     const [held] = await f.local.db.query<{ lease_id: string | null }>(
@@ -1100,7 +1503,7 @@ test("a summary that fails for good prints one stage-failed line; a silent call 
     f.summarizer.summarizer.summarize = async () => {
       throw new SummarizeError("blocked");
     };
-    expect(await f.runTask(3)).toEqual({
+    expect(await f.runTask(4)).toEqual({
       status: 200,
       body: { status: "summary_failed" },
     });
@@ -1132,6 +1535,10 @@ test("a removal stands when storage can't be cleared, and the reaper finishes it
     f.gcs.faults.abort = false;
     expect(await column(removed.id, "storage_cleared_at")).toBeNull();
     expect(await column(removed.id, "upload_sessions")).not.toBeNull();
+    // Cleared by the reaper once no stage write can still land.
+    await f.local.db.query(
+      sql`UPDATE voice_recordings SET deleted_at=now()-make_interval(secs=>${RECORDING_SETTLE_SECONDS + 1}) WHERE id=${removed.id}`,
+    );
     // Transcribed under 30d retention, finalized 31 days ago; plus a failed 30d recording.
     const old = await f.upload(token, { mic }, { audio_retention: "30d" });
     await f.call(token, "POST", `/v1/recordings/${old.id}/finalize`);
@@ -1163,6 +1570,22 @@ test("a removal stands when storage can't be cleared, and the reaper finishes it
     };
     const failedLong = await failedAt(8);
     const failedLately = await failedAt(6);
+    // Past its retention time a Retry is refused, as the reaper may be
+    // deleting its audio; and the reaper forgets audio only of a recording
+    // still in the status it expects.
+    expect(
+      await f.call(token, "POST", `/v1/recordings/${failedLong}/retry`),
+    ).toMatchObject({ status: 409, body: { error: "audio_gone" } });
+    expect(
+      await voiceWorkerStore(f.local.db).clearAudio(userId, old.id, ["failed"]),
+    ).toBe(false);
+    expect(await column(old.id, "audio_tracks")).not.toBeNull();
+    // An upload left for over a day (made before the trial below, which
+    // holds 2 paused recordings at most).
+    const stale = await f.upload(token, { mic });
+    await f.local.db.query(
+      sql`UPDATE voice_recordings SET updated_at=now()-interval '25 hours' WHERE id=${stale.id}`,
+    );
     // Paused over quota for a month: kept for the next period.
     await f.local.db.query(sql`UPDATE store_config SET trials_enabled=true`);
     await f.local.db.query(
@@ -1182,34 +1605,39 @@ test("a removal stands when storage can't be cleared, and the reaper finishes it
     await f.local.db.query(
       sql`UPDATE voice_recordings SET finalized_at=now()-interval '61 days' WHERE id=${expired.id}`,
     );
-    // An upload left for over a day, and audio no recording owns.
-    const stale = await f.upload(token, { mic });
-    await f.local.db.query(
-      sql`UPDATE voice_recordings SET updated_at=now()-interval '25 hours' WHERE id=${stale.id}`,
-    );
+    // Audio no recording owns.
     const orphan = `audio/${userId}/${crypto.randomUUID()}/mic.flac`;
     const fresh = `audio/${userId}/${crypto.randomUUID()}/mic.flac`;
     f.gcs.put(orphan, mic);
     f.gcs.put(fresh, mic);
     f.gcs.age(orphan, 11 * 60 * 1000);
-    const reaped = await f.worker(
-      new Request("http://worker.example/internal/voice/reap", {
-        method: "POST",
-        headers: { [WORKER_SECRET_HEADER]: WORKER_SECRET },
-      }),
-    );
+    const reap = () =>
+      f.worker(
+        new Request("http://worker.example/internal/voice/reap", {
+          method: "POST",
+          headers: { [WORKER_SECRET_HEADER]: WORKER_SECRET },
+        }),
+      );
+    const reaped = await reap();
     expect(reaped.status).toBe(200);
     expect(await reaped.json()).toEqual({
       requeued: 0,
       abandoned: 1,
-      cleared: 2,
+      cleared: 1,
       retained: 3,
       expired: 1,
       orphans: 1,
     });
     expect(await column(removed.id, "storage_cleared_at")).not.toBeNull();
     expect(f.gcs.under(`staging/${userId}/${removed.id}/`)).toEqual([]);
+    // The stale upload is tombstoned now and cleared on a pass once its
+    // settle time has passed.
     expect(await column(stale.id, "deleted_at")).not.toBeNull();
+    expect(f.gcs.under(`staging/${userId}/${stale.id}/`)).toHaveLength(1);
+    await f.local.db.query(
+      sql`UPDATE voice_recordings SET deleted_at=now()-make_interval(secs=>${RECORDING_SETTLE_SECONDS + 1}) WHERE id=${stale.id}`,
+    );
+    expect(await (await reap()).json()).toMatchObject({ cleared: 1 });
     expect(f.gcs.under(`staging/${userId}/${stale.id}/`)).toEqual([]);
     expect(await column(old.id, "audio_tracks")).toBeNull();
     expect(f.gcs.under(`audio/${userId}/${old.id}/`)).toEqual([]);
@@ -1311,18 +1739,34 @@ test("the orphan sweep resumes where the last pass stopped and starts again at t
     expect(await cursor()).toBeNull();
     expect(await reap()).toBe(1);
     expect(f.gcs.objects.has(early)).toBe(false);
+    // Pages that come back empty, more than a pass's page cap of them in a
+    // row, never hold the walk in place.
+    const late = orphan(ORPHAN_DELETE_CAP + 1);
+    const list = f.gcs.client.listObjects;
+    let empty = ORPHAN_MAX_PAGES + 2;
+    f.gcs.client.listObjects = async (prefix, options = {}) =>
+      empty-- > 0
+        ? { items: [], next: `empty-${empty}` }
+        : list(prefix, {
+            ...options,
+            ...(options.pageToken?.startsWith("empty-")
+              ? { pageToken: undefined }
+              : {}),
+          });
+    expect(await reap()).toBe(1);
+    expect(f.gcs.objects.has(late)).toBe(false);
   } finally {
     await f.local.dispose();
   }
 });
 
-test("a retry or a slow round's wait prints no stage-failed line; the last round's last try, used tries and the reaper print one each; a stage whose recording went away prints none", async () => {
+test("one retry schedule: each retryable failure answers 200 and waits its slot under a new version, the waiting line from 15 minutes, the last slot failing with one line; a worker that died uses a slot; the person's Retry brings a wait forward", async () => {
   const f = await voiceFixture();
   const printed = spyOn(console, "log").mockImplementation(() => {});
-  const failedLines = () =>
+  const lines = (message: string) =>
     printed.mock.calls
       .map(([line]) => String(line))
-      .filter((line) => line.includes("voice_stage_failed"));
+      .filter((line) => line.includes(message));
   const reap = () =>
     f.worker(
       new Request("http://worker.example/internal/voice/reap", {
@@ -1330,15 +1774,29 @@ test("a retry or a slow round's wait prints no stage-failed line; the last round
         headers: { [WORKER_SECRET_HEADER]: WORKER_SECRET },
       }),
     );
+  const row = async (id: string) =>
+    (
+      await f.local.db.query<{
+        status: string;
+        attempts: number;
+        wait: number;
+        version: number;
+        person_retries: number;
+      }>(
+        sql`SELECT status,attempts,ceil(extract(epoch FROM next_attempt_at-now()))::int AS wait,stage_version AS version,person_retries FROM voice_recordings WHERE id=${id}`,
+      )
+    )[0]!;
+  const last = () => f.tasks.queued.length - 1;
   try {
-    const { token } = await f.account("voice-stage-failures");
+    const { token } = await f.account("voice-schedule");
     const finalized = async () => {
       const { id } = await f.upload(token, { mic });
       await f.call(token, "POST", `/v1/recordings/${id}/finalize`);
-      return { id, task: f.tasks.queued.length - 1 };
+      return id;
     };
     const transcribe = f.provider.provider.transcribeTrack;
-    // A dropped connection (undici's shape) may pass: a retry, not a failure.
+    // A dropped connection (undici's shape) may pass: each try waits its
+    // slot, still transcribing, under a version of its own.
     f.provider.provider.transcribeTrack = async () => {
       throw new TypeError("fetch failed", {
         cause: Object.assign(new Error("socket hang up"), {
@@ -1346,133 +1804,144 @@ test("a retry or a slow round's wait prints no stage-failed line; the last round
         }),
       });
     };
-    const dropped = await finalized();
-    expect(await f.runTask(dropped.task)).toEqual({
-      status: 503,
-      body: { status: "retry" },
+    const outage = await finalized();
+    for (const [n, wait] of RETRY_SECONDS.entries()) {
+      const before = (await row(outage)).version;
+      expect(await f.runTask(last())).toEqual({
+        status: 200,
+        body: { status: "retry" },
+      });
+      const now = await row(outage);
+      expect(now).toMatchObject({
+        status: "transcribing",
+        attempts: n + 1,
+        version: before + 1,
+      });
+      expect(Math.abs(now.wait - wait)).toBeLessThanOrEqual(2);
+      expect(f.tasks.queued[last()]).toMatchObject({
+        task: { recording_id: outage, stage_version: before + 1 },
+        at: expect.any(Date),
+      });
+      // The waiting line once the wait is 15 minutes or more.
+      expect(lines("voice_stage_waiting")).toHaveLength(
+        RETRY_SECONDS.slice(0, n + 1).filter((w) => w >= WAITING_LINE_SECONDS)
+          .length,
+      );
+    }
+    expect(lines("voice_stage_waiting")[0]).toBe(
+      stageWaitingLine("transcribe", "network_error"),
+    );
+    // An older task is stale; the reaper leaves a try scheduled for later.
+    expect((await f.runTask(last() - 1)).body).toEqual({ status: "stale" });
+    const queued = f.tasks.queued.length;
+    expect((await reap()).status).toBe(200);
+    expect(f.tasks.queued).toHaveLength(queued);
+    expect(lines("voice_stage_failed")).toEqual([]);
+    // The schedule used up, the last try fails it with one line.
+    expect(await f.runTask(last())).toEqual({
+      status: 200,
+      body: { status: "failed" },
     });
-    // An outage: two retries print nothing; the third try ends the round
-    // and the recording waits, still transcribing, for a slow round.
+    expect(lines("voice_stage_failed")).toEqual([
+      stageFailedLine("transcribe", "network_error"),
+    ]);
+    // A worker that died mid-try (its lease expired) uses a slot.
+    f.provider.provider.transcribeTrack = transcribe;
+    const died = await finalized();
+    const crash = (attempts: number) =>
+      f.local.db.query(
+        sql`UPDATE voice_recordings SET attempts=${attempts},lease_id=gen_random_uuid(),lease_expires_at=now()-interval '1 second',next_attempt_at=now()-interval '20 minutes' WHERE id=${died}`,
+      );
+    await crash(2);
+    expect((await reap()).status).toBe(200);
+    expect(await row(died)).toMatchObject({ attempts: 3 });
+    expect(f.tasks.queued[last()]).toMatchObject({
+      task: { recording_id: died },
+      at: expect.any(Date),
+    });
+    expect(lines("voice_stage_waiting").at(-1)).toBe(
+      stageWaitingLine("transcribe", "stalled"),
+    );
+    // One that keeps dying fails as stalled once the schedule is used.
+    await crash(RETRY_SECONDS.length);
+    expect((await reap()).status).toBe(200);
+    expect(await row(died)).toMatchObject({ status: "failed" });
+    expect(lines("voice_stage_failed").at(-1)).toBe(
+      stageFailedLine("transcribe", "stalled"),
+    );
+    // The person's Retry makes a waiting try due now, as a person retry.
     f.provider.provider.transcribeTrack = async () => {
       throw new TranscriptionError("http_error", true, 503);
     };
-    const outage = await finalized();
-    for (let i = 0; i < 2; i++)
-      expect(await f.runTask(outage.task)).toEqual({
-        status: 503,
-        body: { status: "retry" },
-      });
-    expect((await f.runTask(outage.task)).body).toEqual({ status: "waiting" });
-    expect(printed.mock.calls.map(([line]) => String(line))).toContain(
-      stageWaitingLine("transcribe", "http_error"),
-    );
-    // A repeated delivery is skipped, and the reaper leaves it until due.
-    expect((await f.runTask(outage.task)).body).toEqual({ status: "waiting" });
-    const queued = f.tasks.queued.length;
-    expect((await reap()).status).toBe(200);
-    expect(f.tasks.queued.length).toBe(queued);
-    expect(
-      (await f.call(token, "GET", `/v1/recordings/${outage.id}`)).body.status,
-    ).toBe("transcribing");
-    // Due: requeued with its tries counted afresh.
-    await f.local.db.query(
-      sql`UPDATE voice_recordings SET retry_at=now()-interval '1 second' WHERE id=${outage.id}`,
-    );
-    expect((await reap()).status).toBe(200);
-    expect(f.tasks.queued.length).toBe(queued + 1);
-    expect(await f.runTask(queued)).toEqual({
-      status: 503,
-      body: { status: "retry" },
+    const waiting = await finalized();
+    expect((await f.runTask(last())).body).toEqual({ status: "retry" });
+    const retry = (id: string) =>
+      f.call(token, "POST", `/v1/recordings/${id}/retry`);
+    const before = f.tasks.queued.length;
+    expect(await retry(waiting)).toEqual({
+      status: 200,
+      body: { status: "transcribing" },
     });
-    expect(failedLines()).toEqual([]);
-    // The last round's last try fails it, with one line.
-    await f.local.db.query(
-      sql`UPDATE voice_recordings SET retry_round=${SLOW_RETRY_SECONDS.length},transcribe_attempts=${MAX_TRANSCRIBE_ATTEMPTS - 1} WHERE id=${outage.id}`,
-    );
-    expect((await f.runTask(queued)).body).toEqual({ status: "failed" });
-    expect(failedLines()).toEqual([
-      stageFailedLine("transcribe", "http_error"),
-    ]);
+    expect(f.tasks.queued).toHaveLength(before + 1);
+    expect(f.tasks.queued[last()]!.at).toBeUndefined();
+    expect(await row(waiting)).toMatchObject({ person_retries: 1, wait: 0 });
     f.provider.provider.transcribeTrack = transcribe;
-    // Tries already used (say, by failed publishes): the next delivery fails it.
-    const used = await finalized();
-    await f.local.db.query(
-      sql`UPDATE voice_recordings SET transcribe_attempts=${MAX_TRANSCRIBE_ATTEMPTS} WHERE id=${used.id}`,
-    );
-    expect((await f.runTask(used.task)).body).toEqual({ status: "failed" });
-    expect(failedLines().slice(1)).toEqual([
-      stageFailedLine("transcribe", "transcribe_attempts"),
-    ]);
-    const summarized = await finalized();
-    expect((await f.runTask(summarized.task)).body).toEqual({
+    expect((await f.runTask(last())).body).toEqual({
       status: "transcript_ready",
     });
-    await f.local.db.query(
-      sql`UPDATE voice_recordings SET summarize_attempts=${MAX_SUMMARIZE_ATTEMPTS} WHERE id=${summarized.id}`,
-    );
-    expect((await f.runTask(f.tasks.queued.length - 1)).body).toEqual({
-      status: "failed",
+    // Already due (its summary queued): Retry answers the status, does nothing.
+    expect(await retry(waiting)).toEqual({
+      status: 200,
+      body: { status: "transcript_ready" },
     });
-    expect(failedLines().slice(2)).toEqual([
-      stageFailedLine("summarize", "summary_attempts"),
-    ]);
-    // Lost with its tries used: the reaper fails it as stalled.
-    const lost = await finalized();
-    await f.local.db.query(
-      sql`UPDATE voice_recordings SET transcribe_attempts=${MAX_TRANSCRIBE_ATTEMPTS} WHERE id=${lost.id}`,
-    );
-    await f.local.db.query(
-      sql`UPDATE voice_recordings SET updated_at=now()-interval '1 hour',enqueued_at=NULL WHERE id=${lost.id}`,
-    );
-    expect((await reap()).status).toBe(200);
-    expect(failedLines().slice(3)).toEqual([
-      stageFailedLine("transcribe", "stalled"),
-    ]);
-    // Deleted mid-stage: the failure is not recorded, so no line.
+    expect(f.tasks.queued).toHaveLength(before + 2);
+    expect(await row(waiting)).toMatchObject({ person_retries: 1 });
+    // Deleted mid-try: the lease is lost, nothing is recorded, no line.
     const gone = await finalized();
     f.provider.provider.transcribeTrack = async () => {
-      await f.call(token, "DELETE", `/v1/recordings/${gone.id}`);
+      await f.call(token, "DELETE", `/v1/recordings/${gone}`);
       throw new TranscriptionError("blocked");
     };
-    expect((await f.runTask(gone.task)).body).toEqual({ status: "failed" });
-    expect(failedLines()).toHaveLength(4);
+    expect((await f.runTask(last())).body).toEqual({ status: "discarded" });
+    expect(lines("voice_stage_failed")).toHaveLength(2);
   } finally {
     printed.mockRestore();
     await f.local.dispose();
   }
 });
 
-test("a reap pass whose requeue cannot be enqueued still finishes the others and answers 503; a clean pass answers 200", async () => {
+test("the reaper enqueues an overdue stage again under a new version, the old task stale, saying so after an hour, and leaves one scheduled, running or just due; a pass whose enqueue fails finishes the others and answers 503", async () => {
   const f = await voiceFixture();
   const quiet = spyOn(console, "error").mockImplementation(() => {});
+  const printed = spyOn(console, "log").mockImplementation(() => {});
   try {
     const { token } = await f.account("voice-reap-enqueue");
-    // Two stages whose enqueue was lost an hour ago: none on record.
-    for (let i = 0; i < 2; i++) {
+    const stage = async (set: ReturnType<typeof sql>) => {
       const { id } = await f.upload(token, { mic });
       await f.call(token, "POST", `/v1/recordings/${id}/finalize`);
       await f.local.db.query(
-        sql`UPDATE voice_recordings SET updated_at=now()-interval '1 hour',enqueued_at=NULL WHERE id=${id}`,
+        sql`UPDATE voice_recordings SET ${set} WHERE id=${id}`,
       );
-    }
-    // A stage queued an hour ago and only waiting its turn (a backlog) is
-    // left to Cloud Tasks; one queued for 7 hours was lost and is requeued.
-    const waiting = await f.upload(token, { mic });
-    await f.call(token, "POST", `/v1/recordings/${waiting.id}/finalize`);
-    const dropped = await f.upload(token, { mic });
-    await f.call(token, "POST", `/v1/recordings/${dropped.id}/finalize`);
-    await f.local.db.query(
-      sql`UPDATE voice_recordings SET updated_at=now()-interval '1 hour',enqueued_at=now()-interval '1 hour' WHERE id=${waiting.id}`,
+      return id;
+    };
+    // Three whose enqueue or task was lost an hour ago.
+    const overdue = [];
+    for (let i = 0; i < 3; i++)
+      overdue.push(await stage(sql`next_attempt_at=now()-interval '1 hour'`));
+    // Due within the margin, scheduled for later, and running.
+    const fresh = await stage(
+      sql`next_attempt_at=now()-make_interval(secs=>${REAP_MARGIN_SECONDS - 30})`,
     );
-    await f.local.db.query(
-      sql`UPDATE voice_recordings SET updated_at=now()-interval '7 hours',enqueued_at=now()-interval '7 hours' WHERE id=${dropped.id}`,
+    const later = await stage(sql`next_attempt_at=now()+interval '1 hour'`);
+    const running = await stage(
+      sql`next_attempt_at=now()-interval '1 hour',lease_id=gen_random_uuid(),lease_expires_at=now()+interval '5 minutes'`,
     );
     const queued = f.tasks.queued.length;
     const enqueue = f.tasks.queue.enqueue;
     let refused = 0;
-    f.tasks.queue.enqueue = async (stage, task) => {
+    f.tasks.queue.enqueue = async (stage, task, options) => {
       if (refused++ === 0) throw new Error("fictional queue outage");
-      return enqueue(stage, task);
+      return enqueue(stage, task, options);
     };
     const reap = () =>
       f.worker(
@@ -1491,20 +1960,43 @@ test("a reap pass whose requeue cannot be enqueued still finishes the others and
       expired: 0,
       orphans: 0,
     });
-    expect(f.tasks.queued).toHaveLength(queued + 2);
-    expect(
-      f.tasks.queued.slice(queued).map((q) => q.task.recording_id),
-    ).not.toContain(waiting.id);
+    const requeued = f.tasks.queued.slice(queued);
+    expect(requeued).toHaveLength(2);
+    for (const { task } of requeued) {
+      expect(overdue).toContain(task.recording_id);
+      // A new version, so a name of its own: never a name Cloud Tasks may
+      // still refuse. The first task, if it arrives, is stale.
+      const first = f.tasks.queued.findIndex(
+        (q) => q.task.recording_id === task.recording_id,
+      );
+      expect(task.stage_version).toBe(
+        f.tasks.queued[first]!.task.stage_version + 1,
+      );
+      expect((await f.runTask(first)).body).toEqual({ status: "stale" });
+    }
     f.tasks.queue.enqueue = enqueue;
+    // A stage stays overdue until a try runs, so the next pass enqueues all
+    // three again, the refused one too, and never the others.
     const clean = await reap();
     expect(clean.status).toBe(200);
-    // The waiting one still is not; the refused one, its new version not
-    // on record, is requeued once ENQUEUE_GRACE_SECONDS pass.
+    expect((await clean.json()).requeued).toBe(3);
+    const again = f.tasks.queued
+      .slice(queued + 2)
+      .map((q) => q.task.recording_id);
+    expect(again.sort()).toEqual([...overdue].sort());
+    for (const id of [fresh, later, running])
+      expect(
+        f.tasks.queued.slice(queued).map((q) => q.task.recording_id),
+      ).not.toContain(id);
+    // Due an hour: each look says the stage is stuck.
     expect(
-      f.tasks.queued.slice(queued).map((q) => q.task.recording_id),
-    ).not.toContain(waiting.id);
+      printed.mock.calls
+        .map(([line]) => String(line))
+        .filter((line) => line.includes("voice_stage_overdue")),
+    ).toEqual(Array(6).fill(stageOverdueLine("transcribe")));
   } finally {
     quiet.mockRestore();
+    printed.mockRestore();
     await f.local.dispose();
   }
 });
@@ -1666,4 +2158,102 @@ test("a call returned as one part per track is stored as alternating turns, blee
   ]);
   // Splitting changes no billing: one 12 s track billed, two sent.
   expect([result.billed_seconds, result.gemini_seconds]).toEqual([12, 24]);
+});
+
+test("after a long pause a window sends the 30 s before the cut spliced to the next speech, and its times map back to the track", async () => {
+  const MIN = 60_000;
+  // Remote speech for 10 minutes, 18 minutes of silence, then 4 minutes.
+  const gcs = fakeGcs();
+  const bytes = toneFlac(32 * MIN, [
+    [0, 10 * MIN],
+    [28 * MIN, 32 * MIN],
+  ]);
+  gcs.put("audio/system.flac", bytes);
+  const word = (text: string, startMs: number) => ({
+    text,
+    startMs,
+    endMs: startMs + 400,
+  });
+  const say = (label: string, words: ReturnType<typeof word>[]) => ({
+    speakerLabel: label,
+    startMs: words[0]!.startMs,
+    endMs: words.at(-1)!.endMs,
+    text: words.map((w) => w.text).join(" "),
+    words,
+  });
+  const calls: { offsetMs: number; durationMs: number }[] = [];
+  // Hears in the audio it is sent, in that audio's own time plus the offset,
+  // as Gemini does.
+  const provider: TranscriptionProvider = {
+    id: "gemini",
+    async transcribeTrack(input) {
+      calls.push({ offsetMs: input.offsetMs, durationMs: input.durationMs });
+      const at = (localMs: number) => input.offsetMs + localMs;
+      const end = input.durationMs;
+      const utterances =
+        calls.length === 1
+          ? // The first window ends a second after the speech before the pause.
+            [
+              say("A", [
+                word("alpha", at(end - 4_000)),
+                word("bravo", at(end - 3_400)),
+                word("charlie", at(end - 2_800)),
+              ]),
+            ]
+          : // The second: the same words in its spliced shared audio (which
+            // ends a second after them too), then speech 4 minutes on.
+            [
+              say("B", [
+                word("alpha", at(30_000 - 4_000)),
+                word("bravo", at(30_000 - 3_400)),
+                word("charlie", at(30_000 - 2_800)),
+              ]),
+              say("B", [
+                word("delta", at(end - 3_000)),
+                word("echo", at(end - 2_400)),
+              ]),
+            ];
+      return {
+        provider: "gemini",
+        model: "fixture-transcribe",
+        audioSeconds: input.durationMs / 1000,
+        utterances,
+      };
+    },
+  };
+  const result = await transcribeRecording(
+    { gcs: gcs.client, provider },
+    {
+      userId: "fixture-user",
+      recordingId: "3f2b8c1e-7a4d-4e2f-9b6a-0c1d2e3f4a5b",
+      captureMode: "mic_only",
+      tracks: [
+        {
+          role: "system",
+          object: "audio/system.flac",
+          bytes: bytes.byteLength,
+          duration_ms: 32 * MIN,
+        },
+      ],
+    },
+  );
+  // 10 minutes and a second, then the 30 s before the cut and the 4 minutes
+  // from a second before the speech at 28: the pause is never sent.
+  expect(calls).toEqual([
+    { offsetMs: 0, durationMs: 10 * MIN + 1_000 },
+    { offsetMs: 0, durationMs: 30_000 + 4 * MIN + 1_000 },
+  ]);
+  // Times on the far side of the pause are the track's, and the speaker
+  // keeps the label matched on the shared words.
+  expect(
+    result.segments.map((s) => [s.speaker, s.start_ms, s.end_ms, s.text]),
+  ).toEqual([
+    [
+      "system:speaker_1",
+      10 * MIN - 3_000,
+      10 * MIN - 1_400,
+      "alpha bravo charlie",
+    ],
+    ["system:speaker_1", 32 * MIN - 3_000, 32 * MIN - 2_000, "delta echo"],
+  ]);
 });

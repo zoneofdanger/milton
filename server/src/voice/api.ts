@@ -287,9 +287,9 @@ export function createVoiceApi(config: VoiceApiConfig, deps: VoiceApiDeps) {
     }),
   );
 
-  /** Queues a stage version and records that it was queued. A failure is
-   * logged, never answered: the reaper requeues a version whose enqueue is
-   * not on record (store.ts, STALLED). */
+  /** Queues a stage version, recorded as due now. A failure is logged,
+   * never answered: the reaper enqueues it again once overdue (store.ts,
+   * DUE). */
   async function enqueue(
     access: Access,
     stage: Stage,
@@ -302,7 +302,6 @@ export function createVoiceApi(config: VoiceApiConfig, deps: VoiceApiDeps) {
         recording_id: id,
         stage_version: stageVersion,
       });
-      await storeFor(access).markEnqueued(id, stageVersion);
     } catch (error) {
       logUnexpected("voice_enqueue", error);
     }
@@ -427,6 +426,8 @@ export function createVoiceApi(config: VoiceApiConfig, deps: VoiceApiDeps) {
       }
       if (result.queued)
         await enqueue(access, "transcribe", id, result.stage_version);
+      // The staged copies: one left behind expires with staging/'s one-day
+      // rule, or the orphan sweep takes it.
       if (tracks)
         for (const s of row.upload_sessions ?? [])
           await deps.gcs.deleteObject(s.object).catch(() => {});
@@ -439,20 +440,19 @@ export function createVoiceApi(config: VoiceApiConfig, deps: VoiceApiDeps) {
   );
 
   /** Clears a removed recording's storage now: its sessions ended and
-   * every object under its prefixes deleted, then marked cleared. If any
-   * step fails the tombstone keeps what it owes and the reaper finishes
-   * it; the removal stands either way. */
+   * every object under its prefixes deleted. A stage that passed its lease
+   * check just before the removal may still write a window after this, so
+   * the tombstone keeps what it owes until the reaper clears it again once
+   * no such write can land, and only then is it confirmed
+   * (RECORDING_SETTLE_SECONDS); the removal stands either way. */
   async function clearStorage(access: Access, removed: RecordingRow) {
     try {
-      if (
-        await clearRecordingStorage(
-          deps.gcs,
-          access.userId,
-          removed.id,
-          sessionUris(removed.upload_sessions),
-        )
-      )
-        await storeFor(access).markStorageCleared(removed.id);
+      await clearRecordingStorage(
+        deps.gcs,
+        access.userId,
+        removed.id,
+        sessionUris(removed.upload_sessions),
+      );
     } catch (error) {
       logUnexpected("voice_clear_storage", error);
     }
@@ -510,14 +510,14 @@ export function createVoiceApi(config: VoiceApiConfig, deps: VoiceApiDeps) {
     }),
   );
 
-  // The person's Retry of a failed or paused recording.
+  // The person's Retry of a failed, paused or waiting recording.
   app.post(
     "/v1/recordings/:id/retry",
     route(async (c, access) => {
       const id = recordingId(c);
       const result = await storeFor(access).retry(id);
-      if (result.queued)
-        await enqueue(access, "transcribe", id, result.stage_version);
+      if (result.queued && result.stage)
+        await enqueue(access, result.stage, id, result.stage_version);
       return reply({ status: result.status });
     }),
   );

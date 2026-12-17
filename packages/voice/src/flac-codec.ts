@@ -5,7 +5,17 @@
 // the provider. Every frame's CRC-8 and CRC-16 is checked; anything outside
 // the format is refused with FlacError, never guessed at.
 import { FlacError, parseFlac } from "./flac.ts";
-import { BITS_PER_SAMPLE, MAX_TRACK_SAMPLES, SAMPLE_RATE_HZ } from "./types.ts";
+import {
+  BITS_PER_SAMPLE,
+  MAX_TRACK_BYTES,
+  MAX_TRACK_SAMPLES,
+  SAMPLE_RATE_HZ,
+} from "./types.ts";
+
+/** A bit position rounded up to the next byte. Plain arithmetic: `& ~7`
+ * works in 32-bit integers and turns negative from 2^31 bits (256 MiB),
+ * which a 4-hour track (up to MAX_TRACK_BYTES, about 484 MB) passes. */
+export const alignedBits = (pos: number) => Math.ceil(pos / 8) * 8;
 
 const CRC8 = new Uint8Array(256);
 const CRC16 = new Uint16Array(256);
@@ -31,6 +41,10 @@ const crc16 = (b: Uint8Array, from: number, to: number) => {
   return c;
 };
 
+/** Reads bits MSB first. Positions are plain numbers; `>>> 3` and `& 7`
+ * on them are exact below 2^32 bits (512 MiB), which decodeFlac keeps by
+ * refusing a file over MAX_TRACK_BYTES (`>>>` is unsigned 32-bit, and `& 7`
+ * keeps the low bits whatever the high ones). */
 class BitReader {
   pos = 0;
   private readonly b: Uint8Array;
@@ -78,7 +92,7 @@ class BitReader {
     }
   }
   align() {
-    this.pos = (this.pos + 7) & ~7;
+    this.pos = alignedBits(this.pos);
   }
 }
 
@@ -176,6 +190,8 @@ function subframe(bits: BitReader, size: number, depth: number): Int32Array {
 /** Decodes a whole FLAC file the Mac app recorded (16 kHz mono 16-bit, as
  * parseFlac checks) to its samples. */
 export function decodeFlac(bytes: Uint8Array): Int16Array {
+  // Bit positions stay under 2^32 (BitReader).
+  if (bytes.length > MAX_TRACK_BYTES) throw new FlacError("unsupported_format");
   const info = parseFlac(bytes);
   // Refused before the buffer is allocated: a forged STREAMINFO can claim
   // 2^36 samples.

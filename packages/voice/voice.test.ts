@@ -1,7 +1,11 @@
 import { describe, expect, test } from "bun:test";
 import { createHash } from "node:crypto";
 import { FlacError, parseFlac } from "./src/flac.ts";
-import { decodeFlac, encodeFlacVerbatim } from "./src/flac-codec.ts";
+import {
+  alignedBits,
+  decodeFlac,
+  encodeFlacVerbatim,
+} from "./src/flac-codec.ts";
 import {
   buildSearchChunks,
   escapeInline,
@@ -16,6 +20,7 @@ import {
   detectSpeech,
   overlapTags,
   planWindows,
+  sentMs,
   splitTurns,
   stitchSpeakers,
   tagBleed,
@@ -37,6 +42,7 @@ import {
 } from "./src/summarize/gemini-summarize.ts";
 import {
   GEMINI_CHUNK_MAX_MS,
+  MAX_TRACK_BYTES,
   PAID_VOICE_SECONDS,
   TRIAL_VOICE_SECONDS,
   voiceAllowance,
@@ -157,7 +163,7 @@ describe("energy gate", () => {
     expect(gated.peakDbfs).toBeCloseTo(-20, 0);
   });
 
-  test("windows stay within 25 minutes, overlap included, and cut in silence", () => {
+  test("windows send at most 25 minutes, overlap included, cut in silence, and never send a long pause at their edges", () => {
     const regions = [
       { startMs: 0, endMs: 18 * MIN },
       { startMs: 19 * MIN, endMs: 40 * MIN },
@@ -165,9 +171,11 @@ describe("energy gate", () => {
     ];
     const windows = planWindows(70 * MIN, regions);
     for (const w of windows)
-      expect(w.endMs - w.startMs).toBeLessThanOrEqual(GEMINI_CHUNK_MAX_MS);
+      expect(sentMs(w)).toBeLessThanOrEqual(GEMINI_CHUNK_MAX_MS);
     // Each cut falls a second after the speech before a pause, so the next
-    // window's 30 s of shared audio holds that speech.
+    // window's 30 s of shared audio holds that speech; the minute's pause
+    // after it is not sent: the window's own audio starts a second before
+    // the next speech.
     expect(windows[0]).toMatchObject({
       startMs: 0,
       ownedEndMs: 18 * MIN + 1_000,
@@ -176,27 +184,54 @@ describe("energy gate", () => {
       startMs: 17.5 * MIN + 1_000,
       ownedStartMs: 18 * MIN + 1_000,
       ownedEndMs: 40 * MIN + 1_000,
+      skip: { startMs: 18 * MIN + 1_000, endMs: 19 * MIN - 1_000 },
     });
     expect(windows.at(-1)!.ownedEndMs).toBe(70 * MIN);
     for (let k = 1; k < windows.length; k++)
       expect(windows[k]!.ownedStartMs).toBe(windows[k - 1]!.ownedEndMs);
     // Speech that never pauses is cut at the bound.
     const solid = planWindows(60 * MIN, [{ startMs: 0, endMs: 60 * MIN }]);
-    expect(solid.map((w) => [w.startMs, w.endMs])).toEqual([
-      [0, 25 * MIN],
-      [24.5 * MIN, 49.5 * MIN],
-      [49 * MIN, 60 * MIN],
+    expect(solid.map((w) => [w.startMs, w.endMs, w.skip])).toEqual([
+      [0, 25 * MIN, undefined],
+      [24.5 * MIN, 49.5 * MIN, undefined],
+      [49 * MIN, 60 * MIN, undefined],
     ]);
-    // A window whose own time is silent is not sent, though its shared
-    // audio holds the speech before the cut.
-    const trailing = planWindows(50 * MIN, [{ startMs: 0, endMs: 20 * MIN }]);
+    // A pause from 11 to 26 minutes, starting in the window's first half:
+    // the window is cut at it instead of sending 14 minutes of silence, and
+    // the next sends the 30 s before the cut and then the speech at 26.
+    const early = planWindows(40 * MIN, [
+      { startMs: 0, endMs: 11 * MIN },
+      { startMs: 26 * MIN, endMs: 40 * MIN },
+    ]);
     expect(
-      trailing.map((w) => [w.startMs, w.ownedStartMs, w.hasSpeech]),
+      early.map((w) => [w.startMs, w.ownedStartMs, w.ownedEndMs, w.skip]),
     ).toEqual([
-      [0, 0, true],
-      [19.5 * MIN + 1_000, 20 * MIN + 1_000, false],
-      [44 * MIN + 1_000, 44.5 * MIN + 1_000, false],
+      [0, 0, 11 * MIN + 1_000, undefined],
+      [
+        10.5 * MIN + 1_000,
+        11 * MIN + 1_000,
+        40 * MIN,
+        { startMs: 11 * MIN + 1_000, endMs: 26 * MIN - 1_000 },
+      ],
     ]);
+    expect(sentMs(early[1]!)).toBe(30_000 + 14 * MIN + 1_000);
+    // A pause longer than a window is never sent, whole or in part.
+    const long = planWindows(70 * MIN, [
+      { startMs: 0, endMs: 10 * MIN },
+      { startMs: 60 * MIN, endMs: 70 * MIN },
+    ]);
+    expect(long.map((w) => sentMs(w))).toEqual([
+      10 * MIN + 1_000,
+      30_000 + 10 * MIN + 1_000,
+    ]);
+    // Silence before the first speech and after the last is not sent; the
+    // windows still own the whole track.
+    const edges = planWindows(50 * MIN, [
+      { startMs: 5 * MIN, endMs: 20 * MIN },
+    ]);
+    expect(
+      edges.map((w) => [w.startMs, w.endMs, w.ownedStartMs, w.ownedEndMs]),
+    ).toEqual([[5 * MIN - 1_000, 20 * MIN + 1_000, 0, 50 * MIN]]);
     // A short track is one window; a silent one is never sent.
     expect(planWindows(10 * MIN, [])).toEqual([
       {
@@ -284,10 +319,10 @@ describe("energy gate", () => {
     );
     const tags = overlapTags(system);
     expect(tags.length).toBe(200);
-    expect(tags[49]).toBe(false);
-    expect(tags[50]).toBe(true);
-    expect(tags[109]).toBe(true); // 180 ms after the system went quiet
-    expect(tags[111]).toBe(false);
+    expect(tags[49]).toBe(0);
+    expect(tags[50]).toBe(1);
+    expect(tags[109]).toBe(1); // 180 ms after the system went quiet
+    expect(tags[111]).toBe(0);
     expect(
       tagBleed(
         [
@@ -299,7 +334,7 @@ describe("energy gate", () => {
       ),
     ).toEqual([true, false, false]);
     // Quiet system noise below -50 dBFS tags nothing.
-    expect(overlapTags(tone(1_000, -55)).some(Boolean)).toBe(false);
+    expect(overlapTags(tone(1_000, -55)).some((tag) => tag === 1)).toBe(false);
   });
 
   describe("turns", () => {
@@ -893,7 +928,7 @@ describe("Markdown and search chunks", () => {
       speakers,
       segments,
       summary: {
-        tldr: "Agreed on the plan.",
+        tldr: "Agreed on the plan at https://plan.example, www.plan.example or sam@plan.example.",
         markdown:
           "## Decisions\n- Ship it ![](https://track.example/p.png) [docs](https://x.example) <img src=x> <https://y.example> www.z.example sam@z.example \\[kept]",
       },
@@ -913,12 +948,13 @@ describe("Markdown and search chunks", () => {
         "",
         '# Q3 "launch" review',
         "",
-        "> Agreed on the plan.",
+        // No bare URL, www host or email links: a word joiner sits inside.
+        "> Agreed on the plan at https:\u2060//plan.example, www\u2060.plan.example or sam\u2060@plan.example.",
         "",
         "## Summary",
         "",
         // Speech cannot make the summary link, load or run anything.
-        "## Decisions\n- Ship it !\\[\\](https\\://track.example/p.png) \\[docs\\](https\\://x.example) \\<img src=x> \\<https\\://y.example> www\\.z.example sam\\@z.example \\[kept\\]",
+        "## Decisions\n- Ship it !\\[\\](https:\u2060//track.example/p.png) \\[docs\\](https:\u2060//x.example) \\<img src=x> \\<https:\u2060//y.example> www\u2060.z.example sam\u2060@z.example \\[kept\\]",
         "",
         "## Transcript",
         "",
@@ -929,7 +965,7 @@ describe("Markdown and search chunks", () => {
       ].join("\n"),
     );
     // Inert twice is inert once: a summary stored inert renders the same.
-    const inert = inertMarkdown("[a](http://b) \\[c] <d>");
+    const inert = inertMarkdown("[a](http://b) \\[c] <d> e@f.example www.g");
     expect(inertMarkdown(inert)).toBe(inert);
     expect(yamlString("a\u2029b")).toBe('"a\\u2029b"');
     expect(escapeInline("# heading | cell `x`")).toBe(
@@ -1157,5 +1193,11 @@ describe("flac codec", () => {
     const rate = window.slice();
     rate[42 + 2] = (rate[42 + 2]! & 0xf0) | 4; // 8 kHz rate code
     expect(refused(rate)).toBe("unsupported_format");
+  });
+  test("a frame end is found past 256 MiB into a 4-hour track", () => {
+    // 2^31 bits in: a 32-bit mask would wrap negative here.
+    expect(alignedBits(2 ** 31 + 1)).toBe(2 ** 31 + 8);
+    expect(alignedBits(2 ** 31 + 8)).toBe(2 ** 31 + 8);
+    expect(alignedBits(MAX_TRACK_BYTES * 8 - 3)).toBe(MAX_TRACK_BYTES * 8);
   });
 });

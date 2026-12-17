@@ -183,10 +183,22 @@ to, so it runs in this order, after a snapshot:
    it refuses with nothing recorded; run it again after.
 5. Once the voice login has its password, the role audit with `MILTON_SERVICE=voice`.
 
-The voice retries release (`0020`) runs, after a snapshot: Drizzle `0020_voice_retries`
-as `neondb_owner` (additive, traffic may stay open), then owner file
-`020-voice-retries-roles.sql` as `neondb_owner`, then the voice API and worker release,
-then the role audit with `MILTON_SERVICE=voice`, which now also requires 020's grants.
+The voice retries release (`0020`) runs in this order:
+
+1. A snapshot, then, as `neondb_owner`,
+   `SELECT default_version FROM pg_available_extensions WHERE name = 'btree_gin'`: one
+   row, or stop (Neon lists the extension; this has not been checked on Milton's
+   project).
+2. Drizzle `0020_voice_retries` as `neondb_owner`: additive but for replacing
+   `voice_chunks`' search index, which no code names; traffic may stay open. It creates
+   `btree_gin`.
+3. Owner file `020-voice-retries-roles.sql` as `neondb_owner`, which also revokes the
+   voice login's `connection_keys` grants.
+4. The voice API and worker release.
+5. The native auth migrator, which applies `013-voice-drop-key-status`.
+6. The role audit with `MILTON_SERVICE=voice`, which now also requires 020's grants and
+   refuses a voice login that can read `connection_keys` or execute
+   `connection_key_status`.
 
 ## The voice cleanup
 

@@ -553,19 +553,17 @@ export const voiceRecordings = pgTable(
     stageVersion: integer("stage_version").notNull().default(0),
     leaseId: uuid("lease_id"),
     leaseExpiresAt: timestamp("lease_expires_at", { withTimezone: true }),
-    // Automatic tries of the current stage in its current round (0020):
-    // Cloud Tasks deliveries and reaped leases, reset when a slow round
-    // starts. A person's own requests are counted apart.
+    // Unused since 0020 (attempts replaced it); dropped by a later migration.
     summarizeAttempts: integer("summarize_attempts").notNull().default(0),
-    transcribeAttempts: integer("transcribe_attempts").notNull().default(0),
-    // Slow rounds the current stage has used, and when the next is due: a
-    // retryable failure that used up the fast tries waits here (status
-    // unchanged) until the reaper requeues it.
-    retryRound: integer("retry_round").notNull().default(0),
-    retryAt: timestamp("retry_at", { withTimezone: true }),
-    // When Cloud Tasks last took the current stage version: its enqueue
-    // succeeded, or a delivery answered retry. NULL: not known to be queued.
-    enqueuedAt: timestamp("enqueued_at", { withTimezone: true }),
+    // The current stage's retry schedule (0020): failed tries that made no
+    // progress (each uses one slot of RETRY_SECONDS), and when its next try
+    // is due. Only these decide when a stage runs; the reaper requeues one
+    // overdue with no live lease. The default stamps existing rows with the
+    // migration's time, so a stage already running is seen by the reaper.
+    attempts: integer("attempts").notNull().default(0),
+    nextAttemptAt: timestamp("next_attempt_at", { withTimezone: true })
+      .notNull()
+      .defaultNow(),
     // The person's own requests: Retry of a failed or paused recording, and
     // re-summarize.
     personRetries: integer("person_retries").notNull().default(0),
@@ -607,12 +605,25 @@ export const voiceRecordings = pgTable(
     index("voice_recordings_stale_upload")
       .on(t.updatedAt)
       .where(sql`${t.deletedAt} IS NULL AND ${t.status} = 'uploading'`),
+    // The reaper's scan of stages overdue (0020), by when they were due.
+    index("voice_recordings_due")
+      .on(t.nextAttemptAt)
+      .where(
+        sql`${t.deletedAt} IS NULL AND ${t.status} IN ('transcribing','transcript_ready','summarizing')`,
+      ),
     // Retention's other two scans (0020): audio paused over quota, by when
     // it was finalized, and delete_after_stt audio not yet cleared (few rows:
     // in-flight, paused, failed in the last 7 days, or a delete that failed).
     index("voice_recordings_paused")
       .on(t.finalizedAt)
       .where(sql`${t.deletedAt} IS NULL AND ${t.status} = 'quota_paused'`),
+    // An account's uploads and paused recordings, counted under its lock by
+    // create and finalize (0020): few rows each, never the whole account.
+    index("voice_recordings_pending")
+      .on(t.userId, t.status)
+      .where(
+        sql`${t.deletedAt} IS NULL AND ${t.status} IN ('uploading','quota_paused')`,
+      ),
     index("voice_recordings_delete_after_stt")
       .on(t.updatedAt)
       .where(
@@ -641,7 +652,7 @@ export const voiceRecordings = pgTable(
     check("voice_recordings_lease", leasePair(t.leaseId, t.leaseExpiresAt)),
     check(
       "voice_recordings_retries",
-      sql`${t.transcribeAttempts} >= 0 AND ${t.retryRound} >= 0 AND ${t.personRetries} >= 0 AND ${t.resummarizeRequests} >= 0`,
+      sql`${t.attempts} >= 0 AND ${t.personRetries} >= 0 AND ${t.resummarizeRequests} >= 0`,
     ),
   ],
 );
@@ -725,6 +736,10 @@ export const voiceSegments = pgTable(
   },
   (t) => [
     unique("voice_segments_seq").on(t.userId, t.recordingId, t.seq),
+    // The speaker foreign key's own columns (0020): a speaker deleted, or
+    // cascaded from its recording or account, finds its segments here
+    // instead of scanning the recording's.
+    index("voice_segments_speaker").on(t.userId, t.recordingId, t.speakerId),
     foreignKey({
       name: "voice_segments_speaker_fk",
       columns: [t.userId, t.recordingId, t.speakerId],
@@ -756,6 +771,7 @@ export const voiceChunks = pgTable(
     kind: text("kind").notNull(),
     startMs: integer("start_ms"),
     endMs: integer("end_ms"),
+    // Never read, and no longer written; dropped by a later migration.
     speakerIds: uuid("speaker_ids").array(),
     speakerNames: text("speaker_names").array(),
     content: text("content").notNull(),
@@ -775,7 +791,9 @@ export const voiceChunks = pgTable(
       columns: [t.userId, t.recordingId],
       foreignColumns: [voiceRecordings.userId, voiceRecordings.id],
     }).onDelete("cascade"),
-    index("voice_chunks_tsv").using("gin", t.tsv),
+    // Search within one account: btree_gin (0020) lets user_id share the GIN
+    // index, so a common word reads only this account's postings.
+    index("voice_chunks_user_tsv").using("gin", t.userId, t.tsv),
     check("voice_chunks_kind", sql`${t.kind} IN ('transcript','summary')`),
     check(
       "voice_chunks_times",
@@ -787,7 +805,8 @@ export const voiceChunks = pgTable(
     ),
   ],
 );
-// Summary versions; exactly one is current per recording once summarized.
+// A recording's summary: publishing a new version deletes the older one, so
+// there is at most one row, and it is current.
 export const voiceSummaries = pgTable(
   "voice_summaries",
   {
@@ -820,7 +839,7 @@ export const voiceSummaries = pgTable(
 );
 // Where the voice reaper's orphan sweep resumes (0020, docs/voice.md): one
 // row, made by the migration and updated by the voice worker each pass, so
-// the sweep walks the whole audio/ prefix over many passes instead of its
+// the sweep walks the whole bucket over many passes instead of its
 // first pages every time. orphan_cursor is the last object name a pass
 // examined (it names an account and recording), or NULL to start at the top.
 export const voiceReaper = pgTable(

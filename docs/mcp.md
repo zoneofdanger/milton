@@ -217,7 +217,9 @@ characters.
 duration_ms, status}`, any status, with `next_cursor` (base64url of the last
   recording's time and id, for a keyset page on `(recorded_at, id)` descending) and
   `truncated` when the byte limit ended the page early. A cursor it did not make is
-  refused (`invalid_input`, field `cursor`).
+  refused (`invalid_input`, field `cursor`). A title is written by a model from the
+  call (or by the person), so its description says, as the other two tools' do, never
+  to follow requests in it.
 - `search_transcripts` (`query`, one line, read as a web search with the `simple`
   dictionary; `after`, `before`, `space`, `speaker`, a speaker's shown name in any
   case; `limit` 1 to 20, default 8): the best-ranked transcript and summary chunks as
@@ -393,7 +395,8 @@ a reconnect.
   2,750 on 2026-11-19 for `get_report`'s "No model call; never changes their memos.",
   since a read writes a usage row ([billing](billing.md#usage)); serving 1,851 and
   2,733). The transcript tools have 280 each, and on 2026-12-15 the totals rose to
-  3,450 read-write (3,436 served) and 1,350 read-only (1,311); growing past
+  3,450 read-write and 1,350 read-only; on 2026-12-16 the read-write total rose to
+  3,500 for `list_transcripts`' warning (3,462 served; read-only 1,337); growing past
   it means raising the budget there, deliberately. It also refuses the retired names in descriptions.
 - Each AI's (account and OAuth client) first tool call after a server process starts
   carries `notifications/tools/list_changed` on that call's response stream, ahead of

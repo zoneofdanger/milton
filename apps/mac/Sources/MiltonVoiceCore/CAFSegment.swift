@@ -184,7 +184,11 @@ public enum CAFSegment {
         }
         if unsealed || torn > 0 {
             try CAFSegmentWriter.patchDataSize(fd: fd, frames: frames)
-            if fcntl(fd, F_FULLFSYNC) != 0 { fsync(fd) }
+            // The caller journals the segment as recovered next: a repair that never reached
+            // the disk throws instead, as `CAFSegmentWriter.flushDurably` does.
+            if fcntl(fd, F_FULLFSYNC) != 0 {
+                guard fsync(fd) == 0 else { throw io("fsync", url) }
+            }
         }
         return CAFRecoveryResult(frames: frames, tornBytesDropped: torn, wasUnsealed: unsealed, headerValid: true)
     }

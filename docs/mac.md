@@ -313,7 +313,8 @@ signed for distribution yet; the voice API it calls has been live since 2026-12-
   there is no such file (`FileProbe`, an `lstat` answering `ENOENT`); a path it cannot look
   at is unreadable, never absent. Nothing uploads or deletes it until the
   person chooses. Upload anyway recovers the open segments (dropping a torn trailing
-  frame), seals the recording, and it is trimmed and encoded, its encode proved lossless,
+  frame; each repair is synced to disk before the journal calls it recovered, and one that
+  cannot be synced fails, leaving the recording held), seals the recording, and it is trimmed and encoded, its encode proved lossless,
   and uploaded; with an unreadable segment it refuses and the recording stays held with
   that file as found (finalize would delete it with the folder), for Reveal Audio or
   Discard. Only a recording whose files prove it holds no audio

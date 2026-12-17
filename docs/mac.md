@@ -278,13 +278,23 @@ signed for distribution yet; the voice API it calls has been live since 2026-12-
 - On sleep (`NSWorkspace.willSleepNotification`) the inputs stop first (within 0.2 s),
   then the capture queue gets 2 s to write what it holds, write the converters' tails and
   seal the open segments locally, with no network call. Only then is the recording sealed
-  as whole. If the inputs would not stop or that has not finished in time, the handler
+  as whole. If the inputs would not stop in time (the device queue is busy, say with a
+  start), the recording is cut short but loses nothing already captured: the capture queue
+  still gets its 2 s to write all it holds and the tails, then the recording is marked
+  damaged ("Cut short when the Mac slept"). If that has not finished in time, the handler
   does not wait: it marks the recording interrupted without taking the lock a stalled
   write holds and returns. The write in progress finishes, nothing more is written, and
-  the end queued behind it seals what is on disk and marks the recording damaged ("Cut
-  short when the Mac slept"), for Upload anyway or Discard. macOS documents no deadline
+  the end queued behind it seals what is on disk and marks the recording damaged, for
+  Upload anyway or Discard. macOS documents no deadline
   for that notification; the 30 s it allows an IOKit client to acknowledge sleep (QA1340)
   is the bound these budgets stay well inside.
+- A sleep while a recording is starting never lets it carry on across the sleep. Before
+  its devices start, the start stops: nothing starts after the wake, and a recording
+  already made for it is closed as a failed start (discarded only if provably empty).
+  Once its devices are starting, the capture being started is sealed by the same sleep
+  seal as a running recording; when its start returns it never becomes the active
+  recording, its devices are stopped and its end is awaited, and a device start that had
+  not begun by then starts no device.
 - At launch, on wake and before each recording starts, crash recovery (off the main
   thread, one pass at a time; a pass that fails is shown) looks for recordings still
   `recording`: never sealed, because the
@@ -547,8 +557,10 @@ Checked only by hand or not at all, because tests cannot reach the hardware or s
   termination request arriving while one waits);
 - the sleep seal's timing on a real sleep with live devices (whether 2 s to drain and seal
   is ever needed, or ever too little), the interrupted seal against a disk that really
-  stalls (tested only with writes slowed inside the session's lock), and resuming after
-  real sleep and network loss;
+  stalls (tested only with writes slowed inside the session's lock), a sleep arriving while
+  real devices start (only the seal with the device queue held busy is tested; the app's
+  handling of the start around it has never run), and resuming after real sleep and
+  network loss;
 - how long a first sync of hundreds of transcripts takes now: one disk barrier per page
   is by construction, not measured;
 - the transcript replace's fallback for a volume that cannot swap (`RENAME_SWAP` answering

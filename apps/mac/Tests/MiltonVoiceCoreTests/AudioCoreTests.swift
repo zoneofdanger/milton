@@ -336,6 +336,31 @@ final class AudioCoreTests: TempDirTestCase {
         XCTAssertEqual(try j.segments(s.id).map(\.state), ["sealed"], "what reached the disk is sealed")
     }
 
+    /// A sleep while the device queue is still busy (a start bringing the devices up): the
+    /// inputs cannot be stopped in time, so the recording is cut short and never continues as
+    /// healthy, but nothing already captured is lost: what the capture queue holds and the
+    /// converter's tail are written before it is ended damaged.
+    func testASleepWhileTheDevicesStartKeepsWhatWasCaptured() throws {
+        let j = try RecoveryJournal(directory: tmp.appendingPathComponent("j"))
+        let s = try RecordingSession(journal: j, captureMode: .micOnly)
+        let engine = CaptureEngine(session: s) { _ in }
+        let fmt = AVAudioFormat(standardFormatWithSampleRate: 48_000, channels: 2)!
+        try engine.prepareForTesting(micFormat: fmt, systemFormat: nil)
+        let release = engine.stallLifecycleForTesting()
+        defer { release() }
+        let buf = AVAudioPCMBuffer(pcmFormat: fmt, frameCapacity: 4_800)!
+        buf.frameLength = 4_800
+        for c in 0..<2 { for i in 0..<4_800 { buf.floatChannelData![c][i] = 0.3 * sin(Float(i) * 0.06) } }
+        for _ in 0..<10 { engine.deliverForTesting(track: "mic", buf, hostTime: HostClock.now) } // 1 s
+        let report = try engine.sealForSleep(stopBudget: 0.05, budget: 1)
+        XCTAssertEqual(report.interrupted, "the Mac went to sleep before capture had stopped")
+        XCTAssertEqual(Double(s.frames("mic")), 16_000, accuracy: 2, "every buffer and the tail written")
+        let r = try XCTUnwrap(j.recording(s.id))
+        XCTAssertEqual(r.state, .damaged)
+        XCTAssertEqual(r.sealedReason, CaptureEngine.sleepInterrupted)
+        XCTAssertEqual(try j.segments(s.id).map(\.state), ["sealed"])
+    }
+
     /// While a stalled write from an interrupted sleep seal still runs, neither the wake's
     /// recovery pass nor Upload anyway touches the recording: its writer still holds the
     /// open segment. Once the writer ends, the person can upload what is there.

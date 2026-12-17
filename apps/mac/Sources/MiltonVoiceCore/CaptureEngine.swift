@@ -355,6 +355,9 @@ public final class CaptureEngine: @unchecked Sendable {
     }
 
     private func startLocked(runPermissionProbe: Bool) throws {
+        // A sleep seal (or a failure) that stopped this capture before its start reached the
+        // device queue: no device starts after it.
+        guard !stopped else { throw VoiceError.audio("capture was stopped before its devices started") }
         let captureSystem = session.captureMode == .dualTrack
         routeMonitor = RouteChangeMonitor(engine: engine) { [weak self] kind, _, _ in
             guard let self else { return }
@@ -753,25 +756,40 @@ public final class CaptureEngine: @unchecked Sendable {
     /// covers a checkpoint's and the seal's F_FULLFSYNCs on a slow or busy disk, and a queue
     /// busy longer than that is stuck, not draining. Every wait here is bounded: this method
     /// returns within about `stopBudget + budget` whatever the disk does.
+    ///
+    /// Inputs that do not stop in time (the device queue is busy: a start still bringing the
+    /// devices up, or a rebuild) cut the recording short, but not what was already captured:
+    /// the capture queue still gets its budget to write everything it holds and the
+    /// converters' tails, then marks the recording interrupted and ends it damaged; a buffer
+    /// arriving after that is dropped. Only if that too runs out of time is it interrupted at
+    /// once as above.
     public func sealForSleep(stopBudget: Double = 0.2, budget: Double = 2) throws -> RecordingSession.SealReport {
         let t0 = monotonicSeconds()
         let inputsStopped = DispatchSemaphore(value: 0)
         lifecycle.async { [self] in teardownLocked(); inputsStopped.signal() }
-        guard inputsStopped.wait(timeout: .now() + stopBudget) == .success else {
-            return interruptForSleep("the Mac went to sleep before capture had stopped", since: t0)
-        }
+        let cutShort: String? = inputsStopped.wait(timeout: .now() + stopBudget) == .success
+            ? nil : "the Mac went to sleep before capture had stopped"
         final class Outcome: @unchecked Sendable { var result: Result<RecordingSession.SealReport, Error>? }
         let outcome = Outcome()
         let ended = DispatchSemaphore(value: 0)
         work.async { [self] in
-            outcome.result = Result { try endLocked(reason: "will_sleep", trimAt: nil) }
+            outcome.result = Result {
+                if let cutShort { // everything captured so far written first, then cut short
+                    drainConverter("mic")
+                    drainConverter("system")
+                    session.interrupt(reason: Self.sleepInterrupted, error: cutShort)
+                }
+                return try endLocked(reason: "will_sleep", trimAt: nil)
+            }
             ended.signal()
         }
         // The semaphore orders the write of `outcome` before this read.
         guard ended.wait(timeout: .now() + budget) == .success, let result = outcome.result else {
-            return interruptForSleep("the Mac went to sleep before the last audio was written", since: t0)
+            return interruptForSleep(cutShort ?? "the Mac went to sleep before the last audio was written", since: t0)
         }
-        return try result.get()
+        var report = try result.get()
+        report.interrupted = cutShort
+        return report
     }
 
     /// Cuts the recording short without waiting on the capture queue or the session's lock,
@@ -825,6 +843,13 @@ public final class CaptureEngine: @unchecked Sendable {
     func stallWorkForTesting() -> () -> Void {
         work.suspend()
         return { self.work.resume() }
+    }
+
+    /// Holds the device queue, as a start still bringing the devices up does; call the result
+    /// to let it go on.
+    func stallLifecycleForTesting() -> () -> Void {
+        lifecycle.suspend()
+        return { self.lifecycle.resume() }
     }
 }
 

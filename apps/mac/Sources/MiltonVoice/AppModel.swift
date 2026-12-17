@@ -60,6 +60,12 @@ final class AppModel {
     /// Set once a start in flight has finished checking recordings left open and goes on to
     /// make its recording and start the devices: only then does Quit wait for it.
     @ObservationIgnored private var startMakingRecording = false
+    /// The capture a start in flight is bringing up, from just before its devices start until
+    /// it is the active recording or has failed, so a sleep meanwhile seals it (`sealForSleep`).
+    @ObservationIgnored private var startingCapture: CaptureEngine?
+    /// Set by a sleep that arrived while a start was in flight: that start then never makes
+    /// its recording the active one (`start`).
+    @ObservationIgnored private var sleptWhileStarting = false
     var recordingStartedAt: Date?
     var levels = CaptureEngine.Levels()
     var captureMode: CaptureMode {
@@ -352,6 +358,7 @@ final class AppModel {
     func start() {
         guard !isRecording, !isStarting, !isQuitting, let store else { return }
         isStarting = true
+        sleptWhileStarting = false
         starting = Task {
             defer { isStarting = false; startMakingRecording = false }
             if CapturePermissions.microphone == .notDetermined { _ = await CapturePermissions.requestMicrophone() }
@@ -367,15 +374,32 @@ final class AppModel {
                     return
                 }
                 guard !isQuitting else { return } // the app is ending: nothing new starts
+                // The Mac slept before anything was made (say during the permission prompt):
+                // nothing starts after the wake on its own.
+                guard !sleptWhileStarting else { lastError = Self.sleptBeforeStart; return }
                 startMakingRecording = true // checked and set with no await between: Quit waits from here
                 // Unowned when no account is confirmed: it waits for the person to add it.
                 let s = try await store.newRecording(captureMode: captureMode, accountKey: accountKey)
                 created = s
+                // Slept while it was being made: closed below as a start that failed.
+                if sleptWhileStarting { throw VoiceError.audio("the Mac went to sleep as it was starting") }
                 let engine = CaptureEngine(session: s, onEvent: eventSink(for: s.id))
                 engineMade = engine
                 session = s // before start, so its first events are this recording's
                 systemAudio = .pending
+                startingCapture = engine // from here a sleep seals it (`sealForSleep`)
                 try await Self.offMain { try engine.start() } // devices start off the main actor
+                startingCapture = nil
+                if sleptWhileStarting {
+                    // The Mac slept while the devices were starting: `sealForSleep` ended it as
+                    // a sleep during a recording does (sealed, or cut short with everything
+                    // captured written), so it never becomes the active recording. Its devices
+                    // are stopped and its end awaited here, tracked like any capture ending.
+                    session = nil
+                    if lastError == nil { lastError = "Recording stopped: the Mac went to sleep as it was starting." }
+                    endOffMain(s.id) { _ = try? await Self.offMain { try engine.stop(reason: "will_sleep") } }
+                    return
+                }
                 capture = engine
                 isRecording = true
                 recordingStartedAt = Date()
@@ -386,8 +410,9 @@ final class AppModel {
                 // as recording: stop it now, as the failure asked.
                 if let why = failedCaptures[s.id] { captureFailed(why) }
             } catch {
-                lastError = "Recording could not start: \(error)"
+                lastError = sleptWhileStarting ? Self.sleptBeforeStart : "Recording could not start: \(error)"
                 session = nil
+                startingCapture = nil
                 // Start failed before the recording began. Its capture ends as a failed one
                 // does (inputs stopped, what was queued written, held damaged), and it is
                 // discarded only if its files prove it holds no audio: devices that started
@@ -412,6 +437,8 @@ final class AppModel {
             }
         }
     }
+
+    static let sleptBeforeStart = "Recording did not start: the Mac went to sleep as it was starting."
 
     /// Delivers one capture's events to `handle`, tagged with its recording.
     private func eventSink(for id: String) -> @Sendable (CaptureEngine.Event) -> Void {
@@ -528,18 +555,23 @@ final class AppModel {
         lastError = "Recording stopped: \(why). What was recorded is kept on this Mac; choose Upload anyway or Discard."
     }
 
-    /// `willSleep`: seal the open segments locally (F_FULLFSYNC, no network) right now.
+    /// `willSleep`: seal the open segments locally (F_FULLFSYNC, no network) right now. A
+    /// start in flight is told (`sleptWhileStarting`) and never carries on across the sleep;
+    /// one whose devices are starting is sealed here exactly as a running recording is.
     private func sealForSleep() {
-        guard isRecording, let engine = capture, let id = session?.id else { return }
+        if isStarting { sleptWhileStarting = true }
+        guard let engine = isRecording ? capture : startingCapture, let id = session?.id else { return }
         do {
             if let why = try engine.sealForSleep().interrupted {
                 lastError = "The recording was cut short: \(why). What was recorded is kept on this Mac; choose Upload anyway or Discard."
-                // Its end is queued behind the stalled write: crash recovery waits for it.
-                endOffMain(id) { _ = try? await Self.offMain { engine.waitUntilEnded() } }
+                // Its end may be queued behind a stalled write: crash recovery waits for it. A
+                // start in flight waits for it itself once its devices have started.
+                if isRecording { endOffMain(id) { _ = try? await Self.offMain { engine.waitUntilEnded() } } }
             }
         } catch {
             lastError = "The recording could not be saved as the Mac went to sleep: \(Self.describe(error)). Milton Voice checks it after waking."
         }
+        guard isRecording else { return } // a start in flight finishes this itself (`start`)
         isRecording = false
         capture = nil
         session = nil

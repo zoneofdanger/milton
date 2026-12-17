@@ -136,7 +136,9 @@ public final class RecordingSession: @unchecked Sendable {
     /// the commit leaves the journal at the previous, lower counts.
     public func checkpoint() throws {
         lock.lock(); defer { lock.unlock() }
-        guard !isInterrupted else { return }
+        // Once the recording has ended its exclusion is released and packaging may be reading
+        // it: a writer whose seal failed is left as it is, for recovery to measure.
+        guard ended == nil, !isInterrupted else { return }
         let open = writers.filter { !$0.value.sealed }
         guard !open.isEmpty || !pendingAnchors.isEmpty else { return }
         for w in open.values { try w.flushDurably() }
@@ -179,7 +181,9 @@ public final class RecordingSession: @unchecked Sendable {
     /// sample count now, so the caller (the capture queue, once the old converter's tail is
     /// written) names exactly where the new clock begins.
     public func addDiscontinuity(track: String, kind: String, detail: String, hostTime: UInt64) throws {
-        let at = frames(track)
+        lock.lock(); defer { lock.unlock() }
+        guard ended == nil else { return } // a rebuild finishing after the end journals nothing
+        let at = totals[track] ?? 0
         try journal.run("INSERT INTO route_changes(recording_id, host_time, mic_sample, system_sample, kind, detail) VALUES(?,?,?,?,?,?)",
                         [.text(id), .int(Int64(bitPattern: hostTime)), track == "mic" ? .int(at) : .null,
                          track == "system" ? .int(at) : .null, .text(kind), .text(detail)])

@@ -457,6 +457,7 @@ export function createVoiceWorker(
           recordingId: lease.recordingId,
           captureMode: lease.recording.capture_mode,
           tracks,
+          personRetries: lease.recording.person_retries,
         },
       );
     } catch (error) {

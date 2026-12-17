@@ -301,7 +301,7 @@ twice.
   fails without paying. One blocked window fails the recording.
 - **Unreadable.** A `malformed_response` keeps a count for that window. The next try is
   due after `RETRY_SECONDS[count - 1]`, and the `UNREADABLE_TRIES`th fails the
-  recording.
+  recording. A person's Retry starts every window's count again.
 - **Kept windows.** Each transcript is kept under `stt-raw/`, named by a hash of the
   track, provider and bounds, so a later try or Retry within the bucket's day reads it
   instead of paying again. It is used only at `KEPT_VERSION`; one missing, damaged or

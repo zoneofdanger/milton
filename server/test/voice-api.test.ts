@@ -1993,6 +1993,18 @@ test("a window whose paid reply cannot be read fails after UNREADABLE_TRIES call
         error_code: "malformed_response",
       },
     ]);
+    // The person's Retry, while the count is still stored, starts it again:
+    // the window is called once more, and that reply is its first.
+    expect(
+      (await f.call(token, "POST", `/v1/recordings/${id}/retry`)).status,
+    ).toBe(200);
+    expect((await f.runTask(f.tasks.queued.length - 1)).body).toEqual({
+      status: "retry",
+    });
+    expect(unreadable).toBe(UNREADABLE_TRIES + 1);
+    expect(await state()).toEqual([
+      { status: "transcribing", attempts: 1, error_code: "malformed_response" },
+    ]);
   } finally {
     quiet.mockRestore();
     await f.local.dispose();
@@ -2963,6 +2975,7 @@ test("a call returned as one part per track is stored as alternating turns, blee
       userId: "fixture-user",
       recordingId: "3f2b8c1e-7a4d-4e2f-9b6a-0c1d2e3f4a5b",
       captureMode: "dual_track",
+      personRetries: 0,
       tracks,
     },
   );
@@ -3121,6 +3134,7 @@ test("after a long pause a window sends the 30 s before the cut spliced to the n
       userId: "fixture-user",
       recordingId: "3f2b8c1e-7a4d-4e2f-9b6a-0c1d2e3f4a5b",
       captureMode: "mic_only",
+      personRetries: 0,
       tracks: [
         {
           role: "system",
@@ -3225,6 +3239,7 @@ test("a spliced window cut off is split, and split again, over the speech it sen
       userId: "fixture-user",
       recordingId: "8d1c2b3a-4e5f-4a6b-9c7d-0e1f2a3b4c5d",
       captureMode: "mic_only",
+      personRetries: 0,
       tracks: [
         {
           role: "system",
@@ -3301,6 +3316,7 @@ test("a kept window is read past fields it does not know; one of another version
         userId: "fixture-user",
         recordingId: "3f2b8c1e-7a4d-4e2f-9b6a-0c1d2e3f4a5b",
         captureMode: "mic_only",
+        personRetries: 0,
         tracks: [
           {
             role: "mic",

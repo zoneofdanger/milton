@@ -143,9 +143,14 @@ export function lifecycle({
       let latest = op;
       try {
         return {
-          operation: await advanceOperation(config, op, (next) => {
-            latest = next;
-          }),
+          operation: await advanceOperation(
+            config,
+            op,
+            (next) => {
+              latest = next;
+            },
+            "request",
+          ),
           failed: false,
         };
       } catch (error) {
@@ -392,11 +397,11 @@ export async function advanceOperation(
   config: AdvanceConfig,
   original: Pick<Operation, "operation_id" | "requester_hash">,
   onProgress: ((op: Operation) => void) | undefined,
-  /** Given only by milton-finish, the voice purge's one caller
-   * (finishPurge). Without it (a person's request) a deletion that needs the
-   * purge stops after Stripe's step, not finished, and milton-finish goes
-   * on. */
-  finish?: FinishPurge,
+  /** Who calls: "request" for a person's request, which stops a deletion
+   * that needs the purge after Stripe's step, not finished, for
+   * milton-finish to go on; milton-finish, the voice purge's one caller,
+   * passes its purge (finishPurge). */
+  finish: "request" | FinishPurge,
 ) {
   const read = async () =>
     operationSchema.parse(
@@ -434,7 +439,9 @@ export async function advanceOperation(
     const voiceRequired = await voicePurgeRequired(config, op);
     if (voiceRequired && finish === "unconfigured") throw unavailable();
     const purge =
-      voiceRequired && finish !== "unconfigured" ? finish : undefined;
+      voiceRequired && finish !== "unconfigured" && finish !== "request"
+        ? finish
+        : undefined;
     // The billing store's calls, inside this phase's transaction.
     const scoped = (connection: StoreDatabase, tx: StoreSession) => ({
       ...config,

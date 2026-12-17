@@ -22,6 +22,7 @@ import {
   POST_ERASE_SWEEPS,
   PURGE_BUDGET_MS,
   PURGE_ROW_BATCH,
+  PURGE_STEP_MIN_MS,
   STAGE_TIMEOUT_MS,
   stageFailedLine,
   stageOverdueLine,
@@ -41,6 +42,7 @@ import {
   parseSummaryResponse,
   SummarizeError,
 } from "@milton/voice/summarize/gemini-summarize";
+import { decodeFlac, encodeFlacVerbatim } from "@milton/voice/flac-codec";
 import { voiceTranscripts } from "../src/store/voice-mcp";
 import type { StoreSession } from "../src/store/database";
 import { createGeminiTranscriptionProvider } from "@milton/voice/stt/gemini-transcribe";
@@ -1328,6 +1330,83 @@ test("a pre-erase whose aborts run out its budget still records the uploads it e
     setSystemTime();
     abort.mockRestore();
     logged.mockRestore();
+    printed.mockRestore();
+    await f.local.dispose();
+  }
+});
+
+test("a pre-erase starts no batch of rows with too little of its budget left to finish it, and says it made progress", async () => {
+  const f = await voiceFixture();
+  const printed = spyOn(console, "log").mockImplementation(() => {});
+  const deletePrefix = f.gcs.client.deletePrefix;
+  const sweep = spyOn(f.gcs.client, "deletePrefix");
+  const transaction = spyOn(f.local.db, "transaction");
+  try {
+    const { userId } = await f.account("voice-purge-margin");
+    await f.local.db.query(
+      sql`INSERT INTO voice_recordings(id,user_id,sync_seq,capture_mode,audio_retention,status,recorded_at)
+        VALUES(gen_random_uuid(),${userId},1,'mic_only','keep','ready',now())`,
+    );
+    f.gcs.put(`audio/${userId}/${crypto.randomUUID()}/mic.flac`, mic);
+    await f.local.pg.exec(
+      `CREATE ROLE milton_voice_runtime; ${await Bun.file(new URL("../migrations/019-voice-purge.up.sql", import.meta.url)).text()}`,
+    );
+    const operationId = crypto.randomUUID();
+    await f.local.db.query(
+      sql`INSERT INTO milton_app.lifecycle(operation_id,issuer,subject,incarnation,user_id,requester_hash,kind,progress)
+        VALUES(${operationId}::uuid,'fixture','voice-purge-margin','1',${userId},${"0".repeat(64)},'delete','stripe-ended')`,
+    );
+    const preErase = async () =>
+      (
+        await f.worker(
+          new Request("http://worker.example/internal/voice/purge-user", {
+            method: "POST",
+            headers: { Authorization: `Bearer ${PURGE_SECRET}` },
+            body: JSON.stringify({
+              operation_id: operationId,
+              user_id: userId,
+              phase: "pre-erase",
+            }),
+          }),
+        )
+      ).json();
+    const rows = async () =>
+      (
+        await f.local.db.query(
+          sql`SELECT 1 FROM voice_recordings WHERE user_id=${userId}`,
+        )
+      ).length;
+    // The recording changed just now, so the first call only marks.
+    expect(await preErase()).toEqual({ finished: false });
+    await f.local.db.query(
+      sql`UPDATE voice_accounts SET writes_settle_at=now()-interval '1 second' WHERE user_id=${userId}`,
+    );
+    // The sweep deletes the object and leaves a second less than the margin:
+    // no batch starts, and the call says it got somewhere.
+    let afterSweep = 0;
+    sweep.mockImplementation(async (prefix, options) => {
+      const done = await deletePrefix.call(f.gcs.client, prefix, options);
+      if (!afterSweep)
+        setSystemTime(
+          new Date(Date.now() + PURGE_BUDGET_MS - PURGE_STEP_MIN_MS + 1_000),
+        );
+      afterSweep = transaction.mock.calls.length;
+      return done;
+    });
+    expect(await preErase()).toEqual({ finished: false, more: true });
+    expect(transaction.mock.calls.length).toBe(afterSweep);
+    expect([f.gcs.under(`audio/${userId}/`).length, await rows()]).toEqual([
+      0, 1,
+    ]);
+    // The next call, with its own budget, deletes the rows.
+    setSystemTime();
+    sweep.mockRestore();
+    expect(await preErase()).toEqual({ remaining: 0 });
+    expect(await rows()).toBe(0);
+  } finally {
+    setSystemTime();
+    sweep.mockRestore();
+    transaction.mockRestore();
     printed.mockRestore();
     await f.local.dispose();
   }
@@ -2883,7 +2962,7 @@ test("a call returned as one part per track is stored as alternating turns, blee
   expect(result.billed_seconds).toBe(12);
 });
 
-test("after a long pause a window sends the 30 s before the cut spliced to the next speech, and its times map back to the track", async () => {
+test("after a long pause a window sends the 30 s before the cut spliced to the next speech, and its times map back to the track, those ending on the splice before the pause", async () => {
   const MIN = 60_000;
   // Remote speech for 8 minutes, 18 minutes of silence, then 4 minutes.
   const gcs = fakeGcs();
@@ -2913,24 +2992,34 @@ test("after a long pause a window sends the 30 s before the cut spliced to the n
       calls.push({ offsetMs: input.offsetMs, durationMs: input.durationMs });
       const at = (localMs: number) => input.offsetMs + localMs;
       const end = input.durationMs;
+      // Heard up to the cut (the end of the shared audio): three words, one
+      // ending on the cut with no start offset (so of no length there), and
+      // an untimed utterance in the last second.
+      const upTo = (label: string, cut: number) => [
+        say(label, [
+          word("alpha", at(cut - 4_000)),
+          word("bravo", at(cut - 3_400)),
+          word("charlie", at(cut - 2_800)),
+          { text: "over", startMs: at(cut), endMs: at(cut) },
+        ]),
+        {
+          speakerLabel: label,
+          startMs: at(cut - 1_000),
+          endMs: at(cut),
+          text: "Right.",
+          words: [],
+        },
+      ];
       const utterances =
         calls.length === 1
           ? // The first window ends a second after the speech before the pause.
+            upTo("A", end)
+          : // The second: the same in its spliced shared audio (which ends a
+            // second after the speech too), then speech 4 minutes on. What
+            // ends on the splice is mapped before the pause, so it stays the
+            // first window's, never stretched over the pause nor heard twice.
             [
-              say("A", [
-                word("alpha", at(end - 4_000)),
-                word("bravo", at(end - 3_400)),
-                word("charlie", at(end - 2_800)),
-              ]),
-            ]
-          : // The second: the same words in its spliced shared audio (which
-            // ends a second after them too), then speech 4 minutes on.
-            [
-              say("B", [
-                word("alpha", at(30_000 - 4_000)),
-                word("bravo", at(30_000 - 3_400)),
-                word("charlie", at(30_000 - 2_800)),
-              ]),
+              ...upTo("B", 30_000),
               say("B", [
                 word("delta", at(end - 3_000)),
                 word("echo", at(end - 2_400)),
@@ -2995,12 +3084,124 @@ test("after a long pause a window sends the 30 s before the cut spliced to the n
       8 * MIN - 1_400,
       "alpha bravo charlie",
     ],
+    ["system:speaker_1", 8 * MIN, 8 * MIN + 1_000, "Right."],
+    ["system:speaker_1", 8 * MIN + 1_000, 8 * MIN + 1_000, "over"],
     ["system:speaker_1", 30 * MIN - 3_000, 30 * MIN - 2_000, "delta echo"],
   ]);
   expect(keptWhenCounted).toEqual([true, true]);
   // The person's recorded seconds count the audio each window owns once:
   // 8:01 and 4:01, not the 30 s sent again for stitching.
   expect(result.billed_seconds).toBeCloseTo(8 * 60 + 1 + 4 * 60 + 1, 6);
+});
+
+test("a spliced window cut off is split, and split again, over the speech it sends: no piece sends the pause, and every second it owns is heard once, at its track time", async () => {
+  const MIN = 60_000;
+  // Each second of speech is its own level, so a stand-in provider can tell
+  // from the audio it is sent which track second it hears: speech from
+  // 1.02 s to 8 minutes, 18 minutes of silence, then 4 minutes to the end.
+  const second = (n: number) => 1_000 + 10 * n;
+  const pcm = new Int16Array(30 * MIN * 16);
+  const spoken: number[] = [];
+  for (const [from, to] of [
+    [1, 480],
+    [1_560, 1_800],
+  ] as const)
+    for (let n = from; n < to; n++) {
+      spoken.push(n);
+      pcm.fill(second(n), Math.max(n * 1_000, 1_020) * 16, (n + 1) * 16_000);
+    }
+  const gcs = fakeGcs();
+  const bytes = encodeFlacVerbatim(pcm);
+  gcs.put("audio/system.flac", bytes);
+  const calls: { offsetMs: number; durationMs: number }[] = [];
+  const provider: TranscriptionProvider = {
+    id: "gemini",
+    async transcribeTrack(input) {
+      calls.push({ offsetMs: input.offsetMs, durationMs: input.durationMs });
+      // Only the spliced window's calls (4.5 minutes, then a 3-minute piece)
+      // are cut off; the first window (8 minutes) and shorter pieces are not.
+      if (input.durationMs > 150_000 && input.durationMs < 8 * MIN)
+        throw new TranscriptionError("cut_off", false, undefined, true);
+      const sent = decodeFlac(
+        gcs.objects.get(
+          input.audio.uri.replace("gs://fixture-voice-bucket/", ""),
+        )!,
+      );
+      // A word where each second begins in the audio sent, in that audio's
+      // own time plus the offset, as Gemini returns it.
+      const heard = [];
+      for (let i = 1; i < sent.length; i++)
+        if (sent[i] !== sent[i - 1] && sent[i] !== 0) {
+          const startMs = input.offsetMs + Math.round(i / 16);
+          heard.push({
+            text: `s${(sent[i]! - 1_000) / 10}`,
+            startMs,
+            endMs: startMs + 400,
+          });
+        }
+      return {
+        provider: "gemini",
+        model: "fixture-transcribe",
+        audioSeconds: input.durationMs / 1000,
+        utterances: [
+          {
+            speakerLabel: "A",
+            startMs: heard[0]!.startMs,
+            endMs: heard.at(-1)!.endMs,
+            text: heard.map((w) => w.text).join(" "),
+            words: heard,
+          },
+        ],
+      };
+    },
+  };
+  const result = await transcribeRecording(
+    { gcs: gcs.client, provider, concurrency: 1 },
+    {
+      userId: "fixture-user",
+      recordingId: "8d1c2b3a-4e5f-4a6b-9c7d-0e1f2a3b4c5d",
+      captureMode: "mic_only",
+      tracks: [
+        {
+          role: "system",
+          object: "audio/system.flac",
+          bytes: bytes.byteLength,
+          duration_ms: 30 * MIN,
+        },
+      ],
+    },
+  );
+  // The first window: 8 minutes and a second. The second sends the 30 s
+  // before the cut at 8:01 and the 4:01 from 25:59 (271 s), and is cut off;
+  // its pieces are planned over those 4:01 alone (at most 150.5 s each):
+  // the first carries the 30 s and the skip, 180.5 s, and is cut off again,
+  // into 135.25 s (the 30 s and 105.25 s after the skip) and 75.25 s from
+  // 27:14.25; the second piece sends the 120.5 s from 27:59.5. No call sends
+  // the 17:58 skipped, and no piece is sent that owns none of the window.
+  expect(calls).toEqual([
+    { offsetMs: 0, durationMs: 8 * MIN + 1_000 },
+    { offsetMs: 0, durationMs: 271_000 },
+    { offsetMs: 0, durationMs: 180_500 },
+    { offsetMs: 0, durationMs: 135_250 },
+    { offsetMs: 1_634_250, durationMs: 75_250 },
+    { offsetMs: 1_679_500, durationMs: 120_500 },
+  ]);
+  // Every second spoken is heard exactly once, in order, at its track
+  // time, one speaker throughout; the pieces' utterances end at their cuts
+  // (27:44.25 and 28:29.5), as windows' do.
+  expect(result.segments.flatMap((s) => s.text.split(" "))).toEqual(
+    spoken.map((n) => `s${n}`),
+  );
+  expect(result.segments.map((s) => [s.speaker, s.start_ms, s.end_ms])).toEqual(
+    [
+      ["system:speaker_1", 1_020, 479_400],
+      ["system:speaker_1", 1_560_000, 1_664_400],
+      ["system:speaker_1", 1_665_000, 1_709_400],
+      ["system:speaker_1", 1_710_000, 1_799_400],
+    ],
+  );
+  // The seconds owned are counted once: 8:01 and 4:01.
+  expect(result.billed_seconds).toBeCloseTo(481 + 241, 6);
 });
 
 test("a kept window is read past fields it does not know; one of another version is paid for again, and that is not progress", async () => {

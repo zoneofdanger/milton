@@ -279,7 +279,10 @@ once its windows end (detached, not left for the collector).
     sent whole (its `gs://` object); otherwise each window is written as verbatim FLAC
     under `stt-raw/` and its copy deleted as the window ends (within
     `WINDOW_COPY_DELETE_MS`). A spliced window is sent as one file from 0, and its
-    reply's times are mapped back to the track.
+    reply's times are mapped back to the track: a time on the splice that ends a range
+    begun before it stays before the pause, one that starts a range after it, and a
+    range of no length there (a word missing a timestamp) stays beside what came just
+    before it, so nothing is stretched across the pause or heard twice.
   - **The pool.** Windows run `WINDOW_CONCURRENCY` at a time: a track with more than one
     window runs its own (with any track waiting with one window) before the next track
     is read; tracks of one window each run together. A window starts only if the time
@@ -295,7 +298,9 @@ once its windows end (detached, not left for the collector).
   - **Cut off and refused.** A reply cut off at the model's output limit (`cut_off`)
     would be cut off again, so its window is split into pieces of at most about half
     its audio, planned as a track's windows are (cut at pauses, sharing the stitching
-    overlap), transcribed one after
+    overlap) over the audio it sends after any skipped pause; a spliced window's shared
+    audio and skip stay with its first piece, so no piece sends the pause, and a piece
+    whose own time holds no speech is not sent. They are transcribed one after
     the other, kept under their part numbers and stitched; a piece cut off again is
     split the same way while it sends at least `SPLIT_FLOOR_MS` (a judgement given in
     its comment), and one shorter fails. A cut-off window or piece keeps a marker that
@@ -547,9 +552,12 @@ spend without bound.
     `UPLOAD_CLEAR_MS` after it): before each statement its timeout is set
     to what is left of the budget, and none starts once it is spent, so a transaction's
     statements together never outrun it (`transaction_timeout` would end the
-    connection, not the statement); one that runs out answers `{"finished":false}`, keeping what it
+    connection, not the statement). After its first statement, no database step (the
+    marking, a batch of recordings) starts with less than `PURGE_STEP_MIN_MS` left, as
+    one bounded by a few milliseconds would only be cancelled and rolled back (the
+    margin's reason is beside it). One that runs out answers `{"finished":false}`, keeping what it
     did, and is retried. Running out means the budget is spent, and the call stopped by
-    it: between steps, a storage call (`TimeoutError` or `AbortError`), or a statement
+    it: between steps (or under that margin before one), a storage call (`TimeoutError` or `AbortError`), or a statement
     the database cancelled (SQLSTATE 57014, which the store marks: `statementCancelled`);
     each prints one WARNING line, `voice_purge_out_of_time` with the phase only, never
     the account or operation. Any other error answers 5xx even with the budget nearly
@@ -643,7 +651,15 @@ Core Audio's own FLAC (the measurement used ffmpeg's encoder), the provider's ti
 gives none for `gemini-3.5-transcribe`, so no `maxOutputTokens` is set; whether a dense
 window's transcript fits it is unknown) (a reply cut short is split and retried, [the
 worker](#the-worker)), and the summarizer's: a summary cut off at it fails
-(`truncated`) and is not retried shorter.
+(`truncated`) and is not retried shorter. For the summarizer, Gemini's documentation
+(ai.google.dev, read 2026-12-16; no Vertex AI page for the model was found) says thinking
+tokens count against `maxOutputTokens`, and gives output limits only for
+`gemini-4-argon` (32,768 a non-streaming request on one page, 65,536 on another), none
+for `gemini-4-hydrogen`; so `SUMMARY_MAX_OUTPUT_TOKENS` stays 8,192, and the prompt asks
+for a summary of at most `SUMMARY_MAX_WORDS` (600) words however long the call, leaving
+most of the cap to the model's low thinking (the arithmetic is beside the constant).
+Whether real summaries of long calls now fit has not been observed: no paid call was
+made.
 
 ## Decided: kept as built
 
@@ -668,6 +684,15 @@ reason.
   the limit is unmeasured ([above](#long-calls-measured-and-unmeasured)).
 - Every try reads and decodes every track, including tracks whose windows are all
   kept: proportionate today ([above](#long-calls-measured-and-unmeasured)).
+- `list_transcripts` reads an account's recordings through `voice_recordings_by_user`
+  (`user_id`, `recorded_at`), stepping past tombstones, and breaks ties on `recorded_at`
+  by id. No partial index for live recordings is added until such a scan is measured
+  slow: the table already carries ten other indexes besides its keys, each a cost on
+  every write.
+- `voice_summaries.structured_json` keeps the reply's `title` and `speaker_suggestions`
+  beside `tldr`, though only `tldr` is read from it.
+- `store_config.voice_enabled` is unread and stays until a later dropping migration,
+  once the app's rollback floor has passed this release.
 
 ## Checks
 
@@ -738,7 +763,8 @@ fetches, so they make no network or paid call.
     of the one before); tracks of at most about 484 MB; Gemini
     audio up to three times a period's quota (`fairUseGeminiSeconds`): a dual-track
     recording is transcribed twice, and the third share is headroom for retries;
-    summaries of at most 8,192 output tokens.
+    summaries of at most 8,192 output tokens, thinking included, asked to keep their
+    Markdown to 600 words.
 - `flac`: checks an upload is FLAC as the Mac app records it (16 kHz, mono, 16-bit,
   at least one sample, a frame after the metadata) and reads its exact duration from
   STREAMINFO; anything else is refused by code (`not_flac`, `truncated`,

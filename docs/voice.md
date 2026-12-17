@@ -704,6 +704,15 @@ reason.
   runs every 5 minutes across every account, and without its index would read the
   whole table, which grows with every account's history; `list_transcripts` reads one
   account's rows, already narrowed by its index.
+- `search_transcripts` matches an account's chunks through the per-account search
+  index and then orders the matches by recording date, so a common word in an account
+  with about a thousand recordings reads every matching chunk before its limit. No
+  date is copied onto `voice_chunks` until a search is measured slow; today's accounts
+  hold a few dozen recordings.
+- A try stops starting windows once too little time is left for a provider call, even
+  when the remaining windows were kept by an earlier try and need none; the next try
+  reads them. Letting kept windows through would need the pool to tell a deadline from
+  a failure.
 - `voice_summaries.structured_json` keeps the reply's `title` and `speaker_suggestions`
   beside `tldr`, though only `tldr` is read from it.
 - `store_config.voice_enabled` is unread and stays until a later dropping migration,

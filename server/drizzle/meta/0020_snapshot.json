@@ -2037,6 +2037,28 @@
           "method": "btree",
           "with": {}
         },
+        "voice_recordings_pending": {
+          "name": "voice_recordings_pending",
+          "columns": [
+            {
+              "expression": "user_id",
+              "isExpression": false,
+              "asc": true,
+              "nulls": "last"
+            },
+            {
+              "expression": "status",
+              "isExpression": false,
+              "asc": true,
+              "nulls": "last"
+            }
+          ],
+          "isUnique": false,
+          "where": "\"voice_recordings\".\"deleted_at\" IS NULL AND \"voice_recordings\".\"status\" IN ('uploading','quota_paused')",
+          "concurrently": false,
+          "method": "btree",
+          "with": {}
+        },
         "voice_recordings_delete_after_stt": {
           "name": "voice_recordings_delete_after_stt",
           "columns": [

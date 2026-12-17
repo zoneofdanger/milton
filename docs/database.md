@@ -239,9 +239,10 @@ UPDATE(last_used_at)` on `connection_keys`, which owner file `020` revokes; on t
   `0019` index on `tsv` alone is dropped), and at most one summary per recording is
   current. Recordings carry `finalized_at` and
   `storage_cleared_at`, with partial indexes for the reaper's scans (four in `0019`, of which
-  `voice_recordings_active_stage` is unused since `0020`; three more in `0020`: overdue
-  stages by due time, paused audio by finalize time, and `delete_after_stt` audio not
-  yet cleared); `0020` also indexes an account's open reservations by period
+  `voice_recordings_active_stage` is unused since `0020`; four more in `0020`: overdue
+  stages by due time, paused audio by finalize time, `delete_after_stt` audio not yet
+  cleared, and an account's uploads and paused recordings by status, which create and
+  finalize count); `0020` also indexes an account's open reservations by period
   (`voice_usage_reservations_open`, `settled_at IS NULL`), which the quota sums, since
   settled rows are kept, and the segments' speaker foreign key
   (`voice_segments_speaker`), which a speaker's delete or cascade needs; and

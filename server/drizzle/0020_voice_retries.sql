@@ -1,5 +1,5 @@
 -- Voice retries, retention and scale (docs/voice.md): four voice_recordings columns, one
--- check, five indexes, the one-row voice_reaper table, and voice_chunks' search index
+-- check, six indexes, the one-row voice_reaper table, and voice_chunks' search index
 -- replaced by one per account (the btree_gin extension).
 -- attempts and next_attempt_at are a stage's one retry schedule: the failed tries that
 -- made no progress, and when its next try is due; nothing else decides when a stage
@@ -9,10 +9,12 @@
 -- person_retries and resummarize_requests count the person's own Retry and re-summarize
 -- apart from automatic tries. Two indexes serve retention's scans;
 -- voice_usage_reservations_open serves the quota's sum of an account's open reservations
--- in a period, since settled rows are kept. voice_segments_speaker covers the columns of
--- the voice_segments_speaker_fk foreign key (0019), which had no index, so a speaker
--- deleted (or cascaded from its recording or account) no longer scans its recording's
--- segments; the constraint itself is unchanged. voice_reaper holds where the orphan sweep
+-- in a period, since settled rows are kept; voice_recordings_pending serves the count of
+-- an account's uploads and paused recordings that create and finalize take under its
+-- lock. voice_segments_speaker covers the columns of the voice_segments_speaker_fk
+-- foreign key (0019), which had no index, so a speaker deleted (or cascaded from its
+-- recording or account) no longer scans its recording's segments; the constraint
+-- itself is unchanged. voice_reaper holds where the orphan sweep
 -- resumes; its one row is made here.
 -- Additive: each new column has a constant or stable default (now() is evaluated once
 -- for the existing rows), so no row is rewritten, and code before this release never
@@ -20,7 +22,7 @@
 -- migrations/020-voice-retries-roles.sql, then release the code.
 -- Locks: ADD COLUMN and ADD CONSTRAINT take ACCESS EXCLUSIVE on voice_recordings, and
 -- DROP INDEX on voice_chunks, until commit; the check scans the table once (every row
--- passes: the counters start at 0) and CREATE INDEX reads voice_recordings three times,
+-- passes: the counters start at 0) and CREATE INDEX reads voice_recordings four times,
 -- voice_segments, voice_usage_reservations and voice_chunks once each (SHARE lock:
 -- writes to them wait until commit), all small at v0 volume; the new table is empty but
 -- for its row. A query that holds one of the two tables and waits for the other (search
@@ -52,6 +54,7 @@ CREATE INDEX "voice_recordings_paused" ON "voice_recordings" USING btree ("final
 CREATE INDEX "voice_recordings_delete_after_stt" ON "voice_recordings" USING btree ("updated_at") WHERE "voice_recordings"."deleted_at" IS NULL AND "voice_recordings"."audio_tracks" IS NOT NULL AND "voice_recordings"."storage_cleared_at" IS NULL AND "voice_recordings"."audio_retention" = 'delete_after_stt';--> statement-breakpoint
 CREATE INDEX "voice_segments_speaker" ON "voice_segments" USING btree ("user_id","recording_id","speaker_id");--> statement-breakpoint
 CREATE INDEX "voice_usage_reservations_open" ON "voice_usage_reservations" USING btree ("user_id","period_key") WHERE "voice_usage_reservations"."settled_at" IS NULL;--> statement-breakpoint
+CREATE INDEX "voice_recordings_pending" ON "voice_recordings" USING btree ("user_id","status") WHERE "voice_recordings"."deleted_at" IS NULL AND "voice_recordings"."status" IN ('uploading','quota_paused');--> statement-breakpoint
 ALTER TABLE "voice_recordings" ADD CONSTRAINT "voice_recordings_retries" CHECK ("voice_recordings"."attempts" >= 0 AND "voice_recordings"."person_retries" >= 0 AND "voice_recordings"."resummarize_requests" >= 0);
 --> statement-breakpoint
 -- The sweep's one row, starting at the top.

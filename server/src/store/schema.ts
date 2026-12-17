@@ -665,6 +665,13 @@ export const voiceRecordings = pgTable(
     index("voice_recordings_paused")
       .on(t.finalizedAt)
       .where(sql`${t.deletedAt} IS NULL AND ${t.status} = 'quota_paused'`),
+    // An account's uploads and paused recordings, counted under its lock by
+    // create and finalize (0020): few rows each, never the whole account.
+    index("voice_recordings_pending")
+      .on(t.userId, t.status)
+      .where(
+        sql`${t.deletedAt} IS NULL AND ${t.status} IN ('uploading','quota_paused')`,
+      ),
     index("voice_recordings_delete_after_stt")
       .on(t.updatedAt)
       .where(

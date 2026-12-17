@@ -48,7 +48,9 @@ client. Both services serve in production; which revisions serve is in
     object and upload session was confirmed gone; a tombstone without it still owes
     storage). Partial indexes serve the reaper's scans (pending clears, retention due,
     stale uploads), so none reads the whole table; `voice_recordings_active_stage`
-    is unused since `0020`.
+    is unused since `0020`. `voice_recordings_pending` (`0020`, `(user_id, status)` over
+    uploads and paused recordings) serves the counts create and finalize take under the
+    account's lock, so neither reads the account's other recordings.
   - `voice_stt_jobs`: one speech-to-text job per recording track (`mic` or `system`).
   - `voice_people`, `voice_speakers`, `voice_segments`: named people, each recording's
     diarized speakers (`self`, `remote` or `unknown`; deleting a person clears only the

@@ -17,7 +17,6 @@ import {
 import { DISPATCH_DEADLINE } from "../src/voice/tasks";
 import {
   ORPHAN_BUDGET_MS,
-  PURGE_PREFIX_GRACE_MS,
   REAP_ITEMS_BUDGET_MS,
   STAGE_TAIL_MS,
   STAGE_TIMEOUT_MS,
@@ -128,10 +127,6 @@ test("milton-finish's constants are the declared job's, and one run fits a voice
   // the worker's request outlasts the call.
   expect(PURGE_BUDGET_MS).toBeGreaterThan(ACCOUNT_SETTLE_SECONDS * 1000);
   expect(PURGE_TIMEOUT_MS).toBeLessThan(worker.timeoutSeconds * 1000);
-  // A prefix's deletes are stopped before the client stops waiting.
-  expect(PURGE_BUDGET_MS + PURGE_PREFIX_GRACE_MS).toBeLessThan(
-    PURGE_TIMEOUT_MS,
-  );
   // The operation a run starts first: Stripe's step, a whole pre-erase call,
   // the erase and a whole post-erase call, by the purge's deadline; what
   // follows its last call fits in the rest of the task's time.

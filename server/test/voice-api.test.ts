@@ -1188,6 +1188,15 @@ test("pre-erase stops publishing, ends uploads, waits out writes in flight and e
       expect(sweep).toHaveBeenCalledTimes(1);
       expect(f.gcs.under(`audio/${userId}/`)).toHaveLength(2);
       expect(logged).not.toHaveBeenCalled();
+      // A prefix's deletes timed out with the budget spent: not finished, no
+      // ERROR line.
+      sweep.mockImplementationOnce(async () => {
+        setSystemTime(new Date(Date.now() + PURGE_BUDGET_MS));
+        throw new DOMException("timed out", "TimeoutError");
+      });
+      expect(await purge("post-erase")).toEqual({ finished: false });
+      setSystemTime();
+      expect(logged).not.toHaveBeenCalled();
       sweep.mockRejectedValueOnce(new GoogleError("storage_error", 403));
       expect((await request("post-erase")).status).toBeGreaterThanOrEqual(500);
     } finally {

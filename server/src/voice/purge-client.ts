@@ -24,11 +24,10 @@ export type VoicePurge = (
  * between its batches (worker.ts): what a pre-erase may wait for writes in
  * flight (ACCOUNT_SETTLE_SECONDS, 70 s) and 20 s of deletes after it. */
 export const PURGE_BUDGET_MS = ACCOUNT_SETTLE_SECONDS * 1000 + 20_000;
-/** A purge call, its ID token included, ends within this: the budget, a
- * batch begun just before it ran out (a prefix's deletes, about 30 s at
- * DELETE_CONCURRENCY and stopped 30 s past the budget, worker.ts
- * PURGE_PREFIX_GRACE_MS, or a statement under the voice login's 30 s
- * timeout) and 10 s for the token and reply. Well inside the worker's 900 s request
+/** A purge call, its ID token included, ends within this: the budget
+ * (storage calls stop at it, worker.ts), a row batch begun just before it
+ * ran out (a statement under the voice login's 30 s timeout) and 10 s for
+ * the token and reply. Well inside the worker's 900 s request
  * timeout (server/deploy/voice-runtime.json); milton-finish starts a call
  * only when it can end by its RUN_DEADLINE_MS (voice-runtime.test.ts checks
  * both). A call that outlasts it

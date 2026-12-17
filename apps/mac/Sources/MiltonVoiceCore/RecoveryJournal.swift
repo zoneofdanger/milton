@@ -176,7 +176,6 @@ public final class RecoveryJournal: @unchecked Sendable {
       recorded_at TEXT NOT NULL, start_host_seconds REAL NOT NULL,
       title TEXT, space TEXT, audio_retention TEXT,
       trim_at REAL, sealed_reason TEXT, last_error TEXT, server_status TEXT,
-      previous_server_ids TEXT NOT NULL DEFAULT '',
       account_key TEXT,
       finalize_attempted INTEGER NOT NULL DEFAULT 0,
       attempts INTEGER NOT NULL DEFAULT 0, next_attempt_at REAL, resume_state TEXT);
@@ -561,7 +560,7 @@ public final class RecoveryJournal: @unchecked Sendable {
         let flacs = try uploads(id).map(\.flacPath)
         try transaction {
             let n = try change("""
-              UPDATE recordings SET previous_server_ids = previous_server_ids || server_id || ' ', server_id=?, state='sealed',
+              UPDATE recordings SET server_id=?, state='sealed',
                 finalize_attempted=0, server_status=NULL, last_error=NULL, updated_at=?
               WHERE id=? AND state IN ('encoded','uploading','uploaded')
               """, [.text(UUID().uuidString.lowercased()), .real(Date().timeIntervalSince1970), .text(id)])
@@ -636,7 +635,7 @@ public final class RecoveryJournal: @unchecked Sendable {
         try transaction {
             let backoffClause = resetBackoff ? "attempts=0, next_attempt_at=NULL," : ""
             let n = try change("""
-              UPDATE recordings SET previous_server_ids = previous_server_ids || server_id || ' ', server_id=?,
+              UPDATE recordings SET server_id=?,
                 state = CASE WHEN state IN ('uploading','uploaded','quota_paused','deleted_on_server') THEN 'encoded'
                              WHEN state='needs_attention' AND resume_state IN ('uploading','uploaded') THEN 'encoded'
                              WHEN state='needs_attention' THEN COALESCE(resume_state, 'sealed') ELSE state END,

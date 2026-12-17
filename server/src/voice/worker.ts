@@ -611,6 +611,9 @@ export function createVoiceWorker(
       return reply({ error: "forbidden" }, 403);
     if (phase === "pre-erase") {
       const marked = await store.markDeleting(userId);
+      // The settle time is a moment, so what ending the uploads takes counts
+      // toward the wait.
+      const settled = Date.now() + marked.settleMs;
       // Each recording's sessions are forgotten once all of its own are
       // ended, even in a call where another abort failed, so a retry does
       // not start over.
@@ -634,19 +637,20 @@ export function createVoiceWorker(
       // Writes that passed their check before the marking may still land:
       // nothing is swept before they cannot, as that sweep would have to be
       // made again.
-      if (marked.settleMs > deadline - Date.now()) return unfinished();
-      if (marked.settleMs > 0) await sleep(marked.settleMs);
+      const wait = settled - Date.now();
+      if (wait > deadline - Date.now()) return unfinished();
+      if (wait > 0) await sleep(wait);
     }
     // A prefix past DELETE_PREFIX_LIMIT (gcs.ts) says what remains, and the
-    // next pass goes on. The budget is checked before each prefix (the
-    // first's by the check after a pass) and each row batch, and a prefix's
+    // next pass goes on. The budget is checked before each prefix and each
+    // row batch, and a prefix's
     // deletes stop PURGE_PREFIX_GRACE_MS past it, so a call answers not
     // finished within PURGE_TIMEOUT_MS instead of being cut off.
     for (;;) {
       let remaining = 0;
       let deleted = 0;
-      for (const [n, prefix] of accountPrefixes(userId).entries()) {
-        if (n > 0 && spent()) return unfinished();
+      for (const prefix of accountPrefixes(userId)) {
+        if (spent()) return unfinished();
         let prefixResult;
         try {
           prefixResult = await deps.gcs.deletePrefix(prefix, { signal: stop });

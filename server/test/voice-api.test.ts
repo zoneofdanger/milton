@@ -19,7 +19,6 @@ import {
   invalidTaskLine,
   ORPHAN_DELETE_CAP,
   ORPHAN_MAX_PAGES,
-  POST_ERASE_SWEEPS,
   PURGE_BUDGET_MS,
   PURGE_ROW_BATCH,
   PURGE_STEP_MIN_MS,
@@ -1087,12 +1086,12 @@ test("pre-erase stops publishing, ends uploads and empties storage; post-erase c
     );
     // Nothing can still land, so the sweep answers at once.
     expect(await purge("post-erase")).toEqual({ remaining: 0 });
-    // More objects than its sweeps delete (each prefix call stops at its
+    // More objects than its sweep deletes (each prefix call stops at its
     // limit): it says what is left, so the deletion is not finished
     // (auth-lifecycle.ts), and the next call finishes the rest.
     f.gcs.limits.deletePrefix = 2;
     const late = crypto.randomUUID();
-    for (let n = 0; n < 2 * POST_ERASE_SWEEPS + 1; n++)
+    for (let n = 0; n < 3; n++)
       f.gcs.put(`audio/${userId}/${late}/part-${n}.flac`, mic);
     expect(await purge("post-erase")).toEqual({ remaining: 1 });
     expect(f.gcs.under(`audio/${userId}/`)).toHaveLength(1);

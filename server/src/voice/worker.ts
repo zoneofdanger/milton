@@ -100,22 +100,13 @@ export const STAGE_TAIL_MS = 30_000 + 60_000 + 80_000;
 /** Every storage delete after a publish (the windows' copies and, under
  * delete_after_stt, the audio) shares this; what is left is the reaper's. */
 export const CLEANUP_STORAGE_MS = 40_000;
-/** Post-erase sweeps of every prefix before it reports what remains. The
- * pre-erase was recorded only once no write in flight could still land
- * (store.ts, ACCOUNT_SETTLE_SECONDS), so nothing new should appear; another
- * sweep covers a prefix past DELETE_PREFIX_LIMIT (gcs.ts). Five bound one
- * call, inside its budget (PURGE_BUDGET_MS); an account too large for them
- * answers with objects remaining, or not finished, and the deletion's next
- * attempt goes on from there. Both are 200s: only a fault answers 5xx. */
-export const POST_ERASE_SWEEPS = 5;
 /** Everything one purge call does, its storage calls and its database
  * statements (each statement's timeout set to what is left of it before it
  * runs, and none started once it is spent: store.ts, bounded), happens
- * within this, but for forgetting ended upload sessions (UPLOAD_CLEAR_MS); a
- * call that runs out answers 200 { finished: false, more: true }, keeping
- * what it did, and its caller calls again while its own deadline allows,
- * else at the deletion's next attempt. The check of the deletion it names is its first
- * statement. Sized from the shortest caller: milton-app's 60 s
+ * within this, but for forgetting ended upload sessions (UPLOAD_CLEAR_MS)
+ * and a step's COMMIT; a call that runs out answers not finished, keeping
+ * what it did (purge says which answer). The check of the deletion it names
+ * is its first statement. Sized from the shortest caller: milton-app's 60 s
  * request may make two purge calls (pre-erase and post-erase) besides
  * Stripe's, so each must fit 30 s with its answer (purge-client.ts,
  * PURGE_TIMEOUT_MS); 20 s leaves 10 s of that for the statement running at
@@ -636,8 +627,8 @@ export function createVoiceWorker(
    * when objects were left after it deleted some (none left, 0; none
    * deleted, plain not finished). Its caller records the pre-erase, and erases the
    * account, only once it answers { remaining: 0 }, so the erase never waits
-   * inside a request. post-erase (once its rows are gone) sweeps at once,
-   * until nothing is left, and says how much remains. Every step
+   * inside a request. post-erase (once its rows are gone) sweeps once, at
+   * once, and says how much remains. Every step
    * shares one budget (PURGE_BUDGET_MS), and running out of it is not
    * finished. Not finished is expected (a deletion with a recording in
    * flight waits ACCOUNT_SETTLE_SECONDS), so it is a 200, never an ERROR
@@ -731,22 +722,16 @@ export function createVoiceWorker(
         // before then, as a later call would have to sweep again.
         if (marked.settleMs > 0) return unfinished();
       }
+      // One sweep: a prefix past DELETE_PREFIX_LIMIT (gcs.ts) answers
+      // what remains, and the caller calls again.
       let remaining = 0;
-      for (
-        let sweep = 0;
-        sweep < (phase === "pre-erase" ? 1 : POST_ERASE_SWEEPS);
-        sweep++
-      ) {
-        remaining = 0;
-        for (const prefix of accountPrefixes(userId))
-          remaining += (
-            await deps.gcs.deletePrefix(prefix, {
-              signal: budget,
-              onDeleted: deleted,
-            })
-          ).remaining;
-        if (remaining === 0) break;
-      }
+      for (const prefix of accountPrefixes(userId))
+        remaining += (
+          await deps.gcs.deletePrefix(prefix, {
+            signal: budget,
+            onDeleted: deleted,
+          })
+        ).remaining;
       if (phase === "pre-erase") {
         // A batch short of full was the last.
         for (;;) {

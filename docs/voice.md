@@ -533,8 +533,8 @@ spend without bound.
     reservations with them through the foreign keys' indexes, so the erase's one
     cascade from `users` (the app login's statement timeout) has little left on a
     large account. The erase refuses to run until the pre-erase is on record.
-  - post-erase, once the rows are gone: nothing can still land, so it makes up to
-    `POST_ERASE_SWEEPS` sweeps of those prefixes at once and answers what remains (`{"remaining":n}`, or
+  - post-erase, once the rows are gone: nothing can still land, so it makes one
+    sweep of those prefixes at once and answers what remains (`{"remaining":n}`, or
     `{"finished":false}` when objects remain and it deleted none); the deletion goes on
     only when nothing does. So once an account's deletion completes no object of it
     exists or can appear; a recording's deletion is confirmed the same way, from a

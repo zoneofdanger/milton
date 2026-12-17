@@ -21,6 +21,18 @@ struct SettingsView: View {
         }
     }
 
+    @State private var signInAttempt = 0
+
+    private func signIn() {
+        signInAttempt += 1
+        let attempt = signInAttempt
+        notes[.account] = .done("Finish signing in in your browser.")
+        Task {
+            let result = await model.signInWithBrowser()
+            if attempt == signInAttempt { notes[.account] = result }
+        }
+    }
+
     var body: some View {
         Form {
             Section("Account") {
@@ -28,7 +40,9 @@ struct SettingsView: View {
                     LabeledContent("Signed in", value: model.accountKey == nil ? "\(who) (not yet confirmed by Milton)" : who)
                     Button("Sign out", role: .destructive) { run(.account) { await model.signOut() } }.disabled(busy)
                 } else {
-                    Button("Sign in with Milton…") { run(.account) { await model.signInWithBrowser() } }.disabled(busy)
+                    // Never disabled while a sign-in waits on the browser: another click starts
+                    // over, and only the newest attempt's result is shown.
+                    Button("Sign in with Milton…", action: signIn)
                 }
                 ActionNote(result: notes[.account])
             }

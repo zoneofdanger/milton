@@ -118,7 +118,8 @@ signed for distribution yet; the voice API it calls has been live since 2026-12-
   rename; the menu's add-recordings question and Open `~/Transcripts`; Settings' sign-in,
   sign-out, Open, Sync Now and each setting) says what came of it beside the control used:
   nothing when it simply worked, a note, or in stamp red why it did not happen. A view's
-  buttons are off while one of its actions runs.
+  buttons are off while one of its actions runs, except Sign in with Milton: clicking it
+  again while the browser waits starts over, and only the newest attempt's result shows.
 - Under the status, the menu and Settings list what is still wrong: the last problem with a
   recording itself (it could not start, stop or be saved; kept until the next recording
   starts or the account changes), and each background problem by where it came from

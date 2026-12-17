@@ -7,7 +7,11 @@ import { expect, setSystemTime, spyOn, test } from "bun:test";
 import { sql } from "drizzle-orm";
 import { appFor, browser, deletionFixture, operationIn } from "./auth-fixtures";
 import type { VoicePurgeConfig } from "../src/config";
-import { APP_ADVANCE_MS, PURGE_CALLS_PER_PHASE } from "../src/auth-lifecycle";
+import {
+  APP_ADVANCE_MS,
+  ERASE_MS,
+  PURGE_CALLS_PER_PHASE,
+} from "../src/auth-lifecycle";
 import { createVoiceWorker } from "../src/voice/worker";
 import { voiceStore } from "../src/voice/store";
 import {
@@ -43,7 +47,8 @@ async function voiceDeletion() {
   // outOfBudget and postOutOfBudget: pre-erase and post-erase calls
   // answered as a worker whose budget ran out after deleting something,
   // before the worker itself is called.
-  // late: the pre-erase answers once the request's time is spent.
+  // late: the pre-erase answers with less of the request's time left than
+  // the erase needs.
   const state = {
     down: false,
     settling: false,
@@ -81,7 +86,7 @@ async function voiceDeletion() {
       });
       const answer = await worker(new Request(input, init));
       if (phase === "pre-erase" && state.late)
-        setSystemTime(new Date(Date.now() + APP_ADVANCE_MS));
+        setSystemTime(new Date(Date.now() + APP_ADVANCE_MS - ERASE_MS));
       return answer;
     },
   };
@@ -261,7 +266,7 @@ test("a deletion whose voice writes are still settling is still finishing, not f
   }
 }, 30000);
 
-test("a pre-erase that ends at the request's deadline leaves the erase to the next attempt", async () => {
+test("a pre-erase that ends with too little of the request's time left for the erase leaves it to the next attempt", async () => {
   const { fixture, calls, state, send, purgeRow } = await voiceDeletion();
   try {
     const before = await fixture.remains();

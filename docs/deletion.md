@@ -127,8 +127,9 @@ covers:
   after the marking, and at once when nothing was in flight); after the erase, a post-erase sweep must report nothing
   left before native cleanup. No call waits inside a request: each ends within its
   caller's timeout or answers not finished, and the next attempt goes on; a pre-erase
-  that ends past its caller's deadline (`APP_ADVANCE_MS` into a person's request) leaves
-  the erase to the next attempt the same way. Each call names the
+  that ends with less than the erase needs (`ERASE_MS`, beside it) before its caller's
+  deadline (`APP_ADVANCE_MS` from the start of a person's request, `RUN_DEADLINE_MS`
+  into a `milton-finish` run) leaves the erase to the next attempt the same way. Each call names the
   deletion, which the worker checks before acting. Not finished (writes still settling,
   more to delete than one call does, objects left after a sweep) is expected; a
   call that ran out of its budget after deleting something is called again at once

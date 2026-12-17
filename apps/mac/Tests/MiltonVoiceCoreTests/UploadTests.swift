@@ -2,6 +2,7 @@
 import AppKit
 import XCTest
 @testable import MiltonVoiceCore
+import MiltonVoiceTestSupport
 
 final class UploadTests: TempDirTestCase {
     func makeManager(_ j: RecoveryJournal, _ backend: FakeVoiceBackend, accountKey: String? = "key:a") -> UploadManager {

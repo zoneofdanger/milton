@@ -3,6 +3,7 @@
 // test SIGKILLs it. Usage: MiltonVoiceCrashWriter <journal-dir> <recording-id>
 import Foundation
 import MiltonVoiceCore
+import MiltonVoiceTestSupport
 
 let args = CommandLine.arguments
 guard args.count == 3 else {

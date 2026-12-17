@@ -2,6 +2,7 @@
 import XCTest
 import os
 @testable import MiltonVoiceCore
+import MiltonVoiceTestSupport
 
 final class AudioCoreTests: TempDirTestCase {
     // MARK: CRC32C (what Cloud Storage's x-goog-hash carries)

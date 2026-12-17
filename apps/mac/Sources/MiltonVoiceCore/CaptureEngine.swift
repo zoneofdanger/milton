@@ -803,11 +803,6 @@ public final class CaptureEngine: @unchecked Sendable {
         }
     }
 
-    /// Keeps the capture queue busy until `release` is signalled, as a stalled disk write does.
-    func occupyCaptureQueueForTesting(until release: DispatchSemaphore) {
-        work.async { release.wait() }
-    }
-
     /// Hands a buffer to the capture queue exactly as a device callback does.
     func deliverForTesting(track: String, _ buf: AVAudioPCMBuffer, hostTime: UInt64) {
         guard let copy = PCM.copy(buf) else { return }

@@ -1,6 +1,7 @@
 import Foundation
 import XCTest
 @testable import MiltonVoiceCore
+import MiltonVoiceTestSupport
 
 /// A fresh temporary directory per test, removed afterwards.
 class TempDirTestCase: XCTestCase {

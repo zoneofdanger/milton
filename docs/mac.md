@@ -22,6 +22,8 @@ signed for distribution yet; the voice API it calls has been live since 2026-12-
 - `MiltonVoice` (executable): the SwiftUI and AppKit menu bar app.
 - `MiltonVoiceCrashWriter` (executable): a test helper the crash test starts and kills;
   never bundled.
+- `MiltonVoiceTestSupport` (library, under `Tests/`): the deterministic test signal the
+  tests and the crash writer share; the app never links it.
 - `MiltonVoiceCoreTests`: XCTest, run with `cd apps/mac && swift test`. It reaches no real
   server (the voice API, Cloud Storage and the auth service are in-process fakes; only the
   sign-in test opens a listener on `127.0.0.1`), writes no real Keychain item and asks for

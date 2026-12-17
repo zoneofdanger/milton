@@ -1,6 +1,7 @@
 @preconcurrency import AVFoundation
 import XCTest
 @testable import MiltonVoiceCore
+import MiltonVoiceTestSupport
 
 final class JournalTests: TempDirTestCase {
     func testWALFullSyncAndTimeMachineExclusion() throws {

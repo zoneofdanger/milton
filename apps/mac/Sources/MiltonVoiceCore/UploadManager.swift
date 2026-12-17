@@ -90,7 +90,10 @@ public actor UploadManager {
     /// attention, damaged, or deleted on the server), if it belongs to `accountKey`.
     public func retry(_ id: String, accountKey: String) async -> Outcome {
         guard await api.isActiveAccount(accountKey) else { return .preserved("account changed") }
-        guard let rec = try? journal.recording(id) else { return .preserved("unknown recording") }
+        // A journal that cannot be read is said as such, never as a recording that is gone.
+        let found: RecoveryJournal.Recording?
+        do { found = try journal.recording(id) } catch { return .preserved(Self.describe(error)) }
+        guard let rec = found else { return .preserved("unknown recording") }
         guard rec.accountKey != nil else { return .preserved("recorded while signed out") }
         guard rec.accountKey == accountKey else { return .preserved("belongs to another account") }
         guard running[id] == nil else { return .preserved("already uploading") }
@@ -177,7 +180,9 @@ public actor UploadManager {
         for _ in 0..<10 {
             // Discard cancelled this drive: whatever it was doing, it stops here.
             if Task.isCancelled { return .preserved("cancelled") }
-            guard let rec = try? journal.recording(id) else { return .preserved("unknown recording") }
+            let found: RecoveryJournal.Recording?
+            do { found = try journal.recording(id) } catch { return .preserved(Self.describe(error)) }
+            guard let rec = found else { return .preserved("unknown recording") }
             let owner = expectedAccountKey
             guard rec.accountKey == owner else {
                 return .preserved(rec.accountKey == nil ? "recorded while signed out" : "belongs to another account")

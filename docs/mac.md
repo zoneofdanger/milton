@@ -79,8 +79,9 @@ signed for distribution yet; the voice API it calls has been live since 2026-12-
   finalize asked, paused over quota, failed on Milton) Milton may have it too, so Discard
   removes only this Mac's copy, and for the signed-in account's recording the question
   also offers Delete everywhere. Discard and Delete everywhere journal the
-  intent first: if a file cannot be removed, the recording stays listed as not yet deleted
-  from this Mac, with the reason, Delete again and Reveal Audio, nothing about it uploads,
+  intent first: if a file cannot be removed, or the recording's folder cannot be looked
+  at (only the system's "no such file" counts as gone), the recording stays listed as not
+  yet deleted from this Mac, with the reason, Delete again and Reveal Audio, nothing about it uploads,
   and every pass tries the deletion again. Another account's recordings are listed,
   never uploaded. One made while signed out offers Add to this account instead of Retry.
 - After each sign-in, once Milton has confirmed the account, the menu asks once whether to
@@ -336,7 +337,9 @@ signed for distribution yet; the voice API it calls has been live since 2026-12-
 - Packaging checks again: every sealed or recovered segment must be on disk with its
   journaled SHA-256 before a track is encoded, or the recording is marked `damaged` and no
   shorter FLAC is made. Upload anyway encodes what is there, with a missing segment as
-  silence so the tracks keep their timeline. Packaging deletes a recording as holding no
+  silence so the tracks keep their timeline. A segment file that is there but cannot be
+  read is never encoded around, even after Upload anyway (finalize would delete it with the
+  folder): the recording is held `damaged` with the system's reason and the file as found. Packaging deletes a recording as holding no
   audio (`no_audio`), or drops a dual-track recording's system track, only when the files
   prove it empty as above; no frame counted with files that do not prove it holds the
   recording `damaged` ("Audio missing or changed") with every file kept.

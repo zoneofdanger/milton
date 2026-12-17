@@ -766,17 +766,20 @@ public final class RecoveryJournal: @unchecked Sendable {
 
     /// Every local audio file a recording owns that is still on disk: its journaled segments
     /// and FLACs, and anything else in its own folder (such as a FLAC an interrupted encode
-    /// left behind).
+    /// left behind). A file or folder counts as gone only when the system says there is no
+    /// such file (`FileProbe`); one that cannot be looked at, or a folder that cannot be
+    /// listed, throws, so "could not find out" never reads as "nothing left".
     public func localAudioFiles(_ id: String) throws -> [String] {
-        let fm = FileManager.default
         var paths = try segments(id).map(\.path) + uploads(id).map(\.flacPath)
         let dir = recordingDirectory(id)
-        for name in (try? fm.contentsOfDirectory(atPath: dir.path)) ?? [] {
-            let path = dir.appendingPathComponent(name).path
-            if !paths.contains(path) { paths.append(path) }
+        if try FileProbe.exists(dir.path) {
+            for name in try FileManager.default.contentsOfDirectory(atPath: dir.path) {
+                let path = dir.appendingPathComponent(name).path
+                if !paths.contains(path) { paths.append(path) }
+            }
         }
         var seen = Set<String>()
-        return paths.filter { fm.fileExists(atPath: $0) && seen.insert($0).inserted }
+        return try paths.filter { try FileProbe.exists($0) && seen.insert($0).inserted }
     }
 
     /// Deletes a recording's audio (segments, FLACs and its whole folder, so nothing an
@@ -788,7 +791,7 @@ public final class RecoveryJournal: @unchecked Sendable {
     public func deleteLocalAudio(_ id: String) throws {
         for path in try localAudioFiles(id) { try FileManager.default.removeItem(atPath: path) }
         let dir = recordingDirectory(id)
-        if FileManager.default.fileExists(atPath: dir.path) { try FileManager.default.removeItem(at: dir) }
+        if try FileProbe.exists(dir.path) { try FileManager.default.removeItem(at: dir) }
         try transaction {
             for table in ["segments", "anchors", "route_changes", "uploads"] {
                 try run("DELETE FROM \(table) WHERE recording_id=?", [.text(id)])

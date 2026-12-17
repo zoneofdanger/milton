@@ -506,20 +506,32 @@ public enum Packager {
         // or changed one would encode into a shorter FLAC that still decodes and round-trips.
         // Only a recording whose damage the person accepted encodes what is there.
         var problems: [String] = []
+        var unreadable: [String] = []
         var present: [Int64: Bool] = [:]
         for s in segs where s.state == "sealed" || s.state == "recovered" {
             let url = URL(fileURLWithPath: s.path)
-            let exists = FileManager.default.fileExists(atPath: s.path)
-            present[s.id] = exists
             try cancel.check()
-            // A recovered row whose file never appeared and held no durable frame lost nothing.
-            if !exists && (s.framesFinal ?? 0) == 0 && (s.sha256 ?? "").isEmpty { continue }
-            if !exists {
-                problems.append("\(url.lastPathComponent) missing")
-            } else if try FileDigest.sha256Hex(url, cancel: cancel) != s.sha256 {
-                problems.append("\(url.lastPathComponent) changed")
+            do {
+                // Missing only when the system says there is no such file (`FileProbe`).
+                let exists = try FileProbe.exists(s.path)
+                present[s.id] = exists
+                // A recovered row whose file never appeared and held no durable frame lost nothing.
+                if !exists && (s.framesFinal ?? 0) == 0 && (s.sha256 ?? "").isEmpty { continue }
+                if !exists {
+                    problems.append("\(url.lastPathComponent) missing")
+                } else if try FileDigest.sha256Hex(url, cancel: cancel) != s.sha256 {
+                    problems.append("\(url.lastPathComponent) changed")
+                }
+            } catch is CancellationError {
+                throw CancellationError()
+            } catch {
+                unreadable.append("\(url.lastPathComponent) cannot be read (\(LocalStore.describe(error)))")
             }
         }
+        // A file there that cannot be read is never encoded around, even once the person
+        // accepted the damage: finalize would delete it with the folder. Held, kept as found,
+        // with the system's reason, for Reveal Audio, Upload anyway (once readable) or Discard.
+        if !unreadable.isEmpty { try holdUnreadable(unreadable.joined(separator: "; ")) }
         if !problems.isEmpty && rec.sealedReason != "damage_accepted" {
             let why = problems.joined(separator: "; ")
             try journal.setState(id, .damaged, from: [.sealed], reason: "packaging", error: why)

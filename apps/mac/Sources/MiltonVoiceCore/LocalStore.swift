@@ -202,12 +202,16 @@ public actor LocalStore {
     }
 
     /// A held recording's audio files on disk, or its folder when none is left, or nothing
-    /// when the folder is gone too.
+    /// when the folder is provably gone too. A folder whose files cannot be looked at is
+    /// shown itself, so Finder says why.
     public func audioFiles(_ localID: String) throws -> [URL] {
-        let files = try journal.localAudioFiles(localID).map { URL(fileURLWithPath: $0) }
-        guard files.isEmpty else { return files }
         let folder = journal.recordingDirectory(localID)
-        return FileManager.default.fileExists(atPath: folder.path) ? [folder] : []
+        let paths: [String]
+        do { paths = try journal.localAudioFiles(localID) } catch VoiceError.sqlite(let why) { throw VoiceError.sqlite(why) } catch {
+            return [folder]
+        }
+        guard paths.isEmpty else { return paths.map { URL(fileURLWithPath: $0) } }
+        return (try? FileProbe.exists(folder.path)) == false ? [] : [folder]
     }
 
     /// The local recording a server id names, if this Mac holds one.

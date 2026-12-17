@@ -17,6 +17,7 @@ import {
   ORPHAN_BUDGET_MS,
   ORPHAN_MAX_PAGES,
   ORPHAN_PAGE_SIZE,
+  REAP_ITEMS_BUDGET_MS,
   STAGE_TAIL_MS,
   STAGE_TIMEOUT_MS,
 } from "../src/voice/worker";
@@ -57,7 +58,15 @@ test("the committed voice settings hold every relation the code relies on", () =
     60;
   expect(REAP_MARGIN_SECONDS + period).toBeLessThan(OVERDUE_LINE_SECONDS);
   const deadline = seconds(settings.scheduler.attemptDeadline);
-  expect(ORPHAN_BUDGET_MS / 1000).toBeLessThan(deadline);
+  // The whole pass (worker.ts, REAP_ITEMS_BUDGET_MS): the items' budget and
+  // the statement running when it passes, then the sweep's budget and its
+  // last statement, end inside the job's deadline.
+  expect(
+    REAP_ITEMS_BUDGET_MS +
+      VOICE_STATEMENT_TIMEOUT_MS +
+      ORPHAN_BUDGET_MS +
+      VOICE_STATEMENT_TIMEOUT_MS,
+  ).toBeLessThan(deadline * 1000);
   expect(deadline).toBeLessThanOrEqual(worker.timeoutSeconds);
   // docs/voice.md: the orphan sweep walks 2.88 million objects a day.
   expect(ORPHAN_MAX_PAGES * ORPHAN_PAGE_SIZE * (86_400 / period)).toBe(

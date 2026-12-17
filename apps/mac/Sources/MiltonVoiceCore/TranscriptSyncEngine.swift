@@ -13,7 +13,8 @@ import os
 /// - A file is replaced only when its SHA-256 on disk is what Milton last wrote there. If the
 ///   person edited it, their file is left untouched and the server's version goes to
 ///   `<stem>.conflict-YYYYMMDD-HHmmss.md` (with `-2`, `-3`… so no earlier conflict file is
-///   ever overwritten).
+///   ever overwritten). The replace itself is an atomic swap, and the file it displaced is
+///   checked after: a save the person made after that check is kept as a conflict file.
 /// - A deletion (tombstone): an unmodified file moves to `~/Transcripts/.trash/`; an edited one
 ///   stays and the manifest flags `tombstoned_local_edit`. Local audio the server never
 ///   accepted under that id is never deleted: if finalize was never asked (the Mac was offline
@@ -38,6 +39,9 @@ public actor TranscriptSyncEngine {
         public var heldDeletedOnServer: [String] = []
         public var skipped: [String] = []
         public var failed: [String] = []
+        /// Conflict files holding a save the person made just as Milton replaced the file: it
+        /// was displaced by Milton's version and kept beside it.
+        public var displacedEdits: [String] = []
         public var pages = 0
         public init() {}
     }
@@ -50,7 +54,8 @@ public actor TranscriptSyncEngine {
     private let now: @Sendable () -> Date
     private var running: Task<Report, Error>?
     private let invalidated = OSAllocatedUnfairLock(initialState: false)
-    /// Tests only: runs just before the last check of an update in place.
+    /// Tests only: runs at the last moment before Milton's version is swapped into place,
+    /// after every check, where a save by the person can still land.
     private var beforeReplace: (@Sendable (URL) -> Void)?
 
     func setBeforeReplaceForTesting(_ f: (@Sendable (URL) -> Void)?) { beforeReplace = f }
@@ -314,7 +319,7 @@ public actor TranscriptSyncEngine {
                 report.unchanged += 1
             } else {
                 try fm.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
-                try Self.atomicWrite(data, to: url, exclusive: true)
+                try Self.writeNew(data, to: url)
                 manifest.lastSyncedSHA256 = newSHA
                 report.written += 1
             }
@@ -324,14 +329,18 @@ public actor TranscriptSyncEngine {
                 manifest.lastSyncedSHA256 = newSHA
                 report.unchanged += 1
             } else if let last = existing?.lastSyncedSHA256, disk == last {
-                do {
-                    try Self.atomicWrite(data, to: url, exclusive: false, expectedSHA256: last, beforeCheck: beforeReplace)
+                switch try replace(url, with: data, expectedSHA256: last) {
+                case .replaced:
                     manifest.lastSyncedSHA256 = newSHA
                     report.written += 1
-                } catch VoiceError.io(let m) where m == "changed during sync" {
-                    // The person saved the file just now: theirs stays, Milton's goes beside it.
-                    let conflict = try writeConflict(data, beside: url)
-                    report.conflicts.append(Self.relative(conflict, to: root))
+                case .replacedKeeping(let theirs):
+                    // The person saved just as Milton's version went in: theirs is beside it.
+                    manifest.lastSyncedSHA256 = newSHA
+                    report.written += 1
+                    report.displacedEdits.append(Self.relative(theirs, to: root))
+                case .notReplaced(let milton):
+                    // A save arrived where Milton's version would have gone: theirs stays.
+                    report.conflicts.append(Self.relative(milton, to: root))
                 }
             } else {
                 // Edited by the person (or a file Milton never wrote): theirs stays as it is.
@@ -352,10 +361,6 @@ public actor TranscriptSyncEngine {
     /// Writes the server's version beside the person's file, unless a conflict file beside it
     /// already holds exactly this text (a replayed item never piles up copies).
     private func writeConflict(_ data: Data, beside url: URL) throws -> URL {
-        let f = DateFormatter()
-        f.locale = Locale(identifier: "en_US_POSIX")
-        f.timeZone = timeZone
-        f.dateFormat = "yyyyMMdd-HHmmss"
         let stem = url.deletingPathExtension().lastPathComponent
         let dir = url.deletingLastPathComponent()
         let sha = FileDigest.sha256Hex(data)
@@ -364,15 +369,107 @@ public actor TranscriptSyncEngine {
             let candidate = dir.appendingPathComponent(name)
             if (try? FileDigest.sha256Hex(candidate)) == sha { return candidate }
         }
-        let base = "\(stem).conflict-\(f.string(from: now()))"
-        for n in 1...10_000 {
-            let candidate = dir.appendingPathComponent(n == 1 ? "\(base).md" : "\(base)-\(n).md")
+        for candidate in conflictNames(beside: url) {
             do {
-                try Self.atomicWrite(data, to: candidate, exclusive: true)
+                try Self.writeNew(data, to: candidate)
                 return candidate
             } catch VoiceError.io(let m) where m == "exists" { continue }
         }
         throw VoiceError.io("no free conflict file name")
+    }
+
+    /// `<stem>.conflict-YYYYMMDD-HHmmss.md`, then `-2`, `-3`…, in the order to try them.
+    private func conflictNames(beside url: URL) -> some Sequence<URL> {
+        let f = DateFormatter()
+        f.locale = Locale(identifier: "en_US_POSIX")
+        f.timeZone = timeZone
+        f.dateFormat = "yyyyMMdd-HHmmss"
+        let dir = url.deletingLastPathComponent()
+        let base = "\(url.deletingPathExtension().lastPathComponent).conflict-\(f.string(from: now()))"
+        return (1...10_000).lazy.map { n in dir.appendingPathComponent(n == 1 ? "\(base).md" : "\(base)-\(n).md") }
+    }
+
+    /// Moves a file the person may have written (`from`) to a free conflict name beside `url`,
+    /// never over another file. If none can be taken it stays where it is, and that is
+    /// returned: it is never deleted.
+    private func keepBeside(_ url: URL, from: URL) -> URL {
+        for candidate in conflictNames(beside: url) {
+            switch Self.moveNoReplace(from, to: candidate) {
+            case 0: return candidate
+            case EEXIST: continue
+            default: return from
+            }
+        }
+        return from
+    }
+
+    /// `rename` that never replaces the destination: `RENAME_EXCL`, or where the volume lacks
+    /// it a hard link then unlinking the source (`link` fails on an existing name too).
+    /// Returns 0 or the errno.
+    static func moveNoReplace(_ from: URL, to: URL) -> Int32 {
+        if renamex_np(from.path, to.path, UInt32(RENAME_EXCL)) == 0 { return 0 }
+        guard errno == ENOTSUP else { return errno }
+        guard link(from.path, to.path) == 0 else { return errno }
+        unlink(from.path)
+        return 0
+    }
+
+    enum Replace: Equatable {
+        /// Milton's version is in place, and what it displaced was Milton's last version.
+        case replaced
+        /// Milton's version is in place; what it displaced was not Milton's last version (a
+        /// save by the person) and is kept at this URL.
+        case replacedKeeping(URL)
+        /// A save by the person holds the file; Milton's version is at this URL beside it.
+        case notReplaced(URL)
+    }
+
+    /// Replaces `url` (last seen holding `expectedSHA256`) with `data`, losing nothing the
+    /// person saves meanwhile. No check before a rename can close the window in which an
+    /// editor saves, so nothing is checked first: Milton's version is swapped into place
+    /// atomically (`RENAME_SWAP`), and the file it displaced is hashed after. If that is
+    /// Milton's last version it is deleted; otherwise it is the person's save, kept beside
+    /// the transcript as a conflict file. Where the volume cannot swap, whatever is at `url`
+    /// is moved aside first and Milton's version goes in only if nothing has appeared there
+    /// since (`RENAME_EXCL`); a save that did appear keeps the place, and Milton's version
+    /// goes beside it.
+    private func replace(_ url: URL, with data: Data, expectedSHA256: String) throws -> Replace {
+        let tmp = try Self.writeTemp(data, beside: url)
+        var tmpHoldsOurs = true
+        defer { if tmpHoldsOurs { unlink(tmp.path) } }
+        beforeReplace?(url)
+        /// The file taken out of `url` is the person's unless it is Milton's last version: it
+        /// is deleted only when it surely is, and otherwise kept beside the transcript.
+        func settle(_ displaced: URL) -> URL? {
+            if (try? FileDigest.sha256Hex(displaced)) == expectedSHA256 { unlink(displaced.path); return nil }
+            return keepBeside(url, from: displaced)
+        }
+        if renamex_np(tmp.path, url.path, UInt32(RENAME_SWAP)) == 0 {
+            tmpHoldsOurs = false // it holds what was at `url`
+            return settle(tmp).map { .replacedKeeping($0) } ?? .replaced
+        }
+        let swapErrno = errno
+        // ENOENT: the person removed the file since it was read; nothing to displace.
+        guard swapErrno == ENOTSUP || swapErrno == ENOENT else { throw Self.ioOrPOSIX("swap", code: swapErrno) }
+        let aside = url.deletingLastPathComponent().appendingPathComponent(".\(url.lastPathComponent).milton-aside-\(UUID().uuidString.prefix(8))")
+        var moved = false
+        if swapErrno == ENOTSUP {
+            if rename(url.path, aside.path) == 0 { moved = true } else if errno != ENOENT { throw Self.ioOrPOSIX("move aside", code: errno) }
+        }
+        let keptAside = moved ? settle(aside) : nil
+        switch Self.moveNoReplace(tmp, to: url) {
+        case 0:
+            tmpHoldsOurs = false
+            return keptAside.map { .replacedKeeping($0) } ?? .replaced
+        case EEXIST:
+            // A save landed in the moment the place was empty: it stays; Milton's goes beside.
+            let milton = keepBeside(url, from: tmp)
+            guard milton != tmp else { throw VoiceError.io("no free conflict file name") } // retried later
+            tmpHoldsOurs = false
+            return .notReplaced(milton)
+        case let code:
+            throw Self.ioOrPOSIX("rename", code: code)
+        }
     }
 
     private static func ioOrPOSIX(_ label: String, code: Int32) -> Error {
@@ -380,11 +477,22 @@ public actor TranscriptSyncEngine {
         return VoiceError.io("\(label): \(String(cString: strerror(code)))")
     }
 
-    /// Writes `data` beside `url` and renames it into place. `exclusive` refuses to replace an
-    /// existing file (throws `.io("exists")`); otherwise the file is replaced only if its
-    /// SHA-256 is still `expectedSHA256` just before the rename.
-    static func atomicWrite(_ data: Data, to url: URL, exclusive: Bool, expectedSHA256: String? = nil,
-                            beforeCheck: (@Sendable (URL) -> Void)? = nil) throws {
+    /// Writes `data` to a new file at `url`, never replacing one already there (throws
+    /// `.io("exists")`): a temp file beside it, synced, then renamed into place.
+    /// An existing file is replaced only through `replace(_:with:expectedSHA256:)`.
+    static func writeNew(_ data: Data, to url: URL) throws {
+        let tmp = try writeTemp(data, beside: url)
+        var ok = false
+        defer { if !ok { unlink(tmp.path) } }
+        switch moveNoReplace(tmp, to: url) {
+        case 0: ok = true
+        case EEXIST: throw VoiceError.io("exists")
+        case let code: throw ioOrPOSIX("rename", code: code)
+        }
+    }
+
+    /// A new hidden temp file beside `url` holding `data`, synced to disk.
+    static func writeTemp(_ data: Data, beside url: URL) throws -> URL {
         let dir = url.deletingLastPathComponent()
         let tmp = dir.appendingPathComponent(".\(url.lastPathComponent).milton-\(UUID().uuidString.prefix(8)).tmp")
         let fd = open(tmp.path, O_CREAT | O_EXCL | O_WRONLY | O_CLOEXEC, 0o644)
@@ -404,18 +512,8 @@ public actor TranscriptSyncEngine {
         if !synced && writeErrno == 0 { writeErrno = errno }
         close(fd)
         guard written, synced else { throw ioOrPOSIX("temp write failed", code: writeErrno) }
-        if exclusive {
-            if renamex_np(tmp.path, url.path, UInt32(RENAME_EXCL)) != 0 {
-                let code = errno
-                if code == EEXIST { throw VoiceError.io("exists") }
-                throw ioOrPOSIX("rename", code: code)
-            }
-        } else {
-            beforeCheck?(url)
-            if let expectedSHA256, try FileDigest.sha256Hex(url) != expectedSHA256 { throw VoiceError.io("changed during sync") }
-            guard rename(tmp.path, url.path) == 0 else { throw ioOrPOSIX("rename", code: errno) }
-        }
         ok = true
+        return tmp
     }
 
     static func relative(_ url: URL, to root: URL) -> String {

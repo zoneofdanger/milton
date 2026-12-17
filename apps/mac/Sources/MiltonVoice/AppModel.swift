@@ -481,6 +481,8 @@ final class AppModel {
                     + "choose Sync Now in Settings to try them again."
             } else if !r.failed.isEmpty {
                 lastError = "Could not save \(r.failed.count) transcript(s); will retry."
+            } else if let kept = r.displacedEdits.first {
+                lastError = "You saved a transcript just as Milton updated it; your version is kept beside it as \(kept)."
             } else if !r.conflicts.isEmpty {
                 lastError = "Kept your edits; Milton's update saved beside them (\(r.conflicts.count))."
             }

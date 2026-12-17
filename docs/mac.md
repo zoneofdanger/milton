@@ -373,9 +373,15 @@ signed for distribution yet; the voice API it calls has been live since 2026-12-
   edited it, their file stays and the server's version is written to
   `<stem>.conflict-YYYYMMDD-HHmmss.md`, with `-2`, `-3`… so no conflict file is
   overwritten; the same text already in a conflict file beside it is not written again.
-  The SHA-256 is checked once more just before the rename, so a save by the person in
-  between also keeps their file and puts the update beside it. A file the person deleted
-  is written again only when the server's text changes.
+  No check before a rename can close the moment in which an editor saves, so the replace
+  itself never overwrites: Milton's version is swapped into place atomically
+  (`renamex_np` with `RENAME_SWAP`) and the file it displaced is hashed after. If that is
+  not the version Milton last wrote, it is the person's save: it is kept beside the
+  transcript as a conflict file holding their text, and the app says so. On a volume that
+  cannot swap, the file is moved aside first and Milton's goes in only if nothing appeared
+  there meanwhile (`RENAME_EXCL`); a save that did keeps the place. A file is never moved
+  onto another (where `RENAME_EXCL` is missing, a hard link stands in). A file the person
+  deleted is written again only when the server's text changes.
 - On a deletion, an unmodified file moves to `~/Transcripts/.trash/` and an edited one stays,
   flagged `tombstoned_local_edit`. Audio the journal still holds under that id is never
   deleted: uploaded again under a new id if finalize was never asked (the Mac was offline

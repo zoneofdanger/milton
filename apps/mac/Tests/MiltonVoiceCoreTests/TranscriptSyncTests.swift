@@ -120,23 +120,25 @@ final class TranscriptSyncTests: TempDirTestCase {
         XCTAssertEqual(r3.heldDeletedOnServer, [])
     }
 
-    /// A save by the person between Milton's last check and the rename keeps their file and
-    /// puts Milton's version beside it; replaying the same text adds no second conflict file.
-    func testEditDuringReplaceBecomesOneConflictFile() async throws {
+    /// The person saves (as editors do, a new file renamed over the old) after Milton's last
+    /// look at the file and before Milton's version goes in: no check can close that window,
+    /// so the replace is a swap, and the file it displaced, theirs, is kept beside it as a
+    /// conflict file and reported. Nothing they saved is lost.
+    func testASaveJustBeforeTheReplaceIsKeptBesideIt() async throws {
         let j = try RecoveryJournal(directory: tmp.appendingPathComponent("j"))
         let e = engine(j)
         _ = try await e.apply(item(1, "server v1\n"))
         let path = file.path
-        await e.setBeforeReplaceForTesting { _ in try? "server v1\nmine, saved just now\n".write(toFile: path, atomically: false, encoding: .utf8) }
+        await e.setBeforeReplaceForTesting { _ in try? "server v1\nmine, saved just now\n".write(toFile: path, atomically: true, encoding: .utf8) }
         let r = try await e.apply(item(2, "server v2\n"))
-        XCTAssertEqual(r.written, 0)
-        XCTAssertEqual(r.conflicts, ["2026/12/2026-12-15-1205-abcdef12.conflict-20261216-115320.md"])
-        XCTAssertEqual(try read(file), "server v1\nmine, saved just now\n")
         await e.setBeforeReplaceForTesting(nil)
-        let r3 = try await e.apply(item(3, "server v2\n"))
-        XCTAssertEqual(r3.conflicts, ["2026/12/2026-12-15-1205-abcdef12.conflict-20261216-115320.md"], "the existing conflict file")
+        let kept = "2026/12/2026-12-15-1205-abcdef12.conflict-20261216-115320.md"
+        XCTAssertEqual(r.displacedEdits, [kept])
+        XCTAssertEqual(try read(root.appendingPathComponent(kept)), "server v1\nmine, saved just now\n", "the person's save is kept")
+        XCTAssertEqual(try read(file), "server v2\n")
+        XCTAssertEqual(try j.manifest(id)?.lastSyncedSHA256, FileDigest.sha256Hex(Data("server v2\n".utf8)))
         XCTAssertEqual(try names(file.deletingLastPathComponent()),
-                       ["2026-12-15-1205-abcdef12.conflict-20261216-115320.md", "2026-12-15-1205-abcdef12.md"])
+                       ["2026-12-15-1205-abcdef12.conflict-20261216-115320.md", "2026-12-15-1205-abcdef12.md"], "no temp file left")
     }
 
     func testSyncNowPagesAndSavesTheCursor() async throws {

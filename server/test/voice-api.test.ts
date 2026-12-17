@@ -2037,6 +2037,14 @@ test("a window whose reply is cut off is split into three pieces at its pauses, 
       [90_495, 80_010],
       [140_505, 39_495],
     ]);
+    // Each split numbers its pieces from 1 again, yet no piece's copy has
+    // another's name, so a late delete of one cannot remove the other.
+    const sent = new Map(
+      f.provider.calls
+        .slice(from)
+        .map((c) => [`${c.offsetMs}/${c.durationMs}`, c.audio.uri]),
+    );
+    expect(new Set(sent.values()).size).toBe(sent.size);
     // A piece cut off below SPLIT_FLOOR_MS is a real failure.
     f.provider.provider.transcribeTrack = async (input) => {
       f.provider.calls.push(input);

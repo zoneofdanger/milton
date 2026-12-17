@@ -505,17 +505,18 @@ export async function transcribeRecording(
     part?: number,
   ): Promise<TranscribedUtterance[]> => {
     // The same file, provider and window bounds: nothing else may match.
+    const key = createHash("sha256")
+      .update(
+        `${track.hash}\n${deps.provider.id}\n${w.startMs}\n${w.endMs}${w.skip ? `\n${w.skip.startMs}\n${w.skip.endMs}` : ""}`,
+      )
+      .digest("hex")
+      .slice(0, 32);
     const kept = sttResultObject(
       recording.userId,
       recording.recordingId,
       track.role,
       n,
-      createHash("sha256")
-        .update(
-          `${track.hash}\n${deps.provider.id}\n${w.startMs}\n${w.endMs}${w.skip ? `\n${w.skip.startMs}\n${w.skip.endMs}` : ""}`,
-        )
-        .digest("hex")
-        .slice(0, 32),
+      key,
       part,
     );
     const reused = await readKept(deps.gcs, kept, signal);
@@ -542,6 +543,7 @@ export async function transcribeRecording(
           recording.recordingId,
           track.role,
           n,
+          key,
           part,
         );
     /** A kept reply, written as a guarded write. A lost lease (the

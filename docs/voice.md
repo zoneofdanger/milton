@@ -268,8 +268,9 @@ once its windows end (detached, not left for the collector).
     decoded and the samples once the track's windows end. A track without speech is
     skipped. A track of at most a window's length with no long pause at either end is
     sent whole (its `gs://` object); otherwise each window is written as verbatim FLAC
-    under `stt-raw/` and its copy deleted as the window ends (within
-    `WINDOW_COPY_DELETE_MS`). A spliced window is sent as one file from 0, and its
+    under `stt-raw/`, named with the same hash of its bounds as its kept transcript (so a
+    piece never shares its parent's name, and a late delete of one cannot remove
+    another), and its copy deleted as the window ends (within `WINDOW_COPY_DELETE_MS`). A spliced window is sent as one file from 0, and its
     reply's times are mapped back to the track: a time on the splice that ends a range
     begun before it stays before the pause, one that starts a range after it, and a
     range of no length there (a word missing a timestamp) stays beside what came just

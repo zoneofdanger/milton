@@ -17,6 +17,7 @@ import {
   ORPHAN_BUDGET_MS,
   ORPHAN_MAX_PAGES,
   ORPHAN_PAGE_SIZE,
+  REAP_ITEMS_BUDGET_MS,
   STAGE_TAIL_MS,
   STAGE_TIMEOUT_MS,
 } from "../src/voice/worker";
@@ -43,8 +44,9 @@ test("the committed voice settings hold every relation the code relies on", () =
   expect(LEASE_SECONDS).toBeGreaterThan(worker.timeoutSeconds);
   // One request per instance: the 4 GiB holds one stage's samples.
   expect(worker.concurrency).toBe(1);
-  // The queue never takes every instance: one is left for a reap or purge.
-  expect(settings.queue.maxConcurrentDispatches).toBeLessThan(
+  // The queue never takes every instance: with every dispatch running a
+  // stage, one is left for a reap pass and one for a purge call.
+  expect(settings.queue.maxConcurrentDispatches + 1 + 1).toBeLessThanOrEqual(
     worker.maxInstances * worker.concurrency,
   );
   expect(settings.queue.maxAttempts).toBeGreaterThan(0);
@@ -56,7 +58,15 @@ test("the committed voice settings hold every relation the code relies on", () =
     60;
   expect(REAP_MARGIN_SECONDS + period).toBeLessThan(OVERDUE_LINE_SECONDS);
   const deadline = seconds(settings.scheduler.attemptDeadline);
-  expect(ORPHAN_BUDGET_MS / 1000).toBeLessThan(deadline);
+  // The whole pass (worker.ts, REAP_ITEMS_BUDGET_MS): the items' budget and
+  // the statement running when it passes, then the sweep's budget and its
+  // last statement, end inside the job's deadline.
+  expect(
+    REAP_ITEMS_BUDGET_MS +
+      VOICE_STATEMENT_TIMEOUT_MS +
+      ORPHAN_BUDGET_MS +
+      VOICE_STATEMENT_TIMEOUT_MS,
+  ).toBeLessThan(deadline * 1000);
   expect(deadline).toBeLessThanOrEqual(worker.timeoutSeconds);
   // docs/voice.md: the orphan sweep walks 2.88 million objects a day.
   expect(ORPHAN_MAX_PAGES * ORPHAN_PAGE_SIZE * (86_400 / period)).toBe(
@@ -81,90 +91,97 @@ test("the committed voice settings hold every relation the code relies on", () =
   expect(worker.invokers).not.toContain("allUsers");
 });
 
-test("the drift check names each setting production does not hold, and never a value outside the file", () => {
-  const service = (
-    s: (typeof settings.services)["milton-voice"],
-    url: string,
-  ) => ({
-    service: {
-      status: { url },
-      metadata: {
-        annotations: {
-          "run.googleapis.com/ingress": s.ingress,
-          "run.googleapis.com/maxScale": String(s.maxInstances),
-        },
+const service = (
+  s: (typeof settings.services)["milton-voice"],
+  url: string,
+) => ({
+  service: {
+    status: { url },
+    metadata: {
+      annotations: {
+        "run.googleapis.com/ingress": s.ingress,
+        "run.googleapis.com/maxScale": String(s.maxInstances),
       },
-      spec: {
-        template: {
-          spec: {
-            serviceAccountName: s.serviceAccount,
-            containerConcurrency: s.concurrency,
-            timeoutSeconds: s.timeoutSeconds,
-            containers: [
-              { resources: { limits: { cpu: s.cpu, memory: s.memory } } },
-            ],
-          },
+    },
+    spec: {
+      template: {
+        spec: {
+          serviceAccountName: s.serviceAccount,
+          containerConcurrency: s.concurrency,
+          timeoutSeconds: s.timeoutSeconds,
+          containers: [
+            { resources: { limits: { cpu: s.cpu, memory: s.memory } } },
+          ],
         },
       },
     },
-    policy: {
-      bindings: [
-        { role: "roles/run.invoker", members: [...s.invokers].reverse() },
+  },
+  policy: {
+    bindings: [
+      { role: "roles/run.invoker", members: [...s.invokers].reverse() },
+      {
+        role: "roles/run.developer",
+        members: ["user:fictional@example.com"],
+      },
+    ],
+  },
+});
+const live = (): Described => ({
+  services: {
+    "milton-voice": service(api, "https://milton-voice-fictional.a.run.app"),
+    "milton-voice-worker": service(
+      worker,
+      "https://milton-voice-worker-fictional.a.run.app",
+    ),
+  },
+  queue: {
+    name: `projects/${settings.project}/locations/${settings.region}/queues/${settings.queue.name}`,
+    rateLimits: { maxConcurrentDispatches: 2, maxDispatchesPerSecond: 500 },
+    retryConfig: {
+      maxAttempts: 5,
+      minBackoff: "30s",
+      maxBackoff: "300s",
+      maxDoublings: 16,
+    },
+    state: "RUNNING",
+  },
+  scheduler: {
+    name: `projects/${settings.project}/locations/${settings.region}/jobs/${settings.scheduler.name}`,
+    schedule: "*/5 * * * *",
+    timeZone: "Etc/UTC",
+    attemptDeadline: "300s",
+    retryConfig: { maxBackoffDuration: "3600s" },
+    state: "ENABLED",
+    httpTarget: {
+      uri: "https://milton-voice-worker-fictional.a.run.app/internal/voice/reap",
+      httpMethod: "POST",
+      headers: { "X-Voice-Worker-Secret": "fictional-secret-never-printed" },
+      oidcToken: {
+        serviceAccountEmail: settings.scheduler.invoker,
+        audience: "https://milton-voice-worker-fictional.a.run.app",
+      },
+    },
+  },
+  bucket: {
+    name: settings.bucket.name,
+    soft_delete_policy: {
+      effectiveTime: "2026-12-01T00:00:00+0000",
+      retentionDurationSeconds: "0",
+    },
+    public_access_prevention: "enforced",
+    uniform_bucket_level_access: true,
+    lifecycle_config: {
+      rule: [
         {
-          role: "roles/run.developer",
-          members: ["user:fictional@example.com"],
+          action: { type: "Delete" },
+          condition: { age: 1, matchesPrefix: ["staging/", "stt-raw/"] },
         },
       ],
     },
-  });
-  const live = (): Described => ({
-    services: {
-      "milton-voice": service(api, "https://milton-voice-fictional.a.run.app"),
-      "milton-voice-worker": service(
-        worker,
-        "https://milton-voice-worker-fictional.a.run.app",
-      ),
-    },
-    queue: {
-      name: `projects/${settings.project}/locations/${settings.region}/queues/${settings.queue.name}`,
-      rateLimits: { maxConcurrentDispatches: 2, maxDispatchesPerSecond: 500 },
-      retryConfig: {
-        maxAttempts: 5,
-        minBackoff: "30s",
-        maxBackoff: "300s",
-        maxDoublings: 16,
-      },
-      state: "RUNNING",
-    },
-    scheduler: {
-      name: `projects/${settings.project}/locations/${settings.region}/jobs/${settings.scheduler.name}`,
-      schedule: "*/5 * * * *",
-      timeZone: "Etc/UTC",
-      attemptDeadline: "300s",
-      retryConfig: { maxBackoffDuration: "3600s" },
-      state: "ENABLED",
-      httpTarget: {
-        uri: "https://milton-voice-worker-fictional.a.run.app/internal/voice/reap",
-        httpMethod: "POST",
-        headers: { "X-Voice-Worker-Secret": "fictional-secret-never-printed" },
-        oidcToken: {
-          serviceAccountEmail: settings.scheduler.invoker,
-          audience: "https://milton-voice-worker-fictional.a.run.app",
-        },
-      },
-    },
-    bucket: {
-      name: settings.bucket.name,
-      lifecycle_config: {
-        rule: [
-          {
-            action: { type: "Delete" },
-            condition: { age: 1, matchesPrefix: ["staging/", "stt-raw/"] },
-          },
-        ],
-      },
-    },
-  });
+  },
+});
+
+test("the drift check names each setting production does not hold, and never a value outside the file", () => {
   expect(drift(settings, live())).toEqual([]);
 
   const changed = live();
@@ -192,7 +209,7 @@ test("the drift check names each setting production does not hold, and never a v
   const lines = drift(settings, changed);
   expect(lines).toEqual([
     "milton-voice-worker: concurrency is 4, the file says 1",
-    "milton-voice-worker: maxInstances is 10, the file says 3",
+    `milton-voice-worker: maxInstances is 10, the file says ${worker.maxInstances}`,
     `milton-voice-worker: invokers is ${JSON.stringify(["allUsers", ...[...worker.invokers].sort()])}, the file says ${JSON.stringify(worker.invokers)}`,
     "queue milton-voice: maxAttempts is 100, the file says 5",
     'queue milton-voice: state is "PAUSED", the file says "RUNNING"',
@@ -218,4 +235,58 @@ test("the drift check names each setting production does not hold, and never a v
     'scheduler milton-voice-reap: target is "another host", the file says "milton-voice-worker"',
     "scheduler milton-voice-reap: OIDC audience is not milton-voice-worker's URL",
   ]);
+});
+
+test("the reap job may call any of the worker's listed addresses, with that address as its audience; the bucket keeps no soft-deleted copies, no public objects and no ACLs, and its rules delete on age and prefix alone", () => {
+  // Cloud Run lists both address forms; the job calls the deterministic one.
+  const deterministic =
+    "https://milton-voice-worker-123456789012.us-east4.run.app";
+  const listed = (): Described => {
+    const d = live();
+    const workerLive = d.services["milton-voice-worker"]!.service as any;
+    workerLive.metadata.annotations["run.googleapis.com/urls"] = JSON.stringify(
+      ["https://milton-voice-worker-fictional.a.run.app", deterministic],
+    );
+    (d.scheduler as any).httpTarget.uri =
+      `${deterministic}/internal/voice/reap`;
+    (d.scheduler as any).httpTarget.oidcToken.audience = deterministic;
+    return d;
+  };
+  expect(drift(settings, listed())).toEqual([]);
+  // The audience must be the address called, not the other listed one.
+  const crossed = listed();
+  (crossed.scheduler as any).httpTarget.oidcToken.audience =
+    "https://milton-voice-worker-fictional.a.run.app";
+  expect(drift(settings, crossed)).toEqual([
+    "scheduler milton-voice-reap: OIDC audience is not milton-voice-worker's URL",
+  ]);
+  // Soft delete left on (the default 7 days), public access not prevented,
+  // fine-grained ACLs, and a rule narrowed past age and prefix.
+  const bucket = live();
+  const b = bucket.bucket as any;
+  b.soft_delete_policy.retentionDurationSeconds = "604800";
+  b.public_access_prevention = "inherited";
+  b.uniform_bucket_level_access = false;
+  b.lifecycle_config.rule[0].condition.createdBefore = "2026-12-01";
+  b.lifecycle_config.rule[0].condition.matchesStorageClass = ["STANDARD"];
+  const lines = drift(settings, bucket);
+  expect(lines).toEqual([
+    "bucket milton-voice-app: softDeleteRetentionSeconds is 604800, the file says 0",
+    'bucket milton-voice-app: publicAccessPrevention is "inherited", the file says "enforced"',
+    "bucket milton-voice-app: uniformBucketLevelAccess is false, the file says true",
+    'bucket milton-voice-app: lifecycle conditions other than age and matchesPrefix: ["createdBefore","matchesStorageClass"]',
+  ]);
+  // The API's own form (--raw) reads the same.
+  const raw = live();
+  const r = raw.bucket as any;
+  delete r.soft_delete_policy;
+  delete r.public_access_prevention;
+  delete r.uniform_bucket_level_access;
+  r.softDeletePolicy = { retentionDurationSeconds: "0" };
+  r.iamConfiguration = {
+    publicAccessPrevention: "enforced",
+    uniformBucketLevelAccess: { enabled: true },
+  };
+  expect(drift(settings, raw)).toEqual([]);
+  expect(lines.join("\n")).not.toContain("run.app");
 });

@@ -143,7 +143,8 @@ Peter's go, in this order:
    no traffic moved. Run `bun server/scripts/voice-runtime.ts` and settle every line it
    prints against `server/deploy/voice-runtime.json` (the queue `RUNNING`, the reap job
    `ENABLED` and aimed at the worker, the bucket's one-day rules for `staging/` and
-   `stt-raw/`); a line it cannot settle stops the release.
+   `stt-raw/`, its soft delete at 0, public access prevention `enforced` and uniform
+   access on); a line it cannot settle stops the release.
 2. **Snapshot**, then check `btree_gin` is available, as
    [migrations](migrations.md#the-voice-release) gives: one row, or stop.
 3. **Drizzle `0020_voice_retries`** as `neondb_owner`: additive (and it replaces
@@ -162,8 +163,11 @@ Peter's go, in this order:
    `connection_keys` or execute `connection_key_status`. App and MCP grants are
    unchanged.
 7. **The worker** (`milton-voice-worker`, its own secret mounts), tagged with
-   `--no-traffic`, checked, then traffic moved. Note the UTC time: the release gate
-   counts from it. Watch one reap pass answer 200 in its request log (every 5 minutes).
+   `--no-traffic`, checked, then traffic moved. Its maximum instances go from 3 to 4
+   (`--max-instances=4`, as `voice-runtime.json` now says: the queue's 2 dispatches, a
+   reap pass and a purge call at once): step 1's drift check prints
+   `milton-voice-worker: maxInstances is 3, the file says 4`, the one line expected
+   there, which this step settles. Note the UTC time: the release gate counts from it. Watch one reap pass answer 200 in its request log (every 5 minutes).
    From here until step 9 the serving app, admission and `milton-finish` cannot read
    the new worker's "not finished" answer (200 `{"finished":false}`): they stop such a
    deletion as unavailable and log `unexpected_error`, failing closed, and its next
@@ -171,7 +175,7 @@ Peter's go, in this order:
 8. **The voice API** (`milton-voice`), the same way. This closes the hole: no AI's
    token or connection key reaches the voice API from then on (`/v1/sync` answers 401
    to both). Check its `VOICE_ORIGIN` is `https://voice.meetmilton.com`, the audience
-   auth issues; its `MCP_RESOURCE` is no longer read. Until step 11 nothing can sign in
+   auth issues; its `MCP_RESOURCE` is no longer read. Until step 10 (the auth image) nothing can sign in
    to it, as the only Mac build asking for MCP's resource was never released.
 9. **Admission, app and MCP**, then **`milton-e2e-daily` and `milton-finish`**, on the
    same image, as [the server image](#server-image-app-mcp-admission-and-the-jobs)

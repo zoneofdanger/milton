@@ -18,13 +18,20 @@ import {
   SummarizeError,
   type SummarizeInput,
 } from "@milton/voice/summarize/gemini-summarize";
-import type { RecordingStatus, Summary } from "@milton/voice/types";
+import {
+  ACCOUNT_ID,
+  UUID,
+  type RecordingStatus,
+  type Summary,
+} from "@milton/voice/types";
 import { bodyJson, boundRequest, loggedFront, rebuildRequest } from "../http";
 import { database, StoreError, type StoreBindings } from "../store";
+import { statementCancelled } from "../store/database";
 import { logUnexpected } from "../error-log";
 import { GoogleError, networkFailure } from "./google";
 import {
   accountPrefixes,
+  VOICE_PREFIXES,
   clearRecordingStorage,
   DELETE_CONCURRENCY,
   recordingPrefixes,
@@ -102,8 +109,9 @@ export const POST_ERASE_SWEEPS = 5;
 /** Everything one purge call does, its storage calls and its database
  * statements (each cut off at what is left of it, store.ts
  * boundStatements), happens within this; a
- * call that runs out answers 200 { finished: false }, keeping what it did,
- * and its caller goes on at the deletion's next attempt. The check of the deletion it names is its first
+ * call that runs out answers 200 { finished: false, more: true }, keeping
+ * what it did, and its caller calls again while its own deadline allows,
+ * else at the deletion's next attempt. The check of the deletion it names is its first
  * statement. Sized from the shortest caller: milton-app's 60 s
  * request may make two purge calls (pre-erase and post-erase) besides
  * Stripe's, so each must fit 30 s with its answer (purge-client.ts,
@@ -113,14 +121,19 @@ export const POST_ERASE_SWEEPS = 5;
  * objects. */
 export const PURGE_BUDGET_MS = 20_000;
 /** Recordings a pre-erase deletes per statement. A recording's rows are
- * mostly its segments and chunks: a 4-hour call is a few thousand of each,
- * so 20 recordings are well under 100,000 rows, removed through their
- * foreign keys' indexes (voice_segments_speaker, 0020). The call deletes
- * batches while its budget lasts (PURGE_BUDGET_MS) and answers not finished
- * with rows left, so its caller retries, each call keeping what it deleted. Without
- * this the erase's one cascade from users could outrun its 20 s timeout on
- * a large account and never finish. */
-export const PURGE_ROW_BATCH = 20;
+ * mostly its segments: a 4-hour call is a few thousand, with about 110
+ * search chunks, removed through their foreign keys' indexes
+ * (voice_segments_speaker, 0020). Measured on a local PostgreSQL 18
+ * (2026-12-16, 200 recordings of 4 speakers, 4,000 segments and 110 chunks
+ * each, warm cache): 20 recordings took 57 to 68 ms a statement, 50 took 133
+ * to 200 ms and 100 took 276 to 335 ms. 50 leaves about a hundredfold margin
+ * under the statement's bound (what is left of PURGE_BUDGET_MS, at most
+ * 20 s) for Neon's slower storage and a cold cache, not measured there. The
+ * call deletes batches while its budget lasts and answers not finished with
+ * rows left, so its caller calls again, each call keeping what it deleted.
+ * Without this the erase's one cascade from users could outrun its 20 s
+ * timeout on a large account and never finish. */
+export const PURGE_ROW_BATCH = 50;
 /** Recordings one reap pass looks at, of each kind. */
 export const REAP_BATCH = 50;
 /** Objects one list page checks (1,000, the most Cloud Storage returns),
@@ -152,12 +165,12 @@ export const REAP_ITEMS_BUDGET_MS = 150_000;
  * The cost is an undercount: the usage is the quota's soft cap and a
  * record of provider spend, and billing does not read it (docs/voice.md). */
 export const USAGE_WRITE_TRIES = 3;
+/** The only objects the orphan sweep may delete: the voice services' own. */
+const ORPHAN_PREFIXES = new Set<string>(VOICE_PREFIXES);
 /** An object younger than this may belong to a recording whose create or
  * finalize is still committing; the orphan sweep leaves it. */
 export const ORPHAN_GRACE_MS = 10 * 60 * 1000;
 
-const ACCOUNT_ID = /^[A-Za-z0-9_-]{1,128}$/;
-const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
 const taskInput = z.strictObject({
   user_id: z.string().regex(ACCOUNT_ID),
   recording_id: z.string().regex(UUID),
@@ -246,6 +259,27 @@ export const stageOverdueLine = (stage: "transcribe" | "summarize") =>
     message: "voice_stage_overdue",
     stage,
   });
+
+/** The line printed when a purge call ends on its time (PURGE_BUDGET_MS, a
+ * storage call's own deadline or a statement cut off at the budget's end)
+ * and answers not finished. A WARNING, so repeated cut-offs (a bucket or
+ * database too slow for the budget) show in the log without paging; the
+ * phase only, never the account or operation. */
+export const purgeOutOfTimeLine = (phase: "pre-erase" | "post-erase") =>
+  JSON.stringify({
+    severity: "WARNING",
+    message: "voice_purge_out_of_time",
+    phase,
+  });
+
+/** Whether `error` means a call ran out of time rather than failed: an
+ * aborted or timed-out fetch, or a statement the database cancelled. */
+const outOfTime = (error: unknown) =>
+  statementCancelled(error) ||
+  (typeof error === "object" &&
+    error !== null &&
+    "name" in error &&
+    (error.name === "TimeoutError" || error.name === "AbortError"));
 
 /** The line printed for a stage task whose body does not parse: a broken
  * task shape (an enqueue and the worker disagreeing), which would otherwise
@@ -547,12 +581,14 @@ export function createVoiceWorker(
    * no request writes; every tracked upload is ended (any failure fails the
    * call, the sessions kept for its retry); its objects are deleted; then
    * the sessions are forgotten and its recordings deleted in batches
-   * (PURGE_ROW_BATCH). It answers not finished (200 { finished: false },
-   * keeping what it did) while rows are left or while a write that passed
-   * its check before the marking could still land (store.ts,
-   * markDeleting): its caller records the pre-erase, and erases the
-   * account, only once it answers { remaining: 0 }, so the erase never
-   * waits inside a request. post-erase (once its rows are gone) sweeps at
+   * (PURGE_ROW_BATCH). It answers not finished, keeping what it did: 200
+   * { finished: false, more: true } when its budget ran out with work left
+   * (another call may go on at once); 200 { finished: false } while a write
+   * that passed its check before the marking could still land (store.ts,
+   * markDeleting; a call before then can only sweep again); and
+   * { remaining: n } when objects were left. Its caller records the
+   * pre-erase, and erases the account, only once it answers
+   * { remaining: 0 }, so the erase never waits inside a request. post-erase (once its rows are gone) sweeps at
    * once, until nothing is left, and says how much remains. Every step
    * shares one budget (PURGE_BUDGET_MS), and running out of it is not
    * finished. Not finished is expected (a deletion with a recording in
@@ -567,6 +603,12 @@ export function createVoiceWorker(
     const budget = AbortSignal.timeout(PURGE_BUDGET_MS);
     const left = () => PURGE_BUDGET_MS - (Date.now() - started);
     const unfinished = () => reply({ finished: false });
+    // Out of time with work left: `more` says another call now would go on
+    // with it, as waiting for writes to settle would not.
+    const outOfBudget = () => {
+      console.log(purgeOutOfTimeLine(phase));
+      return reply({ finished: false, more: true });
+    };
     try {
       // Only a deletion of this account at this phase's step: anything else
       // touches nothing.
@@ -595,7 +637,7 @@ export function createVoiceWorker(
         await store.clearUploadSessions(userId, left());
         // A batch short of full was the last.
         for (;;) {
-          if (left() <= 0) return unfinished();
+          if (left() <= 0) return outOfBudget();
           const deleted = await store.deleteRecordings(
             userId,
             PURGE_ROW_BATCH,
@@ -609,10 +651,13 @@ export function createVoiceWorker(
       }
       return reply({ remaining });
     } catch (error) {
-      // Out of budget: a storage call stopped by it, or a statement cut off
-      // at what was left of it.
-      if (left() <= 0 || budget.aborted) return unfinished();
-      throw error;
+      // Out of time: a storage call stopped by the budget or its own
+      // deadline, or a statement cut off at what was left of the budget
+      // (store.ts, boundStatements). Not finished, and the caller calls
+      // again. Anything else is a fault, whatever time is left: a refusal or
+      // an outage that ends a call near its budget is still a 5xx.
+      if (!outOfTime(error)) throw error;
+      return outOfBudget();
     }
   }
 
@@ -765,9 +810,13 @@ export function createVoiceWorker(
           .filter((item) => item.name !== from)
           .map((item) => {
             const updated = item.updated ? Date.parse(item.updated) : NaN;
-            const [, userId, recordingId] = item.name.split("/");
+            const [prefix, userId, recordingId] = item.name.split("/");
+            // Only the voice services' own prefixes: anything else in the
+            // bucket is not theirs to judge.
             const candidate =
               updated < cutoff &&
+              !!prefix &&
+              ORPHAN_PREFIXES.has(prefix) &&
               !!userId &&
               !!recordingId &&
               ACCOUNT_ID.test(userId) &&

@@ -90,8 +90,7 @@ export interface Quota {
  * outage or a spent daily quota, about 17.6 hours in all, before the person
  * is asked to retry. Seven tries at most, so the total stays bounded. */
 export const RETRY_SECONDS = [30, 120, 900, 3600, 4 * 3600, 12 * 3600] as const;
-/** Retries the person may make of one recording (of a failed one, or of one
- * waiting for its next try). Each may run a whole transcription again, up to
+/** Retries the person may make of one failed recording. Each may run a whole transcription again, up to
  * 7 tries a stage (RETRY_SECONDS), so 3 bounds one recording at four full
  * runs; the fair-use cap bounds the account. */
 export const MAX_PERSON_RETRIES = 3;
@@ -144,8 +143,8 @@ export const OVERDUE_LINE_SECONDS = 3600;
 /** Each stt-raw/ write a stage makes (a window's audio, its kept
  * transcript) gets this long, counted from before the lease check that
  * admits it (transcribe.ts), so nothing a stage writes can land long after a
- * deletion it did not see. A 25-minute window is about 48 MB, which needs
- * 2.4 MB/s to finish in time; Cloud Run reaches Cloud Storage in its own
+ * deletion it did not see. A 10-minute window is about 19 MB, which needs
+ * about 1 MB/s to finish in time; Cloud Run reaches Cloud Storage in its own
  * region far faster (not measured here). A write cut off by it is a
  * retryable timeout. */
 export const STT_WRITE_TIMEOUT_MS = 20_000;
@@ -840,47 +839,27 @@ export function voiceStore(db: StoreDatabase, userId: string) {
     /** The person's Retry (POST …/retry). A failed recording whose audio is
      * still stored is admitted again as at finalize, its schedule afresh: a
      * failure gave its reserved seconds back, so the quota is decided again
-     * and it may wait in quota_paused. A stage waiting for its next scheduled
-     * try (no live lease, due later) is made due now under a new version, its
-     * schedule kept. Each of those counts against MAX_PERSON_RETRIES, a
-     * failed one whether it is queued or paused. A stage
-     * running or already due is left as it is and answers its status. A
-     * paused one has its quota checked again, as a repeated finalize would. */
+     * and it may wait in quota_paused. That counts against
+     * MAX_PERSON_RETRIES, whether it is queued or paused. A recording in a
+     * stage (running, due or waiting for its next scheduled try) answers its
+     * status and changes nothing: its schedule runs on its own, and the Mac
+     * app offers Retry only on a failed recording. A paused one has its quota
+     * checked again, as a repeated finalize would. */
     async retry(id: string): Promise<{
       status: RecordingStatus;
       stage_version: number;
       queued: boolean;
-      stage?: "transcribe" | "summarize";
+      stage?: "transcribe";
     }> {
       return db.transaction(async (tx) => {
         const { account, testAccount } = await lockVoiceAccount(tx, userId);
         const row = await live(tx, id, true);
-        const stage = stageOf(row.status);
-        if (stage) {
-          // Times compared in the database, under the row lock.
-          const waiting = (
-            await tx.query<{ waiting: boolean }>(
-              sql`SELECT (lease_expires_at IS NULL OR lease_expires_at<now()) AND next_attempt_at>now() AS waiting FROM voice_recordings WHERE user_id=${userId} AND id=${id}`,
-            )
-          )[0]?.waiting;
-          if (!waiting)
-            return {
-              status: row.status,
-              stage_version: row.stage_version,
-              queued: false,
-            };
-          if (row.person_retries >= MAX_PERSON_RETRIES) throw retryLimit();
-          const version = row.stage_version + 1;
-          await tx.query(
-            sql`UPDATE voice_recordings SET stage_version=${version},lease_id=NULL,lease_expires_at=NULL,next_attempt_at=now(),person_retries=person_retries+1,updated_at=now() WHERE user_id=${userId} AND id=${id}`,
-          );
+        if (stageOf(row.status))
           return {
             status: row.status,
-            stage_version: version,
-            queued: true,
-            stage,
+            stage_version: row.stage_version,
+            queued: false,
           };
-        }
         if (row.status !== "failed" && row.status !== "quota_paused")
           throw conflict(
             "not_retryable",
@@ -1281,7 +1260,12 @@ export function voiceWorkerStore(db: StoreDatabase) {
           // the recording waits in quota_paused, its audio kept, as finalize
           // and the person's Retry decide, and they admit it again. Its
           // reservation goes back (admitting reserves anew) and its paused
-          // time starts now.
+          // time starts now. Not held to the paused cap (pausedCap), on
+          // purpose: it was admitted with its seconds reserved, and once a
+          // period is at the cap finalize pauses (under the cap) instead of
+          // admitting, so what can pause here is at most the seconds a
+          // period reserved before reaching it; refusing would leave
+          // nothing to do with the audio but fail it.
           const quota = await readQuota(
             tx,
             task.user_id,
@@ -1357,14 +1341,19 @@ export function voiceWorkerStore(db: StoreDatabase) {
           await tx.query(sql`INSERT INTO voice_segments(user_id,recording_id,speaker_id,seq,start_ms,end_ms,text,bleed_suppressed)
             SELECT ${lease.userId},${lease.recordingId}::uuid,x.speaker_id,x.seq,x.start_ms,x.end_ms,x.text,x.bleed_suppressed
             FROM jsonb_to_recordset(${JSON.stringify(
-              segments.map((s, seq) => ({
-                speaker_id: ids.get(s.speaker),
-                seq,
-                start_ms: Math.max(0, Math.round(s.start_ms)),
-                end_ms: Math.max(Math.round(s.start_ms), Math.round(s.end_ms)),
-                text: s.text,
-                bleed_suppressed: s.bleed_suppressed,
-              })),
+              segments.map((s, seq) => {
+                // The start clamped to the track, then the end to that
+                // start: voice_segments_times refuses any other order.
+                const start = Math.max(0, Math.round(s.start_ms));
+                return {
+                  speaker_id: ids.get(s.speaker),
+                  seq,
+                  start_ms: start,
+                  end_ms: Math.max(start, Math.round(s.end_ms)),
+                  text: s.text,
+                  bleed_suppressed: s.bleed_suppressed,
+                };
+              }),
             )}::jsonb) AS x(speaker_id uuid,seq int,start_ms int,end_ms int,text text,bleed_suppressed boolean)`);
         await rebuildChunks(tx, lease.userId, lease.recordingId);
         const reservation = (
@@ -1599,12 +1588,14 @@ export function voiceWorkerStore(db: StoreDatabase) {
     },
 
     /** The purge's first step: marks the account deleting, so no stage
-     * publishes and no request writes from here on, and returns the upload
-     * sessions still open and how long (ms) until no write that passed its
-     * check before the marking can still land. That time is recorded once,
+     * publishes and no request writes from here on, records when no write
+     * that passed its check before the marking can still land (settleMs
+     * reads it), and returns the upload sessions still open. That time is
+     * recorded once,
      * at the first marking (writes_settle_at): ACCOUNT_SETTLE_SECONDS from
      * then if anything could have been in flight (a lease recorded, an
-     * upload not yet finalized, or a recording changed within that time),
+     * upload not yet finalized, an upload session a removed recording still
+     * holds, or a recording changed within that time),
      * else the marking itself. The sessions stay recorded until
      * clearUploadSessions, after every abort succeeded, so a failed abort is
      * retried. Works on a closed account; nothing when the account is
@@ -1616,25 +1607,22 @@ export function voiceWorkerStore(db: StoreDatabase) {
         const user = await tx.query(
           sql`SELECT 1 FROM users WHERE id=${userId} FOR NO KEY UPDATE`,
         );
-        if (!user.length) return { sessions: [] as string[], settleMs: 0 };
+        if (!user.length) return { sessions: [] as string[] };
         await tx.query(
           sql`INSERT INTO voice_accounts(user_id,deleting) VALUES(${userId},true) ON CONFLICT DO NOTHING`,
         );
         await tx.query(
           sql`SELECT 1 FROM voice_accounts WHERE user_id=${userId} FOR UPDATE`,
         );
-        const settle = (
-          await tx.query<{ ms: number }>(
-            sql`UPDATE voice_accounts SET deleting=true,updated_at=now(),
+        await tx.query(
+          sql`UPDATE voice_accounts SET deleting=true,updated_at=now(),
               writes_settle_at=coalesce(writes_settle_at,now()+CASE WHEN EXISTS(
                 SELECT 1 FROM voice_recordings WHERE user_id=${userId} AND (lease_id IS NOT NULL
-                  OR (status='uploading' AND deleted_at IS NULL)
+                  OR (status='uploading' AND deleted_at IS NULL) OR upload_sessions IS NOT NULL
                   OR updated_at>now()-make_interval(secs=>${ACCOUNT_SETTLE_SECONDS})))
                 THEN make_interval(secs=>${ACCOUNT_SETTLE_SECONDS}) ELSE interval '0' END)
-              WHERE user_id=${userId}
-              RETURNING greatest(0,ceil(extract(epoch FROM writes_settle_at-now())*1000))::int AS ms`,
-          )
-        )[0];
+              WHERE user_id=${userId}`,
+        );
         const rows = await tx.query<{
           upload_sessions: UploadSession[] | null;
         }>(
@@ -1645,7 +1633,6 @@ export function voiceWorkerStore(db: StoreDatabase) {
         );
         return {
           sessions: rows.flatMap((r) => sessionUris(r.upload_sessions)),
-          settleMs: Number(settle?.ms ?? 0),
         };
       });
     },

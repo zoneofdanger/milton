@@ -15,7 +15,7 @@ import {
   type Summary,
 } from "../types.ts";
 import { timestamp } from "../markdown.ts";
-import { aborted } from "../stt/gemini-transcribe.ts";
+import { aborted, httpMayPass } from "../stt/gemini-transcribe.ts";
 
 export const GEMINI_SUMMARIZE_MODEL = "gemini-4-hydrogen";
 const MAX_TLDR_CHARS = 1_000;
@@ -240,7 +240,7 @@ export function createGeminiSummarizer(options: GeminiSummarizeOptions) {
         await response.body?.cancel().catch(() => {});
         throw new SummarizeError(
           "http_error",
-          response.status === 429 || response.status >= 500,
+          httpMayPass(response.status),
           response.status,
         );
       }

@@ -34,10 +34,14 @@ export const TASK_TIMEOUT_MS = 300_000;
 /** No voice purge call starts that could end after this, 20 s inside the
  * task timeout (advanceOperation's deadline). */
 export const RUN_DEADLINE_MS = TASK_TIMEOUT_MS - 20_000;
-/** No operation starts after this. One operation at its longest: Stripe's
+/** No operation starts after this. One operation needs at least Stripe's
  * two phases, a few calls of at most 5 s each (about 20 s), and two voice
  * purge calls of at most PURGE_TIMEOUT_MS (30 s) each, about 80 s; so one
- * started by 200 s ends by the 280 s deadline. */
+ * started by 200 s can finish by the 280 s deadline. A pre-erase that ran
+ * out of its budget with work left is called again while the deadline
+ * leaves room (auth-lifecycle.ts, voicePreErase), so a large account may
+ * take the rest of the run, and the operations after it wait for the next
+ * one. */
 export const BUDGET_MS = RUN_DEADLINE_MS - 20_000 - 2 * PURGE_TIMEOUT_MS;
 /** Incomplete past this, an operation pages (milton-finish). */
 export const STALLED_HOURS = 24;

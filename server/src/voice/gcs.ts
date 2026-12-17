@@ -4,16 +4,13 @@
 // from a caller's text, under one of three prefixes the bucket's lifecycle
 // rules know: staging/ (1-day TTL), audio/ and stt-raw/ (1-day TTL: provider
 // windows and the transcript each returned).
-import type { TrackRole } from "@milton/voice/types";
+import { ACCOUNT_ID, UUID, type TrackRole } from "@milton/voice/types";
 import { GoogleError, type Fetch } from "./google";
 import { inPool } from "./pool";
 
-const ACCOUNT_ID = /^[A-Za-z0-9_-]{1,128}$/;
-const RECORDING_ID =
-  /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
 const checked = (userId: string, recordingId?: string) => {
   if (!ACCOUNT_ID.test(userId)) throw new Error("invalid account id");
-  if (recordingId !== undefined && !RECORDING_ID.test(recordingId))
+  if (recordingId !== undefined && !UUID.test(recordingId))
     throw new Error("invalid recording id");
 };
 
@@ -79,10 +76,13 @@ export function sttRawPrefix(userId: string, recordingId: string) {
   checked(userId, recordingId);
   return `stt-raw/${userId}/${recordingId}/`;
 }
+/** The bucket's top-level prefixes, each {prefix}/{account}/{recording}/:
+ * every object the voice services write is under one. */
+export const VOICE_PREFIXES = ["staging", "audio", "stt-raw"] as const;
 /** Every prefix holding one account's objects. */
 export function accountPrefixes(userId: string) {
   checked(userId);
-  return [`staging/${userId}/`, `audio/${userId}/`, `stt-raw/${userId}/`];
+  return VOICE_PREFIXES.map((prefix) => `${prefix}/${userId}/`);
 }
 /** Every prefix holding one recording's objects. */
 export function recordingPrefixes(userId: string, recordingId: string) {
@@ -132,6 +132,8 @@ export interface GcsClient {
     end: number,
     options?: CallOptions & { generation?: string },
   ): Promise<Uint8Array>;
+  /** The whole object, in a buffer of its own that the caller owns and may
+   * free (transcribe.ts frees a track's file once it is decoded). */
   read(object: string, options?: CallOptions): Promise<Uint8Array>;
   /** Stores an object, as audio/flac unless another type is named. */
   write(
@@ -343,7 +345,7 @@ export function cloudStorage(options: {
           method: "POST",
           headers: { "content-type": options.contentType ?? "audio/flac" },
           // The bytes themselves, not a Blob of them: a Blob copies a
-          // window's 48 MB once more while it uploads.
+          // window's 19 MB once more while it uploads.
           body: bytes as Uint8Array<ArrayBuffer>,
           signal: options.signal,
         },

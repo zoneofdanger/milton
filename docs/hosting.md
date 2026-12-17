@@ -237,7 +237,10 @@ All under `server/scripts/`.
   `--apply`, upserts them; dry run by default.
 - `voice-runtime.ts` compares `server/deploy/voice-runtime.json` (the voice services'
   instance, timeout, concurrency, ingress and invoker settings, the `milton-voice`
-  queue's dispatch cap and retries, and the `milton-voice-reap` job) with production
+  queue's dispatch cap and retries, the `milton-voice-reap` job, whose target and
+  audience may be any URL the worker's `run.googleapis.com/urls` annotation lists, and
+  the bucket's lifecycle rules, which may condition only on age and prefix, soft delete
+  retention, public access prevention and uniform access) with production
   through `gcloud … describe --format=json`, read only, printing one line per setting
   that differs (only the file's own settings, never the job's secret header); exit 1 on
   drift, 2 when gcloud cannot be read. `server/test/voice-runtime.test.ts` checks every

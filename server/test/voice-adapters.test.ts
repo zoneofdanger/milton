@@ -305,11 +305,18 @@ test("account deletion's purge call carries its secret and a run.app worker's ID
     user_id: USER,
     phase: "pre-erase",
   });
-  // Not finished, or objects left: the phase goes on at the next attempt.
-  for (const body of [{ finished: false }, { remaining: 3 }]) {
-    answer = () => Response.json(body);
+  // Not finished: out of budget or objects left, worth another call now;
+  // writes settling or no worker instance free (Cloud Run's 429), not.
+  for (const [reply, more] of [
+    [() => Response.json({ finished: false, more: true }), true],
+    [() => Response.json({ remaining: 3 }), true],
+    [() => Response.json({ finished: false }), false],
+    [() => new Response("Rate exceeded.", { status: 429 }), false],
+  ] as const) {
+    answer = reply;
     expect(await purge("op-1", USER, "post-erase")).toEqual({
       finished: false,
+      ...(more ? { more } : {}),
     });
   }
   for (const failing of [

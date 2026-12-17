@@ -154,7 +154,11 @@ UPDATE(last_used_at)` on `connection_keys`, which owner file `020` revokes; on t
   `binding_status` only; like `012` it refuses until the login exists. Restoring native
   `007` (which drops the function's grants) is followed by `012` and `013`, in ledger
   order. `server/scripts/check-runtime-role.ts` with `MILTON_SERVICE=voice` fails while
-  the voice login can still execute it or touch `connection_keys`.
+  the voice login can still execute it or touch `connection_keys`, or lacks any grant
+  owner file 020 makes (UPDATE on `voice_recordings`' `attempts`, `next_attempt_at`,
+  `person_retries`, `resummarize_requests` and `status_changed_at`, on
+  `voice_accounts.writes_settle_at` and `voice_usage_reservations.period_key`, and
+  SELECT and UPDATE of `orphan_cursor` and `updated_at` on `voice_reaper`).
 - `public.prune_usage_calls(batch)` (Drizzle `0008`) is SECURITY DEFINER, owned by the
   table owner, with a fixed `pg_catalog, pg_temp` search path and EXECUTE revoked from
   PUBLIC.
@@ -262,7 +266,9 @@ UPDATE(last_used_at)` on `connection_keys`, which owner file `020` revokes; on t
   (`voice_usage_reservations_open`, `settled_at IS NULL`), which the quota sums, since
   settled rows are kept, and the segments' speaker foreign key
   (`voice_segments_speaker`), which a speaker's delete or cascade needs; and
-  `store_config.voice_enabled` (default false) is the voice purge's activation switch.
+  `store_config.voice_enabled` (default false) is the voice purge's activation switch,
+  which only revisions before the voice hardening release read
+  ([voice](voice.md#tables)).
   `0019` also widened `usage_calls_tool` to
   the three transcript tools and revoked the legacy group's default grants on every
   voice table and sequence.

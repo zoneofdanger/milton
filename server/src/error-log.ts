@@ -15,7 +15,8 @@ export function attachErrorReason<T extends object>(
   return error;
 }
 
-function errorReason(error: unknown): string | undefined {
+/** The reason attachErrorReason gave `error`, if any. */
+export function errorReason(error: unknown): string | undefined {
   if (typeof error !== "object" || error === null) return undefined;
   const reason = (error as Record<symbol, unknown>)[ERROR_REASON];
   return typeof reason === "string" ? reason : undefined;

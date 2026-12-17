@@ -237,7 +237,8 @@ covers:
 ## Store configuration
 
 - The `store_config` singleton row holds only `singleton`, `trials_enabled` and
-  `voice_enabled` (the voice purge's activation switch, [voice](voice.md#deletion); the
+  `voice_enabled` (the voice purge's activation switch, read only by revisions before the
+  voice hardening release, [voice](voice.md#tables); the
   retired `limits_json` column was dropped by `0018`, and no memo bound reads
   `store_config`, [memos](memos.md)). If the singleton row is missing, the trial gate and new-account
   admission fail closed with `configuration`, refusing `get_report` and non-replayed

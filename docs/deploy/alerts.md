@@ -86,7 +86,7 @@ independent review (#300). `milton-voice` and `milton-voice-worker` are in
 `milton-errors`, `milton-startup-failures`, milton-instance-start and the release gate's
 5xx, ERROR, startup and 429 conditions, and each has its own page policy; the API also has
 an uptime check, `voice.meetmilton.com/health`. The worker has no uptime check (it is
-private) and no latency condition (a stage runs for minutes by design, up to 690 s a try). The
+private) and no latency condition (a stage runs for minutes by design, each try up to `STAGE_TIMEOUT_MS`). The
 reap metric reads the worker's request log (`httpRequest.requestUrl:"/internal/voice/reap"`,
 status 200), checked on 2026-12-16 against 57 passes since 13:19Z. A reap pass in which
 any step or item threw still finishes but answers 503, so a reap that keeps failing stops

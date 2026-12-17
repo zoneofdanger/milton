@@ -1,7 +1,12 @@
 // The Markdown file a recording syncs to (~/Transcripts/YYYY/MM/...) and the
 // bounded search chunks stored in voice_chunks. Both are deterministic: the
 // same recording renders byte for byte the same, so a sync can compare files.
-import { MAX_CHUNK_CHARS, type CaptureMode, type Chunk } from "./types.ts";
+import {
+  MAX_CHUNK_CHARS,
+  UUID,
+  type CaptureMode,
+  type Chunk,
+} from "./types.ts";
 
 /** HH:MM:SS from milliseconds, rounded down; hours may pass 99. */
 export function timestamp(ms: number): string {
@@ -72,8 +77,6 @@ export function inertMarkdown(value: string): string {
   }
   return unlinkable(out);
 }
-
-const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
 
 function dateParts(at: Date, timeZone: string) {
   const parts = Object.fromEntries(

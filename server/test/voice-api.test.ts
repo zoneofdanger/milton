@@ -19,6 +19,7 @@ import {
   invalidTaskLine,
   ORPHAN_DELETE_CAP,
   ORPHAN_MAX_PAGES,
+  POST_ERASE_SWEEPS,
   PURGE_ROW_BATCH,
   STAGE_TIMEOUT_MS,
   stageFailedLine,
@@ -28,6 +29,7 @@ import {
 } from "../src/voice/worker";
 import {
   voiceWorkerStore,
+  ACCOUNT_SETTLE_SECONDS,
   RECORDING_SETTLE_SECONDS,
   REAP_MARGIN_SECONDS,
   RETRY_SECONDS,
@@ -968,7 +970,12 @@ test("pre-erase stops publishing, ends uploads and empties storage; post-erase c
             }),
           }),
         )
-      ).json()) as { remaining?: number; finished?: false; error?: string };
+      ).json()) as {
+        remaining?: number;
+        finished?: false;
+        more?: true;
+        error?: string;
+      };
     // A large account: more recordings than one batch deletes, each with
     // a speaker and a transcript.
     await f.local.db.query(
@@ -1028,17 +1035,148 @@ test("pre-erase stops publishing, ends uploads and empties storage; post-erase c
     );
     // Nothing can still land, so the sweep answers at once.
     expect(await purge("post-erase")).toEqual({ remaining: 0 });
-    // Objects that will not go: it gives up after its sweeps and says what
-    // is left, so the deletion is not finished (auth-lifecycle.ts).
-    const stuck = spyOn(f.gcs.client, "deletePrefix").mockResolvedValue({
-      deleted: 0,
-      remaining: 1,
-    });
+    // More objects than its sweeps delete (each prefix call stops at its
+    // limit): it says what is left, so the deletion is not finished
+    // (auth-lifecycle.ts), and the next call finishes the rest.
+    f.gcs.limits.deletePrefix = 2;
+    const late = crypto.randomUUID();
+    for (let n = 0; n < 2 * POST_ERASE_SWEEPS + 1; n++)
+      f.gcs.put(`audio/${userId}/${late}/part-${n}.flac`, mic);
+    expect(await purge("post-erase")).toEqual({ remaining: 1 });
+    expect(f.gcs.under(`audio/${userId}/`)).toHaveLength(1);
+    expect(await purge("post-erase")).toEqual({ remaining: 0 });
+    f.gcs.limits.deletePrefix = Number.POSITIVE_INFINITY;
+    // A call that runs out of time is not finished, with one WARNING line
+    // naming only the phase: a storage call stopped by its deadline, or a
+    // statement the database cancelled at what was left of the budget.
+    // Anything else fails, whatever time is left.
+    const printed = spyOn(console, "log").mockImplementation(() => {});
+    const logged = spyOn(console, "error").mockImplementation(() => {});
+    const slow = spyOn(f.gcs.client, "deletePrefix");
+    const cancelled = spyOn(f.local.db, "transaction");
     try {
-      expect((await purge("post-erase")).remaining).toBeGreaterThan(0);
+      slow.mockRejectedValueOnce(new DOMException("slow", "TimeoutError"));
+      expect(await purge("post-erase")).toEqual({
+        finished: false,
+        more: true,
+      });
+      cancelled.mockRejectedValueOnce(
+        Object.assign(
+          new Error("canceling statement due to statement timeout"),
+          {
+            code: "57014",
+          },
+        ),
+      );
+      expect(await purge("post-erase")).toEqual({
+        finished: false,
+        more: true,
+      });
+      const lines = printed.mock.calls
+        .map(([line]) => String(line))
+        .filter((line) => line.includes("voice_purge"));
+      expect(lines.map((line) => JSON.parse(line))).toEqual(
+        Array(2).fill({
+          severity: "WARNING",
+          message: "voice_purge_out_of_time",
+          phase: "post-erase",
+        }),
+      );
+      slow.mockRejectedValueOnce(new GoogleError("storage_error", 403));
+      const refused = await f.worker(
+        new Request("http://worker.example/internal/voice/purge-user", {
+          method: "POST",
+          headers: { Authorization: `Bearer ${PURGE_SECRET}` },
+          body: JSON.stringify({
+            operation_id: operationId,
+            user_id: userId,
+            phase: "post-erase",
+          }),
+        }),
+      );
+      expect(refused.status).toBeGreaterThanOrEqual(500);
     } finally {
-      stuck.mockRestore();
+      cancelled.mockRestore();
+      slow.mockRestore();
+      logged.mockRestore();
+      printed.mockRestore();
     }
+  } finally {
+    await f.local.dispose();
+  }
+});
+
+test("a deletion waits for writes to settle while a removed recording still holds an upload session, however long ago it was removed", async () => {
+  const f = await voiceFixture();
+  try {
+    const { userId, token } = await f.account("voice-purge-tombstone");
+    // Removed mid-upload: its tombstone keeps the session until the reaper
+    // ends it, so the Mac app's bytes may still be landing.
+    const { id } = await f.upload(token, { mic });
+    expect((await f.call(token, "DELETE", `/v1/recordings/${id}`)).status).toBe(
+      200,
+    );
+    await f.local.db.query(
+      sql`UPDATE voice_recordings SET updated_at=now()-make_interval(secs=>${ACCOUNT_SETTLE_SECONDS + 60}) WHERE user_id=${userId}`,
+    );
+    expect(
+      (
+        await f.local.db.query<{ open: boolean }>(
+          sql`SELECT deleted_at IS NOT NULL AND upload_sessions IS NOT NULL AND lease_id IS NULL AS open FROM voice_recordings WHERE id=${id}`,
+        )
+      )[0]!.open,
+    ).toBe(true);
+    await f.local.pg.exec(
+      `CREATE ROLE milton_voice_runtime; ${await Bun.file(new URL("../migrations/019-voice-purge.up.sql", import.meta.url)).text()}`,
+    );
+    const operationId = crypto.randomUUID();
+    await f.local.db.query(
+      sql`INSERT INTO milton_app.lifecycle(operation_id,issuer,subject,incarnation,user_id,requester_hash,kind,progress)
+        VALUES(${operationId}::uuid,'fixture','voice-purge-tombstone','1',${userId},${"0".repeat(64)},'delete','stripe-ended')`,
+    );
+    const response = await f.worker(
+      new Request("http://worker.example/internal/voice/purge-user", {
+        method: "POST",
+        headers: { Authorization: `Bearer ${PURGE_SECRET}` },
+        body: JSON.stringify({
+          operation_id: operationId,
+          user_id: userId,
+          phase: "pre-erase",
+        }),
+      }),
+    );
+    expect(await response.json()).toEqual({ finished: false });
+  } finally {
+    await f.local.dispose();
+  }
+});
+
+test("an utterance timed before the track's start is kept at its start, not refused by the segment check", async () => {
+  const f = await voiceFixture();
+  try {
+    const { userId, token } = await f.account("voice-early-times");
+    f.provider.provider.transcribeTrack = async (input) => ({
+      provider: "gemini",
+      model: "fixture-transcribe",
+      audioSeconds: input.durationMs / 1000,
+      utterances: [
+        {
+          speakerLabel: "A",
+          startMs: -500,
+          endMs: -100,
+          text: "Fictional early words.",
+          words: [],
+        },
+      ],
+    });
+    const { id } = await f.upload(token, { mic });
+    await f.call(token, "POST", `/v1/recordings/${id}/finalize`);
+    expect((await f.runTask(0)).body).toEqual({ status: "transcript_ready" });
+    expect(
+      await f.local.db.query(
+        sql`SELECT start_ms,end_ms FROM voice_segments WHERE user_id=${userId} AND recording_id=${id}`,
+      ),
+    ).toEqual([{ start_ms: 0, end_ms: 0 }]);
   } finally {
     await f.local.dispose();
   }
@@ -1248,6 +1386,26 @@ test("each Gemini call counts as it returns, a reply that arrives counts even un
       status: "retry",
     });
     expect(await gemini()).toBe(6);
+    // A reply refused as blocked was paid for and fails at once; the
+    // person's Retry fails it again from its kept marker, paying nothing.
+    let refused = 0;
+    f.provider.provider.transcribeTrack = async () => {
+      refused++;
+      throw new TranscriptionError("blocked", false, undefined, true);
+    };
+    const blocked = await f.upload(token, { mic });
+    await f.call(token, "POST", `/v1/recordings/${blocked.id}/finalize`);
+    expect((await f.runTask(f.tasks.queued.length - 1)).body).toEqual({
+      status: "failed",
+    });
+    expect(await gemini()).toBe(8);
+    expect(
+      (await f.call(token, "POST", `/v1/recordings/${blocked.id}/retry`)).body,
+    ).toEqual({ status: "transcribing" });
+    expect((await f.runTask(f.tasks.queued.length - 1)).body).toEqual({
+      status: "failed",
+    });
+    expect([refused, await gemini()]).toEqual([1, 8]);
   } finally {
     printed.mockRestore();
     await f.local.dispose();
@@ -1492,10 +1650,10 @@ test("a window whose reply is cut off is split once, into three pieces at its pa
     await f.call(token, "POST", `/v1/recordings/${id}/finalize`);
     // The first piece is kept, so the outage on the second uses no slot.
     expect((await f.runTask(0)).body).toEqual({ status: "retry" });
-    // A track sent whole lets its samples go once planned, so its pieces
-    // read and decode it again.
+    // Its pieces are cut from the samples still at hand: the track is read
+    // and decoded once.
     const audio = `audio/${userId}/${id}/mic.flac`;
-    expect(read.mock.calls.filter(([o]) => o === audio).length).toBe(2);
+    expect(read.mock.calls.filter(([o]) => o === audio).length).toBe(1);
     const [row] = await f.local.db.query<{ attempts: number }>(
       sql`SELECT attempts FROM voice_recordings WHERE id=${id}`,
     );
@@ -1725,9 +1883,14 @@ test("a removal stands when storage can't be cleared, and the reaper finishes it
     // Audio no recording owns.
     const orphan = `audio/${userId}/${crypto.randomUUID()}/mic.flac`;
     const fresh = `audio/${userId}/${crypto.randomUUID()}/mic.flac`;
+    // The same shape under a prefix the voice services never write: not
+    // theirs to judge, however old.
+    const foreign = `exports/${userId}/${crypto.randomUUID()}/mic.flac`;
     f.gcs.put(orphan, mic);
     f.gcs.put(fresh, mic);
+    f.gcs.put(foreign, mic);
     f.gcs.age(orphan, 11 * 60 * 1000);
+    f.gcs.age(foreign, 11 * 60 * 1000);
     const reap = () =>
       f.worker(
         new Request("http://worker.example/internal/voice/reap", {
@@ -1796,6 +1959,7 @@ test("a removal stands when storage can't be cleared, and the reaper finishes it
     ).toMatchObject({ status: 409, body: { error: "audio_gone" } });
     expect(f.gcs.objects.has(orphan)).toBe(false);
     expect(f.gcs.objects.has(fresh)).toBe(true);
+    expect(f.gcs.objects.has(foreign)).toBe(true);
   } finally {
     quiet.mockRestore();
     await f.local.dispose();
@@ -1923,7 +2087,7 @@ test("the orphan sweep resumes where the last pass stopped, even one out of time
   }
 });
 
-test("one retry schedule: each retryable failure answers 200 and waits its slot under a new version, the waiting line from 15 minutes, the last slot failing with one line; a worker that died uses a slot; the person's Retry brings a wait forward", async () => {
+test("one retry schedule: each retryable failure answers 200 and waits its slot under a new version, the waiting line from 15 minutes, the last slot failing with one line; a worker that died uses a slot; the person's Retry leaves a waiting stage alone", async () => {
   const f = await voiceFixture();
   const printed = spyOn(console, "log").mockImplementation(() => {});
   const lines = (message: string) =>
@@ -2032,7 +2196,8 @@ test("one retry schedule: each retryable failure answers 200 and waits its slot 
     expect(lines("voice_stage_failed").at(-1)).toBe(
       stageFailedLine("transcribe", "stalled"),
     );
-    // The person's Retry makes a waiting try due now, as a person retry.
+    // The person's Retry on a stage waiting for its next try answers its
+    // status and changes nothing: the schedule runs on its own.
     f.provider.provider.transcribeTrack = async () => {
       throw new TranscriptionError("http_error", true, 503);
     };
@@ -2041,24 +2206,18 @@ test("one retry schedule: each retryable failure answers 200 and waits its slot 
     const retry = (id: string) =>
       f.call(token, "POST", `/v1/recordings/${id}/retry`);
     const before = f.tasks.queued.length;
+    const scheduled = await row(waiting);
+    expect(scheduled.wait).toBeGreaterThan(0);
     expect(await retry(waiting)).toEqual({
       status: 200,
       body: { status: "transcribing" },
     });
-    expect(f.tasks.queued).toHaveLength(before + 1);
-    expect(f.tasks.queued[last()]!.at).toBeUndefined();
-    expect(await row(waiting)).toMatchObject({ person_retries: 1, wait: 0 });
+    expect(f.tasks.queued).toHaveLength(before);
+    expect(await row(waiting)).toMatchObject({
+      version: scheduled.version,
+      person_retries: 0,
+    });
     f.provider.provider.transcribeTrack = transcribe;
-    expect((await f.runTask(last())).body).toEqual({
-      status: "transcript_ready",
-    });
-    // Already due (its summary queued): Retry answers the status, does nothing.
-    expect(await retry(waiting)).toEqual({
-      status: 200,
-      body: { status: "transcript_ready" },
-    });
-    expect(f.tasks.queued).toHaveLength(before + 2);
-    expect(await row(waiting)).toMatchObject({ person_retries: 1 });
     // Deleted mid-try: the lease is lost, nothing is recorded, no line.
     const gone = await finalized();
     f.provider.provider.transcribeTrack = async () => {
@@ -2353,11 +2512,11 @@ test("a call returned as one part per track is stored as alternating turns, blee
 
 test("after a long pause a window sends the 30 s before the cut spliced to the next speech, and its times map back to the track", async () => {
   const MIN = 60_000;
-  // Remote speech for 10 minutes, 18 minutes of silence, then 4 minutes.
+  // Remote speech for 8 minutes, 18 minutes of silence, then 4 minutes.
   const gcs = fakeGcs();
-  const bytes = toneFlac(32 * MIN, [
-    [0, 10 * MIN],
-    [28 * MIN, 32 * MIN],
+  const bytes = toneFlac(30 * MIN, [
+    [0, 8 * MIN],
+    [26 * MIN, 30 * MIN],
   ]);
   gcs.put("audio/system.flac", bytes);
   const word = (text: string, startMs: number) => ({
@@ -2412,8 +2571,26 @@ test("after a long pause a window sends the 30 s before the cut spliced to the n
       };
     },
   };
+  // What was kept when each paid window was counted: its own reply, so a
+  // slow usage write cannot push the keep past the stage's deadline.
+  const keptWhenCounted: boolean[] = [];
+  const keptSeconds = () =>
+    gcs
+      .under("stt-raw/")
+      .filter((name) => name.endsWith(".json"))
+      .map(
+        (name) =>
+          JSON.parse(new TextDecoder().decode(gcs.objects.get(name)!))
+            .audioSeconds,
+      );
   const result = await transcribeRecording(
-    { gcs: gcs.client, provider },
+    {
+      gcs: gcs.client,
+      provider,
+      onProviderUsage: async (seconds) => {
+        keptWhenCounted.push(keptSeconds().includes(seconds));
+      },
+    },
     {
       userId: "fixture-user",
       recordingId: "3f2b8c1e-7a4d-4e2f-9b6a-0c1d2e3f4a5b",
@@ -2423,15 +2600,15 @@ test("after a long pause a window sends the 30 s before the cut spliced to the n
           role: "system",
           object: "audio/system.flac",
           bytes: bytes.byteLength,
-          duration_ms: 32 * MIN,
+          duration_ms: 30 * MIN,
         },
       ],
     },
   );
-  // 10 minutes and a second, then the 30 s before the cut and the 4 minutes
-  // from a second before the speech at 28: the pause is never sent.
+  // 8 minutes and a second, then the 30 s before the cut and the 4 minutes
+  // from a second before the speech at 26: the pause is never sent.
   expect(calls).toEqual([
-    { offsetMs: 0, durationMs: 10 * MIN + 1_000 },
+    { offsetMs: 0, durationMs: 8 * MIN + 1_000 },
     { offsetMs: 0, durationMs: 30_000 + 4 * MIN + 1_000 },
   ]);
   // Times on the far side of the pause are the track's, and the speaker
@@ -2441,10 +2618,85 @@ test("after a long pause a window sends the 30 s before the cut spliced to the n
   ).toEqual([
     [
       "system:speaker_1",
-      10 * MIN - 3_000,
-      10 * MIN - 1_400,
+      8 * MIN - 3_000,
+      8 * MIN - 1_400,
       "alpha bravo charlie",
     ],
-    ["system:speaker_1", 32 * MIN - 3_000, 32 * MIN - 2_000, "delta echo"],
+    ["system:speaker_1", 30 * MIN - 3_000, 30 * MIN - 2_000, "delta echo"],
   ]);
+  expect(keptWhenCounted).toEqual([true, true]);
+});
+
+test("a kept window is read past fields it does not know; one of another version is paid for again, and that is not progress", async () => {
+  const gcs = fakeGcs();
+  const bytes = toneFlac(4_000, [[500, 3_500]]);
+  gcs.put("audio/mic.flac", bytes);
+  let calls = 0;
+  const provider: TranscriptionProvider = {
+    id: "gemini",
+    async transcribeTrack(input) {
+      calls++;
+      return {
+        provider: "gemini",
+        model: "fixture-transcribe",
+        audioSeconds: input.durationMs / 1000,
+        utterances: [
+          {
+            speakerLabel: "A",
+            startMs: 500,
+            endMs: 1_000,
+            text: "Fictional words",
+            words: [{ text: "Fictional", startMs: 500, endMs: 1_000 }],
+          },
+        ],
+      };
+    },
+  };
+  let kept = 0;
+  const run = () =>
+    transcribeRecording(
+      { gcs: gcs.client, provider, onWindowKept: () => kept++ },
+      {
+        userId: "fixture-user",
+        recordingId: "3f2b8c1e-7a4d-4e2f-9b6a-0c1d2e3f4a5b",
+        captureMode: "mic_only",
+        tracks: [
+          {
+            role: "mic",
+            object: "audio/mic.flac",
+            bytes: bytes.byteLength,
+            duration_ms: 4_000,
+          },
+        ],
+      },
+    );
+  const texts = async () => (await run()).segments.map((s) => s.text);
+  expect(await texts()).toEqual(["Fictional words"]);
+  expect([calls, kept]).toEqual([1, 1]);
+  const [object] = gcs.under("stt-raw/").filter((n) => n.endsWith(".json"));
+  const rewrite = (change: (window: any) => void) => {
+    const window = JSON.parse(
+      new TextDecoder().decode(gcs.objects.get(object!)!),
+    );
+    change(window);
+    gcs.put(object!, new TextEncoder().encode(JSON.stringify(window)));
+  };
+  // A field a later revision added, to the window and to an utterance: read
+  // as before, nothing paid.
+  rewrite((window) => {
+    window.model = "fixture-transcribe";
+    window.utterances[0].confidence = 0.9;
+  });
+  expect(await texts()).toEqual(["Fictional words"]);
+  expect([calls, kept]).toEqual([1, 1]);
+  // Another version: paid again and kept again, but not progress, so a
+  // window this revision cannot use never keeps a retry from using a slot.
+  rewrite((window) => {
+    window.v = 2;
+  });
+  expect(await texts()).toEqual(["Fictional words"]);
+  expect([calls, kept]).toEqual([2, 1]);
+  // What it kept is this version's, used from then on.
+  expect(await texts()).toEqual(["Fictional words"]);
+  expect([calls, kept]).toEqual([2, 1]);
 });

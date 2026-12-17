@@ -242,8 +242,9 @@ spec: [deletion finishes](../research/deletion-finishes-spec-2026-12-09.md)).
   account, grant or HTTP route; it reads `admitRuntimeConfig`, so it needs the payload's
   admission values too, which it does not use.
 - **Settings.** As `milton-e2e-daily`: one task, no retries, a 300-second task timeout
-  (the run starts no operation after 200 s and no voice purge call that could end after
-  280 s, `server/scripts/finish.ts`), 1 CPU and 512 MiB. Cloud Scheduler triggers it
+  (`TASK_TIMEOUT_MS`: the run starts no operation after `BUDGET_MS` and no voice purge
+  call that could end after `RUN_DEADLINE_MS`, `server/scripts/finish.ts`), 1 CPU and
+  512 MiB. Cloud Scheduler triggers it
   every 15 minutes, off the maintenance job's quarter-hours (`5,20,35,50 * * * *` UTC), as
   `milton-auth-cron@`.
 - **Alerts.** `milton-finish` pages on a day-old incomplete operation, two failed runs in
@@ -315,7 +316,8 @@ Live since 2026-12-16 ([voice](../voice.md); what serves now is in
   size, concurrency, timeout and instances are in `server/deploy/voice-runtime.json`.
 - **`milton-voice-worker`** (`node server/dist/voice-worker.js`, as
   `milton-voice-worker@`) is private, one request per instance, sized so a 4-hour call's
-  two tracks of samples and four transcription windows fit in one instance
+  track and its transcription windows fit in one instance, with as many instances as
+  the queue's dispatches plus one for a reap pass and one for a purge call
   ([voice](../voice.md#the-worker); the numbers are in `voice-runtime.json`). Its ingress is `all`, because Cloud
   Tasks, Cloud Scheduler and the other services call its `run.app` address; only
   `milton-voice-tasks@` (tasks and the reap job), `milton-app@` and `milton-admit@`
@@ -323,7 +325,8 @@ Live since 2026-12-16 ([voice](../voice.md); what serves now is in
 - **The settings the worker relies on** (each service's instances, timeout,
   concurrency, ingress and invokers; the queue's dispatch cap, retries and state; the
   reap job's schedule, deadline, retries, state, method, target and OIDC audience; the
-  bucket's lifecycle rules) are recorded in `server/deploy/voice-runtime.json`, which a
+  bucket's lifecycle rules, soft delete, public access prevention and uniform access)
+  are recorded in `server/deploy/voice-runtime.json`, which a
   test holds to the code's constants and `server/scripts/voice-runtime.ts` compares with
   production ([releases](releases.md#before-a-release)). This page does not repeat its
   numbers.
@@ -364,8 +367,9 @@ Live since 2026-12-16 ([voice](../voice.md); what serves now is in
   (`roles/iam.serviceAccountUser`), whose OIDC token each task carries.
 - **Vertex AI:** `milton-voice-worker@` holds `roles/aiplatform.user` on the project.
 - **Scheduler `milton-voice-reap`** (schedule and deadline in `voice-runtime.json`) POSTs
-  `/internal/voice/reap` to the worker's own `run.app` URL with an OIDC token whose
-  audience is that URL, as `milton-voice-tasks@`, and
+  `/internal/voice/reap` to one of the worker's own `run.app` URLs (Cloud Run lists
+  two: the hashed form and `<service>-<project number>.<region>.run.app`; the drift
+  check accepts either) with an OIDC token whose audience is that same URL, as `milton-voice-tasks@`, and
   the worker secret in `X-Voice-Worker-Secret`. A paused job cannot be run by hand:
   resume it first.
 - **Secrets:** `milton-voice-env` / `milton-voice-key` and `milton-voice-worker-env` /
@@ -397,8 +401,11 @@ Live since 2026-12-16 ([voice](../voice.md); what serves now is in
   3 minutes to answer after the URL-map import.
 - **`store_config.voice_enabled`** was set by the owner on 2026-12-16 13:23:33Z, after
   app, admission and `milton-finish` held the purge settings, and is never cleared while
-  any account may hold voice storage: it keeps deletion failing closed if a later app or
-  admission revision loses its purge settings ([voice](../voice.md#deletion)). Set the
+  any account may hold voice storage: revisions before the voice hardening release read
+  it and require the purge for every deletion. Since that release the account's
+  `voice_accounts` row decides, so an account that used voice still fails closed if a
+  revision loses its purge settings, and one that never did is deleted without it
+  ([voice](../voice.md#deletion)). Set the
   purge settings before the switch on any new environment, in that order.
 - **Alerts:** page policies `milton-voice` and `milton-voice-worker`, uptime check
   `milton-voice-health` and the voice services in the shared metrics and release gate,

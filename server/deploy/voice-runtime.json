@@ -21,7 +21,7 @@
       "timeoutSeconds": 900,
       "ingress": "all",
       "minInstances": 0,
-      "maxInstances": 3,
+      "maxInstances": 4,
       "invokers": [
         "serviceAccount:milton-admit@milton-510506.iam.gserviceaccount.com",
         "serviceAccount:milton-app@milton-510506.iam.gserviceaccount.com",
@@ -54,6 +54,9 @@
     "deleteAfterDays": {
       "staging/": 1,
       "stt-raw/": 1
-    }
+    },
+    "softDeleteRetentionSeconds": 0,
+    "publicAccessPrevention": "enforced",
+    "uniformBucketLevelAccess": true
   }
 }

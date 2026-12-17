@@ -40,11 +40,16 @@ covers:
   recording then ends failed ([voice](voice.md#the-worker)). A long call's window
   transcripts, kept in storage so a retry does not pay again, go when its transcript is
   stored, with the recording or account, or after one day at most. Once a deletion is
-  complete no voice object of it exists or can appear: a stage writes only after
-  checking its recording and account are still live, each write ending within 20 s of
-  that check, and the deletion confirms the storage gone only from a sweep begun after
-  any such write could land: 30 s after the account was marked deleting (the post-erase
-  waits that out), or 10 minutes after a recording was deleted ([voice](voice.md#deletion)).
+  complete no voice object of it exists or can appear: every write into voice storage (a
+  stage's window or kept transcript, a finalize's copy into `audio/`) starts only after
+  checking its recording and account are still live and ends within a bound of that
+  check, and the deletion confirms the storage gone only from a sweep begun after any
+  such write could land. For an account, the pre-erase marks it deleting and, when
+  anything could have been in flight, is not finished until `ACCOUNT_SETTLE_SECONDS`
+  have passed since that marking (the longest such write plus a margin; its next call
+  sweeps again after them), and the post-erase sweeps once more after the erase; for a
+  recording, the reaper's clear begins `RECORDING_SETTLE_SECONDS` after it was deleted
+  (both in `server/src/voice/store.ts`; [voice](voice.md#deletion)).
 
 ## Forgetting and Delete all
 
@@ -109,20 +114,23 @@ covers:
   through `user_id` composite foreign keys ([voice](voice.md)). The voice storage purge
   that pairs with it is tracked in `milton_app.voice_purge` (owner file 019), beside the
   lifecycle operation, whose five progress states are unchanged.
-- The voice storage purge runs whenever it is configured (`VOICE_WORKER_URL`,
-  `VOICE_PURGE_SECRET`) or the database shows voice could hold the account's storage
-  (`store_config.voice_enabled`, a `voice_accounts` row, or a purge already begun); a
-  required purge that is not configured fails the deletion closed, erasing nothing. The
+- The voice storage purge runs when the database shows voice could hold the account's
+  storage (a `voice_accounts` row, which every voice write follows, or a purge already
+  begun); an account that never used voice is deleted without it. A required purge that
+  is not configured (`VOICE_WORKER_URL`, `VOICE_PURGE_SECRET`) fails the deletion closed,
+  erasing nothing. The
   step after Stripe first asks the worker to pre-erase (mark the account's voice
   `deleting`, end every upload session, delete its stored audio), and the erase, after
   locking the account row, refuses to run until that is on record; the pre-erase is not finished
-  until no write in flight before the marking can still land (70 s at most, and none
-  when nothing was in flight); after the erase, a post-erase sweep must report nothing
+  until no write in flight before the marking can still land (`ACCOUNT_SETTLE_SECONDS`
+  after the marking, and at once when nothing was in flight); after the erase, a post-erase sweep must report nothing
   left before native cleanup. No call waits inside a request: each ends within its
   caller's timeout or answers not finished, and the next attempt goes on. Each call names the
   deletion, which the worker checks before acting. Not finished (writes still settling,
-  more to delete than one call does, objects left after a sweep) is expected: the
-  deletion stays incomplete but not failed, the retry page answers 202 instead of 503, and
+  more to delete than one call does, objects left after a sweep) is expected; a
+  pre-erase that ran out of its budget with work left is called again at once while the
+  caller's deadline allows ([voice](voice.md#deletion)). Not finished leaves the
+  deletion incomplete but not failed, the retry page answers 202 instead of 503, and
   neither the app nor `milton-finish` logs an error for it. A purge that fails (no
   answer, a 5xx, an answer it cannot read) leaves the operation incomplete and
   retryable, logged as unexpected, and both steps run at most once per operation
@@ -162,8 +170,9 @@ in. So the Cloud Run job `milton-finish` (`server/scripts/finish.ts`, every 15 m
 - Each run reads this issuer's operations, deletions and disconnects alike, at `refused`,
   `stripe-ended` or `writing-erased` that began more than 10 minutes ago (clear of a
   request still at work), at most 16, and advances each with the same step code a
-  person's retry runs, starting none after 200 s and no voice purge call that could end
-  after 280 s, inside its 300 s task timeout. It selects by progress, never by
+  person's retry runs, starting none after `BUDGET_MS` and no voice purge call that
+  could end after `RUN_DEADLINE_MS`, inside its task timeout (`TASK_TIMEOUT_MS`, all in
+  `server/scripts/finish.ts`). It selects by progress, never by
   account, and every step stays pinned to the row's own identity and incarnation.
 - Runs take turns. The operations are ordered oldest first, and each quarter-hour's run
   starts 16 further along, wrapping round. So when more than 16 wait, each gets a run

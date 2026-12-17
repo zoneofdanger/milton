@@ -326,22 +326,32 @@ async function voicePurgeRow(config: AdvanceConfig, op: Operation) {
   if (!row) throw unavailable();
   return row;
 }
-/** Whether this deletion must run the voice purge: whenever the purge is
- * configured, voice was ever switched on (store_config.voice_enabled), the
- * account touched voice (a voice_accounts row) or the deletion already began
- * one. Without the purge configured such a deletion fails closed, so no
- * account is erased, or its deletion completed, while its voice storage may
- * remain. `db` is the erase transaction when it rechecks. */
+/** Whether this deletion must run the voice purge: the account has a
+ * voice_accounts row, or the deletion already began a purge. No row, no
+ * voice storage: every voice write follows a transaction that made the row
+ * (lockVoiceAccount inserts it before anything else; a recording's upload
+ * session is made only after createRecording commits it, and finalize and
+ * stages work only on its recordings), so an account that never used voice
+ * is deleted without the worker. Without the purge configured a deletion
+ * that requires it fails closed, so no account is erased, or its deletion
+ * completed, while its voice storage may remain.
+ *
+ * The race, a row appearing after this check: the erase rechecks with `db`
+ * its own transaction, after locking the account's users row FOR UPDATE.
+ * lockVoiceAccount takes that row FOR NO KEY UPDATE before inserting, which
+ * conflicts. So a voice transaction either committed its row before the
+ * lock, and the recheck (a new snapshot, READ COMMITTED) sees it and refuses
+ * the erase until the pre-erase is on record, or waits for the erase and
+ * then finds no account (accountUnavailable), writing nothing.
+ * store_config.voice_enabled is no longer read. */
 async function voicePurgeRequired(
   config: AdvanceConfig,
   op: Operation,
   db: StoreSession = database(config),
 ) {
-  if (config.voicePurge) return true;
   const row = (
     await db.query<{ required: boolean }>(sql`SELECT
-      coalesce((SELECT voice_enabled FROM store_config WHERE singleton=1),false)
-      OR EXISTS(SELECT 1 FROM voice_accounts WHERE user_id=${op.user_id})
+      EXISTS(SELECT 1 FROM voice_accounts WHERE user_id=${op.user_id})
       OR EXISTS(SELECT 1 FROM milton_app.voice_purge WHERE operation_id=${op.operation_id}::uuid)
       AS required`)
   )[0];
@@ -361,8 +371,13 @@ function deadlinePurge(config: AdvanceConfig, deadlineAt: number): VoicePurge {
 }
 /** Voice's pre-erase, once per deletion: the worker marks the account
  * deleting (no voice write or stage publish lands after it), ends its open
- * uploads and deletes its stored audio, and is finished only once no write
- * in flight before the marking can still land. Whether it is recorded. */
+ * uploads and deletes its stored audio and rows, and is finished only once
+ * no write in flight before the marking can still land. A call that ran out
+ * of its budget with work left (`more`) is followed by another while the
+ * caller's deadline leaves room for one (deadlinePurge), so a large account
+ * takes one milton-finish run rather than one per run; waiting for writes
+ * to settle, or a worker with no instance free, ends the attempt. Whether
+ * it is recorded. */
 async function voicePreErase(
   config: AdvanceConfig,
   op: Operation,
@@ -370,8 +385,11 @@ async function voicePreErase(
 ) {
   const row = await voicePurgeRow(config, op);
   if (row.pre_erased_at) return true;
-  if (!(await purge(op.operation_id, row.user_id, "pre-erase")).finished)
-    return false;
+  for (;;) {
+    const answer = await purge(op.operation_id, row.user_id, "pre-erase");
+    if (answer.finished) break;
+    if (!answer.more) return false;
+  }
   await database(config).query(
     sql`UPDATE milton_app.voice_purge SET pre_erased_at=now() WHERE operation_id=${op.operation_id}::uuid AND pre_erased_at IS NULL`,
   );
@@ -385,10 +403,11 @@ async function voicePreErase(
 export async function advanceOperation(
   config: AdvanceConfig,
   original: Pick<Operation, "operation_id" | "requester_hash">,
-  onProgress?: (op: Operation) => void,
+  onProgress: ((op: Operation) => void) | undefined,
   /** When the caller must be done (epoch ms): no voice purge call starts
-   * that could end later. */
-  deadlineAt = Number.POSITIVE_INFINITY,
+   * that could end later. Required, so a pre-erase called again while it
+   * answers `more` (voicePreErase) is always bounded by it. */
+  deadlineAt: number,
 ) {
   const read = async () =>
     operationSchema.parse(

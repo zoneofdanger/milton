@@ -371,6 +371,18 @@ public actor LocalStore {
         try RecordingSession(journal: journal, captureMode: captureMode, accountKey: accountKey)
     }
 
+    /// A recording whose start failed (or a sleep overtook), once its capture has ended:
+    /// discarded only when its files prove it holds no audio (`CrashRecovery.provenEmpty`),
+    /// so it never lingers or uploads, and true is returned. Otherwise it is left as its
+    /// capture ended it (held damaged, for Upload anyway or Discard) and this returns false.
+    /// Throws if a file of an empty one cannot be removed (it is then listed as not yet
+    /// deleted, and tried again).
+    public func closeFailedStart(_ id: String) async throws -> Bool {
+        guard CrashRecovery.provenEmpty(try journal.segments(id)) else { return false }
+        _ = try await uploads.discard(id, reason: "start_failed") // false: already closed
+        return true
+    }
+
     /// Crash recovery (`CrashRecovery.recoverAll`), after marking `failedCaptures` damaged so
     /// recovery never calls one merely interrupted. It hashes every segment left open, so it
     /// runs on `FileWork` and the store keeps answering meanwhile; one pass at a time, a

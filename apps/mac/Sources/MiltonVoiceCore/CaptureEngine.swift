@@ -603,7 +603,8 @@ public final class CaptureEngine: @unchecked Sendable {
 
     /// Stops capture for good after a failure, from any queue: the event goes out once, the
     /// inputs stop, and on `work`, after what it already holds, the recording ends `damaged`.
-    func failCapture(_ reason: String) {
+    /// The app calls it for a start that failed (`waitUntilEnded` then waits for that end).
+    public func failCapture(_ reason: String) {
         let first = failure.withLock { f -> Bool in
             guard f == nil else { return false }
             f = reason

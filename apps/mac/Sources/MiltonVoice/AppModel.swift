@@ -348,6 +348,7 @@ final class AppModel {
             micPermission = CapturePermissions.microphone
             guard micPermission == .authorized else { lastError = "Allow Microphone for Milton Voice in System Settings."; return }
             var created: RecordingSession?
+            var engineMade: CaptureEngine?
             do {
                 // Any pass in flight finishes first, then one more: nothing a crash left open
                 // is mixed up with this recording, and no pass sees it.
@@ -361,6 +362,7 @@ final class AppModel {
                 let s = try await store.newRecording(captureMode: captureMode, accountKey: accountKey)
                 created = s
                 let engine = CaptureEngine(session: s, onEvent: eventSink(for: s.id))
+                engineMade = engine
                 session = s // before start, so its first events are this recording's
                 systemAudio = .pending
                 try await Self.offMain { try engine.start() } // devices start off the main actor
@@ -376,11 +378,24 @@ final class AppModel {
             } catch {
                 lastError = "Recording could not start: \(error)"
                 session = nil
-                // Start failed before the recording began: close it so it is never uploaded,
-                // and leave none of its files behind.
-                if let s = created, let uploads {
-                    _ = try? await Self.offMain { _ = try? s.sealAll(reason: "start_failed") }
-                    do { try await uploads.discard(s.id, reason: "start_failed") } catch {
+                // Start failed before the recording began. Its capture ends as a failed one
+                // does (inputs stopped, what was queued written, held damaged), and it is
+                // discarded only if its files prove it holds no audio: devices that started
+                // before another failed may have recorded some, which stays for the person.
+                if let s = created {
+                    let why = "it could not start: \(Self.describe(error))", engine = engineMade
+                    _ = try? await Self.offMain {
+                        if let engine {
+                            engine.failCapture(why)
+                            engine.waitUntilEnded()
+                        } else { _ = try? s.fail(reason: "capture_failed", error: why) }
+                    }
+                    do {
+                        if try await !store.closeFailedStart(s.id) {
+                            lastError = "Recording could not start (\(Self.describe(error))) after it had begun: what it recorded "
+                                + "is kept on this Mac; choose Upload anyway or Discard."
+                        }
+                    } catch {
                         lastError = "Recording could not start, and its files could not be removed: \(Self.describe(error))"
                     }
                 }

@@ -238,9 +238,15 @@ public enum CrashRecovery {
         public var sealedChecksumFailures = 0
         public var missingSegments = 0
         public var lostBelowDurableMark: Int64 = 0
-        /// A segment was missing or changed, or held fewer frames than the journal had made
-        /// durable: the recording is `damaged` and nothing uploads or deletes it on its own.
-        public var damaged: Bool { sealedChecksumFailures > 0 || missingSegments > 0 || lostBelowDurableMark > 0 }
+        /// Open segments whose file has bytes but not this writer's header: what follows it
+        /// may be audio, but it cannot be read as such.
+        public var unreadableSegments = 0
+        /// A segment was missing, changed or unreadable, or held fewer frames than the
+        /// journal had made durable: the recording is `damaged` and nothing uploads or
+        /// deletes it on its own.
+        public var damaged: Bool {
+            sealedChecksumFailures > 0 || missingSegments > 0 || lostBelowDurableMark > 0 || unreadableSegments > 0
+        }
     }
 
     /// Call at launch and on wake, before any new recording starts. A recording this process
@@ -255,12 +261,22 @@ public enum CrashRecovery {
         return out
     }
 
-    /// Whether any segment holds or held audio: frames the journal counted, or a file on disk
-    /// with at least one whole frame.
-    static func hasAudio(_ segs: [RecoveryJournal.SegmentRow]) -> Bool {
-        segs.contains { s in
-            s.framesDurable > 0 || (s.framesFinal ?? 0) > 0
-                || (FileManager.default.fileExists(atPath: s.path) && ((try? CAFSegment.inspect(URL(fileURLWithPath: s.path)).frames) ?? 1) > 0)
+    /// Whether these segments provably hold no audio, so closing their recording loses
+    /// nothing. Each must be counted by the journal as holding no durable and no final frame,
+    /// and its file must be absent (with no checksum recorded for it: a sealed file that
+    /// vanished cannot be proved to have been empty) or no longer than the 68-byte header.
+    /// The writer writes a segment's header first and its samples only after it, from byte
+    /// 68 on, so a file of 68 bytes or fewer (none, part of a header, or a whole one, damaged
+    /// or not) holds no sample: there is no byte where one could be. Anything else is audio
+    /// or damage, never emptiness: one byte past the header, a file whose size cannot be
+    /// read, or a frame the journal counted.
+    public static func provenEmpty(_ segs: [RecoveryJournal.SegmentRow]) -> Bool {
+        segs.allSatisfy { s in
+            guard s.framesDurable == 0, (s.framesFinal ?? 0) == 0 else { return false }
+            let fm = FileManager.default
+            guard fm.fileExists(atPath: s.path) else { return (s.sha256 ?? "").isEmpty }
+            guard let size = (try? fm.attributesOfItem(atPath: s.path)[.size] as? Int64) ?? nil else { return false }
+            return size <= CAFSegmentWriter.headerBytes
         }
     }
 
@@ -293,7 +309,14 @@ public enum CrashRecovery {
                 }
             case "open":
                 // An open row whose file never appeared lost nothing unless frames were durable.
-                let frames = exists ? try CAFSegment.inspect(url).frames : 0
+                let found = exists ? try CAFSegment.inspect(url) : nil
+                if let found, !found.headerValid, found.tornBytesDropped > CAFSegmentWriter.headerBytes {
+                    // Bytes past a header this writer did not write (`inspect` counts the
+                    // whole file): damage, never "no frames". The file is kept as found.
+                    r.unreadableSegments += 1
+                    problems.append("\(url.lastPathComponent) cannot be read as audio (its header is damaged)")
+                }
+                let frames = found.map { $0.headerValid ? $0.frames : 0 } ?? 0
                 if !exists && s.framesDurable > 0 {
                     r.missingSegments += 1
                     problems.append("\(url.lastPathComponent) missing")
@@ -305,11 +328,19 @@ public enum CrashRecovery {
             default: continue
             }
         }
-        if !acceptDamage && !hasAudio(segs) {
+        if !acceptDamage && provenEmpty(segs) {
             // Nothing was ever written (stopped while its devices were starting): nothing to
             // hold, so it is sealed and packaging closes it as holding no audio.
             try journal.setState(id, .sealed, from: [.recording], reason: "crash_recovery")
             return r
+        }
+        if acceptDamage && r.unreadableSegments > 0 {
+            // Upload anyway cannot send what it cannot read, and uploading the rest would let
+            // finalize delete this file with the folder: the recording stays held, files as
+            // found, saying why. Reveal Audio shows the file; Discard is the person's to choose.
+            let why = problems.joined(separator: "; ") + ". It cannot be uploaded; Reveal Audio shows its files"
+            try? journal.setError(id, why, whileIn: [.damaged])
+            throw VoiceError.verification(why)
         }
         if !acceptDamage {
             if r.damaged {
@@ -416,13 +447,26 @@ public enum Packager {
         var tracks = rec.captureMode.tracks
         // A system track that never delivered a sample (the tap failed to start) uploads as
         // mic only: dual_track must send both tracks, each with samples.
+        // No frame counted is not "no audio": a recording (or a system track) is closed as
+        // empty only when its files prove it (`CrashRecovery.provenEmpty`); otherwise its
+        // files are kept and it is held damaged, since finalize would delete the folder.
         let frameCounts = Dictionary(grouping: segs, by: \.track).mapValues { $0.reduce(Int64(0)) { $0 + ($1.framesFinal ?? 0) } }
+        func holdUnreadable(_ why: String) throws -> Never {
+            try journal.setState(id, .damaged, from: [.sealed], reason: "packaging", error: why)
+            throw VoiceError.verification(why)
+        }
         if frameCounts.values.reduce(0, +) == 0 {
+            guard CrashRecovery.provenEmpty(segs) else {
+                try holdUnreadable("none of its audio can be read, though its files are not empty or frames were saved")
+            }
             // Nothing was captured on any track: no audio to keep, so the recording closes.
             try journal.discard(id, reason: "no_audio")
             throw VoiceError.verification("no audio recorded")
         }
         if rec.captureMode == .dualTrack, (frameCounts["system"] ?? 0) == 0 {
+            guard CrashRecovery.provenEmpty(segs.filter { $0.track == "system" }) else {
+                try holdUnreadable("its system audio cannot be read, though its files are not empty or frames were saved")
+            }
             tracks = ["mic"]
             try journal.run("UPDATE recordings SET capture_mode='mic_only' WHERE id=?", [.text(id)])
         }

@@ -37,8 +37,9 @@ signed for distribution yet; the voice API it calls has been live since 2026-12-
 - A menu bar item (`LSUIElement`, no Dock icon) opens a dropdown: Start or Stop (Start
   shows Starting… and takes no second click until capture runs or fails to start; a start
   runs crash recovery itself first, and the background passes skip it meanwhile; a failed
-  start discards its files, and any it cannot remove are listed as not yet deleted and
-  tried again), Dual track or Mic only, a permission banner with Open System Settings, upload status
+  start ends its capture as a capture failure does and is discarded only when its files
+  prove it recorded nothing, any it cannot remove listed as not yet deleted and tried
+  again, while one whose devices had begun recording is held damaged), Dual track or Mic only, a permission banner with Open System Settings, upload status
   (Uploading… while a pass runs and something waits to upload; otherwise it counts every recording on this Mac not yet
   safely on Milton, due now or backing off after a failure: how many wait to upload, are
   held, were made while signed out or are another account's, and All recordings uploaded
@@ -284,12 +285,17 @@ signed for distribution yet; the voice API it calls has been live since 2026-12-
   held as damaged with its files exactly as found, never treated as whole, since it was
   cut short at a moment nothing recorded: "Cut short" when every segment checks out, or
   "Cut short, with audio missing or changed" and what is wrong when a segment is missing,
-  a sealed segment's SHA-256 changed, or an open one holds fewer frames than the journal
-  had made durable. Nothing uploads or deletes it until the person chooses. Upload anyway
-  recovers the open segments (dropping a torn trailing frame), seals the recording, and
-  it is trimmed and encoded, its encode proved lossless, and uploaded. One that never
-  wrote a frame (stopped while its devices were starting) holds nothing to keep: it is
-  sealed, and packaging closes it as holding no audio.
+  a sealed segment's SHA-256 changed, an open one holds fewer frames than the journal
+  had made durable, or an open one has bytes past a header this writer did not write
+  (unreadable: damage, never read as zero frames). Nothing uploads or deletes it until the
+  person chooses. Upload anyway recovers the open segments (dropping a torn trailing
+  frame), seals the recording, and it is trimmed and encoded, its encode proved lossless,
+  and uploaded; with an unreadable segment it refuses and the recording stays held with
+  that file as found (finalize would delete it with the folder), for Reveal Audio or
+  Discard. Only a recording whose files prove it holds no audio
+  (`CrashRecovery.provenEmpty`: no frame journaled, and every segment file absent or no
+  longer than its 68-byte header, which the writer writes before any sample) is sealed
+  and closed by packaging as holding no audio.
 - No path recovers, encodes or uploads a recording this copy may still write to. The
   journal keeps the recordings whose `RecordingSession` is still live, from its creation
   until its seal, failure or release, and crash recovery and packaging check it first: the
@@ -299,15 +305,18 @@ signed for distribution yet; the voice API it calls has been live since 2026-12-
 - Packaging checks again: every sealed or recovered segment must be on disk with its
   journaled SHA-256 before a track is encoded, or the recording is marked `damaged` and no
   shorter FLAC is made. Upload anyway encodes what is there, with a missing segment as
-  silence so the tracks keep their timeline.
+  silence so the tracks keep their timeline. Packaging deletes a recording as holding no
+  audio (`no_audio`), or drops a dual-track recording's system track, only when the files
+  prove it empty as above; no frame counted with files that do not prove it holds the
+  recording `damaged` ("Audio missing or changed") with every file kept.
 
 ## Upload
 
 - FLAC is encoded with Core Audio's own encoder (16 kHz, mono, 16-bit), streamed so a
   4-hour track never sits in memory, and checked: the decoded samples' SHA-256 equals the
   source's and STREAMINFO is the format the server accepts. Its path is journaled before
-  the file is made, and its size and digests only after it is `F_FULLFSYNC`ed. A dual-track recording whose system track captured
-  nothing uploads as mic only. Uploading right after encoding, in the same pass, checks
+  the file is made, and its size and digests only after it is `F_FULLFSYNC`ed. A dual-track recording whose system track provably
+  captured nothing uploads as mic only. Uploading right after encoding, in the same pass, checks
   only each FLAC's size, since encoding has just proved its digests; any later pass, or the
   first after a relaunch, hashes the file again before sending it.
 - `POST /v1/recordings` declares each track's size and CRC32C. Each track then goes to its

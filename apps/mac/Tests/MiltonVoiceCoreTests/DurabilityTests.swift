@@ -302,6 +302,35 @@ final class CrashRecoveryTests: TempDirTestCase {
         XCTAssertEqual(o, .finalizedAndDeleted(status: "transcribing"), "Upload anyway sends what is there")
     }
 
+    /// An open segment whose header was damaged, with real audio behind it and no durable
+    /// frame journaled, is damage, never "no audio": crash recovery holds the recording,
+    /// Upload anyway refuses rather than read zero frames, and packaging (had it been sealed)
+    /// holds it rather than discard it. The file stays byte for byte as found throughout.
+    func testAnUnreadableSegmentIsHeldNeverDiscardedAsEmpty() throws {
+        let j = try RecoveryJournal(directory: tmp)
+        let id: String = try {
+            let s = try RecordingSession(journal: j, captureMode: .micOnly, accountKey: "key:a")
+            try s.append(track: "mic", samples: TestSignal.block(track: "mic", from: 0, count: 8_000))
+            return s.id // released unsealed and never checkpointed: no durable frame journaled
+        }()
+        let url = URL(fileURLWithPath: try XCTUnwrap(j.segments(id).first).path)
+        var bytes = try Data(contentsOf: url)
+        bytes[0] ^= 0xFF
+        try bytes.write(to: url)
+
+        _ = try CrashRecovery.recoverAll(j, cancel: Cancellation())
+        XCTAssertEqual(try j.recording(id)?.state, .damaged)
+        XCTAssertTrue(try j.recording(id)?.lastError?.contains("cannot be read") == true)
+        XCTAssertThrowsError(try CrashRecovery.recover(j, id, acceptDamage: true, cancel: Cancellation()))
+        XCTAssertEqual(try j.recording(id)?.state, .damaged)
+        XCTAssertEqual(try j.segments(id).map(\.state), ["open"], "nothing recovered from it")
+
+        try j.setState(id, .sealed, from: [.damaged])
+        XCTAssertThrowsError(try Packager.encode(j, id, cancel: Cancellation()))
+        XCTAssertEqual(try j.recording(id)?.state, .damaged, "held, not discarded as holding no audio")
+        XCTAssertEqual(try Data(contentsOf: url), bytes, "the file is kept exactly as found")
+    }
+
     /// A sealed segment that vanished before packaging is never encoded around (a shorter FLAC
     /// would still decode and round-trip): the recording is held as damaged with no FLAC. Once
     /// the person chooses Upload anyway, the gap is silence and the track keeps its length.

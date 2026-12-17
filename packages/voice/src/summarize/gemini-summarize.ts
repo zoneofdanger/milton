@@ -14,7 +14,7 @@ import {
   type SpeakerRole,
   type Summary,
 } from "../types.ts";
-import { inertMarkdown, timestamp } from "../markdown.ts";
+import { timestamp } from "../markdown.ts";
 import { aborted } from "../stt/gemini-transcribe.ts";
 
 export const GEMINI_SUMMARIZE_MODEL = "gemini-4-hydrogen";
@@ -180,8 +180,10 @@ export function parseSummaryResponse(
     throw new SummarizeError("malformed_response", true);
   const title = oneLine(raw.title, MAX_TITLE_CHARS);
   const tldr = oneLine(raw.tldr, MAX_TLDR_CHARS);
-  // Inert before it is stored: no link, image, autolink or raw HTML.
-  const markdown = inertMarkdown(clean(raw.markdown.trim()));
+  // Stored as written, so search finds its words (an email, a URL); the
+  // synced file and the app's detail make it inert as they serve it
+  // (markdown.ts, inertMarkdown).
+  const markdown = clean(raw.markdown.trim());
   if (!title || !tldr || !markdown)
     throw new SummarizeError("empty_response", true);
   if (Buffer.byteLength(markdown, "utf8") > MAX_SUMMARY_MARKDOWN_BYTES)

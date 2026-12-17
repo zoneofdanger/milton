@@ -228,8 +228,9 @@ duration_ms, status}`, any status, with `next_cursor` (base64url of the last
   with `text_truncated`, and ends the page with `truncated`.
 - `get_transcript` (`recording_id`, `after_seq`, `max_bytes` 4,096 to 40,960, default
   32,768): the recording's details; on the first page its speakers (shown name and
-  role, at most half the page, else `speakers_truncated`) and current summary (cut to
-  the room left, with `summary_truncated`); then segments in order as
+  role, at most half the page, else `speakers_truncated`) and current summary, as
+  stored: the model's Markdown, not made inert, as transcript text is not (cut to the
+  room left, with `summary_truncated`); then segments in order as
   `{seq, at, speaker, text}`, as many as fit. When more remain, `truncated` and
   `next_seq`, which the next call sends as `after_seq`. When the first page has no room
   left for a segment, it holds none and `next_seq` is -1, so the next call starts at

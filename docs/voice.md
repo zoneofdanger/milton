@@ -650,7 +650,10 @@ fetches, so they make no network or paid call.
   quoted evidence appears in the non-bleed transcript (ignoring case, spacing and curly
   quotes). The transcript is sent as fenced data the model is told not to follow, and
   every field is checked against the 0019 bounds and cleared of NUL and lone surrogates
-  before it is kept. The Markdown summary is made inert before it is kept (`inertMarkdown`):
+  before it is kept. The Markdown summary is kept as written, so search finds its words
+  (an email, an address), and made inert wherever it is served to be rendered: the
+  synced file and `GET /v1/recordings/{id}` (`inertMarkdown`; an AI reading it through
+  MCP gets it as text, as it gets the transcript):
   headings, lists, emphasis and code stay, but every `[`, `]` and `<` not already
   escaped gets a backslash, and a word joiner (U+2060, invisible) goes inside each
   `://`, between a word-initial `www` and its `.` and before each `@` (`unlinkable`), so
@@ -663,8 +666,8 @@ fetches, so they make no network or paid call.
 - `markdown`: the file a recording syncs to, `YYYY/MM/YYYY-MM-DD-HHmm-<id>.md` in the
   person's time zone, where `<id>` is the first 8 characters of the recording id, so a
   retitled recording keeps its file: YAML frontmatter, the title, the TL;DR and
-  summary (made inert again, which changes nothing in one stored inert and covers any
-  stored before; `GET /v1/recordings/{id}` does the same), then one
+  summary (made inert, which changes nothing in a summary stored inert before
+  2026-12-16; `GET /v1/recordings/{id}` does the same), then one
   `[HH:MM:SS] **Name:** text` line per turn. The title, TL;DR, names and turns are
   escaped as plain text (`escapeInline`), with no bare link either (`unlinkable`, as
   above): the title and TL;DR come from a model reading the call, and a caller can

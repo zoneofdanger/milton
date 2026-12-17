@@ -34,7 +34,11 @@ import {
   SYNC_CONTENT_BATCH,
 } from "../src/voice/store";
 import { transcribeRecording } from "../src/voice/transcribe";
-import { SummarizeError } from "@milton/voice/summarize/gemini-summarize";
+import {
+  parseSummaryResponse,
+  SummarizeError,
+} from "@milton/voice/summarize/gemini-summarize";
+import { voiceTranscripts } from "../src/store/voice-mcp";
 import { createGeminiTranscriptionProvider } from "@milton/voice/stt/gemini-transcribe";
 import { WORKER_SECRET_HEADER } from "../src/voice/tasks";
 import { GoogleError } from "../src/voice/google";
@@ -1037,6 +1041,55 @@ test("pre-erase stops publishing, ends uploads and empties storage; post-erase c
     } finally {
       stuck.mockRestore();
     }
+  } finally {
+    await f.local.dispose();
+  }
+});
+
+test("a summary is stored as written, so search finds an email in it; the app's detail and the synced file serve it inert", async () => {
+  const f = await voiceFixture();
+  try {
+    const { userId, token } = await f.account("voice-summary-email");
+    // The model's reply, through the real parse.
+    f.summarizer.summarizer.summarize = async (input) =>
+      parseSummaryResponse(
+        {
+          candidates: [
+            {
+              finishReason: "STOP",
+              content: {
+                parts: [
+                  {
+                    text: JSON.stringify({
+                      title: "Fictional deck review",
+                      tldr: "Send the deck.",
+                      markdown:
+                        "## Next\n- Send the deck to dana@ridgeway.example",
+                    }),
+                  },
+                ],
+              },
+            },
+          ],
+        },
+        input.speakers,
+      );
+    const { id } = await f.upload(token, { mic });
+    await f.call(token, "POST", `/v1/recordings/${id}/finalize`);
+    await f.runTask(0);
+    expect((await f.runTask(1)).body).toEqual({ status: "ready" });
+    const found = await voiceTranscripts(f.local.db, userId).search({
+      query: "dana@ridgeway.example",
+    });
+    expect(found.results.map((r) => r.kind)).toEqual(["summary"]);
+    const detail = await f.call(token, "GET", `/v1/recordings/${id}`);
+    expect(detail.body.summary.markdown).toContain(
+      "dana\u2060@ridgeway.example",
+    );
+    const synced = await f.call(token, "GET", "/v1/sync?after_seq=0");
+    expect(synced.body.items[0].markdown).toContain(
+      "dana\u2060@ridgeway.example",
+    );
   } finally {
     await f.local.dispose();
   }

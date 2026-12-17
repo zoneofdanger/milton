@@ -371,8 +371,13 @@ function deadlinePurge(config: AdvanceConfig, deadlineAt: number): VoicePurge {
 }
 /** Voice's pre-erase, once per deletion: the worker marks the account
  * deleting (no voice write or stage publish lands after it), ends its open
- * uploads and deletes its stored audio, and is finished only once no write
- * in flight before the marking can still land. Whether it is recorded. */
+ * uploads and deletes its stored audio and rows, and is finished only once
+ * no write in flight before the marking can still land. A call that ran out
+ * of its budget with work left (`more`) is followed by another while the
+ * caller's deadline leaves room for one (deadlinePurge), so a large account
+ * takes one milton-finish run rather than one per run; waiting for writes
+ * to settle, or a worker with no instance free, ends the attempt. Whether
+ * it is recorded. */
 async function voicePreErase(
   config: AdvanceConfig,
   op: Operation,
@@ -380,8 +385,11 @@ async function voicePreErase(
 ) {
   const row = await voicePurgeRow(config, op);
   if (row.pre_erased_at) return true;
-  if (!(await purge(op.operation_id, row.user_id, "pre-erase")).finished)
-    return false;
+  for (;;) {
+    const answer = await purge(op.operation_id, row.user_id, "pre-erase");
+    if (answer.finished) break;
+    if (!answer.more) return false;
+  }
   await database(config).query(
     sql`UPDATE milton_app.voice_purge SET pre_erased_at=now() WHERE operation_id=${op.operation_id}::uuid AND pre_erased_at IS NULL`,
   );

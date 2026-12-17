@@ -104,8 +104,9 @@ export const POST_ERASE_SWEEPS = 5;
 /** Everything one purge call does, its storage calls and its database
  * statements (each cut off at what is left of it, store.ts
  * boundStatements), happens within this; a
- * call that runs out answers 200 { finished: false }, keeping what it did,
- * and its caller goes on at the deletion's next attempt. The check of the deletion it names is its first
+ * call that runs out answers 200 { finished: false, more: true }, keeping
+ * what it did, and its caller calls again while its own deadline allows,
+ * else at the deletion's next attempt. The check of the deletion it names is its first
  * statement. Sized from the shortest caller: milton-app's 60 s
  * request may make two purge calls (pre-erase and post-erase) besides
  * Stripe's, so each must fit 30 s with its answer (purge-client.ts,
@@ -572,10 +573,13 @@ export function createVoiceWorker(
    * no request writes; every tracked upload is ended (any failure fails the
    * call, the sessions kept for its retry); its objects are deleted; then
    * the sessions are forgotten and its recordings deleted in batches
-   * (PURGE_ROW_BATCH). It answers not finished (200 { finished: false },
-   * keeping what it did) while rows are left or while a write that passed
-   * its check before the marking could still land (store.ts,
-   * markDeleting): its caller records the pre-erase, and erases the
+   * (PURGE_ROW_BATCH). It answers not finished, keeping what it did: 200
+   * { finished: false, more: true } when its budget ran out with work left
+   * (another call may go on at once), 200 { finished: false } while a write
+   * that passed its check before the marking could still land (store.ts,
+   * markDeleting; a call before then would only wait), and
+   * { remaining: n } when objects were left: its caller records the
+   * pre-erase, and erases the
    * account, only once it answers { remaining: 0 }, so the erase never
    * waits inside a request. post-erase (once its rows are gone) sweeps at
    * once, until nothing is left, and says how much remains. Every step
@@ -592,9 +596,11 @@ export function createVoiceWorker(
     const budget = AbortSignal.timeout(PURGE_BUDGET_MS);
     const left = () => PURGE_BUDGET_MS - (Date.now() - started);
     const unfinished = () => reply({ finished: false });
+    // Out of time with work left: `more` says another call now would go on
+    // with it, as waiting for writes to settle would not.
     const outOfBudget = () => {
       console.log(purgeOutOfTimeLine(phase));
-      return unfinished();
+      return reply({ finished: false, more: true });
     };
     try {
       // Only a deletion of this account at this phase's step: anything else

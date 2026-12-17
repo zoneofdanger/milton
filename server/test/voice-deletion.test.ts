@@ -39,13 +39,20 @@ async function voiceDeletion() {
   );
   // Every purge call, with whether the account's row still existed then.
   const calls: { phase: string; account: number }[] = [];
-  const state = { down: false, settling: false };
+  // outOfBudget: pre-erase calls answered as a worker whose budget ran out
+  // with work left, before the worker itself is called.
+  const state = { down: false, settling: false, outOfBudget: 0 };
   const voicePurge: VoicePurgeConfig = {
     url: "http://127.0.0.1:9",
     secret: PURGE_SECRET,
     async fetch(input, init) {
       if (state.down) throw new TypeError("fictional network failure");
       const { phase } = JSON.parse(String(init.body)) as { phase: string };
+      if (phase === "pre-erase" && state.outOfBudget > 0) {
+        state.outOfBudget--;
+        calls.push({ phase, account: 1 });
+        return Response.json({ finished: false, more: true });
+      }
       // The settle wait (ACCOUNT_SETTLE_SECONDS) taken as already passed,
       // unless the test is settling; voice-api.test.ts checks the wait.
       if (phase === "pre-erase" && !state.settling)
@@ -144,6 +151,28 @@ test("account deletion purges voice storage around the erase and records both st
       sql`SELECT (SELECT count(*) FROM voice_accounts)+(SELECT count(*) FROM voice_recordings) AS n`,
     );
     expect(Number(voice!.n)).toBe(0);
+  } finally {
+    await fixture.dispose();
+  }
+}, 30000);
+
+test("a pre-erase that ran out of budget with work left is called again at once, so one attempt finishes", async () => {
+  const { fixture, calls, state, send, purgeRow } = await voiceDeletion();
+  try {
+    state.outOfBudget = 2;
+    const operation = operationIn(await (await send("/account/delete")).text());
+    const done = await send("/account/delete", {
+      operation,
+      confirm: "delete my account",
+    });
+    expect(done.status).toBe(200);
+    expect(calls.map((c) => c.phase)).toEqual([
+      "pre-erase",
+      "pre-erase",
+      "pre-erase",
+      "post-erase",
+    ]);
+    expect(await purgeRow()).toEqual({ pre: true, purged: true });
   } finally {
     await fixture.dispose();
   }

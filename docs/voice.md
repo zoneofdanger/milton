@@ -551,8 +551,14 @@ spend without bound.
     operation starts no purge call that could end after its caller's deadline:
     `APP_ADVANCE_MS` into a person's request, `RUN_DEADLINE_MS` into a `milton-finish`
     run (under its `TASK_TIMEOUT_MS`), which starts no operation after `BUDGET_MS`
-    (room for one operation: Stripe's calls and two purge calls). A deletion stopped this
-    way is not finished and its next attempt goes on.
+    (room for one operation: Stripe's calls and two purge calls). A pre-erase that ran
+    out of its budget with work left answers `{"finished":false,"more":true}` (objects
+    left, `{"remaining":n}`, is read the same way), and its caller calls again at once
+    while its deadline leaves room for another call, so a large account finishes in one
+    `milton-finish` run rather than one 20 s slice per run; waiting for writes to settle
+    (`{"finished":false}` alone) or a 429 ends the attempt, as another call could only
+    wait, and so does an answer without `more` from a worker before this release. A
+    deletion stopped this way is not finished and its next attempt goes on.
   - Not finished is expected, not a fault: the worker answers it 200 (a 5xx from the
     purge route means something is wrong), and Cloud Run's 429, no worker instance free,
     is read the same way, as the worker did nothing; the app and `milton-finish` leave the

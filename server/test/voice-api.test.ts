@@ -969,7 +969,12 @@ test("pre-erase stops publishing, ends uploads and empties storage; post-erase c
             }),
           }),
         )
-      ).json()) as { remaining?: number; finished?: false; error?: string };
+      ).json()) as {
+        remaining?: number;
+        finished?: false;
+        more?: true;
+        error?: string;
+      };
     // A large account: more recordings than one batch deletes, each with
     // a speaker and a transcript.
     await f.local.db.query(
@@ -1050,7 +1055,10 @@ test("pre-erase stops publishing, ends uploads and empties storage; post-erase c
     const cancelled = spyOn(f.local.db, "transaction");
     try {
       slow.mockRejectedValueOnce(new DOMException("slow", "TimeoutError"));
-      expect(await purge("post-erase")).toEqual({ finished: false });
+      expect(await purge("post-erase")).toEqual({
+        finished: false,
+        more: true,
+      });
       cancelled.mockRejectedValueOnce(
         Object.assign(
           new Error("canceling statement due to statement timeout"),
@@ -1059,7 +1067,10 @@ test("pre-erase stops publishing, ends uploads and empties storage; post-erase c
           },
         ),
       );
-      expect(await purge("post-erase")).toEqual({ finished: false });
+      expect(await purge("post-erase")).toEqual({
+        finished: false,
+        more: true,
+      });
       const lines = printed.mock.calls
         .map(([line]) => String(line))
         .filter((line) => line.includes("voice_purge"));

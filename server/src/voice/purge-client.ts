@@ -13,12 +13,16 @@ import { metadataIdToken } from "./google";
 
 export type PurgePhase = "pre-erase" | "post-erase";
 /** finished: false is an expected answer, not a failure: the phase goes on
- * at the deletion's next attempt. */
+ * at the deletion's next attempt. `more`: the worker stopped with work left
+ * (its budget spent, or objects remaining), so another call now would go on
+ * with it; absent while writes settle, when Cloud Run had no instance free
+ * (429), and from a worker before `more` existed, so a caller never calls
+ * again at once on any of those. */
 export type VoicePurge = (
   operationId: string,
   userId: string,
   phase: PurgePhase,
-) => Promise<{ finished: boolean }>;
+) => Promise<{ finished: boolean; more?: boolean }>;
 
 /** Purge calls, the ID token's fetch included, end within this: the worker
  * does everything a call does within PURGE_BUDGET_MS (20 s, worker.ts), and
@@ -39,13 +43,14 @@ export const purgeUnavailable = () =>
     "Voice storage could not be cleared yet. Try again.",
   );
 /** The worker's two answers, both 200: `{ finished: false }`, the call did
- * what it could and the phase goes on at the next attempt (rows left, a
- * write that may still land, its budget spent); or `{ remaining }`, the
- * objects of the account its sweep left, where 0 means the phase is done.
- * An app revision before `finished` existed cannot read the first, so it
- * stops the deletion rather than go on (docs/deploy/releases.md). */
+ * what it could and the phase goes on (`more: true` when its budget ran out
+ * with work left; without it, a write may still land); or `{ remaining }`,
+ * the objects of the account its sweep left, where 0 means the phase is
+ * done. An app revision before `finished` existed cannot read the first, so
+ * it stops the deletion rather than go on (docs/deploy/releases.md); one
+ * before `more` ignores it and calls again at the next attempt. */
 const answer = z.union([
-  z.object({ finished: z.literal(false) }),
+  z.object({ finished: z.literal(false), more: z.literal(true).optional() }),
   z.object({ remaining: z.number().int().min(0) }),
 ]);
 
@@ -98,9 +103,13 @@ export function voicePurgeClient(config: VoicePurgeConfig): VoicePurge {
     }
     const parsed = answer.safeParse(await response.json().catch(() => null));
     if (!parsed.success) throw purgeUnavailable();
-    return {
-      finished: "remaining" in parsed.data && parsed.data.remaining === 0,
-    };
+    if ("remaining" in parsed.data)
+      return parsed.data.remaining === 0
+        ? { finished: true }
+        : { finished: false, more: true };
+    return parsed.data.more
+      ? { finished: false, more: true }
+      : { finished: false };
   };
   clients.set(config, client);
   return client;

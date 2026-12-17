@@ -100,8 +100,9 @@ export interface GcsObject {
   generation: string;
 }
 
-/** Per-call options: a caller's signal, and for reads and copies the
- * generation they must see. Every call also has its own deadline. */
+/** Per-call options: a caller's signal (reads and copies also take the
+ * generation they must see, in their own options). Every call also has its
+ * own deadline. */
 export interface CallOptions {
   signal?: AbortSignal;
 }

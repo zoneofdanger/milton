@@ -1106,8 +1106,9 @@ export function voiceStore(db: StoreDatabase, userId: string) {
           ? {
               version: content.summary.version,
               tldr: content.summary.tldr,
-              // Stored inert by the summary's checks; one stored before
-              // that is made inert here (a second pass changes nothing).
+              // Stored as the model wrote it, so search finds its words;
+              // made inert here, as the synced file makes it (a summary
+              // stored inert before then passes through unchanged).
               markdown: inertMarkdown(content.summary.markdown),
             }
           : null,

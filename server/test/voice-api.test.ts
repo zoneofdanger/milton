@@ -37,7 +37,11 @@ import {
   RETRY_SECONDS,
   SYNC_CONTENT_BATCH,
 } from "../src/voice/store";
-import { SPLIT_FLOOR_MS, transcribeRecording } from "../src/voice/transcribe";
+import {
+  SPLIT_FLOOR_MS,
+  transcribeRecording,
+  UNREADABLE_TRIES,
+} from "../src/voice/transcribe";
 import {
   parseSummaryResponse,
   SummarizeError,
@@ -2042,7 +2046,7 @@ test("a window whose reply is cut off is split into three pieces at its pauses, 
   }
 });
 
-test("a try that ended on a paid reply it could not read uses a slot, though it kept other windows", async () => {
+test("a window whose paid reply cannot be read fails after UNREADABLE_TRIES calls, and costs a try that kept other windows no slot", async () => {
   const f = await voiceFixture();
   const quiet = spyOn(console, "log").mockImplementation(() => {});
   try {
@@ -2050,16 +2054,19 @@ test("a try that ended on a paid reply it could not read uses a slot, though it 
     const transcribe = f.provider.provider.transcribeTrack;
     // One window cut off and split into pieces (as above): the first piece
     // is kept, the second's reply arrives and cannot be read, every time.
+    let unreadable = 0;
     f.provider.provider.transcribeTrack = async (input) => {
       if (input.durationMs > 120_000)
         throw new TranscriptionError("cut_off", false, undefined, true);
-      if (input.durationMs === 120_000)
+      if (input.durationMs === 120_000) {
+        unreadable++;
         throw new TranscriptionError(
           "malformed_response",
           true,
           undefined,
           true,
         );
+      }
       return transcribe(input);
     };
     const long = toneFlac(180_000, [
@@ -2071,12 +2078,28 @@ test("a try that ended on a paid reply it could not read uses a slot, though it 
     ]);
     const { id } = await f.upload(token, { mic: long });
     await f.call(token, "POST", `/v1/recordings/${id}/finalize`);
-    expect((await f.runTask(0)).body).toEqual({ status: "retry" });
-    expect(
-      await f.local.db.query(
-        sql`SELECT attempts,error_code FROM voice_recordings WHERE id=${id}`,
-      ),
-    ).toEqual([{ attempts: 1, error_code: "malformed_response" }]);
+    const state = () =>
+      f.local.db.query(
+        sql`SELECT status,attempts,error_code FROM voice_recordings WHERE id=${id}`,
+      );
+    // Kept the cut-off marker and the first piece: no slot used.
+    expect((await f.runTask(f.tasks.queued.length - 1)).body).toEqual({
+      status: "retry",
+    });
+    expect(await state()).toEqual([
+      { status: "transcribing", attempts: 0, error_code: "malformed_response" },
+    ]);
+    // Nothing new kept: a slot, as for any error that may pass.
+    expect((await f.runTask(f.tasks.queued.length - 1)).body).toEqual({
+      status: "retry",
+    });
+    expect((await f.runTask(f.tasks.queued.length - 1)).body).toEqual({
+      status: "failed",
+    });
+    expect(unreadable).toBe(UNREADABLE_TRIES);
+    expect(await state()).toEqual([
+      { status: "failed", attempts: 1, error_code: "malformed_response" },
+    ]);
   } finally {
     quiet.mockRestore();
     await f.local.dispose();

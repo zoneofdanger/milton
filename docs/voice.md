@@ -76,7 +76,7 @@ client. Both services serve in production; which revisions serve is in
     a default by `0020`), `template_id` or the unique indexes on `version` and
     `is_current`; `0021` drops them.
   - `0020` adds to `voice_recordings` a stage's one retry schedule, `attempts` (failed
-    tries that used a slot) and `next_attempt_at` (when its next try is due, served by
+    tries without progress) and `next_attempt_at` (when its next try is due, served by
     `voice_recordings_due`), and the person's own counts, `person_retries` and
     `resummarize_requests`; `summarize_attempts` (`0019`) is unused.
   - `voice_reaper` (`0020`): one row (`singleton = 1`) holding where the orphan sweep
@@ -298,7 +298,11 @@ once its windows end (detached, not left for the collector).
     sends a retry straight to its pieces, so no try pays for the same cut-off call
     twice; keeping one where none was is progress, as a kept transcript is. A reply the
     model refused (`blocked`) keeps a marker too, so a Retry within the bucket's one
-    day fails it again without paying. Known limit: one blocked window fails the whole
+    day fails it again without paying. A paid reply that could not be read
+    (`malformed_response`) keeps a count of such replies for that window and audio; it
+    is tried again like any error that may pass, and the `UNREADABLE_TRIES`th fails the
+    recording, not retried, so a window unreadable every time costs at most that many
+    paid calls. The count is not progress. Known limit: one blocked window fails the whole
     recording; publishing around a gap is not built, as a transcript silently missing
     minutes is worse than a failure the person sees (no blocked reply has been seen).
   - **Kept windows.** Each window's transcript is kept as it returns, under `stt-raw/`
@@ -351,11 +355,7 @@ once its windows end (detached, not left for the collector).
   `next_attempt_at`; nothing else decides when a stage runs. A try that fails on an
   error that may pass and kept no new window (made no progress) uses the next slot of
   `RETRY_SECONDS` (together long enough for a blip, an outage or a spent daily quota
-  to pass). A try that ended on a paid reply it could not read (`malformed_response`
-  after the reply arrived, for which no marker is kept) uses one even if it kept new
-  windows, so a window whose reply is unreadable every time is paid for at most once a
-  slot; new windows waive the slot only for a try that ended on the deadline or an
-  unpaid error. Its next try is recorded under a new
+  to pass); one that kept new windows uses none, whatever error ended it. Its next try is recorded under a new
   stage version, due then, and enqueued with Cloud Tasks' `scheduleTime` at that
   moment. The recording keeps its status (`transcribing` or `summarizing`; no new
   status) and records the code. Once every slot is used it fails. A refused file, a

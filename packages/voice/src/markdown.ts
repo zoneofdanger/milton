@@ -128,7 +128,6 @@ export interface RenderSegment {
   startMs: number;
   endMs: number;
   text: string;
-  bleedSuppressed?: boolean;
 }
 
 export interface RenderInput {
@@ -141,8 +140,7 @@ export interface RenderInput {
     space?: string | null;
   };
   speakers: readonly RenderSpeaker[];
-  /** In time order. Bleed-suppressed segments are left out: the system track
-   * holds the same words. */
+  /** In time order. */
   segments: readonly RenderSegment[];
   summary?: { tldr: string; markdown: string } | null;
 }
@@ -154,9 +152,7 @@ const UNTITLED = "Untitled recording";
 export function renderRecordingMarkdown(input: RenderInput): string {
   const { recording } = input;
   const names = new Map(input.speakers.map((s) => [s.id, s.name]));
-  const segments = input.segments.filter(
-    (s) => !s.bleedSuppressed && names.has(s.speakerId),
-  );
+  const segments = input.segments.filter((s) => names.has(s.speakerId));
   const spoke = [...new Set(segments.map((s) => names.get(s.speakerId)!))];
   const title = recording.title?.trim() || UNTITLED;
   const front = [
@@ -225,8 +221,8 @@ function pieces(text: string, max: number): string[] {
   return out;
 }
 
-/** Search chunks for voice_chunks: transcript lines ("Name: text", bleed left
- * out) packed up to maxChars each with their time span and speakers, then the
+/** Search chunks for voice_chunks: transcript lines ("Name: text")
+ * packed up to maxChars each with their time span and speakers, then the
  * summary's paragraphs packed the same way, untimed. Each kind counts its
  * chunk_index from 0. */
 export function buildSearchChunks(
@@ -250,7 +246,7 @@ export function buildSearchChunks(
   let index = 0;
   for (const s of input.segments) {
     const name = names.get(s.speakerId);
-    if (s.bleedSuppressed || name === undefined) continue;
+    if (name === undefined) continue;
     const prefix = `${clean(name).replace(/\s+/g, " ").trim()}: `;
     const text = clean(s.text).replace(/\s+/g, " ").trim();
     if (!text) continue;

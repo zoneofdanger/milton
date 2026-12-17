@@ -50,7 +50,19 @@ export interface VoiceApiDeps {
   gcs: GcsClient;
   tasks: TaskQueue;
   verify?: AccessTokenVerifier;
+  /** CLEANUP_TIMEOUT_MS, shortened by tests. */
+  cleanupTimeoutMs?: number;
 }
+
+/** How long the storage clean-up after a request's commit may hold its
+ * answer (a removal's clear, finalize's deletes of its staged copies). It is
+ * best effort: the reaper clears a tombstone's storage again, and staging/'s
+ * one-day rule or the orphan sweep takes a staged copy left behind. Unbounded,
+ * one stalled call would wait GCS_CALL_TIMEOUT_MS (60 s), as long as the
+ * request's own timeout and the Mac's, which would then show a committed
+ * change as failed. A healthy clear of a recording's few objects takes well
+ * under a second. */
+export const CLEANUP_TIMEOUT_MS = 5_000;
 
 /** How much of an upload finalize reads to check its FLAC header. */
 export const HEADER_BYTES = 65_536;
@@ -142,6 +154,9 @@ export function voiceTokenVerifier(
 
 export function createVoiceApi(config: VoiceApiConfig, deps: VoiceApiDeps) {
   const verify = deps.verify ?? voiceTokenVerifier(config);
+  /** One deadline for all of a request's post-commit clean-up. */
+  const cleanupSignal = () =>
+    AbortSignal.timeout(deps.cleanupTimeoutMs ?? CLEANUP_TIMEOUT_MS);
 
   /** Whose account is calling. Only a voice token for this resource whose
    * every scope is a voice one passes the verifier (401 otherwise, a
@@ -442,9 +457,13 @@ export function createVoiceApi(config: VoiceApiConfig, deps: VoiceApiDeps) {
         await enqueue(access, "transcribe", id, result.stage_version);
       // The staged copies: one left behind expires with staging/'s one-day
       // rule, or the orphan sweep takes it.
-      if (tracks)
+      if (tracks) {
+        const cleanup = cleanupSignal();
         for (const s of row.upload_sessions ?? [])
-          await deps.gcs.deleteObject(s.object).catch(() => {});
+          await deps.gcs
+            .deleteObject(s.object, { signal: cleanup })
+            .catch(() => {});
+      }
       return reply({
         recording_id: id,
         status: result.status,
@@ -466,6 +485,7 @@ export function createVoiceApi(config: VoiceApiConfig, deps: VoiceApiDeps) {
         access.userId,
         removed.id,
         sessionUris(removed.upload_sessions),
+        { signal: cleanupSignal() },
       );
     } catch (error) {
       logUnexpected("voice_clear_storage", error);

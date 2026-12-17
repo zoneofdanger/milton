@@ -104,9 +104,11 @@ cascades from `users` directly or through composite `(user_id, …)` foreign key
   `remote` or `unknown`) and the verbatim transcript, one row per turn, with
   `bleed_suppressed` for mic speech the system track overlapped.
 - `voice_chunks`: bounded transcript and summary chunks with speaker names, searched
-  through a generated `simple` text-search vector whose GIN index is per account
-  (`voice_chunks_user_tsv`, through `btree_gin`). The speaker filter compares names
-  on the chunks the query already matched, so it has no index of its own.
+  through a generated `simple` text-search vector. Its GIN index
+  (`voice_chunks_user_tsv`, `user_id` through `btree_gin`) intersects the account's
+  entry with each word's before reading the table, so a search reads only its own rows.
+  The speaker filter compares names on the chunks the query already matched, so it has
+  no index of its own.
 - `voice_summaries`: one row a recording (`voice_summaries_recording`, unique on
   `(user_id, recording_id)`); a publish replaces it in the same transaction. `version`
   rises with each publish and is served as `summary.version`.
@@ -212,7 +214,8 @@ and reason, `too_long`) and keeps the upload.
 **`POST /v1/recordings/{id}/cancel`** (before transcription) and **`DELETE
 /v1/recordings/{id}`** tombstone the recording: its words, speakers, summaries and
 chunks go at once and unused reserved seconds go back. Its storage is cleared at once
-and confirmed later by the reaper. A Cloud Storage failure still answers 200.
+and confirmed later by the reaper. A Cloud Storage failure, or a clear (or finalize's
+delete of its staged copies) still running at `CLEANUP_TIMEOUT_MS` (5 s), still answers 200.
 
 **`GET /v1/sync?after_seq=&limit=`** (`limit` 1 to 50, default 20; a page at most
 8 MiB) answers changes in `sync_seq` order: each recording as it is, with its Markdown
@@ -663,8 +666,8 @@ tests use fictional people and fake fetches, so they make no network or paid cal
     one-speaker track may return one run across the other party's turns. One without
     words is never split; nothing sent or counted changes.
   - Mic speech is bleed when at least `BLEED_MIN_SHARE` of a turn is under system-track
-    sound (or within `BLEED_LOOKBACK_MS` after). Bleed stays in the rows but out of the
-    Markdown, chunks and summary.
+    sound (or within `BLEED_LOOKBACK_MS` after). Bleed is not stored; rows stored
+    before are left out in SQL wherever segments are read (TODO.md #50).
 - **`stt/gemini-transcribe`**: `gemini-3.5-transcribe` on Vertex AI (`v1beta1`,
   `locations/global`), verbatim and diarized with word timestamps, from a `gs://` file.
   - Billed seconds come from the AUDIO tokens; one- and two-character fragments outside

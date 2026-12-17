@@ -736,10 +736,13 @@ final class AppModel {
     /// it kept an edit of the person's is listed until they dismiss it (`noteKeptEdits`).
     /// `background`: the idle pass's sync, which has just read the journal itself
     /// (`recoverAndUpload`), so a sync that touched nothing reads nothing again; a sync
-    /// after a person's action always reads.
-    func syncNow(background: Bool = false) async {
+    /// after a person's action always reads. Returns whether a sync ran: one that did not
+    /// (signed out, no confirmed account, no sync engine) read nothing.
+    @discardableResult
+    func syncNow(background: Bool = false) async -> Bool {
         let result = await runSync(retryParked: false, background: background)
-        problems[.sync] = result.failed ? result.message : nil
+        problems[.sync] = result?.failed == true ? result?.message : nil
+        return result != nil
     }
 
     /// The person's Sync Now: transcripts that failed for good are tried again too, and what
@@ -748,13 +751,14 @@ final class AppModel {
     func syncNowPressed(account: String?) async -> ActionResult {
         guard signedIn != nil, let account else { return .failed("Sign in, and let Milton confirm the account, to sync.") }
         guard account == accountKey else { return .failed("Not synced: \(LocalStore.accountChangedReason).") }
-        let result = await runSync(retryParked: true)
+        let result = await runSync(retryParked: true) ?? .ok
         problems[.sync] = result.failed ? result.message : nil
         return result
     }
 
-    private func runSync(retryParked: Bool, background: Bool = false) async -> ActionResult {
-        guard signedIn != nil, accountKey != nil, let sync else { return .ok }
+    /// What the sync came to; nil when none could run (nothing was read).
+    private func runSync(retryParked: Bool, background: Bool = false) async -> ActionResult? {
+        guard signedIn != nil, accountKey != nil, let sync else { return nil }
         let pass: Result<TranscriptSyncEngine.Report, Error>
         do { pass = .success(try await sync.syncNow(retryParked: retryParked)) } catch { pass = .failure(error) }
         // One read after the pass, on success and failure alike (except a background pass
@@ -1199,8 +1203,9 @@ final class AppModel {
                         _ deletion: () async -> LocalStore.DeleteOutcome) async -> ActionResult {
         let outcome = await deletion()
         await refreshAuthState()
-        await syncNow()
-        await refreshLocal() // a sync that cannot run leaves the list as the deletion left it
+        // A sync reads the journal after it; one that cannot run leaves the list as the
+        // deletion left it, read here.
+        if await !syncNow() { await refreshLocal() }
         let listed = stillOnMilton.contains(where: entry) ? " It stays listed until Milton confirms the deletion." : ""
         switch outcome {
         case .deleted(let ids):

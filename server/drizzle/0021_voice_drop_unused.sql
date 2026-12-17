@@ -42,23 +42,25 @@
 -- among them), so it fails in its one transaction and changes nothing. 019 and 020 stay
 -- rerunnable; a later change to the voice grants comes in a new owner file. A fresh
 -- install runs 018 to 020 before this (server/test/fresh-schema.ts).
--- Locks: every lock is taken up front, ACCESS EXCLUSIVE, in the order the running
--- queries take theirs, so this waits behind them instead of crossing them: search
--- reads voice_chunks then voice_recordings, and the lease and reaper queries
--- voice_recordings, then users, then voice_accounts (users because DROP TABLE takes it
--- for the foreign keys of voice_byok_keys and voice_people); the tables only this
--- changes follow. A writer that locked users first (the account lock) can still cross
--- it; Postgres then ends one of the two. The 5 s lock and 30 s statement limits are
--- set inside the transaction (Neon drops the limits a client passes at connect). A lock
--- not free in time, or a deadlock, fails this migration and its journal row together,
--- changing nothing; it is run again. The re-added checks scan voice_recordings and
--- voice_usage_periods once. Rollback is the pre-migration snapshot; there is no down
--- script. Nothing touches neon_auth.
+-- Locks: every lock is taken up front, ACCESS EXCLUSIVE, in voice's one lock order
+-- (docs/database.md, "Timeouts and pools"): users, voice_accounts, voice_recordings,
+-- then the tables under a recording this changes (voice_speakers, voice_summaries,
+-- voice_chunks), then voice_usage_periods, which code touches only under the account
+-- lock, then the three tables no serving code touches. users is locked because DROP
+-- TABLE takes it for the foreign keys of voice_byok_keys and voice_people. Every voice
+-- transaction takes the account lock (users, then voice_accounts) before a recording
+-- and a recording before its rows, and every read names them in that order, so this
+-- waits behind running work instead of crossing it. The 5 s lock and 30 s statement
+-- limits are set inside the transaction (Neon drops the limits a client passes at
+-- connect). A lock not free in time, or a deadlock with work that broke the order,
+-- fails this migration and its journal row together, changing nothing; it is run again.
+-- The re-added checks scan voice_recordings and voice_usage_periods once. Rollback is
+-- the pre-migration snapshot; there is no down script. Nothing touches neon_auth.
 SET LOCAL lock_timeout = '5s';
 --> statement-breakpoint
 SET LOCAL statement_timeout = '30s';
 --> statement-breakpoint
-LOCK TABLE "voice_chunks", "voice_recordings", "users", "voice_accounts", "voice_usage_periods", "voice_speakers", "voice_summaries", "voice_stt_jobs", "voice_people", "voice_byok_keys" IN ACCESS EXCLUSIVE MODE;
+LOCK TABLE "users", "voice_accounts", "voice_recordings", "voice_speakers", "voice_summaries", "voice_chunks", "voice_usage_periods", "voice_stt_jobs", "voice_people", "voice_byok_keys" IN ACCESS EXCLUSIVE MODE;
 --> statement-breakpoint
 DROP INDEX "voice_chunks_speaker_names";
 --> statement-breakpoint

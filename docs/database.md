@@ -191,7 +191,8 @@ UPDATE(last_used_at)` on `connection_keys`, which owner file `020` revokes; on t
   limit is refused with nothing written ([deletion](deletion.md#account-deletion)).
 - Voice takes its tables in one order: `users`, then `voice_accounts`, then
   `voice_recordings`, then the tables under a recording (`voice_speakers`,
-  `voice_segments`, `voice_summaries`, `voice_chunks`, `voice_usage_reservations`).
+  `voice_segments`, `voice_summaries`, `voice_chunks`, `voice_usage_reservations`);
+  `voice_usage_periods` is touched only under the account lock.
   Every transaction locks the account (`users`, then its `voice_accounts` row) before a
   recording and a recording before its rows, and every read joining them names them in
   that order in its `FROM`, since PostgreSQL takes a query's table locks in the order it

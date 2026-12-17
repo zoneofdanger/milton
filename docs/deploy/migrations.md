@@ -221,12 +221,12 @@ migrate run at that release finds `0020` alone.
 3. A snapshot, then the read-only preflight in `0021`'s header, a count of recordings
    whose status is `byok_key_error`, which must return 0.
 4. Drizzle `0021` as `neondb_owner`, in a migrate run of its own. It locks the voice
-   tables it changes and `users` in `ACCESS EXCLUSIVE` mode, in the order the running
-   queries take theirs (`voice_chunks`, `voice_recordings`, `users`, `voice_accounts`,
-   then the rest), under 5 s lock and 30 s statement limits; a lock not free in time, or
-   a deadlock with a writer that took `users` first, fails it whole and changes
-   nothing, and it is run again. No owner file follows it, and `018` is never rerun
-   after it.
+   tables it changes and `users` in `ACCESS EXCLUSIVE` mode, in voice's one lock order
+   (`users`, `voice_accounts`, `voice_recordings`, then a recording's rows, then the
+   rest; [database](../database.md#timeouts-and-pools)), so it waits behind running work,
+   under 5 s lock and 30 s statement limits; a lock not free in time, or a deadlock,
+   fails it whole and changes nothing, and it is run again. No owner file follows it,
+   and `018` is never rerun after it.
 5. Record the new voice floor, the snapshot's name and the schema head in
    [serving](serving.md#the-floor).
 

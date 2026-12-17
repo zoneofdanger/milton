@@ -41,6 +41,7 @@ import {
   parseSummaryResponse,
   SummarizeError,
 } from "@milton/voice/summarize/gemini-summarize";
+import { decodeFlac, encodeFlacVerbatim } from "@milton/voice/flac-codec";
 import { voiceTranscripts } from "../src/store/voice-mcp";
 import type { StoreSession } from "../src/store/database";
 import { createGeminiTranscriptionProvider } from "@milton/voice/stt/gemini-transcribe";
@@ -3001,6 +3002,116 @@ test("after a long pause a window sends the 30 s before the cut spliced to the n
   // The person's recorded seconds count the audio each window owns once:
   // 8:01 and 4:01, not the 30 s sent again for stitching.
   expect(result.billed_seconds).toBeCloseTo(8 * 60 + 1 + 4 * 60 + 1, 6);
+});
+
+test("a spliced window cut off is split, and split again, over the speech it sends: no piece sends the pause, and every second it owns is heard once, at its track time", async () => {
+  const MIN = 60_000;
+  // Each second of speech is its own level, so a stand-in provider can tell
+  // from the audio it is sent which track second it hears: speech from
+  // 1.02 s to 8 minutes, 18 minutes of silence, then 4 minutes to the end.
+  const second = (n: number) => 1_000 + 10 * n;
+  const pcm = new Int16Array(30 * MIN * 16);
+  const spoken: number[] = [];
+  for (const [from, to] of [
+    [1, 480],
+    [1_560, 1_800],
+  ] as const)
+    for (let n = from; n < to; n++) {
+      spoken.push(n);
+      pcm.fill(second(n), Math.max(n * 1_000, 1_020) * 16, (n + 1) * 16_000);
+    }
+  const gcs = fakeGcs();
+  const bytes = encodeFlacVerbatim(pcm);
+  gcs.put("audio/system.flac", bytes);
+  const calls: { offsetMs: number; durationMs: number }[] = [];
+  const provider: TranscriptionProvider = {
+    id: "gemini",
+    async transcribeTrack(input) {
+      calls.push({ offsetMs: input.offsetMs, durationMs: input.durationMs });
+      // Only the spliced window's calls (4.5 minutes, then a 3-minute piece)
+      // are cut off; the first window (8 minutes) and shorter pieces are not.
+      if (input.durationMs > 150_000 && input.durationMs < 8 * MIN)
+        throw new TranscriptionError("cut_off", false, undefined, true);
+      const sent = decodeFlac(
+        gcs.objects.get(
+          input.audio.uri.replace("gs://fixture-voice-bucket/", ""),
+        )!,
+      );
+      // A word where each second begins in the audio sent, in that audio's
+      // own time plus the offset, as Gemini returns it.
+      const heard = [];
+      for (let i = 1; i < sent.length; i++)
+        if (sent[i] !== sent[i - 1] && sent[i] !== 0) {
+          const startMs = input.offsetMs + Math.round(i / 16);
+          heard.push({
+            text: `s${(sent[i]! - 1_000) / 10}`,
+            startMs,
+            endMs: startMs + 400,
+          });
+        }
+      return {
+        provider: "gemini",
+        model: "fixture-transcribe",
+        audioSeconds: input.durationMs / 1000,
+        utterances: [
+          {
+            speakerLabel: "A",
+            startMs: heard[0]!.startMs,
+            endMs: heard.at(-1)!.endMs,
+            text: heard.map((w) => w.text).join(" "),
+            words: heard,
+          },
+        ],
+      };
+    },
+  };
+  const result = await transcribeRecording(
+    { gcs: gcs.client, provider, concurrency: 1 },
+    {
+      userId: "fixture-user",
+      recordingId: "8d1c2b3a-4e5f-4a6b-9c7d-0e1f2a3b4c5d",
+      captureMode: "mic_only",
+      tracks: [
+        {
+          role: "system",
+          object: "audio/system.flac",
+          bytes: bytes.byteLength,
+          duration_ms: 30 * MIN,
+        },
+      ],
+    },
+  );
+  // The first window: 8 minutes and a second. The second sends the 30 s
+  // before the cut at 8:01 and the 4:01 from 25:59 (271 s), and is cut off;
+  // its pieces are planned over those 4:01 alone (at most 150.5 s each):
+  // the first carries the 30 s and the skip, 180.5 s, and is cut off again,
+  // into 135.25 s (the 30 s and 105.25 s after the skip) and 75.25 s from
+  // 27:14.25; the second piece sends the 120.5 s from 27:59.5. No call sends
+  // the 17:58 skipped, and no piece is sent that owns none of the window.
+  expect(calls).toEqual([
+    { offsetMs: 0, durationMs: 8 * MIN + 1_000 },
+    { offsetMs: 0, durationMs: 271_000 },
+    { offsetMs: 0, durationMs: 180_500 },
+    { offsetMs: 0, durationMs: 135_250 },
+    { offsetMs: 1_634_250, durationMs: 75_250 },
+    { offsetMs: 1_679_500, durationMs: 120_500 },
+  ]);
+  // Every second spoken is heard exactly once, in order, at its track
+  // time, one speaker throughout; the pieces' utterances end at their cuts
+  // (27:44.25 and 28:29.5), as windows' do.
+  expect(result.segments.flatMap((s) => s.text.split(" "))).toEqual(
+    spoken.map((n) => `s${n}`),
+  );
+  expect(result.segments.map((s) => [s.speaker, s.start_ms, s.end_ms])).toEqual(
+    [
+      ["system:speaker_1", 1_020, 479_400],
+      ["system:speaker_1", 1_560_000, 1_664_400],
+      ["system:speaker_1", 1_665_000, 1_709_400],
+      ["system:speaker_1", 1_710_000, 1_799_400],
+    ],
+  );
+  // The seconds owned are counted once: 8:01 and 4:01.
+  expect(result.billed_seconds).toBeCloseTo(481 + 241, 6);
 });
 
 test("a kept window is read past fields it does not know; one of another version is paid for again, and that is not progress", async () => {

@@ -286,7 +286,9 @@ once its windows end (detached, not left for the collector).
   - **Cut off and refused.** A reply cut off at the model's output limit (`cut_off`)
     would be cut off again, so its window is split into pieces of at most about half
     its audio, planned as a track's windows are (cut at pauses, sharing the stitching
-    overlap), transcribed one after
+    overlap) over the audio it sends after any skipped pause; a spliced window's shared
+    audio and skip stay with its first piece, so no piece sends the pause, and a piece
+    whose own time holds no speech is not sent. They are transcribed one after
     the other, kept under their part numbers and stitched; a piece cut off again is
     split the same way while it sends at least `SPLIT_FLOOR_MS` (a judgement given in
     its comment), and one shorter fails. A cut-off window or piece keeps a marker that

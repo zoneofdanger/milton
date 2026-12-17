@@ -14,6 +14,7 @@ import { FlacError, parseFlac } from "@milton/voice/flac";
 import { decodeFlac, encodeFlacVerbatim } from "@milton/voice/flac-codec";
 import {
   detectSpeech,
+  overlapsSpeech,
   overlapTags,
   planWindows,
   splitTurns,
@@ -292,41 +293,62 @@ export class DeadlineError extends Error {
  * 10-minute window passes under it within four. */
 export const SPLIT_FLOOR_MS = 2 * 60_000;
 
-/** A cut-off window split into pieces of at most about half its audio,
- * planned like a track's windows (cut at pauses, sharing WINDOW_OVERLAP_MS
- * for stitching), each owning its share of the window: two when a pause
- * falls near the middle, more when the planner cuts at earlier pauses
- * (stitching takes any number). Undefined when the window is too short to
- * share that overlap and still be split. */
+/** A cut-off window split into pieces, planned like a track's windows (cut
+ * at pauses, sharing WINDOW_OVERLAP_MS for stitching) over the audio it
+ * sends after any skip, each piece sending at most about half of that: two
+ * when a pause falls near the middle, more when the planner cuts at earlier
+ * pauses (stitching takes any number). A spliced window's shared audio and
+ * skip stay on its first piece, which so sends that 30 s more than the
+ * others (about half the window and 45 s) and still less than the window,
+ * as the audio after the skip is over 60 s; so the pieces together send what
+ * the window sent (and their own overlaps) and never the skipped pause, and
+ * each split makes progress. The pieces' owned ranges divide the window's exactly; one
+ * whose owned range holds no speech is marked, so it is not sent. Undefined
+ * when the window is too short to share that overlap and still be split. */
 function pieces(w: TranscribeWindow, regions: readonly TimeRange[]) {
-  const length = w.endMs - w.startMs;
-  const maxWindowMs = Math.ceil(sentMs(w) / 2) + WINDOW_OVERLAP_MS;
+  const from = w.skip ? w.skip.endMs : w.startMs;
+  const length = w.endMs - from;
+  const maxWindowMs = Math.ceil(length / 2) + WINDOW_OVERLAP_MS;
   if (WINDOW_OVERLAP_MS * 2 >= maxWindowMs) return undefined;
   const planned = planWindows(
     length,
     regions
-      .filter((r) => r.endMs > w.startMs && r.startMs < w.endMs)
+      .filter((r) => r.endMs > from && r.startMs < w.endMs)
       .map((r) => ({
-        startMs: Math.max(0, r.startMs - w.startMs),
-        endMs: Math.min(length, r.endMs - w.startMs),
+        startMs: Math.max(0, r.startMs - from),
+        endMs: Math.min(length, r.endMs - from),
       })),
     { maxWindowMs },
-  ).map((p) => ({
-    ...p,
-    startMs: p.startMs + w.startMs,
-    endMs: p.endMs + w.startMs,
-    ownedStartMs: p.ownedStartMs + w.startMs,
-    ownedEndMs: p.ownedEndMs + w.startMs,
-    ...(p.skip
-      ? {
-          skip: {
-            startMs: p.skip.startMs + w.startMs,
-            endMs: p.skip.endMs + w.startMs,
-          },
-        }
-      : {}),
-  }));
-  return planned.length >= 2 ? planned : undefined;
+  );
+  if (planned.length < 2) return undefined;
+  const within = (t: number) =>
+    Math.min(Math.max(t + from, w.ownedStartMs), w.ownedEndMs);
+  return planned.map((p, k): TranscribeWindow => {
+    const ownedStartMs = k === 0 ? w.ownedStartMs : within(p.ownedStartMs);
+    const ownedEndMs =
+      k === planned.length - 1 ? w.ownedEndMs : within(p.ownedEndMs);
+    const skip =
+      k === 0 && w.skip
+        ? { startMs: w.skip.startMs, endMs: p.startMs + from }
+        : p.skip && {
+            startMs: p.skip.startMs + from,
+            endMs: p.skip.endMs + from,
+          };
+    return {
+      startMs: k === 0 && w.skip ? w.startMs : p.startMs + from,
+      endMs: p.endMs + from,
+      ownedStartMs,
+      ownedEndMs,
+      hasSpeech:
+        ownedEndMs > ownedStartMs &&
+        overlapsSpeech(
+          { startMs: ownedStartMs, endMs: ownedEndMs },
+          regions,
+          0,
+        ),
+      ...(skip ? { skip } : {}),
+    };
+  });
 }
 
 export async function transcribeRecording(

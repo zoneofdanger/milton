@@ -21,7 +21,7 @@ final class UploadTests: TempDirTestCase {
         let manager = makeManager(j, backend)
         // About 9.3 MB of incompressible audio (two 8 MiB chunks) in the app's 30 s segments,
         // the last one open when the Mac sleeps.
-        let s = try RecordingSession(journal: j, captureMode: .micOnly)
+        let s = try RecordingSession(journal: j, captureMode: .micOnly, accountKey: "key:a")
         var i: Int64 = 0
         while i < 290 * 16_000 {
             try s.append(track: "mic", samples: TestSignal.block(track: "mic", from: i, count: 16_000))
@@ -49,7 +49,7 @@ final class UploadTests: TempDirTestCase {
         center.post(name: NSWorkspace.didWakeNotification, object: nil)
         XCTAssertTrue(box.woke)
         _ = try CrashRecovery.recoverAll(j)
-        let outcome = await manager.process(s.id)
+        let outcome = await manager.process(s.id, accountKey: "key:a")
         XCTAssertEqual(outcome, .finalizedAndDeleted(status: "transcribing"))
         withExtendedLifetime(controller) {}
 
@@ -71,7 +71,7 @@ final class UploadTests: TempDirTestCase {
         let backend = FakeVoiceBackend()
         let s = try makeSealedRecording(j, seconds: 2, mode: .dualTrack)
         try s.addAnchor(track: "mic", sampleIndex: 0, hostTime: HostClock.now)
-        _ = await makeManager(j, backend).process(s.id)
+        _ = await makeManager(j, backend).process(s.id, accountKey: "key:a")
         let body = try XCTUnwrap(backend.created.first)
         XCTAssertEqual(Set(body.keys), ["recording_id", "capture_mode", "recorded_at", "tracks"],
                        "nil optionals are left out, and clock anchors stay on this Mac")
@@ -93,7 +93,7 @@ final class UploadTests: TempDirTestCase {
         let backend = FakeVoiceBackend()
         backend.finalizeMode = mode
         let s = try makeSealedRecording(j, seconds: 2)
-        let outcome = await makeManager(j, backend).process(s.id)
+        let outcome = await makeManager(j, backend).process(s.id, accountKey: "key:a")
         XCTAssertEqual(outcome, .preserved(expect), file: file, line: line)
         XCTAssertEqual(try j.localAudioFiles(s.id).count, 2, "segment and FLAC kept", file: file, line: line)
         XCTAssertEqual(try j.recording(s.id)?.state, state, file: file, line: line)
@@ -129,7 +129,7 @@ final class UploadTests: TempDirTestCase {
         backend.finalizeMode = .status("quota_paused")
         let manager = makeManager(j, backend)
         let s = try makeSealedRecording(j, seconds: 2)
-        let o1 = await manager.process(s.id)
+        let o1 = await manager.process(s.id, accountKey: "key:a")
         XCTAssertEqual(o1, .preserved("quota_paused"))
         XCTAssertEqual(try j.recording(s.id)?.state, .quotaPaused)
         XCTAssertEqual(try j.localAudioFiles(s.id).count, 2)
@@ -156,7 +156,7 @@ final class UploadTests: TempDirTestCase {
         backend.finalizeMode = .status("failed")
         let manager = makeManager(j, backend)
         let s = try makeSealedRecording(j, seconds: 1)
-        let held = await manager.process(s.id)
+        let held = await manager.process(s.id, accountKey: "key:a")
         XCTAssertEqual(held, .preserved("failed"))
         XCTAssertEqual(try j.recording(s.id)?.state, .needsAttention)
         backend.retryAnswer = (200, ["status": "transcribing"])
@@ -169,7 +169,7 @@ final class UploadTests: TempDirTestCase {
 
         let gone = try makeSealedRecording(j, seconds: 1)
         backend.finalizeMode = .status("failed")
-        _ = await manager.process(gone.id)
+        _ = await manager.process(gone.id, accountKey: "key:a")
         backend.retryAnswer = (409, ["error": "audio_gone", "message": "Gone."])
         let o = await manager.retry(gone.id, accountKey: "key:a")
         XCTAssertEqual(o, .preserved("audio_gone"))
@@ -188,7 +188,7 @@ final class UploadTests: TempDirTestCase {
         let backend = FakeVoiceBackend()
         backend.finalizeAnswersFor = "00000000-0000-4000-8000-000000000000"
         let s = try makeSealedRecording(j, seconds: 1)
-        let outcome = await makeManager(j, backend).process(s.id)
+        let outcome = await makeManager(j, backend).process(s.id, accountKey: "key:a")
         XCTAssertEqual(outcome, .preserved("finalize answered for another recording"))
         XCTAssertEqual(try j.localAudioFiles(s.id).count, 2)
         XCTAssertEqual(try j.recording(s.id)?.state, .needsAttention)
@@ -202,7 +202,7 @@ final class UploadTests: TempDirTestCase {
         let backend = FakeVoiceBackend()
         backend.uploadURLPrefix = "https://storage.evil.test/upload/storage/v1/b/x/o?uploadType=resumable"
         let s = try makeSealedRecording(j, seconds: 1)
-        let outcome = await makeManager(j, backend).process(s.id)
+        let outcome = await makeManager(j, backend).process(s.id, accountKey: "key:a")
         guard case .preserved(let why) = outcome else { return XCTFail("\(outcome)") }
         XCTAssertTrue(why.contains("not Cloud Storage"), why)
         XCTAssertEqual(backend.chunkPuts + backend.statusProbes, 0, "no audio left the Mac")
@@ -210,7 +210,7 @@ final class UploadTests: TempDirTestCase {
         try j.resumeFromAttention(s.id)
         try j.run("UPDATE uploads SET upload_url='https://storage.googleapis.com.evil.test/upload/storage/v1/b/x', confirmed_offset=1, state='in_progress' WHERE recording_id=?", [.text(s.id)])
         try j.setState(s.id, .uploading, from: [.encoded])
-        _ = await makeManager(j, backend).process(s.id)
+        _ = await makeManager(j, backend).process(s.id, accountKey: "key:a")
         XCTAssertEqual(backend.chunkPuts + backend.statusProbes, 0)
         XCTAssertTrue(VoiceEndpoints.isAllowedUploadURL(URL(string: FakeVoiceBackend.storagePrefix)!))
         XCTAssertFalse(VoiceEndpoints.isAllowedUploadURL(URL(string: "http://127.0.0.1:9000/upload")!))
@@ -240,7 +240,7 @@ final class UploadTests: TempDirTestCase {
         backend.chunkStatuses = [499]
         let manager = makeManager(j, backend)
         let s = try makeSealedRecording(j, seconds: 1)
-        let outcome = await manager.process(s.id)
+        let outcome = await manager.process(s.id, accountKey: "key:a")
         XCTAssertEqual(outcome, .finalizedAndDeleted(status: "transcribing"))
         XCTAssertEqual(backend.created.count, 2, "registered again under a new id")
         XCTAssertNotEqual(try j.recording(s.id)?.serverID, s.id)
@@ -248,7 +248,7 @@ final class UploadTests: TempDirTestCase {
         let stalled = FakeVoiceBackend()
         stalled.stallChunks = true
         let s2 = try makeSealedRecording(j, seconds: 1)
-        let o2 = await makeManager(j, stalled).process(s2.id)
+        let o2 = await makeManager(j, stalled).process(s2.id, accountKey: "key:a")
         XCTAssertEqual(o2, .preserved("http: upload made no progress"))
         XCTAssertEqual(stalled.chunkPuts, 4, "three stalled answers allowed, then it stops")
         XCTAssertEqual(try j.localAudioFiles(s2.id).count, 2)
@@ -298,7 +298,7 @@ final class UploadTests: TempDirTestCase {
         let s = try makeSealedRecording(j, seconds: 2)
         try Packager.encode(j, s.id)
         try j.run("UPDATE uploads SET crc32c='AAAAAA==' WHERE recording_id=?", [.text(s.id)])
-        let outcome = await makeManager(j, backend).process(s.id)
+        let outcome = await makeManager(j, backend).process(s.id, accountKey: "key:a")
         XCTAssertEqual(outcome, .preserved("http: chunk PUT 400"))
         XCTAssertTrue(backend.log.contains("PUT final -> 400 crc32c mismatch"))
         XCTAssertEqual(try j.localAudioFiles(s.id).count, 2)
@@ -315,7 +315,7 @@ final class UploadTests: TempDirTestCase {
         let flac = try XCTUnwrap(j.uploads(s.id).first?.flacPath)
         let fh = try FileHandle(forWritingTo: URL(fileURLWithPath: flac))
         try fh.seekToEnd(); try fh.write(contentsOf: Data([1])); try fh.close()
-        let outcome = await makeManager(j, backend).process(s.id)
+        let outcome = await makeManager(j, backend).process(s.id, accountKey: "key:a")
         XCTAssertEqual(outcome, .finalizedAndDeleted(status: "transcribing"))
         let object = try XCTUnwrap(backend.objects.values.first)
         XCTAssertEqual(CRC32C.base64(CRC32C.checksum(object)), encoded[0].crc32c, "the re-encoded FLAC, not the changed one")
@@ -325,7 +325,7 @@ final class UploadTests: TempDirTestCase {
         try Packager.encode(j, s2.id)
         try Data("changed".utf8).write(to: URL(fileURLWithPath: try XCTUnwrap(j.uploads(s2.id).first?.flacPath)))
         try Data("changed".utf8).write(to: URL(fileURLWithPath: try XCTUnwrap(j.segments(s2.id).first?.path)))
-        let o2 = await makeManager(j, backend).process(s2.id)
+        let o2 = await makeManager(j, backend).process(s2.id, accountKey: "key:a")
         XCTAssertEqual(o2, .preserved("verification: local FLAC changed since encode"))
         XCTAssertEqual(try j.recording(s2.id)?.state, .needsAttention)
     }
@@ -336,12 +336,12 @@ final class UploadTests: TempDirTestCase {
         backend.finalizeMode = .error(404, "not_found", [:])
         let manager = makeManager(j, backend)
         let s = try makeSealedRecording(j, seconds: 2)
-        _ = await manager.process(s.id)
+        _ = await manager.process(s.id, accountKey: "key:a")
         let rec = try XCTUnwrap(j.recording(s.id))
         XCTAssertNotEqual(rec.serverID, s.id, "a new recording id for the server")
         XCTAssertEqual(try j.localAudioFiles(s.id).count, 2)
         backend.finalizeMode = .status("transcribing")
-        let o4 = await manager.process(s.id)
+        let o4 = await manager.process(s.id, accountKey: "key:a")
         XCTAssertEqual(o4, .finalizedAndDeleted(status: "transcribing"))
         XCTAssertEqual(backend.created.last?["recording_id"] as? String, try j.recording(s.id)?.serverID)
     }
@@ -354,7 +354,7 @@ final class UploadTests: TempDirTestCase {
         backend.finalizeMode = .status("quota_paused")
         let manager = makeManager(j, backend)
         let s = try makeSealedRecording(j, seconds: 1)
-        _ = await manager.process(s.id)
+        _ = await manager.process(s.id, accountKey: "key:a")
         XCTAssertEqual(try j.recording(s.id)?.finalizeAttempted, true)
         backend.finalizeMode = .error(404, "not_found", [:])
         let o = await manager.retry(s.id, accountKey: "key:a")
@@ -380,7 +380,7 @@ final class UploadTests: TempDirTestCase {
             backend.whileChunkPutInFlight = nil
             _ = try? j.discard(s1.id, reason: "discarded")
         }
-        let o1 = await manager.process(s1.id)
+        let o1 = await manager.process(s1.id, accountKey: "key:a")
         XCTAssertEqual(o1, .preserved("changed meanwhile"))
         XCTAssertEqual(try j.recording(s1.id)?.state, .discarded)
         XCTAssertEqual(try j.uploads(s1.id).map(\.state), ["deleted"])
@@ -394,7 +394,7 @@ final class UploadTests: TempDirTestCase {
             // Cut short when the Discard reaches the uploader and cancels this drive.
             try? await Task.sleep(nanoseconds: 2_000_000_000)
         }
-        let o2 = await manager.process(s2.id)
+        let o2 = await manager.process(s2.id, accountKey: "key:a")
         XCTAssertEqual(o2, .preserved("cancelled"))
         let discarded = try await XCTUnwrap(pending.discard).value
         XCTAssertTrue(discarded)
@@ -449,7 +449,7 @@ final class UploadTests: TempDirTestCase {
         let manager = UploadManager(journal: j, api: api, storage: spy, pause: { _ in })
         let s = try makeSealedRecording(j, seconds: 1, accountKey: accountA)
 
-        let outcome = await manager.process(s.id, expectedAccountKey: accountA)
+        let outcome = await manager.process(s.id, accountKey: accountA)
         XCTAssertEqual(outcome, .preserved("account changed"))
         XCTAssertFalse(spy.authHeaders.contains("Bearer \(keyB)"), "zero API calls may use account B's token")
         XCTAssertEqual(backend.created.count, 1, "must not re-create under account B")
@@ -498,7 +498,7 @@ final class UploadTests: TempDirTestCase {
         try Packager.encode(j, s.id)
         try j.setState(s.id, .uploaded, from: [.encoded])
 
-        let outcome = await manager.process(s.id, expectedAccountKey: accountA)
+        let outcome = await manager.process(s.id, accountKey: accountA)
         XCTAssertEqual(outcome, .preserved("account changed"))
         XCTAssertEqual(backend.requestCount, 0, "no finalize call sent under account B")
         let rec = try XCTUnwrap(j.recording(s.id))
@@ -520,7 +520,7 @@ final class UploadTests: TempDirTestCase {
                                api: VoiceAPIClient(baseURL: URL(string: "https://voice.meetmilton.com")!, transport: b1, auth: StaticAuth()),
                                storage: b1, pause: { _ in }, now: { t0 })
         let s1 = try makeSealedRecording(j1, seconds: 1)
-        let o1 = await m1.process(s1.id, expectedAccountKey: "key:a")
+        let o1 = await m1.process(s1.id, accountKey: "key:a")
         XCTAssertEqual(o1, .preserved("reupload"))
         let r1 = try XCTUnwrap(j1.recording(s1.id))
         XCTAssertGreaterThanOrEqual(r1.attempts, 1)
@@ -536,7 +536,7 @@ final class UploadTests: TempDirTestCase {
                                api: VoiceAPIClient(baseURL: URL(string: "https://voice.meetmilton.com")!, transport: b2, auth: StaticAuth()),
                                storage: b2, pause: { _ in }, now: { t0 })
         let s2 = try makeSealedRecording(j2, seconds: 1)
-        let o2 = await m2.process(s2.id, expectedAccountKey: "key:a")
+        let o2 = await m2.process(s2.id, accountKey: "key:a")
         XCTAssertEqual(o2, .preserved("reupload"))
         let r2 = try XCTUnwrap(j2.recording(s2.id))
         XCTAssertGreaterThanOrEqual(r2.attempts, 1)
@@ -550,7 +550,7 @@ final class UploadTests: TempDirTestCase {
                                api: VoiceAPIClient(baseURL: URL(string: "https://voice.meetmilton.com")!, transport: b3, auth: StaticAuth()),
                                storage: b3, pause: { _ in }, now: { t0 })
         let s3 = try makeSealedRecording(j3, seconds: 1)
-        let o3 = await m3.process(s3.id, expectedAccountKey: "key:a")
+        let o3 = await m3.process(s3.id, accountKey: "key:a")
         XCTAssertEqual(o3, .preserved("reupload"))
         let r3 = try XCTUnwrap(j3.recording(s3.id))
         XCTAssertGreaterThanOrEqual(r3.attempts, 1)
@@ -564,7 +564,7 @@ final class UploadTests: TempDirTestCase {
                                api: VoiceAPIClient(baseURL: URL(string: "https://voice.meetmilton.com")!, transport: b4, auth: StaticAuth()),
                                storage: b4, pause: { _ in }, now: { t0 })
         let s4 = try makeSealedRecording(j4, seconds: 1)
-        let o4 = await m4.process(s4.id, expectedAccountKey: "key:a")
+        let o4 = await m4.process(s4.id, accountKey: "key:a")
         XCTAssertEqual(o4, .preserved("upload_incomplete"))
         let r4 = try XCTUnwrap(j4.recording(s4.id))
         XCTAssertGreaterThanOrEqual(r4.attempts, 1)

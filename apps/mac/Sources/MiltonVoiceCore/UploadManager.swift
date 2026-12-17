@@ -73,7 +73,7 @@ public actor UploadManager {
         let pending = try journal.recordings(in: RecordingState.pendingUpload, accountKey: accountKey, dueBy: now())
         for r in pending {
             guard await api.isActiveAccount(accountKey) else { break }
-            out[r.id] = await process(r.id, expectedAccountKey: accountKey)
+            out[r.id] = await process(r.id, expectedAccountKey: accountKey, ask: .upload)
         }
         return out
     }
@@ -98,7 +98,7 @@ public actor UploadManager {
             default: try journal.clearBackoff(id)
             }
         } catch { return .preserved(Self.describe(error)) }
-        return await process(id, expectedAccountKey: accountKey)
+        return await process(id, expectedAccountKey: accountKey, ask: .upload)
     }
 
     /// The person's Discard, or Delete everywhere: an upload of the recording in flight is
@@ -136,12 +136,14 @@ public actor UploadManager {
 
     /// Drives one recording as far as it can go now, pinned to its owning account throughout
     /// so an account switch mid-upload never sends one person's audio to another's account.
-    /// One drive per recording runs at a time.
-    public func process(_ id: String, expectedAccountKey: String? = nil) async -> Outcome {
+    /// One drive per recording runs at a time. `accountKey`: the account it uploads to, as
+    /// the upload pass and Retry pass it; a recording of another account, or made while
+    /// signed out, is left as it is.
+    public func process(_ id: String, accountKey expectedAccountKey: String) async -> Outcome {
         await process(id, expectedAccountKey: expectedAccountKey, ask: .upload)
     }
 
-    private func process(_ id: String, expectedAccountKey: String?, ask: Ask) async -> Outcome {
+    private func process(_ id: String, expectedAccountKey: String, ask: Ask) async -> Outcome {
         guard running[id] == nil else { return .preserved("already uploading") }
         let task = Task { await self.drive(id, expectedAccountKey: expectedAccountKey, ask: ask) }
         running[id] = task
@@ -150,7 +152,7 @@ public actor UploadManager {
         return outcome
     }
 
-    private func drive(_ id: String, expectedAccountKey: String?, ask: Ask) async -> Outcome {
+    private func drive(_ id: String, expectedAccountKey: String, ask: Ask) async -> Outcome {
         var ask = ask
         var reassigned = false
         var reencoded = false
@@ -158,12 +160,12 @@ public actor UploadManager {
             // Discard cancelled this drive: whatever it was doing, it stops here.
             if Task.isCancelled { return .preserved("cancelled") }
             guard let rec = try? journal.recording(id) else { return .preserved("unknown recording") }
-            let owner = expectedAccountKey ?? rec.accountKey
-            if let expectedAccountKey, let recOwner = rec.accountKey, recOwner != expectedAccountKey {
-                return .preserved("belongs to another account")
+            let owner = expectedAccountKey
+            guard rec.accountKey == owner else {
+                return .preserved(rec.accountKey == nil ? "recorded while signed out" : "belongs to another account")
             }
             do {
-                if let owner, !(await api.isActiveAccount(owner)) { throw VoiceError.accountChanged }
+                if !(await api.isActiveAccount(owner)) { throw VoiceError.accountChanged }
                 switch rec.state {
                 case .sealed:
                     try Packager.encode(journal, id)

@@ -100,7 +100,12 @@ signed for distribution yet; the voice API it calls has been live since 2026-12-
   it (`LocalStore.shownLibraryAccount`). Signed out, with the credential lost or refused, or
   signed in but not yet confirmed, no library is shown and an open recording closes; the
   recordings held on this Mac stay listed, as waiting for the Milton account they were
-  recorded under. Settings and quota likewise show only the confirmed account's.
+  recorded under. Settings and quota likewise show only the confirmed account's. When the
+  account changes, the previous account's recordings, recent list, held and waiting
+  lists, still-on-Milton entries and counts leave the screen at once, before the journal
+  is read again, so a read that fails never leaves them listed, and a read made for the
+  previous account that finishes after the switch is dropped. A journal that cannot be
+  read says so in the status line rather than "Opening…".
 - The library window lists every recording of the signed-in account, newest first, 200 at a
   time with Show more for older ones, read in order from an index on
   `library_items(account, deleted, recorded_at DESC, recording_id)`; search by title and

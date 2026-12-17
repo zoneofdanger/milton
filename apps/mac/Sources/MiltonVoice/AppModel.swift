@@ -87,7 +87,10 @@ final class AppModel {
     /// (`Snapshot.uploadStatus`: every recording not yet safely on Milton).
     var statusLine: String {
         if savingForQuit { return "Saving the recording…" }
-        guard let snapshot else { return unavailable == nil ? "Opening…" : "Recordings unavailable" }
+        guard let snapshot else {
+            if unavailable != nil { return "Recordings unavailable" }
+            return problems[.recordings] == nil ? "Opening…" : "The recordings on this Mac could not be read"
+        }
         if uploadPasses > 0, !snapshot.waiting.isEmpty { return "Uploading…" }
         if let uploadFailure { return "Not uploading: \(uploadFailure)" }
         return snapshot.uploadStatus(signedIn: signedIn != nil)
@@ -318,6 +321,9 @@ final class AppModel {
         do {
             let s = try await store.snapshot()
             guard asked > refreshShown else { return } // a newer snapshot is already shown
+            // Read for an account no longer the one signed in: never shown (the switch's own
+            // read follows).
+            guard s.accountKey == nil || s.accountKey == accountKey else { return }
             refreshShown = asked
             snapshot = s
             waiting = s.waiting
@@ -356,6 +362,16 @@ final class AppModel {
         if signedIn != nil { problems[.signIn] = nil } // why the last sign-in ended
         if state.accountKey != accountKey {
             accountKey = state.accountKey
+            // The previous account's recordings leave the screen now, whether or not the
+            // journal can be read below: a failed read never leaves them listed.
+            snapshot = nil
+            recent = []
+            attention = []
+            waiting = []
+            stillOnMilton = []
+            parkedTranscripts = 0
+            askToAddUnowned = false
+            libraryRevision &+= 1
             problems[.sync] = nil // the previous account's sync
             lastError = nil // its advice was about the previous account's recordings; each row keeps its own status
             // Another account's (or no account's) settings and quota are never shown.

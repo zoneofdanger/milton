@@ -35,8 +35,10 @@ signed for distribution yet; the voice API it calls has been live since 2026-12-
 ## The UI
 
 - A menu bar item (`LSUIElement`, no Dock icon) opens a dropdown: Start or Stop (Start
-  shows Starting… and takes no second click until capture runs or fails to start, and
-  crash recovery waits for it too; a failed start leaves no files), Dual track or Mic only, a permission banner with Open System Settings, upload status
+  shows Starting… and takes no second click until capture runs or fails to start; a start
+  runs crash recovery itself first, and the background passes skip it meanwhile; a failed
+  start discards its files, and any it cannot remove are listed as not yet deleted and
+  tried again), Dual track or Mic only, a permission banner with Open System Settings, upload status
   (Uploading… while a pass runs and something waits to upload; otherwise it counts every recording on this Mac not yet
   safely on Milton, due now or backing off after a failure: how many wait to upload, are
   held, were made while signed out or are another account's, and All recordings uploaded
@@ -543,11 +545,13 @@ Checked only by hand or not at all, because tests cannot reach the hardware or s
 - the app target itself has no tests: how the menu shows sign-in, held recordings and
   their messages, the Discard question's wording and Delete everywhere, the library
   detail reloading and closing as sync changes it, each action's result shown beside its
-  control (and the detail staying open when Delete fails), the problems listed and
+  control (and the detail staying open when Delete fails), a result listed with Dismiss
+  once its row or detail has gone (`AppModel.perform`), the still-on-Milton entries' Delete
+  on Milton again and Dismiss, the problems listed and
   cleared under the status, a recent recording opening in the library, and the message
   when the instance lock cannot be taken are checked only by building it; the app has not
   been launched in this work. The decisions behind them run in `MiltonVoiceCore` and are
   tested there (which library may be shown, the upload status counts, Delete
-  everywhere's outcome); the detail's reload and close, and the mapping of outcomes to
-  words, are not;
+  everywhere's outcome and the still-on-Milton entry it leaves); the detail's reload and
+  close, which control a result belongs to, and the mapping of outcomes to words, are not;
 - notarization, Developer ID signing and the app's look on screen.

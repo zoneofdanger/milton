@@ -556,11 +556,11 @@ spend without bound.
     operation starts no purge call that could end after its caller's deadline:
     `APP_ADVANCE_MS` into a person's request, `RUN_DEADLINE_MS` into a `milton-finish`
     run (under its `TASK_TIMEOUT_MS`), which starts no operation after `BUDGET_MS`
-    (room for one operation: Stripe's calls and two purge calls). A pre-erase that ran
-    out of its budget after deleting something (objects or rows) answers
+    (room for one operation: Stripe's calls and two purge calls). A call of either
+    phase that ran out of its budget after deleting something (objects or rows) answers
     `{"finished":false,"more":true}` (objects left, `{"remaining":n}`, is read the same
     way), and its caller calls again at once while its deadline leaves room for another
-    call, up to `PURGE_CALLS_PER_PHASE` calls in one advance, so a large account finishes
+    call, up to `PURGE_CALLS_PER_PHASE` calls a phase in one advance, so a large account finishes
     in one `milton-finish` run or a few rather than one slice per run. One that ran out
     having deleted nothing (a storage call that hung, a database too slow) answers
     `{"finished":false}` alone, as waiting for writes to settle does; that, or a 429,

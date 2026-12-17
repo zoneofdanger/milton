@@ -72,7 +72,22 @@ final class AppModel {
     /// The verified Milton account id recordings upload to; nil until `GET /v1/settings`
     /// has named it (`AccountVerification`). Set only from the auth store (`showAuthState`).
     private(set) var accountKey: String?
-    var statusLine = "Idle"
+    /// The menu's upload status: what is running, else what the last snapshot counted
+    /// (`Snapshot.uploadStatus`: every recording not yet safely on Milton).
+    var statusLine: String {
+        if savingForQuit { return "Saving the recording…" }
+        guard let snapshot else { return unavailable == nil ? "Opening…" : "Recordings unavailable" }
+        if uploadPasses > 0 { return "Uploading…" }
+        if let uploadFailure { return "Not uploading: \(uploadFailure)" }
+        return snapshot.uploadStatus(signedIn: signedIn != nil)
+    }
+    /// The last snapshot read (`refreshLocal`).
+    private var snapshot: LocalStore.Snapshot?
+    /// Upload passes running now.
+    private var uploadPasses = 0
+    /// Why the last upload pass could not even list what to upload.
+    private var uploadFailure: String?
+    private var savingForQuit = false
     var lastError: String?
     /// The five newest recordings for the menu; the library window pages through the journal.
     var recent: [RecoveryJournal.LibraryRow] = []
@@ -81,6 +96,11 @@ final class AppModel {
     /// This account's recordings held on this Mac for the person: paused, stopped, damaged
     /// or deleted on the server.
     var attention: [RecoveryJournal.Recording] = []
+    /// This account's recordings not yet on Milton that wait for no one: being saved, or
+    /// waiting to upload (due now or backing off). Listed in the library's "On this Mac".
+    var waiting: [RecoveryJournal.Recording] = []
+    /// Every recording on this Mac the library lists with its actions, but another account's.
+    var onThisMac: [RecoveryJournal.Recording] { cleanup + attention + waiting + unowned }
     /// Recordings that belong to another account: kept, never uploaded here.
     var otherAccount: [RecoveryJournal.Recording] = []
     /// Recordings the person discarded or deleted whose files could not all be removed yet:
@@ -191,6 +211,8 @@ final class AppModel {
             let s = try await store.snapshot()
             guard asked > refreshShown else { return } // a newer snapshot is already shown
             refreshShown = asked
+            snapshot = s
+            waiting = s.waiting
             recent = s.recent
             attention = s.attention
             otherAccount = s.otherAccount
@@ -333,7 +355,7 @@ final class AppModel {
         stop(reason: "quit") // a recording running now stops before anything is awaited
         await starting?.value // a start in flight starts nothing new once quitting
         stop(reason: "quit") // one whose devices were already starting when Quit came
-        if !ending.isEmpty { statusLine = "Saving the recording…" }
+        savingForQuit = !ending.isEmpty
         for t in Array(ending.values) { await t.value }
     }
 
@@ -438,23 +460,18 @@ final class AppModel {
         // The held credential (one Milton has not confirmed yet, offline at sign-in, or a
         // relaunch) is checked first; uploads go only to the account Milton confirmed.
         if !confirmed { await verifyAccount() }
-        guard signedIn != nil, let accountKey, let uploads else {
-            statusLine = signedIn == nil ? "Signed out: recordings wait on this Mac" : "Waiting for Milton to confirm the account"
-            return
-        }
-        statusLine = "Uploading…"
+        guard signedIn != nil, let accountKey, let uploads else { return }
+        uploadPasses += 1
         do {
-            let results = try await uploads.processPending(accountKey: accountKey)
-            await refreshAuthState()
-            await refreshLocal()
-            let kept = results.values.filter { if case .preserved = $0 { true } else { false } }.count
-            let held = attention.count + unowned.count
-            statusLine = kept > 0 ? "\(kept) waiting to upload"
-                : held > 0 ? "\(held) held on this Mac" : "Up to date"
+            try await uploads.processPending(accountKey: accountKey)
+            uploadFailure = nil
         } catch {
-            statusLine = "Not uploading"
+            uploadFailure = Self.describe(error)
             lastError = "Could not read which recordings to upload: \(Self.describe(error))"
         }
+        uploadPasses -= 1
+        await refreshAuthState()
+        await refreshLocal()
         await syncNow()
     }
 
@@ -577,7 +594,12 @@ final class AppModel {
             "Milton no longer has its audio; this Mac's copy can be uploaded again as a new recording"
         case .deletedOnServer: "Deleted on Milton; the audio is still on this Mac"
         case .discarding: "Could not be deleted from this Mac yet" + (r.lastError.map { ": \($0)" } ?? "")
-        default: "Waiting to upload" + (r.lastError.map { " (\($0))" } ?? "")
+        case .recording: "Being recorded, or still being saved on this Mac"
+        default: "Waiting to upload"
+            + (r.nextAttemptAt.flatMap { $0 > Date().timeIntervalSince1970 ? $0 : nil }.map {
+                ", next try at \(Date(timeIntervalSince1970: $0).formatted(date: .omitted, time: .shortened))"
+            } ?? "")
+            + (r.lastError.map { " (\($0))" } ?? "")
         }
     }
 
@@ -585,6 +607,7 @@ final class AppModel {
         switch r.state {
         case .damaged: "Upload anyway"
         case .deletedOnServer: "Upload again"
+        case .sealed, .encoded, .uploading, .uploaded: "Upload now"
         default: "Retry"
         }
     }

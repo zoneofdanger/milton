@@ -618,9 +618,12 @@ public final class RecoveryJournal: @unchecked Sendable {
     /// forgotten. Then every local file is deleted, and only then is it `discarded`. A file
     /// that cannot be removed throws, with the reason kept on the recording. Returns false
     /// when there was nothing to discard (already finalized or discarded). `reason` nil
-    /// keeps the one recorded when it was first discarded.
+    /// keeps the one recorded when it was first discarded. A recording this process is still
+    /// writing or sealing is refused (`stillBeingSaved`): its files are never deleted under
+    /// its writer.
     @discardableResult
     public func discard(_ id: String, reason: String?) throws -> Bool {
+        try requireNoWriter(id)
         do { try setState(id, .discarding, from: Self.discardable, reason: reason) } catch VoiceError.stateChanged { return false }
         do { try deleteLocalAudio(id) } catch {
             try? setError(id, "\(error.localizedDescription)")

@@ -37,8 +37,11 @@ signed for distribution yet; the voice API it calls has been live since 2026-12-
 - A menu bar item (`LSUIElement`, no Dock icon) opens a dropdown: Start or Stop (Start
   shows Starting… and takes no second click until capture runs or fails to start, and
   crash recovery waits for it too; a failed start leaves no files), Dual track or Mic only, a permission banner with Open System Settings, upload status
-  (Up to date only when nothing waits: otherwise how many wait to upload or are held on
-  this Mac, or that the app is signed out or waiting for Milton to confirm the account),
+  (Uploading… while a pass runs; otherwise it counts every recording on this Mac not yet
+  safely on Milton, due now or backing off after a failure: how many wait to upload, are
+  held, were made while signed out or are another account's, and All recordings uploaded
+  only when none is left; signed out or waiting for Milton to confirm the account, it says
+  so with how many wait),
   quota, the recordings held on this Mac, five recent recordings, Open Library (⌘L),
   Open `~/Transcripts`, Settings (⌘,) and Quit. Stop takes effect in the menu at once;
   the recording is drained and sealed off the main thread, so a slow disk never freezes
@@ -52,6 +55,11 @@ signed for distribution yet; the voice API it calls has been live since 2026-12-
   disk's full fsync, short because a logout or shutdown waits on it. A seal still running
   then is let go, and crash recovery holds that recording at next launch ("Cut short").
   Quit and Start are disabled meanwhile. Starting the devices runs off the main thread too.
+- The library's On this Mac list shows each of those recordings: one waiting to upload says
+  when it next tries and why the last try failed, with Upload now (no wait), Reveal Audio
+  and Discard, including before Milton has registered it, when sync has no row for it
+  yet. One still being recorded or saved offers nothing to do but Reveal Audio, and no
+  Discard ever deletes the files of a recording this copy is still writing.
 - A recording held on this Mac (paused over quota, upload stopped, transcription failed on
   Milton, damaged, or deleted on Milton or its audio gone there) shows what it waits for and
   offers Retry (Upload anyway when damaged, Upload again when deleted on Milton or its

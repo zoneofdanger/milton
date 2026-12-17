@@ -69,6 +69,9 @@ public actor LocalStore {
         public var accountKey: String?
         /// The five newest recordings of that account's library; empty when there is none.
         public var recent: [RecoveryJournal.LibraryRow] = []
+        /// That account's recordings not yet safely on Milton and not held for the person:
+        /// being recorded or saved, or waiting to upload, whether due now or backing off.
+        public var waiting: [RecoveryJournal.Recording] = []
         /// That account's recordings held on this Mac for the person.
         public var attention: [RecoveryJournal.Recording] = []
         /// Recordings of any other account (every account's, while none is shown): kept, never
@@ -82,17 +85,35 @@ public actor LocalStore {
         public var askToAddUnowned = false
         /// Transcripts that failed for good in the active account and folder.
         public var parkedTranscripts = 0
+
+        /// What the menu's upload status says once no upload pass is running. It counts every
+        /// recording on this Mac that is not yet safely on Milton, due or not, so nothing
+        /// reads as uploaded that is not: "All recordings uploaded" only when none is left.
+        public func uploadStatus(signedIn: Bool) -> String {
+            let local = waiting.count + attention.count + unowned.count + otherAccount.count
+            let onMac = local == 0 ? "" : ": \(local) recording(s) wait on this Mac"
+            guard signedIn else { return "Signed out" + onMac }
+            guard accountKey != nil else { return "Waiting for Milton to confirm the account" + onMac }
+            var parts: [String] = []
+            if !waiting.isEmpty { parts.append("\(waiting.count) waiting to upload") }
+            if !attention.isEmpty { parts.append("\(attention.count) held on this Mac") }
+            if !unowned.isEmpty { parts.append("\(unowned.count) made while signed out") }
+            if !otherAccount.isEmpty { parts.append("\(otherAccount.count) from another account") }
+            return parts.isEmpty ? "All recordings uploaded" : parts.joined(separator: ", ")
+        }
     }
 
     public func snapshot() async throws -> Snapshot {
         let shown = try await shownAccount()
         var s = Snapshot(accountKey: shown)
         s.recent = shown == nil ? [] : try journal.library(limit: 5)
-        let needing = try journal.recordings(in: RecordingState.needingPerson)
-        let pending = try journal.recordings(in: RecordingState.pendingUpload)
-        s.unowned = (needing + pending).filter { $0.accountKey == nil }
-        s.attention = needing.filter { $0.accountKey != nil && $0.accountKey == shown }
-        s.otherAccount = (needing + pending).filter { $0.accountKey != nil && $0.accountKey != shown }
+        // Every recording whose audio is on this Mac and not yet accepted by Milton, or held.
+        let local = try journal.recordings(in: [.recording] + RecordingState.pendingUpload + RecordingState.needingPerson)
+        for r in local {
+            if r.accountKey == nil { s.unowned.append(r) } else if r.accountKey != shown { s.otherAccount.append(r) } else if RecordingState.needingPerson.contains(r.state) {
+                s.attention.append(r)
+            } else { s.waiting.append(r) }
+        }
         s.askToAddUnowned = try shown != nil && !s.unowned.isEmpty && journal.meta(AccountSession.unownedAskedKey) != shown
         s.cleanup = try journal.recordings(in: [.discarding])
         s.parkedTranscripts = try journal.parkedSyncItems(minAttempts: TranscriptSyncEngine.maxItemAttempts,

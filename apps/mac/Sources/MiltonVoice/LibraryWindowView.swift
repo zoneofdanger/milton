@@ -57,9 +57,9 @@ struct LibraryWindowView: View {
     var body: some View {
         NavigationSplitView {
             List(selection: $selection) {
-                if !model.cleanup.isEmpty || !model.attention.isEmpty || !model.unowned.isEmpty || !model.otherAccount.isEmpty {
+                if !model.onThisMac.isEmpty || !model.otherAccount.isEmpty {
                     Section("On this Mac") {
-                        ForEach(model.cleanup + model.attention + model.unowned, id: \.id) { HeldRecordingRow(model: model, recording: $0) }
+                        ForEach(model.onThisMac, id: \.id) { HeldRecordingRow(model: model, recording: $0) }
                         ForEach(model.otherAccount, id: \.id) { HeldRecordingRow(model: model, recording: $0, otherAccount: true) }
                     }
                 }

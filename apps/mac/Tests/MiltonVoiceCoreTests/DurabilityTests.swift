@@ -381,6 +381,31 @@ final class LocalStoreTests: TempDirTestCase {
         XCTAssertEqual(LocalStore.shownLibraryAccount(confirmed: accountA, active: "another"), nil, "nor before the journal switched")
     }
 
+    /// Every recording not yet safely on Milton counts in the upload status and is listed,
+    /// whether its upload is due now or backing off after a failure, and before the server
+    /// has registered it (so no library row exists for it yet). "All recordings uploaded"
+    /// only once none is left.
+    func testEveryRecordingNotYetOnMiltonCountsAndIsListed() async throws {
+        let j = try RecoveryJournal(directory: tmp)
+        let (store, auth) = try await Self.store(j, account: accountA)
+        let due = try makeSealedRecording(j, seconds: 1, accountKey: accountA)
+        let backingOff = try makeSealedRecording(j, seconds: 1, accountKey: accountA)
+        try j.backOff(backingOff.id, error: "network -1009")
+        let paused = try makeSealedRecording(j, seconds: 1, accountKey: accountA)
+        try j.setState(paused.id, .quotaPaused, from: [.sealed])
+        var s = try await store.snapshot()
+        XCTAssertEqual(Set(s.waiting.map(\.id)), [due.id, backingOff.id], "backing off still waits")
+        XCTAssertEqual(s.attention.map(\.id), [paused.id])
+        XCTAssertEqual(s.uploadStatus(signedIn: true), "2 waiting to upload, 1 held on this Mac")
+        for r in [due, backingOff, paused] { try j.discard(r.id, reason: "discarded") }
+        s = try await store.snapshot()
+        XCTAssertEqual(s.uploadStatus(signedIn: true), "All recordings uploaded")
+        _ = try makeSealedRecording(j, seconds: 1, accountKey: accountA)
+        try await auth.signOut()
+        s = try await store.snapshot()
+        XCTAssertEqual(s.uploadStatus(signedIn: false), "Signed out: 1 recording(s) wait on this Mac")
+    }
+
     /// While a journal write holds the journal (as one stalled in its full-sync commit does),
     /// the app's read waits on the store's queue and the main actor stays free; the read
     /// finishes once the write does. Made the old way, straight from the main actor

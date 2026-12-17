@@ -47,7 +47,9 @@ struct HeldRecordingRow: View {
                 : unowned ? "Recorded while signed out: add it to your account to upload it." : AppModel.status(recording))
                 .font(.caption).foregroundStyle(otherAccount || unowned ? Theme.muted : Theme.stampRed).lineLimit(3)
             HStack(spacing: 10) {
-                if unowned {
+                if recording.state == .recording {
+                    // Being recorded or saved: nothing to do until its writer is done.
+                } else if unowned {
                     Button("Add to this account") { model.answerUnowned(add: true, only: recording.id) }
                         .disabled(model.accountKey == nil)
                 } else if !otherAccount {
@@ -55,7 +57,9 @@ struct HeldRecordingRow: View {
                 }
                 Button("Reveal Audio") { model.revealAudio(recording.id) }
                 Spacer()
-                Button("Discard…", role: .destructive) { confirmDiscard = true }
+                if recording.state != .recording {
+                    Button("Discard…", role: .destructive) { confirmDiscard = true }
+                }
             }
             .font(.caption.weight(.semibold))
             .controlSize(.small)

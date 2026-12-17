@@ -35,6 +35,7 @@ import {
   clearRecordingStorage,
   DELETE_CONCURRENCY,
   recordingPrefixes,
+  stoppedByBudget,
   sttRawPrefix,
   type GcsClient,
 } from "./gcs";
@@ -245,17 +246,6 @@ export const stageOverdueLine = (stage: "transcribe" | "summarize") =>
     message: "voice_stage_overdue",
     stage,
   });
-
-/** Whether `error` is a call stopped because its budget ran out, rather
- * than a fault: a timed-out or aborted call once the budget is `spent`.
- * With budget left the same errors are faults: a metadata token's own 5 s
- * timeout (google.ts), for one. */
-const stoppedByBudget = (error: unknown, spent: boolean) =>
-  spent &&
-  typeof error === "object" &&
-  error !== null &&
-  "name" in error &&
-  (error.name === "TimeoutError" || error.name === "AbortError");
 
 /** The line printed for a stage task whose body does not parse: a broken
  * task shape (an enqueue and the worker disagreeing), which would otherwise

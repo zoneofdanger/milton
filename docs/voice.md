@@ -214,7 +214,8 @@ and reason, `too_long`) and keeps the upload.
 /v1/recordings/{id}`** tombstone the recording: its words, speakers, summaries and
 chunks go at once and unused reserved seconds go back. Its storage is cleared at once
 and confirmed later by the reaper. A Cloud Storage failure, or a clear (or finalize's
-delete of its staged copies) still running at `CLEANUP_TIMEOUT_MS` (5 s), still answers 200.
+delete of its staged copies) still running at `CLEANUP_TIMEOUT_MS` (5 s), still answers
+200; only the failure logs.
 
 **`GET /v1/sync?after_seq=&limit=`** (`limit` 1 to 50, default 20; a page at most
 8 MiB) answers changes in `sync_seq` order: each recording as it is, with its Markdown

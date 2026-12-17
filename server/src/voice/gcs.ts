@@ -449,6 +449,17 @@ export function cloudStorage(options: {
   return client;
 }
 
+/** Whether `error` is a call stopped because its budget ran out, rather
+ * than a fault: a timed-out or aborted call once the budget is `spent`.
+ * With budget left the same errors are faults: a metadata token's own 5 s
+ * timeout (google.ts), for one. */
+export const stoppedByBudget = (error: unknown, spent: boolean) =>
+  spent &&
+  typeof error === "object" &&
+  error !== null &&
+  "name" in error &&
+  (error.name === "TimeoutError" || error.name === "AbortError");
+
 /** Clears one removed recording's storage: ends every upload session it
  * tracked, then deletes every object under its prefixes. True only when a
  * full listing then finds none; any failed call throws, so the caller keeps

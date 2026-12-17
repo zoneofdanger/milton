@@ -2422,9 +2422,9 @@ test("storage that never answers after a commit holds no answer past the clean-u
         )
       )[0]!.cleared,
     ).toBeNull();
-    expect(
-      errors.mock.calls.map((c) => JSON.parse(String(c[0])).where),
-    ).toEqual(["voice_clear_storage"]);
+    // Stopped by its deadline by design (the reaper finishes it): no
+    // ERROR line.
+    expect(errors).not.toHaveBeenCalled();
   } finally {
     f.gcs.faults.stall = false;
     errors.mockRestore();

@@ -320,9 +320,12 @@ public actor LocalStore {
     ///
     /// `shownAs`: the server id the person chose it under (the library's detail of a recording
     /// this Mac holds). If the recording has another id by the time it is deleted, the one
-    /// chosen is deleted on Milton too, so neither copy stays there; it is done only when both are.
+    /// chosen is deleted on Milton too, so neither copy stays there; it is done only when both
+    /// are. Both are noted, in the one transaction that reads the recording's id now, before
+    /// either is deleted, and each entry is cleared only by its own confirmation: a crash
+    /// between the two deletions leaves the other listed as still on Milton.
     public func deleteEverywhere(localID: String, account: String, shownAs chosen: String? = nil) async -> DeleteOutcome {
-        let outcome = await deleteHeld(localID, account: account, expecting: nil)
+        let outcome = await deleteHeld(localID, account: account, expecting: nil, alsoNoting: chosen)
             ?? .notDeleted("it changed meanwhile") // only with an `expecting` id
         guard let chosen else { return outcome }
         // Skipped only when the recording provably still has the id chosen: one that cannot be
@@ -343,8 +346,10 @@ public actor LocalStore {
 
     /// Delete everywhere on the held recording `localID`. `expecting`: the server id the
     /// person chose, if they chose one; nil is returned, with nothing done, when the
-    /// recording no longer has it.
-    private func deleteHeld(_ localID: String, account: String, expecting: String?) async -> DeleteOutcome? {
+    /// recording no longer has it. `alsoNoting`: another server id the deletion covers (the
+    /// one the person chose it under), noted with this one's entry, before anything is
+    /// deleted, when the recording no longer has it; the caller deletes it.
+    private func deleteHeld(_ localID: String, account: String, expecting: String?, alsoNoting other: String? = nil) async -> DeleteOutcome? {
         guard deletingHeld.insert(localID).inserted else { return .notDeleted("its deletion is already under way") }
         defer { deletingHeld.remove(localID) }
         guard await auth.verifiedAccountID() == account else { return .notDeleted(Self.accountChangedReason) }
@@ -355,6 +360,12 @@ public actor LocalStore {
                 if let expecting, rec.serverID != expecting { throw GivenAnotherID() }
                 guard rec.accountKey == account else { throw OtherAccount() }
                 try Self.note(Self.heldEntry(rec, account: account, journal), journal)
+                if let other, other != rec.serverID {
+                    let known = (try? journal.libraryRow(other, account: account)) ?? nil
+                    try Self.note(StillOnMilton(serverID: other, account: account, title: known?.title ?? rec.title,
+                                                recordedAt: known?.recordedAt ?? rec.recordedAt, reason: Self.deletionUnconfirmed,
+                                                triedAt: Date().timeIntervalSince1970), journal)
+                }
             }
         } catch is GivenAnotherID {
             return nil

@@ -425,7 +425,10 @@ signed for distribution yet; the voice API it calls has been live since 2026-12-
   discards this Mac's copy and sends the DELETE for that id
   (`LocalStore.deleteEverywhere(localID:account:shownAs:)`). Delete in the library's detail
   goes this way when this Mac holds the recording shown, and if the recording has another
-  id by then, the id shown is deleted on Milton too, done only when both are; otherwise, as Delete on Milton again
+  id by then, the id shown is deleted on Milton too, done only when both are: both
+  deletions are noted in that same transaction, before either is sent, and each note is
+  cleared only by its own confirmation, so a crash between them leaves the other listed;
+  otherwise, as Delete on Milton again
   does, it deletes the server id chosen, and a local recording that had that id is deleted
   with it only if it still has it once its upload has stopped. A sync tombstone, opening an
   upload's sessions and marking finalize asked each act only while the recording still has

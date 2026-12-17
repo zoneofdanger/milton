@@ -554,6 +554,34 @@ final class LocalStoreTests: TempDirTestCase {
         XCTAssertEqual(listed, [], "Milton confirmed it")
     }
 
+    /// Delete in a detail shown under an id the recording no longer has deletes both ids on
+    /// Milton, and both are noted before either is deleted: an app that ends while the first
+    /// DELETE is in flight lists both as not confirmed at the next launch, never only one.
+    /// Each entry goes only with its own confirmation.
+    func testDeleteEverywhereUnderAnOldIdNotesBothIdsBeforeEither() async throws {
+        let j = try RecoveryJournal(directory: tmp)
+        let held = try makeSealedRecording(j, seconds: 1, accountKey: accountA)
+        let shown = try XCTUnwrap(j.recording(held.id)).serverID // the detail as drawn
+        let now = try j.reassignForReupload(held.id, expecting: shown, reason: .staleUpload)
+        actor Seen { var listed: [[String]] = []; func add(_ l: [String]) { listed.append(l) } }
+        let seen = Seen(), dir = tmp!, a = accountA
+        let api = OnRequest { request in
+            // The app ends here, before Milton answers this DELETE: what does the next launch show?
+            let (relaunched, _) = try await LocalStoreTests.store(try RecoveryJournal(directory: dir), account: a)
+            await seen.add(try await relaunched.snapshot().stillOnMilton.map(\.serverID).sorted())
+            guard request.url?.lastPathComponent == now else { throw URLError(.networkConnectionLost) }
+            return (json(["recording_id": now, "deleted": true]), http(request.url, 200))
+        }
+        let (store, _) = try await Self.store(j, account: accountA, api: api)
+        let outcome = await store.deleteEverywhere(localID: held.id, account: accountA, shownAs: shown)
+        let listed = await seen.listed
+        XCTAssertEqual(listed.first, [now, shown].sorted(), "both noted before the first DELETE went out")
+        XCTAssertEqual(listed.last, [shown], "the first went with its own confirmation")
+        XCTAssertEqual(outcome, .notDeleted(URLError(.networkConnectionLost).localizedDescription, localRemoved: true))
+        let after = try await store.snapshot().stillOnMilton.map(\.serverID)
+        XCTAssertEqual(after, [shown], "the one Milton has not deleted stays listed")
+    }
+
     /// Delete everywhere is made for the account the person acted as. When another account
     /// signs in while it waits (here: for the upload in flight to stop before the local copy
     /// is discarded), no DELETE goes out under the new account, whose 404 would read as

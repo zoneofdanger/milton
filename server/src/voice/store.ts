@@ -849,7 +849,7 @@ export function voiceStore(db: StoreDatabase, userId: string) {
       status: RecordingStatus;
       stage_version: number;
       queued: boolean;
-      stage?: "transcribe" | "summarize";
+      stage?: "transcribe";
     }> {
       return db.transaction(async (tx) => {
         const { account, testAccount } = await lockVoiceAccount(tx, userId);

@@ -542,12 +542,14 @@ spend without bound.
     to what is left of the budget, and none starts once it is spent, so a transaction's
     statements together never outrun it (`transaction_timeout` would end the
     connection, not the statement); one that runs out answers `{"finished":false}`, keeping what it
-    did, and is retried. Running out means the budget is spent between steps, a storage
-    call ended by the budget or its own deadline (`TimeoutError` or `AbortError`), or a
-    statement the database cancelled (SQLSTATE 57014, which the store marks:
-    `statementCancelled`); each prints one WARNING line, `voice_purge_out_of_time` with
-    the phase only, never the account or operation. Any other error answers 5xx even
-    with the budget nearly spent, so a refusal or an outage is never read as time. A
+    did, and is retried. Running out means the budget is spent, and the call stopped by
+    it: between steps, a storage call (`TimeoutError` or `AbortError`), or a statement
+    the database cancelled (SQLSTATE 57014, which the store marks: `statementCancelled`);
+    each prints one WARNING line, `voice_purge_out_of_time` with the phase only, never
+    the account or operation. Any other error answers 5xx even with the budget nearly
+    spent, and so does a timeout or cancel with budget left (a metadata token's own 5 s,
+    a statement cancelled for another reason), so a fault is never read as time. The
+    orphan sweep reads its own budget the same way. A
     cancelled statement also prints the store's `unexpected_error` line with code
     57014, as any database error does. The app waits at most `PURGE_TIMEOUT_MS` for an answer, so a
     person's request (milton-app's request timeout) holds both calls, and advancing an

@@ -3,7 +3,7 @@
 // Storage, Cloud Tasks and the models are stand-ins
 // (voice-fixtures.ts); fictional people and words only.
 import { sql } from "drizzle-orm";
-import { expect, spyOn, test } from "bun:test";
+import { expect, setSystemTime, spyOn, test } from "bun:test";
 import {
   connectionKeysForAccount,
   lookupIdentityAccount,
@@ -20,6 +20,7 @@ import {
   ORPHAN_DELETE_CAP,
   ORPHAN_MAX_PAGES,
   POST_ERASE_SWEEPS,
+  PURGE_BUDGET_MS,
   PURGE_ROW_BATCH,
   STAGE_TIMEOUT_MS,
   stageFailedLine,
@@ -1047,31 +1048,58 @@ test("pre-erase stops publishing, ends uploads and empties storage; post-erase c
     expect(await purge("post-erase")).toEqual({ remaining: 0 });
     f.gcs.limits.deletePrefix = Number.POSITIVE_INFINITY;
     // A call that runs out of time is not finished, with one WARNING line
-    // naming only the phase: a storage call stopped by its deadline, or a
-    // statement the database cancelled at what was left of the budget.
-    // Anything else fails, whatever time is left.
+    // naming only the phase: a storage call, or a statement the database
+    // cancelled, once the budget is spent. The same with budget left (a
+    // token's own timeout, a statement cancelled for another reason), or any
+    // other error, is a fault.
     const printed = spyOn(console, "log").mockImplementation(() => {});
     const logged = spyOn(console, "error").mockImplementation(() => {});
     const slow = spyOn(f.gcs.client, "deletePrefix");
     const cancelled = spyOn(f.local.db, "transaction");
+    const timeout = () => new DOMException("slow", "TimeoutError");
+    const cancel = () =>
+      Object.assign(new Error("canceling statement due to statement timeout"), {
+        code: "57014",
+      });
+    /** The clock moved past the call's budget, as the call runs. */
+    const spent = () => setSystemTime(new Date(Date.now() + PURGE_BUDGET_MS));
+    const status = async () =>
+      (
+        await f.worker(
+          new Request("http://worker.example/internal/voice/purge-user", {
+            method: "POST",
+            headers: { Authorization: `Bearer ${PURGE_SECRET}` },
+            body: JSON.stringify({
+              operation_id: operationId,
+              user_id: userId,
+              phase: "post-erase",
+            }),
+          }),
+        )
+      ).status;
     try {
-      slow.mockRejectedValueOnce(new DOMException("slow", "TimeoutError"));
+      slow.mockRejectedValueOnce(timeout());
+      expect(await status()).toBeGreaterThanOrEqual(500);
+      cancelled.mockRejectedValueOnce(cancel());
+      expect(await status()).toBeGreaterThanOrEqual(500);
+      slow.mockImplementationOnce(async () => {
+        spent();
+        throw timeout();
+      });
       expect(await purge("post-erase")).toEqual({
         finished: false,
         more: true,
       });
-      cancelled.mockRejectedValueOnce(
-        Object.assign(
-          new Error("canceling statement due to statement timeout"),
-          {
-            code: "57014",
-          },
-        ),
-      );
+      setSystemTime();
+      cancelled.mockImplementationOnce(async () => {
+        spent();
+        throw cancel();
+      });
       expect(await purge("post-erase")).toEqual({
         finished: false,
         more: true,
       });
+      setSystemTime();
       const lines = printed.mock.calls
         .map(([line]) => String(line))
         .filter((line) => line.includes("voice_purge"));
@@ -1083,19 +1111,9 @@ test("pre-erase stops publishing, ends uploads and empties storage; post-erase c
         }),
       );
       slow.mockRejectedValueOnce(new GoogleError("storage_error", 403));
-      const refused = await f.worker(
-        new Request("http://worker.example/internal/voice/purge-user", {
-          method: "POST",
-          headers: { Authorization: `Bearer ${PURGE_SECRET}` },
-          body: JSON.stringify({
-            operation_id: operationId,
-            user_id: userId,
-            phase: "post-erase",
-          }),
-        }),
-      );
-      expect(refused.status).toBeGreaterThanOrEqual(500);
+      expect(await status()).toBeGreaterThanOrEqual(500);
     } finally {
+      setSystemTime();
       cancelled.mockRestore();
       slow.mockRestore();
       logged.mockRestore();

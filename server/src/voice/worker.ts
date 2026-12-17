@@ -261,9 +261,8 @@ export const stageOverdueLine = (stage: "transcribe" | "summarize") =>
     stage,
   });
 
-/** The line printed when a purge call ends on its time (PURGE_BUDGET_MS, a
- * storage call's own deadline or a statement cut off at the budget's end)
- * and answers not finished. A WARNING, so repeated cut-offs (a bucket or
+/** The line printed when a purge call ends on its time (PURGE_BUDGET_MS
+ * spent, a call or statement stopped by it) and answers not finished. A WARNING, so repeated cut-offs (a bucket or
  * database too slow for the budget) show in the log without paging; the
  * phase only, never the account or operation. */
 export const purgeOutOfTimeLine = (phase: "pre-erase" | "post-erase") =>
@@ -273,14 +272,20 @@ export const purgeOutOfTimeLine = (phase: "pre-erase" | "post-erase") =>
     phase,
   });
 
-/** Whether `error` means a call ran out of time rather than failed: an
- * aborted or timed-out fetch, or a statement the database cancelled. */
-const outOfTime = (error: unknown) =>
-  statementCancelled(error) ||
-  (typeof error === "object" &&
+/** Whether `error` is a call stopped because its budget ran out, rather
+ * than a fault: a timed-out or aborted call (a fetch, or a statement not
+ * started past its deadline: store.ts, bounded) once the budget is `spent`
+ * and, where `statements` were bounded by that budget, a statement the
+ * database cancelled once it is spent. With budget left the same errors are
+ * faults: a metadata token's own 5 s timeout (google.ts), a statement
+ * cancelled for another reason. */
+const stoppedByBudget = (error: unknown, spent: boolean, statements: boolean) =>
+  spent &&
+  ((typeof error === "object" &&
     error !== null &&
     "name" in error &&
-    (error.name === "TimeoutError" || error.name === "AbortError"));
+    (error.name === "TimeoutError" || error.name === "AbortError")) ||
+    (statements && statementCancelled(error)));
 
 /** The line printed for a stage task whose body does not parse: a broken
  * task shape (an enqueue and the worker disagreeing), which would otherwise
@@ -657,12 +662,13 @@ export function createVoiceWorker(
       }
       return reply({ remaining });
     } catch (error) {
-      // Out of time: a storage call stopped by the budget or its own
-      // deadline, or a statement cut off at what was left of the budget
-      // (store.ts, bounded). Not finished, and the caller calls
-      // again. Anything else is a fault, whatever time is left: a refusal or
-      // an outage that ends a call near its budget is still a 5xx.
-      if (!outOfTime(error)) throw error;
+      // Out of time: the budget spent, and the call stopped by it (a storage
+      // call, or a statement cut off at what was left: store.ts, bounded).
+      // Not finished, and the caller calls again. Anything else is a fault:
+      // a refusal or an outage near the budget's end, or a timeout or cancel
+      // with budget left, is still a 5xx.
+      if (!stoppedByBudget(error, budget.aborted || left() <= 0, true))
+        throw error;
       return outOfBudget();
     }
   }
@@ -785,11 +791,10 @@ export function createVoiceWorker(
     const cutoff = started - ORPHAN_GRACE_MS;
     const budget = AbortSignal.timeout(ORPHAN_BUDGET_MS);
     const inBudget = () => Date.now() - started < ORPHAN_BUDGET_MS;
-    /** The budget running out is the pass ending, not a failure. */
+    /** The budget running out is the pass ending, not a failure. Its
+     * statements are bounded by the login, not this budget. */
     const outOfTime = (error: unknown) =>
-      budget.aborted &&
-      error instanceof Error &&
-      (error.name === "TimeoutError" || error.name === "AbortError");
+      stoppedByBudget(error, budget.aborted || !inBudget(), false);
     let deleted = 0;
     // The last object name examined: the listing resumes at it (startOffset
     // includes it, so it is skipped), or at the top when null.

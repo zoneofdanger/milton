@@ -28,7 +28,9 @@ public final class CAFSegmentWriter {
 
     public init(url: URL) throws {
         self.url = url
-        fd = open(url.path, O_CREAT | O_TRUNC | O_WRONLY | O_CLOEXEC, 0o600)
+        // A new file only: a segment's path is never in use, and a writer never truncates a
+        // file that may hold audio.
+        fd = open(url.path, O_CREAT | O_EXCL | O_WRONLY | O_CLOEXEC, 0o600)
         guard fd >= 0 else { throw VoiceError.io("open \(url.lastPathComponent): \(String(cString: strerror(errno)))") }
         try writeAll(Data(Self.header(dataChunkSize: -1)))
     }

@@ -561,7 +561,8 @@ spend without bound.
     a statement cancelled for another reason), so a fault is never read as time. The
     orphan sweep reads its own budget the same way. A statement cancelled at the
     budget it was bounded by prints no store `unexpected_error` line (the store is told
-    its deadline: `withStatementDeadline`), so a purge out of time opens no release
+    its deadline for the whole transaction, each `set_config`, the reset and a ROLLBACK
+    included: `withStatementDeadline`), so a purge out of time opens no release
     gate; one cancelled with budget left prints it, code 57014, as any database error
     does. The app waits at most `PURGE_TIMEOUT_MS` for an answer, so a
     person's request (milton-app's request timeout) holds both calls, and advancing an

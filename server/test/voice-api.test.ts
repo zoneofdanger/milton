@@ -1121,14 +1121,15 @@ test("pre-erase stops publishing, ends uploads and empties storage; post-erase c
     const spent = () => setSystemTime(new Date(Date.now() + PURGE_BUDGET_MS));
     const transaction = f.local.db.transaction;
     /** The database cancels the call's first statement (after its timeout
-     * is set), once the budget is spent or with budget left. */
-    const cancelStatement = (spend: boolean) =>
+     * is set), or with `at` 0 the set_config that sets it, once the budget is
+     * spent or with budget left. */
+    const cancelStatement = (spend: boolean, at = 1) =>
       cancelled.mockImplementationOnce(((work: (tx: StoreSession) => unknown) =>
         transaction.call(f.local.db, (tx) => {
           let n = 0;
           return work({
             query: async (statement) => {
-              if (n++ === 0) return tx.query(statement);
+              if (n++ < at) return tx.query(statement);
               if (spend) spent();
               throw cancel();
             },
@@ -1174,6 +1175,11 @@ test("pre-erase stops publishing, ends uploads and empties storage; post-erase c
       expect(await purge("post-erase")).toEqual({ finished: false });
       setSystemTime();
       expect(cancelLines()).toBe(1);
+      // The same for the set_config before a statement.
+      cancelStatement(true, 0);
+      expect(await purge("post-erase")).toEqual({ finished: false });
+      setSystemTime();
+      expect(cancelLines()).toBe(1);
       // Out of time after deleting something: another call would go on.
       f.gcs.put(`audio/${userId}/${late}/part-again.flac`, mic);
       slow.mockImplementationOnce(async (_prefix, options) => {
@@ -1191,7 +1197,7 @@ test("pre-erase stops publishing, ends uploads and empties storage; post-erase c
         .map(([line]) => String(line))
         .filter((line) => line.includes("voice_purge"));
       expect(lines.map((line) => JSON.parse(line))).toEqual(
-        Array(3).fill({
+        Array(4).fill({
           severity: "WARNING",
           message: "voice_purge_out_of_time",
           phase: "post-erase",

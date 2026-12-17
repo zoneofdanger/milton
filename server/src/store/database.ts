@@ -289,9 +289,10 @@ export function databaseFailure(error: unknown): StoreError {
   return failure;
 }
 
-/** The deadline (epoch ms) of the statement `run` issues, for a caller that
- * sets that statement's timeout to the time left before it (voice/store.ts,
- * bounded, the purge's only): a cancel at or past it is not logged as
+/** The deadline (epoch ms) of every statement `run` issues, for a caller
+ * that sets each statement's timeout to the time left before it
+ * (voice/store.ts, bounded, the purge's only, around its whole transaction,
+ * ROLLBACK included): a cancel at or past it is not logged as
  * unexpected by databaseFailure, as the caller answers it (worker.ts,
  * voice_purge_out_of_time). Every other statement's cancel still is. */
 const statementDeadline = new AsyncLocalStorage<number>();

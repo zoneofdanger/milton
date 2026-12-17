@@ -252,7 +252,8 @@ All under `server/scripts/`.
   queue's dispatch cap and retries, the `milton-voice-reap` job, whose target and
   audience may be any URL the worker's `run.googleapis.com/urls` annotation lists and
   which must send a non-empty `X-Voice-Worker-Secret` header (name in any case; only
-  its presence is read), the bucket's lifecycle rules, which may condition only on age
+  its presence is read), `milton-finish`'s task timeout and retries and its trigger's
+  schedule, time zone and state, the bucket's lifecycle rules, which may condition only on age
   and prefix, soft delete retention, object versioning (off: a deleted object would
   stay as a noncurrent version), public access prevention and uniform access, and the
   bucket's IAM policy (`gcloud storage buckets get-iam-policy`): every grant, of any

@@ -330,7 +330,8 @@ Live since 2026-12-16 ([voice](../voice.md); what serves now is in
 - **The settings the worker relies on** (each service's instances, timeout,
   concurrency, ingress and invokers; the queue's dispatch cap, retries and state; the
   reap job's schedule, deadline, retries, state, method, target, OIDC audience and that
-  it sends the worker secret header; the bucket's lifecycle rules, soft delete,
+  it sends the worker secret header; `milton-finish`'s task timeout and retries and its
+  trigger's schedule, time zone and state; the bucket's lifecycle rules, soft delete,
   versioning, public access prevention, uniform access and every grant of a role that
   reads or writes its objects, Gemini's with its condition)
   are recorded in `server/deploy/voice-runtime.json`, which a

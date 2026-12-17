@@ -209,6 +209,36 @@ const live = (): Described => ({
       },
     },
   },
+  // As `gcloud run jobs describe` and `gcloud scheduler jobs describe`
+  // answer once the release has raised the task timeout.
+  finishJob: {
+    apiVersion: "run.googleapis.com/v1",
+    kind: "Job",
+    metadata: { name: settings.finishJob.name },
+    spec: {
+      template: {
+        spec: {
+          parallelism: 1,
+          taskCount: 1,
+          template: {
+            spec: {
+              maxRetries: 0,
+              timeoutSeconds: "600",
+              serviceAccountName:
+                "milton-admit@fictional.iam.gserviceaccount.com",
+            },
+          },
+        },
+      },
+    },
+  },
+  finishTrigger: {
+    name: `projects/${settings.project}/locations/${settings.region}/jobs/${settings.finishJob.name}`,
+    schedule: "5,20,35,50 * * * *",
+    timeZone: "Etc/UTC",
+    attemptDeadline: "30s",
+    state: "ENABLED",
+  },
   bucket: {
     name: settings.bucket.name,
     soft_delete_policy: {
@@ -298,6 +328,12 @@ test("the drift check names each setting production does not hold, and never a v
   (changed.scheduler as any).state = "PAUSED";
   (changed.scheduler as any).httpTarget.oidcToken.audience =
     "https://milton-voice-fictional.a.run.app";
+  // The release step that raises milton-finish's timeout missed, a retry
+  // left on, and its trigger paused.
+  const task = (changed.finishJob as any).spec.template.spec.template.spec;
+  task.timeoutSeconds = "300";
+  task.maxRetries = 3;
+  (changed.finishTrigger as any).state = "PAUSED";
   (changed.bucket as any).lifecycle_config.rule[0].condition.matchesPrefix = [
     "staging/",
   ];
@@ -316,6 +352,9 @@ test("the drift check names each setting production does not hold, and never a v
     'scheduler milton-voice-reap: schedule is "*/30 * * * *", the file says "*/5 * * * *"',
     'scheduler milton-voice-reap: state is "PAUSED", the file says "ENABLED"',
     "scheduler milton-voice-reap: OIDC audience is not milton-voice-worker's URL",
+    "job milton-finish: taskTimeoutSeconds is 300, the file says 600",
+    "job milton-finish: maxRetries is 3, the file says 0",
+    'scheduler milton-finish: triggerState is "PAUSED", the file says "ENABLED"',
     'bucket milton-voice-app: lifecycle is ["Delete staging/ after 1 days"], the file says ["Delete staging/ after 1 days","Delete stt-raw/ after 1 days"]',
   ]);
   // A job aimed at another host, or no audience (the target URI is used).

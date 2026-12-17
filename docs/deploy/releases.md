@@ -128,32 +128,96 @@ a server release that changes voice code moves the worker, then the API, to the 
 image with their own secret mounts, and app, admission and `milton-finish` keep their
 purge settings on every release ([serving](serving.md#the-floor)).
 
-**Milton Voice's own sign-in.** The voice API takes only a Milton Voice token, for its
-own resource, which auth issues only to an app on the person's computer
-([voice](../voice.md#the-voice-api), [accounts](../accounts.md#the-auth-service)). The
-release that made it so has no schema change and goes in this order:
+### The voice hardening release (`0020`)
 
-1. **The server image**: `milton-voice` (worker unchanged in behavior, moved with it as
-   above), then the app, whose Connected AIs names Milton Voice. This closes the hole: no
-   AI's token or connection key reaches the voice API from then on. Until steps 2 and 3
-   nothing can sign in to it, because the old Mac build asks for MCP's resource, now
-   refused with 401; that build was never released, so no person loses anything. Check
-   `milton-voice`'s `VOICE_ORIGIN` is `https://voice.meetmilton.com`, the audience auth
-   issues; its `MCP_RESOURCE` is no longer read.
-2. **The auth image** (service and both jobs, [below](#auth-image-the-service-and-both-jobs)):
-   adds the voice resource, its loopback-only rule and its consent screen. Additive for
-   AIs: discovery still lists the same six scopes, and MCP grants are unchanged.
-3. **The Mac app build** that asks for the voice resource, checked by signing in as the
-   fictional `voice-test@milton-test.invalid` and syncing one synthetic recording
-   ([verify](#verify)).
+One release brings Milton Voice's own sign-in (the voice API takes only a Milton Voice
+token, for its own resource, which auth issues only to an app on the person's computer:
+[voice](../voice.md#the-voice-api), [accounts](../accounts.md#the-auth-service)) and the
+voice retries, retention and deletion changes with their schema (Drizzle `0020`, owner
+file `020`, native `013`). It replaces the serving voice revisions
+`milton-voice-alerts-e7f5db8` and `milton-voice-worker-alerts-e7f5db8`. Each step with
+Peter's go, in this order:
 
-Rolling the server back reopens the hole (the old image accepts MCP tokens and keys
-again) and refuses voice tokens, whose audience it does not know, so the Mac app signs
-out. Rolling auth back after Mac sign-ins leaves their voice tokens to expire within the
-hour and their refreshes refused, so the Mac app signs out; the voice resource row it
-seeded stays and is harmless. AI clients registered while the new auth served hold
-`milton:voice` in their stored scope, so under the old auth an authorize of theirs that
-names no scope may be refused (not observed).
+1. **Record and stage.** Record revisions, digests and secret versions
+   ([before a release](#before-a-release)); build and push the server and auth images,
+   no traffic moved. Run `bun server/scripts/voice-runtime.ts` and settle every line it
+   prints against `server/deploy/voice-runtime.json` (the queue `RUNNING`, the reap job
+   `ENABLED` and aimed at the worker, the bucket's one-day rules for `staging/` and
+   `stt-raw/`); a line it cannot settle stops the release.
+2. **Snapshot**, then check `btree_gin` is available, as
+   [migrations](migrations.md#the-voice-release) gives: one row, or stop.
+3. **Drizzle `0020_voice_retries`** as `neondb_owner`: additive (and it replaces
+   `voice_chunks`' search index, which no code names), so traffic stays open. Code
+   before this release never reads the new columns; it does not move them either
+   (see rollback below).
+4. **Owner file `020-voice-retries-roles.sql`** as `neondb_owner`: the voice login's
+   grants on the new columns and `voice_reaper`, and it takes back the login's
+   `connection_keys` grants.
+5. **The native auth migrator**, applying `013-voice-drop-key-status` (the voice login
+   loses `connection_key_status`). From step 4 until step 8 the serving voice API
+   answers a connection key with 503 instead of a refusal (not observed); no released
+   client sends one, and an MCP token still works there until step 8.
+6. **The role audit**, `MILTON_SERVICE=voice` ([migrations](migrations.md#the-runners)):
+   `ok`, or stop. It now requires 020's grants and refuses a voice login that can read
+   `connection_keys` or execute `connection_key_status`. App and MCP grants are
+   unchanged.
+7. **The worker** (`milton-voice-worker`, its own secret mounts), tagged with
+   `--no-traffic`, checked, then traffic moved. Note the UTC time: the release gate
+   counts from it. Watch one reap pass answer 200 in its request log (every 5 minutes).
+8. **The voice API** (`milton-voice`), the same way. This closes the hole: no AI's
+   token or connection key reaches the voice API from then on (`/v1/sync` answers 401
+   to both). Check its `VOICE_ORIGIN` is `https://voice.meetmilton.com`, the audience
+   auth issues; its `MCP_RESOURCE` is no longer read. Until step 11 nothing can sign in
+   to it, as the only Mac build asking for MCP's resource was never released.
+9. **Admission, app and MCP**, then **`milton-e2e-daily` and `milton-finish`**, on the
+   same image, as [the server image](#server-image-app-mcp-admission-and-the-jobs)
+   steps 2 to 5 give. The app's Connected AIs names Milton Voice; the app, admission
+   and the finish job bound each purge call by the run's deadline. MCP's tool list and
+   arguments are unchanged (only `search_transcripts`' wording), so the
+   [tools-change order](#when-mcps-tools-change) is not needed.
+10. **The auth image** (service and both jobs,
+    [below](#auth-image-the-service-and-both-jobs)): the voice resource, its
+    loopback-only rule and its consent screen. Additive for AIs: discovery still lists
+    the same six scopes, and MCP grants are unchanged.
+11. **The alerts**: `bun server/scripts/monitoring.ts`, then `--apply`
+    ([alerts](alerts.md)): the waiting and overdue metrics and the worker policy's
+    conditions. Then `bun server/scripts/voice-runtime.ts` again: a deploy's flags can
+    change the settings it checks.
+12. **The Gemini IAM condition** ([below](#narrowing-what-gemini-can-read)), if not
+    already applied.
+13. **Checks**: [verify](#verify), including the voice checks; the Mac app build that
+    asks for the voice resource, signing in as the fictional
+    `voice-test@milton-test.invalid` and syncing one synthetic recording (a paid
+    transcription: Peter's go); then the release gate from step 7's time.
+14. **Later, a separate release**: the voice-drops pull request (Drizzle `0021`), which
+    drops what this release stopped using. Its `code-stopped-by` line moves the floor
+    to this release, so it waits until this release has served without a rollback.
+
+**What a rollback of each does.** No schema step is rolled back; the snapshot is for a
+restore only, which loses every write since ([migrations](migrations.md#database-recovery)).
+
+- **Worker** to `milton-voice-worker-alerts-e7f5db8`: it runs on the new schema. It
+  never moves `status_changed_at`, so a recording whose status it changes keeps its
+  earlier clock, and after a roll forward its failed-audio (7-day) or paused (60-day)
+  rule can delete that audio sooner than it would have. Audio the new worker claimed
+  but had not finished deleting stays in the bucket until the new worker returns (the
+  old orphan sweep leaves live recordings alone). Its purge has no settle wait, so a
+  write in flight at a deletion can land after the purge, as before this release. It
+  prints neither WARNING line, so the waiting and overdue conditions cannot fire.
+- **Voice API** to `milton-voice-alerts-e7f5db8`: the hole reopens for AI tokens (the old
+  image accepts MCP's tokens); connection keys answer 503, as from step 5; Milton Voice
+  tokens are refused (an audience it does not know), so the Mac app signs out.
+- **App, admission and `milton-finish`**: the old purge client waits up to 120 seconds
+  and treats the new worker's 503 `purge_unfinished` as unavailable, so a deletion
+  retries until it finishes, as before; Connected AIs no longer names Milton Voice.
+- **MCP**: search reads every matching passage again, as before this release.
+- **Auth**, service and both jobs together: Mac voice tokens expire within the hour and
+  their refreshes are refused, so the Mac app signs out; the voice resource row it
+  seeded stays and is harmless. AI clients registered while the new auth served hold
+  `milton:voice` in their stored scope, so under the old auth an authorize of theirs
+  that names no scope may be refused (not observed).
+- **Alerts** stay applied; **the IAM condition** is undone by adding the unconditional
+  binding back.
 
 ### Narrowing what Gemini can read
 

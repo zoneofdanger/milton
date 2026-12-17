@@ -15,8 +15,6 @@ import {
 import { DISPATCH_DEADLINE } from "../src/voice/tasks";
 import {
   ORPHAN_BUDGET_MS,
-  ORPHAN_MAX_PAGES,
-  ORPHAN_PAGE_SIZE,
   REAP_ITEMS_BUDGET_MS,
   STAGE_TAIL_MS,
   STAGE_TIMEOUT_MS,
@@ -68,10 +66,6 @@ test("the committed voice settings hold every relation the code relies on", () =
       VOICE_STATEMENT_TIMEOUT_MS,
   ).toBeLessThan(deadline * 1000);
   expect(deadline).toBeLessThanOrEqual(worker.timeoutSeconds);
-  // ORPHAN_PAGE_SIZE's comment: the orphan sweep walks 2.88 million objects a day.
-  expect(ORPHAN_MAX_PAGES * ORPHAN_PAGE_SIZE * (86_400 / period)).toBe(
-    2_880_000,
-  );
   expect(settings.scheduler.uri).toBe("/internal/voice/reap");
   expect(settings.scheduler.target).toBe("milton-voice-worker");
   // Kept windows and staged uploads go after a day; finalized audio has no

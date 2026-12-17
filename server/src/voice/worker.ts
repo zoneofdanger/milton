@@ -150,9 +150,11 @@ export const PURGE_ROW_BATCH = 50;
 export const REAP_BATCH = 50;
 /** Objects one list page checks (1,000, the most Cloud Storage returns),
  * pages walked, orphans deleted and time spent in one reap pass. Each pass
- * resumes where the last stopped (voice_reaper), so 10 pages of 1,000 a
- * pass, every 5 minutes, walk 2.88 million objects a day: the whole bucket
- * within a day up to that size, at most 10 queries a pass. 200 deletes
+ * resumes where the last stopped (voice_reaper), so a day's walk is
+ * ORPHAN_MAX_PAGES pages of ORPHAN_PAGE_SIZE for each pass in a day (one
+ * each period of the reap job's schedule, server/deploy/voice-runtime.json),
+ * and a bucket up to that size is walked whole within a day, at most
+ * ORPHAN_MAX_PAGES queries a pass. 200 deletes
  * bounds what one pass could remove if it judged live objects orphans,
  * while DELETE_CONCURRENCY at a time clears them in seconds. 60 s of the
  * reap job's 300 s Scheduler deadline, as the last of its steps, bounds

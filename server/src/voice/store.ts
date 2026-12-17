@@ -1125,28 +1125,33 @@ export function voiceStore(db: StoreDatabase, userId: string) {
       };
     },
 
+    /** The account's settings and quota, read in one snapshot as a sync page
+     * is: an account erased between the two reads is refused, not answered
+     * with the allowance of an account that has no billing row. */
     async settings(): Promise<Settings> {
-      const row = (
-        await db.query<{
-          test: boolean;
-          default_audio_retention: AudioRetention | null;
-          mcp_transcripts_enabled: boolean | null;
-          voice_test_enabled: boolean | null;
-        }>(sql`SELECT u.test_account AS test,a.default_audio_retention,a.mcp_transcripts_enabled,a.voice_test_enabled
+      return readSnapshot(db, async (tx) => {
+        const row = (
+          await tx.query<{
+            test: boolean;
+            default_audio_retention: AudioRetention | null;
+            mcp_transcripts_enabled: boolean | null;
+            voice_test_enabled: boolean | null;
+          }>(sql`SELECT u.test_account AS test,a.default_audio_retention,a.mcp_transcripts_enabled,a.voice_test_enabled
           FROM users u LEFT JOIN voice_accounts a ON a.user_id=u.id
           WHERE u.id=${userId} AND ${OPEN}`)
-      )[0];
-      if (!row) throw accountUnavailable();
-      return {
-        default_audio_retention: row.default_audio_retention ?? "keep",
-        mcp_transcripts_enabled: row.mcp_transcripts_enabled ?? true,
-        quota: await readQuota(
-          db,
-          userId,
-          row.test,
-          row.voice_test_enabled ?? false,
-        ),
-      };
+        )[0];
+        if (!row) throw accountUnavailable();
+        return {
+          default_audio_retention: row.default_audio_retention ?? "keep",
+          mcp_transcripts_enabled: row.mcp_transcripts_enabled ?? true,
+          quota: await readQuota(
+            tx,
+            userId,
+            row.test,
+            row.voice_test_enabled ?? false,
+          ),
+        };
+      });
     },
 
     async updateSettings(change: {

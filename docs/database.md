@@ -120,8 +120,9 @@ UPDATE(last_used_at)` on `connection_keys`, which owner file `020` revokes; on t
   - `020-voice-retries-roles.sql` (as `neondb_owner`, after `0020` and after 018, and
     rerun whenever 018 is, which stops at `0021`; 020 itself stays rerunnable): grants
     only, adding to 018's voice grants `UPDATE` on the `0020` columns of
-    `voice_recordings` (a stage's retry schedule, `attempts` and `next_attempt_at`, and
-    the person's Retry and re-summarize counts) and on
+    `voice_recordings` (a stage's retry schedule, `attempts` and `next_attempt_at`, the
+    person's Retry and re-summarize counts, and `status_changed_at`), on
+    `voice_accounts.writes_settle_at` (the purge's settle time) and on
     `voice_usage_reservations.period_key`, which a person's Retry
     reserves against the period current then, and SELECT plus `UPDATE` of
     `orphan_cursor` and `updated_at` on the one-row `voice_reaper` (no INSERT or

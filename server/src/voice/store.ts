@@ -853,7 +853,6 @@ export function voiceStore(db: StoreDatabase, userId: string) {
       status: RecordingStatus;
       stage_version: number;
       queued: boolean;
-      stage?: "transcribe";
     }> {
       return db.transaction(async (tx) => {
         const { account, testAccount } = await lockVoiceAccount(tx, userId);
@@ -879,10 +878,7 @@ export function voiceStore(db: StoreDatabase, userId: string) {
           testAccount,
           account.voice_test_enabled,
         );
-        return {
-          ...(await admit(tx, row, row.audio_tracks, quota)),
-          stage: "transcribe" as const,
-        };
+        return admit(tx, row, row.audio_tracks, quota);
       });
     },
 

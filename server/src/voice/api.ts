@@ -522,8 +522,8 @@ export function createVoiceApi(config: VoiceApiConfig, deps: VoiceApiDeps) {
     route(async (c, access) => {
       const id = recordingId(c);
       const result = await storeFor(access).retry(id);
-      if (result.queued && result.stage)
-        await enqueue(access, result.stage, id, result.stage_version);
+      if (result.queued)
+        await enqueue(access, "transcribe", id, result.stage_version);
       return reply({ status: result.status });
     }),
   );

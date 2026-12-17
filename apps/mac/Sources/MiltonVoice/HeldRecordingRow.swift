@@ -158,12 +158,14 @@ struct StillOnMiltonRow: View {
             HStack(spacing: 10) {
                 Button("Delete on Milton again") {
                     let serverID = item.serverID, model = model, item = item
-                    model.perform(key, title: item.title ?? "Recording", stillShown: {
+                    model.perform(key, title: item.title ?? "Recording", account: item.account, stillShown: {
                         model.stillOnMilton.contains { $0.serverID == serverID }
                     }) { await model.deleteOnMiltonAgain(item) }
                 }
                 Spacer()
-                Button("Dismiss") { model.perform(key, title: item.title ?? "Recording") { await model.dismissStillOnMilton(item.serverID) } }
+                Button("Dismiss") {
+                    model.perform(key, title: item.title ?? "Recording", account: item.account) { await model.dismissStillOnMilton(item.serverID) }
+                }
             }
             .font(.caption.weight(.semibold))
             .controlSize(.small)

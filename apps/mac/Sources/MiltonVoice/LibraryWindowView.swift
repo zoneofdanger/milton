@@ -182,7 +182,7 @@ struct RecordingDetailView: View {
     private func run(_ key: String? = nil, then: (@MainActor (ActionResult) -> Void)? = nil,
                      _ action: @escaping @MainActor () async -> ActionResult) {
         let id = id, model = model
-        model.perform(key ?? self.key, title: detail?.title ?? "Untitled recording",
+        model.perform(key ?? self.key, title: detail?.title ?? "Untitled recording", account: model.accountKey,
                       // Its detail is the one on screen now: not merely still in the library.
                       stillShown: { model.displayedDetail == id }, then: then, action)
     }

@@ -172,12 +172,18 @@ final class AppModel {
     /// The controls with an action running: their buttons are off meanwhile.
     private(set) var busy: Set<String> = []
     /// What an action came to when the row or detail it was pressed in is no longer shown
-    /// once it finished: listed under On this Mac and in the menu until dismissed.
-    private(set) var outcomes: [Outcome] = []
+    /// once it finished: listed under On this Mac and in the menu until dismissed, but only
+    /// while the account it concerns is the one shown (`Outcome.account`), so one account's
+    /// recordings are never named under another's.
+    var outcomes: [Outcome] { allOutcomes.filter { $0.account == nil || $0.account == accountKey } }
+    private var allOutcomes: [Outcome] = []
     struct Outcome: Identifiable, Equatable {
         let id = UUID()
         var title: String
         var result: ActionResult
+        /// The account whose recording or transcript it names; nil when it names none of an
+        /// account's (a setting, the folder, a recording made while signed out).
+        var account: String?
     }
 
     /// Whether `key`, or any control under it (`key:…`), has an action running.
@@ -185,10 +191,11 @@ final class AppModel {
 
     /// Runs the person's action for the control `key`, one at a time per control. Its result
     /// goes to `notes[key]` while `stillShown` says the control is still on screen; a failure
-    /// whose control is not goes to `outcomes` (titled `title`) as well, so it is seen without
-    /// going back to it, while a success is only kept for the control (it does not nag).
+    /// whose control is not goes to `outcomes` (titled `title`, for `account`, the account
+    /// whose recording `title` names) as well, so it is seen without going back to it, while
+    /// a success is only kept for the control (it does not nag).
     /// `then` runs after, for the view that started it (it may be gone by then).
-    func perform(_ key: String, title: String, stillShown: @escaping @MainActor () async -> Bool = { true },
+    func perform(_ key: String, title: String, account: String? = nil, stillShown: @escaping @MainActor () async -> Bool = { true },
                  then: (@MainActor (ActionResult) -> Void)? = nil, _ action: @escaping @MainActor () async -> ActionResult) {
         guard !busy.contains(key) else { return }
         busy.insert(key)
@@ -197,7 +204,7 @@ final class AppModel {
             let result = await action()
             busy.remove(key)
             notes[key] = result
-            if result.failed, !(await stillShown()) { outcomes.append(Outcome(title: title, result: result)) }
+            if result.failed, !(await stillShown()) { allOutcomes.append(Outcome(title: title, result: result, account: account)) }
             then?(result)
         }
     }
@@ -212,7 +219,7 @@ final class AppModel {
     /// Runs an action pressed in a held recording's row; its result outlives the row.
     func perform(on r: RecoveryJournal.Recording, _ action: @escaping @MainActor () async -> ActionResult) {
         let id = r.id
-        perform(id, title: r.title ?? "Recording", stillShown: { [weak self] in
+        perform(id, title: r.title ?? "Recording", account: r.accountKey, stillShown: { [weak self] in
             guard let self else { return false }
             // Listed in the menu (where the outcomes are listed too), or in the library's On
             // this Mac while the window is open: rows waiting to upload are only there.
@@ -227,7 +234,7 @@ final class AppModel {
     /// Sets or clears a control's note directly (a result read when a view appears).
     func setNote(_ key: String, _ result: ActionResult?) { notes[key] = result }
 
-    func dismissOutcome(_ id: UUID) { outcomes.removeAll { $0.id == id } }
+    func dismissOutcome(_ id: UUID) { allOutcomes.removeAll { $0.id == id } }
     var transcriptsFolder: URL {
         didSet {
             UserDefaults.standard.set(transcriptsFolder.path, forKey: "transcriptsFolder")
@@ -768,7 +775,9 @@ final class AppModel {
         await refreshAuthState()
         let report = try? pass?.get()
         if !(background && (report?.touchedNothing ?? true)) { await refreshLocal() }
-        if let report { noteKeptEdits(report) }
+        // Where it kept the person's edits is listed for the account it synced, whichever is
+        // shown by now.
+        if let report { noteKeptEdits(report, account: account) }
         // A sync for an account no longer shown says nothing about the one shown now.
         guard accountKey == account else { return SyncRun(result: .failed("Not synced: \(LocalStore.accountChangedReason).")) }
         // Milton moved a recording on, which may change the quota shown: read it again (the
@@ -825,12 +834,12 @@ final class AppModel {
     /// Milton's update saved beside an edited file. Each is listed with its path, under On
     /// this Mac and in the menu, until the person dismisses it; one already listed is not
     /// listed twice.
-    private func noteKeptEdits(_ r: TranscriptSyncEngine.Report) {
+    private func noteKeptEdits(_ r: TranscriptSyncEngine.Report, account: String) {
         let found = r.displacedEdits.map { "You saved a transcript just as Milton updated it; your version is kept beside it as \($0)." }
             + r.keptLocalEdits.map(Self.keptAfterDeletion)
             + r.conflicts.map { "You had edited this transcript, so it is unchanged; Milton's update is saved beside it as \($0)." }
-        for message in found where !outcomes.contains(where: { $0.result.message == message }) {
-            outcomes.append(Outcome(title: "Transcript in your transcripts folder", result: .done(message)))
+        for message in found where !allOutcomes.contains(where: { $0.result.message == message }) {
+            allOutcomes.append(Outcome(title: "Transcript in your transcripts folder", result: .done(message), account: account))
         }
     }
 

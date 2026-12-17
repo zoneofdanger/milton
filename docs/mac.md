@@ -427,7 +427,8 @@ only in its own state.
   folder that cannot be looked at counts as holding audio): it uploads again under a new
   id if finalize was never asked, and is held `deleted_on_server` otherwise. Delete in the
   app discards local audio first, so it never re-uploads.
-- Where a sync kept the person's edits, the app lists each path until dismissed.
+- Where a sync kept the person's edits, the app lists each path until dismissed (see
+  [Menu bar and library](#menu-bar-and-library)).
 
 ## Menu bar and library
 
@@ -475,7 +476,8 @@ only in its own state.
   why not. A view's buttons are off while one of its actions runs,
   except Sign in with Milton, which starts over. Results live in the app
   model (`AppModel.perform`), since an action can remove its own row; a failure whose control is off screen is also listed atop On
-  this Mac and in the menu, with Dismiss.
+  this Mac and in the menu, with Dismiss, as is where a sync kept an edit; one naming an
+  account's recording is listed only while that account is shown.
 - Under the status, the menu and Settings list what is still wrong: the last problem with a
   recording, and each background problem by source. Each pass clears its own when it next
   succeeds.

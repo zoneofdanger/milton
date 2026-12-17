@@ -865,17 +865,11 @@ public final class RecoveryJournal: @unchecked Sendable {
     }
 
     /// Listed newest first straight from `library_items_newest`, with no sort of its own.
-    private static func librarySQL(_ filter: String) -> String {
+    static func librarySQL(_ filter: String) -> String {
         """
         SELECT recording_id, sync_seq, status, title, recorded_at, duration_ms, deleted FROM library_items
         WHERE \(filter) ORDER BY recorded_at DESC, recording_id LIMIT ? OFFSET ?
         """
-    }
-
-    /// How SQLite runs `library` with these filters, one line per step (for tests).
-    func libraryQueryPlan(titleContains: String? = nil, statuses: [String]? = nil) throws -> [String] {
-        let (filter, args) = try libraryFilter(includeDeleted: false, titleContains: titleContains, statuses: statuses)
-        return try query("EXPLAIN QUERY PLAN " + Self.librarySQL(filter), args + [.int(200), .int(0)]).compactMap { $0[3].text }
     }
 
     /// Runs `body`'s statements, each committed atomically but without a disk barrier of its
@@ -903,7 +897,7 @@ public final class RecoveryJournal: @unchecked Sendable {
         return Int(try query("SELECT COUNT(*) FROM library_items WHERE \(filter)", args).first?.first?.int ?? 0)
     }
 
-    private func libraryFilter(includeDeleted: Bool, titleContains: String?, statuses: [String]?) throws -> (String, [SQLValue]) {
+    func libraryFilter(includeDeleted: Bool, titleContains: String?, statuses: [String]?) throws -> (String, [SQLValue]) {
         var clauses = ["account=?"]
         var args: [SQLValue] = [.text(try activeSyncScope().account)]
         if !includeDeleted { clauses.append("deleted=0") }

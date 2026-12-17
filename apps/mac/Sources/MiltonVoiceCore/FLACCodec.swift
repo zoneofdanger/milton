@@ -48,12 +48,6 @@ public enum FLACCodec {
         deinit { finish() }
     }
 
-    public static func encode(_ samples: [Int16], to url: URL) throws {
-        let e = try Encoder(url: url)
-        try e.write(samples)
-        e.finish()
-    }
-
     /// Streams decoded samples in pieces of at most `chunkFrames`.
     public static func forEachDecodedChunk(_ url: URL, chunkFrames: AVAudioFrameCount = 65_536,
                                            _ body: ([Int16]) throws -> Void) throws {
@@ -67,12 +61,6 @@ public enum FLACCodec {
             if buf.frameLength == 0 { break }
             try body(Array(UnsafeBufferPointer(start: buf.int16ChannelData![0], count: Int(buf.frameLength))))
         }
-    }
-
-    public static func decode(_ url: URL) throws -> [Int16] {
-        var all: [Int16] = []
-        try forEachDecodedChunk(url) { all += $0 }
-        return all
     }
 
     /// SHA-256 of the decoded PCM (little-endian bytes): compared with the source's to prove

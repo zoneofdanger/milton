@@ -13,6 +13,30 @@ class TempDirTestCase: XCTestCase {
     override func tearDownWithError() throws { try? FileManager.default.removeItem(at: tmp) }
 }
 
+/// Whole-buffer FLAC conveniences: the app streams (`FLACCodec.Encoder`,
+/// `forEachDecodedChunk`) and never holds a track in memory.
+extension FLACCodec {
+    static func encode(_ samples: [Int16], to url: URL) throws {
+        let e = try Encoder(url: url)
+        try e.write(samples)
+        e.finish()
+    }
+
+    static func decode(_ url: URL) throws -> [Int16] {
+        var all: [Int16] = []
+        try forEachDecodedChunk(url) { all += $0 }
+        return all
+    }
+}
+
+extension RecoveryJournal {
+    /// How SQLite runs `library` with these filters, one line per step.
+    func libraryQueryPlan(titleContains: String? = nil, statuses: [String]? = nil) throws -> [String] {
+        let (filter, args) = try libraryFilter(includeDeleted: false, titleContains: titleContains, statuses: statuses)
+        return try query("EXPLAIN QUERY PLAN " + Self.librarySQL(filter), args + [.int(200), .int(0)]).compactMap { $0[3].text }
+    }
+}
+
 /// A fixed bearer, for tests that are not about auth.
 struct StaticAuth: AuthProviding {
     var token = "at-fictional-test"

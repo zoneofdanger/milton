@@ -2177,7 +2177,7 @@ test("0018 drops the five retired tables and six columns, tightens memo_changes_
   }
 }, 30000);
 
-test("0020 adds the retry columns to voice rows as 0019 left them: every row keeps its data, starts a fresh schedule and passes the new check and indexes", async () => {
+test("0020 adds the retry columns to voice rows as 0019 left them: every row keeps its data, starts a fresh schedule and passes the new check and indexes; 0021 keeps each recording's newest summary, drops what nothing reads, and fails whole on a byok_key_error row", async () => {
   const folder = new URL("../drizzle/", import.meta.url).pathname;
   const scratch = await mkdtemp(join(tmpdir(), "milton-0020-"));
   const pg = await installed("0019");
@@ -2376,6 +2376,165 @@ test("0020 adds the retry columns to voice rows as 0019 left them: every row kee
         "UPDATE voice_recordings SET attempts=-1 WHERE id='00000000-0000-4000-8000-000000000001'",
       ),
     ).rejects.toThrow(/voice_recordings_retries/);
+
+    // 0021 on rows as the release before it leaves them: a recording's
+    // replaced summaries kept beside its newest (is_current false), and data
+    // in every table and column 0021 drops.
+    const at21 = entries.findIndex((e) => e.tag.startsWith("0021_"));
+    expect(at21).toBe(at + 1);
+    await pg.exec(`
+      UPDATE voice_summaries SET is_current=false;
+      INSERT INTO voice_summaries(user_id,recording_id,version,template_id,model,is_current,markdown) VALUES
+        ('voice-a','00000000-0000-4000-8000-000000000005',2,'fixture','fixture',false,'- Second.'),
+        ('voice-a','00000000-0000-4000-8000-000000000005',3,'fixture','fixture',true,'- Third, the newest.'),
+        ('voice-a','00000000-0000-4000-8000-000000000004',1,NULL,'fixture',true,'- The only one.');
+      INSERT INTO voice_byok_keys(user_id,provider,key_version,wrapped_dek,ciphertext,nonce,last4) VALUES
+        ('voice-a','gemini',1,'\\x00','\\x00','\\x000000000000000000000000','abcd');
+      INSERT INTO voice_people(id,user_id,canonical_name) VALUES
+        ('00000000-0000-4000-8000-0000000000c1','voice-a','Dana Ortiz');
+      UPDATE voice_speakers SET person_id='00000000-0000-4000-8000-0000000000c1';
+      UPDATE voice_accounts SET byok_stt_provider='gemini',byok_stt_model='fixture-model' WHERE user_id='voice-a';
+      UPDATE voice_recordings SET used_byok=true,time_anchors='{"mic":0}',language_mode='en',requested_template_id='fixture' WHERE id='00000000-0000-4000-8000-000000000004';
+      UPDATE voice_chunks SET speaker_ids=ARRAY['00000000-0000-4000-8000-0000000000b1'::uuid];
+      INSERT INTO voice_usage_periods(user_id,period_key,billed_seconds,byok_seconds,gemini_seconds) VALUES
+        ('voice-a','early:2026-12',60,5,120);
+    `);
+    const dropped = {
+      voice_accounts: ["byok_stt_provider", "byok_stt_model"],
+      voice_recordings: [
+        "requested_template_id",
+        "language_mode",
+        "used_byok",
+        "summarize_attempts",
+        "time_anchors",
+      ],
+      voice_speakers: ["person_id"],
+      voice_summaries: ["template_id", "is_current"],
+      voice_chunks: ["speaker_ids"],
+      voice_usage_periods: ["byok_seconds"],
+    } as Record<string, string[]>;
+    const kept = [
+      "voice_accounts",
+      "voice_recordings",
+      "voice_speakers",
+      "voice_segments",
+      "voice_chunks",
+      "voice_usage_reservations",
+      "voice_usage_periods",
+    ];
+    /** Each kept table's rows, without the columns 0021 drops. */
+    const survivors = async () =>
+      Object.fromEntries(
+        await Promise.all(
+          kept.map(async (t) => [
+            t,
+            (await pg.query(`SELECT * FROM ${t} ORDER BY 1, 2`)).rows.map(
+              (row) =>
+                Object.fromEntries(
+                  Object.entries(row as Record<string, unknown>).filter(
+                    ([k]) => !dropped[t]?.includes(k),
+                  ),
+                ),
+            ),
+          ]),
+        ),
+      );
+    const summaries = async () =>
+      (
+        await pg.query(
+          "SELECT recording_id,version,markdown FROM voice_summaries ORDER BY recording_id,version",
+        )
+      ).rows;
+    const tablesLeft = async () =>
+      (
+        await pg.query<{ t: string }>(
+          "SELECT relname AS t FROM pg_class WHERE relname = ANY($1) ORDER BY 1",
+          [
+            [
+              "voice_byok_keys",
+              "voice_people",
+              "voice_stt_jobs",
+              "voice_chunks_speaker_names",
+              "voice_recordings_active_stage",
+              "voice_summaries_current",
+            ],
+          ],
+        )
+      ).rows.map((r) => r.t);
+    const columnsLeft = async () =>
+      (
+        await pg.query<{ c: string }>(
+          "SELECT table_name||'.'||column_name AS c FROM information_schema.columns WHERE table_schema='public' AND table_name||'.'||column_name = ANY($1) ORDER BY 1",
+          [
+            Object.entries(dropped).flatMap(([t, cs]) =>
+              cs.map((c) => `${t}.${c}`),
+            ),
+          ],
+        )
+      ).rows.map((r) => r.c);
+    const beforeDrop = {
+      rows: await survivors(),
+      summaries: await summaries(),
+      tables: await tablesLeft(),
+      columns: await columnsLeft(),
+    };
+    expect(beforeDrop.summaries).toHaveLength(4);
+    expect(beforeDrop.tables).toHaveLength(6);
+    expect(beforeDrop.columns).toHaveLength(12);
+    const applied = async () =>
+      (await pg.query("SELECT hash FROM drizzle.__drizzle_migrations")).rows
+        .length;
+    expect(await applied()).toBe(at + 1);
+    await through(at21 + 1);
+    // A row still holding the status the new check refuses: the migration
+    // fails whole, dropping and deleting nothing.
+    await pg.exec(
+      "UPDATE voice_recordings SET status='byok_key_error' WHERE id='00000000-0000-4000-8000-000000000007'",
+    );
+    await expect(
+      migrate(drizzle(pg), { migrationsFolder: scratch }),
+    ).rejects.toMatchObject({
+      cause: {
+        message:
+          'check constraint "voice_recordings_status" of relation "voice_recordings" is violated by some row',
+      },
+    });
+    expect(await applied()).toBe(at + 1);
+    await pg.exec(
+      "UPDATE voice_recordings SET status='uploading' WHERE id='00000000-0000-4000-8000-000000000007'",
+    );
+    expect({
+      rows: await survivors(),
+      summaries: await summaries(),
+      tables: await tablesLeft(),
+      columns: await columnsLeft(),
+    }).toEqual(beforeDrop);
+    // Without it: each recording keeps only its newest summary, the dropped
+    // tables, indexes and columns are gone, and every other row and column
+    // is as it was.
+    await migrate(drizzle(pg), { migrationsFolder: scratch });
+    expect(await applied()).toBe(at21 + 1);
+    expect(await summaries()).toEqual([
+      {
+        recording_id: "00000000-0000-4000-8000-000000000004",
+        version: 1,
+        markdown: "- The only one.",
+      },
+      {
+        recording_id: "00000000-0000-4000-8000-000000000005",
+        version: 3,
+        markdown: "- Third, the newest.",
+      },
+    ]);
+    expect(await tablesLeft()).toEqual([]);
+    expect(await columnsLeft()).toEqual([]);
+    expect(await survivors()).toEqual(beforeDrop.rows);
+    // One summary a recording from now on.
+    await expect(
+      pg.query(
+        "INSERT INTO voice_summaries(user_id,recording_id,version,model,markdown) VALUES ('voice-a','00000000-0000-4000-8000-000000000004',2,'fixture','- Another.')",
+      ),
+    ).rejects.toThrow(/voice_summaries_recording/);
   } finally {
     await pg.close();
     await rm(scratch, { recursive: true, force: true });

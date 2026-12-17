@@ -508,13 +508,13 @@ export async function transcribeRecording(
           // Its marker kept first, as a transcript is (below).
           try {
             if (error instanceof TranscriptionError && error.code === "blocked")
-              await keep({ v: 1, blocked: true });
+              await keep({ v: KEPT_VERSION, blocked: true });
             else if (
               !part &&
               error instanceof TranscriptionError &&
               error.code === "truncated"
             )
-              await keep({ v: 1, truncated: true });
+              await keep({ v: KEPT_VERSION, truncated: true });
           } finally {
             await deps.onProviderUsage?.(seconds);
           }
@@ -534,7 +534,7 @@ export async function transcribeRecording(
       let windowKept;
       try {
         windowKept = await keep({
-          v: 1,
+          v: KEPT_VERSION,
           audioSeconds: transcript.audioSeconds,
           utterances,
         });

@@ -140,12 +140,12 @@ export interface GcsClient {
   ): Promise<void>;
   /** Deletes one object; a missing one is no error. */
   deleteObject(object: string, options?: CallOptions): Promise<void>;
-  /** Deletes up to `limit` objects under `prefix` and says how many remain
-   * (0 only once a full listing finds none). `signal` stops it between
-   * calls and aborts those in flight. */
+  /** Deletes up to DELETE_PREFIX_LIMIT objects under `prefix` and says how
+   * many remain (0 only once a full listing finds none). `signal` stops it
+   * between calls and aborts those in flight. */
   deletePrefix(
     prefix: string,
-    options?: CallOptions & { limit?: number },
+    options?: CallOptions,
   ): Promise<{ deleted: number; remaining: number }>;
   /** One page of objects under `prefix`, in name order, with when each last
    * changed; from `startOffset` (that name or any after it) when given. */
@@ -174,6 +174,11 @@ const deadline = (signal: AbortSignal | undefined, ms: number) =>
  * advises ramping past about 1,000 writes a second per bucket gradually, and
  * 16 in flight stays well under that. */
 export const DELETE_CONCURRENCY = 16;
+/** Objects one prefix clear deletes before it reports what remains: about
+ * 30 s at DELETE_CONCURRENCY (above), inside the purge's 120 s deadline
+ * with its other prefixes; a caller that finds some left calls again (the
+ * purge's sweeps, the reaper's next pass). */
+export const DELETE_PREFIX_LIMIT = 10_000;
 
 const API = "https://storage.googleapis.com";
 /** Upload sessions may only be resumed at Cloud Storage itself. */
@@ -341,6 +346,9 @@ export function cloudStorage(options: {
       // A rewrite inside one bucket and storage class finishes in one call;
       // a large or cross-class one returns a token to continue with. Pinned
       // to a generation, a later upload to `from` is never what is copied.
+      // A track is at most MAX_TRACK_BYTES (484 MB), so even a rewrite that
+      // moved only 8 MB a call would finish in 61; the cap only ends a
+      // service that keeps answering "not done".
       let token: string | undefined;
       for (let round = 0; round < 64; round++) {
         const query = new URLSearchParams();
@@ -376,7 +384,7 @@ export function cloudStorage(options: {
       });
       await response.body?.cancel();
     },
-    async deletePrefix(prefix, { limit = 10_000, signal } = {}) {
+    async deletePrefix(prefix, { signal } = {}) {
       if (!prefix.endsWith("/") || prefix.split("/").length < 3)
         throw new Error("prefix must name an account or recording");
       let deleted = 0;
@@ -386,7 +394,7 @@ export function cloudStorage(options: {
           pageToken: page,
           signal,
         });
-        const batch = items.slice(0, limit - deleted);
+        const batch = items.slice(0, DELETE_PREFIX_LIMIT - deleted);
         // The first failed delete starts no more and is thrown once those
         // in flight finish, so a caller never counts a prefix cleared unless
         // every delete succeeded.
@@ -395,7 +403,7 @@ export function cloudStorage(options: {
         );
         deleted += batch.length;
         page = next;
-      } while (page && deleted < limit);
+      } while (page && deleted < DELETE_PREFIX_LIMIT);
       // Empty only when a listing followed to its end finds nothing: a page
       // can come back empty while later pages still hold objects.
       let remaining = 0;

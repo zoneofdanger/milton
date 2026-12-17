@@ -92,7 +92,12 @@ export const STAGE_TAIL_MS = 30_000 + 60_000 + 80_000;
 /** Every storage delete after a publish (the windows' copies and, under
  * delete_after_stt, the audio) shares this; what is left is the reaper's. */
 export const CLEANUP_STORAGE_MS = 40_000;
-/** Post-erase sweeps of every prefix before it reports what remains. */
+/** Post-erase sweeps of every prefix before it reports what remains. The
+ * settle wait has passed, so nothing new should land; another sweep covers a
+ * prefix past DELETE_PREFIX_LIMIT (gcs.ts) or a delete raced by a write
+ * already in flight. Five bound one call; an account too large for them, or
+ * for the purge's 120 s deadline, answers late or with objects remaining,
+ * and the deletion's next attempt goes on from there. */
 export const POST_ERASE_SWEEPS = 5;
 /** Recordings a pre-erase deletes per statement, and how long it starts
  * new ones. A recording's rows are mostly its segments and chunks: a 4-hour

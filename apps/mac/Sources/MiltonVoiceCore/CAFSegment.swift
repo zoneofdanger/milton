@@ -180,28 +180,4 @@ public enum CAFSegment {
         }
         return CAFRecoveryResult(frames: frames, tornBytesDropped: torn, wasUnsealed: unsealed, headerValid: true)
     }
-
-    /// Streams the PCM frames of a segment in pieces of at most `chunkFrames`, stopping after
-    /// `maxFrames` when given (trim before encode).
-    public static func forEachChunk(_ url: URL, chunkFrames: Int = 65_536, maxFrames: Int64? = nil,
-                                    _ body: ([Int16]) throws -> Void) throws {
-        let fh = try FileHandle(forReadingFrom: url)
-        defer { try? fh.close() }
-        try fh.seek(toOffset: UInt64(CAFSegmentWriter.headerBytes))
-        var remaining = maxFrames ?? Int64.max
-        while remaining > 0 {
-            let want = Int(min(Int64(chunkFrames), remaining)) * 2
-            guard let d = try fh.read(upToCount: want), d.count >= 2 else { break }
-            let s = PCM.samples(fromLittleEndian: d)
-            remaining -= Int64(s.count)
-            try body(s)
-        }
-    }
-
-    /// Reads every PCM frame of a segment written by `CAFSegmentWriter`.
-    public static func readSamples(_ url: URL) throws -> [Int16] {
-        var all: [Int16] = []
-        try forEachChunk(url) { all += $0 }
-        return all
-    }
 }

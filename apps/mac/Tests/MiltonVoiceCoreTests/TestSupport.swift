@@ -29,6 +29,14 @@ extension FLACCodec {
     }
 }
 
+/// A whole segment's samples at once: the app reads segments only through packaging's
+/// streaming `TrackReader`.
+extension CAFSegment {
+    static func readSamples(_ url: URL) throws -> [Int16] {
+        PCM.samples(fromLittleEndian: Data(try Data(contentsOf: url).dropFirst(Int(CAFSegmentWriter.headerBytes))))
+    }
+}
+
 /// The journal's per-account reads and writes for the active account and folder, as the
 /// tests set them up. The app always names the account (see `RecoveryJournal.lastSyncSeq`).
 extension RecoveryJournal {

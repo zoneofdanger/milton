@@ -79,7 +79,9 @@ are in [server/README.md](../server/README.md).
   public assets; the `app.js` its build also writes for the integration fixtures stays
   out.
 - The app role serves browser pages and an exact list of public assets; the MCP role
-  needs no browser cookie secret.
+  needs no browser cookie secret. The app reads no voice setting: only `milton-finish`
+  calls the voice worker's purge ([deletion](deletion.md#account-deletion)), so a
+  `VOICE_WORKER_URL` or `VOICE_PURGE_SECRET` mounted on the app is unread.
 - `admit` (`milton-admit`) serves only auth's `POST /internal/auth/admit` and
   `/internal/auth/preserve-eligibility`; everything else is 404, and the app and MCP serve
   no `/internal/` path. It is not behind the load balancer: Cloud Run's invoker check

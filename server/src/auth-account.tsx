@@ -33,10 +33,11 @@ const MEMO_SETTINGS_META: RouteMeta = {
   },
 };
 
-/** A deletion not yet complete. 503 when a step failed; 202 when it is
- * only still finishing (its voice purge waiting for writes in flight to
- * settle, or more to delete than one call does), which is expected and so
- * no 5xx: the next attempt goes on. */
+/** A deletion not yet complete. 503 when a step failed, with a retry; 202
+ * when nothing failed and milton-finish ends it (its voice storage purge,
+ * or native rows left after the request's calls), within about half an
+ * hour: that job takes it 10 to 25 minutes after it began
+ * (docs/deletion.md, "Finishing what stalled"). */
 const retryDeletionPage = (ctx: PageContext, op: Operation, status = 503) =>
   page(
     "Finish account deletion",
@@ -44,21 +45,26 @@ const retryDeletionPage = (ctx: PageContext, op: Operation, status = 503) =>
       <p>
         {op.progress === "pending"
           ? "Account deletion has not been confirmed. Retry to continue this original request."
-          : "Account deletion is incomplete. Access has been stopped. Retry to finish, or close this page: Milton keeps retrying on its own until it is done."}
+          : status === 202
+            ? "Account deletion has started. Access has been stopped. Milton finishes it on its own within about half an hour; you need do nothing more."
+            : "Account deletion is incomplete. Access has been stopped. Retry to finish, or close this page: Milton keeps retrying on its own until it is done."}
       </p>
       {op.progress === "writing-erased" && (
         <p>
           Your writing has been erased. Sign-in cleanup still needs to finish.
         </p>
       )}
-      <form method="post" action="/account/delete">
-        {ctx.csrfField()}
-        <input type="hidden" name="operation" value={op.operation_id} />
-        <input type="hidden" name="confirm" value={phrase} />
-        <button>Retry deletion</button>
-      </form>
+      {status !== 202 && (
+        <form method="post" action="/account/delete">
+          {ctx.csrfField()}
+          <input type="hidden" name="operation" value={op.operation_id} />
+          <input type="hidden" name="confirm" value={phrase} />
+          <button>Retry deletion</button>
+        </form>
+      )}
       <p>
-        If retry does not finish, contact{" "}
+        {status === 202 ? "If it does not finish" : "If retry does not finish"},
+        contact{" "}
         <a href={`mailto:${supportEmail(ctx.config)}`}>
           {supportEmail(ctx.config)}
         </a>

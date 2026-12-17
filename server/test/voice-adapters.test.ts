@@ -280,9 +280,9 @@ test("metadata tokens are cached until five minutes before they expire, and a ba
   expect((await fresh().catch((e) => e)).message).toBe("identity_unavailable");
 });
 
-test("account deletion's purge call carries its secret and a run.app worker's ID token; not finished is an answer, and any failure is the same retryable refusal", async () => {
+test("account deletion's purge call carries its secret and a run.app worker's ID token; finished only on finished: true, an old worker's answers and a 429 are not finished, and any failure is the same retryable refusal", async () => {
   const now = Date.now();
-  let answer: () => Response = () => Response.json({ remaining: 0 });
+  let answer: () => Response = () => Response.json({ finished: true });
   const { calls, fetch } = recorder((url) =>
     url.hostname === "metadata.google.internal"
       ? new Response(jwt(Math.floor(now / 1000) + 3600))
@@ -294,7 +294,7 @@ test("account deletion's purge call carries its secret and a run.app worker's ID
     fetch,
   };
   const purge = voicePurgeClient(config);
-  expect(await purge("op-1", USER, "pre-erase")).toEqual({ finished: true });
+  expect(await purge("op-1", USER, "pre-erase")).toBe(true);
   const sent = calls.at(-1)!;
   expect(sent.url.href).toBe(
     "https://milton-voice-worker-fictional.a.run.app/internal/voice/purge-user",
@@ -308,24 +308,20 @@ test("account deletion's purge call carries its secret and a run.app worker's ID
     user_id: USER,
     phase: "pre-erase",
   });
-  // Not finished: out of budget or objects left, worth another call now;
-  // writes settling or no worker instance free (Cloud Run's 429), not.
-  for (const [reply, more] of [
-    [() => Response.json({ finished: false, more: true }), true],
-    [() => Response.json({ remaining: 3 }), true],
-    [() => Response.json({ finished: false }), false],
-    [() => new Response("Rate exceeded.", { status: 429 }), false],
-  ] as const) {
+  // Not finished: the worker's own answer, a worker from before it (its
+  // `more` and `remaining` answers, even remaining 0), or no worker
+  // instance free (Cloud Run's 429).
+  for (const reply of [
+    () => Response.json({ finished: false }),
+    () => Response.json({ finished: false, more: true }),
+    () => Response.json({ remaining: 0 }),
+    () => new Response("Rate exceeded.", { status: 429 }),
+  ]) {
     answer = reply;
-    expect(await purge("op-1", USER, "post-erase")).toEqual({
-      finished: false,
-      ...(more ? { more } : {}),
-    });
+    expect(await purge("op-1", USER, "post-erase")).toBe(false);
   }
   for (const failing of [
     () => new Response("worker body", { status: 500 }),
-    () => Response.json({ finished: true }),
-    () => Response.json({ remaining: -1 }),
     () => new Response("not json"),
   ]) {
     answer = failing;

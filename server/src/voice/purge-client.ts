@@ -1,39 +1,36 @@
-// Account deletion's calls to the private voice worker (docs/deletion.md):
-// pre-erase before the account's rows are erased, post-erase after. For a
-// run.app worker each call carries a Google-signed ID token for its origin in
-// X-Serverless-Authorization, which Cloud Run's invoker check reads; the
-// purge secret (VOICE_PURGE_SECRET, never the task secret) in Authorization is
-// the worker's own second check, as auth's calls to milton-admit do
-// (apps/auth/src/admission.ts). The worker also checks the deletion the
-// operation id names before it touches anything.
-import { z } from "zod";
+// Account deletion's calls to the private voice worker (docs/deletion.md),
+// made only by milton-finish: pre-erase before the account's rows are erased,
+// post-erase after. For a run.app worker each call carries a Google-signed ID
+// token for its origin in X-Serverless-Authorization, which Cloud Run's
+// invoker check reads; the purge secret (VOICE_PURGE_SECRET, never the task
+// secret) in Authorization is the worker's own second check, as auth's calls
+// to milton-admit do (apps/auth/src/admission.ts). The worker also checks the
+// deletion the operation id names before it touches anything.
 import { workerTarget, type VoicePurgeConfig } from "../config";
 import { StoreError } from "../store/errors";
 import { metadataIdToken } from "./google";
 
 export type PurgePhase = "pre-erase" | "post-erase";
-/** finished: false is an expected answer, not a failure: the phase goes on
- * at the deletion's next attempt. `more`: the worker stopped with work left
- * after it deleted something (its budget spent, or objects remaining), so
- * another call now would go on with it; absent while writes settle, when the
- * call deleted nothing, and when Cloud Run had no instance free (429), so a
- * caller never calls again at once on any of those. */
+/** Whether the phase finished. Not finished is an expected answer, not a
+ * failure: the phase goes on at the deletion's next attempt. */
 export type VoicePurge = (
   operationId: string,
   userId: string,
   phase: PurgePhase,
-) => Promise<{ finished: boolean; more?: boolean }>;
+) => Promise<boolean>;
 
-/** Purge calls, the ID token's fetch included, end within this: the worker
- * does everything a call does within PURGE_BUDGET_MS (20 s, worker.ts), and
- * the other 10 s cover
- * the statement running when that ends, the ID token and the reply. Sized
- * from the shortest caller, milton-app's 60 s request, which may make two
- * (advanceOperation starts one only when it can end inside the caller's
- * deadline). An account too large for one call, or with writes still
- * landing, answers "not finished"; the deletes done stand, and the retry
- * (the person's or milton-finish's) continues from what is left. */
-export const PURGE_TIMEOUT_MS = 30_000;
+/** How long one purge call works before it answers not finished, checked
+ * between its batches (worker.ts): the 70 s a pre-erase may wait for writes
+ * in flight (ACCOUNT_SETTLE_SECONDS) and 20 s of deletes after it. */
+export const PURGE_BUDGET_MS = 90_000;
+/** A purge call, its ID token included, ends within this: the budget, a
+ * batch begun just before it ran out (a prefix's deletes, about 30 s at
+ * DELETE_CONCURRENCY, or a statement under the voice login's 30 s timeout)
+ * and 10 s for the token and reply. Well inside the worker's 900 s request
+ * timeout (server/deploy/voice-runtime.json); milton-finish starts a call
+ * only when it can end by its RUN_DEADLINE_MS. A call that outlasts it
+ * fails, keeping what it deleted, and the next attempt goes on. */
+export const PURGE_TIMEOUT_MS = PURGE_BUDGET_MS + 40_000;
 
 /** A purge call that failed (no answer, an error status, a body it cannot
  * read): something is wrong, and the deletion stops until it is retried. */
@@ -42,15 +39,6 @@ export const purgeUnavailable = () =>
     "voice_purge_unavailable",
     "Voice storage could not be cleared yet. Try again.",
   );
-/** The worker's two answers, both 200: `{ finished: false }`, the call did
- * what it could and the phase goes on (`more: true` when its budget ran out
- * after it deleted something; without it, a write may still land or the call
- * got nowhere); or `{ remaining }`, the objects of the account its sweep
- * left after it deleted some, where 0 means the phase is done. */
-const answer = z.union([
-  z.object({ finished: z.literal(false), more: z.literal(true).optional() }),
-  z.object({ remaining: z.number().int().min(0) }),
-]);
 
 // One client per configuration, so its ID token is reused until it expires.
 const clients = new WeakMap<VoicePurgeConfig, VoicePurge>();
@@ -89,25 +77,24 @@ export function voicePurgeClient(config: VoicePurgeConfig): VoicePurge {
     }
     // 429 is Cloud Run finding no worker instance free (every one busy with
     // stages and the reap: server/deploy/voice-runtime.json): the worker did
-    // nothing, so the phase goes on at the next attempt, as a "not finished"
-    // answer does, not a failure.
-    if (response.status === 429) {
+    // nothing, so the phase goes on at the next attempt, not a failure.
+    if (response.status === 429 || !response.ok) {
       await response.body?.cancel().catch(() => {});
-      return { finished: false };
-    }
-    if (!response.ok) {
-      await response.body?.cancel().catch(() => {});
+      if (response.status === 429) return false;
       throw purgeUnavailable();
     }
-    const parsed = answer.safeParse(await response.json().catch(() => null));
-    if (!parsed.success) throw purgeUnavailable();
-    if ("remaining" in parsed.data)
-      return parsed.data.remaining === 0
-        ? { finished: true }
-        : { finished: false, more: true };
-    return parsed.data.more
-      ? { finished: false, more: true }
-      : { finished: false };
+    // Finished only on { finished: true }. Any other body read as JSON is not
+    // finished, so a worker from before this answer ({ finished: false,
+    // more: true } or { remaining: n }) is never taken as done.
+    const body: unknown = await response.json().catch(() => {
+      throw purgeUnavailable();
+    });
+    return (
+      typeof body === "object" &&
+      body !== null &&
+      "finished" in body &&
+      body.finished === true
+    );
   };
   clients.set(config, client);
   return client;

@@ -194,10 +194,9 @@ const deadline = (signal: AbortSignal | undefined, ms: number) =>
  * 16 in flight stays well under that. */
 export const DELETE_CONCURRENCY = 16;
 /** Objects one prefix clear deletes before it reports what remains: about
- * 30 s at DELETE_CONCURRENCY (above), so a reap item or a cleanup ends
- * within its own deadline; a caller with a shorter one stops it by its
- * signal (the purge's 20 s, PURGE_BUDGET_MS). A caller that finds some left
- * calls again (the purge's retries, the reaper's next pass). */
+ * 30 s at DELETE_CONCURRENCY (above), so a reap item, a cleanup or one pass
+ * of a purge ends within its own deadline. A caller that finds some left
+ * calls again (the purge's next pass, the reaper's next pass). */
 export const DELETE_PREFIX_LIMIT = 10_000;
 
 const API = "https://storage.googleapis.com";

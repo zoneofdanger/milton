@@ -19,14 +19,11 @@ import {
   invalidTaskLine,
   ORPHAN_DELETE_CAP,
   ORPHAN_MAX_PAGES,
-  PURGE_BUDGET_MS,
   PURGE_ROW_BATCH,
-  PURGE_STEP_MIN_MS,
   STAGE_TIMEOUT_MS,
   stageFailedLine,
   stageOverdueLine,
   stageWaitingLine,
-  UPLOAD_CLEAR_MS,
   WAITING_LINE_SECONDS,
 } from "../src/voice/worker";
 import {
@@ -48,10 +45,10 @@ import {
 } from "@milton/voice/summarize/gemini-summarize";
 import { decodeFlac, encodeFlacVerbatim } from "@milton/voice/flac-codec";
 import { voiceTranscripts } from "../src/store/voice-mcp";
-import type { StoreSession } from "../src/store/database";
 import { createGeminiTranscriptionProvider } from "@milton/voice/stt/gemini-transcribe";
 import { WORKER_SECRET_HEADER } from "../src/voice/tasks";
 import { GoogleError } from "../src/voice/google";
+import { PURGE_BUDGET_MS } from "../src/voice/purge-client";
 import type { VoiceApiConfig } from "../src/voice/config";
 import { localStore } from "./local-store";
 import { appSchema } from "./auth-fixtures";
@@ -86,7 +83,12 @@ const words = {
 async function voiceFixture({
   windowConcurrency,
   now,
-}: { windowConcurrency?: number; now?: () => number } = {}) {
+  sleep,
+}: {
+  windowConcurrency?: number;
+  now?: () => number;
+  sleep?: (ms: number) => Promise<void>;
+} = {}) {
   const local = await localStore();
   await appSchema(local.pg);
   // The voice API's own resource; its tokens carry only the voice scopes.
@@ -125,6 +127,8 @@ async function voiceFixture({
     verify: fixture.verify,
   };
   const api = createVoiceApi(config, deps);
+  // A pre-erase's waits for writes in flight, taken at once.
+  const waits: number[] = [];
   const worker = createVoiceWorker(
     {
       storeDatabase: local.db,
@@ -138,6 +142,7 @@ async function voiceFixture({
       summarizer: summarizer.summarizer,
       ...(windowConcurrency ? { windowConcurrency } : {}),
       ...(now ? { now } : {}),
+      sleep: sleep ?? (async (ms) => void waits.push(ms)),
     },
   );
   const account = async (subject: string) => {
@@ -224,6 +229,7 @@ async function voiceFixture({
     upload,
     fixture,
     config,
+    waits,
   };
 }
 
@@ -978,8 +984,10 @@ test("the worker admits only its secret and ends malformed tasks", async () => {
   }
 });
 
-test("pre-erase stops publishing, ends uploads and empties storage; post-erase confirms nothing remains", async () => {
-  const f = await voiceFixture();
+test("pre-erase stops publishing, ends uploads, waits out writes in flight and empties storage; post-erase sweeps until nothing remains or its budget is spent", async () => {
+  // What a wait for writes in flight found when it began.
+  let onWait: (ms: number) => Promise<void> = async () => {};
+  const f = await voiceFixture({ sleep: (ms) => onWait(ms) });
   try {
     const { userId, token } = await f.account("voice-purge");
     const { id } = await f.upload(token, { mic, system });
@@ -996,23 +1004,21 @@ test("pre-erase stops publishing, ends uploads and empties storage; post-erase c
       sql`INSERT INTO milton_app.lifecycle(operation_id,issuer,subject,incarnation,user_id,requester_hash,kind,progress)
         VALUES(${operationId}::uuid,'fixture','voice-purge','1',${userId},${"0".repeat(64)},'delete','stripe-ended')`,
     );
-    const purge = async (phase: string) =>
-      (await (
-        await f.worker(
-          new Request("http://worker.example/internal/voice/purge-user", {
-            method: "POST",
-            headers: { Authorization: `Bearer ${PURGE_SECRET}` },
-            body: JSON.stringify({
-              operation_id: operationId,
-              user_id: userId,
-              phase,
-            }),
+    const request = (phase: string) =>
+      f.worker(
+        new Request("http://worker.example/internal/voice/purge-user", {
+          method: "POST",
+          headers: { Authorization: `Bearer ${PURGE_SECRET}` },
+          body: JSON.stringify({
+            operation_id: operationId,
+            user_id: userId,
+            phase,
           }),
-        )
-      ).json()) as {
-        remaining?: number;
-        finished?: false;
-        more?: true;
+        }),
+      );
+    const purge = async (phase: string) =>
+      (await (await request(phase)).json()) as {
+        finished?: boolean;
         error?: string;
       };
     // A large account: more recordings than one batch deletes, each with
@@ -1030,19 +1036,16 @@ test("pre-erase stops publishing, ends uploads and empties storage; post-erase c
         SELECT user_id,recording_id,id,0,0,1000,'Fictional words.' FROM voice_speakers WHERE user_id=${userId}`,
     );
     const rows = async () =>
-      (
-        await f.local.db.query<{ n: number }>(
-          sql`SELECT (SELECT count(*) FROM voice_recordings WHERE user_id=${userId})+(SELECT count(*) FROM voice_segments WHERE user_id=${userId}) AS n`,
-        )
-      )[0]!.n;
-    expect(Number(await rows())).toBeGreaterThan(2 * PURGE_ROW_BATCH);
+      Number(
+        (
+          await f.local.db.query<{ n: number }>(
+            sql`SELECT (SELECT count(*) FROM voice_recordings WHERE user_id=${userId})+(SELECT count(*) FROM voice_segments WHERE user_id=${userId}) AS n`,
+          )
+        )[0]!.n,
+      );
+    expect(await rows()).toBeGreaterThan(2 * PURGE_ROW_BATCH);
     // Not yet at its step: nothing is touched.
     expect(await purge("post-erase")).toEqual({ error: "forbidden" });
-    // An upload was open: the call ends the upload, recorded so no later
-    // call aborts it again, and sweeps and deletes nothing until a write
-    // that passed its check before the marking could no longer land.
-    const objects = f.gcs.objects.size;
-    const rowsBefore = await rows();
     const versions = async () =>
       (
         await f.local.db.query<{ v: number }>(
@@ -1050,36 +1053,38 @@ test("pre-erase stops publishing, ends uploads and empties storage; post-erase c
         )
       )[0]!.v;
     const readyVersions = await versions();
-    expect(await purge("pre-erase")).toEqual({ finished: false });
-    expect([f.gcs.objects.size, await rows()]).toEqual([objects, rowsBefore]);
-    expect(open.map((uri) => f.gcs.sessions.get(uri)!.aborted)).toEqual([true]);
-    expect(
-      (
-        await f.local.db.query(
-          sql`SELECT 1 FROM voice_recordings WHERE user_id=${userId} AND upload_sessions IS NOT NULL`,
-        )
-      ).length,
-    ).toBe(0);
-    // Only recordings with a try to fence move on; a ready one is not rewritten.
-    expect(await versions()).toBe(readyVersions);
-    // And only at the first marking: a call while writes settle rewrites none.
-    const fenced = async () =>
-      (
-        await f.local.db.query<{ v: string }>(
-          sql`SELECT string_agg(stage_version::text||updated_at::text,',' ORDER BY id) AS v FROM voice_recordings WHERE user_id=${userId}`,
-        )
-      )[0]!.v;
-    const once = await fenced();
-    expect(await purge("pre-erase")).toEqual({ finished: false });
-    expect(await fenced()).toBe(once);
-    await f.local.db.query(
-      sql`UPDATE voice_accounts SET writes_settle_at=now()-interval '1 second' WHERE user_id=${userId}`,
-    );
-    expect(await purge("pre-erase")).toEqual({ remaining: 0 });
+    // An upload was open, so the call waits ACCOUNT_SETTLE_SECONDS for
+    // writes in flight before it sweeps or deletes anything; by then the
+    // upload is ended and forgotten, and only recordings with a try to
+    // fence moved on.
+    const objects = f.gcs.objects.size;
+    const rowsBefore = await rows();
+    const seen: unknown[] = [];
+    onWait = async (ms) => {
+      seen.push(
+        Math.round(ms / 1000),
+        f.gcs.objects.size,
+        await rows(),
+        open.map((uri) => f.gcs.sessions.get(uri)!.aborted),
+        (
+          await f.local.db.query(
+            sql`SELECT 1 FROM voice_recordings WHERE user_id=${userId} AND upload_sessions IS NOT NULL`,
+          )
+        ).length,
+        await versions(),
+      );
+    };
+    expect(await purge("pre-erase")).toEqual({ finished: true });
+    expect(seen).toEqual([
+      ACCOUNT_SETTLE_SECONDS,
+      objects,
+      rowsBefore,
+      [true],
+      0,
+      readyVersions,
+    ]);
     // Its voice rows go in batches, so the erase's cascade has nothing left.
-    expect(Number(await rows())).toBe(0);
-    // The upload not yet finalized is ended; finished ones have no session.
-    expect(open.map((uri) => f.gcs.sessions.get(uri)!.aborted)).toEqual([true]);
+    expect(await rows()).toBe(0);
     expect(f.gcs.objects.size).toBe(0);
     // A stage queued before the purge does nothing after it: its task finds
     // the account closing, and no transcript is published.
@@ -1105,6 +1110,26 @@ test("pre-erase stops publishing, ends uploads and empties storage; post-erase c
     expect(
       (await f.call(token, "DELETE", `/v1/recordings/${pending.id}`)).status,
     ).toBe(403);
+    // Writes that may still land past what is left of the budget: not
+    // finished, nothing swept or deleted, and a later marking fences nothing.
+    const late = crypto.randomUUID();
+    f.gcs.put(`audio/${userId}/${late}/mic.flac`, mic);
+    await f.local.db.query(
+      sql`INSERT INTO voice_recordings(id,user_id,sync_seq,capture_mode,audio_retention,status,recorded_at)
+        VALUES(${late},${userId},2000,'mic_only','keep','transcribing',now())`,
+    );
+    await f.local.db.query(
+      sql`UPDATE voice_accounts SET writes_settle_at=now()+make_interval(secs=>${PURGE_BUDGET_MS / 1000 + 60}) WHERE user_id=${userId}`,
+    );
+    expect(await purge("pre-erase")).toEqual({ finished: false });
+    expect([f.gcs.objects.size, await rows()]).toEqual([1, 1]);
+    expect(
+      (
+        await f.local.db.query<{ v: number }>(
+          sql`SELECT stage_version AS v FROM voice_recordings WHERE id=${late}`,
+        )
+      )[0]!.v,
+    ).toBe(0);
     await f.local.db.query(
       sql`UPDATE milton_app.lifecycle SET progress='writing-erased' WHERE operation_id=${operationId}::uuid`,
     );
@@ -1112,133 +1137,41 @@ test("pre-erase stops publishing, ends uploads and empties storage; post-erase c
       sql`INSERT INTO milton_app.voice_purge(operation_id,user_id,pre_erased_at)
         VALUES(${operationId}::uuid,${userId},now())`,
     );
-    // Nothing can still land, so the sweep answers at once.
-    expect(await purge("post-erase")).toEqual({ remaining: 0 });
-    // More objects than its sweep deletes (each prefix call stops at its
-    // limit): it says what is left, so the deletion is not finished
-    // (auth-lifecycle.ts), and the next call finishes the rest.
+    // Post-erase: nothing can still land, so it sweeps at once, pass after
+    // pass while each deletes something (each prefix call stops at its
+    // limit), until nothing is left.
     f.gcs.limits.deletePrefix = 2;
-    const late = crypto.randomUUID();
     for (let n = 0; n < 3; n++)
       f.gcs.put(`audio/${userId}/${late}/part-${n}.flac`, mic);
-    expect(await purge("post-erase")).toEqual({ remaining: 1 });
-    expect(f.gcs.under(`audio/${userId}/`)).toHaveLength(1);
-    expect(await purge("post-erase")).toEqual({ remaining: 0 });
-    // Objects left and none deleted: plain not finished, so its caller
-    // does not call again at once.
+    expect(await purge("post-erase")).toEqual({ finished: true });
+    expect(f.gcs.under(`audio/${userId}/`)).toEqual([]);
+    // Objects left that a pass could not delete: not finished, at once.
     f.gcs.limits.deletePrefix = 0;
     f.gcs.put(`audio/${userId}/${late}/stuck.flac`, mic);
     expect(await purge("post-erase")).toEqual({ finished: false });
-    f.gcs.limits.deletePrefix = Number.POSITIVE_INFINITY;
-    // A call that runs out of time is not finished, with one WARNING line
-    // naming only the phase: a storage call, or a statement the database
-    // cancelled, once the budget is spent. The same with budget left (a
-    // token's own timeout, a statement cancelled for another reason), or any
-    // other error, is a fault.
-    const printed = spyOn(console, "log").mockImplementation(() => {});
+    // The budget spent between passes: not finished, keeping what it did,
+    // and no ERROR line; a storage fault is a 5xx.
+    f.gcs.limits.deletePrefix = 1;
+    f.gcs.put(`audio/${userId}/${late}/part-again.flac`, mic);
     const logged = spyOn(console, "error").mockImplementation(() => {});
     const deletePrefix = f.gcs.client.deletePrefix;
-    const slow = spyOn(f.gcs.client, "deletePrefix");
-    const cancelled = spyOn(f.local.db, "transaction");
-    const timeout = () => new DOMException("slow", "TimeoutError");
-    const cancel = () =>
-      Object.assign(new Error("canceling statement due to statement timeout"), {
-        code: "57014",
-      });
-    /** The clock moved past the call's budget, as the call runs. */
-    const spent = () => setSystemTime(new Date(Date.now() + PURGE_BUDGET_MS));
-    const transaction = f.local.db.transaction;
-    /** The database cancels the call's first statement (after its timeout
-     * is set), or with `at` 0 the set_config that sets it, once the budget is
-     * spent or with budget left. */
-    const cancelStatement = (spend: boolean, at = 1) =>
-      cancelled.mockImplementationOnce(((work: (tx: StoreSession) => unknown) =>
-        transaction.call(f.local.db, (tx) => {
-          let n = 0;
-          return work({
-            query: async (statement) => {
-              if (n++ < at) return tx.query(statement);
-              if (spend) spent();
-              throw cancel();
-            },
-          } as StoreSession) as Promise<never>;
-        })) as typeof transaction);
-    /** The store's unexpected_error lines for a cancelled statement. */
-    const cancelLines = () =>
-      logged.mock.calls.filter(([line]) =>
-        String(line).includes('"where":"store","class":"Error","code":"57014"'),
-      ).length;
-    const status = async () =>
-      (
-        await f.worker(
-          new Request("http://worker.example/internal/voice/purge-user", {
-            method: "POST",
-            headers: { Authorization: `Bearer ${PURGE_SECRET}` },
-            body: JSON.stringify({
-              operation_id: operationId,
-              user_id: userId,
-              phase: "post-erase",
-            }),
-          }),
-        )
-      ).status;
+    const sweep = spyOn(f.gcs.client, "deletePrefix");
     try {
-      slow.mockRejectedValueOnce(timeout());
-      expect(await status()).toBeGreaterThanOrEqual(500);
-      // Cancelled with budget left: a fault, logged as one.
-      cancelStatement(false);
-      expect(await status()).toBeGreaterThanOrEqual(500);
-      expect(cancelLines()).toBe(1);
-      // Out of time having deleted nothing: plain not finished, so the
-      // caller stops rather than call again at once.
-      slow.mockImplementationOnce(async () => {
-        spent();
-        throw timeout();
+      sweep.mockImplementationOnce(async (prefix, options) => {
+        const done = await deletePrefix.call(f.gcs.client, prefix, options);
+        setSystemTime(new Date(Date.now() + PURGE_BUDGET_MS));
+        return done;
       });
       expect(await purge("post-erase")).toEqual({ finished: false });
       setSystemTime();
-      // Cancelled at the budget it was bounded by: expected, so only the
-      // WARNING line, never the store's ERROR line.
-      cancelStatement(true);
-      expect(await purge("post-erase")).toEqual({ finished: false });
-      setSystemTime();
-      expect(cancelLines()).toBe(1);
-      // The same for the set_config before a statement.
-      cancelStatement(true, 0);
-      expect(await purge("post-erase")).toEqual({ finished: false });
-      setSystemTime();
-      expect(cancelLines()).toBe(1);
-      // Out of time after deleting something: another call would go on.
-      f.gcs.put(`audio/${userId}/${late}/part-again.flac`, mic);
-      slow.mockImplementationOnce(async (_prefix, options) => {
-        await deletePrefix.call(f.gcs.client, `audio/${userId}/`, options);
-        spent();
-        throw timeout();
-      });
-      expect(await purge("post-erase")).toEqual({
-        finished: false,
-        more: true,
-      });
-      setSystemTime();
-      expect(f.gcs.under(`audio/${userId}/`)).toHaveLength(0);
-      const lines = printed.mock.calls
-        .map(([line]) => String(line))
-        .filter((line) => line.includes("voice_purge"));
-      expect(lines.map((line) => JSON.parse(line))).toEqual(
-        Array(4).fill({
-          severity: "WARNING",
-          message: "voice_purge_out_of_time",
-          phase: "post-erase",
-        }),
-      );
-      slow.mockRejectedValueOnce(new GoogleError("storage_error", 403));
-      expect(await status()).toBeGreaterThanOrEqual(500);
+      expect(f.gcs.under(`audio/${userId}/`)).toHaveLength(1);
+      expect(logged).not.toHaveBeenCalled();
+      sweep.mockRejectedValueOnce(new GoogleError("storage_error", 403));
+      expect((await request("post-erase")).status).toBeGreaterThanOrEqual(500);
     } finally {
       setSystemTime();
-      cancelled.mockRestore();
-      slow.mockRestore();
+      sweep.mockRestore();
       logged.mockRestore();
-      printed.mockRestore();
     }
   } finally {
     await f.local.dispose();
@@ -1284,24 +1217,24 @@ test("a deletion waits for writes to settle while a removed recording still hold
         }),
       }),
     );
-    expect(await response.json()).toEqual({ finished: false });
+    expect(await response.json()).toEqual({ finished: true });
+    expect(f.waits.map((ms) => Math.round(ms / 1000))).toEqual([
+      ACCOUNT_SETTLE_SECONDS,
+    ]);
   } finally {
     await f.local.dispose();
   }
 });
 
-test("a pre-erase whose aborts run out its budget still records the uploads it ended, and answers an abort's or the clear's fault as a fault", async () => {
+test("a pre-erase whose abort fails answers a fault and still forgets the uploads it ended, keeping the failed one for its retry", async () => {
   const f = await voiceFixture();
-  const printed = spyOn(console, "log").mockImplementation(() => {});
   const logged = spyOn(console, "error").mockImplementation(() => {});
   const abort = spyOn(f.gcs.client, "abortUploadSession");
-  const transact = f.local.db.transaction.bind(f.local.db);
-  const transaction = spyOn(f.local.db, "transaction");
   try {
     const { userId, token } = await f.account("voice-purge-clear");
-    const first = await f.upload(token, { mic });
-    const before = new Set(f.gcs.sessions.keys());
     await f.upload(token, { mic });
+    const before = new Set(f.gcs.sessions.keys());
+    const second = await f.upload(token, { mic });
     const lateUri = [...f.gcs.sessions.keys()].find((uri) => !before.has(uri))!;
     await f.local.pg.exec(
       `CREATE ROLE milton_voice_runtime; ${await Bun.file(new URL("../migrations/019-voice-purge.up.sql", import.meta.url)).text()}`,
@@ -1311,185 +1244,31 @@ test("a pre-erase whose aborts run out its budget still records the uploads it e
       sql`INSERT INTO milton_app.lifecycle(operation_id,issuer,subject,incarnation,user_id,requester_hash,kind,progress)
         VALUES(${operationId}::uuid,'fixture','voice-purge-clear','1',${userId},${"0".repeat(64)},'delete','stripe-ended')`,
     );
-    const preErase = async () => {
-      const response = await f.worker(
-        new Request("http://worker.example/internal/voice/purge-user", {
-          method: "POST",
-          headers: { Authorization: `Bearer ${PURGE_SECRET}` },
-          body: JSON.stringify({
-            operation_id: operationId,
-            user_id: userId,
-            phase: "pre-erase",
-          }),
+    abort.mockImplementation(async (uri) => {
+      if (uri === lateUri) throw new GoogleError("storage_error", 503);
+    });
+    const response = await f.worker(
+      new Request("http://worker.example/internal/voice/purge-user", {
+        method: "POST",
+        headers: { Authorization: `Bearer ${PURGE_SECRET}` },
+        body: JSON.stringify({
+          operation_id: operationId,
+          user_id: userId,
+          phase: "pre-erase",
         }),
-      );
-      return { status: response.status, body: await response.json() };
-    };
-    const open = async () =>
+      }),
+    );
+    expect(response.status).toBeGreaterThanOrEqual(500);
+    expect(
       (
         await f.local.db.query<{ id: string }>(
-          sql`SELECT id FROM voice_recordings WHERE user_id=${userId} AND upload_sessions IS NOT NULL ORDER BY id`,
+          sql`SELECT id FROM voice_recordings WHERE user_id=${userId} AND upload_sessions IS NOT NULL`,
         )
-      ).map((r) => r.id);
-    const sessions = (
-      await f.local.db.query<{ s: unknown }>(
-        sql`SELECT upload_sessions AS s FROM voice_recordings WHERE id=${first.id}`,
-      )
-    )[0]!.s;
-    // The later upload's abort runs past the budget: the first's, which
-    // landed, is still forgotten and counted, so the caller goes on.
-    const aborts = (late: () => Promise<void>) =>
-      abort.mockImplementation(async (uri) => {
-        if (uri !== lateUri) return;
-        // After the other abort has started.
-        await Bun.sleep(1);
-        setSystemTime(new Date(Date.now() + PURGE_BUDGET_MS));
-        await late();
-      });
-    aborts(async () => {
-      throw new DOMException("slow", "TimeoutError");
-    });
-    expect(await preErase()).toEqual({
-      status: 200,
-      body: { finished: false, more: true },
-    });
-    setSystemTime();
-    expect(await open()).not.toContain(first.id);
-    expect(await open()).toHaveLength(1);
-    // The same with a fault in the late abort: a fault, never not finished.
-    await f.local.db.query(
-      sql`UPDATE voice_recordings SET upload_sessions=${JSON.stringify(sessions)}::jsonb WHERE id=${first.id}`,
-    );
-    aborts(async () => {
-      throw new GoogleError("storage_error", 503);
-    });
-    expect((await preErase()).status).toBeGreaterThanOrEqual(500);
-    setSystemTime();
-    expect(await open()).not.toContain(first.id);
-    // The late abort stopped by the budget, and the clear then out of its
-    // own time: the clear's failure is a fault, though the budget is spent.
-    await f.local.db.query(
-      sql`UPDATE voice_recordings SET upload_sessions=${JSON.stringify(sessions)}::jsonb WHERE id=${first.id}`,
-    );
-    aborts(async () => {
-      transaction.mockImplementationOnce((work) => {
-        setSystemTime(new Date(Date.now() + UPLOAD_CLEAR_MS));
-        return transact(work);
-      });
-      throw new DOMException("slow", "TimeoutError");
-    });
-    expect((await preErase()).status).toBeGreaterThanOrEqual(500);
-    expect(await open()).toContain(first.id);
+      ).map((r) => r.id),
+    ).toEqual([second.id]);
   } finally {
-    setSystemTime();
-    transaction.mockRestore();
     abort.mockRestore();
     logged.mockRestore();
-    printed.mockRestore();
-    await f.local.dispose();
-  }
-});
-
-test("a purge's bounded step commits under the login's own statement timeout, not its last statement's", async () => {
-  const f = await voiceFixture();
-  try {
-    const { userId, token } = await f.account("voice-purge-commit");
-    const { id } = await f.upload(token, { mic });
-    // A deferred trigger runs at COMMIT and records the timeout in force.
-    await f.local.pg.exec(`CREATE TABLE fictional_commit(t text);
-      CREATE FUNCTION fictional_commit() RETURNS trigger LANGUAGE plpgsql AS $$
-      BEGIN INSERT INTO fictional_commit VALUES (current_setting('statement_timeout')); RETURN NULL; END $$;
-      CREATE CONSTRAINT TRIGGER fictional_commit AFTER UPDATE ON voice_recordings
-      DEFERRABLE INITIALLY DEFERRED FOR EACH ROW EXECUTE FUNCTION fictional_commit();`);
-    const login = await f.local.db.query<{ t: string }>(
-      sql`SELECT current_setting('statement_timeout') AS t`,
-    );
-    await voiceWorkerStore(f.local.db).clearUploadSessions(
-      userId,
-      [id],
-      Date.now() + 5_000,
-    );
-    expect(await f.local.db.query(sql`SELECT t FROM fictional_commit`)).toEqual(
-      login,
-    );
-  } finally {
-    await f.local.dispose();
-  }
-});
-
-test("a pre-erase starts no batch of rows with too little of its budget left to finish it, and says it made progress", async () => {
-  const f = await voiceFixture();
-  const printed = spyOn(console, "log").mockImplementation(() => {});
-  const deletePrefix = f.gcs.client.deletePrefix;
-  const sweep = spyOn(f.gcs.client, "deletePrefix");
-  const transaction = spyOn(f.local.db, "transaction");
-  try {
-    const { userId } = await f.account("voice-purge-margin");
-    await f.local.db.query(
-      sql`INSERT INTO voice_recordings(id,user_id,sync_seq,capture_mode,audio_retention,status,recorded_at)
-        VALUES(gen_random_uuid(),${userId},1,'mic_only','keep','ready',now())`,
-    );
-    f.gcs.put(`audio/${userId}/${crypto.randomUUID()}/mic.flac`, mic);
-    await f.local.pg.exec(
-      `CREATE ROLE milton_voice_runtime; ${await Bun.file(new URL("../migrations/019-voice-purge.up.sql", import.meta.url)).text()}`,
-    );
-    const operationId = crypto.randomUUID();
-    await f.local.db.query(
-      sql`INSERT INTO milton_app.lifecycle(operation_id,issuer,subject,incarnation,user_id,requester_hash,kind,progress)
-        VALUES(${operationId}::uuid,'fixture','voice-purge-margin','1',${userId},${"0".repeat(64)},'delete','stripe-ended')`,
-    );
-    const preErase = async () =>
-      (
-        await f.worker(
-          new Request("http://worker.example/internal/voice/purge-user", {
-            method: "POST",
-            headers: { Authorization: `Bearer ${PURGE_SECRET}` },
-            body: JSON.stringify({
-              operation_id: operationId,
-              user_id: userId,
-              phase: "pre-erase",
-            }),
-          }),
-        )
-      ).json();
-    const rows = async () =>
-      (
-        await f.local.db.query(
-          sql`SELECT 1 FROM voice_recordings WHERE user_id=${userId}`,
-        )
-      ).length;
-    // The recording changed just now, so the first call only marks.
-    expect(await preErase()).toEqual({ finished: false });
-    await f.local.db.query(
-      sql`UPDATE voice_accounts SET writes_settle_at=now()-interval '1 second' WHERE user_id=${userId}`,
-    );
-    // The sweep deletes the object and leaves a second less than the margin:
-    // no batch starts, and the call says it got somewhere.
-    let afterSweep = 0;
-    sweep.mockImplementation(async (prefix, options) => {
-      const done = await deletePrefix.call(f.gcs.client, prefix, options);
-      if (!afterSweep)
-        setSystemTime(
-          new Date(Date.now() + PURGE_BUDGET_MS - PURGE_STEP_MIN_MS + 1_000),
-        );
-      afterSweep = transaction.mock.calls.length;
-      return done;
-    });
-    expect(await preErase()).toEqual({ finished: false, more: true });
-    expect(transaction.mock.calls.length).toBe(afterSweep);
-    expect([f.gcs.under(`audio/${userId}/`).length, await rows()]).toEqual([
-      0, 1,
-    ]);
-    // The next call, with its own budget, deletes the rows.
-    setSystemTime();
-    sweep.mockRestore();
-    expect(await preErase()).toEqual({ remaining: 0 });
-    expect(await rows()).toBe(0);
-  } finally {
-    setSystemTime();
-    sweep.mockRestore();
-    transaction.mockRestore();
-    printed.mockRestore();
     await f.local.dispose();
   }
 });

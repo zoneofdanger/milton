@@ -26,7 +26,7 @@ import {
 } from "@milton/voice/types";
 import { bodyJson, boundRequest, loggedFront, rebuildRequest } from "../http";
 import { database, StoreError, type StoreBindings } from "../store";
-import { dataRejected, statementCancelled } from "../store/database";
+import { dataRejected } from "../store/database";
 import { logUnexpected } from "../error-log";
 import { GoogleError, networkFailure } from "./google";
 import {
@@ -39,6 +39,7 @@ import {
   type GcsClient,
 } from "./gcs";
 import { inPool } from "./pool";
+import { PURGE_BUDGET_MS } from "./purge-client";
 import { WORKER_SECRET_HEADER, type TaskQueue } from "./tasks";
 import {
   OVERDUE_LINE_SECONDS,
@@ -65,6 +66,8 @@ export interface VoiceWorkerDeps {
   windowConcurrency?: number;
   /** The clock a stage's deadline is read against; tests set it. */
   now?: () => number;
+  /** Waits `ms`: a pre-erase's wait for writes in flight; tests set it. */
+  sleep?: (ms: number) => Promise<void>;
 }
 export type VoiceWorkerSecrets = {
   workerSecret: string;
@@ -100,52 +103,18 @@ export const STAGE_TAIL_MS = 30_000 + 60_000 + 80_000;
 /** Every storage delete after a publish (the windows' copies and, under
  * delete_after_stt, the audio) shares this; what is left is the reaper's. */
 export const CLEANUP_STORAGE_MS = 40_000;
-/** Everything one purge call does, its storage calls and its database
- * statements (each statement's timeout set to what is left of it before it
- * runs, and none started once it is spent: store.ts, bounded), happens
- * within this, but for forgetting ended upload sessions (UPLOAD_CLEAR_MS)
- * and a step's COMMIT; a call that runs out answers not finished, keeping
- * what it did (purge says which answer). The check of the deletion it names
- * is its first statement. Sized from the shortest caller: milton-app's 60 s
- * request may make two purge calls (pre-erase and post-erase) besides
- * Stripe's, so each must fit 30 s with its answer (purge-client.ts,
- * PURGE_TIMEOUT_MS); 20 s leaves 10 s of that for the statement running at
- * the end, the clear, the ID token and the reply. At DELETE_CONCURRENCY
- * (gcs.ts) and a typical 50 ms a delete (not measured here), 20 s deletes
- * about 6,000 objects. */
-export const PURGE_BUDGET_MS = 20_000;
-/** What a pre-erase keeps for forgetting the upload sessions it ended: no
- * abort starts once this little of PURGE_BUDGET_MS is left, and the clear,
- * one UPDATE by key of the recordings this call ended, has this long from
- * when it starts whatever the budget left, so aborts that landed are
- * recorded and counted rather than redone. It takes milliseconds; 2 s covers
- * a slow connection. An abort already running may hold the pool to the
- * budget's end, so the clear can end this long after it, inside the 10 s
- * PURGE_BUDGET_MS leaves of PURGE_TIMEOUT_MS. */
-export const UPLOAD_CLEAR_MS = 2_000;
 /** Recordings a pre-erase deletes per statement. A recording's rows are
  * mostly its segments: a 4-hour call is a few thousand, with about 110
  * search chunks, removed through their foreign keys' indexes
  * (voice_segments_speaker, 0020). Measured on a local PostgreSQL 18
  * (2026-12-16, 200 recordings of 4 speakers, 4,000 segments and 110 chunks
  * each, warm cache): 20 recordings took 57 to 68 ms a statement, 50 took 133
- * to 200 ms and 100 took 276 to 335 ms. 50 leaves about a hundredfold margin
- * under the statement's bound (what is left of PURGE_BUDGET_MS, at most
- * 20 s) for Neon's slower storage and a cold cache, not measured there. The
- * call deletes batches while its budget lasts and answers not finished with
- * rows left, so its caller calls again, each call keeping what it deleted.
- * Without this the erase's one cascade from users could outrun its 20 s
- * timeout on a large account and never finish. */
+ * to 200 ms and 100 took 276 to 335 ms. 50 leaves over a hundredfold margin
+ * under the voice login's 30 s statement timeout for Neon's slower storage
+ * and a cold cache, not measured there. Without batches the erase's one
+ * cascade from users could outrun its 20 s timeout on a large account and
+ * never finish. */
 export const PURGE_ROW_BATCH = 50;
-/** No database step of a purge call after its first (marking the account,
- * a batch of PURGE_ROW_BATCH) starts with less than this of PURGE_BUDGET_MS
- * left: such a step's statements would be bounded by the few milliseconds
- * left, so it would almost always be cancelled and rolled back, work wasted.
- * Ten times the slowest measured batch (above), a margin for Neon's slower
- * storage and a cold cache. A step started with this much left that still
- * runs out is cut off at the budget. The call answers not finished instead,
- * keeping what it did, and the next call goes on. */
-export const PURGE_STEP_MIN_MS = 2_000;
 /** Recordings one reap pass looks at, of each kind. */
 export const REAP_BATCH = 50;
 /** Objects one list page checks (1,000, the most Cloud Storage returns),
@@ -277,31 +246,16 @@ export const stageOverdueLine = (stage: "transcribe" | "summarize") =>
     stage,
   });
 
-/** The line printed when a purge call ends on its time (PURGE_BUDGET_MS
- * spent, a call or statement stopped by it) and answers not finished. A WARNING, so repeated cut-offs (a bucket or
- * database too slow for the budget) show in the log without paging; the
- * phase only, never the account or operation. */
-export const purgeOutOfTimeLine = (phase: "pre-erase" | "post-erase") =>
-  JSON.stringify({
-    severity: "WARNING",
-    message: "voice_purge_out_of_time",
-    phase,
-  });
-
 /** Whether `error` is a call stopped because its budget ran out, rather
- * than a fault: a timed-out or aborted call (a fetch, or a statement not
- * started past its deadline: store.ts, bounded) once the budget is `spent`
- * and, where `statements` were bounded by that budget, a statement the
- * database cancelled once it is spent. With budget left the same errors are
- * faults: a metadata token's own 5 s timeout (google.ts), a statement
- * cancelled for another reason. */
-const stoppedByBudget = (error: unknown, spent: boolean, statements: boolean) =>
+ * than a fault: a timed-out or aborted call once the budget is `spent`.
+ * With budget left the same errors are faults: a metadata token's own 5 s
+ * timeout (google.ts), for one. */
+const stoppedByBudget = (error: unknown, spent: boolean) =>
   spent &&
-  ((typeof error === "object" &&
-    error !== null &&
-    "name" in error &&
-    (error.name === "TimeoutError" || error.name === "AbortError")) ||
-    (statements && statementCancelled(error)));
+  typeof error === "object" &&
+  error !== null &&
+  "name" in error &&
+  (error.name === "TimeoutError" || error.name === "AbortError");
 
 /** The line printed for a stage task whose body does not parse: a broken
  * task shape (an enqueue and the worker disagreeing), which would otherwise
@@ -354,6 +308,9 @@ export function createVoiceWorker(
     const parsed = schema.safeParse(bodyJson(await bounded.arrayBuffer()));
     return parsed.success ? parsed.data : undefined;
   };
+  const sleep =
+    deps.sleep ??
+    ((ms: number) => new Promise<void>((done) => setTimeout(done, ms)));
 
   /** Queues a stage's next try, recorded first: a lost enqueue is queued
    * again by the reaper once the try is overdue (store.ts, DUE), under the
@@ -615,152 +572,81 @@ export function createVoiceWorker(
     return reply({ status: published ? "ready" : "discarded" });
   }
 
-  /** pre-erase: the account is marked deleting, so no stage publishes and
-   * no request writes; every tracked upload is ended (a failure fails the
-   * call, the sessions of recordings not wholly ended kept for its retry);
-   * then, once no write that passed its check before the marking can still
-   * land (store.ts, markDeleting), its objects are deleted and its
-   * recordings deleted in batches (PURGE_ROW_BATCH). It answers not
-   * finished, keeping what it did: 200 { finished: false, more: true } when
-   * its budget ran out after it ended or deleted something (another call may
-   * go on at once); 200 { finished: false } when it ran out having done
-   * nothing, or while such a write could still land; and { remaining: n }
-   * when objects were left after it deleted some (none left, 0; none
-   * deleted, plain not finished). Its caller records the pre-erase, and erases the
-   * account, only once it answers { remaining: 0 }, so the erase never waits
-   * inside a request. post-erase (once its rows are gone) sweeps once, at
-   * once, and says how much remains. Every step
-   * shares one budget (PURGE_BUDGET_MS), and running out of it is not
-   * finished. Not finished is expected (a deletion with a recording in
-   * flight waits ACCOUNT_SETTLE_SECONDS), so it is a 200, never an ERROR
-   * request line: a 5xx from this route means a fault. */
+  /** One purge call (docs/voice.md, "Deletion"). pre-erase: the account is
+   * marked deleting, so no stage publishes and no request writes; every
+   * tracked upload is ended (a failed abort fails the call, the sessions of
+   * recordings not wholly ended kept for its retry); it waits until no write
+   * that passed its check before the marking can still land (store.ts,
+   * markDeleting), then deletes the account's objects and its recordings in
+   * batches (PURGE_ROW_BATCH). post-erase, once the rows are gone, deletes
+   * the objects again. Either answers 200 { finished: true } once nothing is
+   * left, or 200 { finished: false }, keeping what it did, when
+   * PURGE_BUDGET_MS is spent (checked between batches) or objects remain
+   * that it could not delete. Not finished is expected, never an ERROR line:
+   * a 5xx from this route means a fault. */
   async function purge({
     operation_id: operationId,
     user_id: userId,
     phase,
   }: z.infer<typeof purgeInput>) {
     const deadline = Date.now() + PURGE_BUDGET_MS;
-    const budget = AbortSignal.timeout(PURGE_BUDGET_MS);
-    const left = () => deadline - Date.now();
-    const spent = () => budget.aborted || left() <= 0;
+    const spent = () => Date.now() >= deadline;
     const unfinished = () => reply({ finished: false });
-    // Objects and rows this call deleted, and recordings whose uploads it
-    // ended.
-    let progress = 0;
-    const deleted = () => void progress++;
-    // Out of time: `more` only after progress, as only then would another
-    // call at once get further; with none (a storage call that hung, a
-    // database too slow) its caller stops, and the next attempt tries again.
-    const outOfBudget = () => {
-      console.log(purgeOutOfTimeLine(phase));
-      return reply(
-        progress > 0 ? { finished: false, more: true } : { finished: false },
-      );
-    };
-    // Forgetting ended upload sessions has a bound of its own, not the
-    // budget's, so its failure, its own timeout included, is a fault.
-    let unclear: unknown;
-    try {
-      // Only a deletion of this account at this phase's step: anything else
-      // touches nothing.
-      if (
-        !(await store.verifyPurgeOperation(
-          operationId,
-          userId,
-          phase,
-          deadline,
-        ))
-      )
-        return reply({ error: "forbidden" }, 403);
-      if (phase === "pre-erase") {
-        if (left() < PURGE_STEP_MIN_MS) return outOfBudget();
-        const marked = await store.markDeleting(userId, deadline);
-        // Upload sessions ended through the bounded pool, each recording's
-        // forgotten once all of its own are, so a call stopped part-way
-        // (its budget, or one abort failing) is not started over.
-        const ended: string[] = [];
-        let failure: unknown;
-        let complete = true;
-        try {
-          ({ complete } = await inPool(
-            marked.sessions.length,
-            DELETE_CONCURRENCY,
-            async (n) => {
-              const { id, uris } = marked.sessions[n]!;
-              for (const uri of uris)
-                await deps.gcs.abortUploadSession(uri, { signal: budget });
-              ended.push(id);
-            },
-            { canStart: () => !budget.aborted && left() > UPLOAD_CLEAR_MS },
-          ));
-        } catch (error) {
-          failure = error;
-        }
-        // Sessions already ended are forgotten (and counted) even when the
-        // aborts ran to the budget's end. An abort's fault is answered first,
-        // then the clear's, then an abort stopped by the budget.
-        if (ended.length)
-          try {
-            await store.clearUploadSessions(
-              userId,
-              ended,
-              Date.now() + UPLOAD_CLEAR_MS,
-            );
-            progress += ended.length;
-          } catch (error) {
-            unclear = error;
-          }
-        if (failure !== undefined && !stoppedByBudget(failure, spent(), true))
-          throw failure;
-        if (unclear !== undefined) throw unclear;
-        if (failure !== undefined) throw failure;
-        if (!complete) return outOfBudget();
-        // Writes that passed their check before the marking may still land:
-        // not finished until they cannot, and nothing swept or deleted
-        // before then, as a later call would have to sweep again.
-        if (marked.settleMs > 0) return unfinished();
+    // Only a deletion of this account at this phase's step: anything else
+    // touches nothing.
+    if (!(await store.verifyPurgeOperation(operationId, userId, phase)))
+      return reply({ error: "forbidden" }, 403);
+    if (phase === "pre-erase") {
+      const marked = await store.markDeleting(userId);
+      // Each recording's sessions are forgotten once all of its own are
+      // ended, even in a call where another abort failed, so a retry does
+      // not start over.
+      const ended: string[] = [];
+      let ending: { complete: boolean };
+      try {
+        ending = await inPool(
+          marked.sessions.length,
+          DELETE_CONCURRENCY,
+          async (n) => {
+            const { id, uris } = marked.sessions[n]!;
+            for (const uri of uris) await deps.gcs.abortUploadSession(uri);
+            ended.push(id);
+          },
+          { canStart: () => !spent() },
+        );
+      } finally {
+        if (ended.length) await store.clearUploadSessions(userId, ended);
       }
-      // One sweep: a prefix past DELETE_PREFIX_LIMIT (gcs.ts) answers
-      // what remains, and the caller calls again.
-      let remaining = 0;
-      for (const prefix of accountPrefixes(userId))
-        remaining += (
-          await deps.gcs.deletePrefix(prefix, {
-            signal: budget,
-            onDeleted: deleted,
-          })
-        ).remaining;
-      if (phase === "pre-erase") {
-        // A batch short of full was the last.
-        for (;;) {
-          if (left() < PURGE_STEP_MIN_MS) return outOfBudget();
-          const rows = await store.deleteRecordings(
-            userId,
-            PURGE_ROW_BATCH,
-            deadline,
-          );
-          progress += rows;
-          if (rows < PURGE_ROW_BATCH) break;
-        }
-      }
-      // Objects left though this call deleted nothing: another call at once
-      // would find the same, so plain not finished, as a call that got
-      // nowhere for lack of time answers, and the next attempt tries again.
-      if (remaining > 0 && progress === 0) return unfinished();
-      return reply({ remaining });
-    } catch (error) {
-      // Out of time: the budget spent, and the call stopped by it (a storage
-      // call, or a statement cut off at what was left: store.ts, bounded).
-      // Not finished, and the caller calls again. Anything else is a fault:
-      // a refusal or an outage near the budget's end, or a timeout or cancel
-      // with budget left, is still a 5xx.
-      if (
-        (unclear !== undefined && error === unclear) ||
-        !stoppedByBudget(error, spent(), true)
-      )
-        throw error;
-      return outOfBudget();
+      if (!ending.complete) return unfinished();
+      // Writes that passed their check before the marking may still land:
+      // nothing is swept before they cannot, as that sweep would have to be
+      // made again.
+      if (marked.settleMs > deadline - Date.now()) return unfinished();
+      if (marked.settleMs > 0) await sleep(marked.settleMs);
     }
+    // A prefix past DELETE_PREFIX_LIMIT (gcs.ts) says what remains, and the
+    // next pass goes on.
+    for (;;) {
+      let remaining = 0;
+      let deleted = 0;
+      for (const prefix of accountPrefixes(userId)) {
+        const prefixResult = await deps.gcs.deletePrefix(prefix);
+        remaining += prefixResult.remaining;
+        deleted += prefixResult.deleted;
+      }
+      if (remaining === 0) break;
+      // Objects left though this pass deleted none: another would find the
+      // same, so the deletion's next attempt tries again.
+      if (deleted === 0 || spent()) return unfinished();
+    }
+    // A batch short of full was the last.
+    if (phase === "pre-erase")
+      while (
+        (await store.deleteRecordings(userId, PURGE_ROW_BATCH)) ===
+        PURGE_ROW_BATCH
+      )
+        if (spent()) return unfinished();
+    return reply({ finished: true });
   }
 
   /** One pass of upkeep, each kind bounded and each item on its own, so
@@ -887,7 +773,7 @@ export function createVoiceWorker(
     /** The budget running out is the pass ending, not a failure. Its
      * statements are bounded by the login, not this budget. */
     const outOfTime = (error: unknown) =>
-      stoppedByBudget(error, budget.aborted || !inBudget(), false);
+      stoppedByBudget(error, budget.aborted || !inBudget());
     let deleted = 0;
     // The last object name examined: the listing resumes at it (startOffset
     // includes it, so it is skipped), or at the top when null.

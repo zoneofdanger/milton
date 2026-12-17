@@ -1067,6 +1067,11 @@ test("pre-erase stops publishing, ends uploads and empties storage; post-erase c
     expect(await purge("post-erase")).toEqual({ remaining: 1 });
     expect(f.gcs.under(`audio/${userId}/`)).toHaveLength(1);
     expect(await purge("post-erase")).toEqual({ remaining: 0 });
+    // Objects left and none deleted: plain not finished, so its caller
+    // does not call again at once.
+    f.gcs.limits.deletePrefix = 0;
+    f.gcs.put(`audio/${userId}/${late}/stuck.flac`, mic);
+    expect(await purge("post-erase")).toEqual({ finished: false });
     f.gcs.limits.deletePrefix = Number.POSITIVE_INFINITY;
     // A call that runs out of time is not finished, with one WARNING line
     // naming only the phase: a storage call, or a statement the database

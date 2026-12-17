@@ -531,8 +531,9 @@ spend without bound.
     cascade from `users` (the app login's statement timeout) has little left on a
     large account. The erase refuses to run until the pre-erase is on record.
   - post-erase, once the rows are gone: nothing can still land, so it makes up to 5
-    sweeps of those prefixes at once and answers what remains (`{"remaining":n}`); the
-    deletion goes on only when nothing does. So once an account's deletion completes no object of it
+    sweeps of those prefixes at once and answers what remains (`{"remaining":n}`, or
+    `{"finished":false}` when objects remain and it deleted none); the deletion goes on
+    only when nothing does. So once an account's deletion completes no object of it
     exists or can appear; a recording's deletion is confirmed the same way, from a
     clear begun at least `RECORDING_SETTLE_SECONDS` after `deleted_at` (it bounds the
     deletion's own transaction, a dozen statements each ended by the voice login's
@@ -558,12 +559,12 @@ spend without bound.
     run (under its `TASK_TIMEOUT_MS`), which starts no operation after `BUDGET_MS`
     (room for one operation: Stripe's calls and two purge calls). A call of either
     phase that ran out of its budget after deleting something (objects or rows) answers
-    `{"finished":false,"more":true}` (objects left, `{"remaining":n}`, is read the same
-    way), and its caller calls again at once while its deadline leaves room for another
+    `{"finished":false,"more":true}` (objects left after it deleted some, `{"remaining":n}`,
+    is read the same way), and its caller calls again at once while its deadline leaves room for another
     call, up to `PURGE_CALLS_PER_PHASE` calls a phase in one advance, so a large account finishes
     in one `milton-finish` run or a few rather than one slice per run. One that ran out
-    having deleted nothing (a storage call that hung, a database too slow) answers
-    `{"finished":false}` alone, as waiting for writes to settle does; that, or a 429,
+    having deleted nothing (a storage call that hung, a database too slow), or left
+    objects it could not delete, answers `{"finished":false}` alone, as waiting for writes to settle does; that, or a 429,
     ends the attempt, as another call at once could only wait or hang again. A deletion
     stopped this way is not finished and its next attempt goes on.
   - Not finished is expected, not a fault: the worker answers it 200 (a 5xx from the

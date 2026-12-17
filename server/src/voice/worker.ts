@@ -601,7 +601,8 @@ export function createVoiceWorker(
    * its budget ran out after it ended or deleted something (another call may
    * go on at once); 200 { finished: false } when it ran out having done
    * nothing, or while such a write could still land; and { remaining: n }
-   * when objects were left. Its caller records the pre-erase, and erases the
+   * when objects were left after it deleted some (none left, 0; none
+   * deleted, plain not finished). Its caller records the pre-erase, and erases the
    * account, only once it answers { remaining: 0 }, so the erase never waits
    * inside a request. post-erase (once its rows are gone) sweeps at once,
    * until nothing is left, and says how much remains. Every step
@@ -709,6 +710,10 @@ export function createVoiceWorker(
           if (rows < PURGE_ROW_BATCH) break;
         }
       }
+      // Objects left though this call deleted nothing: another call at once
+      // would find the same, so plain not finished, as a call that got
+      // nowhere for lack of time answers, and the next attempt tries again.
+      if (remaining > 0 && progress === 0) return unfinished();
       return reply({ remaining });
     } catch (error) {
       // Out of time: the budget spent, and the call stopped by it (a storage

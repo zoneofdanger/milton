@@ -798,6 +798,8 @@ final class AppModel {
         case "unknown recording": "This recording is no longer on this Mac."
         case "reupload": "Not uploaded: starting it again under a new id failed too. It is kept on this Mac and tried again later."
         case RecordingState.recording.rawValue: "Not uploaded: it is still being recorded or saved on this Mac."
+        case "verification: " + Packager.noAudio:
+            "None of its audio is left on this Mac, so there is nothing to upload. It is removed from this list."
         default: "Not uploaded: \(why). It is kept on this Mac."
         }
     }

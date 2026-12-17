@@ -574,6 +574,24 @@ public enum Packager {
             try journal.setState(id, .damaged, from: [.sealed], reason: "packaging", error: why)
             throw VoiceError.verification(why)
         }
+        // What the person accepted with Upload anyway (`damage_accepted`): a segment whose
+        // audio is gone is gone, so it is never a reason to hold the recording again. Holding
+        // it would only loop, since the next Upload anyway finds the same loss.
+        let accepted = rec.sealedReason == "damage_accepted"
+        /// Whether `s` gives this recording no audio to send: provably empty (`provenEmpty`),
+        /// or, once the damage is accepted, a sealed or recovered segment whose place on its
+        /// track holds no frame (recovery found none in its file, or it was sealed empty) or
+        /// whose file is provably gone or no longer than its header. A file that cannot be
+        /// looked at is never nothing: it is held below, kept as found.
+        func holdsNothing(_ s: RecoveryJournal.SegmentRow) -> Bool {
+            if CrashRecovery.provenEmpty([s]) { return true }
+            guard accepted, s.state == "sealed" || s.state == "recovered" else { return false }
+            if (s.framesFinal ?? 0) == 0 { return true }
+            let found: stat?
+            do { found = try FileProbe.status(s.path) } catch { return false } // could not find out
+            guard let st = found else { return true } // provably gone
+            return st.st_mode & S_IFMT == S_IFREG && Int64(st.st_size) <= CAFSegmentWriter.headerBytes
+        }
         // Only sealed and recovered segments are read below: one still `open` in the journal
         // would be left out of the FLAC unmarked. Unless it provably holds nothing, the
         // recording is held; Upload anyway recovers it first.
@@ -581,20 +599,25 @@ public enum Packager {
         if !unsealed.isEmpty, !CrashRecovery.provenEmpty(unsealed) {
             try holdUnreadable(unsealed.map { URL(fileURLWithPath: $0.path).lastPathComponent + " was never sealed" }.joined(separator: "; "))
         }
-        if frameCounts.values.reduce(0, +) == 0 {
-            guard CrashRecovery.provenEmpty(segs) else {
+        if frameCounts.values.reduce(0, +) == 0 || segs.allSatisfy(holdsNothing) {
+            guard segs.allSatisfy(holdsNothing) else {
                 try holdUnreadable("none of its audio can be read, though its files are not empty or frames were saved")
             }
-            // Nothing was captured on any track: no audio to keep, so the recording closes.
+            // No track has any audio (nothing was captured, or all of it is lost and the
+            // person accepted that): nothing to keep or send, so the recording closes.
             try journal.discard(id, reason: "no_audio")
-            throw VoiceError.verification("no audio recorded")
+            throw VoiceError.verification(Self.noAudio)
         }
         if rec.captureMode == .dualTrack, (frameCounts["system"] ?? 0) == 0 {
-            guard CrashRecovery.provenEmpty(segs.filter { $0.track == "system" }) else {
+            let system = segs.filter { $0.track == "system" }
+            if CrashRecovery.provenEmpty(system) {
+                // Nothing was ever saved on it (the tap never delivered): mic only.
+                tracks = ["mic"]
+                try journal.run("UPDATE recordings SET capture_mode='mic_only' WHERE id=?", [.text(id)])
+            } else if !system.allSatisfy(holdsNothing) {
                 try holdUnreadable("its system audio cannot be read, though its files are not empty or frames were saved")
             }
-            tracks = ["mic"]
-            try journal.run("UPDATE recordings SET capture_mode='mic_only' WHERE id=?", [.text(id)])
+            // Otherwise what it saved is lost and the person accepted that: silence, below.
         }
         // A track this recording already has a proved FLAC for (an earlier pass encoded and
         // verified it, then stopped before the recording became `encoded`) keeps that file: it
@@ -653,22 +676,26 @@ public enum Packager {
         // or not; a trim names a mic sample, which the common timeline may have moved later.
         let trimmed = trimFrames.map { alignment?.reference.outputIndex(ofSample: $0) ?? $0 }
         let maxFrames = min(trimmed ?? RecordingLimits.maxTrackFrames, RecordingLimits.maxTrackFrames)
-        // A track left with no audio at all (every segment of it lost) in a recording whose
-        // damage the person accepted is sent as silence as long as the other track, so the
-        // other party's audio still uploads and the transcript has no speech on this one (the
-        // server takes a silent track: it finds no speech in it and transcribes the other).
+        // A track left with no audio at all (every segment of it lost in a recording whose
+        // damage the person accepted, or none ever saved on a mic) is sent as silence as long
+        // as the other track, so the other party's audio still uploads and the transcript has
+        // no speech on this one (the server takes a silent track: it finds no speech in it and
+        // transcribes the other).
         var silent: [String] = []
         for track in tracks {
             try cancel.check()
             if let kept = proved[track] { results.append(kept); continue }
             do { results.append(try produce(track, silence: nil)) } catch is NoSamples {
-                guard rec.sealedReason == "damage_accepted" else { throw VoiceError.verification("no \(track) audio recorded") }
+                guard accepted || segs.filter({ $0.track == track }).allSatisfy(holdsNothing) else {
+                    throw VoiceError.verification("no \(track) audio recorded")
+                }
                 silent.append(track)
             }
         }
         if !silent.isEmpty {
-            // No audio on any track: nothing to send, as before.
-            guard let length = results.map(\.samples).max(), length > 0 else { throw VoiceError.verification("no audio recorded") }
+            // No audio on any track: nothing to send. (Every segment holding nothing closed the
+            // recording above; this is only a file changing under packaging meanwhile.)
+            guard let length = results.map(\.samples).max(), length > 0 else { throw VoiceError.verification(Self.noAudio) }
             for track in silent { results.append(try produce(track, silence: length)) }
             results.sort { a, b in tracks.firstIndex(of: a.track)! < tracks.firstIndex(of: b.track)! }
         }
@@ -733,6 +760,11 @@ public enum Packager {
                     remaining -= Int64(chunk.count)
                 }
             }
+            // A track shorter than one of the encoder's blocks is padded with silence at its end
+            // to one block (`FLACCodec.blockFrames`): otherwise its FLAC holds no audio frame at all.
+            if encoder.samplesWritten > 0, encoder.samplesWritten < FLACCodec.blockFrames {
+                try emit([Int16](repeating: 0, count: Int(FLACCodec.blockFrames - encoder.samplesWritten)))
+            }
             let written = encoder.samplesWritten
             encoder.finish()
             guard written > 0 else { throw NoSamples() }
@@ -754,6 +786,9 @@ public enum Packager {
 
     /// A track that gave no sample to encode.
     struct NoSamples: Error {}
+
+    /// Why packaging closed a recording (`VoiceError.verification`): no track has any audio.
+    public static let noAudio = "no audio recorded"
 
     /// The FLAC `row` names, when it is the one an earlier pass proved: its journaled size,
     /// SHA-256 and CRC32C (written only after the proof) match the file, and it is the voice

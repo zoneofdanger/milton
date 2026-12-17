@@ -466,6 +466,126 @@ final class CrashRecoveryTests: TempDirTestCase {
         XCTAssertTrue(decoded[28_000..<32_000].allSatisfy { $0 == 0 }, "the shortened segment's place ends in silence")
         XCTAssertTrue(TestSignal.matches(track: "mic", Array(decoded[32_000...]), from: 32_000), "the last second is all there")
     }
+
+    /// Upload anyway over every way one track's only segment can be found after a crash, the
+    /// other track intact: {mic, system} x {open, sealed} x {intact, missing, truncated, longer,
+    /// unreadable} x {no frame made durable, some}. Each case uploads FLACs holding exactly
+    /// what was readable on disk within the segment's place (a track with none goes as
+    /// silence; a system track that never saved a frame may leave a mic-only recording), or
+    /// is held saying why a second Upload anyway cannot help. Never held again for a loss the
+    /// person accepted. Last, both tracks lost: the recording closes as holding no audio.
+    func testUploadAnywayOverEveryWayASegmentCanBeFound() async throws {
+        enum File: CaseIterable { case intact, missing, truncated, longer, unreadable }
+        let written = 8_000 // frames the writer put in a segment holding any
+        let silence = { (n: Int) in [Int16](repeating: 0, count: n) }
+
+        /// A dual-track recording left `recording` by a crash; `make` adds its segments.
+        func leftOpen(_ make: (RecoveryJournal, String) throws -> Void) throws -> (RecoveryJournal, String, UploadManager, FakeVoiceBackend) {
+            let j = try RecoveryJournal(directory: tmp.appendingPathComponent(UUID().uuidString))
+            let id = UUID().uuidString.lowercased()
+            try FileManager.default.createDirectory(at: j.recordingDirectory(id), withIntermediateDirectories: true)
+            try j.insertRecording(id: id, captureMode: .dualTrack, recordedAt: Date(), accountKey: "key:a")
+            try make(j, id)
+            let backend = FakeVoiceBackend()
+            let api = VoiceAPIClient(baseURL: URL(string: "https://voice.test")!, transport: backend, auth: StaticAuth())
+            return (j, id, UploadManager(journal: j, api: api, storage: backend, pause: { _ in }), backend)
+        }
+        /// One segment as its writer left it: `frames` of the test signal, sealed or open.
+        @discardableResult
+        func segment(_ j: RecoveryJournal, _ id: String, _ track: String, frames: Int, sealed: Bool, durable: Int64) throws -> URL {
+            let url = j.recordingDirectory(id).appendingPathComponent("\(track)-00000.caf")
+            let w = try CAFSegmentWriter(url: url)
+            try w.append(TestSignal.block(track: track, from: 0, count: frames))
+            if sealed { try w.seal() }
+            _ = try j.run("""
+              INSERT INTO segments(recording_id, track, seq, path, start_sample, state, frames_durable, frames_final, sha256)
+              VALUES(?,?,0,?,0,?,?,?,?)
+              """, [.text(id), .text(track), .text(url.path), .text(sealed ? "sealed" : "open"), .int(durable),
+                    sealed ? .int(Int64(frames)) : .null, sealed ? .text(try FileDigest.sha256Hex(smallFile: url)) : .null])
+            return url
+        }
+
+        for track in ["mic", "system"] { for sealed in [false, true] { for file in File.allCases { for durable in [false, true] {
+            let label = "\(track) \(sealed ? "sealed" : "open") \(file) durable \(durable ? ">0" : "0")"
+            let other = track == "mic" ? "system" : "mic"
+            // A sealed segment's durable count is its final one, so "none durable" is one sealed empty.
+            let frames = sealed && !durable ? 0 : written
+            var url: URL!
+            let (j, id, manager, backend) = try leftOpen { j, id in
+                try segment(j, id, other, frames: written, sealed: true, durable: Int64(written))
+                url = try segment(j, id, track, frames: frames, sealed: sealed, durable: sealed ? Int64(frames) : durable ? 4_000 : 0)
+            }
+            // What is readable on disk from its segment: real frames, then silence to the end of
+            // a sealed segment's place (a sealed file's extra bytes were never recorded audio).
+            var readable = 0
+            switch file {
+            case .intact: readable = frames
+            case .missing: try FileManager.default.removeItem(at: url)
+            case .truncated: // short of its durable or sealed frames; part of a header when it had none
+                readable = min(frames, 2_000)
+                try FileManager.default.removeItem(at: url)
+                try Data(Data(CAFSegmentWriter.header(dataChunkSize: -1)) + PCM.littleEndianBytes(TestSignal.block(track: track, from: 0, count: readable)[...]))
+                    .prefix(readable > 0 ? Int(CAFSegmentWriter.headerBytes) + readable * 2 : 40).write(to: url)
+            case .longer: // more frames than journaled, and a torn trailing byte
+                readable = sealed ? frames : frames + 1_000
+                let h = try FileHandle(forWritingTo: url)
+                try h.seekToEnd()
+                try h.write(contentsOf: PCM.littleEndianBytes(TestSignal.block(track: track, from: Int64(frames), count: 1_000)[...]) + Data([0x7F]))
+                try h.close()
+            case .unreadable: try FileManager.default.setAttributes([.posixPermissions: 0], ofItemAtPath: url.path)
+            }
+            var expected = TestSignal.block(track: track, from: 0, count: readable) + silence(sealed ? max(0, frames - readable) : 0)
+            // A track shorter than one FLAC block ends in silence to one block.
+            if !expected.isEmpty { expected += silence(max(0, Int(FLACCodec.blockFrames) - expected.count)) }
+
+            _ = try CrashRecovery.recoverAll(j, cancel: Cancellation()) // the launch's hold
+            XCTAssertEqual(try j.recording(id)?.state, .damaged, label)
+            let first = await manager.retry(id, accountKey: "key:a") // Upload anyway
+            if first == .finalizedAndDeleted(status: "transcribing") {
+                XCTAssertNotEqual(file, .unreadable, label)
+                let serverID = try XCTUnwrap(j.recording(id)).serverID
+                func uploaded(_ t: String) throws -> [Int16]? {
+                    guard let data = backend.objects["staging/\(serverID)/\(t).flac"] else { return nil }
+                    let flac = tmp.appendingPathComponent("\(UUID().uuidString).flac")
+                    try data.write(to: flac)
+                    return try FLACCodec.decode(flac)
+                }
+                XCTAssertEqual(try uploaded(other), TestSignal.block(track: other, from: 0, count: written), label)
+                let sent = try uploaded(track)
+                if expected.isEmpty {
+                    // Nothing readable: silence as long as the other track, or no system track at all.
+                    XCTAssertTrue(sent == silence(written) || (sent == nil && track == "system"), "\(label): \(sent?.count ?? -1)")
+                } else {
+                    XCTAssertEqual(sent, expected, label)
+                }
+            } else {
+                // Held: only for a file that cannot be read, saying so, and a second Upload
+                // anyway says why it cannot help rather than loop.
+                let held = try XCTUnwrap(j.recording(id))
+                XCTAssertEqual(file, .unreadable, "\(label): \(first) \(held.lastError ?? "")")
+                XCTAssertEqual(held.state, .damaged, label)
+                _ = await manager.retry(id, accountKey: "key:a")
+                let again = try XCTUnwrap(j.recording(id))
+                XCTAssertTrue(again.state != held.state || again.lastError?.contains("cannot be uploaded") == true,
+                              "\(label): \(again.lastError ?? "")")
+                XCTAssertEqual(backend.chunkPuts, 0, label)
+                try? FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: url.path)
+            }
+        }}}}
+
+        // Both tracks' audio lost, some of it made durable: nothing to send, so once the person
+        // accepts that, the recording closes rather than being held again.
+        let (j, id, manager, backend) = try leftOpen { j, id in
+            for t in ["mic", "system"] {
+                try FileManager.default.removeItem(at: try segment(j, id, t, frames: written, sealed: false, durable: 4_000))
+            }
+        }
+        _ = try CrashRecovery.recoverAll(j, cancel: Cancellation())
+        let closed = await manager.retry(id, accountKey: "key:a")
+        XCTAssertEqual(closed, .preserved("verification: \(Packager.noAudio)"))
+        XCTAssertEqual(try j.recording(id)?.state, .discarded)
+        XCTAssertEqual(backend.requestCount, 0)
+    }
 }
 
 /// What the app reads and writes through `LocalStore`, the one way its main actor reaches

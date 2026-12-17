@@ -350,7 +350,7 @@ signed for distribution yet; the voice API it calls has been live since 2026-12-
   recording held), seals the recording, and it is trimmed and encoded, its encode proved lossless,
   and uploaded; with an unreadable segment it refuses and the recording stays held with
   that file as found (finalize would delete it with the folder), for Reveal Audio or
-  Discard. Only a recording whose files prove it holds no audio
+  Discard. Until the person accepts its damage, only a recording whose files prove it holds no audio
   (`CrashRecovery.provenEmpty`: no frame journaled, and every segment file absent or no
   longer than its 68-byte header, which the writer writes before any sample) is sealed
   and closed by packaging as holding no audio.
@@ -376,19 +376,32 @@ signed for distribution yet; the voice API it calls has been live since 2026-12-
   nothing after it moves later or is cut off at the 4-hour limit or the trim), and one that
   holds less is followed by silence to its place's end. A track left with no audio at all
   (every segment of it lost) goes as silence as long as the other track, so the other
-  side's audio still uploads and Milton finds no speech on the silent one; a recording with
-  no audio on any track is not uploaded. A segment file that is there but cannot be
+  side's audio still uploads and Milton finds no speech on the silent one. A segment file
+  that is there but cannot be
   read is never encoded around, even after Upload anyway (finalize would delete it with the
-  folder): the recording is held `damaged` with the system's reason and the file as found. Packaging deletes a recording as holding no
-  audio (`no_audio`), or drops a dual-track recording's system track, only when the files
-  prove it empty as above; no frame counted with files that do not prove it holds the
-  recording `damaged` ("Audio missing or changed") with every file kept.
+  folder): the recording is held `damaged` with the system's reason and the file as found.
+- What the person accepted is never held again: once Upload anyway sealed the recording
+  (`damage_accepted`), a segment whose file is gone or no longer than its header, or whose
+  place holds no frame (recovery found none in its file), gives nothing, and that alone is
+  no reason to hold it, since the next Upload anyway would find the same loss. A track whose
+  every segment gives nothing goes as silence; a dual-track recording's system track that
+  never saved a frame (its files prove it empty as above) is dropped and the recording
+  uploads as mic only; and a recording where no track has any audio, proved empty or lost
+  and accepted, is closed as holding no audio (`no_audio`, deleted from this Mac) and Retry
+  says so. Before the person accepts, no frame counted with files that do not prove it
+  holds the recording `damaged` ("Audio missing or changed") with every file kept. One test
+  runs Upload anyway over every case of one track's segment (open or sealed; intact,
+  missing, truncated, longer than journaled or unreadable; with or without durable frames)
+  and checks the uploaded FLACs sample for sample.
 
 ## Upload
 
 - FLAC is encoded with Core Audio's own encoder (16 kHz, mono, 16-bit), streamed so a
   4-hour track never sits in memory, and checked: the decoded samples' SHA-256 equals the
-  source's and STREAMINFO is the format the server accepts. Its path is journaled before
+  source's and STREAMINFO is the format the server accepts. Core Audio's encoder writes no
+  audio frame for fewer than 4,608 samples (a 42-byte file no decoder opens; measured on
+  macOS 27.2), so a shorter track is padded with silence at its end to 4,608 samples (0.29
+  s). Its path is journaled before
   the file is made, and its size and digests only after it is `F_FULLFSYNC`ed. It is encoded
   into a file of its own beside the FLAC (`<track>.encoding.flac`) and renamed over the FLAC
   only once proved, the folder synced, so a FLAC already there is never deleted or

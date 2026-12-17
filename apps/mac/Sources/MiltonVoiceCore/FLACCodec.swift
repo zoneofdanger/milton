@@ -7,6 +7,12 @@ import Foundation
 public enum FLACCodec {
     public static let int16Format = AVAudioFormat(commonFormat: .pcmFormatInt16, sampleRate: PCM.sampleRate, channels: 1, interleaved: true)!
 
+    /// Core Audio's FLAC encoder writes no audio frame for a stream shorter than one block:
+    /// 4,607 samples give a 42-byte file (the signature and STREAMINFO only) that no decoder
+    /// opens, and 4,608 or more encode and decode whole (measured on macOS 27.2). Packaging
+    /// pads a shorter track with silence to this length.
+    public static let blockFrames: Int64 = 4_608
+
     /// Streaming encoder: feed samples in any number of pieces, then `finish()`.
     public final class Encoder {
         private var file: AVAudioFile?

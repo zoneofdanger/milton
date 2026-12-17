@@ -9,6 +9,8 @@ import assert from "node:assert/strict";
 import { createHash, randomUUID } from "node:crypto";
 import { readFileSync } from "node:fs";
 import pg from "pg";
+import type { SQL } from "drizzle-orm";
+import { PgDialect } from "drizzle-orm/pg-core";
 import {
   AUTH_ORIGIN,
   ISSUER,
@@ -17,7 +19,11 @@ import {
 import { connections } from "../../src/auth-lifecycle";
 import { lookupIdentityAccount } from "../../src/store";
 import { createConnectionKey } from "../../src/store/connection-keys";
-import { postgresDatabase } from "../../src/store/database";
+import {
+  postgresDatabase,
+  type StoreDatabase,
+  type StoreSession,
+} from "../../src/store/database";
 import { createVoiceApi, voiceTokenVerifier } from "../../src/voice/api";
 import { voiceStore, voiceWorkerStore } from "../../src/voice/store";
 import { WORKER_SECRET_HEADER } from "../../src/voice/tasks";
@@ -311,6 +317,52 @@ export const voiceStages: readonly IntegrationStage<ServerIntegrationContext>[] 
           [id],
         );
         assert.match(synced.body.items[0].markdown, /Juniper budget/);
+        // A deletion that commits on another connection between a sync
+        // page's row read and its content read: the page reads one snapshot,
+        // so it serves the recording whole and the next page its tombstone,
+        // never `ready` with the empty transcript the deletion leaves.
+        const gone = await voice.record(mac.token);
+        assert.deepEqual(await voice.drain(), ["transcript_ready", "ready"]);
+        const dialect = new PgDialect();
+        const base = postgresDatabase(ctx.url("voice"));
+        let deleted = false;
+        const hooked = (session: StoreSession): StoreSession => ({
+          query: async (statement: SQL) => {
+            if (
+              !deleted &&
+              dialect.sqlToQuery(statement).sql.includes("FROM voice_segments")
+            ) {
+              deleted = true;
+              await voiceStore(
+                postgresDatabase(ctx.url("voice")),
+                userId,
+              ).remove(gone);
+            }
+            return session.query(statement);
+          },
+        });
+        const racing: StoreDatabase = {
+          ...hooked(base),
+          transaction: (work) => base.transaction((tx) => work(hooked(tx))),
+          withConnection: (work) => work(racing),
+        };
+        const racingStore = voiceStore(racing, userId);
+        const page = await racingStore.sync(synced.body.next_seq, 50);
+        assert(deleted, "the deletion ran between the page's reads");
+        assert.deepEqual(
+          page.items.map((i) => [i.id, i.deleted]),
+          [[gone, false]],
+        );
+        assert.match(
+          (page.items[0] as { markdown: string }).markdown,
+          /Juniper budget/,
+          "a recording deleted mid-page is served whole",
+        );
+        const after = await racingStore.sync(page.next_seq, 50);
+        assert.deepEqual(
+          after.items.map((i) => [i.id, i.deleted]),
+          [[gone, true]],
+        );
         const settings = await voice.call(mac.token, "GET", "/v1/settings");
         assert.equal(settings.body.account_id, userId);
         assert(!("can_write" in settings.body));

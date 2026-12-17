@@ -994,63 +994,75 @@ export function voiceStore(db: StoreDatabase, userId: string) {
     },
 
     /** Changes since `afterSeq`, oldest first: each recording as it is now
-     * (with its Markdown once its transcript is readable) or its tombstone. */
+     * (with its Markdown once its transcript is readable) or its tombstone.
+     * The page's rows and their content are read in one read-only
+     * REPEATABLE READ transaction, so one snapshot: a recording deleted
+     * between the two reads is served whole, and its tombstone comes on a
+     * later page, never served ready with the empty transcript its
+     * deletion leaves (which the Mac app would write as a file). */
     async sync(
       afterSeq: number,
       limit: number,
       { maxBytes = 8 * 1024 * 1024 }: { maxBytes?: number } = {},
     ) {
       await store.assertReadable();
-      const rows = (
-        await db.query(
-          sql`SELECT ${RECORDING_COLUMNS} FROM voice_recordings WHERE user_id=${userId} AND sync_seq>${afterSeq} ORDER BY sync_seq LIMIT ${limit + 1}`,
-        )
-      ).map(asRecording);
-      const items: SyncItem[] = [];
-      let bytes = 0;
-      let contents = new Map<string, RecordingContent>();
-      const page = rows.slice(0, limit);
-      for (const [i, row] of page.entries()) {
-        // The next readable recordings' content, read together.
-        if (
-          !row.deleted_at &&
-          READABLE.includes(row.status) &&
-          !contents.has(row.id)
-        )
-          contents = await recordingContents(
-            db,
-            userId,
-            page
-              .slice(i)
-              .filter((r) => !r.deleted_at && READABLE.includes(r.status))
-              .slice(0, SYNC_CONTENT_BATCH)
-              .map((r) => r.id),
-          );
-        const item: SyncItem = row.deleted_at
-          ? { id: row.id, sync_seq: row.sync_seq, deleted: true }
-          : {
-              id: row.id,
-              sync_seq: row.sync_seq,
-              deleted: false,
-              status: row.status,
-              title: row.title,
-              recorded_at: row.recorded_at.toISOString(),
-              duration_ms: row.duration_ms,
-              ...(READABLE.includes(row.status)
-                ? { markdown: renderRecordingWith(row, contents.get(row.id)!) }
-                : {}),
-            };
-        const size = Buffer.byteLength(JSON.stringify(item));
-        if (items.length && bytes + size > maxBytes) break;
-        items.push(item);
-        bytes += size;
-      }
-      const last = items.at(-1);
-      return {
-        items,
-        next_seq: last ? last.sync_seq : afterSeq,
-        has_more: items.length < rows.length,
-      };
+      return db.transaction(async (tx) => {
+        await tx.query(
+          sql`SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY`,
+        );
+        const rows = (
+          await tx.query(
+            sql`SELECT ${RECORDING_COLUMNS} FROM voice_recordings WHERE user_id=${userId} AND sync_seq>${afterSeq} ORDER BY sync_seq LIMIT ${limit + 1}`,
+          )
+        ).map(asRecording);
+        const items: SyncItem[] = [];
+        let bytes = 0;
+        let contents = new Map<string, RecordingContent>();
+        const page = rows.slice(0, limit);
+        for (const [i, row] of page.entries()) {
+          // The next readable recordings' content, read together.
+          if (
+            !row.deleted_at &&
+            READABLE.includes(row.status) &&
+            !contents.has(row.id)
+          )
+            contents = await recordingContents(
+              tx,
+              userId,
+              page
+                .slice(i)
+                .filter((r) => !r.deleted_at && READABLE.includes(r.status))
+                .slice(0, SYNC_CONTENT_BATCH)
+                .map((r) => r.id),
+            );
+          const item: SyncItem = row.deleted_at
+            ? { id: row.id, sync_seq: row.sync_seq, deleted: true }
+            : {
+                id: row.id,
+                sync_seq: row.sync_seq,
+                deleted: false,
+                status: row.status,
+                title: row.title,
+                recorded_at: row.recorded_at.toISOString(),
+                duration_ms: row.duration_ms,
+                ...(READABLE.includes(row.status)
+                  ? {
+                      markdown: renderRecordingWith(row, contents.get(row.id)!),
+                    }
+                  : {}),
+              };
+          const size = Buffer.byteLength(JSON.stringify(item));
+          if (items.length && bytes + size > maxBytes) break;
+          items.push(item);
+          bytes += size;
+        }
+        const last = items.at(-1);
+        return {
+          items,
+          next_seq: last ? last.sync_seq : afterSeq,
+          has_more: items.length < rows.length,
+        };
+      });
     },
 
     /** One recording with its speakers, current summary and segments. */

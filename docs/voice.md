@@ -203,7 +203,9 @@ statement timeout (its pool sets the same 30 s).
   person or stage makes takes the account's next `sync_seq`. The readable recordings'
   speakers, segments and summaries are read 10 recordings at a time
   (`SYNC_CONTENT_BATCH`), three queries a batch, and rendering stops at the byte
-  budget. A summarize stage moving a recording to `summarizing` takes a new `sync_seq` on purpose: the Mac app
+  budget. A page's rows and their content are read in one read-only `REPEATABLE READ`
+  transaction, so a recording deleted between the two reads is served whole and its
+  tombstone comes on a later page, never `ready` with an empty transcript. A summarize stage moving a recording to `summarizing` takes a new `sync_seq` on purpose: the Mac app
   shows the status and files `summarizing` under processing. Whether AIs may read
   transcripts (`mcp_transcripts_enabled`) does not touch the API: AIs reach transcripts
   only through MCP's tools, which enforce it, and the Mac app keeps syncing.

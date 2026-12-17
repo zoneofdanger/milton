@@ -2618,10 +2618,25 @@ test("a sync reads its recordings' content a batch at a time, each recording's o
       ids.push(id);
     }
     const queries = spyOn(f.local.db, "query");
+    // The page's own reads, in its one transaction.
+    let inside = 0;
+    const transaction = f.local.db.transaction;
+    f.local.db.transaction = (<T>(work: (tx: StoreSession) => Promise<T>) =>
+      transaction.call(f.local.db, (tx) =>
+        work({
+          ...tx,
+          query: (statement) => {
+            inside++;
+            return tx.query(statement);
+          },
+        }),
+      )) as typeof transaction;
     const synced = await f.call(token, "GET", "/v1/sync?after_seq=0&limit=50");
-    // Three to reach the page (the token, the access check, the page), then
-    // three per batch of content: not three per recording.
-    expect(queries.mock.calls.length).toBe(3 + 2 * 3);
+    f.local.db.transaction = transaction;
+    // Two to reach the page (the token, the access check); then, in one
+    // snapshot, its isolation, the page and three per batch of content: not
+    // three per recording.
+    expect([queries.mock.calls.length, inside]).toEqual([2, 1 + 1 + 2 * 3]);
     queries.mockRestore();
     expect(synced.body.items.map((i: any) => i.id)).toEqual(ids);
     for (const item of synced.body.items) {

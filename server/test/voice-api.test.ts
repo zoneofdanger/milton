@@ -2481,8 +2481,26 @@ test("after a long pause a window sends the 30 s before the cut spliced to the n
       };
     },
   };
+  // What was kept when each paid window was counted: its own reply, so a
+  // slow usage write cannot push the keep past the stage's deadline.
+  const keptWhenCounted: boolean[] = [];
+  const keptSeconds = () =>
+    gcs
+      .under("stt-raw/")
+      .filter((name) => name.endsWith(".json"))
+      .map(
+        (name) =>
+          JSON.parse(new TextDecoder().decode(gcs.objects.get(name)!))
+            .audioSeconds,
+      );
   const result = await transcribeRecording(
-    { gcs: gcs.client, provider },
+    {
+      gcs: gcs.client,
+      provider,
+      onProviderUsage: async (seconds) => {
+        keptWhenCounted.push(keptSeconds().includes(seconds));
+      },
+    },
     {
       userId: "fixture-user",
       recordingId: "3f2b8c1e-7a4d-4e2f-9b6a-0c1d2e3f4a5b",
@@ -2516,4 +2534,5 @@ test("after a long pause a window sends the 30 s before the cut spliced to the n
     ],
     ["system:speaker_1", 30 * MIN - 3_000, 30 * MIN - 2_000, "delta echo"],
   ]);
+  expect(keptWhenCounted).toEqual([true, true]);
 });

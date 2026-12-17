@@ -298,10 +298,11 @@ export async function transcribeRecording(
     /** Whether the stage's lease still holds; asked before every window
      * written and every provider call. */
     verifyActive?: () => Promise<boolean>;
-    /** Called with each provider call's audio seconds as it returns, so the
-     * period counts what was spent even if the stage later fails. A throw
-     * here fails the window and throws its paid transcript away, so the
-     * worker's retries a failed write and never throws (USAGE_WRITE_TRIES). */
+    /** Called with each paid provider call's audio seconds once its reply
+     * has been kept (or the keep failed), so the period counts what was
+     * spent even if the stage later fails. A throw here fails the window
+     * (what it kept stays), so the worker's retries a failed write and never
+     * throws (USAGE_WRITE_TRIES). */
     onProviderUsage?: (audioSeconds: number) => Promise<void>;
     concurrency?: number;
   },
@@ -481,34 +482,43 @@ export async function transcribeRecording(
         if (replyArrived(error)) {
           const seconds = sentMs(w) / 1000;
           track.spent += seconds;
-          await deps.onProviderUsage?.(seconds);
-          if (error instanceof TranscriptionError && error.code === "blocked")
-            await keep({ v: 1, blocked: true });
-          else if (
-            !part &&
-            error instanceof TranscriptionError &&
-            error.code === "truncated"
-          )
-            await keep({ v: 1, truncated: true });
+          // Its marker kept first, as a transcript is (below).
+          try {
+            if (error instanceof TranscriptionError && error.code === "blocked")
+              await keep({ v: 1, blocked: true });
+            else if (
+              !part &&
+              error instanceof TranscriptionError &&
+              error.code === "truncated"
+            )
+              await keep({ v: 1, truncated: true });
+          } finally {
+            await deps.onProviderUsage?.(seconds);
+          }
         }
         throw error;
       }
       track.seconds += transcript.audioSeconds;
       track.spent += transcript.audioSeconds;
       const utterances = sent.toTrack(transcript.utterances);
-      // Counted first (it never throws), so the paid seconds count even if
-      // the recording went away meanwhile. Then kept, before anything else
-      // can fail, so a later failure (another window, the publish) does not
-      // throw it away.
-      await deps.onProviderUsage?.(transcript.audioSeconds);
-      if (
-        await keep({
+      // Kept first, before anything else can fail or wait, so a later
+      // failure (another window, the publish) does not throw it away, and the
+      // usage write's retries (USAGE_WRITE_TRIES, up to about 1.5 s of waits
+      // and three statements) cannot push it past the stage's deadline. Then
+      // counted, whatever the keep did (it throws only for a lost lease), so
+      // the paid seconds count even if the recording went away meanwhile;
+      // the count never throws.
+      let windowKept;
+      try {
+        windowKept = await keep({
           v: 1,
           audioSeconds: transcript.audioSeconds,
           utterances,
-        })
-      )
-        deps.onWindowKept?.();
+        });
+      } finally {
+        await deps.onProviderUsage?.(transcript.audioSeconds);
+      }
+      if (windowKept) deps.onWindowKept?.();
       return utterances;
     } finally {
       // Bounded by the stage and WINDOW_COPY_DELETE_MS; a copy left behind is

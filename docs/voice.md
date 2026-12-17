@@ -324,8 +324,11 @@ once its windows end (detached, not left for the collector).
   speakers, segments and chunks in one transaction. Before every track
   read, window write and provider call it checks the lease still holds (recording
   live, account active and not deleting); if not, it stops and answers `discarded`.
-  Each provider call's Gemini seconds are added to the reservation's period as the call
-  returns, even if the recording is later deleted or fails. A usage write that fails is
+  Each provider call's Gemini seconds are added to the reservation's period once its
+  reply is kept in `stt-raw/` (or its keep failed): kept first, so the usage write's
+  retries cannot push the keep past the stage's deadline and lose a paid window; counted
+  even if the keep found the lease lost or the recording is later deleted or fails. A
+  usage write that fails is
   tried 3 times (`USAGE_WRITE_TRIES`, 0.5 s and 1 s apart) and never fails the window,
   so the paid transcript is kept. If all three fail, those seconds are not counted and
   one `voice_usage` line is logged (class and code, no account or recording). The cost

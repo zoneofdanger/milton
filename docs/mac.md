@@ -375,8 +375,13 @@ Checked only by hand or not at all, because tests cannot reach the hardware or s
   (only the decision to rebuild is tested), drift on real clocks, and the restart gaps the
   packager keeps as silence (tested only with written anchors, never with a real device
   restart);
-- the sleep seal's timing on a real sleep with live devices (whether 2 s to drain is ever
-  needed, or ever too little), and resuming after real sleep and network loss;
+- starting and stopping the devices from a global queue instead of the main thread
+  (built from Apple's documented behavior, never run with real devices), and Quit
+  waiting for the seal;
+- the sleep seal's timing on a real sleep with live devices (whether 2 s to drain and seal
+  is ever needed, or ever too little), the interrupted seal against a disk that really
+  stalls (tested only with writes slowed inside the session's lock), and resuming after
+  real sleep and network loss;
 - how long a first sync of hundreds of transcripts takes now: one disk barrier per page
   is by construction, not measured;
 - the sign-in: the app has never signed in against the real auth service, only against
@@ -394,6 +399,8 @@ Checked only by hand or not at all, because tests cannot reach the hardware or s
   `failed` and the `audio_gone` path to Upload again) are built to the agreed contract and
   tested only against fixtures;
 - the app target itself has no tests: how the menu shows sign-in, held recordings and
-  their messages is checked only by building it; the decisions behind them run in
-  `MiltonVoiceCore` and are tested there;
+  their messages, the Discard question's wording and Delete everywhere, the library
+  detail reloading and closing as sync changes it, and the message when the instance lock
+  cannot be taken are checked only by building it; the decisions behind them run in
+  `MiltonVoiceCore` and are tested there (the detail's reload and close are not);
 - notarization, Developer ID signing and the app's look on screen.

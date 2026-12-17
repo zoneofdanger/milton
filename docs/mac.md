@@ -401,8 +401,8 @@ only in its own state.
   then an exclusive rename) before an engine's first write and before Settings takes a
   folder. On failure sync writes nothing, and the app says "Milton Voice cannot keep
   transcripts in this folder. Choose a folder on this Mac's disk."
-- A temp file a crash left (`.<name>.milton-XXXXXXXX.tmp`) is settled at the next run's
-  start as a displaced file.
+- A temp file a crash left (`.<name>.milton-XXXXXXXX.tmp`) is settled as a displaced file
+  at an engine's first run, and again only after a swap, trash move or temp removal fails.
 - On a deletion an unmodified file moves to `.trash/` and an edited one stays
   (`tombstoned_local_edit`); a file saved during the move goes back. Audio the journal holds under that id is never deleted (a
   folder that cannot be looked at counts as holding audio): it uploads again under a new

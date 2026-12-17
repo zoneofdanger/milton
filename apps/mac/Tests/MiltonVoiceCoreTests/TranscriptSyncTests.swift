@@ -219,7 +219,11 @@ final class TranscriptSyncTests: TempDirTestCase {
         try "v1\n".write(to: month.appendingPathComponent(".2026-12-15-1205-abcdef12.md.milton-0A1B2C3D.tmp"), atomically: false, encoding: .utf8)
         try "v1\nmine\n".write(to: month.appendingPathComponent(".2026-12-15-1205-abcdef12.md.milton-4E5F6A7B.tmp"),
                                 atomically: false, encoding: .utf8)
-        let r = try await sync(e, item(2, "v2\n"))
+        // The engine that swept on its first run does not list the folder again: only the
+        // next process's engine (or one for a new folder) looks.
+        _ = try await sync(e, item(1, "v1\n"))
+        XCTAssertEqual(try names(month).count, 3, "no sweep on a later run with no failure")
+        let r = try await sync(try engine(j), item(2, "v2\n"))
         let kept = "2026/12/2026-12-15-1205-abcdef12.conflict-20261216-115320.md"
         XCTAssertEqual(r.displacedEdits, [kept])
         XCTAssertEqual(try read(root.appendingPathComponent(kept)), "v1\nmine\n", "the person's save is kept and reported")

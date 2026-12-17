@@ -20,7 +20,7 @@ import os
 ///   to `~/Transcripts/.trash/` and is checked there: Milton's last version stays in the
 ///   trash (never deleted, as an editor may still save into it), and a save by the person is
 ///   kept beside the transcript as a conflict file. A temp file a crash left
-///   beside a transcript is settled the same way at the start of the next run.
+///   beside a transcript is settled the same way at the start of an engine's first run.
 /// - A deletion (tombstone): an unmodified file moves to `~/Transcripts/.trash/`; an edited one
 ///   stays and the manifest flags `tombstoned_local_edit`. Local audio the server never
 ///   accepted under that id is never deleted: if finalize was never asked (the Mac was offline
@@ -93,6 +93,12 @@ public actor TranscriptSyncEngine {
     private let moves: FileMoves
     /// The folder's volume passed `checkFolder` for this engine (one folder per engine).
     private var folderChecked = false
+    /// Whether a run must sweep the folder for leftover temp files (`settleLeftovers`): on
+    /// this engine's first run (one engine per folder, so a new folder sweeps too), since only
+    /// an earlier process's crash can have left one, and again only after a swap, a move to
+    /// `.trash` or a temp file's removal failed in this engine. The sweep lists every file
+    /// in the folder, too much for every 5-minute pass and every action.
+    private var leftoversPossible = true
     /// Attempts at one item before it is parked: enough to ride out a passing error (a file
     /// briefly locked), few enough that one bad item never holds the cursor for long.
     public static let maxItemAttempts = 5
@@ -241,7 +247,10 @@ public actor TranscriptSyncEngine {
         }
         guard try stillValid() else { return Report() }
         var report = Report()
-        settleLeftovers(scope: scope, into: &report)
+        if leftoversPossible {
+            leftoversPossible = false // set again by a failure during the sweep itself
+            settleLeftovers(scope: scope, into: &report)
+        }
         /// One page after `seq`, or nil when the pass must stop quietly (account or folder
         /// changed, or cancelled).
         func fetch(after seq: Int64) async throws -> SyncPage? {
@@ -545,8 +554,9 @@ public actor TranscriptSyncEngine {
     private func replace(_ url: URL, with data: Data, expectedSHA256: String) throws -> Replace {
         let tmp = try Self.writeTemp(data, beside: url)
         var tmpHoldsOurs = true
-        defer { if tmpHoldsOurs { unlink(tmp.path) } }
+        defer { if tmpHoldsOurs { removeTemp(tmp) } }
         let swapErrno = moves.rename(tmp, url, UInt32(RENAME_SWAP))
+        if swapErrno != 0 { leftoversPossible = true }
         if swapErrno == 0 {
             tmpHoldsOurs = false // it holds what was at `url`
             return settle(tmp, of: url, lastSynced: expectedSHA256).map { .replacedKeeping($0) } ?? .replaced
@@ -579,12 +589,18 @@ public actor TranscriptSyncEngine {
     func writeNew(_ data: Data, to url: URL) throws {
         let tmp = try Self.writeTemp(data, beside: url)
         var ok = false
-        defer { if !ok { unlink(tmp.path) } }
+        defer { if !ok { removeTemp(tmp) } }
         switch moveNoReplace(tmp, to: url) {
         case 0: ok = true
         case EEXIST: throw VoiceError.io("exists")
         case let code: throw Self.ioOrPOSIX("rename", code: code)
         }
+    }
+
+    /// Removes a temp file of this engine's; one that will not go is a leftover for the next
+    /// run's sweep.
+    private func removeTemp(_ tmp: URL) {
+        if unlink(tmp.path) != 0, errno != ENOENT { leftoversPossible = true }
     }
 
     /// A new hidden temp file beside `url` holding `data`, synced to disk.
@@ -620,7 +636,7 @@ public actor TranscriptSyncEngine {
     /// first, under the transcript's name, and hashed there: Milton's last version stays in
     /// the trash (where a late save into it survives); anything else goes beside the
     /// transcript as a conflict file. If it cannot be moved to the trash it stays where it is,
-    /// for the next run's sweep (`settleLeftovers`), unless it is plainly the person's.
+    /// for a later run's sweep (`settleLeftovers`), unless it is plainly the person's.
     func settle(_ displaced: URL, of url: URL, lastSynced: String?) -> URL? {
         guard let trashed = try? moveToTrash(displaced, named: url.lastPathComponent) else {
             if let lastSynced, (try? FileDigest.sha256Hex(smallFile: displaced)) == lastSynced { return nil }
@@ -637,8 +653,9 @@ public actor TranscriptSyncEngine {
     /// new version that never reached its place (the transcript still holds the last synced
     /// version, or there is none and sync never wrote one), goes to `.trash`; anything else
     /// may be the person's save and is kept beside the transcript as a conflict file and
-    /// reported. Runs at the start of every run, when this engine is writing nothing (one run
-    /// at a time); a folder that cannot be listed is skipped, never fails the run.
+    /// reported. Runs at the start of a run that may find one (`leftoversPossible`), when this
+    /// engine is writing nothing (one run at a time); a folder that cannot be listed is
+    /// skipped, never fails the run.
     private func settleLeftovers(scope: RecoveryJournal.SyncScope, into report: inout Report) {
         let fm = FileManager.default
         guard let walk = fm.enumerator(at: root, includingPropertiesForKeys: nil, options: [], errorHandler: { _, _ in true })
@@ -755,17 +772,22 @@ public actor TranscriptSyncEngine {
     /// Moves `url` into `.trash` under `name` (its own name by default), never over a file
     /// already there (`-2`, `-3`…).
     private func moveToTrash(_ url: URL, named name: String? = nil) throws -> URL {
-        let trash = root.appendingPathComponent(".trash", isDirectory: true)
-        try FileManager.default.createDirectory(at: trash, withIntermediateDirectories: true)
-        let name = name ?? url.lastPathComponent
-        let stem = (name as NSString).deletingPathExtension
-        for n in 1...10_000 {
-            let dest = trash.appendingPathComponent(n == 1 ? name : "\(stem)-\(n).md")
-            let code = moveNoReplace(url, to: dest)
-            if code == 0 { return dest }
-            guard code == EEXIST else { throw Self.ioOrPOSIX("trash", code: code) }
+        do {
+            let trash = root.appendingPathComponent(".trash", isDirectory: true)
+            try FileManager.default.createDirectory(at: trash, withIntermediateDirectories: true)
+            let name = name ?? url.lastPathComponent
+            let stem = (name as NSString).deletingPathExtension
+            for n in 1...10_000 {
+                let dest = trash.appendingPathComponent(n == 1 ? name : "\(stem)-\(n).md")
+                let code = moveNoReplace(url, to: dest)
+                if code == 0 { return dest }
+                guard code == EEXIST else { throw Self.ioOrPOSIX("trash", code: code) }
+            }
+            throw VoiceError.io("no free trash name")
+        } catch {
+            leftoversPossible = true // what was to go may now be left beside a transcript
+            throw error
         }
-        throw VoiceError.io("no free trash name")
     }
 }
 

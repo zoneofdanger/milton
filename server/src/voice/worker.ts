@@ -640,11 +640,14 @@ export function createVoiceWorker(
       if (marked.settleMs > 0) await sleep(marked.settleMs);
     }
     // A prefix past DELETE_PREFIX_LIMIT (gcs.ts) says what remains, and the
-    // next pass goes on.
+    // next pass goes on. The budget is checked before each prefix (the
+    // first's by the check after a pass) and each row batch, so a call
+    // answers not finished within PURGE_TIMEOUT_MS instead of being cut off.
     for (;;) {
       let remaining = 0;
       let deleted = 0;
-      for (const prefix of accountPrefixes(userId)) {
+      for (const [n, prefix] of accountPrefixes(userId).entries()) {
+        if (n > 0 && spent()) return unfinished();
         const prefixResult = await deps.gcs.deletePrefix(prefix);
         remaining += prefixResult.remaining;
         deleted += prefixResult.deleted;
@@ -656,11 +659,11 @@ export function createVoiceWorker(
     }
     // A batch short of full was the last.
     if (phase === "pre-erase")
-      while (
-        (await store.deleteRecordings(userId, PURGE_ROW_BATCH)) ===
-        PURGE_ROW_BATCH
-      )
+      for (;;) {
         if (spent()) return unfinished();
+        const rows = await store.deleteRecordings(userId, PURGE_ROW_BATCH);
+        if (rows < PURGE_ROW_BATCH) break;
+      }
     return reply({ finished: true });
   }
 

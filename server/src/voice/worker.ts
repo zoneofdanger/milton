@@ -146,6 +146,15 @@ export const UPLOAD_CLEAR_MS = 2_000;
  * Without this the erase's one cascade from users could outrun its 20 s
  * timeout on a large account and never finish. */
 export const PURGE_ROW_BATCH = 50;
+/** No database step of a purge call after its first (marking the account,
+ * a batch of PURGE_ROW_BATCH) starts with less than this of PURGE_BUDGET_MS
+ * left: such a step's statements would be bounded by the few milliseconds
+ * left, so it would almost always be cancelled and rolled back, work wasted.
+ * Ten times the slowest measured batch (200 ms, above), a margin for Neon's
+ * slower storage and a cold cache. A step started with this much left that
+ * still runs out is cut off at the budget as before. The call answers not
+ * finished instead, keeping what it did, and the next call goes on. */
+export const PURGE_STEP_MIN_MS = 2_000;
 /** Recordings one reap pass looks at, of each kind. */
 export const REAP_BATCH = 50;
 /** Objects one list page checks (1,000, the most Cloud Storage returns),
@@ -672,6 +681,7 @@ export function createVoiceWorker(
       )
         return reply({ error: "forbidden" }, 403);
       if (phase === "pre-erase") {
+        if (left() < PURGE_STEP_MIN_MS) return outOfBudget();
         const marked = await store.markDeleting(userId, deadline);
         // Upload sessions ended through the bounded pool, each recording's
         // forgotten once all of its own are, so a call stopped part-way
@@ -740,7 +750,7 @@ export function createVoiceWorker(
       if (phase === "pre-erase") {
         // A batch short of full was the last.
         for (;;) {
-          if (left() <= 0) return outOfBudget();
+          if (left() < PURGE_STEP_MIN_MS) return outOfBudget();
           const rows = await store.deleteRecordings(
             userId,
             PURGE_ROW_BATCH,

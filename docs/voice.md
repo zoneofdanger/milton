@@ -543,9 +543,12 @@ spend without bound.
     `UPLOAD_CLEAR_MS` after it): before each statement its timeout is set
     to what is left of the budget, and none starts once it is spent, so a transaction's
     statements together never outrun it (`transaction_timeout` would end the
-    connection, not the statement); one that runs out answers `{"finished":false}`, keeping what it
+    connection, not the statement). After its first statement, no database step (the
+    marking, a batch of recordings) starts with less than `PURGE_STEP_MIN_MS` left, as
+    one bounded by a few milliseconds would only be cancelled and rolled back (the
+    margin's reason is beside it). One that runs out answers `{"finished":false}`, keeping what it
     did, and is retried. Running out means the budget is spent, and the call stopped by
-    it: between steps, a storage call (`TimeoutError` or `AbortError`), or a statement
+    it: between steps (or under that margin before one), a storage call (`TimeoutError` or `AbortError`), or a statement
     the database cancelled (SQLSTATE 57014, which the store marks: `statementCancelled`);
     each prints one WARNING line, `voice_purge_out_of_time` with the phase only, never
     the account or operation. Any other error answers 5xx even with the budget nearly

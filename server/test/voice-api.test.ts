@@ -22,6 +22,7 @@ import {
   POST_ERASE_SWEEPS,
   PURGE_BUDGET_MS,
   PURGE_ROW_BATCH,
+  PURGE_STEP_MIN_MS,
   STAGE_TIMEOUT_MS,
   stageFailedLine,
   stageOverdueLine,
@@ -1329,6 +1330,83 @@ test("a pre-erase whose aborts run out its budget still records the uploads it e
     setSystemTime();
     abort.mockRestore();
     logged.mockRestore();
+    printed.mockRestore();
+    await f.local.dispose();
+  }
+});
+
+test("a pre-erase starts no batch of rows with too little of its budget left to finish it, and says it made progress", async () => {
+  const f = await voiceFixture();
+  const printed = spyOn(console, "log").mockImplementation(() => {});
+  const deletePrefix = f.gcs.client.deletePrefix;
+  const sweep = spyOn(f.gcs.client, "deletePrefix");
+  const transaction = spyOn(f.local.db, "transaction");
+  try {
+    const { userId } = await f.account("voice-purge-margin");
+    await f.local.db.query(
+      sql`INSERT INTO voice_recordings(id,user_id,sync_seq,capture_mode,audio_retention,status,recorded_at)
+        VALUES(gen_random_uuid(),${userId},1,'mic_only','keep','ready',now())`,
+    );
+    f.gcs.put(`audio/${userId}/${crypto.randomUUID()}/mic.flac`, mic);
+    await f.local.pg.exec(
+      `CREATE ROLE milton_voice_runtime; ${await Bun.file(new URL("../migrations/019-voice-purge.up.sql", import.meta.url)).text()}`,
+    );
+    const operationId = crypto.randomUUID();
+    await f.local.db.query(
+      sql`INSERT INTO milton_app.lifecycle(operation_id,issuer,subject,incarnation,user_id,requester_hash,kind,progress)
+        VALUES(${operationId}::uuid,'fixture','voice-purge-margin','1',${userId},${"0".repeat(64)},'delete','stripe-ended')`,
+    );
+    const preErase = async () =>
+      (
+        await f.worker(
+          new Request("http://worker.example/internal/voice/purge-user", {
+            method: "POST",
+            headers: { Authorization: `Bearer ${PURGE_SECRET}` },
+            body: JSON.stringify({
+              operation_id: operationId,
+              user_id: userId,
+              phase: "pre-erase",
+            }),
+          }),
+        )
+      ).json();
+    const rows = async () =>
+      (
+        await f.local.db.query(
+          sql`SELECT 1 FROM voice_recordings WHERE user_id=${userId}`,
+        )
+      ).length;
+    // The recording changed just now, so the first call only marks.
+    expect(await preErase()).toEqual({ finished: false });
+    await f.local.db.query(
+      sql`UPDATE voice_accounts SET writes_settle_at=now()-interval '1 second' WHERE user_id=${userId}`,
+    );
+    // The sweep deletes the object and leaves a second less than the margin:
+    // no batch starts, and the call says it got somewhere.
+    let afterSweep = 0;
+    sweep.mockImplementation(async (prefix, options) => {
+      const done = await deletePrefix.call(f.gcs.client, prefix, options);
+      if (!afterSweep)
+        setSystemTime(
+          new Date(Date.now() + PURGE_BUDGET_MS - PURGE_STEP_MIN_MS + 1_000),
+        );
+      afterSweep = transaction.mock.calls.length;
+      return done;
+    });
+    expect(await preErase()).toEqual({ finished: false, more: true });
+    expect(transaction.mock.calls.length).toBe(afterSweep);
+    expect([f.gcs.under(`audio/${userId}/`).length, await rows()]).toEqual([
+      0, 1,
+    ]);
+    // The next call, with its own budget, deletes the rows.
+    setSystemTime();
+    sweep.mockRestore();
+    expect(await preErase()).toEqual({ remaining: 0 });
+    expect(await rows()).toBe(0);
+  } finally {
+    setSystemTime();
+    sweep.mockRestore();
+    transaction.mockRestore();
     printed.mockRestore();
     await f.local.dispose();
   }

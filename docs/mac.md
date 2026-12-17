@@ -145,7 +145,9 @@ signed for distribution yet; the voice API it calls has been live since 2026-12-
   calls `F_FULLFSYNC`.
 - One copy of the app runs per user: `LSMultipleInstancesProhibited`, and an exclusive
   `flock` on `app.lock` beside the journal taken before crash recovery, so a second copy
-  never seals the first copy's live recording.
+  never seals the first copy's live recording. The journal opens only through that held
+  lock: if the lock file cannot be opened or locked, the app says why, keeps Start off and
+  opens no journal, so it neither recovers, records nor uploads until it is opened again.
 - The journal is SQLite (`~/Library/Application Support/MiltonVoice/journal.db`, WAL,
   `synchronous=FULL`, `fullfsync` and `checkpoint_fullfsync` on), in a folder excluded from
   Time Machine. It holds recordings, segments, anchors, device restarts, upload sessions with

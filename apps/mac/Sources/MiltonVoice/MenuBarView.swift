@@ -24,7 +24,12 @@ struct MenuBarView: View {
             }
             .buttonStyle(.plain)
             .keyboardShortcut("r")
-            .disabled(model.isStarting)
+            .disabled(model.isStarting || model.journal == nil)
+
+            if let why = model.unavailable {
+                Text(why).font(.caption).foregroundStyle(Theme.stampRed)
+                    .padding(8).frame(maxWidth: .infinity, alignment: .leading).background(Theme.sheetBar)
+            }
 
             Picker("Capture", selection: $model.captureMode) {
                 Text("Dual track").tag(CaptureMode.dualTrack)

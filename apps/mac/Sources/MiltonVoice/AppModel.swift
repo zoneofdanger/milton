@@ -26,8 +26,12 @@ final class AppModel {
     /// Recordings whose capture failed: marked `damaged` before any crash recovery runs, in
     /// case the journal refused that mark when capture stopped.
     @ObservationIgnored private var failedCaptures: Set<String> = []
-    /// Held for the life of the app: one running copy per user (MiltonVoiceApp).
+    /// Held for the life of the app: one running copy per user (MiltonVoiceApp). The journal
+    /// opens only through it.
     @ObservationIgnored private let instanceLock: InstanceLock?
+    /// Why this copy cannot record or open its recordings at all (the instance lock or the
+    /// journal could not be opened): shown for as long as the app runs, with Start off.
+    let unavailable: String?
     @ObservationIgnored var pill: FloatingPillController?
 
     // MARK: Published state
@@ -82,8 +86,9 @@ final class AppModel {
         return nil
     }
 
-    init(instanceLock: InstanceLock?) {
-        self.instanceLock = instanceLock
+    /// `instance`: the single-instance lock, or why it could not be taken. Without it nothing
+    /// opens the journal, recovers or records.
+    init(instance: Result<InstanceLock, Error>) {
         let defaults = UserDefaults.standard
         captureMode = CaptureMode(rawValue: defaults.string(forKey: "captureMode") ?? "") ?? .dualTrack
         transcriptsFolder = defaults.string(forKey: "transcriptsFolder").map { URL(fileURLWithPath: $0, isDirectory: true) }
@@ -91,15 +96,26 @@ final class AppModel {
         let transport = URLSessionTransport()
         auth = AuthStore(keychain: SystemKeychainStore(), oauth: OAuthClient(transport: transport))
         // A configured address is used only on meetmilton.com over HTTPS (loopback in debug).
-        api = VoiceAPIClient(baseURL: VoiceEndpoints.baseURL(configured: defaults.string(forKey: "voiceAPIBaseURL")),
-                             transport: transport, auth: auth)
-        do {
-            let j = try RecoveryJournal(directory: try RecoveryJournal.defaultDirectory())
-            journal = j
-            uploads = UploadManager(journal: j, api: api, storage: URLSessionTransport(timeout: 120))
-        } catch {
+        let client = VoiceAPIClient(baseURL: VoiceEndpoints.baseURL(configured: defaults.string(forKey: "voiceAPIBaseURL")),
+                                    transport: transport, auth: auth)
+        api = client
+        switch instance {
+        case .failure(let error):
+            instanceLock = nil
             journal = nil
-            lastError = "The recording journal could not open: \(error)"
+            unavailable = "Milton Voice could not check that no other copy of it is running (\(Self.describe(error))), so it "
+                + "is not recording or touching your recordings. Quit and open it again."
+        case .success(let lock):
+            instanceLock = lock
+            do {
+                let j = try RecoveryJournal(holding: lock)
+                journal = j
+                uploads = UploadManager(journal: j, api: client, storage: URLSessionTransport(timeout: 120))
+                unavailable = nil
+            } catch {
+                journal = nil
+                unavailable = "The recording journal could not open: \(Self.describe(error))"
+            }
         }
         rebuildSync()
         sleepController = SleepSealController(

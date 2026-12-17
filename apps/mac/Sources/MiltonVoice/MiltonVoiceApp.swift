@@ -10,18 +10,17 @@ struct MiltonVoiceApp: App {
 
     init() {
         // One copy per user: a second would run crash recovery on the first's live recording.
-        var lock: InstanceLock?
-        if let dir = try? RecoveryJournal.defaultDirectory() {
-            do {
-                lock = try InstanceLock.acquire(directory: dir)
-                if lock == nil {
-                    NSRunningApplication.runningApplications(withBundleIdentifier: "com.meetmilton.voice")
-                        .first { $0 != NSRunningApplication.current }?.activate()
-                    exit(0)
-                }
-            } catch { lock = nil }
-        }
-        let m = AppModel(instanceLock: lock)
+        // A lock that could not be taken at all opens nothing (AppModel needs a held one).
+        let lock: Result<InstanceLock, Error>
+        do {
+            guard let held = try InstanceLock.acquire(directory: try RecoveryJournal.defaultDirectory()) else {
+                NSRunningApplication.runningApplications(withBundleIdentifier: "com.meetmilton.voice")
+                    .first { $0 != NSRunningApplication.current }?.activate()
+                exit(0)
+            }
+            lock = .success(held)
+        } catch { lock = .failure(error) }
+        let m = AppModel(instance: lock)
         m.pill = FloatingPillController(model: m)
         _model = State(initialValue: m)
     }

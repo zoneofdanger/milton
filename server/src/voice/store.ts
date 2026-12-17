@@ -438,19 +438,18 @@ export async function rebuildChunks(
     summaryMarkdown: summary?.markdown ?? null,
   });
   if (!chunks.length) return;
-  await tx.query(sql`INSERT INTO voice_chunks(user_id,recording_id,chunk_index,kind,start_ms,end_ms,speaker_ids,speaker_names,content)
-    SELECT ${userId},${recordingId}::uuid,x.chunk_index,x.kind,x.start_ms,x.end_ms,x.speaker_ids,x.speaker_names,x.content
+  await tx.query(sql`INSERT INTO voice_chunks(user_id,recording_id,chunk_index,kind,start_ms,end_ms,speaker_names,content)
+    SELECT ${userId},${recordingId}::uuid,x.chunk_index,x.kind,x.start_ms,x.end_ms,x.speaker_names,x.content
     FROM jsonb_to_recordset(${JSON.stringify(
       chunks.map((c) => ({
         chunk_index: c.chunkIndex,
         kind: c.kind,
         start_ms: c.startMs,
         end_ms: c.endMs,
-        speaker_ids: c.speakerIds,
         speaker_names: c.speakerNames,
         content: c.content,
       })),
-    )}::jsonb) AS x(chunk_index int,kind text,start_ms int,end_ms int,speaker_ids uuid[],speaker_names text[],content text)`);
+    )}::jsonb) AS x(chunk_index int,kind text,start_ms int,end_ms int,speaker_names text[],content text)`);
 }
 
 export type SpeakerRow = {

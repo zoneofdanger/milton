@@ -887,6 +887,7 @@ export const voiceChunks = pgTable(
     kind: text("kind").notNull(),
     startMs: integer("start_ms"),
     endMs: integer("end_ms"),
+    // Never read, and no longer written; dropped by a later migration.
     speakerIds: uuid("speaker_ids").array(),
     speakerNames: text("speaker_names").array(),
     content: text("content").notNull(),

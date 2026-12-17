@@ -13,8 +13,11 @@ import os
 /// - A file is replaced only when its SHA-256 on disk is what Milton last wrote there. If the
 ///   person edited it, their file is left untouched and the server's version goes to
 ///   `<stem>.conflict-YYYYMMDD-HHmmss.md` (with `-2`, `-3`… so no earlier conflict file is
-///   ever overwritten). The replace itself is an atomic swap, and the file it displaced is
-///   checked after: a save the person made after that check is kept as a conflict file.
+///   ever overwritten). The replace itself is an atomic swap, and the file it displaced goes
+///   to `~/Transcripts/.trash/` and is checked there: Milton's last version stays in the
+///   trash (never deleted, as an editor may still save into it), and a save by the person is
+///   kept beside the transcript as a conflict file. A temp or moved-aside file a crash left
+///   beside a transcript is settled the same way at the start of the next run.
 /// - A deletion (tombstone): an unmodified file moves to `~/Transcripts/.trash/`; an edited one
 ///   stays and the manifest flags `tombstoned_local_edit`. Local audio the server never
 ///   accepted under that id is never deleted: if finalize was never asked (the Mac was offline
@@ -229,6 +232,7 @@ public actor TranscriptSyncEngine {
         }
         guard try stillValid() else { return Report() }
         var report = Report()
+        settleLeftovers(scope: scope, into: &report)
         /// One page after `seq`, or nil when the pass must stop quietly (account or folder
         /// changed, or cancelled).
         func fetch(after seq: Int64) async throws -> SyncPage? {
@@ -502,26 +506,20 @@ public actor TranscriptSyncEngine {
     /// Replaces `url` (last seen holding `expectedSHA256`) with `data`, losing nothing the
     /// person saves meanwhile. No check before a rename can close the window in which an
     /// editor saves, so nothing is checked first: Milton's version is swapped into place
-    /// atomically (`RENAME_SWAP`), and the file it displaced is hashed after. If that is
-    /// Milton's last version it is deleted; otherwise it is the person's save, kept beside
-    /// the transcript as a conflict file. Where the volume cannot swap, whatever is at `url`
-    /// is moved aside first and Milton's version goes in only if nothing has appeared there
-    /// since (`RENAME_EXCL`); a save that did appear keeps the place, and Milton's version
-    /// goes beside it.
+    /// atomically (`RENAME_SWAP`), and the file it displaced is settled after (`settle`):
+    /// Milton's last version goes to `.trash`, never deleted, and anything else is the
+    /// person's save, kept beside the transcript as a conflict file. Where the volume cannot
+    /// swap, whatever is at `url` is moved aside first and Milton's version goes in only if
+    /// nothing has appeared there since (`RENAME_EXCL`); a save that did appear keeps the
+    /// place, and Milton's version goes beside it.
     private func replace(_ url: URL, with data: Data, expectedSHA256: String) throws -> Replace {
         let tmp = try Self.writeTemp(data, beside: url)
         var tmpHoldsOurs = true
         defer { if tmpHoldsOurs { unlink(tmp.path) } }
-        /// The file taken out of `url` is the person's unless it is Milton's last version: it
-        /// is deleted only when it surely is, and otherwise kept beside the transcript.
-        func settle(_ displaced: URL) -> URL? {
-            if (try? FileDigest.sha256Hex(smallFile: displaced)) == expectedSHA256 { unlink(displaced.path); return nil }
-            return keepBeside(url, from: displaced)
-        }
         let swapErrno = moves.rename(tmp, url, UInt32(RENAME_SWAP))
         if swapErrno == 0 {
             tmpHoldsOurs = false // it holds what was at `url`
-            return settle(tmp).map { .replacedKeeping($0) } ?? .replaced
+            return settle(tmp, of: url, lastSynced: expectedSHA256).map { .replacedKeeping($0) } ?? .replaced
         }
         // ENOENT: the person removed the file since it was read; nothing to displace.
         guard swapErrno == ENOTSUP || swapErrno == ENOENT else { throw Self.ioOrPOSIX("swap", code: swapErrno) }
@@ -534,7 +532,7 @@ public actor TranscriptSyncEngine {
             case let code: throw Self.ioOrPOSIX("move aside", code: code)
             }
         }
-        let keptAside = moved ? settle(aside) : nil
+        let keptAside = moved ? settle(aside, of: url, lastSynced: expectedSHA256) : nil
         switch moveNoReplace(tmp, to: url) {
         case 0:
             tmpHoldsOurs = false
@@ -592,6 +590,75 @@ public actor TranscriptSyncEngine {
         guard written, synced else { throw ioOrPOSIX("temp write failed", code: writeErrno) }
         ok = true
         return tmp
+    }
+
+    /// Settles a file taken out of the transcript at `url` (the old version a replace
+    /// displaced, or one a crash left beside it): returns where the person's save in it is
+    /// kept, or nil when it holds Milton's last version (`lastSynced`). It is never deleted:
+    /// an editor that opened the transcript before the swap may still save into it through
+    /// its open file, so a hash taken now proves nothing about later. It is moved to `.trash`
+    /// first, under the transcript's name, and hashed there: Milton's last version stays in
+    /// the trash (where a late save into it survives); anything else goes beside the
+    /// transcript as a conflict file. If it cannot be moved to the trash it stays where it is,
+    /// for the next run's sweep (`settleLeftovers`), unless it is plainly the person's.
+    func settle(_ displaced: URL, of url: URL, lastSynced: String?) -> URL? {
+        guard let trashed = try? moveToTrash(displaced, named: url.lastPathComponent) else {
+            if let lastSynced, (try? FileDigest.sha256Hex(smallFile: displaced)) == lastSynced { return nil }
+            return keepBeside(url, from: displaced)
+        }
+        if let lastSynced, (try? FileDigest.sha256Hex(smallFile: trashed)) == lastSynced { return nil }
+        return keepBeside(url, from: trashed)
+    }
+
+    /// Files a crash (or a trash move that failed) left beside transcripts: Milton's temp
+    /// files (`.<name>.milton-XXXXXXXX.tmp`) and files moved aside (`.<name>.milton-aside-
+    /// XXXXXXXX`). The file itself is the record, so nothing is journaled for it. Each is
+    /// settled as a displaced file (`settle`): Milton's last synced version, or Milton's own
+    /// new version that never reached its place (the transcript still holds the last synced
+    /// version, or there is none and sync never wrote one), goes to `.trash`; anything else
+    /// may be the person's save and is kept beside the transcript as a conflict file and
+    /// reported. Runs at the start of every run, when this engine is writing nothing (one run
+    /// at a time); a folder that cannot be listed is skipped, never fails the run.
+    private func settleLeftovers(scope: RecoveryJournal.SyncScope, into report: inout Report) {
+        let fm = FileManager.default
+        guard let walk = fm.enumerator(at: root, includingPropertiesForKeys: nil, options: [], errorHandler: { _, _ in true })
+        else { return }
+        let trash = root.appendingPathComponent(".trash").standardizedFileURL.path
+        while let found = walk.nextObject() as? URL {
+            let path = found.standardizedFileURL.path
+            if path == trash { walk.skipDescendants(); continue }
+            guard let name = Self.transcriptName(ofLeftover: found.lastPathComponent) else { continue }
+            let url = found.deletingLastPathComponent().appendingPathComponent(name)
+            let manifest = (try? journal.manifest(relativePath: Self.relative(url, to: root), in: scope)) ?? nil
+            let last = manifest?.lastSyncedSHA256
+            var miltons = false
+            if found.lastPathComponent.hasSuffix(".tmp") {
+                // Milton wrote it; it holds Milton's new version unless a swap put the old one in it.
+                switch try? FileProbe.exists(url.path) {
+                case false?: miltons = manifest == nil // never placed (a swap needs a file there)
+                case true?: miltons = last != nil && (try? FileDigest.sha256Hex(smallFile: url)) == last // no swap happened
+                case nil: break // cannot be looked at: kept as if it were the person's
+                }
+            }
+            if miltons, (try? moveToTrash(found, named: name)) != nil { continue }
+            if let kept = settle(found, of: url, lastSynced: last) {
+                report.displacedEdits.append(Self.relative(kept, to: root))
+            }
+        }
+    }
+
+    /// The transcript a leftover file belongs to, from its name: `.<name>.milton-<8>.tmp` or
+    /// `.<name>.milton-aside-<8>`; nil for any other file.
+    static func transcriptName(ofLeftover file: String) -> String? {
+        guard file.hasPrefix("."), let mark = file.range(of: ".milton-", options: .backwards) else { return nil }
+        let tail = file[mark.upperBound...]
+        let tag: Substring
+        if tail.hasPrefix("aside-") { tag = tail.dropFirst("aside-".count) } else if tail.hasSuffix(".tmp") { tag = tail.dropLast(".tmp".count) } else {
+            return nil
+        }
+        guard tag.count == 8, tag.allSatisfy(\.isHexDigit) else { return nil }
+        let name = file[file.index(after: file.startIndex)..<mark.lowerBound]
+        return name.isEmpty ? nil : String(name)
     }
 
     static func relative(_ url: URL, to root: URL) -> String {
@@ -669,12 +736,15 @@ public actor TranscriptSyncEngine {
         } catch { return true }
     }
 
-    private func moveToTrash(_ url: URL) throws -> URL {
+    /// Moves `url` into `.trash` under `name` (its own name by default), never over a file
+    /// already there (`-2`, `-3`…).
+    private func moveToTrash(_ url: URL, named name: String? = nil) throws -> URL {
         let trash = root.appendingPathComponent(".trash", isDirectory: true)
         try FileManager.default.createDirectory(at: trash, withIntermediateDirectories: true)
-        let stem = url.deletingPathExtension().lastPathComponent
+        let name = name ?? url.lastPathComponent
+        let stem = (name as NSString).deletingPathExtension
         for n in 1...10_000 {
-            let dest = trash.appendingPathComponent(n == 1 ? url.lastPathComponent : "\(stem)-\(n).md")
+            let dest = trash.appendingPathComponent(n == 1 ? name : "\(stem)-\(n).md")
             let code = moveNoReplace(url, to: dest)
             if code == 0 { return dest }
             guard code == EEXIST else { throw Self.ioOrPOSIX("trash", code: code) }

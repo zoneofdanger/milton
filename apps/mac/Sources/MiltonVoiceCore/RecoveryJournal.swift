@@ -969,6 +969,17 @@ public final class RecoveryJournal: @unchecked Sendable {
         }
     }
 
+    /// What sync last wrote at `relativePath` in `scope` (each path names one recording).
+    public func manifest(relativePath: String, in sc: SyncScope) throws -> ManifestRow? {
+        try query("""
+          SELECT recording_id, relative_path, last_synced_sha256, sync_seq, tombstoned, tombstoned_local_edit FROM sync_files
+          WHERE account=? AND root=? AND relative_path=?
+          """, [.text(sc.account), .text(sc.root), .text(relativePath)]).first.map {
+            ManifestRow(recordingID: $0[0].text!, relativePath: $0[1].text!, lastSyncedSHA256: $0[2].text, syncSeq: $0[3].int!,
+                        tombstoned: $0[4].int == 1, tombstonedLocalEdit: $0[5].int == 1)
+        }
+    }
+
     public func upsertManifest(_ m: ManifestRow, in sc: SyncScope) throws {
         try run("""
           INSERT INTO sync_files(account, root, recording_id, relative_path, last_synced_sha256, sync_seq, tombstoned,

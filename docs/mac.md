@@ -585,13 +585,25 @@ signed for distribution yet; the voice API it calls has been live since 2026-12-
   overwritten; the same text already in a conflict file beside it is not written again.
   No check before a rename can close the moment in which an editor saves, so the replace
   itself never overwrites: Milton's version is swapped into place atomically
-  (`renamex_np` with `RENAME_SWAP`) and the file it displaced is hashed after. If that is
-  not the version Milton last wrote, it is the person's save: it is kept beside the
-  transcript as a conflict file holding their text, and the app says so. On a volume that
+  (`renamex_np` with `RENAME_SWAP`) and the file it displaced is moved to `.trash` under
+  the transcript's name and hashed there. Milton's last version stays in `.trash`, never
+  deleted, since an editor that opened the transcript before the swap may still save into
+  it. Anything else is the person's save: it is kept beside the transcript as a conflict
+  file holding their text, and the app says so. On a volume that
   cannot swap, the file is moved aside first and Milton's goes in only if nothing appeared
   there meanwhile (`RENAME_EXCL`); a save that did keeps the place. A file is never moved
   onto another (where `RENAME_EXCL` is missing, a hard link stands in). A file the person
   deleted is written again only when the server's text changes.
+- A crash between writing and settling can leave a temp file
+  (`.<name>.milton-XXXXXXXX.tmp`) or a file moved aside (`.<name>.milton-aside-XXXXXXXX`)
+  beside a transcript. Each run starts by settling them as displaced files: Milton's (its
+  last version, or a new version that never reached its place) goes to `.trash`, and
+  anything else may be the person's save and is kept beside the transcript as a conflict
+  file and reported. Nothing is journaled for them: the file is the record.
+- Where a sync kept the person's edits (a save displaced by Milton's update, an edited
+  transcript of a recording deleted on Milton, Milton's update saved beside an edited
+  file), the app lists each with its path under On this Mac and in the menu until the
+  person dismisses it. The list is in memory: a relaunch clears it, never the files.
 - On a deletion, an unmodified file moves to `~/Transcripts/.trash/` and an edited one stays,
   flagged `tombstoned_local_edit`. The file is hashed again after the move, so one saved in
   between goes back in place (or, if a new file took the place meanwhile, stays in `.trash`

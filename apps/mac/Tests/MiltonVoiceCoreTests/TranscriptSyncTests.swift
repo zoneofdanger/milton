@@ -52,6 +52,8 @@ final class TranscriptSyncTests: TempDirTestCase {
         XCTAssertEqual(r2.written, 1)
         XCTAssertEqual(try read(file), "# Renewal call\n\nSecond.\n")
         XCTAssertEqual(try names(file.deletingLastPathComponent()), ["2026-12-15-1205-abcdef12.md"], "no temp or conflict files left")
+        XCTAssertEqual(try read(root.appendingPathComponent(".trash/2026-12-15-1205-abcdef12.md")), "# Vendor sync\n\nFirst.\n",
+                       "the version replaced goes to the trash, never deleted: an editor may still save into it")
         let m = try XCTUnwrap(j.manifest(id))
         XCTAssertEqual(m.relativePath, "2026/12/2026-12-15-1205-abcdef12.md")
         XCTAssertEqual(m.lastSyncedSHA256, FileDigest.sha256Hex(Data("# Renewal call\n\nSecond.\n".utf8)))
@@ -200,6 +202,30 @@ final class TranscriptSyncTests: TempDirTestCase {
         XCTAssertEqual(try j.manifest(id)?.lastSyncedSHA256, FileDigest.sha256Hex(Data("server v2\n".utf8)))
         XCTAssertEqual(try names(file.deletingLastPathComponent()),
                        ["2026-12-15-1205-abcdef12.conflict-20261216-115320.md", "2026-12-15-1205-abcdef12.md"], "no temp file left")
+    }
+
+    /// A crash after Milton's version was swapped in and before the file it displaced was
+    /// settled leaves that file hidden beside the transcript. The next run finds it and
+    /// settles it as a displaced file: Milton's last version goes to the trash, and anything
+    /// else (here a save of the person's, moved aside) is kept beside the transcript as a
+    /// conflict file and reported.
+    func testFilesACrashLeftBesideATranscriptAreSettledByTheNextRun() async throws {
+        let j = try RecoveryJournal(directory: tmp.appendingPathComponent("j"))
+        let e = try engine(j)
+        _ = try await sync(e, item(1, "v1\n"))
+        let month = file.deletingLastPathComponent()
+        // As the crash left them: Milton's v2 in place, the journal still at v1.
+        try "v2\n".write(to: file, atomically: false, encoding: .utf8)
+        try "v1\n".write(to: month.appendingPathComponent(".2026-12-15-1205-abcdef12.md.milton-0A1B2C3D.tmp"), atomically: false, encoding: .utf8)
+        try "v1\nmine\n".write(to: month.appendingPathComponent(".2026-12-15-1205-abcdef12.md.milton-aside-4E5F6A7B"),
+                                atomically: false, encoding: .utf8)
+        let r = try await sync(e, item(2, "v2\n"))
+        let kept = "2026/12/2026-12-15-1205-abcdef12.conflict-20261216-115320.md"
+        XCTAssertEqual(r.displacedEdits, [kept])
+        XCTAssertEqual(try read(root.appendingPathComponent(kept)), "v1\nmine\n", "the person's save is kept and reported")
+        XCTAssertEqual(try read(root.appendingPathComponent(".trash/2026-12-15-1205-abcdef12.md")), "v1\n", "Milton's last version is trashed")
+        XCTAssertEqual(try names(month), ["2026-12-15-1205-abcdef12.conflict-20261216-115320.md", "2026-12-15-1205-abcdef12.md"])
+        XCTAssertEqual(try read(file), "v2\n")
     }
 
     func testSyncNowPagesAndSavesTheCursor() async throws {

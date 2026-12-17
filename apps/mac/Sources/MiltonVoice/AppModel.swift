@@ -670,9 +670,11 @@ final class AppModel {
         }
     }
 
-    /// Transcript sync in the background: what it came to is shown in the menu and Settings.
+    /// Transcript sync in the background: a failure is shown in the menu and Settings; where
+    /// it kept an edit of the person's is listed until they dismiss it (`noteKeptEdits`).
     func syncNow() async {
-        problems[.sync] = await runSync(retryParked: false).message
+        let result = await runSync(retryParked: false)
+        problems[.sync] = result.failed ? result.message : nil
     }
 
     /// The person's Sync Now: transcripts that failed for good are tried again too, and what
@@ -695,6 +697,7 @@ final class AppModel {
         let result: ActionResult
         do {
             let r = try pass.get()
+            noteKeptEdits(r)
             if parkedTranscripts > 0 {
                 result = .failed("\(parkedTranscripts) transcript(s) could not be saved in the transcripts folder. Fix the "
                     + "problem, then choose Sync Now in Settings to try them again.")
@@ -702,6 +705,8 @@ final class AppModel {
                 result = .failed("Could not save \(r.failed.count) transcript(s); will retry.")
             } else if let kept = r.displacedEdits.first {
                 result = .done("You saved a transcript just as Milton updated it; your version is kept beside it as \(kept).")
+            } else if let kept = r.keptLocalEdits.first {
+                result = .done(Self.keptAfterDeletion(kept))
             } else if !r.conflicts.isEmpty {
                 result = .done("Kept your edits; Milton's update saved beside them (\(r.conflicts.count)).")
             } else {
@@ -711,6 +716,28 @@ final class AppModel {
             result = .failed(why)
         } catch { result = .failed("Sync failed: \(Self.describe(error))") }
         return result
+    }
+
+    /// Where a sync kept the person's own edits (`TranscriptSyncEngine.Report`): a save
+    /// displaced by Milton's update, an edited transcript whose recording was deleted, and
+    /// Milton's update saved beside an edited file. Each is listed with its path, under On
+    /// this Mac and in the menu, until the person dismisses it; one already listed is not
+    /// listed twice.
+    private func noteKeptEdits(_ r: TranscriptSyncEngine.Report) {
+        let found = r.displacedEdits.map { "You saved a transcript just as Milton updated it; your version is kept beside it as \($0)." }
+            + r.keptLocalEdits.map(Self.keptAfterDeletion)
+            + r.conflicts.map { "You had edited this transcript, so it is unchanged; Milton's update is saved beside it as \($0)." }
+        for message in found where !outcomes.contains(where: { $0.result.message == message }) {
+            outcomes.append(Outcome(title: "Transcript in your transcripts folder", result: .done(message)))
+        }
+    }
+
+    /// An edited transcript a deletion on Milton left in place (or in `.trash`, where a new
+    /// file took its place): where it is.
+    static func keptAfterDeletion(_ path: String) -> String {
+        path.hasPrefix(".trash/")
+            ? "A recording was deleted on Milton after you edited its transcript; your edited file is kept in the transcripts folder's \(path)."
+            : "A recording was deleted on Milton after you edited its transcript; your edited file is kept at \(path)."
     }
 
     /// Retry on a held recording: finalize again (paused), ask Milton to transcribe its copy

@@ -116,14 +116,19 @@ export const POST_ERASE_SWEEPS = 5;
  * objects. */
 export const PURGE_BUDGET_MS = 20_000;
 /** Recordings a pre-erase deletes per statement. A recording's rows are
- * mostly its segments and chunks: a 4-hour call is a few thousand of each,
- * so 20 recordings are well under 100,000 rows, removed through their
- * foreign keys' indexes (voice_segments_speaker, 0020). The call deletes
- * batches while its budget lasts (PURGE_BUDGET_MS) and answers not finished
- * with rows left, so its caller retries, each call keeping what it deleted. Without
- * this the erase's one cascade from users could outrun its 20 s timeout on
- * a large account and never finish. */
-export const PURGE_ROW_BATCH = 20;
+ * mostly its segments: a 4-hour call is a few thousand, with about 110
+ * search chunks, removed through their foreign keys' indexes
+ * (voice_segments_speaker, 0020). Measured on a local PostgreSQL 18
+ * (2026-12-16, 200 recordings of 4 speakers, 4,000 segments and 110 chunks
+ * each, warm cache): 20 recordings took 57 to 68 ms a statement, 50 took 133
+ * to 200 ms and 100 took 276 to 335 ms. 50 leaves about a hundredfold margin
+ * under the statement's bound (what is left of PURGE_BUDGET_MS, at most
+ * 20 s) for Neon's slower storage and a cold cache, not measured there. The
+ * call deletes batches while its budget lasts and answers not finished with
+ * rows left, so its caller calls again, each call keeping what it deleted.
+ * Without this the erase's one cascade from users could outrun its 20 s
+ * timeout on a large account and never finish. */
+export const PURGE_ROW_BATCH = 50;
 /** Recordings one reap pass looks at, of each kind. */
 export const REAP_BATCH = 50;
 /** Objects one list page checks (1,000, the most Cloud Storage returns),

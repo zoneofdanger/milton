@@ -264,8 +264,11 @@ only in its own state.
   track under 4,608 samples (0.29 s) is padded with silence (`FLACCodec.blockFrames`: Core
   Audio writes no audio frame for fewer; measured on macOS 27.2). It is written to
   `<track>.encoding.flac` and renamed into place, the folder synced.
-- A FLAC an earlier pass proved (size, SHA-256 and CRC32C match) is kept, its segments not
-  checked; one that cannot be read stops packaging.
+- Packaging decides once what audio each track has, proved FLACs first. A FLAC an earlier
+  pass proved (size, SHA-256 and CRC32C match) is kept as that track's audio, its segments
+  not checked; one that cannot be read stops packaging. A track has no audio only with no
+  proved FLAC and no segment holding anything; it goes as silence as long as the longest
+  track sent, and a recording closes as `no_audio` only when every track has none.
 
 ## Upload
 

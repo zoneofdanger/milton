@@ -498,11 +498,14 @@ final class CrashRecoveryTests: TempDirTestCase {
 
     /// Upload anyway over every way one track's only segment can be found after a crash, the
     /// other track intact: {mic, system} x {open, sealed} x {intact, missing, truncated, longer,
-    /// unreadable} x {no frame made durable, some}. Each case uploads FLACs holding exactly
-    /// what was readable on disk within the segment's place (a track with none goes as
-    /// silence; a system track that never saved a frame may leave a mic-only recording), or
+    /// unreadable} x {no frame made durable, some} x {a FLAC proved before the damage for no
+    /// track, the mic, the system}. Each case uploads FLACs holding exactly what was readable
+    /// on disk within the segment's place (a track with none goes as silence; a system track
+    /// that never saved a frame may leave a mic-only recording) or a proved FLAC as it was, or
     /// is held saying why a second Upload anyway cannot help. Never held again for a loss the
-    /// person accepted. Last, both tracks lost: the recording closes as holding no audio.
+    /// person accepted, and a proved FLAC is uploaded or still on disk, never deleted. Last,
+    /// both tracks' segments lost: the recording closes as holding no audio, unless a FLAC was
+    /// proved, which uploads.
     func testUploadAnywayOverEveryWayASegmentCanBeFound() async throws {
         enum File: CaseIterable { case intact, missing, truncated, longer, unreadable }
         let written = 8_000 // frames the writer put in a segment holding any
@@ -534,15 +537,32 @@ final class CrashRecoveryTests: TempDirTestCase {
             return url
         }
 
+        /// A FLAC of `track`'s whole signal that packaging proved before the damage (and stopped
+        /// before the recording became `encoded`): its bytes, journaled with their digests.
+        func proveFLAC(_ j: RecoveryJournal, _ id: String, _ track: String) throws -> (path: String, bytes: Data) {
+            let url = j.recordingDirectory(id).appendingPathComponent("\(track).flac")
+            let encoder = try FLACCodec.Encoder(url: url)
+            try encoder.write(TestSignal.block(track: track, from: 0, count: written))
+            encoder.finish()
+            let d = try FileDigest.fileDigests(url, cancel: Cancellation())
+            try j.run("""
+              INSERT INTO uploads(recording_id, track, flac_path, flac_bytes, flac_sha256, crc32c, state) VALUES(?,?,?,?,?,?,'pending')
+              """, [.text(id), .text(track), .text(url.path), .int(d.bytes), .text(d.sha256), .text(d.crc32c)])
+            return (url.path, try Data(contentsOf: url))
+        }
+
         for track in ["mic", "system"] { for sealed in [false, true] { for file in File.allCases { for durable in [false, true] {
-            let label = "\(track) \(sealed ? "sealed" : "open") \(file) durable \(durable ? ">0" : "0")"
+        for provedTrack in [nil, "mic", "system"] {
+            let label = "\(track) \(sealed ? "sealed" : "open") \(file) durable \(durable ? ">0" : "0") proved \(provedTrack ?? "none")"
             let other = track == "mic" ? "system" : "mic"
             // A sealed segment's durable count is its final one, so "none durable" is one sealed empty.
             let frames = sealed && !durable ? 0 : written
             var url: URL!
+            var proved: (path: String, bytes: Data)?
             let (j, id, manager, backend) = try leftOpen { j, id in
                 try segment(j, id, other, frames: written, sealed: true, durable: Int64(written))
                 url = try segment(j, id, track, frames: frames, sealed: sealed, durable: sealed ? Int64(frames) : durable ? 4_000 : 0)
+                proved = try provedTrack.map { try proveFLAC(j, id, $0) }
             }
             // What is readable on disk from its segment: real frames, then silence to the end of
             // a sealed segment's place (a sealed file's extra bytes were never recorded audio).
@@ -581,7 +601,12 @@ final class CrashRecoveryTests: TempDirTestCase {
                 }
                 XCTAssertEqual(try uploaded(other), TestSignal.block(track: other, from: 0, count: written), label)
                 let sent = try uploaded(track)
-                if expected.isEmpty {
+                if let provedTrack {
+                    XCTAssertEqual(backend.objects["staging/\(serverID)/\(provedTrack).flac"], proved?.bytes, "\(label): sent as proved")
+                }
+                if provedTrack == track {
+                    XCTAssertEqual(sent, TestSignal.block(track: track, from: 0, count: written), label)
+                } else if expected.isEmpty {
                     // Nothing readable: silence as long as the other track, or no system track at all.
                     XCTAssertTrue(sent == silence(written) || (sent == nil && track == "system"), "\(label): \(sent?.count ?? -1)")
                 } else {
@@ -598,22 +623,64 @@ final class CrashRecoveryTests: TempDirTestCase {
                 XCTAssertTrue(again.state != held.state || again.lastError?.contains("cannot be uploaded") == true,
                               "\(label): \(again.lastError ?? "")")
                 XCTAssertEqual(backend.chunkPuts, 0, label)
+                if let proved { XCTAssertEqual(try Data(contentsOf: URL(fileURLWithPath: proved.path)), proved.bytes, "\(label): kept") }
                 try? FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: url.path)
             }
-        }}}}
+        }}}}}
 
-        // Both tracks' audio lost, some of it made durable: nothing to send, so once the person
-        // accepts that, the recording closes rather than being held again.
-        let (j, id, manager, backend) = try leftOpen { j, id in
-            for t in ["mic", "system"] {
-                try FileManager.default.removeItem(at: try segment(j, id, t, frames: written, sealed: false, durable: 4_000))
+        // Both tracks' segments lost, some of their audio made durable: with no proved FLAC
+        // there is nothing to send, so once the person accepts that, the recording closes
+        // rather than being held again; a proved mic FLAC uploads, the system as silence.
+        for provedMic in [false, true] {
+            var proved: (path: String, bytes: Data)?
+            let (j, id, manager, backend) = try leftOpen { j, id in
+                for t in ["mic", "system"] {
+                    try FileManager.default.removeItem(at: try segment(j, id, t, frames: written, sealed: false, durable: 4_000))
+                }
+                if provedMic { proved = try proveFLAC(j, id, "mic") }
+            }
+            _ = try CrashRecovery.recoverAll(j, cancel: Cancellation())
+            let outcome = await manager.retry(id, accountKey: "key:a")
+            if let proved {
+                XCTAssertEqual(outcome, .finalizedAndDeleted(status: "transcribing"))
+                let serverID = try XCTUnwrap(j.recording(id)).serverID
+                XCTAssertEqual(backend.objects["staging/\(serverID)/mic.flac"], proved.bytes)
+            } else {
+                XCTAssertEqual(outcome, .preserved("verification: \(Packager.noAudio)"))
+                XCTAssertEqual(try j.recording(id)?.state, .discarded)
+                XCTAssertEqual(backend.requestCount, 0)
             }
         }
-        _ = try CrashRecovery.recoverAll(j, cancel: Cancellation())
-        let closed = await manager.retry(id, accountKey: "key:a")
-        XCTAssertEqual(closed, .preserved("verification: \(Packager.noAudio)"))
-        XCTAssertEqual(try j.recording(id)?.state, .discarded)
-        XCTAssertEqual(backend.requestCount, 0)
+    }
+
+    /// The sequence that once lost a proved FLAC: a two-track packaging proves the mic FLAC and
+    /// stops before the system track; every segment is lost after; packaging holds the
+    /// recording damaged; the person chooses Upload anyway. The proved mic FLAC uploads as it
+    /// was, the system track as silence as long as it, never closed as holding no audio.
+    func testUploadAnywayAfterEverySegmentIsLostSendsTheProvedFLAC() async throws {
+        let j = try RecoveryJournal(directory: tmp)
+        let s = try makeSealedRecording(j, seconds: 3, mode: .dualTrack, segmentSeconds: 1)
+        try Packager.encode(j, s.id, cancel: Cancellation())
+        let mic = try XCTUnwrap(j.uploads(s.id).first { $0.track == "mic" })
+        let micBytes = try Data(contentsOf: URL(fileURLWithPath: mic.flacPath))
+        try FileManager.default.removeItem(atPath: try XCTUnwrap(j.uploads(s.id).first { $0.track == "system" }).flacPath)
+        try j.run("DELETE FROM uploads WHERE recording_id=? AND track='system'", [.text(s.id)])
+        try j.run("UPDATE recordings SET state='sealed' WHERE id=?", [.text(s.id)])
+        for seg in try j.segments(s.id) { try FileManager.default.removeItem(atPath: seg.path) }
+        let backend = FakeVoiceBackend()
+        let manager = UploadManager(journal: j, api: VoiceAPIClient(baseURL: URL(string: "https://voice.test")!, transport: backend, auth: StaticAuth()),
+                                    storage: backend, pause: { _ in })
+
+        _ = try await manager.processPending(accountKey: "key:a")
+        XCTAssertEqual(try j.recording(s.id)?.state, .damaged, "the system segments are missing")
+        XCTAssertEqual(try Data(contentsOf: URL(fileURLWithPath: mic.flacPath)), micBytes)
+        let outcome = await manager.retry(s.id, accountKey: "key:a") // Upload anyway
+        XCTAssertEqual(outcome, .finalizedAndDeleted(status: "transcribing"))
+        let serverID = try XCTUnwrap(j.recording(s.id)).serverID
+        XCTAssertEqual(backend.objects["staging/\(serverID)/mic.flac"], micBytes)
+        let system = tmp.appendingPathComponent("system.flac")
+        try XCTUnwrap(backend.objects["staging/\(serverID)/system.flac"]).write(to: system)
+        XCTAssertEqual(try FLACCodec.decode(system), [Int16](repeating: 0, count: 48_000))
     }
 }
 

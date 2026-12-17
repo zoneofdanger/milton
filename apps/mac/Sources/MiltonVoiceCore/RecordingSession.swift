@@ -559,11 +559,6 @@ public enum Packager {
         let trimFrames = rec.trimAt.map { Int64(($0 * PCM.sampleRate).rounded()) }
         var results: [TrackResult] = []
         var tracks = rec.captureMode.tracks
-        // A system track that never delivered a sample (the tap failed to start) uploads as
-        // mic only: dual_track must send both tracks, each with samples.
-        // No frame counted is not "no audio": a recording (or a system track) is closed as
-        // empty only when its files prove it (`CrashRecovery.provenEmpty`); otherwise its
-        // files are kept and it is held damaged, since finalize would delete the folder.
         let frameCounts = Dictionary(grouping: segs, by: \.track).mapValues { $0.reduce(Int64(0)) { $0 + ($1.framesFinal ?? 0) } }
         func holdUnreadable(_ why: String) throws -> Never {
             try journal.setState(id, .damaged, from: [.sealed], reason: .packaging, error: why)
@@ -587,6 +582,7 @@ public enum Packager {
             guard let st = found else { return true } // provably gone
             return st.st_mode & S_IFMT == S_IFREG && Int64(st.st_size) <= CAFSegmentWriter.headerBytes
         }
+        func segments(of track: String) -> [RecoveryJournal.SegmentRow] { segs.filter { $0.track == track } }
         // Only sealed and recovered segments are read below: one still `open` in the journal
         // would be left out of the FLAC unmarked. Unless it provably holds nothing, the
         // recording is held; Upload anyway recovers it first.
@@ -594,36 +590,38 @@ public enum Packager {
         if !unsealed.isEmpty, !CrashRecovery.provenEmpty(unsealed) {
             try holdUnreadable(unsealed.map { URL(fileURLWithPath: $0.path).lastPathComponent + " was never sealed" }.joined(separator: "; "))
         }
-        if frameCounts.values.reduce(0, +) == 0 || segs.allSatisfy(holdsNothing) {
-            guard segs.allSatisfy(holdsNothing) else {
-                try holdUnreadable("none of its audio can be read, though its files are not empty or frames were saved")
-            }
+        // What audio each track has is decided once, from everything there is, proved FLACs
+        // first. A track this recording already has a proved FLAC for (an earlier pass encoded
+        // and verified it, then stopped before the recording became `encoded`) keeps that file
+        // and has audio: it was made from segments that all checked out then, so encoding again
+        // could only give the same audio or, with segments lost since, less. Its segments are
+        // not needed.
+        var proved: [String: TrackResult] = [:]
+        let rows = try journal.uploads(id)
+        for track in tracks {
+            try cancel.check()
+            if let row = rows.first(where: { $0.track == track }), let kept = try provedFLAC(row, cancel: cancel) { proved[track] = kept }
+        }
+        // A track with no proved FLAC and no segment holding anything has no audio: it goes as
+        // silence below. No frame counted is not "no audio": a track whose files are not
+        // provably empty is held damaged, files kept, since finalize would delete the folder.
+        let empty = Set(tracks.filter { proved[$0] == nil && segments(of: $0).allSatisfy(holdsNothing) })
+        if empty.count == tracks.count {
             // No track has any audio (nothing was captured, or all of it is lost and the
             // person accepted that): nothing to keep or send, so the recording closes, once
             // its folder proves that too (`finishDiscard`; otherwise it is held damaged).
             try journal.discard(id, reason: .noAudio)
             throw VoiceError.verification(Self.noAudio)
         }
-        if rec.captureMode == .dualTrack, (frameCounts["system"] ?? 0) == 0 {
-            let system = segs.filter { $0.track == "system" }
-            if CrashRecovery.provenEmpty(system) {
-                // Nothing was ever saved on it (the tap never delivered): mic only.
-                tracks = ["mic"]
-                try journal.run("UPDATE recordings SET capture_mode='mic_only' WHERE id=?", [.text(id)])
-            } else if !system.allSatisfy(holdsNothing) {
-                try holdUnreadable("its system audio cannot be read, though its files are not empty or frames were saved")
-            }
-            // Otherwise what it saved is lost and the person accepted that: silence, below.
+        for track in tracks where proved[track] == nil && !empty.contains(track) && (frameCounts[track] ?? 0) == 0 {
+            try holdUnreadable("its \(track) audio cannot be read, though its files are not empty or frames were saved")
         }
-        // A track this recording already has a proved FLAC for (an earlier pass encoded and
-        // verified it, then stopped before the recording became `encoded`) keeps that file: it
-        // was made from segments that all checked out then, so encoding again could only give
-        // the same audio or, with segments lost since, less. Its segments are not needed.
-        var proved: [String: TrackResult] = [:]
-        let rows = try journal.uploads(id)
-        for track in tracks {
-            try cancel.check()
-            if let row = rows.first(where: { $0.track == track }), let kept = try provedFLAC(row, cancel: cancel) { proved[track] = kept }
+        // A system track that never saved a sample (the tap failed to start) uploads as mic
+        // only: dual_track must send both tracks, each with samples. One whose audio is lost
+        // and accepted goes as silence instead, below.
+        if rec.captureMode == .dualTrack, empty.contains("system"), CrashRecovery.provenEmpty(segments(of: "system")) {
+            tracks = ["mic"]
+            try journal.run("UPDATE recordings SET capture_mode='mic_only' WHERE id=?", [.text(id)])
         }
         // Every source segment must be on disk with the SHA-256 the journal recorded: a missing
         // or changed one would encode into a shorter FLAC that still decodes and round-trips.
@@ -681,16 +679,16 @@ public enum Packager {
         for track in tracks {
             try cancel.check()
             if let kept = proved[track] { results.append(kept); continue }
+            if empty.contains(track) { silent.append(track); continue }
             do { results.append(try produce(track, silence: nil)) } catch is NoSamples {
-                guard accepted || segs.filter({ $0.track == track }).allSatisfy(holdsNothing) else {
-                    throw VoiceError.verification("no \(track) audio recorded")
-                }
+                guard accepted else { throw VoiceError.verification("no \(track) audio recorded") }
                 silent.append(track)
             }
         }
         if !silent.isEmpty {
-            // No audio on any track: nothing to send. (Every segment holding nothing closed the
-            // recording above; this is only a file changing under packaging meanwhile.)
+            // Silence as long as the longest track sent, a proved FLAC included. No audio on
+            // any track: nothing to send. (That closed the recording above; this is only a
+            // file changing under packaging meanwhile.)
             guard let length = results.map(\.samples).max(), length > 0 else { throw VoiceError.verification(Self.noAudio) }
             for track in silent { results.append(try produce(track, silence: length)) }
             results.sort { a, b in tracks.firstIndex(of: a.track)! < tracks.firstIndex(of: b.track)! }

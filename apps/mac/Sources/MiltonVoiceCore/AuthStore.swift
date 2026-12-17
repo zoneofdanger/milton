@@ -367,7 +367,9 @@ public final class LoopbackRedirectServer: @unchecked Sendable {
                 return
             }
             self.respond(conn, status: "200 OK", body: cb.code != nil
-                ? "Milton Voice is signed in. You can close this tab."
+                // Only the approval has arrived: the token exchange, the Keychain and Milton's
+                // account check are still to come, and the app says how they went.
+                ? "Milton Voice received your approval. Return to Milton Voice to finish signing in; you can close this tab."
                 : "Sign-in did not finish. Return to Milton Voice and try again.")
             self.finish(.success(cb))
         }

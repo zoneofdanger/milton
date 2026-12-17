@@ -175,6 +175,8 @@ final class AuthTests: XCTestCase {
     /// exchange all name the voice resource and `offline_access milton:voice`; a client kept
     /// from a registration for the MCP resource is not reused. A stray callback with another
     /// state is refused and the sign-in still finishes; a second sign-in reuses the client.
+    /// The page the browser lands on claims only what has happened when it is sent: the
+    /// approval arrived, and the app finishes signing in.
     func testBrowserSignInThroughLoopbackRedirect() async throws {
         let server = FakeAuthServer()
         let keychain = InMemoryKeychainStore()
@@ -182,7 +184,10 @@ final class AuthTests: XCTestCase {
         try keychain.write(Data("client-for-mcp".utf8),
                            account: AuthStore.clientAccount(issuer: FakeAuthServer.config.issuer, resource: "https://mcp.meetmilton.com/mcp"))
         let store = AuthStore(keychain: keychain, oauth: OAuthClient(config: FakeAuthServer.config, transport: server))
-        final class Statuses: @unchecked Sendable { var codes: [Int] = []; var authorize: [String: String] = [:] }
+        final class Statuses: @unchecked Sendable {
+            let lock = NSLock()
+            var codes: [Int] = []; var authorize: [String: String] = [:]; var page: String?
+        }
         let statuses = Statuses()
         let open: @Sendable (URL) -> Void = { url in
             let q = Dictionary(uniqueKeysWithValues: URLComponents(url: url, resolvingAgainstBaseURL: false)!.queryItems!.map { ($0.name, $0.value!) })
@@ -195,12 +200,18 @@ final class AuthTests: XCTestCase {
             Task.detached {
                 let session = URLSession(configuration: .ephemeral)
                 if let (_, r) = try? await session.data(from: stray) { statuses.codes.append((r as? HTTPURLResponse)?.statusCode ?? 0) }
-                _ = try? await session.data(from: target)
+                let page = (try? await session.data(from: target)).map { String(decoding: $0.0, as: UTF8.self) } ?? ""
+                statuses.lock.withLock { statuses.page = page }
             }
         }
         try await store.signInWithBrowser(open: open)
         guard case .oauth(let t) = try stored(keychain) else { return XCTFail("not signed in") }
         XCTAssertEqual(statuses.codes, [400], "the stray callback was refused, not taken")
+        let deadline = Date().addingTimeInterval(5)
+        while statuses.lock.withLock({ statuses.page }) == nil, Date() < deadline { try await Task.sleep(nanoseconds: 10_000_000) }
+        let page = try XCTUnwrap(statuses.lock.withLock { statuses.page })
+        XCTAssertTrue(page.contains("Return to Milton Voice to finish signing in"), page)
+        XCTAssertFalse(page.contains("is signed in"), "sent before the token exchange and the account check")
         XCTAssertEqual(t.accessToken, "at-2")
         XCTAssertEqual(t.clientID, "client-fictional-1", "the client registered for the MCP resource is not reused")
         let registration = try XCTUnwrap(server.registrationBodies.first)

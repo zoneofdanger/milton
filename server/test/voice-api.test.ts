@@ -50,7 +50,7 @@ import { decodeFlac, encodeFlacVerbatim } from "@milton/voice/flac-codec";
 import { voiceTranscripts } from "../src/store/voice-mcp";
 import type { StoreSession } from "../src/store/database";
 import { createGeminiTranscriptionProvider } from "@milton/voice/stt/gemini-transcribe";
-import { WORKER_SECRET_HEADER } from "../src/voice/tasks";
+import { taskName, WORKER_SECRET_HEADER } from "../src/voice/tasks";
 import { GoogleError } from "../src/voice/google";
 import type { VoiceApiConfig } from "../src/voice/config";
 import { localStore } from "./local-store";
@@ -2922,8 +2922,14 @@ test("stages waiting behind a busy worker keep their versions and task names acr
       f.tasks.queued.find((q) => q.task.recording_id === id)!;
     const queued = f.tasks.queued.length;
     const enqueue = f.tasks.queue.enqueue;
+    // Every enqueue the reaper asks for, created or refused.
+    const asked: { id: string; name: string }[] = [];
     let refused = 0;
     f.tasks.queue.enqueue = async (stage, task, options) => {
+      asked.push({
+        id: task.recording_id,
+        name: taskName(stage, task, options?.round),
+      });
       if (refused++ === 0) throw new Error("fictional queue outage");
       return enqueue(stage, task, options);
     };
@@ -2938,33 +2944,40 @@ test("stages waiting behind a busy worker keep their versions and task names acr
     // is the refused one. Then the waiting ones, oldest due first.
     const failed = await reap();
     expect(failed.status).toBe(503);
+    // Only the abandoned stage's task is created: each waiting one's name
+    // is still held by its own task.
     expect(await failed.json()).toEqual({
-      requeued: 4,
+      requeued: 1,
       abandoned: 0,
       cleared: 0,
       retained: 0,
       orphans: 0,
     });
-    f.tasks.queue.enqueue = enqueue;
     const clean = await reap();
     expect(clean.status).toBe(200);
-    expect((await clean.json()).requeued).toBe(4);
-    // Nothing changed: each waiting stage was enqueued under its own task's
-    // name (which Cloud Tasks refuses while that task waits), its version
-    // kept, so it keeps its place in the queue.
+    expect((await clean.json()).requeued).toBe(0);
+    // Nothing changed: each waiting stage was asked for under its own
+    // task's name, which Cloud Tasks refuses while that task waits, its
+    // version kept, so it keeps its place in the queue.
     expect(await versions()).toEqual(before);
     const again = f.tasks.queued.slice(queued);
+    const names = (id: string) =>
+      asked.filter((a) => a.id === id).map((a) => a.name);
     for (const id of waiting) {
-      const mine = again.filter((q) => q.task.recording_id === id);
-      expect(mine).toHaveLength(2);
-      for (const q of mine) expect(q.name).toBe(first(id).name);
+      expect(names(id)).toEqual(Array(2).fill(first(id).name));
+      expect(again.map((q) => q.task.recording_id)).not.toContain(id);
     }
-    // Past its first round, a name of its own, its version kept.
+    // Past its first round, a name of its own, its version kept: created by
+    // the first pass and refused by the second.
+    expect(names(abandoned)).toEqual(
+      Array(2).fill(`${first(abandoned).name}-r4`),
+    );
     expect(
       again.filter((q) => q.task.recording_id === abandoned).map((q) => q.name),
-    ).toEqual(Array(2).fill(`${first(abandoned).name}-r4`));
+    ).toEqual([`${first(abandoned).name}-r4`]);
     for (const id of [fresh, later, running])
-      expect(again.map((q) => q.task.recording_id)).not.toContain(id);
+      expect(asked.map((a) => a.id)).not.toContain(id);
+    f.tasks.queue.enqueue = enqueue;
     // Due an hour: each look says so.
     expect(
       printed.mock.calls
@@ -2976,15 +2989,7 @@ test("stages waiting behind a busy worker keep their versions and task names acr
     expect((await f.runTask(index)).body).toEqual({
       status: "transcript_ready",
     });
-    expect(
-      (
-        await f.runTask(
-          f.tasks.queued.lastIndexOf(
-            again.find((q) => q.task.recording_id === waiting[0])!,
-          ),
-        )
-      ).body,
-    ).toEqual({ status: "stale" });
+    expect((await f.runTask(index)).body).toEqual({ status: "stale" });
   } finally {
     quiet.mockRestore();
     printed.mockRestore();

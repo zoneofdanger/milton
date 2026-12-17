@@ -484,15 +484,16 @@ public actor LocalStore {
         try TranscriptSyncEngine.make(journal: journal, api: api, root: root)
     }
 
-    /// The person's answer to adding the recordings made while signed out: all of them, or
-    /// only `id`, to `accountKey`; `remember` notes the question as asked for that account.
+    /// The person's answer to adding the recordings made while signed out: `ids` (those the
+    /// question or row listed when it was answered, never one listed only since), to
+    /// `accountKey`; `remember` notes the question as asked for that account.
     /// Only while `accountKey` is still the account signed in (checked and written with no
     /// sign-in or sign-out in between); `VoiceError.accountChanged` otherwise.
-    public func claimUnowned(accountKey: String, only id: String?, add: Bool, remember: Bool) async throws {
+    public func claimUnowned(accountKey: String, only ids: [String], add: Bool, remember: Bool) async throws {
         let journal = journal
         try await auth.whileAccount(accountKey) {
             try journal.transaction {
-                if add { try journal.claimUnowned(accountKey: accountKey, only: id) }
+                if add { try journal.claimUnowned(accountKey: accountKey, only: ids) }
                 if remember { try journal.setMeta(AccountSession.unownedAskedKey, accountKey) }
             }
         }

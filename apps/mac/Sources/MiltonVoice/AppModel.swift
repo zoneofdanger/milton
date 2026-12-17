@@ -83,6 +83,9 @@ final class AppModel {
     /// The verified Milton account id recordings upload to; nil until `GET /v1/settings`
     /// has named it (`AccountVerification`). Set only from the auth store (`showAuthState`).
     private(set) var accountKey: String?
+    /// The auth store's sign-in generation shown (`AuthStore.authGeneration`): Sign out acts
+    /// on this sign-in, never on a newer one that took its place before it ran.
+    private(set) var authGeneration: UInt64 = 0
     /// The menu's upload status: what is running, else what the last snapshot counted
     /// (`Snapshot.uploadStatus`: every recording not yet safely on Milton).
     var statusLine: String {
@@ -357,8 +360,12 @@ final class AppModel {
     /// Shows what the auth store holds: signed in or not, and the account Milton confirmed. A
     /// new account's library and transcript sync are switched to here.
     private func showAuthState() async {
+        // The generation is read first: a sign-in between the two reads leaves an older one,
+        // which Sign out then refuses (it never ends a sign-in it was not pressed for).
+        let generation = await auth.authGeneration
         let state = await account.state()
         signedIn = state.signedIn ? "Signed in with Milton" : nil
+        authGeneration = generation
         if signedIn != nil { problems[.signIn] = nil } // why the last sign-in ended
         if state.accountKey != accountKey {
             accountKey = state.accountKey
@@ -695,8 +702,10 @@ final class AppModel {
 
     /// The person's Sync Now: transcripts that failed for good are tried again too, and what
     /// it came to is shown beside the button.
-    func syncNowPressed() async -> ActionResult {
-        guard signedIn != nil, accountKey != nil else { return .failed("Sign in, and let Milton confirm the account, to sync.") }
+    /// `account`: the account shown when it was pressed; a sync of another is not this one's.
+    func syncNowPressed(account: String?) async -> ActionResult {
+        guard signedIn != nil, let account else { return .failed("Sign in, and let Milton confirm the account, to sync.") }
+        guard account == accountKey else { return .failed("Not synced: \(LocalStore.accountChangedReason).") }
         let result = await runSync(retryParked: true)
         problems[.sync] = result.failed ? result.message : nil
         return result
@@ -760,7 +769,9 @@ final class AppModel {
     /// again (failed there), resume (stopped), upload what is there (damaged), upload now
     /// (waiting), or upload again under a new id (deleted on the server, or its audio gone
     /// there). What came of it is returned for the row.
-    func retry(_ localID: String) async -> ActionResult {
+    /// `account`: the account shown when it was pressed; uploads go only to it, and only while
+    /// it is still the one signed in (`UploadManager.retry`).
+    func retry(_ localID: String, account accountKey: String?) async -> ActionResult {
         guard let uploads, let accountKey else { return .failed("Sign in to the account it was recorded under to upload it.") }
         let outcome = await uploads.retry(localID, accountKey: accountKey)
         await refreshAuthState()
@@ -804,12 +815,14 @@ final class AppModel {
         }
     }
 
-    /// The person's answer to the once-per-sign-in question, or "Add to this account" on one
-    /// row (`only`). Only an account Milton confirmed (`AccountVerification`) can take them; a
-    /// "no" leaves them unowned, and the question is not asked again until the next sign-in.
-    func answerUnowned(add: Bool, only id: String? = nil) async -> ActionResult {
+    /// The person's answer to the once-per-sign-in question about the recordings it listed
+    /// (`ids`), or "Add to this account" on one row (`question` false). Only the account
+    /// shown when it was pressed (`account`), while Milton still confirms it
+    /// (`AccountVerification`), can take them; a "no" leaves them unowned, and the question is
+    /// not asked again until the next sign-in.
+    func answerUnowned(add: Bool, ids: [String], question: Bool, account accountKey: String?) async -> ActionResult {
         guard let store, let accountKey else { return .failed("Sign in, and let Milton confirm the account, to add recordings to it.") }
-        do { try await store.claimUnowned(accountKey: accountKey, only: id, add: add, remember: id == nil) } catch {
+        do { try await store.claimUnowned(accountKey: accountKey, only: ids, add: add, remember: question) } catch {
             return .failed("Could not add the recordings: \(Self.describe(error))")
         }
         await refreshLocal()
@@ -963,12 +976,20 @@ final class AppModel {
         return problem
     }
 
-    /// Signs out: the previous account's library, settings and sync leave the screen
-    /// whatever happens, and a sign-out the Keychain refused is returned.
-    func signOut() async -> ActionResult {
-        sync?.invalidate()
+    /// Signs out the sign-in shown when it was pressed (`generation`, `authGeneration`): one
+    /// that a newer sign-in replaced meanwhile is already over, and the newer one is not
+    /// ended. The previous account's library, settings and sync leave the screen whatever
+    /// happens, and a sign-out the Keychain refused is returned.
+    func signOut(generation: UInt64) async -> ActionResult {
+        sync?.invalidate() // at once: no page of the signed-out account's sync writes after this
         var result = ActionResult.ok
-        do { try await auth.signOut() } catch { result = .failed("Could not sign out: \(Self.describe(error))") }
+        do {
+            if try await !auth.signOut(ifGeneration: generation), await account.state().signedIn {
+                await rebuildSync() // the newer sign-in's own
+                await showAuthState()
+                return .failed("Not signed out: a newer sign-in took its place. Choose Sign out again to end it.")
+            }
+        } catch { result = .failed("Could not sign out: \(Self.describe(error))") }
         settings = nil
         try? await store?.forgetUnownedQuestion()
         await rebuildSync()
@@ -992,9 +1013,10 @@ final class AppModel {
         }
     }
 
-    /// Changes a setting; on failure the shown value goes back to what Milton holds.
-    func update(_ change: SettingsChange) async -> ActionResult {
-        guard let account = accountKey else { return .failed("Not changed: sign in, and let Milton confirm the account.") }
+    /// Changes a setting of `account`, the account shown when it was changed; on failure the
+    /// shown value goes back to what Milton holds.
+    func update(_ change: SettingsChange, account: String?) async -> ActionResult {
+        guard let account else { return .failed("Not changed: sign in, and let Milton confirm the account.") }
         do {
             let s = try await api.updateSettings(change, account: account)
             settings = s.accountId == accountKey ? s : nil
@@ -1033,8 +1055,10 @@ final class AppModel {
         }
     }
 
-    func rename(recording: String, speaker: String, to name: String?) async -> ActionResult {
-        guard let account = accountKey else { return .failed("Not renamed: sign in first.") }
+    /// Renames a speaker of `recording` for `account`, the account shown when the name was
+    /// given (the request goes only as that account, `RequestOwner`).
+    func rename(recording: String, speaker: String, to name: String?, account: String?) async -> ActionResult {
+        guard let account else { return .failed("Not renamed: sign in first.") }
         do {
             _ = try await api.renameSpeaker(recording: recording, speaker: speaker, SpeakerRename(displayName: name), account: account)
             // Milton keeps the new name as a new version of the recording (a new sync_seq): sync
@@ -1049,16 +1073,16 @@ final class AppModel {
 
     /// Retry on a recording Milton holds as failed or paused (this Mac no longer has its
     /// audio): the outcome in plain words, then a sync so the library shows the new status.
-    func retryOnServer(_ id: String) async -> ActionResult {
-        guard let account = accountKey else { return .failed("Not retried: sign in first.") }
+    func retryOnServer(_ id: String, account: String?) async -> ActionResult {
+        guard let account else { return .failed("Not retried: sign in first.") }
         let outcome = await api.retryRecording(id, account: account)
         await syncNow()
         if case .underWay = outcome { return .done(outcome.message) }
         return .failed(outcome.message)
     }
 
-    func resummarize(_ id: String) async -> ActionResult {
-        guard let account = accountKey else { return .failed("Not summarized again: sign in first.") }
+    func resummarize(_ id: String, account: String?) async -> ActionResult {
+        guard let account else { return .failed("Not summarized again: sign in first.") }
         do {
             _ = try await api.resummarize(id, account: account)
             await syncNow()
@@ -1073,10 +1097,10 @@ final class AppModel {
     /// (or no longer has it); otherwise why. One Milton still holds stays listed as still on
     /// Milton (`stillOnMilton`) until it is deleted there or dismissed, wherever Delete was
     /// chosen.
-    func delete(_ id: String) async -> ActionResult {
+    /// `account`: the account shown when the person chose Delete; it alone may delete it.
+    func delete(_ id: String, account: String?) async -> ActionResult {
         guard let store else { return .failed("Not deleted: the recordings on this Mac cannot be read.") }
-        // The account shown when the person chose Delete: it alone may delete it.
-        guard let account = accountKey else { return .failed("Not deleted: sign in to the account it belongs to.") }
+        guard let account else { return .failed("Not deleted: sign in to the account it belongs to.") }
         return await delete({ $0.serverID == id }, account: account) {
             await store.deleteEverywhere(serverID: id, account: account)
         }
@@ -1087,9 +1111,9 @@ final class AppModel {
     /// (`LocalStore.deleteEverywhere(localID:account:)`), never one a row drawn earlier showed.
     /// `shownAs`: the server id it was chosen under in the library's detail, deleted too if the
     /// recording has another by then.
-    func deleteHeld(_ localID: String, shownAs chosen: String? = nil) async -> ActionResult {
+    func deleteHeld(_ localID: String, account: String?, shownAs chosen: String? = nil) async -> ActionResult {
         guard let store else { return .failed("Not deleted: the recordings on this Mac cannot be read.") }
-        guard let account = accountKey else { return .failed("Not deleted: sign in to the account it belongs to.") }
+        guard let account else { return .failed("Not deleted: sign in to the account it belongs to.") }
         return await delete({ $0.localID == localID || $0.serverID == chosen }, account: account) {
             await store.deleteEverywhere(localID: localID, account: account, shownAs: chosen)
         }
@@ -1145,16 +1169,18 @@ final class AppModel {
         await store?.transcriptFile(id, root: transcriptsFolder)
     }
 
-    func revealInFinder(_ id: String) async -> ActionResult {
-        guard let url = await fileURL(id) else { return .failed("Its transcript is not in the transcripts folder yet.") }
+    /// `root`: the transcripts folder when it was pressed.
+    func revealInFinder(_ id: String, root: URL) async -> ActionResult {
+        guard let url = await store?.transcriptFile(id, root: root) else { return .failed("Its transcript is not in the transcripts folder yet.") }
         NSWorkspace.shared.activateFileViewerSelecting([url])
         return .ok
     }
 
-    func copyMarkdown(_ id: String) async -> ActionResult {
+    /// `root`: the transcripts folder when it was pressed.
+    func copyMarkdown(_ id: String, root: URL) async -> ActionResult {
         guard let store else { return .failed("The recordings on this Mac cannot be read.") }
         let text: String?
-        do { text = try await store.transcriptText(id, root: transcriptsFolder) } catch {
+        do { text = try await store.transcriptText(id, root: root) } catch {
             return .failed("Could not read its transcript: \(Self.describe(error))")
         }
         guard let text else { return .failed("Its transcript is not in the transcripts folder yet.") }
@@ -1165,8 +1191,8 @@ final class AppModel {
 
     /// Opens the transcripts folder, made first (off the main actor: it may be on a slow or
     /// unmounted volume).
-    func openTranscriptsFolder() async -> ActionResult {
-        let folder = transcriptsFolder
+    /// `folder`: the transcripts folder when it was pressed.
+    func openTranscriptsFolder(_ folder: URL) async -> ActionResult {
         do { _ = try await Self.offMain { try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true) } } catch {
             return .failed("Could not make the transcripts folder: \(Self.describe(error))")
         }

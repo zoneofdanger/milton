@@ -542,13 +542,11 @@ public final class RecoveryJournal: @unchecked Sendable {
                          args).map(recording)
     }
 
-    /// Gives recordings made while signed out to `accountKey`: all of them, or only `id`. Only
-    /// on the person's say-so (the app asks once per sign-in, and each held row offers it).
-    public func claimUnowned(accountKey: String, only id: String? = nil) throws {
-        if let id {
+    /// Gives the recordings `ids`, those of them still made while signed out, to `accountKey`.
+    /// Only on the person's say-so (the app asks once per sign-in, and each held row offers it).
+    public func claimUnowned(accountKey: String, only ids: [String]) throws {
+        for id in ids {
             try run("UPDATE recordings SET account_key=? WHERE account_key IS NULL AND id=?", [.text(accountKey), .text(id)])
-        } else {
-            try run("UPDATE recordings SET account_key=? WHERE account_key IS NULL", [.text(accountKey)])
         }
     }
 

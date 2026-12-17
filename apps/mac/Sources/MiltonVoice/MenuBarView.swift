@@ -58,9 +58,11 @@ struct MenuBarView: View {
                     Text("\(model.unowned.count) recording(s) were made on this Mac while signed out. Add them to this account to upload them?")
                         .font(.caption)
                     HStack {
-                        Button("Add to this account") { model.perform("unowned", title: "Recordings made while signed out") { await model.answerUnowned(add: true) } }
+                        // The answer covers the recordings the question listed, for the account
+                        // shown, both taken when it is pressed.
+                        Button("Add to this account") { answerUnowned(add: true) }
                             .font(.caption.weight(.semibold)).foregroundStyle(Theme.stampRed)
-                        Button("Not now") { model.perform("unowned", title: "Recordings made while signed out") { await model.answerUnowned(add: false) } }
+                        Button("Not now") { answerUnowned(add: false) }
                             .font(.caption)
                     }
                     .disabled(model.isBusy("unowned"))
@@ -107,7 +109,10 @@ struct MenuBarView: View {
             Divider()
             Button("Open Library") { openWindow(id: "library"); NSApp.activate(ignoringOtherApps: true) }
                 .keyboardShortcut("l")
-            Button("Open ~/Transcripts") { model.perform("folder", title: "Open ~/Transcripts") { await model.openTranscriptsFolder() } }
+            Button("Open ~/Transcripts") {
+                let folder = model.transcriptsFolder
+                model.perform("folder", title: "Open ~/Transcripts") { await model.openTranscriptsFolder(folder) }
+            }
             ActionNote(result: model.notes["folder"])
             SettingsLink { Text("Settings…") }.keyboardShortcut(",")
             Button("Quit Milton Voice") { model.quit() }
@@ -120,6 +125,13 @@ struct MenuBarView: View {
         .background(Theme.surface)
         .foregroundStyle(Theme.ink)
         .task { await model.refreshLocal() }
+    }
+
+    private func answerUnowned(add: Bool) {
+        let model = model, ids = model.unowned.map(\.id), account = model.accountKey
+        model.perform("unowned", title: "Recordings made while signed out") {
+            await model.answerUnowned(add: add, ids: ids, question: true, account: account)
+        }
     }
 
     private func openSettings() {

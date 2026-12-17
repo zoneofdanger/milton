@@ -27,7 +27,12 @@ struct SettingsView: View {
             Section("Account") {
                 if let who = model.signedIn {
                     LabeledContent("Signed in", value: model.accountKey == nil ? "\(who) (not yet confirmed by Milton)" : who)
-                    Button("Sign out", role: .destructive) { run(.account) { await model.signOut() } }.disabled(busy)
+                    // Signs out the sign-in shown when pressed, never a newer one.
+                    Button("Sign out", role: .destructive) {
+                        let generation = model.authGeneration
+                        run(.account) { await model.signOut(generation: generation) }
+                    }
+                    .disabled(busy)
                 } else {
                     // Never disabled while a sign-in waits on the browser: another click starts
                     // over, and only the newest attempt's result is shown.
@@ -39,8 +44,8 @@ struct SettingsView: View {
                 LabeledContent("Folder") { Text(model.transcriptsFolder.path).font(Theme.mono(11)).lineLimit(1).truncationMode(.middle) }
                 HStack {
                     Button("Choose…", action: chooseFolder)
-                    Button("Open") { run(.transcripts) { await model.openTranscriptsFolder() } }
-                    Button("Sync Now") { run(.transcripts) { await model.syncNowPressed() } }
+                    Button("Open") { let folder = model.transcriptsFolder; run(.transcripts) { await model.openTranscriptsFolder(folder) } }
+                    Button("Sync Now") { let account = model.accountKey; run(.transcripts) { await model.syncNowPressed(account: account) } }
                         .disabled(model.accountKey == nil || busy)
                 }
                 ActionNote(result: note(.transcripts))
@@ -49,15 +54,18 @@ struct SettingsView: View {
             }
             if let s = model.settings {
                 Section("Recordings") {
+                    // A change is made for the account shown when it is made.
                     Picker("Keep audio", selection: Binding(get: { s.defaultAudioRetention }, set: { value in
-                        run(.recordings) { await model.update(SettingsChange(defaultAudioRetention: value)) }
+                        let account = model.accountKey
+                        run(.recordings) { await model.update(SettingsChange(defaultAudioRetention: value), account: account) }
                     })) {
                         Text("Keep").tag("keep")
                         Text("30 days").tag("30d")
                         Text("Delete after transcription").tag("delete_after_stt")
                     }
                     Toggle("Let my AIs read transcripts through MCP", isOn: Binding(get: { s.mcpTranscriptsEnabled }, set: { value in
-                        run(.recordings) { await model.update(SettingsChange(mcpTranscriptsEnabled: value)) }
+                        let account = model.accountKey
+                        run(.recordings) { await model.update(SettingsChange(mcpTranscriptsEnabled: value), account: account) }
                     }))
                     LabeledContent("This period") {
                         Text("\(s.quota.usedSeconds / 60) of \(s.quota.allowedSeconds / 60) min used, \(s.quota.remainingSeconds / 60) left")

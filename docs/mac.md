@@ -174,6 +174,15 @@ signed for distribution yet; the voice API it calls has been live since 2026-12-
   in neither the menu nor the open library window, or Settings has closed) is also listed at the top of On this
   Mac and in the menu, with Dismiss, so it is seen without going back to it; a success is
   kept only beside its control.
+- Each action takes what it acts on when it is pressed, or when its question opens (the
+  detail's Delete and a row's Discard, whose question holds that value and nothing else
+  until answered): the recording by its local id, or by the server id shown with the
+  account shown; the recordings the add-recordings question listed; the transcripts folder
+  shown; and, for Sign out, the sign-in shown. Nothing is looked up again from what is on
+  screen when the question is confirmed or while the action runs, so a recording given a
+  new server id, an account switch or a new sign-in meanwhile is never acted on in its
+  place: an account change makes the action fail saying so (`RequestOwner`), and Sign out
+  pressed for a sign-in a newer one replaced ends nothing and says so.
 - Under the status, the menu and Settings list what is still wrong: the last problem with a
   recording itself (it could not start, stop or be saved; kept until the next recording
   starts or the account changes), and each background problem by where it came from

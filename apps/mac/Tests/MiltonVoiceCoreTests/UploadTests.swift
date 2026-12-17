@@ -419,7 +419,7 @@ final class UploadTests: TempDirTestCase {
         XCTAssertEqual(notYours, .preserved("recorded while signed out"))
         XCTAssertNil(try j.recording(b.id)?.accountKey)
         XCTAssertEqual(backend.requestCount, 0)
-        try j.claimUnowned(accountKey: "key:b", only: b.id)
+        try j.claimUnowned(accountKey: "key:b", only: [b.id])
         let out = try await managerB.processPending(accountKey: "key:b")
         XCTAssertEqual(out, [b.id: .finalizedAndDeleted(status: "transcribing")])
         XCTAssertEqual(backend.created.map { $0["recording_id"] as? String }, [b.id], "A's audio never reached B")

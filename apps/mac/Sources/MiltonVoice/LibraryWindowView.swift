@@ -126,7 +126,18 @@ struct RecordingDetailView: View {
     /// Speaker names the person typed and has not had accepted yet, by speaker: kept across
     /// reloads until Milton's name for that speaker is what they typed.
     @State private var drafts: [String: String] = [:]
-    @State private var confirmDelete = false
+    /// What Delete acts on, fixed when the person chose Delete… and shown by the question
+    /// until they answer it: nothing about it is looked up again when they confirm.
+    @State private var deleteTarget: DeleteTarget?
+    struct DeleteTarget {
+        /// The account shown: only it may delete the recording.
+        let account: String?
+        /// This Mac's recording behind it, if it held one: named by its local id, which a new
+        /// server id given to it meanwhile does not change.
+        let localID: String?
+        /// The server id shown.
+        let serverID: String
+    }
     @State private var loading = true
     /// Numbers each load, so only the latest one's answer is shown.
     @State private var loads = 0
@@ -165,9 +176,10 @@ struct RecordingDetailView: View {
                       }, action)
     }
 
+    /// The account is the one shown when the name was given.
     private func rename(_ speaker: String, to name: String?) {
-        let id = id, model = model
-        run("\(key):\(speaker)") { await model.rename(recording: id, speaker: speaker, to: name) }
+        let id = id, model = model, account = model.accountKey
+        run("\(key):\(speaker)") { await model.rename(recording: id, speaker: speaker, to: name, account: account) }
     }
 
     var body: some View {
@@ -192,18 +204,20 @@ struct RecordingDetailView: View {
             if let version, let shown = detail?.syncSeq, shown >= version { return }
             await load()
         }
-        .confirmationDialog("Delete this recording everywhere?", isPresented: $confirmDelete) {
+        .confirmationDialog("Delete this recording everywhere?",
+                            isPresented: Binding(get: { deleteTarget != nil }, set: { if !$0 { deleteTarget = nil } }),
+                            presenting: deleteTarget) { target in
             Button("Delete", role: .destructive) {
                 // The detail stays until Milton has deleted it; a failure is said beside the
                 // actions, or listed under On this Mac if the detail has closed meanwhile.
-                // This Mac's recording behind it, if any, is named by its local id, which a new
-                // server id given to it meanwhile does not change.
-                let id = id, model = model, onDeleted = onDeleted, localID = held?.id
+                let model = model, onDeleted = onDeleted
                 run(reload: false, then: { if $0 == .ok { onDeleted() } }) {
-                    if let localID { await model.deleteHeld(localID, shownAs: id) } else { await model.delete(id) }
+                    if let localID = target.localID {
+                        await model.deleteHeld(localID, account: target.account, shownAs: target.serverID)
+                    } else { await model.delete(target.serverID, account: target.account) }
                 }
             }
-        } message: {
+        } message: { _ in
             Text("Its transcript, summary and audio are removed from Milton and this Mac. Your own edits in ~/Transcripts stay.")
         }
     }
@@ -269,17 +283,21 @@ struct RecordingDetailView: View {
 
     @ViewBuilder private func actions(_ d: RecordingDetail) -> some View {
         HStack {
-            Button("Copy Markdown") { run(reload: false) { await model.copyMarkdown(id) } }.disabled(file == nil)
-            Button("Reveal in Finder") { run(reload: false) { await model.revealInFinder(id) } }.disabled(file == nil)
-            Button("Re-summarize") { run { await model.resummarize(id) } }
+            // Each action takes what it acts on (this recording's id, this Mac's recording
+            // behind it, the account and folder shown) when it is pressed.
+            Button("Copy Markdown") { let root = model.transcriptsFolder; run(reload: false) { await model.copyMarkdown(id, root: root) } }
+                .disabled(file == nil)
+            Button("Reveal in Finder") { let root = model.transcriptsFolder; run(reload: false) { await model.revealInFinder(id, root: root) } }
+                .disabled(file == nil)
+            Button("Re-summarize") { let account = model.accountKey; run { await model.resummarize(id, account: account) } }
                 .disabled(!(d.status == "ready" || d.status == "summary_failed"))
             if let h = held {
-                Button(AppModel.retryLabel(h)) { run { await model.retry(h.id) } }
+                Button(AppModel.retryLabel(h)) { let localID = h.id, account = model.accountKey; run { await model.retry(localID, account: account) } }
             } else if d.status == "failed" || d.status == "quota_paused" {
-                Button("Retry") { run { await model.retryOnServer(id) } }
+                Button("Retry") { let account = model.accountKey; run { await model.retryOnServer(id, account: account) } }
             }
             Spacer()
-            Button("Delete…", role: .destructive) { confirmDelete = true }
+            Button("Delete…", role: .destructive) { deleteTarget = DeleteTarget(account: model.accountKey, localID: held?.id, serverID: id) }
         }
         .controlSize(.small)
         .disabled(busy)

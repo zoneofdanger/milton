@@ -23,12 +23,22 @@ struct HeldRecordingRow: View {
     var leftOpen: Bool { model.leftOpen.contains(recording.id) }
     /// Being recorded or saved by this copy now: nothing to do until its writer is done.
     var live: Bool { recording.state == .recording && !leftOpen }
-    @State private var confirmDiscard = false
+    /// What the Discard question acts on, fixed when the person chose Discard… and shown by
+    /// the question until they answer it: the recording (by its local id), the account shown
+    /// and whether Delete everywhere is offered, with the words that went with them.
+    @State private var discardTarget: DiscardTarget?
+    struct DiscardTarget {
+        let localID: String
+        let account: String?
+        let deleteEverywhere: Bool
+        let message: String
+    }
     /// What the last action on this row came to.
     private var note: ActionResult? { model.notes[recording.id] }
     private var busy: Bool { model.isBusy(recording.id) }
 
-    /// Runs one action at a time; the model keeps what it came to.
+    /// Runs one action at a time; the model keeps what it came to. Each caller takes what its
+    /// action acts on (the local id, the account shown) when it is pressed.
     private func run(_ action: @escaping @MainActor () async -> ActionResult) {
         model.perform(on: recording, action)
     }
@@ -42,8 +52,8 @@ struct HeldRecordingRow: View {
             Text(recording.title ?? "Recording").lineLimit(1)
             Text(AppModel.status(recording)).font(.caption).foregroundStyle(Theme.stampRed).lineLimit(3)
             HStack(spacing: 10) {
-                Button(recording.state == .finalized ? "Remove again" : "Delete again") { run { await model.discard(recording.id) } }
-                Button("Reveal Audio") { run { await model.revealAudio(recording.id) } }
+                Button(recording.state == .finalized ? "Remove again" : "Delete again") { let id = recording.id; run { await model.discard(id) } }
+                Button("Reveal Audio") { let id = recording.id; run { await model.revealAudio(id) } }
             }
             .font(.caption.weight(.semibold))
             .controlSize(.small)
@@ -69,15 +79,21 @@ struct HeldRecordingRow: View {
                     // Being recorded or saved, or left open for the next recovery pass to hold:
                     // nothing to upload yet.
                 } else if unowned {
-                    Button("Add to this account") { run { await model.answerUnowned(add: true, only: recording.id) } }
-                        .disabled(model.accountKey == nil)
+                    Button("Add to this account") {
+                        let id = recording.id, account = model.accountKey
+                        run { await model.answerUnowned(add: true, ids: [id], question: false, account: account) }
+                    }
+                    .disabled(model.accountKey == nil)
                 } else if !otherAccount {
-                    Button(AppModel.retryLabel(recording)) { run { await model.retry(recording.id) } }
+                    Button(AppModel.retryLabel(recording)) { let id = recording.id, account = model.accountKey; run { await model.retry(id, account: account) } }
                 }
-                Button("Reveal Audio") { run { await model.revealAudio(recording.id) } }
+                Button("Reveal Audio") { let id = recording.id; run { await model.revealAudio(id) } }
                 Spacer()
                 if !live {
-                    Button("Discard…", role: .destructive) { confirmDiscard = true }
+                    Button("Discard…", role: .destructive) {
+                        discardTarget = DiscardTarget(localID: recording.id, account: model.accountKey,
+                                                      deleteEverywhere: canDeleteEverywhere, message: discardMessage)
+                    }
                 }
             }
             .font(.caption.weight(.semibold))
@@ -85,13 +101,17 @@ struct HeldRecordingRow: View {
             .disabled(busy)
             ActionNote(result: note)
         }
-        .confirmationDialog("Discard this recording's audio from this Mac?", isPresented: $confirmDiscard) {
-            Button("Discard", role: .destructive) { run { await model.discard(recording.id) } }
-            if canDeleteEverywhere {
-                Button("Delete everywhere", role: .destructive) { run { await model.deleteHeld(recording.id) } }
+        .confirmationDialog("Discard this recording's audio from this Mac?",
+                            isPresented: Binding(get: { discardTarget != nil }, set: { if !$0 { discardTarget = nil } }),
+                            presenting: discardTarget) { target in
+            Button("Discard", role: .destructive) { run { await model.discard(target.localID) } }
+            if target.deleteEverywhere {
+                Button("Delete everywhere", role: .destructive) {
+                    run { await model.deleteHeld(target.localID, account: target.account) }
+                }
             }
-        } message: {
-            Text(discardMessage)
+        } message: { target in
+            Text(target.message)
         }
     }
 

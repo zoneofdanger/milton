@@ -35,7 +35,6 @@ import { inPool } from "./pool";
 import { WORKER_SECRET_HEADER, type TaskQueue } from "./tasks";
 import {
   OVERDUE_LINE_SECONDS,
-  READABLE,
   voiceWorkerStore,
   type Lease,
   type NextTry,
@@ -93,24 +92,35 @@ export const STAGE_TAIL_MS = 30_000 + 60_000 + 80_000;
  * delete_after_stt, the audio) shares this; what is left is the reaper's. */
 export const CLEANUP_STORAGE_MS = 40_000;
 /** Post-erase sweeps of every prefix before it reports what remains. The
- * settle wait has passed, so nothing new should land; another sweep covers a
- * prefix past DELETE_PREFIX_LIMIT (gcs.ts) or a delete raced by a write
- * already in flight. Five bound one call; an account too large for them, or
- * for the purge's 120 s deadline, answers late or with objects remaining,
- * and the deletion's next attempt goes on from there. */
+ * pre-erase was recorded only once no write in flight could still land
+ * (store.ts, ACCOUNT_SETTLE_SECONDS), so nothing new should appear; another
+ * sweep covers a prefix past DELETE_PREFIX_LIMIT (gcs.ts). Five bound one
+ * call, inside its budget (PURGE_BUDGET_MS); an account too large for them
+ * answers with objects remaining, or not finished, and the deletion's next
+ * attempt goes on from there. */
 export const POST_ERASE_SWEEPS = 5;
-/** Recordings a pre-erase deletes per statement, and how long it starts
- * new ones. A recording's rows are mostly its segments and chunks: a 4-hour
- * call is a few thousand of each, so 20 recordings are well under 100,000
- * rows, removed through their foreign keys' indexes (voice_segments_speaker,
- * 0020) far inside the voice login's 30 s statement timeout. After 45 s the
- * call stops and answers 503 with rows left, so its caller (whose own
- * deadline is PURGE_TIMEOUT_MS, 120 s, beside the storage deletes) retries
- * it, each call keeping what it deleted. Without this the erase's one
- * cascade from users could outrun its 20 s timeout on a large account and
- * never finish. */
+/** Everything one purge call does, its storage calls and its database
+ * statements (each cut off at what is left of it, store.ts
+ * boundStatements), happens within this; a
+ * call that runs out answers 503 purge_unfinished, keeping what it did, and
+ * its caller retries. The check of the deletion it names is its first
+ * statement. Sized from the shortest caller: milton-app's 60 s
+ * request may make two purge calls (pre-erase and post-erase) besides
+ * Stripe's, so each must fit 30 s with its answer (purge-client.ts,
+ * PURGE_TIMEOUT_MS); 20 s leaves 10 s of that for the statement running at
+ * the end, the ID token and the reply. At DELETE_CONCURRENCY (gcs.ts) and a
+ * typical 50 ms a delete (not measured here), 20 s deletes about 6,000
+ * objects. */
+export const PURGE_BUDGET_MS = 20_000;
+/** Recordings a pre-erase deletes per statement. A recording's rows are
+ * mostly its segments and chunks: a 4-hour call is a few thousand of each,
+ * so 20 recordings are well under 100,000 rows, removed through their
+ * foreign keys' indexes (voice_segments_speaker, 0020). The call deletes
+ * batches while its budget lasts (PURGE_BUDGET_MS) and answers 503 with rows
+ * left, so its caller retries, each call keeping what it deleted. Without
+ * this the erase's one cascade from users could outrun its 20 s timeout on
+ * a large account and never finish. */
 export const PURGE_ROW_BATCH = 20;
-export const PURGE_ROW_BUDGET_MS = 45_000;
 /** Recordings one reap pass looks at, of each kind. */
 export const REAP_BATCH = 50;
 /** Objects one list page checks (1,000, the most Cloud Storage returns),
@@ -126,15 +136,21 @@ export const ORPHAN_PAGE_SIZE = 1_000;
 export const ORPHAN_MAX_PAGES = 10;
 export const ORPHAN_DELETE_CAP = 200;
 export const ORPHAN_BUDGET_MS = 60_000;
+/** Every step of a reap pass before the orphan sweep (requeues, abandoned
+ * uploads, tombstones' storage, retention): their storage and task calls
+ * share this one deadline, and no item starts after it, so the pass ends
+ * inside Cloud Scheduler's 300 s attempt deadline (voice-runtime.ts):
+ * 150 s, plus a statement already running when it passes (the voice
+ * runtime's 30 s statement timeout), plus the sweep's ORPHAN_BUDGET_MS and
+ * its last statement (30 s), is 270 s. An item it stops is left for the
+ * next pass, five minutes later. */
+export const REAP_ITEMS_BUDGET_MS = 150_000;
 /** A provider call's usage write is tried this many times, 0.5 s and then
- * 1 s apart, before its seconds wait for the stage's end (publish or
- * release), which adds them in its own transaction: a connection blip passes
- * in that time, and the paid transcript is never thrown away for it.
- * Leaving a failed write to the stage's next try instead would lose the
- * seconds: the window is kept under stt-raw/ and the next try re-uses it
- * without a provider call (transcribe.ts), so nothing counts it again.
- * Only a database down from the call through the stage's end loses them
- * (one voice_usage line each time; at most one try's windows). */
+ * 1 s apart: a connection blip passes in that time. One that still fails
+ * is not counted, and logs one voice_usage line (class and code, no
+ * account or recording); the paid transcript is never thrown away for it.
+ * The cost is an undercount: the usage is the quota's soft cap and a
+ * record of provider spend, and billing does not read it (docs/voice.md). */
 export const USAGE_WRITE_TRIES = 3;
 /** An object younger than this may belong to a recording whose create or
  * finalize is still committing; the orphan sweep leaves it. */
@@ -220,8 +236,9 @@ export const stageWaitingLine = (
     reason,
   });
 
-/** The line the reaper prints for each stage it enqueues again that has
- * been due for OVERDUE_LINE_SECONDS or more (store.ts). A WARNING;
+/** The line the reaper prints, on each pass, for each stage it enqueues
+ * again that has been due for OVERDUE_LINE_SECONDS or more (store.ts): every
+ * task is held up, or the queue is more than an hour behind. A WARNING;
  * milton-voice-stage-overdue counts it and pages. Fixed codes only. */
 export const stageOverdueLine = (stage: "transcribe" | "summarize") =>
   JSON.stringify({
@@ -283,25 +300,41 @@ export function createVoiceWorker(
   };
 
   /** Queues a stage's next try, recorded first: a lost enqueue is queued
-   * again by the reaper once the try is overdue (store.ts, DUE). */
-  const enqueue = (next: NextTry) =>
-    deps.tasks.enqueue(next.stage, next.task, next.at ? { at: next.at } : {});
+   * again by the reaper once the try is overdue (store.ts, DUE), under the
+   * name of its round. */
+  const enqueue = (next: NextTry, signal?: AbortSignal) =>
+    deps.tasks.enqueue(next.stage, next.task, {
+      ...(next.at ? { at: next.at } : {}),
+      ...(next.round ? { round: next.round } : {}),
+      ...(signal ? { signal } : {}),
+    });
 
-  /** Deletes a live recording's stored audio (every track and window under
-   * its prefixes) and forgets it once confirmed gone, if it is still in a
-   * status the caller expects (clearAudio). Errors reach the caller;
-   * nothing is forgotten unless every delete succeeded. */
+  /** Deletes a live recording's stored audio if it is due (store.ts,
+   * AUDIO_DUE): claimed in the database first, so nothing admits it again
+   * while its objects go, then every object under its prefixes deleted, then
+   * recorded gone. A claim whose deletes fail stays claimed, and the
+   * reaper finishes it (clearClaimed). Errors reach the caller. True when
+   * claimed and cleared. */
   async function dropAudio(
     userId: string,
     recordingId: string,
-    expected: readonly RecordingStatus[],
+    signal?: AbortSignal,
+  ) {
+    if (!(await store.claimAudio(userId, recordingId))) return false;
+    return clearClaimed(userId, recordingId, signal);
+  }
+  /** Deletes a claimed recording's objects and records them gone. */
+  async function clearClaimed(
+    userId: string,
+    recordingId: string,
     signal?: AbortSignal,
   ) {
     let remaining = 0;
     for (const prefix of recordingPrefixes(userId, recordingId))
       remaining += (await deps.gcs.deletePrefix(prefix, { signal })).remaining;
     if (remaining !== 0) return false;
-    return store.clearAudio(userId, recordingId, expected);
+    await store.audioCleared(userId, recordingId);
+    return true;
   }
 
   /** A stage stopped because its lease no longer holds (the recording
@@ -310,13 +343,7 @@ export function createVoiceWorker(
    * the time any write that passed its lease check can land
    * (RECORDING_SETTLE_SECONDS, ACCOUNT_SETTLE_SECONDS); a lease lost to
    * another stage leaves its windows for that one. */
-  async function discarded(lease: Lease, uncountedSeconds = 0) {
-    // Paid seconds whose usage write failed still count, the recording gone
-    // or not (as recordProviderUsage counts them).
-    if (uncountedSeconds > 0)
-      await store
-        .recordProviderUsage(lease, uncountedSeconds)
-        .catch((error) => logUnexpected("voice_usage", error));
+  async function discarded() {
     return reply({ status: "discarded" });
   }
 
@@ -329,10 +356,10 @@ export function createVoiceWorker(
     stage: "transcribe" | "summarize",
     outcome: "continue" | "retry" | "failed",
     code: string,
-    options = { uncountedSeconds: 0, progress: false },
+    progress = false,
   ) {
-    const end = await store.release(lease, stage, outcome, code, options);
-    if (!end) return discarded(lease);
+    const end = await store.release(lease, stage, outcome, code, progress);
+    if (!end) return discarded();
     if ("failed" in end) {
       logStageFailed(stage, code);
       return reply({
@@ -351,20 +378,13 @@ export function createVoiceWorker(
     lease: Lease,
     stage: "transcribe" | "summarize",
     error: unknown,
-    uncountedSeconds = 0,
   ) {
     logUnexpected("voice_publish", error);
-    return stageEnded(lease, stage, "retry", "publish_failed", {
-      uncountedSeconds,
-      progress: false,
-    });
+    return stageEnded(lease, stage, "retry", "publish_failed");
   }
 
   async function transcribe(lease: Lease) {
     const tracks = lease.recording.audio_tracks ?? [];
-    // Seconds paid for whose usage write failed USAGE_WRITE_TRIES times:
-    // counted by whatever ends the stage.
-    const uncounted = { seconds: 0 };
     // Windows newly paid for and kept in this try: its progress.
     let kept = 0;
     const now = deps.now ?? Date.now;
@@ -374,8 +394,8 @@ export function createVoiceWorker(
           return await store.recordProviderUsage(lease, seconds);
         } catch (error) {
           if (tries >= USAGE_WRITE_TRIES) {
+            // Not counted (USAGE_WRITE_TRIES): the class and code only.
             logUnexpected("voice_usage", error);
-            uncounted.seconds += Math.ceil(seconds);
             return;
           }
           await new Promise((done) => setTimeout(done, 500 * tries));
@@ -407,8 +427,7 @@ export function createVoiceWorker(
       );
     } catch (error) {
       // Deleted, closing or taken over meanwhile: nothing more to do.
-      if (error instanceof LeaseLostError)
-        return discarded(lease, uncounted.seconds);
+      if (error instanceof LeaseLostError) return discarded();
       const progress = kept > 0;
       // Out of time: not a failure. With new windows kept the next try is
       // due at once; with none, the try is spent like an error's.
@@ -418,7 +437,7 @@ export function createVoiceWorker(
           "transcribe",
           progress ? "continue" : "retry",
           "deadline",
-          { uncountedSeconds: uncounted.seconds, progress },
+          progress,
         );
       if (
         !(error instanceof TranscriptionError) &&
@@ -426,28 +445,23 @@ export function createVoiceWorker(
       )
         logUnexpected("voice_transcribe", error);
       // Only what may pass later is tried again; a refused file, a blocked
-      // reply, a half still cut off or a 4xx fails at once.
+      // reply, a piece still cut off or a 4xx fails at once.
       return stageEnded(
         lease,
         "transcribe",
         retryable(error) ? "retry" : "failed",
         errorCode(error),
-        { uncountedSeconds: uncounted.seconds, progress },
+        progress,
       );
     }
     let published;
     try {
-      published = await store.publishTranscript(
-        lease,
-        result,
-        uncounted.seconds,
-      );
+      published = await store.publishTranscript(lease, result);
     } catch (error) {
-      return publishFailed(lease, "transcribe", error, uncounted.seconds);
+      return publishFailed(lease, "transcribe", error);
     }
-    // Deleted, or the account began closing, meanwhile: nothing was kept
-    // (the publish counted any uncounted seconds before its fence).
-    if (!published) return discarded(lease);
+    // Deleted, or the account began closing, meanwhile: nothing was kept.
+    if (!published) return discarded();
     // A lost enqueue is queued again by the reaper (store.ts, DUE).
     await enqueue({
       stage: "summarize",
@@ -468,8 +482,8 @@ export function createVoiceWorker(
       .catch((error) => logUnexpected("voice_clear_windows", error));
     // Kept only until transcribed; a failed delete is retried by the reaper.
     if (published.recording.audio_retention === "delete_after_stt")
-      await dropAudio(lease.userId, lease.recordingId, READABLE, cleanup).catch(
-        (error) => logUnexpected("voice_clear_audio", error),
+      await dropAudio(lease.userId, lease.recordingId, cleanup).catch((error) =>
+        logUnexpected("voice_clear_audio", error),
       );
     return reply({ status: "transcript_ready" });
   }
@@ -513,7 +527,7 @@ export function createVoiceWorker(
     if (summary === "silent") {
       // A normal outcome: no stage-failed line.
       if (!(await store.release(lease, "summarize", "failed", "no_speech")))
-        return discarded(lease);
+        return discarded();
       return reply({ status: "summary_failed" });
     }
     let published;
@@ -533,68 +547,100 @@ export function createVoiceWorker(
    * no request writes; every tracked upload is ended (any failure fails the
    * call, the sessions kept for its retry); its objects are deleted; then
    * the sessions are forgotten and its recordings deleted in batches
-   * (PURGE_ROW_BATCH). post-erase (once its rows are gone): waits
-   * until no stage write that passed its lease check before the account was
-   * marked deleting can still land (ACCOUNT_SETTLE_SECONDS after the
-   * pre-erase is on record; nothing once that has passed), then sweeps
-   * until nothing is left, and says how much remains. */
-  async function purge(
-    operationId: string,
-    userId: string,
-    phase: "pre-erase" | "post-erase",
-  ) {
-    if (phase === "pre-erase") {
-      const { sessions } = await store.markDeleting(userId);
-      for (const uri of sessions) await deps.gcs.abortUploadSession(uri);
-    } else {
-      const wait = await store.purgeSettleMs(operationId);
-      if (wait > 0) await new Promise((done) => setTimeout(done, wait));
-    }
-    let remaining = 0;
-    for (
-      let sweep = 0;
-      sweep < (phase === "pre-erase" ? 1 : POST_ERASE_SWEEPS);
-      sweep++
-    ) {
-      remaining = 0;
-      for (const prefix of accountPrefixes(userId))
-        remaining += (await deps.gcs.deletePrefix(prefix)).remaining;
-      if (remaining === 0) break;
-    }
-    if (phase === "pre-erase") {
-      await store.clearUploadSessions(userId);
-      const started = Date.now();
-      // A batch short of full was the last.
-      while (
-        (await store.deleteRecordings(userId, PURGE_ROW_BATCH)) ===
-        PURGE_ROW_BATCH
+   * (PURGE_ROW_BATCH). It answers "not finished" (503 purge_unfinished,
+   * keeping what it did) while rows are left or while a write that passed
+   * its check before the marking could still land (store.ts,
+   * markDeleting): its caller records the pre-erase, and erases the
+   * account, only once it answers 200, so the erase never waits inside a
+   * request. post-erase (once its rows are gone) sweeps at once, until
+   * nothing is left, and says how much remains. Every step shares one
+   * budget (PURGE_BUDGET_MS), and running out of it is not finished. */
+  async function purge({
+    operation_id: operationId,
+    user_id: userId,
+    phase,
+  }: z.infer<typeof purgeInput>) {
+    const started = Date.now();
+    const budget = AbortSignal.timeout(PURGE_BUDGET_MS);
+    const left = () => PURGE_BUDGET_MS - (Date.now() - started);
+    const unfinished = () => reply({ error: "purge_unfinished" }, 503);
+    try {
+      // Only a deletion of this account at this phase's step: anything else
+      // touches nothing.
+      if (
+        !(await store.verifyPurgeOperation(operationId, userId, phase, left()))
       )
-        if (Date.now() - started >= PURGE_ROW_BUDGET_MS)
-          return reply({ error: "purge_unfinished" }, 503);
+        return reply({ error: "forbidden" }, 403);
+      if (phase === "pre-erase") {
+        const { sessions } = await store.markDeleting(userId, left());
+        for (const uri of sessions)
+          await deps.gcs.abortUploadSession(uri, { signal: budget });
+      }
+      let remaining = 0;
+      for (
+        let sweep = 0;
+        sweep < (phase === "pre-erase" ? 1 : POST_ERASE_SWEEPS);
+        sweep++
+      ) {
+        remaining = 0;
+        for (const prefix of accountPrefixes(userId))
+          remaining += (await deps.gcs.deletePrefix(prefix, { signal: budget }))
+            .remaining;
+        if (remaining === 0) break;
+      }
+      if (phase === "pre-erase") {
+        await store.clearUploadSessions(userId, left());
+        // A batch short of full was the last.
+        for (;;) {
+          if (left() <= 0) return unfinished();
+          const deleted = await store.deleteRecordings(
+            userId,
+            PURGE_ROW_BATCH,
+            left(),
+          );
+          if (deleted < PURGE_ROW_BATCH) break;
+        }
+        // Writes that passed their check before the marking may still land:
+        // not finished until they cannot (the next call sweeps after them).
+        if ((await store.settleMs(userId, left())) > 0) return unfinished();
+      }
+      return reply({ remaining });
+    } catch (error) {
+      // Out of budget: a storage call stopped by it, or a statement cut off
+      // at what was left of it.
+      if (left() <= 0 || budget.aborted) return unfinished();
+      throw error;
     }
-    return reply({ remaining });
   }
 
   /** One pass of upkeep, each kind bounded and each item on its own, so
    * one failure never ends the pass:
    * - takes up overdue stages: one whose worker died (lease expired) gets
    *   its next try from the schedule, or fails once it is used up; one with
-   *   no lease gets the same try under a new stage version, enqueued;
+   *   no lease is enqueued again, its version kept, under its round's name
+   *   (store.ts, REAP_ROUND_SECONDS);
    * - tombstones uploads abandoned over a day;
    * - clears tombstones' storage (sessions ended, objects deleted, checked
    *   empty) before marking it cleared;
    * - deletes audio due under its retention (delete_after_stt left over or
-   *   failed 7 days ago, 30d past finalize);
-   * - deletes audio paused over quota for 60 days, then ends the recording
-   *   failed (quota_expired);
+   *   failed 7 days ago, 30d past finalize, paused over quota for 60 days,
+   *   which ends the recording failed, quota_expired), each claimed in the
+   *   database before its objects go, and finishes claims a pass left;
    * - deletes objects (audio/, staging/, stt-raw/) no live recording owns.
    * If any step or item threw, the pass still finishes but answers 503
    * with its counts, so a reap that keeps failing stops the passes
    * milton-voice-reap-passes counts and pages (docs/deploy/alerts.md). */
   async function reap() {
     let failed = false;
-    /** Runs one step or item; a throw is logged and marks the pass failed. */
+    const budget = AbortSignal.timeout(REAP_ITEMS_BUDGET_MS);
+    /** Runs one step or item; a throw is logged and marks the pass failed.
+     * None starts once the budget is spent, which also fails the pass: it
+     * left work for the next. */
     const attempt = async (where: string, run: () => Promise<void>) => {
+      if (budget.aborted) {
+        failed = true;
+        return;
+      }
       try {
         await run();
       } catch (error) {
@@ -613,7 +659,7 @@ export function createVoiceWorker(
             console.log(stageWaitingLine(next.stage, "stalled"));
           if (next.overdueSeconds >= OVERDUE_LINE_SECONDS)
             console.log(stageOverdueLine(next.stage));
-          await enqueue(next);
+          await enqueue(next, budget);
           requeued++;
         });
     });
@@ -634,6 +680,7 @@ export function createVoiceWorker(
               row.user_id,
               row.id,
               row.sessions,
+              { signal: budget },
             )
           ) {
             await store.markStorageCleared(row.user_id, row.id);
@@ -643,31 +690,25 @@ export function createVoiceWorker(
     });
     let retained = 0;
     await attempt("voice_reap_retention", async () => {
-      for (const row of await store.retentionDue(REAP_BATCH))
+      for (const row of await store.audioDue(REAP_BATCH))
         await attempt("voice_reap_retention", async () => {
-          if (await dropAudio(row.user_id, row.id, [...READABLE, "failed"]))
-            retained++;
+          if (await dropAudio(row.user_id, row.id, budget)) retained++;
         });
-    });
-    let expired = 0;
-    await attempt("voice_reap_paused", async () => {
-      for (const row of await store.pausedExpired(REAP_BATCH))
-        await attempt("voice_reap_paused", async () => {
-          // The audio first: a recording ended with its audio still stored
-          // would keep it. Until it is ended, a repeat pass finds it again.
-          if (
-            (await dropAudio(row.user_id, row.id, ["quota_paused"])) &&
-            (await store.expirePaused(row))
-          )
-            expired++;
+      for (const row of await store.claimedAudio(REAP_BATCH))
+        await attempt("voice_reap_retention", async () => {
+          if (await clearClaimed(row.user_id, row.id, budget)) retained++;
         });
     });
     let orphans = 0;
-    await attempt("voice_reap_orphans", async () => {
+    // The sweep has its own budget, whatever the steps above left.
+    try {
       await sweepOrphans(() => orphans++);
-    });
+    } catch (error) {
+      failed = true;
+      logUnexpected("voice_reap_orphans", error);
+    }
     return reply(
-      { requeued, abandoned, cleared, retained, expired, orphans },
+      { requeued, abandoned, cleared, retained, orphans },
       failed ? 503 : 200,
     );
   }
@@ -680,10 +721,10 @@ export function createVoiceWorker(
    * stops at ORPHAN_MAX_PAGES pages with objects to examine, at
    * ORPHAN_DELETE_CAP deletes, or at ORPHAN_BUDGET_MS, which every list and
    * delete call is bounded by and is checked before each delete starts.
-   * Where it stopped is kept for the next pass, always ahead of where it
-   * began: a walk that reaches the end, or a pass that could not move past
-   * its start (its time spent on pages with nothing to examine), starts
-   * again at the top. `onDeleted` is told of each delete as it lands, so a
+   * Where it stopped is kept for the next pass, never behind where it
+   * began; only a walk that reaches the end starts again at the top, so a
+   * pass that ran out of time before moving on resumes from the same place
+   * rather than starting the bucket over. `onDeleted` is told of each delete as it lands, so a
    * pass that throws still counts what it deleted. */
   async function sweepOrphans(onDeleted: () => void) {
     const started = Date.now();
@@ -705,7 +746,6 @@ export function createVoiceWorker(
     let pageToken: string | undefined;
     let pages = 0;
     let atEnd = false;
-    let threw = false;
     try {
       while (
         pages < ORPHAN_MAX_PAGES &&
@@ -794,17 +834,11 @@ export function createVoiceWorker(
         pageToken = next;
       }
     } catch (error) {
-      if (!outOfTime(error)) {
-        threw = true;
-        throw error;
-      }
+      if (!outOfTime(error)) throw error;
     } finally {
       // Kept even when a call threw, so the next pass resumes after what
-      // this one examined (a pass that threw tries the same place again);
-      // one that ran its course but ended where it began starts at the top.
-      await store.saveOrphanCursor(
-        atEnd || (!threw && cursor === from) ? null : cursor,
-      );
+      // this one examined (a pass that threw tries the same place again).
+      await store.saveOrphanCursor(atEnd ? null : cursor);
     }
   }
 
@@ -843,17 +877,7 @@ export function createVoiceWorker(
   app.post("/internal/voice/purge-user", async (c) => {
     const input = await read(c.req.raw, purgeInput);
     if (!input) return reply({ error: "invalid_input" }, 400);
-    // Only a deletion of this account at this phase's step: anything else
-    // touches nothing.
-    if (
-      !(await store.verifyPurgeOperation(
-        input.operation_id,
-        input.user_id,
-        input.phase,
-      ))
-    )
-      return reply({ error: "forbidden" }, 403);
-    return purge(input.operation_id, input.user_id, input.phase);
+    return purge(input);
   });
   app.post("/internal/voice/reap", () => reap());
   app.notFound(() => reply({ error: "not_found" }, 404));

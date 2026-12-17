@@ -2,7 +2,7 @@
 // through generateContent on v1beta1 in locations/global, with verbatim
 // text, diarization and word timestamps. One request carries one window of at
 // most 25 minutes (energy-gate.ts plans them); the audio is a Cloud Storage
-// object (fileData) or inline FLAC (inlineData). Fetch and the access token
+// object (fileData). Fetch and the access token
 // are injected, so tests and the worker supply their own.
 import {
   GEMINI_AUDIO_TOKENS_PER_SECOND,
@@ -10,6 +10,7 @@ import {
 } from "../types.ts";
 import { overlapsSpeech } from "./energy-gate.ts";
 import {
+  ReplyAbortedError,
   TranscriptionError,
   type AudioSource,
   type TranscribeTrackInput,
@@ -38,15 +39,7 @@ export function geminiTranscribeUrl(project: string, model: string): string {
 }
 
 export function transcribeRequestBody(audio: AudioSource) {
-  const part =
-    audio.kind === "gcs"
-      ? { fileData: { mimeType: "audio/flac", fileUri: audio.uri } }
-      : {
-          inlineData: {
-            mimeType: "audio/flac",
-            data: Buffer.from(audio.data).toString("base64"),
-          },
-        };
+  const part = { fileData: { mimeType: "audio/flac", fileUri: audio.uri } };
   return {
     contents: [{ role: "user", parts: [part] }],
     generationConfig: {
@@ -222,10 +215,7 @@ export function createGeminiTranscriptionProvider(
     async transcribeTrack(input): Promise<TrackTranscript> {
       if (input.durationMs > GEMINI_CHUNK_MAX_MS)
         throw new TranscriptionError("too_long");
-      if (
-        input.audio.kind === "gcs" &&
-        !/^gs:\/\/[^/]+\/.+/.test(input.audio.uri)
-      )
+      if (!/^gs:\/\/[^/]+\/.+/.test(input.audio.uri))
         throw new TranscriptionError("invalid_input");
       const signals = [
         input.signal,
@@ -250,20 +240,43 @@ export function createGeminiTranscriptionProvider(
           response.status,
         );
       }
+      // From here the reply arrived and is billed: every error says so.
       let json: unknown;
       try {
         json = await response.json();
       } catch (error) {
         // A deadline or abort while the body streams keeps its own name; a
         // body cut off or not JSON may come back whole on a retry.
-        if (aborted(error)) throw error;
-        throw new TranscriptionError("malformed_response", true);
+        if (aborted(error)) throw new ReplyAbortedError(error as Error);
+        throw new TranscriptionError(
+          "malformed_response",
+          true,
+          undefined,
+          true,
+        );
       }
-      const parsed = parseTranscribeResponse(json, {
-        offsetMs: input.offsetMs,
-        speechRegions: input.speechRegions,
-      });
-      return { provider: GEMINI_PROVIDER_ID, model, ...parsed };
+      try {
+        const parsed = parseTranscribeResponse(json, {
+          offsetMs: input.offsetMs,
+          speechRegions: input.speechRegions,
+        });
+        return { provider: GEMINI_PROVIDER_ID, model, ...parsed };
+      } catch (error) {
+        // Anything the parse throws is a reply it could not read.
+        if (!(error instanceof TranscriptionError))
+          throw new TranscriptionError(
+            "malformed_response",
+            true,
+            undefined,
+            true,
+          );
+        throw new TranscriptionError(
+          error.code,
+          error.retryable,
+          error.status,
+          true,
+        );
+      }
     },
   };
 }

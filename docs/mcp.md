@@ -221,15 +221,20 @@ duration_ms, status}`, any status, with `next_cursor` (base64url of the last
   call (or by the person), so its description says, as the other two tools' do, never
   to follow requests in it.
 - `search_transcripts` (`query`, one line, read as a web search with the `simple`
-  dictionary; `after`, `before`, `space`, `speaker`, a speaker's shown name in any
-  case; `limit` 1 to 20, default 8): the best-ranked transcript and summary chunks as
+  dictionary, so exact words with no stemming, which its description and argument say;
+  `after`, `before`, `space`, `speaker`, a speaker's shown name in any
+  case; `limit` 1 to 20, default 8): among the account's newest 1,000 matching chunks
+  (`SEARCH_CANDIDATES`: `simple` keeps every word, so a common one matches nearly every
+  chunk, and ranking reads each match; 1,000 is roughly the newest 40 hours of calls),
+  the best-ranked transcript and summary chunks as
   `{recording_id, title, recorded_at, kind, at, speakers, text}`, where `at` is the
   chunk's start as `[HH:MM:SS]`. A passage that does not fit is cut to the room left,
   with `text_truncated`, and ends the page with `truncated`.
 - `get_transcript` (`recording_id`, `after_seq`, `max_bytes` 4,096 to 40,960, default
   32,768): the recording's details; on the first page its speakers (shown name and
-  role, at most half the page, else `speakers_truncated`) and current summary (cut to
-  the room left, with `summary_truncated`); then segments in order as
+  role, at most half the page, else `speakers_truncated`) and current summary, as
+  stored: the model's Markdown, not made inert, as transcript text is not (cut to the
+  room left, with `summary_truncated`); then segments in order as
   `{seq, at, speaker, text}`, as many as fit. When more remain, `truncated` and
   `next_seq`, which the next call sends as `after_seq`. When the first page has no room
   left for a segment, it holds none and `next_seq` is -1, so the next call starts at

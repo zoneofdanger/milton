@@ -18,15 +18,19 @@ export type VoicePurge = (
   phase: PurgePhase,
 ) => Promise<{ remaining: number }>;
 
-/** Purge calls wait at most this long. A post-erase first waits out up to
- * 30 s (ACCOUNT_SETTLE_SECONDS) for stage writes. The worker ends tracked uploads, then
- * deletes up to 10,000 objects a prefix, 16 at once (DELETE_CONCURRENCY):
- * about 30 s a full prefix at a typical 50 ms a delete, by arithmetic, not
- * measured. A larger account can outrun it; the deletes done stand, and the
- * retry (the person's or milton-finish's) continues from what is left. */
-export const PURGE_TIMEOUT_MS = 120_000;
+/** Purge calls, the ID token's fetch included, end within this: the worker
+ * does everything a call does within PURGE_BUDGET_MS (20 s, worker.ts), and
+ * the other 10 s cover
+ * the statement running when that ends, the ID token and the reply. Sized
+ * from the shortest caller, milton-app's 60 s request, which may make two
+ * (advanceOperation starts one only when it can end inside the caller's
+ * deadline). An account too large for one call, or with writes still
+ * landing, answers "not finished"; the deletes done stand, and the retry
+ * (the person's or milton-finish's) continues from what is left. */
+export const PURGE_TIMEOUT_MS = 30_000;
 
-const unavailable = () =>
+/** The refusal of a purge that did not finish: the deletion goes on later. */
+export const purgeUnavailable = () =>
   new StoreError(
     "voice_purge_unavailable",
     "Voice storage could not be cleared yet. Try again.",
@@ -47,6 +51,9 @@ export function voicePurgeClient(config: VoicePurgeConfig): VoicePurge {
       authorization: `Bearer ${config.secret}`,
       "content-type": "application/json",
     };
+    // One deadline for the whole call, so a slow ID token shortens the
+    // request rather than adding to it.
+    const deadline = Date.now() + PURGE_TIMEOUT_MS;
     let response: Response;
     try {
       if (google)
@@ -54,7 +61,7 @@ export function voicePurgeClient(config: VoicePurgeConfig): VoicePurge {
       response = await doFetch(`${config.url}/internal/voice/purge-user`, {
         method: "POST",
         redirect: "error",
-        signal: AbortSignal.timeout(PURGE_TIMEOUT_MS),
+        signal: AbortSignal.timeout(Math.max(1, deadline - Date.now())),
         headers,
         body: JSON.stringify({
           operation_id: operationId,
@@ -63,14 +70,14 @@ export function voicePurgeClient(config: VoicePurgeConfig): VoicePurge {
         }),
       });
     } catch {
-      throw unavailable();
+      throw purgeUnavailable();
     }
     if (!response.ok) {
       await response.body?.cancel();
-      throw unavailable();
+      throw purgeUnavailable();
     }
     const parsed = answer.safeParse(await response.json().catch(() => null));
-    if (!parsed.success) throw unavailable();
+    if (!parsed.success) throw purgeUnavailable();
     return parsed.data;
   };
   clients.set(config, client);

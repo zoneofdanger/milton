@@ -36,11 +36,14 @@ export function audioObject(
   return `audio/${userId}/${recordingId}/${role}.flac`;
 }
 /** A window's name in stt-raw/: its index in the track's plan, and for a
- * half of a window split after a cut-off reply (transcribe.ts), which half. */
-const windowName = (role: TrackRole, window: number, half?: 1 | 2) => {
+ * piece of a window split after a cut-off reply (transcribe.ts), the piece's
+ * number, from 1. */
+const windowName = (role: TrackRole, window: number, part?: number) => {
   if (!Number.isInteger(window) || window < 0)
     throw new Error("invalid window");
-  return `${role}-${window}${half ? `.${half}` : ""}`;
+  if (part !== undefined && (!Number.isInteger(part) || part < 1))
+    throw new Error("invalid window part");
+  return `${role}-${window}${part ? `.${part}` : ""}`;
 };
 /** One provider window of a long track, deleted once transcribed. */
 export function sttRawObject(
@@ -48,10 +51,10 @@ export function sttRawObject(
   recordingId: string,
   role: TrackRole,
   window: number,
-  half?: 1 | 2,
+  part?: number,
 ) {
   checked(userId, recordingId);
-  return `stt-raw/${userId}/${recordingId}/${windowName(role, window, half)}.flac`;
+  return `stt-raw/${userId}/${recordingId}/${windowName(role, window, part)}.flac`;
 }
 /** One window's transcript as the provider returned it, kept so a retry of
  * the same audio and window re-uses it instead of paying again. `key` hashes
@@ -65,11 +68,11 @@ export function sttResultObject(
   role: TrackRole,
   window: number,
   key: string,
-  half?: 1 | 2,
+  part?: number,
 ) {
   checked(userId, recordingId);
   if (!/^[0-9a-f]{32}$/.test(key)) throw new Error("invalid window key");
-  return `stt-raw/${userId}/${recordingId}/${windowName(role, window, half)}-${key}.json`;
+  return `stt-raw/${userId}/${recordingId}/${windowName(role, window, part)}-${key}.json`;
 }
 /** Every stt-raw/ object of one recording: its windows and their results. */
 export function sttRawPrefix(userId: string, recordingId: string) {
@@ -97,8 +100,9 @@ export interface GcsObject {
   generation: string;
 }
 
-/** Per-call options: a caller's signal, and for reads and copies the
- * generation they must see. Every call also has its own deadline. */
+/** Per-call options: a caller's signal (reads and copies also take the
+ * generation they must see, in their own options). Every call also has its
+ * own deadline. */
 export interface CallOptions {
   signal?: AbortSignal;
 }
@@ -106,8 +110,11 @@ export interface CallOptions {
 export interface GcsClient {
   /** gs://bucket/object, for a provider that reads the bucket itself. */
   uri(object: string): string;
-  /** A resumable upload session for exactly `size` bytes; the returned URI is
-   * the upload's only credential. */
+  /** A resumable upload session that declares `size` bytes; the returned URI
+   * is the upload's only credential. Nothing here relies on Cloud Storage
+   * holding the session to that size (x-upload-content-length): a holder of
+   * the URI may upload more, which finalize refuses (its declared size) and
+   * the bucket's one-day rule on staging/ deletes (docs/voice.md). */
   createUploadSession(
     object: string,
     options: { size: number; crc32c?: string },
@@ -169,15 +176,16 @@ const deadline = (signal: AbortSignal | undefined, ms: number) =>
     : AbortSignal.timeout(ms);
 
 /** Deletes one prefix clear runs at once. One at a time, at roughly 50 ms a
- * delete (typical, not measured here), 10,000 objects take over 8 minutes,
- * past the purge's 120 s deadline; 16 at once take about 30 s. Cloud Storage
+ * delete (typical, not measured here), 10,000 objects take over 8 minutes;
+ * 16 at once take about 30 s. Cloud Storage
  * advises ramping past about 1,000 writes a second per bucket gradually, and
  * 16 in flight stays well under that. */
 export const DELETE_CONCURRENCY = 16;
 /** Objects one prefix clear deletes before it reports what remains: about
- * 30 s at DELETE_CONCURRENCY (above), inside the purge's 120 s deadline
- * with its other prefixes; a caller that finds some left calls again (the
- * purge's sweeps, the reaper's next pass). */
+ * 30 s at DELETE_CONCURRENCY (above), so a reap item or a cleanup ends
+ * within its own deadline; a caller with a shorter one stops it by its
+ * signal (the purge's 20 s, PURGE_BUDGET_MS). A caller that finds some left
+ * calls again (the purge's retries, the reaper's next pass). */
 export const DELETE_PREFIX_LIMIT = 10_000;
 
 const API = "https://storage.googleapis.com";
@@ -389,11 +397,17 @@ export function cloudStorage(options: {
         throw new Error("prefix must name an account or recording");
       let deleted = 0;
       let page: string | undefined;
+      let first = true;
       do {
         const { items, next } = await listPage(prefix, {
           pageToken: page,
           signal,
         });
+        // A first listing that is empty and ends there: nothing to delete
+        // and nothing to check again.
+        if (first && !items.length && !next)
+          return { deleted: 0, remaining: 0 };
+        first = false;
         const batch = items.slice(0, DELETE_PREFIX_LIMIT - deleted);
         // The first failed delete starts no more and is thrown once those
         // in flight finish, so a caller never counts a prefix cleared unless
@@ -432,10 +446,11 @@ export async function clearRecordingStorage(
   userId: string,
   recordingId: string,
   sessionUris: readonly string[],
+  options: CallOptions = {},
 ) {
-  for (const uri of sessionUris) await gcs.abortUploadSession(uri);
+  for (const uri of sessionUris) await gcs.abortUploadSession(uri, options);
   let remaining = 0;
   for (const prefix of recordingPrefixes(userId, recordingId))
-    remaining += (await gcs.deletePrefix(prefix)).remaining;
+    remaining += (await gcs.deletePrefix(prefix, options)).remaining;
   return remaining === 0;
 }

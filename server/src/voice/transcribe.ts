@@ -24,6 +24,7 @@ import {
   type TranscribeWindow,
 } from "@milton/voice/stt/energy-gate";
 import {
+  replyArrived,
   TranscriptionError,
   type TranscribedUtterance,
   type TranscriptionProvider,
@@ -34,6 +35,7 @@ import {
   type TimeRange,
 } from "@milton/voice/types";
 import { sttRawObject, sttResultObject, type GcsClient } from "./gcs";
+import { GoogleError } from "./google";
 import { inPool } from "./pool";
 import { logUnexpected } from "../error-log";
 import {
@@ -71,7 +73,7 @@ const callMs = (audioMs: number) =>
 
 /** A window's kept transcript, as stored under stt-raw/ (sttResultObject);
  * or, for a window whose reply was cut off, that it was, so a retry goes
- * straight to its halves instead of paying for the cut-off call again. */
+ * straight to its pieces instead of paying for the cut-off call again. */
 const keptWindow = z.union([
   z.strictObject({ v: z.literal(1), truncated: z.literal(true) }),
   z.strictObject({
@@ -96,27 +98,41 @@ const keptWindow = z.union([
 ]);
 type KeptWindow = z.infer<typeof keptWindow>;
 
-/** A window's kept transcript, or undefined when there is none or it cannot
- * be read (gone to the bucket's one-day rule meanwhile, or damaged): then the
- * window is transcribed again, paid again, so a failed read is logged (its
- * class and code only; never its text). */
+/** A window's kept transcript, or undefined when there is none: not found
+ * (never kept, or gone to the bucket's one-day rule meanwhile), or found
+ * damaged, which a retry would find again (logged by class only; never its
+ * text). Then the window is transcribed again, paid again. Any other
+ * failure to read it (an outage, a deadline) is thrown and ends the try as
+ * such, so a passing storage error never pays for a window twice. */
 async function readKept(
   gcs: GcsClient,
   object: string,
   signal: AbortSignal | undefined,
 ) {
+  let bytes;
   try {
     if (!(await gcs.head(object, { signal }))) return undefined;
-    const bytes = await gcs.read(object, { signal });
-    const parsed = keptWindow.safeParse(
-      JSON.parse(new TextDecoder().decode(bytes)),
-    );
-    return parsed.success ? parsed.data : undefined;
+    bytes = await gcs.read(object, { signal });
+  } catch (error) {
+    if (error instanceof GoogleError && error.status === 404) return undefined;
+    throw error;
+  }
+  let parsed;
+  try {
+    parsed = keptWindow.safeParse(JSON.parse(new TextDecoder().decode(bytes)));
   } catch (error) {
     logUnexpected("voice_read_window", error);
     return undefined;
   }
+  if (!parsed.success) logUnexpected("voice_read_window", parsed.error);
+  return parsed.success ? parsed.data : undefined;
 }
+
+/** How long a window's own copy may take to delete when the window ends: one
+ * metadata call, which otherwise holds the window's place in the pool for
+ * up to a storage call's 60 s (GCS_CALL_TIMEOUT_MS). A copy left behind goes
+ * with stt-raw/ at publish, the bucket's one-day rule or the orphan sweep. */
+const WINDOW_COPY_DELETE_MS = 10_000;
 
 /** What a window sends and how its reply's times map back. A window
  * without a skip is one range of the track, sent with its offset, so the
@@ -203,16 +219,17 @@ export class DeadlineError extends Error {
   }
 }
 
-/** A cut-off window's two halves, planned like a track's windows (cut at a
- * pause near the middle, sharing WINDOW_OVERLAP_MS for stitching), each
- * owning its share of the window; undefined when the window is too short to
- * share that overlap and still be halved. The planner may cut before the
- * middle, leaving a third piece; then the window is not split. */
-function halves(w: TranscribeWindow, regions: readonly TimeRange[]) {
+/** A cut-off window split into pieces of at most about half its audio,
+ * planned like a track's windows (cut at pauses, sharing WINDOW_OVERLAP_MS
+ * for stitching), each owning its share of the window: two when a pause
+ * falls near the middle, more when the planner cuts at earlier pauses
+ * (stitching takes any number). Undefined when the window is too short to
+ * share that overlap and still be split. */
+function pieces(w: TranscribeWindow, regions: readonly TimeRange[]) {
   const length = w.endMs - w.startMs;
   const maxWindowMs = Math.ceil(sentMs(w) / 2) + WINDOW_OVERLAP_MS;
   if (WINDOW_OVERLAP_MS * 2 >= maxWindowMs) return undefined;
-  const pieces = planWindows(
+  const planned = planWindows(
     length,
     regions
       .filter((r) => r.endMs > w.startMs && r.startMs < w.endMs)
@@ -236,9 +253,7 @@ function halves(w: TranscribeWindow, regions: readonly TimeRange[]) {
         }
       : {}),
   }));
-  return pieces.length === 2
-    ? (pieces as [TranscribeWindow, TranscribeWindow])
-    : undefined;
+  return planned.length >= 2 ? planned : undefined;
 }
 
 export async function transcribeRecording(
@@ -282,6 +297,11 @@ export async function transcribeRecording(
     if (deps.verifyActive && !(await deps.verifyActive()))
       throw new LeaseLostError();
   };
+  /** A call stopped by the stage's own deadline: its time running out. */
+  const stopped = (error: unknown) =>
+    deps.signal?.aborted === true &&
+    error instanceof Error &&
+    (error.name === "TimeoutError" || error.name === "AbortError");
   // Each track is read, checked and decoded in turn, the system track first
   // (its bleed tags come from its samples), and then every window of both
   // tracks goes through one pool. Memory, against the worker's 4 GiB: a
@@ -295,9 +315,10 @@ export async function transcribeRecording(
   // in the pool, so its samples go soon after its last window starts. Each window
   // in flight holds its verbatim FLAC (25 minutes, about 48 MB) while it
   // uploads, so four add about 200 MB. A window cut off after its track's
-  // samples went reads and decodes the track again for its halves (samples),
+  // samples went reads and decodes the track again for its pieces (samples),
   // one copy a track however many of its windows need it. Arithmetic from the
-  // formats, not a measurement.
+  // formats; the process measured 2.3 to 2.8 GB at its peak for two 4-hour
+  // tracks, garbage not yet collected included (docs/voice.md, "Long calls").
   const order = [...recording.tracks].sort((a, b) =>
     a.role === b.role ? 0 : a.role === "system" ? -1 : 1,
   );
@@ -312,7 +333,7 @@ export async function transcribeRecording(
     pcm: Int16Array | undefined;
     /** Windows not yet sliced from pcm: when none is left, pcm goes. */
     unsliced: number;
-    /** The track decoded again for cut-off windows' halves, shared by every
+    /** The track decoded again for cut-off windows' pieces, shared by every
      * window needing it, and how many still do. */
     reread: Promise<Int16Array> | undefined;
     rereaders: number;
@@ -332,9 +353,14 @@ export async function transcribeRecording(
     await ensureActive();
     // The bytes finalize verified, or nothing: checked before decoding. The
     // file is let go once decoded, before the next track is read.
-    let flac: Uint8Array | undefined = await deps.gcs.read(track.object, {
-      signal: deps.signal,
-    });
+    let flac: Uint8Array | undefined;
+    try {
+      flac = await deps.gcs.read(track.object, { signal: deps.signal });
+    } catch (error) {
+      // The stage's time running out while a track is read: not a failure.
+      if (stopped(error)) throw new DeadlineError();
+      throw error;
+    }
     if (flac.byteLength !== track.bytes) throw new FlacError("truncated");
     if (parseFlac(flac).durationMs !== track.duration_ms)
       throw new FlacError("unsupported_format");
@@ -381,11 +407,11 @@ export async function transcribeRecording(
   const timeFor = (audioMs: number) =>
     deps.deadlineAt === undefined || now() + callMs(audioMs) <= deps.deadlineAt;
   type Track = (typeof planned)[number];
-  /** The samples a cut-off window's halves are sliced from, asked for only
-   * when a half is sent (kept halves need none): the track's own while a
+  /** The samples a cut-off window's pieces are sliced from, asked for only
+   * when a piece is sent (kept pieces need none): the track's own while a
    * window still needs them, else the track read, checked against the hash
    * its windows were planned from, and decoded again. Shared by every window
-   * of the track being halved (rereaders) and let go when the last is done. */
+   * of the track being split (rereaders) and let go when the last is done. */
   const reread = (track: Track) =>
     (track.reread ??= track.pcm
       ? Promise.resolve(track.pcm)
@@ -415,7 +441,8 @@ export async function transcribeRecording(
     bounded.throwIfAborted();
     await deps.gcs.write(object, bytes, { ...options, signal: bounded });
   };
-  /** One provider call on a window (or a half of one), or its kept reply. */
+  /** One provider call on a window (or a piece of one, numbered from 1), or
+   * its kept reply. */
   const call = async (
     track: Track,
     n: number,
@@ -425,7 +452,7 @@ export async function transcribeRecording(
     pcm: () => Int16Array | undefined | Promise<Int16Array>,
     /** Called once the window no longer needs pcm. */
     sliced: () => void,
-    half?: 1 | 2,
+    part?: number,
   ): Promise<TranscribedUtterance[]> => {
     // The same file, provider and window bounds: nothing else may match.
     const kept = sttResultObject(
@@ -439,7 +466,7 @@ export async function transcribeRecording(
         )
         .digest("hex")
         .slice(0, 32),
-      half,
+      part,
     );
     const reused = await readKept(deps.gcs, kept, signal);
     // Cut off on an earlier try: it would be again.
@@ -453,7 +480,7 @@ export async function transcribeRecording(
       track.seconds += reused.audioSeconds;
       return reused.utterances;
     }
-    if (half && !timeFor(sentMs(w))) throw new DeadlineError();
+    if (part && !timeFor(sentMs(w))) throw new DeadlineError();
     // A whole track in one window is sent as uploaded; a window of a
     // longer one is written as its own file for the provider to read.
     const whole = isWhole(w, track.durationMs);
@@ -465,7 +492,7 @@ export async function transcribeRecording(
           recording.recordingId,
           track.role,
           n,
-          half,
+          part,
         );
     /** A kept reply, written as a guarded write. A lost lease (the
      * recording or account going) is thrown; any other failure only means
@@ -491,7 +518,7 @@ export async function transcribeRecording(
       let transcript;
       try {
         transcript = await deps.provider.transcribeTrack({
-          audio: { kind: "gcs", uri: deps.gcs.uri(object) },
+          audio: { uri: deps.gcs.uri(object) },
           mimeType: "audio/flac",
           trackRole: track.role,
           durationMs: sentMs(w),
@@ -500,13 +527,20 @@ export async function transcribeRecording(
           signal,
         });
       } catch (error) {
-        // A cut-off reply was paid for: its audio counts, as the provider
-        // billed it, and a whole window remembers it was cut off.
-        if (error instanceof TranscriptionError && error.code === "truncated") {
+        // A reply that arrived was paid for, whatever was wrong with it (cut
+        // off, blocked, unreadable, or stopped while its body was read): its
+        // audio counts as sent, as the provider billed it. A whole window
+        // cut off remembers it was.
+        if (replyArrived(error)) {
           const seconds = sentMs(w) / 1000;
           track.spent += seconds;
           await deps.onProviderUsage?.(seconds);
-          if (!half) await keep({ v: 1, truncated: true });
+          if (
+            !part &&
+            error instanceof TranscriptionError &&
+            error.code === "truncated"
+          )
+            await keep({ v: 1, truncated: true });
         }
         throw error;
       }
@@ -528,15 +562,24 @@ export async function transcribeRecording(
         deps.onWindowKept?.();
       return utterances;
     } finally {
-      // A copy left behind is cleared with stt-raw/ at publish, by the
-      // bucket's one-day rule, or by the orphan sweep.
-      if (!whole) await deps.gcs.deleteObject(object).catch(() => {});
+      // Bounded by the stage and WINDOW_COPY_DELETE_MS; a copy left behind is
+      // cleared with stt-raw/ at publish, by the bucket's one-day rule, or by
+      // the orphan sweep.
+      if (!whole)
+        await deps.gcs
+          .deleteObject(object, {
+            signal: AbortSignal.any([
+              ...(signal ? [signal] : []),
+              AbortSignal.timeout(WINDOW_COPY_DELETE_MS),
+            ]),
+          })
+          .catch(() => {});
     }
   };
   /** One planned window. A reply cut off at the provider's output limit
-   * would be cut off again: the window is split once into halves, each
-   * transcribed (one after the other, in this window's place in the pool)
-   * and stitched like a track's windows. A half cut off again fails. */
+   * would be cut off again: the window is split once into pieces (pieces),
+   * each transcribed (one after the other, in this window's place in the
+   * pool) and stitched like a track's windows. A piece cut off again fails. */
   const one = async (j: number): Promise<TranscribedUtterance[]> => {
     const { t, n } = jobs[j]!;
     const track = planned[t]!;
@@ -555,24 +598,24 @@ export async function transcribeRecording(
       sliced();
       const split =
         error instanceof TranscriptionError && error.code === "truncated"
-          ? halves(w, track.regions)
+          ? pieces(w, track.regions)
           : undefined;
       if (!split) throw error;
       track.rereaders++;
       try {
         const heard = [];
-        for (const [k, half] of split.entries())
+        for (const [k, piece] of split.entries())
           heard.push({
-            window: half,
-            // A half whose own time is silent is not sent, as a window's.
-            utterances: half.hasSpeech
+            window: piece,
+            // A piece whose own time is silent is not sent, as a window's.
+            utterances: piece.hasSpeech
               ? await call(
                   track,
                   n,
-                  half,
+                  piece,
                   () => reread(track),
                   () => {},
-                  (k + 1) as 1 | 2,
+                  k + 1,
                 )
               : [],
           });
@@ -600,12 +643,7 @@ export async function transcribeRecording(
   } catch (error) {
     // Calls stopped by the stage's deadline are its time running out, not a
     // failure: what finished is kept.
-    if (
-      signal?.aborted &&
-      error instanceof Error &&
-      (error.name === "TimeoutError" || error.name === "AbortError")
-    )
-      throw new DeadlineError();
+    if (stopped(error)) throw new DeadlineError();
     throw error;
   }
   if (!pooled.complete) throw new DeadlineError();

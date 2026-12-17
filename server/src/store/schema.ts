@@ -496,6 +496,10 @@ export const voiceAccounts = pgTable(
       .default(true),
     voiceTestEnabled: boolean("voice_test_enabled").notNull().default(false),
     deleting: boolean("deleting").notNull().default(false),
+    // When no write that passed its check before the account was marked
+    // deleting can still land (0020): set once, by the purge's first
+    // pre-erase, which answers "not finished" until then.
+    writesSettleAt: timestamp("writes_settle_at", { withTimezone: true }),
     updatedAt: timestamp("updated_at", { withTimezone: true })
       .notNull()
       .defaultNow(),
@@ -572,8 +576,17 @@ export const voiceRecordings = pgTable(
     recordedAt: timestamp("recorded_at", { withTimezone: true }).notNull(),
     errorCode: text("error_code"),
     deletedAt: timestamp("deleted_at", { withTimezone: true }),
-    // When finalize accepted the audio: the 30d retention clock.
+    // When finalize first accepted the audio: the 30d retention clock. Set
+    // once, never reset.
     finalizedAt: timestamp("finalized_at", { withTimezone: true }),
+    // When the recording entered its current status (0020): the clock of
+    // the 7-day failed and 60-day paused rules. Only a status change moves
+    // it (store.ts, setStatus). The default stamps existing rows with the
+    // migration's time, so their clocks start then: never sooner than they
+    // would have.
+    statusChangedAt: timestamp("status_changed_at", { withTimezone: true })
+      .notNull()
+      .defaultNow(),
     // When every storage object (audio, stt-raw, open upload sessions) was
     // confirmed gone; NULL on a tombstone means the reaper still owes it.
     storageClearedAt: timestamp("storage_cleared_at", { withTimezone: true }),
@@ -605,10 +618,11 @@ export const voiceRecordings = pgTable(
         sql`${t.deletedAt} IS NULL AND ${t.status} IN ('transcribing','transcript_ready','summarizing')`,
       ),
     // Retention's other two scans (0020): audio paused over quota, by when
-    // it was finalized, and delete_after_stt audio not yet cleared (few rows:
-    // in-flight, paused, failed in the last 7 days, or a delete that failed).
+    // it was paused, and delete_after_stt audio not yet cleared (few rows:
+    // in-flight, paused, failed in the last 7 days, or a delete that failed),
+    // by when it entered its status.
     index("voice_recordings_paused")
-      .on(t.finalizedAt)
+      .on(t.statusChangedAt)
       .where(sql`${t.deletedAt} IS NULL AND ${t.status} = 'quota_paused'`),
     // An account's uploads and paused recordings, counted under its lock by
     // create and finalize (0020): few rows each, never the whole account.
@@ -618,9 +632,16 @@ export const voiceRecordings = pgTable(
         sql`${t.deletedAt} IS NULL AND ${t.status} IN ('uploading','quota_paused')`,
       ),
     index("voice_recordings_delete_after_stt")
-      .on(t.updatedAt)
+      .on(t.statusChangedAt)
       .where(
         sql`${t.deletedAt} IS NULL AND ${t.audioTracks} IS NOT NULL AND ${t.storageClearedAt} IS NULL AND ${t.audioRetention} = 'delete_after_stt'`,
+      ),
+    // Audio the reaper claimed and has not yet confirmed gone (0020): a
+    // claim whose deletes failed, found again on the next pass.
+    index("voice_recordings_audio_claimed")
+      .on(t.updatedAt)
+      .where(
+        sql`${t.deletedAt} IS NULL AND ${t.audioTracks} IS NULL AND ${t.storageClearedAt} IS NULL AND ${t.status} <> 'uploading'`,
       ),
     check(
       "voice_recordings_title",
@@ -797,7 +818,10 @@ export const voiceChunks = pgTable(
   ],
 );
 // A recording's summary: publishing a new version deletes the older one, so
-// there is at most one row, and it is current.
+// there is at most one row. version rises with each, as the voice API's
+// summary.version does. Code reads the newest version and never names
+// is_current, template_id or the two unique indexes on version and
+// is_current: is_current takes its default (0020) until 0021 drops them.
 export const voiceSummaries = pgTable(
   "voice_summaries",
   {
@@ -806,7 +830,7 @@ export const voiceSummaries = pgTable(
     recordingId: uuid("recording_id").notNull(),
     version: integer("version").notNull(),
     model: text("model"),
-    isCurrent: boolean("is_current").notNull(),
+    isCurrent: boolean("is_current").notNull().default(true),
     markdown: text("markdown").notNull(),
     structuredJson: jsonb("structured_json"),
     createdAt: createdAt(),

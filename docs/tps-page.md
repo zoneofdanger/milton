@@ -155,7 +155,9 @@ What each change does to memos and their tweaks is in [memos](memos.md) and
   access with its count of approvals, such as "Read and write on 2 devices · Read only
   on 1 device". The Mac app's voice sign-in is a row named "Milton Voice" with "Full
   control of Milton Voice" (or that access on N devices); its client's own name is not
-  shown, since any app may register under any name. Each row has one Disconnect, which
+  shown, since any app may register under any name. When the list holds more than one
+  Milton Voice client, each name adds the last six characters of its client id, as in
+  "Milton Voice (…a1b2c3)", so the person can tell which one a Disconnect ends. Each row has one Disconnect, which
   ends all of that client's approvals, a Milton Voice token at the voice API included
   ([voice](voice.md#the-voice-api)).
   It also lists original incomplete disconnects, each with a Retry that says Milton keeps

@@ -3,7 +3,7 @@
  * retried (docs/deletion.md, "Finishing what stalled"). It reads this issuer's
  * operations past `pending` and not complete that began more than 10 minutes
  * ago, at most 16 a run, and advances each with the step code a person's retry
- * runs, starting none after 240 s. Runs take turns through the operations,
+ * runs, starting none after 200 s (BUDGET_MS). Runs take turns through the operations,
  * oldest first, so ones that keep failing cannot hold the rest back. It runs
  * with the admission service's settings: the app's database login and Stripe's
  * API key.
@@ -18,6 +18,7 @@
 import { sql } from "drizzle-orm";
 import { z } from "zod";
 import { advanceOperation, type AdvanceConfig } from "../src/auth-lifecycle";
+import { PURGE_TIMEOUT_MS } from "../src/voice/purge-client";
 import { admitRuntimeConfig } from "../src/config";
 import { loadEnvironment } from "../src/environment";
 import { logUnexpected } from "../src/error-log";
@@ -28,8 +29,16 @@ import { closeDatabasePools, validateDatabaseUrl } from "../src/store/database";
 export const MIN_AGE_MINUTES = 10;
 /** Operations per run: 16 at a few seconds each fit the budget. */
 export const BATCH = 16;
-/** No operation starts after this, inside the job's 300 s task timeout. */
-export const BUDGET_MS = 240_000;
+/** The job's task timeout (docs/deploy/cloud.md). */
+export const TASK_TIMEOUT_MS = 300_000;
+/** No voice purge call starts that could end after this, 20 s inside the
+ * task timeout (advanceOperation's deadline). */
+export const RUN_DEADLINE_MS = TASK_TIMEOUT_MS - 20_000;
+/** No operation starts after this. One operation at its longest: Stripe's
+ * two phases, a few calls of at most 5 s each (about 20 s), and two voice
+ * purge calls of at most PURGE_TIMEOUT_MS (30 s) each, about 80 s; so one
+ * started by 200 s ends by the 280 s deadline. */
+export const BUDGET_MS = RUN_DEADLINE_MS - 20_000 - 2 * PURGE_TIMEOUT_MS;
 /** Incomplete past this, an operation pages (milton-finish). */
 export const STALLED_HOURS = 24;
 /** The schedule's period. Each period is one turn, and each turn starts 16
@@ -83,7 +92,12 @@ export async function finishStalled(
   for (const row of rows) {
     if (clock() - started >= BUDGET_MS) break;
     try {
-      const op = await advanceOperation(config, row);
+      const op = await advanceOperation(
+        config,
+        row,
+        undefined,
+        started + RUN_DEADLINE_MS,
+      );
       if (op.progress === "complete") finished++;
     } catch (error) {
       failed++;

@@ -29,6 +29,7 @@ import type { StoreDatabase, StoreSession } from "../store/database";
 import { StoreError } from "../store/errors";
 import { accountUnavailable } from "../store/accounts";
 import { speakerName } from "./names";
+import { API_REQUEST_TIMEOUT_MS } from "./config";
 
 /** A track the Mac app declared at create, and its upload session. */
 export interface UploadSession {
@@ -99,33 +100,46 @@ export const MAX_PERSON_RETRIES = 3;
  * apart (resummarize_requests) so an outage never uses up the person's. */
 export const MAX_RESUMMARIZE_REQUESTS = 3;
 /** A failed recording's audio under delete_after_stt is kept this many days
- * after it failed: the window the person has to press Retry, which needs the
- * audio. Its updated_at is when it failed: nothing else changes a failed row
- * (a Retry moves it out of failed, and a new failure sets it again). */
+ * after it failed (status_changed_at, setStatus): the window the person has
+ * to press Retry, which needs the audio. A rename or any other change to a
+ * failed row leaves the clock; a Retry moves it out of failed, and a new
+ * failure starts it again. */
 export const FAILED_AUDIO_DAYS = 7;
-/** Audio paused over quota is kept this many days after finalize: past the
- * start of the next monthly period (at most about 31 days away) with margin,
- * so a paused call gets a period with room. Then its audio is deleted and
- * the recording ends failed with quota_expired. */
+/** Audio paused over quota is kept this many days after it was paused
+ * (status_changed_at, setStatus): past the start of the next monthly period
+ * (at most about 31 days away) with margin, so a paused call gets a period
+ * with room. Then its audio is deleted and the recording ends failed with
+ * quota_expired. A re-finalize that keeps it paused leaves the clock. */
 export const PAUSED_AUDIO_DAYS = 60;
 /** A stage's lease: the worker's 900 s request timeout
  * (WORKER_REQUEST_TIMEOUT_MS) plus a margin, so a lease outlives the request
  * holding it. */
 export const LEASE_SECONDS = 960;
-/** A stage due this long ago with no live lease is given a new try by the
+/** A stage due this long ago with no live lease is enqueued again by the
  * reaper: every enqueue runs right after its commit and gives up after 10 s
  * (tasks.ts), and Cloud Tasks dispatches at the due time, so two minutes
- * leaves margin for a slow request. The new try takes a new stage version,
- * so its task has a name of its own and never depends on Cloud Tasks
- * reusing a name (it refuses one for about an hour after it gave up on the
- * task); the older task, if it still arrives, is stale and does nothing. */
+ * leaves margin for a slow request. The reaper never changes the stage's
+ * version for that: it enqueues the same try, under its round's name. */
 export const REAP_MARGIN_SECONDS = 120;
-/** A stage still overdue this long is stuck, and the reaper says so
- * (voice_stage_overdue, which pages). A lost or abandoned task is replaced
- * within minutes, so only something that stops every new task too stays
- * overdue an hour: a paused queue, a worker that answers the reaper but
- * cannot run a stage, or a backlog the 2-dispatch cap cannot clear (8
- * full-length stages of 15 minutes ahead of it). */
+/** The reaper's rounds for a stage overdue with no lease: in its first 15
+ * minutes past due it enqueues under the stage's own task name (tasks.ts,
+ * taskName), which Cloud Tasks refuses while that task still waits in the
+ * queue (nothing changes) and accepts if the enqueue was lost; each later
+ * 15 minutes is a name of its own. Cloud Tasks gives up on a task after its
+ * 5 deliveries (about 8 minutes of backoff when the worker cannot answer)
+ * and then holds its name for about an hour, so a round of 15 minutes
+ * replaces a task it gave up on within 20 minutes (15, plus the reaper's 5),
+ * well inside that hour. A stage that is only waiting its turn keeps its
+ * task and version; each round past the first adds at most one more task of
+ * the same version, which does nothing once one of the two has run (the
+ * worker takes a lease only for the current version, never over a lease). */
+export const REAP_ROUND_SECONDS = 900;
+/** A stage still overdue this long is stuck or the queue is far behind, and
+ * the reaper says so (voice_stage_overdue, which pages). A lost or abandoned
+ * task is replaced within 20 minutes, so a stage overdue an hour means every
+ * task is held up: a paused queue, a worker that answers the reaper but
+ * cannot run a stage, or a backlog the 2-dispatch cap cannot clear in an
+ * hour (more than 8 full-length stages of 15 minutes ahead of it). */
 export const OVERDUE_LINE_SECONDS = 3600;
 /** Each stt-raw/ write a stage makes (a window's audio, its kept
  * transcript) gets this long, counted from before the lease check that
@@ -135,13 +149,16 @@ export const OVERDUE_LINE_SECONDS = 3600;
  * region far faster (not measured here). A write cut off by it is a
  * retryable timeout. */
 export const STT_WRITE_TIMEOUT_MS = 20_000;
-/** How long after a deletion is on record a write that passed its lease
- * check may still land: the write's own STT_WRITE_TIMEOUT_MS, plus 10 s for
- * Cloud Storage to finish a request already sent (chosen, not measured).
- * Account deletion: counted from voice_purge.pre_erased_at, recorded only
- * after the account was marked deleting, so the post-erase sweep waits until
- * then before it sweeps. */
-export const ACCOUNT_SETTLE_SECONDS = STT_WRITE_TIMEOUT_MS / 1000 + 10;
+/** How long after an account is marked deleting a write that passed its
+ * check before then may still land: the longest such write, a stage's
+ * stt-raw/ write (STT_WRITE_TIMEOUT_MS, 20 s) or a finalize copying into
+ * audio/ (bounded by the API's request timeout, API_REQUEST_TIMEOUT_MS,
+ * 60 s, from before its check), plus 10 s for Cloud Storage to finish a
+ * request already sent (chosen, not measured): 70 s. The pre-erase waits it
+ * out, by answering "not finished" until it has passed, only when something
+ * could have been in flight when it marked the account (markDeleting). */
+export const ACCOUNT_SETTLE_SECONDS =
+  Math.max(STT_WRITE_TIMEOUT_MS, API_REQUEST_TIMEOUT_MS) / 1000 + 10;
 /** The same for one recording's deletion, counted from its deleted_at, which
  * is when the deletion's transaction began, not when it committed: that
  * transaction is about a dozen statements, each ended by the voice login's
@@ -323,6 +340,15 @@ async function nextSyncSeq(tx: StoreSession, userId: string) {
   return Number(row.seq);
 }
 
+/** Sets a recording's status. status_changed_at (0020) moves only when the
+ * status does, so it is when the recording entered its current status: the
+ * clock of the 7-day failed rule (FAILED_AUDIO_DAYS) and the 60-day paused
+ * rule (PAUSED_AUDIO_DAYS). Nothing else sets it; a rename, a re-finalize of
+ * a paused recording or a lease leaves it. */
+function setStatus(status: RecordingStatus) {
+  return sql`status=${status},status_changed_at=CASE WHEN status=${status} THEN status_changed_at ELSE now() END`;
+}
+
 /** Changes a recording and gives it the next sync sequence, so a sync shows
  * the change. The caller holds the account lock. */
 async function touch(tx: StoreSession, userId: string, id: string, set: SQL) {
@@ -472,8 +498,6 @@ export type SummaryRow = {
   version: number;
   markdown: string;
   tldr: string | null;
-  model: string | null;
-  created_at: Date;
 };
 
 export type RecordingContent = {
@@ -505,7 +529,9 @@ export async function recordingContents(
       sql`SELECT recording_id,speaker_id,seq,start_ms,end_ms,text,bleed_suppressed FROM voice_segments WHERE user_id=${userId} AND recording_id=${ids} ORDER BY recording_id,seq`,
     ),
     await db.query<SummaryRow & { recording_id: string }>(
-      sql`SELECT recording_id,version,markdown,structured_json->>'tldr' AS tldr,model,created_at FROM voice_summaries WHERE user_id=${userId} AND recording_id=${ids} AND is_current`,
+      // The newest version: since this release a recording keeps one row,
+      // but one written before it may have kept older ones.
+      sql`SELECT DISTINCT ON (recording_id) recording_id,version,markdown,structured_json->>'tldr' AS tldr FROM voice_summaries WHERE user_id=${userId} AND recording_id=${ids} ORDER BY recording_id,version DESC`,
     ),
   ];
   for (const { recording_id, ...row } of speakers)
@@ -608,9 +634,10 @@ export function voiceStore(db: StoreDatabase, userId: string) {
   };
   /** Refuses a failed or paused recording past its retention time
    * (PAST_RETENTION): the reaper may be deleting its audio, so nothing may
-   * queue it meanwhile. Each clock only moves forward (nothing changes a
-   * failed row, and finalized_at is set once), so once the reaper may take
-   * a recording, no Retry or finalize can admit it. */
+   * queue it meanwhile. Each clock is fixed while the recording stays in
+   * its status (status_changed_at moves only with the status, finalized_at
+   * is set once), so once the reaper may take a recording, no Retry or
+   * finalize can admit it. */
   const refuseExpired = async (tx: StoreSession, row: RecordingRow) => {
     const expired = await tx.query(
       sql`SELECT 1 FROM voice_recordings r WHERE r.user_id=${userId} AND r.id=${row.id} AND ${PAST_RETENTION}`,
@@ -621,9 +648,9 @@ export function voiceStore(db: StoreDatabase, userId: string) {
    * allowance or the fair-use cap it waits in quota_paused, its audio kept;
    * otherwise its seconds are reserved and it is queued for transcription
    * under a new stage version, every automatic count afresh. A failed one
-   * (the person's Retry) that starts again counts against person_retries;
-   * one that pauses instead starts its paused time (finalized_at) anew, as
-   * it was never paused before. One that would pause past the account's
+   * (the person's Retry) counts against person_retries whether it starts
+   * again or pauses; one that pauses starts its paused time (status_changed_at), as
+   * it enters quota_paused; one already paused keeps it. One that would pause past the account's
    * paused cap (pausedCap) is refused instead, changing nothing: an upload
    * is reaped as stale, a failed recording stays failed. The caller holds
    * the account lock. */
@@ -634,7 +661,10 @@ export function voiceStore(db: StoreDatabase, userId: string) {
     quota: Quota,
   ) => {
     const id = row.id;
+    // A Retry that takes a recording out of failed counts against
+    // person_retries whichever status it lands in, queued or paused.
     const retried = row.status === "failed";
+    const counted = retried ? sql`,person_retries=person_retries+1` : sql``;
     const durationMs = Math.max(...audio.map((t) => t.duration_ms));
     const seconds = Math.ceil(durationMs / 1000);
     if (
@@ -653,7 +683,7 @@ export function voiceStore(db: StoreDatabase, userId: string) {
         tx,
         userId,
         id,
-        sql`status='quota_paused',audio_tracks=${JSON.stringify(audio)}::jsonb,upload_sessions=NULL,duration_ms=${durationMs},error_code=NULL,finalized_at=${retried ? sql`now()` : sql`coalesce(finalized_at,now())`}`,
+        sql`${setStatus("quota_paused")},audio_tracks=${JSON.stringify(audio)}::jsonb,upload_sessions=NULL,duration_ms=${durationMs},error_code=NULL,finalized_at=coalesce(finalized_at,now())${counted}`,
       );
       return {
         status: "quota_paused" as const,
@@ -673,7 +703,7 @@ export function voiceStore(db: StoreDatabase, userId: string) {
       tx,
       userId,
       id,
-      sql`status='transcribing',stage_version=${stage},lease_id=NULL,lease_expires_at=NULL,audio_tracks=${JSON.stringify(audio)}::jsonb,upload_sessions=NULL,duration_ms=${durationMs},error_code=NULL,finalized_at=coalesce(finalized_at,now()),attempts=0,next_attempt_at=now()${retried ? sql`,person_retries=person_retries+1` : sql``}`,
+      sql`${setStatus("transcribing")},stage_version=${stage},lease_id=NULL,lease_expires_at=NULL,audio_tracks=${JSON.stringify(audio)}::jsonb,upload_sessions=NULL,duration_ms=${durationMs},error_code=NULL,finalized_at=coalesce(finalized_at,now()),attempts=0,next_attempt_at=now()${counted}`,
     );
     return {
       status: "transcribing" as const,
@@ -767,7 +797,7 @@ export function voiceStore(db: StoreDatabase, userId: string) {
       const row = (
         await db.query(
           sql`SELECT ${R_COLUMNS},(u.status='active' AND NOT coalesce(a.deleting,false)) AS open
-            FROM voice_recordings r JOIN users u ON u.id=r.user_id LEFT JOIN voice_accounts a ON a.user_id=r.user_id
+            FROM users u LEFT JOIN voice_accounts a ON a.user_id=u.id JOIN voice_recordings r ON r.user_id=u.id
             WHERE r.user_id=${userId} AND r.id=${id}`,
         )
       )[0];
@@ -800,7 +830,9 @@ export function voiceStore(db: StoreDatabase, userId: string) {
         await refuseExpired(tx, row);
         const audio = tracks ?? row.audio_tracks;
         if (!audio?.length)
-          throw conflict("upload_incomplete", "The upload is not complete.");
+          throw row.status === "quota_paused"
+            ? audioGone()
+            : conflict("upload_incomplete", "The upload is not complete.");
         return admit(tx, row, audio, quota);
       });
     },
@@ -810,7 +842,8 @@ export function voiceStore(db: StoreDatabase, userId: string) {
      * failure gave its reserved seconds back, so the quota is decided again
      * and it may wait in quota_paused. A stage waiting for its next scheduled
      * try (no live lease, due later) is made due now under a new version, its
-     * schedule kept. Each of those counts against MAX_PERSON_RETRIES. A stage
+     * schedule kept. Each of those counts against MAX_PERSON_RETRIES, a
+     * failed one whether it is queued or paused. A stage
      * running or already due is left as it is and answers its status. A
      * paused one has its quota checked again, as a repeated finalize would. */
     async retry(id: string): Promise<{
@@ -962,7 +995,7 @@ export function voiceStore(db: StoreDatabase, userId: string) {
           tx,
           userId,
           id,
-          sql`status='summarizing',stage_version=${stage},lease_id=NULL,lease_expires_at=NULL,error_code=NULL,resummarize_requests=resummarize_requests+1,attempts=0,next_attempt_at=now()`,
+          sql`${setStatus("summarizing")},stage_version=${stage},lease_id=NULL,lease_expires_at=NULL,error_code=NULL,resummarize_requests=resummarize_requests+1,attempts=0,next_attempt_at=now()`,
         );
         return { stage_version: stage };
       });
@@ -1071,8 +1104,9 @@ export function voiceStore(db: StoreDatabase, userId: string) {
           ? {
               version: content.summary.version,
               tldr: content.summary.tldr,
-              // Stored inert by the summary's checks; one stored before
-              // that is made inert here (a second pass changes nothing).
+              // Stored as the model wrote it, so search finds its words;
+              // made inert here, as the synced file makes it (a summary
+              // stored inert before then passes through unchanged).
               markdown: inertMarkdown(content.summary.markdown),
             }
           : null,
@@ -1158,11 +1192,13 @@ export interface StageTaskRef {
   stage_version: number;
 }
 /** A stage's next try, recorded and to be enqueued for `at` (Cloud Tasks'
- * scheduleTime; omitted when due now). */
+ * scheduleTime; omitted when due now), under its round's name when the
+ * reaper enqueues it again (REAP_ROUND_SECONDS). */
 export interface NextTry {
   stage: "transcribe" | "summarize";
   task: StageTaskRef;
   at?: Date;
+  round?: number;
   waitSeconds: number;
 }
 
@@ -1210,10 +1246,14 @@ export function voiceWorkerStore(db: StoreDatabase) {
   };
   return {
     /** Takes the stage's lease. Answers why not when the task is stale (its
-     * version moved on), the recording or account is gone or closing, or
-     * another worker holds an unexpired lease. Every try is enqueued under a
-     * version of its own (release, reap and Retry move it on), so a task for
-     * the current version is the try that is due. */
+     * version moved on), the recording or account is gone or closing, or a
+     * try already holds the lease. The fence is the stage version, never a
+     * task's name: the reaper may enqueue one try under several names
+     * (REAP_ROUND_SECONDS), and only the first delivery takes the lease; a
+     * later one finds it taken (leased) or the version moved on (stale). A
+     * lease that expired (its worker died) is the reaper's to count as a
+     * failed try (stalled) before the next is recorded, so no delivery takes
+     * it over. */
     async acquire(
       stage: "transcribe" | "summarize",
       task: StageTaskRef,
@@ -1223,7 +1263,7 @@ export function voiceWorkerStore(db: StoreDatabase) {
         if (!locked) return { skip: "account_unavailable" };
         const row = (
           await tx.query(
-            sql`SELECT ${RECORDING_COLUMNS},(lease_expires_at IS NULL OR lease_expires_at<now()) AS free FROM voice_recordings WHERE user_id=${task.user_id} AND id=${task.recording_id} FOR UPDATE`,
+            sql`SELECT ${RECORDING_COLUMNS},lease_id IS NULL AS free FROM voice_recordings WHERE user_id=${task.user_id} AND id=${task.recording_id} FOR UPDATE`,
           )
         )[0];
         if (!row || row.deleted_at) return { skip: "not_found" };
@@ -1264,7 +1304,7 @@ export function voiceWorkerStore(db: StoreDatabase) {
               tx,
               task.user_id,
               task.recording_id,
-              sql`status='quota_paused',lease_id=NULL,lease_expires_at=NULL,attempts=0,error_code=NULL,finalized_at=now()`,
+              sql`${setStatus("quota_paused")},lease_id=NULL,lease_expires_at=NULL,attempts=0,error_code=NULL`,
             );
             return { skip: "quota_paused" };
           }
@@ -1275,7 +1315,7 @@ export function voiceWorkerStore(db: StoreDatabase) {
             tx,
             task.user_id,
             task.recording_id,
-            sql`status='summarizing'`,
+            setStatus("summarizing"),
           );
         await tx.query(
           sql`UPDATE voice_recordings SET lease_id=${leaseId},lease_expires_at=now()+make_interval(secs=>${LEASE_SECONDS}),updated_at=now() WHERE user_id=${task.user_id} AND id=${task.recording_id}`,
@@ -1297,21 +1337,9 @@ export function voiceWorkerStore(db: StoreDatabase) {
      * transcript_ready with a new stage version for its summary. Null, with
      * nothing written, when the lease no longer holds (deleted, account
      * closing or erased, or a newer stage). */
-    async publishTranscript(
-      lease: Lease,
-      result: TranscriptResult,
-      uncountedSeconds = 0,
-    ) {
+    async publishTranscript(lease: Lease, result: TranscriptResult) {
       return db.transaction(async (tx) => {
         if (!(await lockIfLive(tx, lease.userId))) return null;
-        // Paid seconds whose usage write failed are counted here, before
-        // the fence, so they count even when the publish is discarded.
-        await addGeminiSeconds(
-          tx,
-          lease.userId,
-          lease.recordingId,
-          uncountedSeconds,
-        );
         const row = await fenced(tx, lease);
         if (!row) return null;
         const ids = new Map(
@@ -1363,7 +1391,7 @@ export function voiceWorkerStore(db: StoreDatabase) {
           tx,
           lease.userId,
           lease.recordingId,
-          sql`status='transcript_ready',stage_version=${stage},lease_id=NULL,lease_expires_at=NULL,error_code=NULL,attempts=0,next_attempt_at=now()`,
+          sql`${setStatus("transcript_ready")},stage_version=${stage},lease_id=NULL,lease_expires_at=NULL,error_code=NULL,attempts=0,next_attempt_at=now()`,
         );
         return { stage_version: stage, recording: row };
       });
@@ -1405,8 +1433,10 @@ export function voiceWorkerStore(db: StoreDatabase) {
         await tx.query(
           sql`DELETE FROM voice_summaries WHERE user_id=${lease.userId} AND recording_id=${lease.recordingId}`,
         );
-        await tx.query(sql`INSERT INTO voice_summaries(user_id,recording_id,version,model,is_current,markdown,structured_json)
-          VALUES(${lease.userId},${lease.recordingId},${Number(next.v)},${model},true,${summary.markdown},
+        // version still rises, as the API's summary.version does; is_current
+        // takes its default until 0021 drops it.
+        await tx.query(sql`INSERT INTO voice_summaries(user_id,recording_id,version,model,markdown,structured_json)
+          VALUES(${lease.userId},${lease.recordingId},${Number(next.v)},${model},${summary.markdown},
             ${JSON.stringify({ title: summary.title, tldr: summary.tldr, speaker_suggestions: summary.speakerSuggestions })}::jsonb)`);
         for (const s of summary.speakerSuggestions)
           await tx.query(
@@ -1417,7 +1447,7 @@ export function voiceWorkerStore(db: StoreDatabase) {
           tx,
           lease.userId,
           lease.recordingId,
-          sql`status='ready',lease_id=NULL,lease_expires_at=NULL,error_code=NULL${row.title_source === "user" ? sql`` : sql`,title=${summary.title},title_source='ai'`}`,
+          sql`${setStatus("ready")},lease_id=NULL,lease_expires_at=NULL,error_code=NULL${row.title_source === "user" ? sql`` : sql`,title=${summary.title},title_source='ai'`}`,
         );
         return true;
       });
@@ -1430,25 +1460,17 @@ export function voiceWorkerStore(db: StoreDatabase) {
      * of the schedule, or failed once every slot is used. `failed`:
      * transcription fails (its seconds go back) or the summary fails, the
      * transcript staying readable. A next try takes a new stage version, so
-     * its task has a name of its own and any older task is stale. Paid
-     * seconds whose usage write failed are counted first, whatever the
-     * outcome. Null, with nothing recorded, when the lease no longer holds or
+     * its task has a name of its own and any older task is stale. Null, with nothing recorded, when the lease no longer holds or
      * the account is gone or closing. */
     async release(
       lease: Lease,
       stage: "transcribe" | "summarize",
       outcome: "continue" | "retry" | "failed",
       code: string,
-      { uncountedSeconds = 0, progress = false } = {},
+      progress = false,
     ): Promise<NextTry | { failed: true } | null> {
       return db.transaction(async (tx) => {
         if (!(await lockIfLive(tx, lease.userId))) return null;
-        await addGeminiSeconds(
-          tx,
-          lease.userId,
-          lease.recordingId,
-          uncountedSeconds,
-        );
         const row = await fenced(tx, lease);
         if (!row) return null;
         if (outcome === "continue")
@@ -1468,7 +1490,7 @@ export function voiceWorkerStore(db: StoreDatabase) {
      * Checked before every provider call and window write. */
     async leaseActive(lease: Lease) {
       const rows = await db.query(
-        sql`SELECT 1 FROM voice_recordings r JOIN users u ON u.id=r.user_id JOIN voice_accounts a ON a.user_id=r.user_id
+        sql`SELECT 1 FROM users u JOIN voice_accounts a ON a.user_id=u.id JOIN voice_recordings r ON r.user_id=u.id
           WHERE r.user_id=${lease.userId} AND r.id=${lease.recordingId} AND r.lease_id=${lease.leaseId} AND r.stage_version=${lease.stageVersion}
           AND r.deleted_at IS NULL AND r.lease_expires_at>now() AND u.status='active' AND NOT a.deleting`,
       );
@@ -1491,25 +1513,47 @@ export function voiceWorkerStore(db: StoreDatabase) {
       });
     },
 
-    /** Forgets a live recording's audio once every object under its
-     * prefixes was confirmed deleted, only while it is in one of the
-     * statuses its caller expects, checked in the same statement: a
-     * recording admitted again meanwhile is never left transcribing with
-     * its audio forgotten. True when it was forgotten. */
-    async clearAudio(
-      userId: string,
-      recordingId: string,
-      expected: readonly RecordingStatus[],
-    ) {
+    /** Claims a live recording's audio for deletion, under the account
+     * lock, if it is due (AUDIO_DUE): its tracks are forgotten first, so from
+     * this commit a Retry or finalize answers audio_gone and nothing can
+     * admit it while its objects are deleted. A recording paused past its
+     * time also ends failed (quota_expired) here, as a sync shows. Then the
+     * caller deletes its objects and records them gone (audioCleared); until
+     * then storage_cleared_at stays NULL and the reaper finds it again
+     * (claimedAudio). True when claimed. */
+    async claimAudio(userId: string, recordingId: string) {
       return db.transaction(async (tx) => {
         if (!(await lockIfLive(tx, userId))) return false;
-        const rows = await tx.query(
-          sql`UPDATE voice_recordings SET audio_tracks=NULL,storage_cleared_at=now(),updated_at=now() WHERE user_id=${userId} AND id=${recordingId} AND deleted_at IS NULL AND status IN (${sql.join(
-            expected.map((status) => sql`${status}`),
-            sql`,`,
-          )}) RETURNING 1`,
+        const row = (
+          await tx.query<{ status: RecordingStatus }>(
+            sql`SELECT r.status FROM voice_recordings r WHERE r.user_id=${userId} AND r.id=${recordingId}
+              AND r.deleted_at IS NULL AND r.audio_tracks IS NOT NULL AND ${AUDIO_DUE} FOR UPDATE`,
+          )
+        )[0];
+        if (!row) return false;
+        if (row.status === "quota_paused")
+          await touch(
+            tx,
+            userId,
+            recordingId,
+            sql`${setStatus("failed")},error_code='quota_expired',audio_tracks=NULL,storage_cleared_at=NULL`,
+          );
+        else
+          await tx.query(
+            sql`UPDATE voice_recordings SET audio_tracks=NULL,storage_cleared_at=NULL,updated_at=now() WHERE user_id=${userId} AND id=${recordingId}`,
+          );
+        return true;
+      });
+    },
+
+    /** Records a claimed recording's objects confirmed deleted. */
+    async audioCleared(userId: string, recordingId: string) {
+      await db.transaction(async (tx) => {
+        if (!(await lockIfLive(tx, userId))) return;
+        await tx.query(
+          sql`UPDATE voice_recordings SET storage_cleared_at=now(),updated_at=now() WHERE user_id=${userId} AND id=${recordingId}
+            AND deleted_at IS NULL AND audio_tracks IS NULL AND storage_cleared_at IS NULL`,
         );
-        return rows.length > 0;
       });
     },
 
@@ -1526,24 +1570,28 @@ export function voiceWorkerStore(db: StoreDatabase) {
     /** Whether a purge request names a real deletion of this account at the
      * step its phase belongs to. pre-erase: the account's Stripe ended and
      * writing not yet erased, or erased before any pre-erase was recorded;
-     * post-erase: writing erased. */
+     * post-erase: writing erased. Within `timeoutMs`. */
     async verifyPurgeOperation(
       operationId: string,
       userId: string,
       phase: "pre-erase" | "post-erase",
+      timeoutMs: number,
     ) {
-      const row = (
-        await db.query<{
-          kind: string;
-          user_id: string;
-          progress: string;
-          pre_erased: boolean;
-        }>(
-          sql`SELECT l.kind,l.user_id,l.progress,(p.pre_erased_at IS NOT NULL) AS pre_erased
+      const row = await db.transaction(async (tx) => {
+        await boundStatements(tx, timeoutMs);
+        return (
+          await tx.query<{
+            kind: string;
+            user_id: string;
+            progress: string;
+            pre_erased: boolean;
+          }>(
+            sql`SELECT l.kind,l.user_id,l.progress,(p.pre_erased_at IS NOT NULL) AS pre_erased
             FROM milton_app.lifecycle l LEFT JOIN milton_app.voice_purge p ON p.operation_id=l.operation_id
             WHERE l.operation_id=${operationId}::uuid`,
-        )
-      )[0];
+          )
+        )[0];
+      });
       if (!row || row.kind !== "delete" || row.user_id !== userId) return false;
       return phase === "pre-erase"
         ? row.progress === "stripe-ended" ||
@@ -1551,40 +1599,43 @@ export function voiceWorkerStore(db: StoreDatabase) {
         : row.progress === "writing-erased";
     },
 
-    /** How long the post-erase sweep must still wait (ms) before no write
-     * that passed a lease check before the account was marked deleting can
-     * land: until pre_erased_at plus ACCOUNT_SETTLE_SECONDS, or the whole
-     * of it when no pre-erase is on record. */
-    async purgeSettleMs(operationId: string) {
-      const row = (
-        await db.query<{ ms: number }>(
-          sql`SELECT greatest(0,extract(epoch FROM coalesce((SELECT pre_erased_at FROM milton_app.voice_purge WHERE operation_id=${operationId}::uuid),now())+make_interval(secs=>${ACCOUNT_SETTLE_SECONDS})-now())*1000)::int AS ms`,
-        )
-      )[0];
-      return Number(row?.ms ?? ACCOUNT_SETTLE_SECONDS * 1000);
-    },
-
     /** The purge's first step: marks the account deleting, so no stage
      * publishes and no request writes from here on, and returns the upload
-     * sessions still open. The sessions stay recorded until
+     * sessions still open and how long (ms) until no write that passed its
+     * check before the marking can still land. That time is recorded once,
+     * at the first marking (writes_settle_at): ACCOUNT_SETTLE_SECONDS from
+     * then if anything could have been in flight (a lease recorded, an
+     * upload not yet finalized, or a recording changed within that time),
+     * else the marking itself. The sessions stay recorded until
      * clearUploadSessions, after every abort succeeded, so a failed abort is
      * retried. Works on a closed account; nothing when the account is
-     * already gone. */
-    async markDeleting(userId: string) {
+     * already gone (its rows erased before any pre-erase, under an earlier
+     * configuration). Each statement ends within `timeoutMs`. */
+    async markDeleting(userId: string, timeoutMs: number) {
       return db.transaction(async (tx) => {
+        await boundStatements(tx, timeoutMs);
         const user = await tx.query(
           sql`SELECT 1 FROM users WHERE id=${userId} FOR NO KEY UPDATE`,
         );
-        if (!user.length) return { sessions: [] as string[] };
+        if (!user.length) return { sessions: [] as string[], settleMs: 0 };
         await tx.query(
           sql`INSERT INTO voice_accounts(user_id,deleting) VALUES(${userId},true) ON CONFLICT DO NOTHING`,
         );
         await tx.query(
           sql`SELECT 1 FROM voice_accounts WHERE user_id=${userId} FOR UPDATE`,
         );
-        await tx.query(
-          sql`UPDATE voice_accounts SET deleting=true,updated_at=now() WHERE user_id=${userId}`,
-        );
+        const settle = (
+          await tx.query<{ ms: number }>(
+            sql`UPDATE voice_accounts SET deleting=true,updated_at=now(),
+              writes_settle_at=coalesce(writes_settle_at,now()+CASE WHEN EXISTS(
+                SELECT 1 FROM voice_recordings WHERE user_id=${userId} AND (lease_id IS NOT NULL
+                  OR (status='uploading' AND deleted_at IS NULL)
+                  OR updated_at>now()-make_interval(secs=>${ACCOUNT_SETTLE_SECONDS})))
+                THEN make_interval(secs=>${ACCOUNT_SETTLE_SECONDS}) ELSE interval '0' END)
+              WHERE user_id=${userId}
+              RETURNING greatest(0,ceil(extract(epoch FROM writes_settle_at-now())*1000))::int AS ms`,
+          )
+        )[0];
         const rows = await tx.query<{
           upload_sessions: UploadSession[] | null;
         }>(
@@ -1595,17 +1646,35 @@ export function voiceWorkerStore(db: StoreDatabase) {
         );
         return {
           sessions: rows.flatMap((r) => sessionUris(r.upload_sessions)),
+          settleMs: Number(settle?.ms ?? 0),
         };
       });
+    },
+
+    /** How long (ms) until no write that passed its check before the
+     * account was marked deleting can still land (markDeleting); 0 once that
+     * has passed or when the account is gone. Within `timeoutMs`. */
+    async settleMs(userId: string, timeoutMs: number) {
+      const row = await db.transaction(async (tx) => {
+        await boundStatements(tx, timeoutMs);
+        return (
+          await tx.query<{ ms: number }>(
+            sql`SELECT greatest(0,ceil(extract(epoch FROM writes_settle_at-now())*1000))::int AS ms FROM voice_accounts WHERE user_id=${userId}`,
+          )
+        )[0];
+      });
+      return Number(row?.ms ?? 0);
     },
 
     /** Deletes up to `limit` of a deleting account's recordings, and with
      * them (by cascade) their transcripts, speakers, summaries, chunks and
      * reservations, in one statement under the account's lock, so the
      * erase's single cascade from users has little left. The number
-     * deleted; 0 once none is left. */
-    async deleteRecordings(userId: string, limit: number) {
+     * deleted; 0 once none is left. Each statement ends within
+     * `timeoutMs`. */
+    async deleteRecordings(userId: string, limit: number, timeoutMs: number) {
       return db.transaction(async (tx) => {
+        await boundStatements(tx, timeoutMs);
         const user = await tx.query(
           sql`SELECT 1 FROM users WHERE id=${userId} FOR NO KEY UPDATE`,
         );
@@ -1621,36 +1690,39 @@ export function voiceWorkerStore(db: StoreDatabase) {
       });
     },
 
-    /** Forgets a deleting account's upload sessions once all were ended. */
-    async clearUploadSessions(userId: string) {
-      await db.query(
-        sql`UPDATE voice_recordings SET upload_sessions=NULL,updated_at=now() WHERE user_id=${userId} AND upload_sessions IS NOT NULL`,
-      );
+    /** Forgets a deleting account's upload sessions once all were ended,
+     * within `timeoutMs`. */
+    async clearUploadSessions(userId: string, timeoutMs: number) {
+      await db.transaction(async (tx) => {
+        await boundStatements(tx, timeoutMs);
+        await tx.query(
+          sql`UPDATE voice_recordings SET upload_sessions=NULL,updated_at=now() WHERE user_id=${userId} AND upload_sessions IS NOT NULL`,
+        );
+      });
     },
 
     /** Stages overdue (DUE): due over REAP_MARGIN_SECONDS ago with no live
-     * lease, the one looked at longest ago first (each look moves its
-     * updated_at), so every overdue stage gets its turn. Only active accounts
-     * not being deleted, so closed ones never fill the batch. */
+     * lease, oldest due first (voice_recordings_due serves the order). Only
+     * active accounts not being deleted, so closed ones never fill the
+     * batch. */
     async due(limit: number) {
       return db.query<{
         user_id: string;
         id: string;
         stage_version: number;
-      }>(sql`SELECT r.user_id,r.id,r.stage_version FROM voice_recordings r
-        JOIN users u ON u.id=r.user_id JOIN voice_accounts a ON a.user_id=r.user_id
+      }>(sql`SELECT r.user_id,r.id,r.stage_version FROM users u JOIN voice_accounts a ON a.user_id=u.id JOIN voice_recordings r ON r.user_id=u.id
         WHERE ${DUE} AND u.status='active' AND NOT coalesce(a.deleting,false)
-        ORDER BY r.updated_at LIMIT ${limit}`);
+        ORDER BY r.next_attempt_at LIMIT ${limit}`);
     },
 
     /** One overdue stage, rechecked under the row lock. A lease that expired
      * (its worker died mid-try) is a failed try: the next is scheduled as
      * release schedules one (code stalled), or the stage fails once every
-     * slot is used. With no lease (its enqueue lost, or a task Cloud Tasks
-     * gave up on), the same try is given a new stage version, using no slot,
-     * and returned to enqueue with how long it has been due: it keeps its
-     * due time, so that stays measured, and its updated_at moves to now, so
-     * other overdue stages get their turn. Null when it left the row alone. */
+     * slot is used. With no lease (its task still waiting in the queue, its
+     * enqueue lost, or a task Cloud Tasks gave up on) nothing changes: the
+     * same try, its version and due time kept, is returned to enqueue under
+     * the name of its round (REAP_ROUND_SECONDS), with how long it has been
+     * due. Null when the stage moved on meanwhile. */
     async reap(row: { user_id: string; id: string; stage_version: number }) {
       return db.transaction(
         async (
@@ -1686,19 +1758,17 @@ export function voiceWorkerStore(db: StoreDatabase) {
             await failStage(tx, stage, row.user_id, row.id, "stalled");
             return { failed: stage, reason: "stalled" };
           }
-          const version = recording.stage_version + 1;
-          await tx.query(
-            sql`UPDATE voice_recordings SET stage_version=${version},updated_at=now() WHERE user_id=${row.user_id} AND id=${row.id}`,
-          );
+          const overdueSeconds = Math.max(0, Number(current.overdue));
           return {
             stage,
             task: {
               user_id: row.user_id,
               recording_id: row.id,
-              stage_version: version,
+              stage_version: recording.stage_version,
             },
+            round: Math.floor(overdueSeconds / REAP_ROUND_SECONDS),
             waitSeconds: 0,
-            overdueSeconds: Number(current.overdue),
+            overdueSeconds,
           };
         },
       );
@@ -1708,8 +1778,7 @@ export function voiceWorkerStore(db: StoreDatabase) {
      * accounts not being deleted. */
     async staleUploads(limit: number) {
       return db.query<{ user_id: string; id: string }>(
-        sql`SELECT r.user_id,r.id FROM voice_recordings r
-          JOIN users u ON u.id=r.user_id JOIN voice_accounts a ON a.user_id=r.user_id
+        sql`SELECT r.user_id,r.id FROM users u JOIN voice_accounts a ON a.user_id=u.id JOIN voice_recordings r ON r.user_id=u.id
           WHERE r.deleted_at IS NULL AND r.status='uploading' AND r.updated_at<now()-make_interval(hours=>${STALE_UPLOAD_HOURS})
           AND u.status='active' AND NOT coalesce(a.deleting,false)
           ORDER BY r.updated_at LIMIT ${limit}`,
@@ -1742,8 +1811,7 @@ export function voiceWorkerStore(db: StoreDatabase) {
           id: string;
           upload_sessions: UploadSession[] | null;
         }>(
-          sql`SELECT r.user_id,r.id,r.upload_sessions FROM voice_recordings r
-            JOIN users u ON u.id=r.user_id JOIN voice_accounts a ON a.user_id=r.user_id
+          sql`SELECT r.user_id,r.id,r.upload_sessions FROM users u JOIN voice_accounts a ON a.user_id=u.id JOIN voice_recordings r ON r.user_id=u.id
             WHERE r.deleted_at IS NOT NULL AND r.storage_cleared_at IS NULL
             AND r.deleted_at<now()-make_interval(secs=>${RECORDING_SETTLE_SECONDS})
             AND u.status='active' AND NOT coalesce(a.deleting,false)
@@ -1752,69 +1820,40 @@ export function voiceWorkerStore(db: StoreDatabase) {
       ).map((r) => ({ ...r, sessions: sessionUris(r.upload_sessions) }));
     },
 
-    /** Recordings whose audio is due to go under its retention, each mode
-     * its own query so each walks its partial index in order and stops at
-     * the limit: delete_after_stt audio a transcribe could not clear
-     * (readable) or of a recording failed FAILED_AUDIO_DAYS ago, then 30d
-     * audio of a readable or failed recording 30 days past finalize. */
-    async retentionDue(limit: number) {
-      const afterStt = await db.query<{ user_id: string; id: string }>(
-        sql`SELECT r.user_id,r.id FROM voice_recordings r
-          JOIN users u ON u.id=r.user_id JOIN voice_accounts a ON a.user_id=r.user_id
-          WHERE r.deleted_at IS NULL AND r.audio_tracks IS NOT NULL AND r.storage_cleared_at IS NULL
-          AND r.audio_retention='delete_after_stt'
-          AND (r.status IN ('transcript_ready','summarizing','ready','summary_failed')
-            OR (r.status='failed' AND r.updated_at<now()-make_interval(days=>${FAILED_AUDIO_DAYS})))
-          AND u.status='active' AND NOT coalesce(a.deleting,false)
+    /** Recordings whose audio is due to go (AUDIO_DUE), each rule its own
+     * query so each walks its partial index in order and stops at the
+     * limit: delete_after_stt audio a transcribe could not clear (readable)
+     * or of a recording failed FAILED_AUDIO_DAYS ago, 30d audio of a
+     * readable or failed recording 30 days past finalize, then audio paused
+     * PAUSED_AUDIO_DAYS ago. Each is claimed (claimAudio) before any delete. */
+    async audioDue(limit: number) {
+      const due = [];
+      for (const [rule, order] of [
+        [AFTER_STT_DUE, sql`r.status_changed_at`],
+        [THIRTY_DAYS_DUE, sql`r.finalized_at`],
+        [PAUSED_DUE, sql`r.status_changed_at`],
+      ] as const) {
+        if (due.length >= limit) break;
+        due.push(
+          ...(await db.query<{ user_id: string; id: string }>(
+            sql`SELECT r.user_id,r.id FROM users u JOIN voice_accounts a ON a.user_id=u.id JOIN voice_recordings r ON r.user_id=u.id
+              WHERE r.deleted_at IS NULL AND r.audio_tracks IS NOT NULL AND r.storage_cleared_at IS NULL AND ${rule}
+              AND u.status='active' AND NOT coalesce(a.deleting,false)
+              ORDER BY ${order} LIMIT ${limit - due.length}`,
+          )),
+        );
+      }
+      return due;
+    },
+
+    /** Recordings whose audio was claimed (claimAudio) but not yet recorded
+     * gone: a delete that failed or a pass that stopped between the two. */
+    async claimedAudio(limit: number) {
+      return db.query<{ user_id: string; id: string }>(
+        sql`SELECT r.user_id,r.id FROM users u JOIN voice_accounts a ON a.user_id=u.id JOIN voice_recordings r ON r.user_id=u.id
+          WHERE ${CLAIMED} AND u.status='active' AND NOT coalesce(a.deleting,false)
           ORDER BY r.updated_at LIMIT ${limit}`,
       );
-      const thirtyDays = await db.query<{ user_id: string; id: string }>(
-        sql`SELECT r.user_id,r.id FROM voice_recordings r
-          JOIN users u ON u.id=r.user_id JOIN voice_accounts a ON a.user_id=r.user_id
-          WHERE r.deleted_at IS NULL AND r.audio_tracks IS NOT NULL AND r.storage_cleared_at IS NULL
-          AND r.audio_retention='30d'
-          AND r.status IN ('transcript_ready','summarizing','ready','summary_failed','failed')
-          AND r.finalized_at<now()-interval '30 days'
-          AND u.status='active' AND NOT coalesce(a.deleting,false)
-          ORDER BY r.finalized_at LIMIT ${limit - afterStt.length}`,
-      );
-      return [...afterStt, ...thirtyDays];
-    },
-
-    /** Recordings paused over quota PAUSED_AUDIO_DAYS past finalize, of
-     * active accounts not being deleted: their audio goes, then expirePaused
-     * ends them. */
-    async pausedExpired(limit: number) {
-      return db.query<{ user_id: string; id: string }>(
-        sql`SELECT r.user_id,r.id FROM voice_recordings r
-          JOIN users u ON u.id=r.user_id JOIN voice_accounts a ON a.user_id=r.user_id
-          WHERE r.deleted_at IS NULL AND r.status='quota_paused'
-          AND r.finalized_at<now()-make_interval(days=>${PAUSED_AUDIO_DAYS})
-          AND u.status='active' AND NOT coalesce(a.deleting,false)
-          ORDER BY r.finalized_at LIMIT ${limit}`,
-      );
-    },
-
-    /** Ends a recording paused past PAUSED_AUDIO_DAYS whose audio is gone:
-     * failed with quota_expired, as a sync shows it. False when it moved on
-     * or its audio is still recorded. */
-    async expirePaused(row: { user_id: string; id: string }) {
-      return db.transaction(async (tx) => {
-        if (!(await lockIfLive(tx, row.user_id))) return false;
-        const current = await tx.query(
-          sql`SELECT 1 FROM voice_recordings WHERE user_id=${row.user_id} AND id=${row.id} AND deleted_at IS NULL
-            AND status='quota_paused' AND audio_tracks IS NULL
-            AND finalized_at<now()-make_interval(days=>${PAUSED_AUDIO_DAYS}) FOR UPDATE`,
-        );
-        if (!current.length) return false;
-        await touch(
-          tx,
-          row.user_id,
-          row.id,
-          sql`status='failed',error_code='quota_expired'`,
-        );
-        return true;
-      });
     },
 
     /** Where the orphan sweep resumes: the last object name a pass
@@ -1839,8 +1878,7 @@ export function voiceWorkerStore(db: StoreDatabase) {
     async liveRecordings(pairs: { user_id: string; id: string }[]) {
       if (!pairs.length) return new Set<string>();
       const rows = await db.query<{ user_id: string; id: string }>(
-        sql`SELECT r.user_id,r.id FROM voice_recordings r
-          JOIN users u ON u.id=r.user_id JOIN voice_accounts a ON a.user_id=r.user_id
+        sql`SELECT r.user_id,r.id FROM users u JOIN voice_accounts a ON a.user_id=u.id JOIN voice_recordings r ON r.user_id=u.id
           JOIN jsonb_to_recordset(${JSON.stringify(pairs)}::jsonb) AS x(user_id text,id uuid) ON x.user_id=r.user_id AND x.id=r.id
           WHERE r.deleted_at IS NULL AND u.status='active' AND NOT coalesce(a.deleting,false)`,
       );
@@ -1849,15 +1887,31 @@ export function voiceWorkerStore(db: StoreDatabase) {
   };
 }
 
+/** The rules under which a live recording's audio goes, each for the
+ * recording aliased r. delete_after_stt: once transcribed (readable), or
+ * FAILED_AUDIO_DAYS after it failed. 30d: 30 days past finalize, readable or
+ * failed. Paused over quota: PAUSED_AUDIO_DAYS after it was paused. */
+const AFTER_STT_DUE = sql`r.audio_retention='delete_after_stt' AND (r.status IN ('transcript_ready','summarizing','ready','summary_failed')
+  OR (r.status='failed' AND r.status_changed_at<now()-make_interval(days=>${FAILED_AUDIO_DAYS})))`;
+const THIRTY_DAYS_DUE = sql`r.audio_retention='30d' AND r.status IN ('transcript_ready','summarizing','ready','summary_failed','failed')
+  AND r.finalized_at<now()-interval '30 days'`;
+const PAUSED_DUE = sql`r.status='quota_paused' AND r.status_changed_at<now()-make_interval(days=>${PAUSED_AUDIO_DAYS})`;
+const AUDIO_DUE = sql`((${AFTER_STT_DUE}) OR (${THIRTY_DAYS_DUE}) OR (${PAUSED_DUE}))`;
+/** A live recording, aliased r, whose audio was claimed and not yet
+ * confirmed gone: only a claim leaves a finalized recording with no tracks
+ * and storage_cleared_at NULL (voice_recordings_audio_claimed, 0020). */
+const CLAIMED = sql`r.deleted_at IS NULL AND r.audio_tracks IS NULL AND r.storage_cleared_at IS NULL AND r.status <> 'uploading'`;
+
 /** A failed or paused recording, aliased r, past the time its audio is
  * kept for a Retry: failed under delete_after_stt FAILED_AUDIO_DAYS ago,
- * failed under 30d 30 days past finalize, or paused PAUSED_AUDIO_DAYS past
- * finalize. The reaper deletes such audio (retentionDue, pausedExpired), so
- * Retry and finalize refuse it (refuseExpired). */
+ * failed under 30d 30 days past finalize, or paused PAUSED_AUDIO_DAYS ago.
+ * The reaper may be about to claim such audio (claimAudio), so Retry and
+ * finalize refuse it (refuseExpired): its clock, not the reaper's timing,
+ * decides. */
 const PAST_RETENTION = sql`r.deleted_at IS NULL AND (
-  (r.status='failed' AND r.audio_retention='delete_after_stt' AND r.updated_at<now()-make_interval(days=>${FAILED_AUDIO_DAYS}))
+  (r.status='failed' AND r.audio_retention='delete_after_stt' AND r.status_changed_at<now()-make_interval(days=>${FAILED_AUDIO_DAYS}))
   OR (r.status='failed' AND r.audio_retention='30d' AND r.finalized_at<now()-interval '30 days')
-  OR (r.status='quota_paused' AND r.finalized_at<now()-make_interval(days=>${PAUSED_AUDIO_DAYS})))`;
+  OR (r.status='quota_paused' AND r.status_changed_at<now()-make_interval(days=>${PAUSED_AUDIO_DAYS})))`;
 
 /** A stage the reaper takes up, for the recording aliased r: live, in a
  * stage, due over REAP_MARGIN_SECONDS ago, and with no live lease (none, or
@@ -1867,6 +1921,15 @@ const PAST_RETENTION = sql`r.deleted_at IS NULL AND (
 const DUE = sql`r.deleted_at IS NULL AND r.status IN ('transcribing','transcript_ready','summarizing')
   AND r.next_attempt_at<now()-make_interval(secs=>${REAP_MARGIN_SECONDS})
   AND (r.lease_id IS NULL OR r.lease_expires_at<now())`;
+
+/** Ends each of the transaction's later statements within `ms` (at least
+ * 1 s), below the login's own 30 s: a purge's database steps then fit its
+ * budget (worker.ts, PURGE_BUDGET_MS). */
+async function boundStatements(tx: StoreSession, ms: number) {
+  await tx.query(
+    sql`SELECT set_config('statement_timeout',${String(Math.max(1000, Math.floor(ms)))},true)`,
+  );
+}
 
 /** Records a stage's next try under a new version, its lease let go: due
  * `waitSeconds` from now, using a slot of the schedule when `counted`, with
@@ -1913,7 +1976,7 @@ async function failStage(
     tx,
     userId,
     recordingId,
-    sql`status='summary_failed',lease_id=NULL,lease_expires_at=NULL,error_code=${code}`,
+    sql`${setStatus("summary_failed")},lease_id=NULL,lease_expires_at=NULL,error_code=${code}`,
   );
 }
 
@@ -1953,6 +2016,6 @@ async function failTranscription(
     tx,
     userId,
     recordingId,
-    sql`status='failed',lease_id=NULL,lease_expires_at=NULL,error_code=${code}`,
+    sql`${setStatus("failed")},lease_id=NULL,lease_expires_at=NULL,error_code=${code}`,
   );
 }

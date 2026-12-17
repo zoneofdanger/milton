@@ -189,6 +189,14 @@ UPDATE(last_used_at)` on `connection_keys`, which owner file `020` revokes; on t
   order: native functions never touch app tables, and sign-in reads its identity and
   releases it before admission locks the account. A start that waits past the 10 s lock
   limit is refused with nothing written ([deletion](deletion.md#account-deletion)).
+- Voice takes its tables in one order: `users`, then `voice_accounts`, then
+  `voice_recordings`, then the tables under a recording (`voice_speakers`,
+  `voice_segments`, `voice_summaries`, `voice_chunks`, `voice_usage_reservations`).
+  Every transaction locks the account (`users`, then its `voice_accounts` row) before a
+  recording and a recording before its rows, and every read joining them names them in
+  that order in its `FROM`, since PostgreSQL takes a query's table locks in the order it
+  reads them. A migration that locks voice tables (`0020`, `0021`) takes them in the
+  same order, so it waits behind running work instead of deadlocking with it.
 - A signed-in page runs its independent reads at once, each borrowing its own
   connection (at most 5 per request, on `/assistants`); no operation borrows while
   holding one, so a full pool makes reads wait, never deadlock.
@@ -241,11 +249,13 @@ UPDATE(last_used_at)` on `connection_keys`, which owner file `020` revokes; on t
   lease id and expiry come in pairs; times, counters and seconds are non-negative.
   `voice_chunks.tsv` is a generated `simple` search vector with a GIN index on
   `(user_id, tsv)` through the `btree_gin` extension (`0020` creates it and drops
-  `0019`'s index on `tsv` alone), and at most one summary per recording is kept.
-  Recordings carry `finalized_at` and `storage_cleared_at`, with partial indexes for the
+  `0019`'s index on `tsv` alone), and a recording keeps one summary (`0021` makes
+  `(user_id, recording_id)` unique). Recordings carry `finalized_at`,
+  `status_changed_at` (`0020`) and `storage_cleared_at`, with partial indexes for the
   reaper's scans (three left from `0019`, `0021` dropping the unused
-  `voice_recordings_active_stage`; four more in `0020`: overdue stages by due time,
-  paused audio by finalize time, `delete_after_stt` audio not yet cleared, and an
+  `voice_recordings_active_stage`; five more in `0020`: overdue stages by due time,
+  paused audio by when it was paused, `delete_after_stt` audio not yet cleared by when
+  it entered its status, audio claimed for deletion but not yet confirmed gone, and an
   account's uploads and paused recordings by status, which create and finalize count);
   `0020` also indexes an account's open reservations by period
   (`voice_usage_reservations_open`, `settled_at IS NULL`), which the quota sums, since
@@ -332,17 +342,20 @@ UPDATE(last_used_at)` on `connection_keys`, which owner file `020` revokes; on t
   owner file `017-memo-roles.sql` restates the surviving memo table grants afterwards.
 - The voice release runs Drizzle `0019`, owner files `018` and `019`, then native
   `012`, in the order in [migrations](deploy/migrations.md#the-voice-release).
-- `0020_voice_retries` adds four `voice_recordings` columns with constant or stable
+- `0020_voice_retries` adds five `voice_recordings` columns with constant or stable
   defaults, so no row is rewritten: `attempts` and `next_attempt_at` (a stage's one
   retry schedule: failed tries without progress, and when the next try is due; the
   default stamps existing rows with the migration's time), `person_retries` and
-  `resummarize_requests` (the person's own requests), a check that the three counters
-  are non-negative, the reaper's `voice_recordings_due` index, the two retention
+  `resummarize_requests` (the person's own requests), `status_changed_at` (retention's
+  clock, stamped with the migration's time), and `voice_accounts.writes_settle_at` (the
+  deletion purge's settle time); a check that the three counters
+  are non-negative, the reaper's `voice_recordings_due` index, the three retention
   indexes above, the open-reservations index and `voice_segments_speaker` (on
   `voice_segments`, a SHARE lock while it builds), and creates the one-row
-  `voice_reaper` table (where the orphan sweep stopped; it holds no account). Then
-  owner file `020`, then the code
-  ([voice](voice.md)).
+  `voice_reaper` table (where the orphan sweep stopped; it holds no account). It also
+  gives `voice_summaries.is_current` a default (true), as the code no longer names it.
+  Then owner file `020`, then the code
+  ([releases](deploy/releases.md#the-voice-hardening-release-0020), [voice](voice.md)).
 - `0021_voice_drop_unused` drops the voice objects no code used (listed in
   [voice](voice.md#tables)) after the code that stopped using them serves, in the order
   in [migrations](deploy/migrations.md#the-voice-cleanup); it re-adds the recording

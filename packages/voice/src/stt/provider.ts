@@ -4,9 +4,8 @@
 // behind the same interface.
 import type { TimeRange, TrackRole } from "../types.ts";
 
-/** Where a track's audio is: a Cloud Storage object, or the bytes themselves. */
-export type AudioSource =
-  { kind: "gcs"; uri: string } | { kind: "inline"; data: Uint8Array };
+/** Where a track's audio is: a Cloud Storage object the provider reads. */
+export type AudioSource = { uri: string };
 
 export interface TranscribeTrackInput {
   audio: AudioSource;
@@ -66,15 +65,37 @@ export class TranscriptionError extends Error {
   /** True when the same request may succeed later (rate limit, outage). */
   readonly retryable: boolean;
   readonly status: number | undefined;
+  /** True when the provider's successful reply arrived and was then found
+   * wanting (cut off, blocked, unreadable): the provider bills it. */
+  readonly replied: boolean;
   constructor(
     code: TranscriptionErrorCode,
     retryable = false,
     status?: number,
+    replied = false,
   ) {
     super(`transcription_${code}${status ? `_${status}` : ""}`);
     this.name = "TranscriptionError";
     this.code = code;
     this.retryable = retryable;
     this.status = status;
+    this.replied = replied;
   }
 }
+
+/** A successful reply's body stopped by a deadline or abort while it was
+ * read: the provider billed it. It keeps the abort's name, so callers
+ * still see the deadline. */
+export class ReplyAbortedError extends Error {
+  readonly replied = true;
+  constructor(cause: Error) {
+    super(cause.message, { cause });
+    this.name = cause.name;
+  }
+}
+
+/** Whether a provider call's error came after its successful reply arrived,
+ * so the call was paid for. */
+export const replyArrived = (error: unknown) =>
+  (error instanceof TranscriptionError && error.replied) ||
+  error instanceof ReplyAbortedError;

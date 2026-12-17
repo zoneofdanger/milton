@@ -11,7 +11,12 @@ import type { Summary } from "@milton/voice/types";
 import type { SummarizeInput } from "@milton/voice/summarize/gemini-summarize";
 import { UPLOAD_SESSION_PREFIX, type GcsClient } from "../src/voice/gcs";
 import { GoogleError } from "../src/voice/google";
-import type { Stage, StageTask, TaskQueue } from "../src/voice/tasks";
+import {
+  taskName,
+  type Stage,
+  type StageTask,
+  type TaskQueue,
+} from "../src/voice/tasks";
 
 export const WORKER_SECRET = "fictional-voice-worker-secret-0123456789";
 export const PURGE_SECRET = "fictional-voice-purge-secret-9876543210ab";
@@ -152,11 +157,18 @@ export function fakeGcs() {
   };
 }
 
+/** Every enqueue as asked, with the name Cloud Tasks would give it. */
 export function fakeTasks() {
-  const queued: { stage: Stage; task: StageTask; at?: Date }[] = [];
+  const queued: { stage: Stage; task: StageTask; at?: Date; name: string }[] =
+    [];
   const queue: TaskQueue = {
-    async enqueue(stage, task, { at } = {}) {
-      queued.push({ stage, task, ...(at ? { at } : {}) });
+    async enqueue(stage, task, { at, round } = {}) {
+      queued.push({
+        stage,
+        task,
+        ...(at ? { at } : {}),
+        name: taskName(stage, task, round),
+      });
     },
   };
   return { queue, queued };

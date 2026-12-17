@@ -1,12 +1,15 @@
 // The voice services' safety settings as code: server/deploy/voice-runtime.json
 // holds what the worker's correctness relies on (one request per instance, its
-// request timeout, the queue's dispatch cap and retries, the reap job), and
-// server/test/voice-runtime.test.ts checks every relation the code assumes
-// against it. This compares the file with production, read only: each service,
-// its invokers, the queue and the reap job through `gcloud ... describe
-// --format=json`, and prints one line per setting that differs, never a value
-// outside the file (the job's headers hold the worker secret). Exit 0 when all
-// match, 1 on drift, 2 when gcloud could not be read.
+// request timeout, the queue's dispatch cap, retries and state, the reap job's
+// schedule, state, method and target, and the bucket's one-day deletes of
+// staging/ and stt-raw/), and server/test/voice-runtime.test.ts checks every
+// relation the code assumes against it. This compares the file with
+// production, read only: each service, its invokers, the queue, the reap job
+// and the bucket through `gcloud ... describe --format=json`, and prints one
+// line per setting that differs, never a value outside the file (the job's
+// headers hold the worker secret; the worker's run.app address is printed
+// only as "the worker's URL"). Exit 0 when all match, 1 on drift, 2 when
+// gcloud could not be read.
 //
 //   bun server/scripts/voice-runtime.ts            # release checklist, read only
 import { readFileSync } from "node:fs";
@@ -40,6 +43,9 @@ export type VoiceRuntime = {
     maxAttempts: number;
     minBackoff: string;
     maxBackoff: string;
+    /** RUNNING: a paused queue dispatches nothing, and the reaper's requeues
+     * wait in it. */
+    state: string;
   };
   scheduler: {
     name: string;
@@ -47,8 +53,22 @@ export type VoiceRuntime = {
     timeZone: string;
     attemptDeadline: string;
     retryCount: number;
+    /** ENABLED: a paused job runs no reap pass. */
+    state: string;
+    /** The worker answers the reap only on POST. */
+    httpMethod: string;
+    /** The service the job calls: its target's origin and its OIDC
+     * audience must both be that service's own URL, or Cloud Run's invoker
+     * check refuses the token. */
+    target: "milton-voice-worker";
     uri: string;
     invoker: string;
+  };
+  bucket: {
+    name: string;
+    /** Each prefix's lifecycle rule: deleted this many days after it was
+     * written. Production must hold exactly these Delete rules. */
+    deleteAfterDays: Record<string, number>;
   };
 };
 
@@ -61,6 +81,7 @@ export type Described = {
   services: Record<string, { service: unknown; policy: unknown }>;
   queue: unknown;
   scheduler: unknown;
+  bucket: unknown;
 };
 
 type Json = Record<string, any>;
@@ -137,10 +158,20 @@ export function drift(desired: VoiceRuntime, live: Described): string[] {
     maxAttempts: retry.maxAttempts,
     minBackoff: retry.minBackoff,
     maxBackoff: retry.maxBackoff,
+    state: queue.state,
   });
   const job = obj(live.scheduler);
   const target = obj(job.httpTarget);
   const uri = String(target.uri ?? "");
+  const oidc = obj(target.oidcToken);
+  // The target service's own URL (status.url), compared but never printed.
+  const own = String(
+    obj(obj(live.services[desired.scheduler.target]?.service).status).url ?? "",
+  );
+  const origin = URL.canParse(uri) ? new URL(uri).origin : uri;
+  // Cloud Scheduler uses the target URI as the audience when none is set.
+  const audience = String(oidc.audience ?? uri);
+  const named = desired.scheduler.target;
   compare(`scheduler ${desired.scheduler.name}`, desired.scheduler, {
     name: String(job.name ?? "")
       .split("/")
@@ -150,10 +181,43 @@ export function drift(desired: VoiceRuntime, live: Described): string[] {
     attemptDeadline: job.attemptDeadline,
     // proto3 leaves a zero out of the answer.
     retryCount: obj(job.retryConfig).retryCount ?? 0,
+    state: job.state,
+    httpMethod: target.httpMethod,
+    target:
+      URL.canParse(own) && origin === new URL(own).origin
+        ? named
+        : "another host",
     // The path only: the host is the worker's run.app address.
     uri: URL.canParse(uri) ? new URL(uri).pathname : uri,
-    invoker: obj(target.oidcToken).serviceAccountEmail,
+    invoker: oidc.serviceAccountEmail,
   });
+  if (!own || audience.replace(/\/$/, "") !== own.replace(/\/$/, ""))
+    out.push(
+      `scheduler ${desired.scheduler.name}: OIDC audience is not ${named}'s URL`,
+    );
+  const bucket = obj(live.bucket);
+  const rules = (
+    (obj(bucket.lifecycle_config ?? bucket.lifecycle).rule as
+      Json[] | undefined) ?? []
+  ).flatMap((rule) => {
+    const condition = obj(obj(rule).condition);
+    const prefixes = (condition.matchesPrefix as string[] | undefined) ?? [
+      "(every object)",
+    ];
+    return prefixes.map(
+      (prefix) =>
+        `${obj(obj(rule).action).type} ${prefix} after ${condition.age ?? "?"} days`,
+    );
+  });
+  const want = Object.entries(desired.bucket.deleteAfterDays).map(
+    ([prefix, days]) => `Delete ${prefix} after ${days} days`,
+  );
+  const same = (a: string[], b: string[]) =>
+    JSON.stringify([...a].sort()) === JSON.stringify([...b].sort());
+  if (!same(rules, want))
+    out.push(
+      `bucket ${desired.bucket.name}: lifecycle is ${JSON.stringify([...rules].sort())}, the file says ${JSON.stringify([...want].sort())}`,
+    );
   return out;
 }
 
@@ -213,6 +277,13 @@ if (import.meta.main) {
         desired.scheduler.name,
         ...where,
         `--location=${desired.region}`,
+      ]),
+      bucket: gcloud([
+        "storage",
+        "buckets",
+        "describe",
+        `gs://${desired.bucket.name}`,
+        ...where,
       ]),
     };
   } catch (error) {

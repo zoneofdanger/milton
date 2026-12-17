@@ -29,7 +29,7 @@ import { bindingStatus, checkBinding, unavailable } from "../auth-authority";
 import { bodyJson, boundRequest, loggedFront, rebuildRequest } from "../http";
 import { database } from "../store";
 import { logUnexpected } from "../error-log";
-import type { VoiceApiConfig } from "./config";
+import { API_REQUEST_TIMEOUT_MS, type VoiceApiConfig } from "./config";
 import {
   audioObject,
   clearRecordingStorage,
@@ -322,6 +322,12 @@ export function createVoiceApi(config: VoiceApiConfig, deps: VoiceApiDeps) {
     route(async (c, access) => {
       const id = recordingId(c);
       const store = storeFor(access);
+      // Every storage call below ends inside the request's own timeout, so
+      // no copy into audio/ lands later than API_REQUEST_TIMEOUT_MS after
+      // the account check: account deletion waits that long
+      // (ACCOUNT_SETTLE_SECONDS). The server's request timeout alone would
+      // not stop this handler.
+      const signal = AbortSignal.timeout(API_REQUEST_TIMEOUT_MS);
       // Live, on an open account, before any storage call.
       const row = await store.finalizable(id);
       let tracks: AudioTrack[] | null = null;
@@ -339,7 +345,7 @@ export function createVoiceApi(config: VoiceApiConfig, deps: VoiceApiDeps) {
           );
         tracks = [];
         for (const s of sessions) {
-          const head = await deps.gcs.head(s.object);
+          const head = await deps.gcs.head(s.object, { signal });
           if (!head)
             throw new StoreError(
               "upload_incomplete",
@@ -367,6 +373,7 @@ export function createVoiceApi(config: VoiceApiConfig, deps: VoiceApiDeps) {
             durationMs = parseFlac(
               await deps.gcs.readRange(s.object, 0, HEADER_BYTES, {
                 generation: head.generation,
+                signal,
               }),
             ).durationMs;
           } catch (error) {
@@ -399,6 +406,7 @@ export function createVoiceApi(config: VoiceApiConfig, deps: VoiceApiDeps) {
           const to = audioObject(access.userId, id, s.role);
           await deps.gcs.copy(s.object, to, {
             sourceGeneration: generations.get(s.object),
+            signal,
           });
           copied.push(to);
         }

@@ -236,9 +236,13 @@ export function buildSearchChunks(
   const names = new Map(input.speakers.map((s) => [s.id, s.name]));
   const chunks: Chunk[] = [];
   let open: Chunk | undefined;
+  // The open chunk's speakers by id, so two speakers sharing a name are
+  // both listed.
+  let openIds = new Set<string>();
   const close = () => {
     if (open) chunks.push(open);
     open = undefined;
+    openIds = new Set();
   };
   let index = 0;
   for (const s of input.segments) {
@@ -256,15 +260,14 @@ export function buildSearchChunks(
           chunkIndex: index++,
           startMs: s.startMs,
           endMs: s.endMs,
-          speakerIds: [],
           speakerNames: [],
           content: line,
         };
       else open.content += `\n${line}`;
       open.startMs = Math.min(open.startMs!, s.startMs);
       open.endMs = Math.max(open.endMs!, s.endMs);
-      if (!open.speakerIds.includes(s.speakerId)) {
-        open.speakerIds.push(s.speakerId);
+      if (!openIds.has(s.speakerId)) {
+        openIds.add(s.speakerId);
         open.speakerNames.push(name);
       }
     }
@@ -284,7 +287,6 @@ export function buildSearchChunks(
         chunkIndex: index++,
         startMs: null,
         endMs: null,
-        speakerIds: [],
         speakerNames: [],
         content: p,
       };

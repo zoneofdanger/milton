@@ -76,16 +76,29 @@ export const accessSummary = ({
   ].join(" · ");
 };
 
+/** Characters of a client id shown to tell Milton Voice clients apart: enough
+ * that two registered ids rarely share them, short enough to read aloud. */
+const CLIENT_ID_SUFFIX = 6;
+const isVoiceClient = (c: { voice?: number; write?: number; read?: number }) =>
+  Boolean(c.voice && !c.write && !c.read);
+
 /** What Connected AIs calls a client: Milton Voice for the Mac app's voice
- * sign-in, else the client's host or id. */
-export const clientLabel = (c: {
-  client_id: string;
-  voice?: number;
-  write?: number;
-  read?: number;
-}) =>
-  c.voice && !c.write && !c.read
-    ? "Milton Voice"
+ * sign-in, else the client's host or id. When the list holds more than one
+ * Milton Voice client (`voiceClients`), each also shows the end of its
+ * client id, so the person can tell which one they disconnect. */
+export const clientLabel = (
+  c: {
+    client_id: string;
+    voice?: number;
+    write?: number;
+    read?: number;
+  },
+  voiceClients = 1,
+) =>
+  isVoiceClient(c)
+    ? voiceClients > 1
+      ? `Milton Voice (…${c.client_id.slice(-CLIENT_ID_SUFFIX)})`
+      : "Milton Voice"
     : clientHost(c.client_id) || c.client_id;
 
 const retryForm = (csrfField: PageContext["csrfField"], op: Operation) => (
@@ -161,7 +174,9 @@ export function registerAssistantsRoutes(app: BrowserRouter) {
                   <li>
                     <p>
                       <strong>
-                        <bdi>{clientLabel(c)}</bdi>
+                        <bdi>
+                          {clientLabel(c, listed.filter(isVoiceClient).length)}
+                        </bdi>
                       </strong>
                     </p>
                     <p>{accessSummary(c)}</p>

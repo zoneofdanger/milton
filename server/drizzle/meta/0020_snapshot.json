@@ -1274,6 +1274,12 @@
           "notNull": true,
           "default": false
         },
+        "writes_settle_at": {
+          "name": "writes_settle_at",
+          "type": "timestamp with time zone",
+          "primaryKey": false,
+          "notNull": false
+        },
         "updated_at": {
           "name": "updated_at",
           "type": "timestamp with time zone",
@@ -1898,6 +1904,13 @@
           "primaryKey": false,
           "notNull": false
         },
+        "status_changed_at": {
+          "name": "status_changed_at",
+          "type": "timestamp with time zone",
+          "primaryKey": false,
+          "notNull": true,
+          "default": "now()"
+        },
         "storage_cleared_at": {
           "name": "storage_cleared_at",
           "type": "timestamp with time zone",
@@ -2025,7 +2038,7 @@
           "name": "voice_recordings_paused",
           "columns": [
             {
-              "expression": "finalized_at",
+              "expression": "status_changed_at",
               "isExpression": false,
               "asc": true,
               "nulls": "last"
@@ -2063,7 +2076,7 @@
           "name": "voice_recordings_delete_after_stt",
           "columns": [
             {
-              "expression": "updated_at",
+              "expression": "status_changed_at",
               "isExpression": false,
               "asc": true,
               "nulls": "last"
@@ -2071,6 +2084,22 @@
           ],
           "isUnique": false,
           "where": "\"voice_recordings\".\"deleted_at\" IS NULL AND \"voice_recordings\".\"audio_tracks\" IS NOT NULL AND \"voice_recordings\".\"storage_cleared_at\" IS NULL AND \"voice_recordings\".\"audio_retention\" = 'delete_after_stt'",
+          "concurrently": false,
+          "method": "btree",
+          "with": {}
+        },
+        "voice_recordings_audio_claimed": {
+          "name": "voice_recordings_audio_claimed",
+          "columns": [
+            {
+              "expression": "updated_at",
+              "isExpression": false,
+              "asc": true,
+              "nulls": "last"
+            }
+          ],
+          "isUnique": false,
+          "where": "\"voice_recordings\".\"deleted_at\" IS NULL AND \"voice_recordings\".\"audio_tracks\" IS NULL AND \"voice_recordings\".\"storage_cleared_at\" IS NULL AND \"voice_recordings\".\"status\" <> 'uploading'",
           "concurrently": false,
           "method": "btree",
           "with": {}
@@ -2592,7 +2621,8 @@
           "name": "is_current",
           "type": "boolean",
           "primaryKey": false,
-          "notNull": true
+          "notNull": true,
+          "default": true
         },
         "markdown": {
           "name": "markdown",

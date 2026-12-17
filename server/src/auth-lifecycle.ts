@@ -5,7 +5,12 @@ import type {
   StripeApiConfig,
   VoicePurgeConfig,
 } from "./config";
-import { voicePurgeClient } from "./voice/purge-client";
+import {
+  PURGE_TIMEOUT_MS,
+  purgeUnavailable,
+  voicePurgeClient,
+  type VoicePurge,
+} from "./voice/purge-client";
 import {
   database,
   lockActiveAccount,
@@ -97,6 +102,9 @@ export async function connections(config: RuntimeConfig, user: SessionUser) {
   return { items: [...clients.values()], full: parsed.data.length === 64 };
 }
 type Kind = Operation["kind"];
+/** How long a person's request may spend advancing an operation: 50 s of
+ * milton-app's 60 s request timeout (server/deploy/app.service.json). */
+export const APP_ADVANCE_MS = 50_000;
 /** What a lifecycle page provides: the browser's session token and its
  * sign-in checks. */
 export type LifecycleContext = Pick<
@@ -141,9 +149,16 @@ export function lifecycle({
       let latest = op;
       try {
         return {
-          operation: await advanceOperation(config, op, (next) => {
-            latest = next;
-          }),
+          operation: await advanceOperation(
+            config,
+            op,
+            (next) => {
+              latest = next;
+            },
+            // Inside the app's 60 s request, with 10 s for what ran before
+            // and the page after.
+            Date.now() + APP_ADVANCE_MS,
+          ),
           failed: false,
         };
       } catch (error) {
@@ -333,18 +348,30 @@ async function voicePurgeRequired(
   )[0];
   return row?.required !== false;
 }
+/** The voice purge as one advance calls it: a call starts only when it can
+ * end (PURGE_TIMEOUT_MS) by `deadlineAt`, its caller's own deadline, so a
+ * request or job never outlasts its timeout waiting on one; past it the
+ * deletion stops, not finished, and its next attempt goes on. */
+function deadlinePurge(config: AdvanceConfig, deadlineAt: number): VoicePurge {
+  if (!config.voicePurge) throw unavailable();
+  const purge = voicePurgeClient(config.voicePurge);
+  return (...args) => {
+    if (Date.now() + PURGE_TIMEOUT_MS > deadlineAt) throw purgeUnavailable();
+    return purge(...args);
+  };
+}
 /** Voice's pre-erase, once per deletion: the worker marks the account
  * deleting (no voice write or stage publish lands after it), ends its open
- * uploads and deletes its stored audio. */
-async function voicePreErase(config: AdvanceConfig, op: Operation) {
-  if (!config.voicePurge) throw unavailable();
+ * uploads and deletes its stored audio, and answers only once no write in
+ * flight before the marking can still land. */
+async function voicePreErase(
+  config: AdvanceConfig,
+  op: Operation,
+  purge: VoicePurge,
+) {
   const row = await voicePurgeRow(config, op);
   if (row.pre_erased_at) return;
-  await voicePurgeClient(config.voicePurge)(
-    op.operation_id,
-    row.user_id,
-    "pre-erase",
-  );
+  await purge(op.operation_id, row.user_id, "pre-erase");
   await database(config).query(
     sql`UPDATE milton_app.voice_purge SET pre_erased_at=now() WHERE operation_id=${op.operation_id}::uuid AND pre_erased_at IS NULL`,
   );
@@ -358,6 +385,9 @@ export async function advanceOperation(
   config: AdvanceConfig,
   original: Pick<Operation, "operation_id" | "requester_hash">,
   onProgress?: (op: Operation) => void,
+  /** When the caller must be done (epoch ms): no voice purge call starts
+   * that could end later. */
+  deadlineAt = Number.POSITIVE_INFINITY,
 ) {
   const read = async () =>
     operationSchema.parse(
@@ -426,7 +456,7 @@ export async function advanceOperation(
     // Before the account's rows go: once they are erased nothing can find
     // the account's open uploads. Skipped once writing is erased.
     if (voiceRequired && (await read()).progress === "stripe-ended")
-      await voicePreErase(config, op);
+      await voicePreErase(config, op, deadlinePurge(config, deadlineAt));
     let writingErased = false;
     await database(config).withConnection((connection) =>
       connection.transaction(async (tx) => {
@@ -476,7 +506,7 @@ export async function advanceOperation(
       if (!config.voicePurge) throw unavailable();
       const row = await voicePurgeRow(config, op);
       if (!row.storage_purged_at) {
-        const purge = voicePurgeClient(config.voicePurge);
+        const purge = deadlinePurge(config, deadlineAt);
         // Writing erased without a pre-erase (the purge was configured
         // later): run it now, so both steps are on record.
         if (!row.pre_erased_at) {

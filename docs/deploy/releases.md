@@ -162,8 +162,11 @@ Peter's go, in this order:
    `connection_keys` or execute `connection_key_status`. App and MCP grants are
    unchanged.
 7. **The worker** (`milton-voice-worker`, its own secret mounts), tagged with
-   `--no-traffic`, checked, then traffic moved. Note the UTC time: the release gate
-   counts from it. Watch one reap pass answer 200 in its request log (every 5 minutes).
+   `--no-traffic`, checked, then traffic moved. Its maximum instances go from 3 to 4
+   (`--max-instances=4`, as `voice-runtime.json` now says: the queue's 2 dispatches, a
+   reap pass and a purge call at once): step 1's drift check prints
+   `milton-voice-worker: maxInstances is 3, the file says 4`, the one line expected
+   there, which this step settles. Note the UTC time: the release gate counts from it. Watch one reap pass answer 200 in its request log (every 5 minutes).
    From here until step 9 the serving app, admission and `milton-finish` cannot read
    the new worker's "not finished" answer (200 `{"finished":false}`): they stop such a
    deletion as unavailable and log `unexpected_error`, failing closed, and its next

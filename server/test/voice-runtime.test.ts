@@ -43,8 +43,9 @@ test("the committed voice settings hold every relation the code relies on", () =
   expect(LEASE_SECONDS).toBeGreaterThan(worker.timeoutSeconds);
   // One request per instance: the 4 GiB holds one stage's samples.
   expect(worker.concurrency).toBe(1);
-  // The queue never takes every instance: one is left for a reap or purge.
-  expect(settings.queue.maxConcurrentDispatches).toBeLessThan(
+  // The queue never takes every instance: with every dispatch running a
+  // stage, one is left for a reap pass and one for a purge call.
+  expect(settings.queue.maxConcurrentDispatches + 1 + 1).toBeLessThanOrEqual(
     worker.maxInstances * worker.concurrency,
   );
   expect(settings.queue.maxAttempts).toBeGreaterThan(0);
@@ -192,7 +193,7 @@ test("the drift check names each setting production does not hold, and never a v
   const lines = drift(settings, changed);
   expect(lines).toEqual([
     "milton-voice-worker: concurrency is 4, the file says 1",
-    "milton-voice-worker: maxInstances is 10, the file says 3",
+    `milton-voice-worker: maxInstances is 10, the file says ${worker.maxInstances}`,
     `milton-voice-worker: invokers is ${JSON.stringify(["allUsers", ...[...worker.invokers].sort()])}, the file says ${JSON.stringify(worker.invokers)}`,
     "queue milton-voice: maxAttempts is 100, the file says 5",
     'queue milton-voice: state is "PAUSED", the file says "RUNNING"',

@@ -84,8 +84,16 @@ export function voicePurgeClient(config: VoicePurgeConfig): VoicePurge {
     } catch {
       throw purgeUnavailable();
     }
+    // 429 is Cloud Run finding no worker instance free (every one busy with
+    // stages and the reap: server/deploy/voice-runtime.json): the worker did
+    // nothing, so the phase goes on at the next attempt, as a "not finished"
+    // answer does, not a failure.
+    if (response.status === 429) {
+      await response.body?.cancel().catch(() => {});
+      return { finished: false };
+    }
     if (!response.ok) {
-      await response.body?.cancel();
+      await response.body?.cancel().catch(() => {});
       throw purgeUnavailable();
     }
     const parsed = answer.safeParse(await response.json().catch(() => null));

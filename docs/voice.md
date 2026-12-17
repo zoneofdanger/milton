@@ -236,7 +236,9 @@ budget: each statement is bounded at 30 s, the transaction is not), and 80 s for
 cleanup after a publish: the summary's enqueue (10 s), every storage delete under one
 40 s signal
 (`CLEANUP_STORAGE_MS`, the rest left to the reaper) and forgetting deleted audio (one
-statement). It runs one request per instance with 4 GiB of
+statement). Its instances cover the queue's dispatches, one reap pass and one purge
+call at once (`server/deploy/voice-runtime.json`, held there by a test). It runs one
+request per instance with 4 GiB of
 memory ([cloud](deploy/cloud.md#voice-services)): one 4-hour track's samples (about
 460 MB) and its file (at most about 484 MB) while it decodes, then the samples and up to
 four windows in flight (about 19 MB each); the process measured about 1.0 to 1.2 GB at
@@ -519,7 +521,8 @@ spend without bound.
     (room for one operation: Stripe's calls and two purge calls). A deletion stopped this
     way is not finished and its next attempt goes on.
   - Not finished is expected, not a fault: the worker answers it 200 (a 5xx from the
-    purge route means something is wrong), and the app and `milton-finish` leave the
+    purge route means something is wrong), and Cloud Run's 429, no worker instance free,
+    is read the same way, as the worker did nothing; the app and `milton-finish` leave the
     deletion incomplete but not failed, logging nothing: the person gets the "Finish
     account deletion" page with 202, and the job counts it neither finished nor failed.
     One that stays unfinished pages through `lifecycle_stalled` once it is 24 hours old

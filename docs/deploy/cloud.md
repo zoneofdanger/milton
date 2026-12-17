@@ -316,7 +316,8 @@ Live since 2026-12-16 ([voice](../voice.md); what serves now is in
   size, concurrency, timeout and instances are in `server/deploy/voice-runtime.json`.
 - **`milton-voice-worker`** (`node server/dist/voice-worker.js`, as
   `milton-voice-worker@`) is private, one request per instance, sized so a 4-hour call's
-  two tracks of samples and four transcription windows fit in one instance
+  track and its transcription windows fit in one instance, with as many instances as
+  the queue's dispatches plus one for a reap pass and one for a purge call
   ([voice](../voice.md#the-worker); the numbers are in `voice-runtime.json`). Its ingress is `all`, because Cloud
   Tasks, Cloud Scheduler and the other services call its `run.app` address; only
   `milton-voice-tasks@` (tasks and the reap job), `milton-app@` and `milton-admit@`

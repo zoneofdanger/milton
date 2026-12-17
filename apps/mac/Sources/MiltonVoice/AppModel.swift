@@ -26,6 +26,12 @@ final class AppModel {
     /// Recordings whose capture failed: marked `damaged` before any crash recovery runs, in
     /// case the journal refused that mark when capture stopped.
     @ObservationIgnored private var failedCaptures: Set<String> = []
+    /// Captures still ending off the main actor (a stop sealing, or the end an interrupted
+    /// sleep seal queued), by recording: crash recovery leaves them alone, and Quit waits.
+    @ObservationIgnored private var ending: [String: Task<Void, Never>] = [:]
+    /// The crash recovery pass in flight: passes run one at a time, off the main actor, and
+    /// Start waits for the last one before its recording exists, so none sees a live one.
+    @ObservationIgnored private var recovery: Task<Void, Never>?
     /// Held for the life of the app: one running copy per user (MiltonVoiceApp). The journal
     /// opens only through it.
     @ObservationIgnored private let instanceLock: InstanceLock?
@@ -209,13 +215,18 @@ final class AppModel {
             guard micPermission == .authorized else { lastError = "Allow Microphone for Milton Voice in System Settings."; return }
             var created: RecordingSession?
             do {
-                _ = try CrashRecovery.recoverAll(journal)
+                // Any pass in flight finishes first, then one more: nothing a crash left open
+                // is mixed up with this recording, and no pass sees it.
+                guard await recoverLeftOpen() else {
+                    lastError = "Recording did not start: \(lastError ?? "recordings left open could not be checked")"
+                    return
+                }
                 // Unowned when no account is confirmed: it waits for the person to add it.
                 let s = try RecordingSession(journal: journal, captureMode: captureMode, accountKey: accountKey)
                 created = s
                 let engine = CaptureEngine(session: s, onEvent: eventSink(for: s.id))
                 session = s // before start, so its first events are this recording's
-                try engine.start()
+                try await Self.offMain { try engine.start() } // devices start off the main actor
                 capture = engine
                 isRecording = true
                 recordingStartedAt = Date()
@@ -243,15 +254,49 @@ final class AppModel {
         { [weak self] event in Task { @MainActor in self?.handle(event, recording: id) } }
     }
 
+    /// Stops recording at once in the UI; the engine stops and seals off the main actor
+    /// (draining and F_FULLFSYNC can wait on a slow or stalled disk), then uploads.
     func stop(reason: String, trimAt: Double? = nil) {
-        guard isRecording, let engine = capture else { return }
+        guard isRecording, let engine = capture, let id = session?.id else { return }
         isRecording = false
         pill?.hide()
         clearCountdown()
         capture = nil
         session = nil
-        do { _ = try engine.stop(reason: reason, trimAt: trimAt) } catch { lastError = "Stopping failed: \(error)" }
-        Task { await recoverAndUpload() }
+        endOffMain(id) {
+            do { _ = try await Self.offMain { try engine.stop(reason: reason, trimAt: trimAt) } } catch {
+                self.lastError = "Stopping failed: \(Self.describe(error)). What was recorded is kept on this Mac."
+            }
+        }
+    }
+
+    /// Runs the end of `id`'s capture off the main actor, tracked in `ending` until it has
+    /// finished; uploads start after, outside it, so Quit never waits on the network.
+    private func endOffMain(_ id: String, _ end: @escaping @MainActor () async -> Void) {
+        ending[id] = Task {
+            await end()
+            ending[id] = nil
+            Task { await recoverAndUpload() }
+        }
+    }
+
+    /// Quit: a recording is stopped and every capture still ending is waited for, so what was
+    /// recorded is sealed before the app exits.
+    func quit() {
+        stop(reason: "quit")
+        Task {
+            if !ending.isEmpty { statusLine = "Saving the recording…" }
+            for t in Array(ending.values) { await t.value }
+            NSApp.terminate(nil)
+        }
+    }
+
+    /// Blocking work (devices starting and stopping, disk syncs, hashing every segment) on a
+    /// global queue, so the main actor never waits on it.
+    nonisolated static func offMain<T: Sendable>(_ work: @escaping @Sendable () throws -> T) async throws -> T {
+        try await withCheckedThrowingContinuation { c in
+            DispatchQueue.global(qos: .userInitiated).async { c.resume(with: Result { try work() }) }
+        }
     }
 
     func keepRecording() {
@@ -308,10 +353,12 @@ final class AppModel {
 
     /// `willSleep`: seal the open segments locally (F_FULLFSYNC, no network) right now.
     private func sealForSleep() {
-        guard isRecording, let engine = capture else { return }
+        guard isRecording, let engine = capture, let id = session?.id else { return }
         do {
             if let why = try engine.sealForSleep().interrupted {
                 lastError = "The recording was cut short: \(why). What was recorded is kept on this Mac; choose Upload anyway or Discard."
+                // Its end is queued behind the stalled write: crash recovery waits for it.
+                endOffMain(id) { _ = try? await Self.offMain { engine.waitUntilEnded() } }
             }
         } catch {
             lastError = "The recording could not be saved as the Mac went to sleep: \(Self.describe(error)). Milton Voice checks it after waking."
@@ -327,16 +374,7 @@ final class AppModel {
 
     /// `confirmed`: the caller has just had Milton check the account.
     func recoverAndUpload(confirmed: Bool = false) async {
-        if let journal, !isRecording, !isStarting {
-            // A failed capture is never sealed as whole by crash recovery.
-            for id in failedCaptures {
-                let marked = try? journal.run("""
-                  UPDATE recordings SET state='damaged', sealed_reason='capture_failed', updated_at=? WHERE id=? AND state IN ('recording','sealed')
-                  """, [.real(Date().timeIntervalSince1970), .text(id)])
-                if marked != nil { failedCaptures.remove(id) }
-            }
-            _ = try? CrashRecovery.recoverAll(journal)
-        }
+        if !isRecording, !isStarting { await recoverLeftOpen() }
         if let uploads {
             // Discards whose files would not go: try again, and say so while any remain.
             do {
@@ -360,6 +398,42 @@ final class AppModel {
         let kept = results.values.filter { if case .preserved = $0 { true } else { false } }.count
         statusLine = kept == 0 ? "Up to date" : "\(kept) waiting to upload"
         await syncNow()
+    }
+
+    /// Crash recovery for recordings left open (`CrashRecovery`), off the main actor (it
+    /// hashes every segment), one pass at a time, never on one still ending here. A failed
+    /// capture is marked first so recovery never calls it merely interrupted. Returns false,
+    /// with the reason shown, if the pass failed: a recording it could not hold would
+    /// otherwise be listed nowhere.
+    @discardableResult
+    private func recoverLeftOpen() async -> Bool {
+        guard let journal else { return false }
+        let prior = recovery
+        let skip = Set(ending.keys)
+        let failed = failedCaptures
+        let pass = Task { () -> Result<Set<String>, Error> in
+            await prior?.value
+            do { return .success(try await Self.offMain {
+                var marked = Set<String>()
+                for id in failed {
+                    try journal.run("""
+                      UPDATE recordings SET state='damaged', sealed_reason='capture_failed', updated_at=? WHERE id=? AND state IN ('recording','sealed')
+                      """, [.real(Date().timeIntervalSince1970), .text(id)])
+                    marked.insert(id)
+                }
+                _ = try CrashRecovery.recoverAll(journal, except: skip)
+                return marked
+            }) } catch { return .failure(error) }
+        }
+        recovery = Task { _ = await pass.value }
+        switch await pass.value {
+        case .success(let marked):
+            failedCaptures.subtract(marked)
+            return true
+        case .failure(let error):
+            lastError = "Could not check recordings left open on this Mac: \(Self.describe(error))"
+            return false
+        }
     }
 
     /// `retryParked`: the person chose Sync Now, so transcripts that failed for good are

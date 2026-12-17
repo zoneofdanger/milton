@@ -214,9 +214,15 @@ public enum CrashRecovery {
         public var damaged: Bool { sealedChecksumFailures > 0 || missingSegments > 0 || lostBelowDurableMark > 0 }
     }
 
-    /// Call at launch and on wake, before any new recording starts.
-    public static func recoverAll(_ journal: RecoveryJournal) throws -> [Report] {
-        try journal.recordings(in: [.recording]).map { try recover(journal, $0.id) }
+    /// Call at launch and on wake, before any new recording starts. `except`: recordings this
+    /// process is still ending (a stop or a sleep seal finishing off the main thread), which
+    /// are not left open. One another pass held meanwhile is skipped.
+    public static func recoverAll(_ journal: RecoveryJournal, except: Set<String> = []) throws -> [Report] {
+        var out: [Report] = []
+        for r in try journal.recordings(in: [.recording]) where !except.contains(r.id) {
+            do { out.append(try recover(journal, r.id)) } catch VoiceError.stateChanged { continue }
+        }
+        return out
     }
 
     /// Checks every segment first without changing a file, then holds the recording as

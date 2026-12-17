@@ -36,7 +36,10 @@ signed for distribution yet; the voice API it calls has been live since 2026-12-
   shows Starting… and takes no second click until capture runs or fails to start, and
   crash recovery waits for it too; a failed start leaves no files), Dual track or Mic only, a permission banner with Open System Settings, upload and quota
   status, the recordings held on this Mac, five recent recordings, Open Library (⌘L),
-  Open `~/Transcripts`, Settings (⌘,) and Quit.
+  Open `~/Transcripts`, Settings (⌘,) and Quit. Stop takes effect in the menu at once;
+  the recording is drained and sealed off the main thread, so a slow disk never freezes
+  the app, and Quit stops a recording and waits until every recording is sealed before
+  the app exits. Starting the devices runs off the main thread too.
 - A recording held on this Mac (paused over quota, upload stopped, transcription failed on
   Milton, damaged, or deleted on Milton or its audio gone there) shows what it waits for and
   offers Retry (Upload anyway when damaged, Upload again when deleted on Milton or its
@@ -168,8 +171,9 @@ signed for distribution yet; the voice API it calls has been live since 2026-12-
   short when the Mac slept"), for Upload anyway or Discard. macOS documents no deadline
   for that notification; the 30 s it allows an IOKit client to acknowledge sleep (QA1340)
   is the bound these budgets stay well inside.
-- At launch, on wake and before each recording starts, crash recovery looks for
-  recordings still `recording`: never sealed, because the app crashed or was killed, the
+- At launch, on wake and before each recording starts, crash recovery (off the main
+  thread, one pass at a time, skipping a recording this copy is still sealing; a pass
+  that fails is shown) looks for recordings still `recording`: never sealed, because the app crashed or was killed, the
   Mac lost power, or a sleep seal never finished. Each is held as damaged with its files
   exactly as found, never treated as whole, since it was cut short at a moment nothing
   recorded: "Cut short" when every segment checks out, or "Damaged by a crash" with what

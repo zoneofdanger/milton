@@ -99,10 +99,7 @@ struct MenuBarView: View {
                 .keyboardShortcut("l")
             Button("Open ~/Transcripts") { model.openTranscriptsFolder() }
             SettingsLink { Text("Settings…") }.keyboardShortcut(",")
-            Button("Quit Milton Voice") {
-                if model.isRecording { model.stop(reason: "quit") }
-                NSApp.terminate(nil)
-            }
+            Button("Quit Milton Voice") { model.quit() }
             .keyboardShortcut("q")
         }
         .buttonStyle(.plain)

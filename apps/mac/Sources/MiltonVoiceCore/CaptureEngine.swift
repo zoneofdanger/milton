@@ -779,6 +779,10 @@ public final class CaptureEngine: @unchecked Sendable {
                                            framesPerTrack: [:], interrupted: why)
     }
 
+    /// Blocks until the capture queue has run everything given to it, the end an interrupted
+    /// sleep seal queued included. Never call it on a thread with a deadline.
+    public func waitUntilEnded() { work.sync {} }
+
     /// The sealed reason of a recording the Mac's sleep cut short.
     public static let sleepInterrupted = "sleep_interrupted"
 

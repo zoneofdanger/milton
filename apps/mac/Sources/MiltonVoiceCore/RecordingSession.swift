@@ -233,10 +233,7 @@ public final class RecordingSession: @unchecked Sendable {
     }
 
     private func markDamagedLocked(reason: SealedReason, error: String) throws {
-        try journal.run("""
-          UPDATE recordings SET state='damaged', sealed_reason=?, last_error=?, updated_at=?
-          WHERE id=? AND state IN ('recording','sealed')
-          """, [.text(reason.rawValue), .text(error), .real(Date().timeIntervalSince1970), .text(id)])
+        try journal.markDamaged(id, reason: reason, error: error)
     }
 
     /// Local-only seal: F_FULLFSYNC, patch the CAF headers, commit the journal. Makes no

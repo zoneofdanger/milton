@@ -580,9 +580,7 @@ public actor LocalStore {
                 var out = RecoveryPass()
                 for id in failedCaptures {
                     do {
-                        try journal.run("""
-                          UPDATE recordings SET state='damaged', sealed_reason='capture_failed', updated_at=? WHERE id=? AND state IN ('recording','sealed')
-                          """, [.real(Date().timeIntervalSince1970), .text(id)])
+                        try journal.markDamaged(id, reason: .captureFailed)
                         out.marked.insert(id)
                     } catch { out.failed[id] = Self.describe(error) } // kept: marked again next pass
                 }

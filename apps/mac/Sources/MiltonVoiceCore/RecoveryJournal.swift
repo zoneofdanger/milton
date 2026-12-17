@@ -951,11 +951,22 @@ public final class RecoveryJournal: @unchecked Sendable {
     /// under `serverID`; `stateChanged` otherwise.
     public func holdDamagedForReupload(_ id: String, expecting serverID: String, error: String) throws {
         let n = try change("""
-          UPDATE recordings SET state='damaged', sealed_reason='packaging', server_id=?, finalize_attempted=0,
+          UPDATE recordings SET state='damaged', sealed_reason='\(SealedReason.packaging.rawValue)', server_id=?, finalize_attempted=0,
             server_status=NULL, resume_state=NULL, hold_reason=NULL, last_error=?, attempts=0, next_attempt_at=NULL, updated_at=?
           WHERE id=? AND server_id=? AND state='needs_attention'
           """, [.text(UUID().uuidString.lowercased()), .text(error), .real(Date().timeIntervalSince1970), .text(id), .text(serverID)])
         guard n == 1 else { throw VoiceError.stateChanged(id) }
+    }
+
+    /// A capture that ended badly (its writer's `fail`, or a failed capture crash recovery is
+    /// told of): held damaged for `reason`, with `error` when given, only while it is still
+    /// `recording` or `sealed`. False when it had moved on; then nothing changed.
+    @discardableResult
+    public func markDamaged(_ id: String, reason: SealedReason, error: String? = nil) throws -> Bool {
+        try change("""
+          UPDATE recordings SET state='damaged', sealed_reason=?, last_error=COALESCE(?, last_error), updated_at=?
+          WHERE id=? AND state IN ('recording','sealed')
+          """, [.text(reason.rawValue), .opt(error), .real(Date().timeIntervalSince1970), .text(id)]) == 1
     }
 
     // MARK: Segments, anchors, route changes

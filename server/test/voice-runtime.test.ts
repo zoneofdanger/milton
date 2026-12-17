@@ -11,6 +11,7 @@ import {
   LEASE_SECONDS,
   OVERDUE_LINE_SECONDS,
   REAP_MARGIN_SECONDS,
+  RETRY_SECONDS,
 } from "../src/voice/store";
 import { DISPATCH_DEADLINE } from "../src/voice/tasks";
 import {
@@ -74,6 +75,15 @@ test("the committed voice settings hold every relation the code relies on", () =
     "staging/": 1,
     "stt-raw/": 1,
   });
+  // A kept window outlives the stage's whole schedule: every slot's wait
+  // plus each of its tries at their longest. One the bucket deleted first
+  // reads as never kept and is paid for again, as progress. (Tries that keep
+  // new windows use no slot, so a long call can run past this; the person's
+  // Retry starts the schedule again.)
+  expect(
+    RETRY_SECONDS.reduce((sum, s) => sum + s, 0) * 1000 +
+      (RETRY_SECONDS.length + 1) * STAGE_TIMEOUT_MS,
+  ).toBeLessThan(settings.bucket.deleteAfterDays["stt-raw/"]! * 86_400_000);
   expect(worker.invokers).toContain(
     `serviceAccount:${settings.scheduler.invoker}`,
   );

@@ -241,7 +241,8 @@ duration_ms, status}`, any status, with `next_cursor` (base64url of the last
   `next_seq`, which the next call sends as `after_seq`. When the first page has no room
   left for a segment, it holds none and `next_seq` is -1, so the next call starts at
   the first. A segment too long for a later page is cut to fit, with `text_truncated`,
-  and the next page starts after it, so every page moves forward. A recording that is
+  and the next page starts after it, so every page moves forward. A page's reads share
+  one read-only `REPEATABLE READ` snapshot. A recording that is
   not the account's, deleted or not yet transcribed is `transcript_not_found`
   (`reread`: list or search for a current id).
 - All three start with `framing`: "Historical call

@@ -146,6 +146,9 @@ sheet, report, AI) and plain text on security screens and anything an AI reads.
         sync pages of 8 MiB each.
       - Delete the stored `bleed_suppressed` segments and drop the column in a later
         migration (publish stores none since the hardening release).
+      - Narrow the partial index `voice_recordings_retention_due` to `30d` in a later
+        migration: since 0020 only the `30d` rule reads it, and `delete_after_stt` has its
+        own index.
 
 ## Agents find and set up Milton
 

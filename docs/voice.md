@@ -232,7 +232,7 @@ once readable, or `{id, sync_seq, deleted: true}`; then `next_seq` and `has_more
 - `mcp_transcripts_enabled` does not touch the API.
 
 **`GET /v1/recordings/{id}`** gives speakers, current summary and segments without
-bleed. **`PATCH /v1/recordings/{id}/speakers/{speaker}`** names a speaker and rebuilds
+bleed, read in one snapshot as a sync page is. **`PATCH /v1/recordings/{id}/speakers/{speaker}`** names a speaker and rebuilds
 the recording's chunks in the same transaction.
 
 **`POST …/resummarize`** queues a new summary (202) of a `ready` or `summary_failed`
@@ -348,7 +348,8 @@ publishes the title (unless the person set one), TL;DR, Markdown summary, sugges
 speaker names and chunks, on the same schedule, which a published transcript starts
 afresh. A stored summary is replaced only by a new one, so a re-summarize that fails
 for good leaves the recording `ready` with the old summary and its `error_code`.
-`summary_failed` means no summary is stored.
+`summary_failed` means no summary is stored. A new summary's suggested names replace
+the old ones, so a speaker it does not name keeps none.
 
 ### Log lines
 

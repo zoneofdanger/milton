@@ -402,13 +402,25 @@ test("a recording goes from upload to a summarized transcript, syncs, renames, a
     expect(resynced.body.items).toHaveLength(1);
     expect(resynced.body.items[0].markdown).toContain("Dana Ortiz");
 
-    // A re-summary replaces the summary: the older version is deleted.
+    // A re-summary replaces the summary: the older version is deleted, and
+    // so is a suggestion on a speaker the new summary does not name (the
+    // fake names only remote speakers).
+    await f.local.db.query(
+      sql`UPDATE voice_speakers SET suggested_name='Sam Carter',suggestion_evidence='Fictional earlier summary.' WHERE user_id=${userId} AND recording_id=${id} AND role<>'remote'`,
+    );
     expect(
       (await f.call(token, "POST", `/v1/recordings/${id}/resummarize`)).status,
     ).toBe(202);
     expect((await f.runTask(f.tasks.queued.length - 1)).body.status).toBe(
       "ready",
     );
+    const suggested = (
+      await f.call(token, "GET", `/v1/recordings/${id}`)
+    ).body.speakers.map((s: any) => [s.role, s.suggested_name]);
+    expect(suggested).toContainEqual(["remote", "Dana Ortiz"]);
+    expect(suggested.filter(([role]: any) => role !== "remote")).toEqual([
+      ["self", null],
+    ]);
     expect(
       await f.local.db.query(
         sql`SELECT version FROM voice_summaries WHERE user_id=${userId} AND recording_id=${id}`,

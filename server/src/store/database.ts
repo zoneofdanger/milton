@@ -1,4 +1,4 @@
-import type { SQL } from "drizzle-orm";
+import { sql, type SQL } from "drizzle-orm";
 import {
   verifiedDatabaseOptions,
   type VerifiedDatabaseOptions,
@@ -16,6 +16,21 @@ export interface StoreSession {
 export interface StoreDatabase extends StoreSession {
   transaction<T>(work: (tx: StoreSession) => Promise<T>): Promise<T>;
   withConnection<T>(work: (db: StoreDatabase) => Promise<T>): Promise<T>;
+}
+
+/** Runs `work`'s reads in one read-only REPEATABLE READ transaction, so they
+ * all see one snapshot: a write committed between two of them (a deletion,
+ * a new summary) is seen by neither, never by one alone. */
+export function readSnapshot<T>(
+  db: StoreDatabase,
+  work: (tx: StoreSession) => Promise<T>,
+): Promise<T> {
+  return db.transaction(async (tx) => {
+    await tx.query(
+      sql`SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY`,
+    );
+    return work(tx);
+  });
 }
 
 /** How long a connection may sit idle and still be handed out. The pool's idle

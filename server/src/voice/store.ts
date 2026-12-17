@@ -25,7 +25,11 @@ import {
   type SpeakerRole,
   type TrackRole,
 } from "@milton/voice/types";
-import { type StoreDatabase, type StoreSession } from "../store/database";
+import {
+  readSnapshot,
+  type StoreDatabase,
+  type StoreSession,
+} from "../store/database";
 import { StoreError } from "../store/errors";
 import { accountUnavailable } from "../store/accounts";
 import { speakerName } from "./names";
@@ -1015,10 +1019,7 @@ export function voiceStore(db: StoreDatabase, userId: string) {
       { maxBytes = 8 * 1024 * 1024 }: { maxBytes?: number } = {},
     ) {
       await store.assertReadable();
-      return db.transaction(async (tx) => {
-        await tx.query(
-          sql`SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY`,
-        );
+      return readSnapshot(db, async (tx) => {
         const rows = (
           await tx.query(
             sql`SELECT ${RECORDING_COLUMNS} FROM voice_recordings WHERE user_id=${userId} AND sync_seq>${afterSeq} ORDER BY sync_seq LIMIT ${limit + 1}`,
@@ -1074,11 +1075,16 @@ export function voiceStore(db: StoreDatabase, userId: string) {
       });
     },
 
-    /** One recording with its speakers, current summary and segments. */
+    /** One recording with its speakers, current summary and segments, read
+     * in one snapshot as sync reads: a deletion or a new summary between
+     * the reads never serves a `ready` recording with no segments or
+     * another version's summary. */
     async detail(id: string) {
       await store.assertReadable();
-      const row = await live(db, id);
-      const content = await recordingContent(db, userId, id);
+      const { row, content } = await readSnapshot(db, async (tx) => ({
+        row: await live(tx, id),
+        content: await recordingContent(tx, userId, id),
+      }));
       return {
         id: row.id,
         sync_seq: row.sync_seq,
@@ -1409,7 +1415,7 @@ export function voiceWorkerStore(db: StoreDatabase) {
       recordingContent(db, lease.userId, lease.recordingId),
 
     /** Stores a summary under its lease as the current one, retitles the
-     * recording unless the person titled it, keeps speaker suggestions,
+     * recording unless the person titled it, replaces speaker suggestions,
      * re-indexes chunks and marks it ready. False when the lease no longer
      * holds. */
     async publishSummary(
@@ -1444,6 +1450,11 @@ export function voiceWorkerStore(db: StoreDatabase) {
         await tx.query(sql`INSERT INTO voice_summaries(user_id,recording_id,version,model,markdown,structured_json)
           VALUES(${lease.userId},${lease.recordingId},${Number(next.v)},${model},${summary.markdown},
             ${JSON.stringify({ title: summary.title, tldr: summary.tldr, speaker_suggestions: summary.speakerSuggestions })}::jsonb)`);
+        // The new summary's suggestions replace the old ones: a speaker it
+        // does not name keeps none from an earlier summary.
+        await tx.query(
+          sql`UPDATE voice_speakers SET suggested_name=NULL,suggestion_evidence=NULL WHERE user_id=${lease.userId} AND recording_id=${lease.recordingId} AND (suggested_name IS NOT NULL OR suggestion_evidence IS NOT NULL)`,
+        );
         for (const s of summary.speakerSuggestions)
           await tx.query(
             sql`UPDATE voice_speakers SET suggested_name=${s.name},suggestion_evidence=${s.evidence} WHERE user_id=${lease.userId} AND recording_id=${lease.recordingId} AND id=${s.speakerId}`,

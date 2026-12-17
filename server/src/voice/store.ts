@@ -1972,7 +1972,11 @@ async function bounded<T>(
         );
       },
     });
-    await raw.query(sql`SET LOCAL statement_timeout TO DEFAULT`);
+    // Under the last statement's timeout still, so like it: a cancel past the
+    // deadline is the caller's to answer.
+    await withStatementDeadline(deadlineAt, () =>
+      raw.query(sql`SET LOCAL statement_timeout TO DEFAULT`),
+    );
     return result;
   });
 }

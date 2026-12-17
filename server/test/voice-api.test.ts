@@ -1357,6 +1357,33 @@ test("a pre-erase whose aborts run out its budget still records the uploads it e
   }
 });
 
+test("a purge's bounded step commits under the login's own statement timeout, not its last statement's", async () => {
+  const f = await voiceFixture();
+  try {
+    const { userId, token } = await f.account("voice-purge-commit");
+    const { id } = await f.upload(token, { mic });
+    // A deferred trigger runs at COMMIT and records the timeout in force.
+    await f.local.pg.exec(`CREATE TABLE fictional_commit(t text);
+      CREATE FUNCTION fictional_commit() RETURNS trigger LANGUAGE plpgsql AS $$
+      BEGIN INSERT INTO fictional_commit VALUES (current_setting('statement_timeout')); RETURN NULL; END $$;
+      CREATE CONSTRAINT TRIGGER fictional_commit AFTER UPDATE ON voice_recordings
+      DEFERRABLE INITIALLY DEFERRED FOR EACH ROW EXECUTE FUNCTION fictional_commit();`);
+    const login = await f.local.db.query<{ t: string }>(
+      sql`SELECT current_setting('statement_timeout') AS t`,
+    );
+    await voiceWorkerStore(f.local.db).clearUploadSessions(
+      userId,
+      [id],
+      Date.now() + 5_000,
+    );
+    expect(await f.local.db.query(sql`SELECT t FROM fictional_commit`)).toEqual(
+      login,
+    );
+  } finally {
+    await f.local.dispose();
+  }
+});
+
 test("a pre-erase starts no batch of rows with too little of its budget left to finish it, and says it made progress", async () => {
   const f = await voiceFixture();
   const printed = spyOn(console, "log").mockImplementation(() => {});

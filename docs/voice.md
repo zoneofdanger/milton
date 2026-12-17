@@ -546,7 +546,9 @@ spend without bound.
     `UPLOAD_CLEAR_MS` after it): before each statement its timeout is set
     to what is left of the budget, and none starts once it is spent, so a transaction's
     statements together never outrun it (`transaction_timeout` would end the
-    connection, not the statement). After its first statement, no database step (the
+    connection, not the statement); its COMMIT runs under the login's own timeout, set
+    back after the last statement, so a commit is never cancelled at the few
+    milliseconds that statement had (why, beside `bounded`). After its first statement, no database step (the
     marking, a batch of recordings) starts with less than `PURGE_STEP_MIN_MS` left, as
     one bounded by a few milliseconds would only be cancelled and rolled back (the
     margin's reason is beside it). One that runs out answers `{"finished":false}`, keeping what it

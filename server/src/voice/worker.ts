@@ -141,10 +141,10 @@ export const PURGE_ROW_BATCH = 50;
  * a batch of PURGE_ROW_BATCH) starts with less than this of PURGE_BUDGET_MS
  * left: such a step's statements would be bounded by the few milliseconds
  * left, so it would almost always be cancelled and rolled back, work wasted.
- * Ten times the slowest measured batch (200 ms, above), a margin for Neon's
- * slower storage and a cold cache. A step started with this much left that
- * still runs out is cut off at the budget as before. The call answers not
- * finished instead, keeping what it did, and the next call goes on. */
+ * Ten times the slowest measured batch (above), a margin for Neon's slower
+ * storage and a cold cache. A step started with this much left that still
+ * runs out is cut off at the budget. The call answers not finished instead,
+ * keeping what it did, and the next call goes on. */
 export const PURGE_STEP_MIN_MS = 2_000;
 /** Recordings one reap pass looks at, of each kind. */
 export const REAP_BATCH = 50;
@@ -647,12 +647,9 @@ export function createVoiceWorker(
     // ended.
     let progress = 0;
     const deleted = () => void progress++;
-    // Out of time: `more` says another call now would go on with the work,
-    // which only a call that deleted something shows. One that deleted
-    // nothing (a storage call that hung, a database too slow) answers plain
-    // not finished, as waiting for writes to settle does, so its caller
-    // stops rather than call again at once, and the deletion's next attempt
-    // tries again.
+    // Out of time: `more` only after progress, as only then would another
+    // call at once get further; with none (a storage call that hung, a
+    // database too slow) its caller stops, and the next attempt tries again.
     const outOfBudget = () => {
       console.log(purgeOutOfTimeLine(phase));
       return reply(

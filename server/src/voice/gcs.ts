@@ -172,15 +172,16 @@ const deadline = (signal: AbortSignal | undefined, ms: number) =>
     : AbortSignal.timeout(ms);
 
 /** Deletes one prefix clear runs at once. One at a time, at roughly 50 ms a
- * delete (typical, not measured here), 10,000 objects take over 8 minutes,
- * past the purge's 120 s deadline; 16 at once take about 30 s. Cloud Storage
+ * delete (typical, not measured here), 10,000 objects take over 8 minutes;
+ * 16 at once take about 30 s. Cloud Storage
  * advises ramping past about 1,000 writes a second per bucket gradually, and
  * 16 in flight stays well under that. */
 export const DELETE_CONCURRENCY = 16;
 /** Objects one prefix clear deletes before it reports what remains: about
- * 30 s at DELETE_CONCURRENCY (above), inside the purge's 120 s deadline
- * with its other prefixes; a caller that finds some left calls again (the
- * purge's sweeps, the reaper's next pass). */
+ * 30 s at DELETE_CONCURRENCY (above), so a reap item or a cleanup ends
+ * within its own deadline; a caller with a shorter one stops it by its
+ * signal (the purge's 20 s, PURGE_BUDGET_MS). A caller that finds some left
+ * calls again (the purge's retries, the reaper's next pass). */
 export const DELETE_PREFIX_LIMIT = 10_000;
 
 const API = "https://storage.googleapis.com";

@@ -150,10 +150,10 @@ Peter's go, in this order:
    `enforced` and uniform access on, the reap job sending the worker secret header,
    and every grant on the bucket; each service's latest ready
    revision serving all traffic is checked too, so run it again after the traffic
-   moves); a line it cannot settle stops the release. Until step 12 is applied it
-   prints two lines for Gemini's read (the conditional grant missing, the
-   bucket-wide one extra); step 12 settles them, and the run after it must print
-   neither.
+   moves); a line it cannot settle stops the release. Here it prints three expected
+   lines: `milton-voice-worker: maxInstances is 3, the file says 4` (step 8 settles
+   it) and two for Gemini's read, the conditional grant missing and the bucket-wide
+   one extra (step 12 settles them).
 2. **Snapshot**, then check `btree_gin` is available, as
    [migrations](migrations.md#the-voice-release) gives: one row, or stop.
 3. **Drizzle `0020_voice_retries`** as `neondb_owner`: additive (and it replaces
@@ -191,9 +191,8 @@ Peter's go, in this order:
 8. **The worker** (`milton-voice-worker`, its own secret mounts), tagged with
    `--no-traffic`, checked, then traffic moved. Its maximum instances go from 3 to 4
    (`--max-instances=4`, as `voice-runtime.json` now says: the queue's 2 dispatches, a
-   reap pass and a purge call at once): step 1's drift check prints
-   `milton-voice-worker: maxInstances is 3, the file says 4`, the one line expected
-   there, which this step settles. Watch one reap pass answer 200 in its request log
+   reap pass and a purge call at once), which settles step 1's `maxInstances` line.
+   Watch one reap pass answer 200 in its request log
    (every 5 minutes). Expect a possible false `voice_stage_overdue` until step 9, a
    WARNING line only, as its alert is applied at step 11 (from then it pages, so on a
    later rollback of the voice API, below, it pages):
@@ -215,11 +214,13 @@ Peter's go, in this order:
     the same six scopes, and MCP grants are unchanged.
 11. **The alerts**: `bun server/scripts/monitoring.ts`, then `--apply`
     ([alerts](alerts.md)): the waiting and overdue metrics and the worker policy's
-    conditions and documentation (the plan shows both). Then `bun server/scripts/voice-runtime.ts` again: a deploy's flags can
-    change the settings it checks.
+    conditions and documentation (the plan shows both). Then
+    `bun server/scripts/voice-runtime.ts` again, as a deploy's flags can change the
+    settings it checks: it prints only the two Gemini lines, unless step 12 was
+    already applied.
 12. **The Gemini IAM condition** ([below](#narrowing-what-gemini-can-read)), if not
-    already applied; then `bun server/scripts/voice-runtime.ts` prints no bucket
-    grant lines.
+    already applied; then the final `bun server/scripts/voice-runtime.ts`, which
+    must print nothing.
 13. **Checks**: [verify](#verify), including the voice checks; the Mac app build that
     asks for the voice resource, signing in as the fictional
     `voice-test@milton-test.invalid` and syncing one synthetic recording (a paid

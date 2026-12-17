@@ -224,7 +224,9 @@ once readable, or `{id, sync_seq, deleted: true}`; then `next_seq` and `has_more
 
 - Content is read in batches of `SYNC_CONTENT_BATCH` recordings.
 - A page is read in one read-only `REPEATABLE READ` transaction, so a recording deleted
-  mid-page is served whole and its tombstone comes later, never `ready` and empty.
+  mid-page is served whole and its tombstone comes later, never `ready` and empty. The
+  check that the account may read is that transaction's first statement, so it and the
+  page see one moment.
 - Entering `summarizing` takes a new `sync_seq`, so the Mac app shows it.
 - `mcp_transcripts_enabled` does not touch the API.
 

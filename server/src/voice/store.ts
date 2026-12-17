@@ -985,9 +985,9 @@ export function voiceStore(db: StoreDatabase, userId: string) {
     /** Checks that the account is active and not being deleted. Only the
      * person's own Mac app reads here, so the switch for AIs (which MCP's
      * transcript tools enforce) does not apply. */
-    async assertReadable() {
+    async assertReadable(session: StoreSession = db) {
       const row = (
-        await db.query<{ active: boolean }>(
+        await session.query<{ active: boolean }>(
           sql`SELECT ${OPEN} AS active
             FROM users u LEFT JOIN voice_accounts a ON a.user_id=u.id WHERE u.id=${userId}`,
         )
@@ -1007,8 +1007,8 @@ export function voiceStore(db: StoreDatabase, userId: string) {
       limit: number,
       { maxBytes = 8 * 1024 * 1024 }: { maxBytes?: number } = {},
     ) {
-      await store.assertReadable();
       return readSnapshot(db, async (tx) => {
+        await store.assertReadable(tx);
         const rows = (
           await tx.query(
             sql`SELECT ${RECORDING_COLUMNS} FROM voice_recordings WHERE user_id=${userId} AND sync_seq>${afterSeq} ORDER BY sync_seq LIMIT ${limit + 1}`,
@@ -1069,11 +1069,13 @@ export function voiceStore(db: StoreDatabase, userId: string) {
      * the reads never serves a `ready` recording with no segments or
      * another version's summary. */
     async detail(id: string) {
-      await store.assertReadable();
-      const { row, content } = await readSnapshot(db, async (tx) => ({
-        row: await live(tx, id),
-        content: await recordingContent(tx, userId, id),
-      }));
+      const { row, content } = await readSnapshot(db, async (tx) => {
+        await store.assertReadable(tx);
+        return {
+          row: await live(tx, id),
+          content: await recordingContent(tx, userId, id),
+        };
+      });
       return {
         id: row.id,
         sync_seq: row.sync_seq,

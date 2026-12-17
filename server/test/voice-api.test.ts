@@ -2486,10 +2486,10 @@ test("a sync reads its recordings' content a batch at a time, each recording's o
       )) as typeof transaction;
     const synced = await f.call(token, "GET", "/v1/sync?after_seq=0&limit=50");
     f.local.db.transaction = transaction;
-    // Two to reach the page (the token, the access check); then, in one
-    // snapshot, its isolation, the page and three per batch of content: not
-    // three per recording.
-    expect([queries.mock.calls.length, inside]).toEqual([2, 1 + 1 + 2 * 3]);
+    // One to reach the page (the token); then, in one snapshot, its
+    // isolation, the access check, the page and three per batch of content:
+    // not three per recording.
+    expect([queries.mock.calls.length, inside]).toEqual([1, 1 + 1 + 1 + 2 * 3]);
     queries.mockRestore();
     expect(synced.body.items.map((i: any) => i.id)).toEqual(ids);
     for (const item of synced.body.items) {

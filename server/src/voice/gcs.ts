@@ -392,11 +392,17 @@ export function cloudStorage(options: {
         throw new Error("prefix must name an account or recording");
       let deleted = 0;
       let page: string | undefined;
+      let first = true;
       do {
         const { items, next } = await listPage(prefix, {
           pageToken: page,
           signal,
         });
+        // A first listing that is empty and ends there: nothing to delete
+        // and nothing to check again.
+        if (first && !items.length && !next)
+          return { deleted: 0, remaining: 0 };
+        first = false;
         const batch = items.slice(0, DELETE_PREFIX_LIMIT - deleted);
         // The first failed delete starts no more and is thrown once those
         // in flight finish, so a caller never counts a prefix cleared unless

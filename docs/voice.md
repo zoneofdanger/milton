@@ -408,9 +408,9 @@ again for its pieces, checked against the hash it was planned from.
     The last object name it examined is kept in `voice_reaper.orphan_cursor`, saved even
     when the pass threw, and the next pass lists from it. It stops before the first
     orphan not deleted for want of time or the cap, and passes over one whose delete
-    failed (the pass answers 503 and the next walk finds it again). A walk that reaches
-    the end clears it, and so does a pass that ran its course without getting past where
-    it began, so the next starts at the top. At one pass every 5 minutes that walks
+    failed (the pass answers 503 and the next walk finds it again). Only a walk that
+    reaches the end clears it, so the next starts at the top; a pass that ran out of
+    time before moving on keeps its place. At one pass every 5 minutes that walks
     2.88 million objects a day, so the whole bucket is checked within a day up to that
     size.
   - every step before the orphan sweep shares one 150 s deadline

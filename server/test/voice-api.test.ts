@@ -1839,7 +1839,7 @@ test("a sync reads its recordings' content a batch at a time, each recording's o
   }
 });
 
-test("the orphan sweep resumes where the last pass stopped and starts again at the top after the end", async () => {
+test("the orphan sweep resumes where the last pass stopped, even one out of time before moving on, and starts again at the top only after the end", async () => {
   const f = await voiceFixture();
   try {
     const { userId } = await f.account("voice-orphan-walk");
@@ -1897,6 +1897,29 @@ test("the orphan sweep resumes where the last pass stopped and starts again at t
           });
     expect(await reap()).toBe(1);
     expect(f.gcs.objects.has(late)).toBe(false);
+    f.gcs.client.listObjects = list;
+    // A pass whose time runs out before its first delete keeps its place:
+    // the next resumes there, not at the top.
+    const held = orphan(ORPHAN_DELETE_CAP + 2);
+    await f.local.db.query(sql`UPDATE voice_reaper SET orphan_cursor=${late}`);
+    // The clock passes the sweep's budget once its first page is listed.
+    const now = Date.now;
+    let spent = 0;
+    const clock = spyOn(Date, "now").mockImplementation(() => now() + spent);
+    f.gcs.client.listObjects = async (prefix, options = {}) => {
+      const page = await list(prefix, options);
+      spent = 61_000;
+      return page;
+    };
+    try {
+      expect(await reap()).toBe(0);
+    } finally {
+      clock.mockRestore();
+      f.gcs.client.listObjects = list;
+    }
+    expect(await cursor()).toBe(late);
+    expect(await reap()).toBe(1);
+    expect(f.gcs.objects.has(held)).toBe(false);
   } finally {
     await f.local.dispose();
   }

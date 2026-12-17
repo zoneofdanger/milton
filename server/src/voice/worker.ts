@@ -721,10 +721,10 @@ export function createVoiceWorker(
    * stops at ORPHAN_MAX_PAGES pages with objects to examine, at
    * ORPHAN_DELETE_CAP deletes, or at ORPHAN_BUDGET_MS, which every list and
    * delete call is bounded by and is checked before each delete starts.
-   * Where it stopped is kept for the next pass, always ahead of where it
-   * began: a walk that reaches the end, or a pass that could not move past
-   * its start (its time spent on pages with nothing to examine), starts
-   * again at the top. `onDeleted` is told of each delete as it lands, so a
+   * Where it stopped is kept for the next pass, never behind where it
+   * began; only a walk that reaches the end starts again at the top, so a
+   * pass that ran out of time before moving on resumes from the same place
+   * rather than starting the bucket over. `onDeleted` is told of each delete as it lands, so a
    * pass that throws still counts what it deleted. */
   async function sweepOrphans(onDeleted: () => void) {
     const started = Date.now();
@@ -746,7 +746,6 @@ export function createVoiceWorker(
     let pageToken: string | undefined;
     let pages = 0;
     let atEnd = false;
-    let threw = false;
     try {
       while (
         pages < ORPHAN_MAX_PAGES &&
@@ -835,17 +834,11 @@ export function createVoiceWorker(
         pageToken = next;
       }
     } catch (error) {
-      if (!outOfTime(error)) {
-        threw = true;
-        throw error;
-      }
+      if (!outOfTime(error)) throw error;
     } finally {
       // Kept even when a call threw, so the next pass resumes after what
-      // this one examined (a pass that threw tries the same place again);
-      // one that ran its course but ended where it began starts at the top.
-      await store.saveOrphanCursor(
-        atEnd || (!threw && cursor === from) ? null : cursor,
-      );
+      // this one examined (a pass that threw tries the same place again).
+      await store.saveOrphanCursor(atEnd ? null : cursor);
     }
   }
 

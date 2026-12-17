@@ -156,6 +156,13 @@ sheet, report, AI) and plain text on security screens and anything an AI reads.
         `attempts`) with measurements from real long calls.
       - Mac: hold everything `AppModel` keeps for an account in one struct replaced when
         the account changes, once the app has run against the real service.
+      - From the confirmation review (2026-12-17), all nits: tests for a purge's
+        upload ending stopped by the budget, for the account lock making no
+        `voice_accounts` row after a confirmed deletion, and for `endSessions` stopping
+        at the clean-up deadline; classify a purge storage call as stopped by the
+        budget when it fails, not when its siblings finish; build the writers' gate
+        from `OPEN`; give the Mac sync report a three-case ending instead of
+        `complete` plus an empty `failed`.
 
 ## Agents find and set up Milton
 

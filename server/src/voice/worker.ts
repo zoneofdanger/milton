@@ -586,7 +586,8 @@ export function createVoiceWorker(
    * batches (PURGE_ROW_BATCH). post-erase, once the rows are gone, deletes
    * the objects again. Either answers 200 { finished: true } once nothing is
    * left, or 200 { finished: false }, keeping what it did, when
-   * PURGE_BUDGET_MS is spent (checked between batches) or objects remain
+   * PURGE_BUDGET_MS is spent (checked between batches; its storage calls
+   * stop at it) or objects remain
    * that it could not delete. Not finished is expected, never an ERROR line:
    * a 5xx from this route means a fault. */
   async function purge({

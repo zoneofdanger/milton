@@ -223,7 +223,11 @@ Peter's go, in this order:
     `voice-test@milton-test.invalid` and syncing one synthetic recording (a paid
     transcription: Peter's go); then the release gate from step 7's time.
 14. **Later, a separate release**: the voice-drops pull request (Drizzle `0021`), which
-    drops what this release stopped using. Its `code-stopped-by` line moves the floor
+    drops what this release stopped using. With it, once no rollback to the old app is
+    wanted: remove `milton-app@`'s `roles/run.invoker` on `milton-voice-worker` and the
+    app's `VOICE_WORKER_URL` and `VOICE_PURGE_SECRET` (the app no longer calls the
+    purge), and take `milton-app@` out of the worker's `invokers` in
+    `server/deploy/voice-runtime.json` in the same change. Its `code-stopped-by` line moves the floor
     to this release, so it waits until this release has served without a rollback.
 
 **What a rollback of each does.** No schema step is rolled back; the snapshot is for a

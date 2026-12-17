@@ -508,6 +508,10 @@ public actor LocalStore {
         while let running = recovering {
             try Task.checkCancellation()
             _ = try? await running.value // another caller's pass: its outcome is that caller's
+            // Finished, but its caller may not have run its clean-up yet: cleared here, or the
+            // next await of a finished task need not suspend and this would loop holding the
+            // store's queue, which that clean-up needs. Only that pass: a newer one stays.
+            if recovering == running { recovering = nil }
         }
         try Task.checkCancellation()
         let journal = journal
@@ -529,7 +533,7 @@ public actor LocalStore {
             }
         }
         recovering = pass
-        defer { recovering = nil }
+        defer { if recovering == pass { recovering = nil } } // a waiter may have cleared it and started its own
         return try await withTaskCancellationHandler { try await pass.value } onCancel: { pass.cancel() }
     }
 

@@ -526,6 +526,25 @@ final class LocalStoreTests: TempDirTestCase {
         XCTAssertEqual(try Data(contentsOf: URL(fileURLWithPath: bad.path)), before, "the file is kept exactly as found")
     }
 
+    /// Many callers asking for a recovery pass at once (launch, wake, a start, Upload anyway)
+    /// all come back: one waiting on a pass that has finished clears it itself rather than
+    /// await it again on the store's queue, where the pass's own clean-up could never run.
+    func testRecoveryPassesAskedForAtOnceAllFinish() async throws {
+        let j = try RecoveryJournal(directory: tmp)
+        let (store, _) = try await Self.store(j, account: accountA)
+        for _ in 0..<3 { _ = try RecordingSession(journal: j, captureMode: .micOnly, accountKey: accountA) } // left open
+        let finished = expectation(description: "every caller returns")
+        Task {
+            for _ in 0..<40 {
+                await withTaskGroup(of: Void.self) { group in
+                    for _ in 0..<8 { group.addTask { _ = try? await store.recoverLeftOpen(failedCaptures: []) } }
+                }
+            }
+            finished.fulfill()
+        }
+        await fulfillment(of: [finished], timeout: 60)
+    }
+
     /// Every status Milton sends is found under a named filter, not only under All: Ready
     /// holds every readable recording, a summary that failed included, and Failed holds
     /// the failed ones.

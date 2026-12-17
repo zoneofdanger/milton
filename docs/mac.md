@@ -453,7 +453,9 @@ only in its own state.
   Delete closes it only once Milton has deleted it. Retry acts on audio this Mac holds,
   otherwise calls Milton's retry endpoint and says what it answered.
 - The open recording reloads when a sync brings a newer version and after each action on
-  it, using only the latest load and keeping any speaker name typed but not saved. It
+  it, one load at a time (a newer version the running load already brought loads nothing
+  more), never replacing a newer answer with an older one, and keeping any speaker name
+  typed but not saved. It
   closes when the recording is deleted anywhere, the account changes or the person signs
   out.
 - Settings: sign in and out; the transcripts folder and Sync Now; default audio retention

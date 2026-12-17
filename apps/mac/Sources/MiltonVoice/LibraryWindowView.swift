@@ -146,8 +146,10 @@ struct RecordingDetailView: View {
         let serverID: String
     }
     @State private var loading = true
-    /// Numbers each load, so only the latest one's answer is shown.
-    @State private var loads = 0
+    /// One load runs at a time (`requestLoad`): whether one is running, and the load asked for
+    /// while it ran, which follows it.
+    @State private var loadRunning = false
+    @State private var nextLoad: LoadRequest?
     /// The transcript file sync wrote for it, if it is in the transcripts folder.
     @State private var file: URL?
 
@@ -164,8 +166,9 @@ struct RecordingDetailView: View {
     /// Runs one action at a time; what it came to goes beside the action row. Unless
     /// `reload` is false the detail then reloads once, always: whether a new version of the
     /// recording also reloads it depends on the list noticing it, and a detail whose last
-    /// load failed may already be behind. Loads use only the latest answer and never go back
-    /// (`load`), so a reload that a version change also starts costs one read.
+    /// load failed may already be behind. One load runs at a time and a version change
+    /// waits for the one running (`requestLoad`), so a reload that a version change also
+    /// asks for costs one read.
     private func run(_ key: String? = nil, reload: Bool = true, then: (@MainActor (ActionResult) -> Void)? = nil,
                      _ action: @escaping @MainActor () async -> ActionResult) {
         let id = id, model = model
@@ -175,7 +178,7 @@ struct RecordingDetailView: View {
                       then: { result in
                           then?(result)
                           guard reload else { return }
-                          Task { await load() }
+                          requestLoad(.always)
                       }, action)
     }
 
@@ -202,11 +205,7 @@ struct RecordingDetailView: View {
         }
         .background(Theme.surface)
         .foregroundStyle(Theme.ink)
-        .task(id: version) {
-            // Already showing this version or a newer one (an action's own reload got there first).
-            if let version, let shown = detail?.syncSeq, shown >= version { return }
-            await load()
-        }
+        .onChange(of: version, initial: true) { requestLoad(.unlessShown(version)) }
         .confirmationDialog("Delete this recording everywhere?",
                             isPresented: Binding(get: { deleteTarget != nil }, set: { if !$0 { deleteTarget = nil } }),
                             presenting: deleteTarget) { target in
@@ -231,7 +230,7 @@ struct RecordingDetailView: View {
         if loading && detail == nil { ProgressView() }
         if let loadError {
             Text(loadError).font(.caption).foregroundStyle(Theme.stampRed)
-            Button("Try again") { Task { await load() } }.controlSize(.small)
+            Button("Try again") { requestLoad(.always) }.controlSize(.small)
         }
         if let d = detail {
             Text(d.title ?? "Untitled recording").font(.title2.weight(.semibold))
@@ -254,15 +253,38 @@ struct RecordingDetailView: View {
         }
     }
 
-    /// Loads the detail. Loads start from version changes, Try again and actions in any
-    /// order: only the latest one's answer is used, and never one older than the version shown.
+    /// A load asked for: `always` (an action's reload or Try again, whose change a load
+    /// already running may have started before), or `unlessShown` a version (the journal's,
+    /// nil before it is read), which a detail already at that version or newer satisfies.
+    private enum LoadRequest {
+        case always
+        case unlessShown(Int64?)
+    }
+
+    /// Loads the detail, one load at a time. A request made while one runs waits for it and
+    /// then loads once more, unless it asked only for a version that load brought; requests
+    /// made meanwhile become that one load (`always` wins, else the newest version). The loop
+    /// is not tied to the view's tasks, so a version change never cancels a load half-read.
+    private func requestLoad(_ request: LoadRequest) {
+        if case .always? = nextLoad {} else { nextLoad = request }
+        guard !loadRunning else { return }
+        loadRunning = true
+        Task {
+            while let request = nextLoad {
+                nextLoad = nil
+                // Already showing this version or a newer one (say a reload got there first).
+                if case .unlessShown(let version?) = request, let shown = detail?.syncSeq, shown >= version { continue }
+                await load()
+            }
+            loadRunning = false
+        }
+    }
+
+    /// One load (`requestLoad` runs them): an answer older than the version shown is dropped.
     private func load() async {
-        loads += 1
-        let mine = loads
         loading = true
         let answer = await model.detail(id)
         let found = await model.fileURL(id)
-        guard mine == loads else { return } // a newer load is under way; its answer is the one shown
         loading = false
         switch answer {
         case .success(let d):

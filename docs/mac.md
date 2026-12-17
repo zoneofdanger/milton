@@ -456,9 +456,15 @@ signed for distribution yet; the voice API it calls has been live since 2026-12-
   Mac's time zone when first written, so a retitle keeps it. Writes go to a temp file
   beside it, `fsync` (not `F_FULLFSYNC`: a transcript is a copy Milton can send again,
   and a drive-cache flush per file is what made a first sync of hundreds crawl) and
-  `rename()`. So a power cut just after a write can leave that transcript damaged; the
-  next sync then treats it as edited by the person, leaves it, and writes Milton's text
-  beside it as a conflict file.
+  `rename()`. So a power cut just after a write can leave that transcript damaged, and
+  nothing checks the files already written: a damaged file is noticed only when an item
+  for that recording is applied again, which happens when its page is replayed before the
+  journal kept its manifest, or when Milton's copy next changes (a new title or summary,
+  Re-summarize). Then it is treated as edited by the person: it stays, and Milton's text
+  goes beside it as a conflict file. A damaged file cannot be told from the person's own
+  edit, so it is never replaced. Milton's text is always in the library window, and
+  choosing another transcripts folder in Settings writes every transcript there afresh
+  (a folder never synced starts from the beginning).
 - A file is replaced only while its SHA-256 is the one Milton last wrote. If the person
   edited it, their file stays and the server's version is written to
   `<stem>.conflict-YYYYMMDD-HHmmss.md`, with `-2`, `-3`… so no conflict file is

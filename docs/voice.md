@@ -101,8 +101,9 @@ cascades from `users` directly or through composite `(user_id, …)` foreign key
   `voice_recordings_pending` serves the counts create and finalize take.
 
 - `voice_speakers`, `voice_segments`: each recording's diarized speakers (`self`,
-  `remote` or `unknown`) and the verbatim transcript, one row per turn, with
-  `bleed_suppressed` for mic speech the system track overlapped.
+  `remote` or `unknown`) and the verbatim transcript, one row per turn. Mic echoes of
+  the system track are not stored; `bleed_suppressed` marks ones stored before, which
+  no reader returns.
 - `voice_chunks`: bounded transcript and summary chunks with speaker names, searched
   through a generated `simple` text-search vector. Its GIN index
   (`voice_chunks_user_tsv`, `user_id` through `btree_gin`) intersects the account's

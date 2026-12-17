@@ -785,9 +785,21 @@ export const voiceStages: readonly IntegrationStage<ServerIntegrationContext>[] 
             2,
           );
           state.down = false;
+          // A lease and an open upload were in flight at the marking, so the
+          // pre-erase answers purge_unfinished until their writes can no
+          // longer land (ACCOUNT_SETTLE_SECONDS): still nothing erased.
+          const settling = await a.deletions.run("delete", operation);
+          assert.equal(settling.failed, true);
+          assert.equal(await a.erased(), false, "nothing erased yet");
+          // That time has passed.
+          await owner.query(
+            "UPDATE voice_accounts SET writes_settle_at=now() WHERE user_id=$1",
+            [a.userId],
+          );
           const done = await a.deletions.run("delete", operation);
           assert.equal(done.operation.progress, "complete");
           assert.deepEqual(calls, [
+            { phase: "pre-erase", account: 1 },
             { phase: "pre-erase", account: 1 },
             { phase: "post-erase", account: 0 },
           ]);

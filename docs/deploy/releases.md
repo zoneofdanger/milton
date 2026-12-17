@@ -175,7 +175,7 @@ Peter's go, in this order:
 8. **The voice API** (`milton-voice`), the same way. This closes the hole: no AI's
    token or connection key reaches the voice API from then on (`/v1/sync` answers 401
    to both). Check its `VOICE_ORIGIN` is `https://voice.meetmilton.com`, the audience
-   auth issues; its `MCP_RESOURCE` is no longer read. Until step 11 nothing can sign in
+   auth issues; its `MCP_RESOURCE` is no longer read. Until step 10 (the auth image) nothing can sign in
    to it, as the only Mac build asking for MCP's resource was never released.
 9. **Admission, app and MCP**, then **`milton-e2e-daily` and `milton-finish`**, on the
    same image, as [the server image](#server-image-app-mcp-admission-and-the-jobs)

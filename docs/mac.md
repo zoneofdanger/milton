@@ -146,8 +146,8 @@ signed for distribution yet; the voice API it calls has been live since 2026-12-
   the view, since an action can remove the row or detail it was pressed in (Discard,
   Delete everywhere, Upload again, Retry, a sign-out or account switch) or the person can
   select another recording or close the window. A failure whose control is not on screen
-  when it finishes (the detail is not the one the open library window shows, or the row is
-  in neither the menu nor the open library window) is also listed at the top of On this
+  when it finishes (the detail is not the one the open library window shows, the row is
+  in neither the menu nor the open library window, or Settings has closed) is also listed at the top of On this
   Mac and in the menu, with Dismiss, so it is seen without going back to it; a success is
   kept only beside its control.
 - Under the status, the menu and Settings list what is still wrong: the last problem with a
@@ -592,7 +592,7 @@ Checked only by hand or not at all, because tests cannot reach the hardware or s
   detail reloading and closing as sync changes it, each action's result shown beside its
   control (and the detail staying open when Delete fails), a failure listed with Dismiss
   once its row or detail is off screen (`AppModel.perform`, which relies on the library
-  window's `onDisappear` running when it closes), the still-on-Milton entries' Delete
+  and Settings windows' `onDisappear` running when they close), the still-on-Milton entries' Delete
   on Milton again and Dismiss, the problems listed and
   cleared under the status, a recent recording opening in the library, and the message
   when the instance lock cannot be taken are checked only by building it; the app has not

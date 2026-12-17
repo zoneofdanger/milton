@@ -4,7 +4,8 @@ import SwiftUI
 
 /// Account, sync folder, recording defaults, AI access and quota. What each action came to
 /// is shown beside its control, kept in the model (`AppModel.perform`) so closing the window
-/// while one runs, or the sign-out it ran, loses nothing.
+/// while one runs, or the sign-out it ran, loses nothing: a failure that finishes with the
+/// window closed is listed in the menu too.
 struct SettingsView: View {
     @Bindable var model: AppModel
     /// Where an action's result is shown: beside the control that ran it.
@@ -15,7 +16,8 @@ struct SettingsView: View {
     /// Runs one action at a time and keeps what it came to in its slot.
     private func run(_ slot: Slot, _ action: @escaping @MainActor () async -> ActionResult) {
         guard !busy else { return }
-        model.perform("settings:\(slot.rawValue)", title: "Settings", action)
+        let model = model
+        model.perform("settings:\(slot.rawValue)", title: "Settings", stillShown: { model.settingsOpen }, action)
     }
 
     private func signIn() { model.signInPressed() }
@@ -71,6 +73,8 @@ struct SettingsView: View {
         }
         .formStyle(.grouped)
         .frame(width: 520)
+        .onAppear { model.settingsOpen = true }
+        .onDisappear { model.settingsOpen = false }
         .task(id: model.accountKey) {
             model.setNote("settings:transcripts", nil) // about the previous account's sync
             let result = await model.loadSettings()

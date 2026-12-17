@@ -183,9 +183,10 @@ final class AppModel {
     }
 
     /// Whether the library window is open, and the recording whose detail it shows now (nil
-    /// while it is closed). Set by the window; they decide whether an action's failure is
-    /// seen where it was pressed (`perform`).
+    /// while it is closed), and whether Settings is open. Set by those windows; they decide
+    /// whether an action's failure is seen where it was pressed (`perform`).
     var libraryOpen = false
+    var settingsOpen = false
     var displayedDetail: String?
 
     /// Runs an action pressed in a held recording's row; its result outlives the row.

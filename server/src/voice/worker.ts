@@ -584,19 +584,19 @@ export function createVoiceWorker(
   }
 
   /** pre-erase: the account is marked deleting, so no stage publishes and
-   * no request writes; every tracked upload is ended (any failure fails the
-   * call, the sessions kept for its retry); its objects are deleted; then
-   * the sessions are forgotten and its recordings deleted in batches
-   * (PURGE_ROW_BATCH). It answers not finished, keeping what it did: 200
-   * { finished: false, more: true } when its budget ran out after it deleted
-   * something (another call may go on at once); 200 { finished: false } when
-   * it ran out having deleted nothing, or while a write
-   * that passed its check before the marking could still land (store.ts,
-   * markDeleting; a call before then can only sweep again); and
-   * { remaining: n } when objects were left. Its caller records the
-   * pre-erase, and erases the account, only once it answers
-   * { remaining: 0 }, so the erase never waits inside a request. post-erase (once its rows are gone) sweeps at
-   * once, until nothing is left, and says how much remains. Every step
+   * no request writes; every tracked upload is ended (a failure fails the
+   * call, the sessions of recordings not wholly ended kept for its retry);
+   * then, once no write that passed its check before the marking can still
+   * land (store.ts, markDeleting), its objects are deleted and its
+   * recordings deleted in batches (PURGE_ROW_BATCH). It answers not
+   * finished, keeping what it did: 200 { finished: false, more: true } when
+   * its budget ran out after it ended or deleted something (another call may
+   * go on at once); 200 { finished: false } when it ran out having done
+   * nothing, or while such a write could still land; and { remaining: n }
+   * when objects were left. Its caller records the pre-erase, and erases the
+   * account, only once it answers { remaining: 0 }, so the erase never waits
+   * inside a request. post-erase (once its rows are gone) sweeps at once,
+   * until nothing is left, and says how much remains. Every step
    * shares one budget (PURGE_BUDGET_MS), and running out of it is not
    * finished. Not finished is expected (a deletion with a recording in
    * flight waits ACCOUNT_SETTLE_SECONDS), so it is a 200, never an ERROR
@@ -610,7 +610,8 @@ export function createVoiceWorker(
     const budget = AbortSignal.timeout(PURGE_BUDGET_MS);
     const left = () => deadline - Date.now();
     const unfinished = () => reply({ finished: false });
-    // Objects and rows this call deleted.
+    // Objects and rows this call deleted, and recordings whose uploads it
+    // ended.
     let progress = 0;
     const deleted = () => void progress++;
     // Out of time: `more` says another call now would go on with the work,
@@ -638,9 +639,38 @@ export function createVoiceWorker(
       )
         return reply({ error: "forbidden" }, 403);
       if (phase === "pre-erase") {
-        const { sessions } = await store.markDeleting(userId, deadline);
-        for (const uri of sessions)
-          await deps.gcs.abortUploadSession(uri, { signal: budget });
+        const marked = await store.markDeleting(userId, deadline);
+        // Upload sessions ended through the bounded pool, each recording's
+        // forgotten once all of its own are, so a call stopped part-way
+        // (its budget, or one abort failing) is not started over.
+        const ended: string[] = [];
+        let failure: unknown;
+        let complete = true;
+        try {
+          ({ complete } = await inPool(
+            marked.sessions.length,
+            DELETE_CONCURRENCY,
+            async (n) => {
+              const { id, uris } = marked.sessions[n]!;
+              for (const uri of uris)
+                await deps.gcs.abortUploadSession(uri, { signal: budget });
+              ended.push(id);
+            },
+            { canStart: () => !budget.aborted && left() > 0 },
+          ));
+        } catch (error) {
+          failure = error;
+        }
+        if (ended.length) {
+          await store.clearUploadSessions(userId, ended, deadline);
+          progress += ended.length;
+        }
+        if (failure !== undefined) throw failure;
+        if (!complete) return outOfBudget();
+        // Writes that passed their check before the marking may still land:
+        // not finished until they cannot, and nothing swept or deleted
+        // before then, as a later call would have to sweep again.
+        if (marked.settleMs > 0) return unfinished();
       }
       let remaining = 0;
       for (
@@ -659,7 +689,6 @@ export function createVoiceWorker(
         if (remaining === 0) break;
       }
       if (phase === "pre-erase") {
-        await store.clearUploadSessions(userId, deadline);
         // A batch short of full was the last.
         for (;;) {
           if (left() <= 0) return outOfBudget();
@@ -671,9 +700,6 @@ export function createVoiceWorker(
           progress += rows;
           if (rows < PURGE_ROW_BATCH) break;
         }
-        // Writes that passed their check before the marking may still land:
-        // not finished until they cannot (the next call sweeps after them).
-        if ((await store.settleMs(userId, deadline)) > 0) return unfinished();
       }
       return reply({ remaining });
     } catch (error) {

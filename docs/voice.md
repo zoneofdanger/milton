@@ -508,28 +508,30 @@ spend without bound.
   writing erased with no pre-erase on record; post-erase: writing erased). Account
   deletion calls the worker twice:
   - pre-erase, after Stripe and before the account's rows are erased: the account is
-    marked `deleting` and every recording's stage version moves on, so no request
-    writes and no stage publishes from then on; every open upload session is ended
-    (any failure fails the call, the sessions kept for its retry), its `staging/`,
-    `audio/` and `stt-raw/` objects deleted (16 at once, `DELETE_CONCURRENCY`, up to
-    10,000 a prefix a call; the first failed delete fails the call), and only then
-    are the sessions forgotten. Then its recordings are deleted 20 at a time
-    (`PURGE_ROW_BATCH`), each statement taking their transcripts, speakers, summaries,
-    chunks and reservations with them through the foreign keys' indexes, so the
-    erase's one cascade from `users` (the app login's statement timeout) has little
-    left on a large account. The marking also records whether a write could still be
-    in flight: a stage holding a lease, an upload not yet finalized, an upload session a
-    removed recording still holds (the reaper ends it later, so its bytes may still be
-    landing however long ago it was removed), or a recording changed within
-    `ACCOUNT_SETTLE_SECONDS`. If so, the account's
-    `voice_accounts.writes_settle_at` is set that far ahead (`ACCOUNT_SETTLE_SECONDS`
-    bounds the longest write that passed its check before the marking: a stage's
-    `stt-raw/` write, `STT_WRITE_TIMEOUT_MS`, or a finalize request's copies into
-    `audio/`, bounded by the voice API's request timeout, `API_REQUEST_TIMEOUT_MS`,
-    plus a margin for Cloud Storage to finish a request already sent; chosen, not
-    measured), and the call answers 200 `{"finished":false}` until then; a later call
-    deletes again whatever landed. With nothing in flight it is the marking itself and
-    the call finishes at once. The erase refuses to run until this is on record.
+    marked `deleting` and the stage version of every recording leased or in a stage
+    moves on, so no request writes and no stage publishes from then on; every open
+    upload session is ended through the same bounded pool as deletes
+    (`DELETE_CONCURRENCY`), and each recording's sessions are forgotten as soon as all
+    of its own are ended (a failed abort fails the call, the rest kept for its retry),
+    so a retry does not start over. The marking also records whether a write could
+    still be in flight: a stage holding a lease, an upload not yet finalized, an upload
+    session a removed recording still holds (the reaper ends it later, so its bytes may
+    still be landing however long ago it was removed), or a recording changed within
+    `ACCOUNT_SETTLE_SECONDS`. If so, the account's `voice_accounts.writes_settle_at` is
+    set that far ahead (`ACCOUNT_SETTLE_SECONDS` bounds the longest write that passed
+    its check before the marking: a stage's `stt-raw/` write, `STT_WRITE_TIMEOUT_MS`, or
+    a finalize request's copies into `audio/`, bounded by the voice API's request
+    timeout, `API_REQUEST_TIMEOUT_MS`, plus a margin for Cloud Storage to finish a
+    request already sent; chosen, not measured), and until then the call answers 200
+    `{"finished":false}` there, sweeping and deleting nothing, since a later write
+    would need another sweep anyway. With nothing in flight it is the marking itself.
+    Once settled, its `staging/`, `audio/` and `stt-raw/` objects are deleted (16 at
+    once, `DELETE_CONCURRENCY`, up to `DELETE_PREFIX_LIMIT` a prefix a call; the first
+    failed delete fails the call), then its recordings in batches of `PURGE_ROW_BATCH`,
+    each statement taking their transcripts, speakers, summaries, chunks and
+    reservations with them through the foreign keys' indexes, so the erase's one
+    cascade from `users` (the app login's statement timeout) has little left on a
+    large account. The erase refuses to run until the pre-erase is on record.
   - post-erase, once the rows are gone: nothing can still land, so it makes up to 5
     sweeps of those prefixes at once and answers what remains (`{"remaining":n}`); the
     deletion goes on only when nothing does. So once an account's deletion completes no object of it

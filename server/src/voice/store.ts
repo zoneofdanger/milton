@@ -1589,68 +1589,67 @@ export function voiceWorkerStore(db: StoreDatabase) {
     },
 
     /** The purge's first step: marks the account deleting, so no stage
-     * publishes and no request writes from here on, records when no write
-     * that passed its check before the marking can still land (settleMs
-     * reads it), and returns the upload sessions still open. That time is
-     * recorded once,
-     * at the first marking (writes_settle_at): ACCOUNT_SETTLE_SECONDS from
-     * then if anything could have been in flight (a lease recorded, an
-     * upload not yet finalized, an upload session a removed recording still
-     * holds, or a recording changed within that time),
-     * else the marking itself. The sessions stay recorded until
-     * clearUploadSessions, after every abort succeeded, so a failed abort is
-     * retried. Works on a closed account; nothing when the account is
-     * already gone (its rows erased before any pre-erase, under an earlier
-     * configuration). By `deadlineAt` (bounded). */
+     * publishes and no request writes from here on, and moves on the stage
+     * version of every recording leased or in a stage (the rest have no try
+     * to fence). Records, once, at the first marking (writes_settle_at), when
+     * no write that passed its check before the marking can still land:
+     * ACCOUNT_SETTLE_SECONDS from then if anything could have been in flight
+     * (a lease recorded, an upload not yet finalized, an upload session a
+     * removed recording still holds, or a recording changed within that
+     * time), else the marking itself. Returns how long until then (ms, 0
+     * once passed) and each recording's upload sessions still open, which
+     * stay recorded until clearUploadSessions forgets them after their aborts
+     * succeeded, so a failed abort is retried. Works on a closed account;
+     * nothing when the account is already gone (its rows erased before any
+     * pre-erase, under an earlier configuration). By `deadlineAt`
+     * (bounded). */
     async markDeleting(userId: string, deadlineAt: number) {
       return db.transaction(async (raw) => {
         const tx = bounded(raw, deadlineAt);
         const user = await tx.query(
           sql`SELECT 1 FROM users WHERE id=${userId} FOR NO KEY UPDATE`,
         );
-        if (!user.length) return { sessions: [] as string[] };
+        if (!user.length)
+          return {
+            settleMs: 0,
+            sessions: [] as { id: string; uris: string[] }[],
+          };
         await tx.query(
           sql`INSERT INTO voice_accounts(user_id,deleting) VALUES(${userId},true) ON CONFLICT DO NOTHING`,
         );
         await tx.query(
           sql`SELECT 1 FROM voice_accounts WHERE user_id=${userId} FOR UPDATE`,
         );
-        await tx.query(
-          sql`UPDATE voice_accounts SET deleting=true,updated_at=now(),
+        const settle = (
+          await tx.query<{ ms: number }>(
+            sql`UPDATE voice_accounts SET deleting=true,updated_at=now(),
               writes_settle_at=coalesce(writes_settle_at,now()+CASE WHEN EXISTS(
                 SELECT 1 FROM voice_recordings WHERE user_id=${userId} AND (lease_id IS NOT NULL
                   OR (status='uploading' AND deleted_at IS NULL) OR upload_sessions IS NOT NULL
                   OR updated_at>now()-make_interval(secs=>${ACCOUNT_SETTLE_SECONDS})))
                 THEN make_interval(secs=>${ACCOUNT_SETTLE_SECONDS}) ELSE interval '0' END)
-              WHERE user_id=${userId}`,
-        );
-        const rows = await tx.query<{
-          upload_sessions: UploadSession[] | null;
-        }>(
-          sql`SELECT upload_sessions FROM voice_recordings WHERE user_id=${userId} AND upload_sessions IS NOT NULL`,
-        );
-        await tx.query(
-          sql`UPDATE voice_recordings SET lease_id=NULL,lease_expires_at=NULL,stage_version=stage_version+1,updated_at=now() WHERE user_id=${userId}`,
-        );
-        return {
-          sessions: rows.flatMap((r) => sessionUris(r.upload_sessions)),
-        };
-      });
-    },
-
-    /** How long (ms) until no write that passed its check before the
-     * account was marked deleting can still land (markDeleting); 0 once that
-     * has passed or when the account is gone. By `deadlineAt` (bounded). */
-    async settleMs(userId: string, deadlineAt: number) {
-      const row = await db.transaction(async (raw) => {
-        const tx = bounded(raw, deadlineAt);
-        return (
-          await tx.query<{ ms: number }>(
-            sql`SELECT greatest(0,ceil(extract(epoch FROM writes_settle_at-now())*1000))::int AS ms FROM voice_accounts WHERE user_id=${userId}`,
+              WHERE user_id=${userId}
+              RETURNING greatest(0,ceil(extract(epoch FROM writes_settle_at-now())*1000))::int AS ms`,
           )
         )[0];
+        const rows = await tx.query<{
+          id: string;
+          upload_sessions: UploadSession[] | null;
+        }>(
+          sql`SELECT id,upload_sessions FROM voice_recordings WHERE user_id=${userId} AND upload_sessions IS NOT NULL`,
+        );
+        await tx.query(
+          sql`UPDATE voice_recordings SET lease_id=NULL,lease_expires_at=NULL,stage_version=stage_version+1,updated_at=now()
+            WHERE user_id=${userId} AND (lease_id IS NOT NULL OR status IN ('transcribing','transcript_ready','summarizing'))`,
+        );
+        return {
+          settleMs: Number(settle?.ms ?? 0),
+          sessions: rows.map((r) => ({
+            id: r.id,
+            uris: sessionUris(r.upload_sessions),
+          })),
+        };
       });
-      return Number(row?.ms ?? 0);
     },
 
     /** Deletes up to `limit` of a deleting account's recordings, and with
@@ -1676,13 +1675,18 @@ export function voiceWorkerStore(db: StoreDatabase) {
       });
     },
 
-    /** Forgets a deleting account's upload sessions once all were ended,
-     * by `deadlineAt` (bounded). */
-    async clearUploadSessions(userId: string, deadlineAt: number) {
+    /** Forgets the upload sessions of these recordings of a deleting
+     * account, once every one of theirs was ended, by `deadlineAt`
+     * (bounded). */
+    async clearUploadSessions(
+      userId: string,
+      recordingIds: string[],
+      deadlineAt: number,
+    ) {
       await db.transaction(async (raw) => {
         const tx = bounded(raw, deadlineAt);
         await tx.query(
-          sql`UPDATE voice_recordings SET upload_sessions=NULL,updated_at=now() WHERE user_id=${userId} AND upload_sessions IS NOT NULL`,
+          sql`UPDATE voice_recordings SET upload_sessions=NULL,updated_at=now() WHERE user_id=${userId} AND id=ANY(${sql.param(recordingIds)}::uuid[])`,
         );
       });
     },

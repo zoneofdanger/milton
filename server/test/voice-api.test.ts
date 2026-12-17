@@ -1000,9 +1000,30 @@ test("pre-erase stops publishing, ends uploads and empties storage; post-erase c
     expect(Number(await rows())).toBeGreaterThan(2 * PURGE_ROW_BATCH);
     // Not yet at its step: nothing is touched.
     expect(await purge("post-erase")).toEqual({ error: "forbidden" });
-    // An upload was open: the call does its work but is not finished until
-    // a write that passed its check before the marking could no longer land.
+    // An upload was open: the call ends the upload, recorded so no later
+    // call aborts it again, and sweeps and deletes nothing until a write
+    // that passed its check before the marking could no longer land.
+    const objects = f.gcs.objects.size;
+    const rowsBefore = await rows();
+    const versions = async () =>
+      (
+        await f.local.db.query<{ v: number }>(
+          sql`SELECT sum(stage_version)::int AS v FROM voice_recordings WHERE user_id=${userId} AND status='ready'`,
+        )
+      )[0]!.v;
+    const readyVersions = await versions();
     expect(await purge("pre-erase")).toEqual({ finished: false });
+    expect([f.gcs.objects.size, await rows()]).toEqual([objects, rowsBefore]);
+    expect(open.map((uri) => f.gcs.sessions.get(uri)!.aborted)).toEqual([true]);
+    expect(
+      (
+        await f.local.db.query(
+          sql`SELECT 1 FROM voice_recordings WHERE user_id=${userId} AND upload_sessions IS NOT NULL`,
+        )
+      ).length,
+    ).toBe(0);
+    // Only recordings with a try to fence move on; a ready one is not rewritten.
+    expect(await versions()).toBe(readyVersions);
     await f.local.db.query(
       sql`UPDATE voice_accounts SET writes_settle_at=now()-interval '1 second' WHERE user_id=${userId}`,
     );

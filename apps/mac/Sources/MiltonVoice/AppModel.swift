@@ -410,6 +410,7 @@ final class AppModel {
             // account's own may be among them.
             otherAccount = []
             stillOnMilton = []
+            libraryOpenRequest = nil // one of its recent recordings, not yet opened
             parkedTranscripts = 0
             askToAddUnowned = false
             libraryRevision &+= 1

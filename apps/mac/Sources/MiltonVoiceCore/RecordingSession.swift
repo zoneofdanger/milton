@@ -44,9 +44,13 @@ public final class RecordingSession: @unchecked Sendable {
         public var error: String
     }
     private let interruption = OSAllocatedUnfairLock<Interruption?>(initialState: nil)
-    /// Why the seal failed (under `lock`): every later seal throws it again, never reporting
-    /// a recording that was not saved as sealed.
-    private var sealFailure: Error?
+    /// How the recording ended (under `lock`), set by the first `fail` or `sealAll` to finish:
+    /// every later call returns this same report, or throws this same error (never reporting
+    /// a recording that was not saved as sealed), and touches no file and no journal row. A
+    /// failed capture ends twice (the end the failure queues, then the person's Stop), and by
+    /// the second the person may already have chosen Upload anyway, so the recording is
+    /// `sealed` again and being packaged: a second end must not mark it damaged.
+    private var ended: Result<SealReport, Error>?
     /// The sealed reason of a recording whose seal failed: held damaged, cut short.
     public static let sealFailed = "seal_failed"
     public var tracks: [String] { captureMode.tracks }
@@ -176,19 +180,25 @@ public final class RecordingSession: @unchecked Sendable {
 
     /// Ends a recording whose capture failed: each open segment sealed as far as the disk
     /// allows, nothing more accepted, and the recording marked `damaged` (unless it has
-    /// already moved past `sealed`), so it is never packaged as whole. Idempotent.
+    /// already moved past `sealed`), so it is never packaged as whole. Once per session: a
+    /// recording that already ended (`ended`) is left as it is.
     @discardableResult
     public func fail(reason: String, error: String) throws -> SealReport {
         let t0 = monotonicSeconds()
         lock.lock(); defer { lock.unlock() }
+        if let ended { return try ended.get() }
         defer { journal.endWriting(id) } // nothing is written after this, sealed or not
         var n = 0, fs = 0
         for t in captureMode.tracks {
             if let w = writers[t], (try? sealCurrent(t)) != nil { n += 1; fs += w.fullFsyncCount }
         }
         _sealed = true
-        try markDamagedLocked(reason: reason, error: error)
-        return SealReport(seconds: monotonicSeconds() - t0, segmentsSealed: n, fullFsyncs: fs, framesPerTrack: totals)
+        let result = Result {
+            try markDamagedLocked(reason: reason, error: error)
+            return SealReport(seconds: monotonicSeconds() - t0, segmentsSealed: n, fullFsyncs: fs, framesPerTrack: totals)
+        }
+        ended = result
+        return try result.get()
     }
 
     private func markDamagedLocked(reason: String, error: String) throws {
@@ -200,7 +210,7 @@ public final class RecordingSession: @unchecked Sendable {
 
     /// Local-only seal: F_FULLFSYNC, patch the CAF headers, commit the journal. Makes no
     /// network call. A recording interrupted meanwhile (`interrupt`) is ended damaged instead,
-    /// never sealed as whole. Idempotent.
+    /// never sealed as whole. Once per session, as `fail`.
     @discardableResult
     public func sealAll(reason: String, trimAt: Double? = nil) throws -> SealReport {
         if let i = interruption.withLock({ $0 }) { return try fail(reason: i.reason, error: i.error) }
@@ -211,8 +221,7 @@ public final class RecordingSession: @unchecked Sendable {
             _sealed = true
             journal.endWriting(id)
         }
-        if let sealFailure { throw sealFailure }
-        if _sealed { return SealReport(seconds: 0, segmentsSealed: 0, fullFsyncs: 0, framesPerTrack: totals) }
+        if let ended { return try ended.get() }
         var n = 0, fs = 0
         do {
             for t in captureMode.tracks {
@@ -220,20 +229,22 @@ public final class RecordingSession: @unchecked Sendable {
             }
             if let i = interruption.withLock({ $0 }) { // interrupted while those seals ran
                 try markDamagedLocked(reason: i.reason, error: i.error)
-                return SealReport(seconds: monotonicSeconds() - t0, segmentsSealed: n, fullFsyncs: fs, framesPerTrack: totals)
-            }
-            try journal.transaction {
-                if let trimAt { try journal.setTrim(id, at: trimAt) }
-                try journal.setState(id, .sealed, from: [.recording], reason: reason)
+            } else {
+                try journal.transaction {
+                    if let trimAt { try journal.setTrim(id, at: trimAt) }
+                    try journal.setState(id, .sealed, from: [.recording], reason: reason)
+                }
             }
         } catch {
             // Never sealed as whole: held damaged (cut short) for Upload anyway or Discard. If
             // the journal refuses even that, it stays `recording` and recovery holds it.
-            sealFailure = error
+            ended = .failure(error)
             try? markDamagedLocked(reason: Self.sealFailed, error: "saving it failed: \(error)")
             throw error
         }
-        return SealReport(seconds: monotonicSeconds() - t0, segmentsSealed: n, fullFsyncs: fs, framesPerTrack: totals)
+        let report = SealReport(seconds: monotonicSeconds() - t0, segmentsSealed: n, fullFsyncs: fs, framesPerTrack: totals)
+        ended = .success(report)
+        return report
     }
 }
 

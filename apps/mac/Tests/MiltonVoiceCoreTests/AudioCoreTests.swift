@@ -478,6 +478,32 @@ final class AudioCoreTests: TempDirTestCase {
         XCTAssertEqual(try j.recording(s.id)?.state, .damaged, "a later Stop never seals it as whole")
     }
 
+    /// A failed capture ends twice: the end the failure queues, then the person's Stop after
+    /// the devices are torn down. If the person chose Upload anyway in between, the second
+    /// end changes nothing: the recording stays `sealed` for packaging, not damaged again.
+    func testASecondEndOfAFailedCaptureLeavesTheRecordingAlone() throws {
+        let j = try RecoveryJournal(directory: tmp.appendingPathComponent("j"))
+        let s = try RecordingSession(journal: j, captureMode: .micOnly)
+        let engine = CaptureEngine(session: s) { _ in }
+        let fmt = AVAudioFormat(standardFormatWithSampleRate: 16_000, channels: 1)!
+        try engine.prepareForTesting(micFormat: fmt, systemFormat: nil)
+        let buf = AVAudioPCMBuffer(pcmFormat: fmt, frameCapacity: 16_000)!
+        buf.frameLength = 16_000
+        for i in 0..<16_000 { buf.floatChannelData![0][i] = 0.3 * sin(Float(i) * 0.17) }
+        engine.deliverForTesting(track: "mic", buf, hostTime: HostClock.now)
+        engine.drainForTesting()
+        engine.failCapture("system audio: rebuilding after an output change failed")
+        engine.drainForTesting()
+        XCTAssertEqual(try j.recording(s.id)?.state, .damaged)
+        _ = try CrashRecovery.recover(j, s.id, acceptDamage: true, cancel: Cancellation()) // Upload anyway
+        XCTAssertEqual(try j.recording(s.id)?.state, .sealed)
+        let segments = try j.segments(s.id).map { "\($0.state) \($0.framesFinal ?? -1) \($0.sha256 ?? "")" }
+
+        _ = try engine.stop(reason: "capture_failed") // the Stop the failure's event ran
+        XCTAssertEqual(try j.recording(s.id)?.state, .sealed, "the person's Upload anyway stands")
+        XCTAssertEqual(try j.segments(s.id).map { "\($0.state) \($0.framesFinal ?? -1) \($0.sha256 ?? "")" }, segments)
+    }
+
     /// Storage that stops keeping up: once ten seconds of a track wait on the capture queue,
     /// capture fails visibly (no unbounded queue, nothing dropped silently); what was already
     /// queued is still written before the recording ends damaged.

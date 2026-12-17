@@ -180,7 +180,9 @@ signed for distribution yet; the voice API it calls has been live since 2026-12-
   included) stops the recording at once rather than dropping buffers: the
   inputs stop, what is queued is written, each segment is sealed as far as the disk
   allows, and the recording is marked `damaged` ("Recording stopped early" and the
-  reason) for the person to Upload anyway or Discard.
+  reason) for the person to Upload anyway or Discard. A recording ends once: the end a
+  failure queues and the Stop that follows it (or any later seal) return the first end's
+  result and touch no file or journal row, so an Upload anyway chosen in between stands.
 - A seal that fails (a segment that cannot be synced or read back to hash, or the journal
   refusing the commit) stays failed: Stop shows the error, the recording is marked
   `damaged` ("Cut short when saving failed") for Upload anyway or Discard, and a second

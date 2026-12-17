@@ -79,9 +79,12 @@ public final class RecordingSession: @unchecked Sendable {
         return w
     }
 
+    /// Seals the track's open segment and journals it sealed. A writer already sealed is
+    /// still journaled: its seal may have succeeded while the journal write after it failed,
+    /// and a segment left `open` in the journal is one packaging would not read.
     private func sealCurrent(_ track: String) throws {
-        guard let w = writers[track], !w.sealed else { return }
-        try w.seal()
+        guard let w = writers[track] else { return }
+        try w.seal() // idempotent
         let sha = try FileDigest.sha256Hex(smallFile: w.url)
         try journal.run("UPDATE segments SET state='sealed', frames_durable=?, frames_final=?, sha256=? WHERE id=?",
                         [.int(w.framesWritten), .int(w.framesWritten), .text(sha), .int(rowIDs[track]!)])
@@ -95,6 +98,8 @@ public final class RecordingSession: @unchecked Sendable {
         guard !_sealed, totals[track] != nil else { return }
         var rest = samples[...]
         while !rest.isEmpty, !isInterrupted {
+            // A full segment whose journal write failed last time: journaled first.
+            if writers[track]?.sealed == true { try sealCurrent(track) }
             let w = try writers[track] ?? openNext(track)
             let take = min(Int(segmentFrames - w.framesWritten), rest.count)
             try w.append(rest.prefix(take))

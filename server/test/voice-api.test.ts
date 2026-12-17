@@ -1492,10 +1492,10 @@ test("a window whose reply is cut off is split once, into three pieces at its pa
     await f.call(token, "POST", `/v1/recordings/${id}/finalize`);
     // The first piece is kept, so the outage on the second uses no slot.
     expect((await f.runTask(0)).body).toEqual({ status: "retry" });
-    // A track sent whole lets its samples go once planned, so its pieces
-    // read and decode it again.
+    // Its pieces are cut from the samples still at hand: the track is read
+    // and decoded once.
     const audio = `audio/${userId}/${id}/mic.flac`;
-    expect(read.mock.calls.filter(([o]) => o === audio).length).toBe(2);
+    expect(read.mock.calls.filter(([o]) => o === audio).length).toBe(1);
     const [row] = await f.local.db.query<{ attempts: number }>(
       sql`SELECT attempts FROM voice_recordings WHERE id=${id}`,
     );

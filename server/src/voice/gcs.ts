@@ -132,6 +132,8 @@ export interface GcsClient {
     end: number,
     options?: CallOptions & { generation?: string },
   ): Promise<Uint8Array>;
+  /** The whole object, in a buffer of its own that the caller owns and may
+   * free (transcribe.ts frees a track's file once it is decoded). */
   read(object: string, options?: CallOptions): Promise<Uint8Array>;
   /** Stores an object, as audio/flac unless another type is named. */
   write(

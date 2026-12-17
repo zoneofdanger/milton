@@ -135,16 +135,25 @@ function residual(
   }
 }
 
-function subframe(bits: BitReader, size: number, depth: number): Int32Array {
+/** Decodes one subframe of `size` samples into s[0..size) and returns s.
+ * `s` and `coefs` are the caller's scratch, reused for every frame: a new
+ * array per subframe would be tens of thousands of arrays a track (about
+ * 920 MB of garbage over a 4-hour one) for the collector to catch up with. */
+function subframe(
+  bits: BitReader,
+  size: number,
+  depth: number,
+  s: Int32Array,
+  coefs: Int32Array,
+): Int32Array {
   if (bits.read(1) !== 0) throw new FlacError("unsupported_format");
   const type = bits.read(6);
   let wasted = 0;
   if (bits.read(1)) wasted = bits.unary() + 1;
   const bps = depth - wasted;
   if (bps <= 0) throw new FlacError("unsupported_format");
-  const s = new Int32Array(size);
   if (type === 0) {
-    s.fill(bits.signed(bps));
+    s.fill(bits.signed(bps), 0, size);
   } else if (type === 1) {
     for (let i = 0; i < size; i++) s[i] = bits.signed(bps);
   } else if (type >= 8 && type <= 12) {
@@ -173,8 +182,7 @@ function subframe(bits: BitReader, size: number, depth: number): Int32Array {
     if (precision === 16) throw new FlacError("unsupported_format");
     const shift = bits.signed(5);
     if (shift < 0) throw new FlacError("unsupported_format");
-    const coefs: number[] = [];
-    for (let i = 0; i < order; i++) coefs.push(bits.signed(precision));
+    for (let i = 0; i < order; i++) coefs[i] = bits.signed(precision);
     residual(bits, s, order, size);
     const scale = 2 ** shift;
     for (let i = order; i < size; i++) {
@@ -198,6 +206,11 @@ export function decodeFlac(bytes: Uint8Array): Int16Array {
   if (info.totalSamples > MAX_TRACK_SAMPLES)
     throw new FlacError("unsupported_format");
   const pcm = new Int16Array(info.totalSamples);
+  // Scratch for every subframe, sized from STREAMINFO's largest block and
+  // grown only for a frame that claims more (at most 65,536 samples); LPC
+  // orders run to 32.
+  let scratch = new Int32Array(info.maxBlockSize);
+  const coefs = new Int32Array(32);
   const bits = new BitReader(bytes);
   bits.pos = info.audioOffset * 8;
   let written = 0;
@@ -241,7 +254,8 @@ export function decodeFlac(bytes: Uint8Array): Int16Array {
     const headerEnd = bits.bytePos;
     if (bits.read(8) !== crc8(bytes, start, headerEnd))
       throw new FlacError("no_audio_frames");
-    const samples = subframe(bits, size, BITS_PER_SAMPLE);
+    if (size > scratch.length) scratch = new Int32Array(size);
+    const samples = subframe(bits, size, BITS_PER_SAMPLE, scratch, coefs);
     bits.align();
     const footer = bits.bytePos;
     if (bits.read(16) !== crc16(bytes, start, footer))

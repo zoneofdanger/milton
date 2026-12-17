@@ -1,8 +1,9 @@
 // One recording's transcription (docs/voice.md): each track is checked against
 // what finalize recorded, decoded, gated for speech (a silent track is never
-// sent) and cut into windows of at most 25 minutes; both tracks' windows are
-// transcribed a few at a time in one pool, and each track's speakers stitched
-// across its windows. Then every track's utterances are split into turns at
+// sent) and cut into windows of at most 25 minutes, transcribed a few at a
+// time in one pool: a track of several windows is finished before the next
+// track is read, and tracks of one window each run together. Each track's
+// speakers are stitched across its windows. Then every track's utterances are split into turns at
 // word-time silences (where another track spoke, or a long pause). The mic is
 // always the person who recorded; on a dual-track call, mic turns the system
 // track overlapped are tagged as bleed. Each window's transcript is kept under
@@ -45,7 +46,8 @@ import {
 } from "./store";
 
 const SAMPLES_PER_MS = SAMPLE_RATE_HZ / 1000;
-/** Windows transcribed at once, both tracks' windows in one pool. A 4-hour
+/** Windows transcribed at once in one pool (a track's own, or every track's
+ * when each has one window; transcribeRecording). A 4-hour
  * track is about 10 windows when its cuts fall near the 25-minute bound, and
  * up to about 20 when every cut comes at the first pause past half a window,
  * so a 4-hour dual-track call is 20 to 40 windows: 5 to 10 rounds of provider
@@ -148,14 +150,12 @@ function splice(w: TranscribeWindow) {
     !skip ? t : t < lead ? w.startMs + t : skip.endMs + (t - lead);
   return {
     offsetMs: skip ? 0 : w.startMs,
-    pcm(track: Int16Array) {
-      if (!skip)
-        return track.subarray(
-          w.startMs * SAMPLES_PER_MS,
-          w.endMs * SAMPLES_PER_MS,
-        );
+    /** The window's samples, from samples holding the track from baseMs. */
+    pcm({ pcm: track, baseMs }: Samples) {
+      const index = (ms: number) => (ms - baseMs) * SAMPLES_PER_MS;
+      if (!skip) return track.subarray(index(w.startMs), index(w.endMs));
       const parts = pieces.map((p) =>
-        track.subarray(p.startMs * SAMPLES_PER_MS, p.endMs * SAMPLES_PER_MS),
+        track.subarray(index(p.startMs), index(p.endMs)),
       );
       const joined = new Int16Array(parts.reduce((n, p) => n + p.length, 0));
       let at = 0;
@@ -194,6 +194,27 @@ function splice(w: TranscribeWindow) {
     },
   };
 }
+
+/** The samples a track's windows are cut from while they run: the whole
+ * track (baseMs 0), or, for a track waiting with its one window, a copy of
+ * that window's range starting at baseMs. */
+type Samples = { pcm: Int16Array; baseMs: number };
+
+/** Frees a buffer this stage owns (a track's file from GcsClient.read, its
+ * decoded samples, a window's copy) at once, by detaching it, instead of
+ * whenever the collector next runs: measured, a track's 460 MB of samples
+ * let go only by reference were still held while the next track decoded
+ * (docs/voice.md, "Long calls"). Only a buffer the view spans whole. */
+const free = (view: ArrayBufferView) => {
+  const buffer = view.buffer;
+  if (
+    buffer instanceof ArrayBuffer &&
+    !buffer.detached &&
+    view.byteOffset === 0 &&
+    view.byteLength === buffer.byteLength
+  )
+    buffer.transfer(0);
+};
 
 /** A window covering its whole track with nothing skipped: sent as the
  * uploaded file, never sliced. */
@@ -303,101 +324,45 @@ export async function transcribeRecording(
     error instanceof Error &&
     (error.name === "TimeoutError" || error.name === "AbortError");
   // Each track is read, checked and decoded in turn, the system track first
-  // (its bleed tags come from its samples), and then every window of both
-  // tracks goes through one pool. Memory, against the worker's 4 GiB: a
-  // 4-hour track is 230.4 million 16-bit samples, about 460 MB. A track's
-  // file (at most about 484 MB) is held beside its samples only while it
-  // decodes, and its read may hold the bytes twice for a moment as the body
-  // is joined; so the peak is reading and decoding the second track beside
-  // the first's samples, about 1.4 GB. A track's samples are let go once its
-  // last window is encoded (sliced), and at once for a track sent whole as
-  // uploaded, which is never sliced; the system track's windows come first
-  // in the pool, so its samples go soon after its last window starts. Each window
-  // in flight holds its verbatim FLAC (25 minutes, about 48 MB) while it
-  // uploads, so four add about 200 MB. A window cut off after its track's
-  // samples went reads and decodes the track again for its pieces (samples),
-  // one copy a track however many of its windows need it. Arithmetic from the
-  // formats; the process measured 2.3 to 2.8 GB at its peak for two 4-hour
-  // tracks, garbage not yet collected included (docs/voice.md, "Long calls").
+  // (its bleed tags come from its samples). Memory, against the worker's
+  // 4 GiB: a 4-hour track is 230.4 million 16-bit samples, about 460 MB, and
+  // its file (at most about 484 MB) is held beside them only while it
+  // decodes, then freed (free). A track with more than one window to send is
+  // finished (every window cut, sent and kept, a cut-off window split, from
+  // the samples at hand) before the next track is read, and its samples
+  // freed, so one track's samples are live at a time and nothing is read or
+  // decoded twice; what bleed tagging needs of the system track is its tags
+  // (one byte per 20 ms frame, about 720 KB for 4 hours). A track with one
+  // window and no skip waits with a copy of that window's range (at most a
+  // window's length, about 48 MB) and runs beside the next track's windows,
+  // so a short dual-track call still sends both tracks at once. Each window
+  // in flight holds its verbatim FLAC (about 48 MB) while it uploads.
+  // docs/voice.md, "Long calls", has the measured peak.
   const order = [...recording.tracks].sort((a, b) =>
     a.role === b.role ? 0 : a.role === "system" ? -1 : 1,
   );
   let bleedTags: Uint8Array | undefined;
-  const planned: {
+  type Track = {
     role: AudioTrack["role"];
     object: string;
-    /** The file's size as finalize recorded it. */
-    bytes: number;
-    /** The track's samples while a window still needs slicing from them;
-     * undefined once none does (see the memory note above). */
-    pcm: Int16Array | undefined;
-    /** Windows not yet sliced from pcm: when none is left, pcm goes. */
-    unsliced: number;
-    /** The track decoded again for cut-off windows' pieces, shared by every
-     * window needing it, and how many still do. */
-    reread: Promise<Int16Array> | undefined;
-    rereaders: number;
     /** SHA-256 of the file as read: a kept window matches these bytes only. */
     hash: string;
     durationMs: number;
     regions: TimeRange[];
     windows: TranscribeWindow[];
+    /** Each window's utterances once transcribed (none for a window not
+     * sent). */
+    heard: TranscribedUtterance[][];
+    /** The samples windows are cut from while this track's windows run;
+     * undefined before and after. */
+    samples: Samples | undefined;
     /** Provider seconds of every window, kept ones included: what the
      * recording's reservation settles on. */
     seconds: number;
     /** Provider seconds paid in this run: kept windows cost nothing. */
     spent: number;
-  }[] = [];
-  for (const track of order) {
-    // A recording deleted meanwhile has no audio left to read.
-    await ensureActive();
-    // The bytes finalize verified, or nothing: checked before decoding. The
-    // file is let go once decoded, before the next track is read.
-    let flac: Uint8Array | undefined;
-    try {
-      flac = await deps.gcs.read(track.object, { signal: deps.signal });
-    } catch (error) {
-      // The stage's time running out while a track is read: not a failure.
-      if (stopped(error)) throw new DeadlineError();
-      throw error;
-    }
-    if (flac.byteLength !== track.bytes) throw new FlacError("truncated");
-    if (parseFlac(flac).durationMs !== track.duration_ms)
-      throw new FlacError("unsupported_format");
-    const hash = createHash("sha256").update(flac).digest("hex");
-    const pcm = decodeFlac(flac);
-    flac = undefined;
-    const durationMs = Math.floor(pcm.length / SAMPLES_PER_MS);
-    if (track.role === "system" && recording.captureMode === "dual_track")
-      bleedTags = overlapTags(pcm);
-    const gate = detectSpeech(pcm);
-    // A silent track is never sent; its samples are let go here.
-    if (!gate.hasSpeech) continue;
-    const windows = planWindows(durationMs, gate.regions);
-    const unsliced = windows.filter(
-      (w) => w.hasSpeech && !isWhole(w, durationMs),
-    ).length;
-    planned.push({
-      role: track.role,
-      object: track.object,
-      bytes: track.bytes,
-      // A track sent whole is never sliced: its samples go before the next
-      // track is decoded.
-      pcm: unsliced ? pcm : undefined,
-      unsliced,
-      reread: undefined,
-      rereaders: 0,
-      hash,
-      durationMs,
-      regions: gate.regions,
-      windows,
-      seconds: 0,
-      spent: 0,
-    });
-  }
-  const jobs = planned.flatMap((p, t) =>
-    p.windows.flatMap((w, n) => (w.hasSpeech ? [{ t, n }] : [])),
-  );
+  };
+  const tracks: Track[] = [];
   // Every call takes the stage's own signal: a failed sibling window stops
   // new windows from starting (inPool) but never aborts one in flight, so a
   // call already paid for finishes and is kept. Only the deadline aborts it.
@@ -406,25 +371,6 @@ export async function transcribeRecording(
   /** Whether a call on this much audio may still start (callMs). */
   const timeFor = (audioMs: number) =>
     deps.deadlineAt === undefined || now() + callMs(audioMs) <= deps.deadlineAt;
-  type Track = (typeof planned)[number];
-  /** The samples a cut-off window's pieces are sliced from, asked for only
-   * when a piece is sent (kept pieces need none): the track's own while a
-   * window still needs them, else the track read, checked against the hash
-   * its windows were planned from, and decoded again. Shared by every window
-   * of the track being split (rereaders) and let go when the last is done. */
-  const reread = (track: Track) =>
-    (track.reread ??= track.pcm
-      ? Promise.resolve(track.pcm)
-      : (async () => {
-          await ensureActive();
-          const flac = await deps.gcs.read(track.object, { signal });
-          if (
-            flac.byteLength !== track.bytes ||
-            createHash("sha256").update(flac).digest("hex") !== track.hash
-          )
-            throw new FlacError("truncated");
-          return decodeFlac(flac);
-        })());
   /** Every stt-raw/ write: the lease checked immediately before it, and the
    * write given STT_WRITE_TIMEOUT_MS from before that check (store.ts), so
    * one that passed the check lands, if at all, within the time a deletion
@@ -447,11 +393,6 @@ export async function transcribeRecording(
     track: Track,
     n: number,
     w: TranscribeWindow,
-    /** The samples to slice from (undefined for a window sent whole), read
-     * only when slicing so the call holds no reference to them after. */
-    pcm: () => Int16Array | undefined | Promise<Int16Array>,
-    /** Called once the window no longer needs pcm. */
-    sliced: () => void,
     part?: number,
   ): Promise<TranscribedUtterance[]> => {
     // The same file, provider and window bounds: nothing else may match.
@@ -470,12 +411,9 @@ export async function transcribeRecording(
     );
     const reused = await readKept(deps.gcs, kept, signal);
     // Cut off on an earlier try: it would be again.
-    if (reused && "truncated" in reused) {
-      sliced();
+    if (reused && "truncated" in reused)
       throw new TranscriptionError("truncated", false);
-    }
     if (reused) {
-      sliced();
       // Paid and counted on an earlier try: no provider call, no usage.
       track.seconds += reused.audioSeconds;
       return reused.utterances;
@@ -510,9 +448,10 @@ export async function transcribeRecording(
       );
     try {
       if (!whole) {
-        const flac = encodeFlacVerbatim(sent.pcm((await pcm())!));
-        sliced();
-        await guardedWrite(object, flac);
+        await guardedWrite(
+          object,
+          encodeFlacVerbatim(sent.pcm(track.samples!)),
+        );
       }
       await ensureActive();
       let transcript;
@@ -579,86 +518,133 @@ export async function transcribeRecording(
   /** One planned window. A reply cut off at the provider's output limit
    * would be cut off again: the window is split once into pieces (pieces),
    * each transcribed (one after the other, in this window's place in the
-   * pool) and stitched like a track's windows. A piece cut off again fails. */
-  const one = async (j: number): Promise<TranscribedUtterance[]> => {
-    const { t, n } = jobs[j]!;
-    const track = planned[t]!;
+   * pool) from the samples still at hand, and stitched like a track's
+   * windows. A piece cut off again fails. */
+  const one = async (track: Track, n: number) => {
     const w = track.windows[n]!;
-    // The track's last window to be sliced lets its samples go, whichever
-    // way the window ends (sliced, kept, failed).
-    let done = isWhole(w, track.durationMs);
-    const sliced = () => {
-      if (done) return;
-      done = true;
-      if (--track.unsliced === 0) track.pcm = undefined;
-    };
     try {
-      return await call(track, n, w, () => track.pcm, sliced);
+      return await call(track, n, w);
     } catch (error) {
-      sliced();
       const split =
         error instanceof TranscriptionError && error.code === "truncated"
           ? pieces(w, track.regions)
           : undefined;
       if (!split) throw error;
-      track.rereaders++;
-      try {
-        const heard = [];
-        for (const [k, piece] of split.entries())
-          heard.push({
-            window: piece,
-            // A piece whose own time is silent is not sent, as a window's.
-            utterances: piece.hasSpeech
-              ? await call(
-                  track,
-                  n,
-                  piece,
-                  () => reread(track),
-                  () => {},
-                  k + 1,
-                )
-              : [],
-          });
-        return stitchSpeakers(heard);
-      } finally {
-        if (--track.rereaders === 0) track.reread = undefined;
-      }
-    } finally {
-      sliced();
+      const heard = [];
+      for (const [k, piece] of split.entries())
+        heard.push({
+          window: piece,
+          // A piece whose own time is silent is not sent, as a window's.
+          utterances: piece.hasSpeech ? await call(track, n, piece, k + 1) : [],
+        });
+      return stitchSpeakers(heard);
     }
   };
-  let pooled;
-  try {
-    pooled = await inPool(
-      jobs.length,
-      deps.concurrency ?? WINDOW_CONCURRENCY,
-      one,
-      {
-        canStart: (j) => {
-          const w = planned[jobs[j]!.t]!.windows[jobs[j]!.n]!;
-          return timeFor(sentMs(w));
+  /** Runs these windows a few at a time in one pool, each window's
+   * transcript stored on its track; the tracks' samples go once it ends. */
+  const run = async (jobs: { track: Track; n: number }[]) => {
+    try {
+      const pooled = await inPool(
+        jobs.length,
+        deps.concurrency ?? WINDOW_CONCURRENCY,
+        async (j) => {
+          const { track, n } = jobs[j]!;
+          track.heard[n] = await one(track, n);
         },
-      },
-    );
-  } catch (error) {
-    // Calls stopped by the stage's deadline are its time running out, not a
-    // failure: what finished is kept.
-    if (stopped(error)) throw new DeadlineError();
-    throw error;
+        {
+          canStart: (j) => {
+            const { track, n } = jobs[j]!;
+            return timeFor(sentMs(track.windows[n]!));
+          },
+        },
+      );
+      if (!pooled.complete) throw new DeadlineError();
+    } catch (error) {
+      // Calls stopped by the stage's deadline are its time running out, not
+      // a failure: what finished is kept.
+      if (stopped(error)) throw new DeadlineError();
+      throw error;
+    } finally {
+      for (const { track } of jobs) {
+        if (track.samples) free(track.samples.pcm);
+        track.samples = undefined;
+      }
+    }
+  };
+  /** Windows of tracks waiting with one window, run with the next pool. */
+  let waiting: { track: Track; n: number }[] = [];
+  for (const file of order) {
+    // A recording deleted meanwhile has no audio left to read.
+    await ensureActive();
+    // The bytes finalize verified, or nothing: checked before decoding. The
+    // file is let go once decoded.
+    let flac: Uint8Array | undefined;
+    try {
+      flac = await deps.gcs.read(file.object, { signal });
+    } catch (error) {
+      // The stage's time running out while a track is read: not a failure.
+      if (stopped(error)) throw new DeadlineError();
+      throw error;
+    }
+    if (flac.byteLength !== file.bytes) throw new FlacError("truncated");
+    if (parseFlac(flac).durationMs !== file.duration_ms)
+      throw new FlacError("unsupported_format");
+    const hash = createHash("sha256").update(flac).digest("hex");
+    const pcm = decodeFlac(flac);
+    free(flac);
+    flac = undefined;
+    const durationMs = Math.floor(pcm.length / SAMPLES_PER_MS);
+    if (file.role === "system" && recording.captureMode === "dual_track")
+      bleedTags = overlapTags(pcm);
+    const gate = detectSpeech(pcm);
+    // A silent track is never sent; its samples are let go here.
+    if (!gate.hasSpeech) {
+      free(pcm);
+      continue;
+    }
+    const windows = planWindows(durationMs, gate.regions);
+    const track: Track = {
+      role: file.role,
+      object: file.object,
+      hash,
+      durationMs,
+      regions: gate.regions,
+      windows,
+      heard: windows.map(() => []),
+      samples: { pcm, baseMs: 0 },
+      seconds: 0,
+      spent: 0,
+    };
+    tracks.push(track);
+    const jobs = windows.flatMap((w, n) => (w.hasSpeech ? [{ track, n }] : []));
+    const only = jobs.length === 1 ? windows[jobs[0]!.n]! : undefined;
+    if (only && !only.skip) {
+      // One window to send: it waits, holding only its own range (a copy,
+      // so the track's samples can go), and runs with the next pool.
+      const range = pcm.subarray(
+        only.startMs * SAMPLES_PER_MS,
+        only.endMs * SAMPLES_PER_MS,
+      );
+      if (range.length !== pcm.length) {
+        track.samples = { pcm: range.slice(), baseMs: only.startMs };
+        free(pcm);
+      }
+      waiting.push(...jobs);
+      continue;
+    }
+    // Finished, with its samples at hand, before the next track is read.
+    const batch = [...waiting, ...jobs];
+    waiting = [];
+    await run(batch);
   }
-  if (!pooled.complete) throw new DeadlineError();
-  const heard = pooled.out as TranscribedUtterance[][];
-  const byWindow = planned.map((p) =>
-    p.windows.map((): TranscribedUtterance[] => []),
-  );
-  jobs.forEach(({ t, n }, j) => (byWindow[t]![n] = heard[j]!));
-  const heardByTrack = planned.map((track, t) => {
+  if (waiting.length) await run(waiting);
+  const heardByTrack = tracks.map((track) => {
     result.gemini_seconds += track.spent;
     result.billed_seconds = Math.max(result.billed_seconds, track.seconds);
     return {
       role: track.role,
       utterances: stitchSpeakers(
-        byWindow[t]!.map((utterances, n) => ({
+        track.heard.map((utterances, n) => ({
           window: track.windows[n]!,
           utterances,
         })),

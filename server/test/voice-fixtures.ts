@@ -79,7 +79,8 @@ export function fakeGcs() {
     async read(object) {
       const bytes = objects.get(object);
       if (!bytes) throw new GoogleError("storage_error", 404);
-      return bytes;
+      // The caller owns what it reads (GcsClient.read), as from a response.
+      return bytes.slice();
     },
     async write(object, bytes) {
       put(object, bytes);

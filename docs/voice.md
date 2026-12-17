@@ -237,13 +237,13 @@ cleanup after a publish: the summary's enqueue (10 s), every storage delete unde
 40 s signal
 (`CLEANUP_STORAGE_MS`, the rest left to the reaper) and forgetting deleted audio (one
 statement). It runs one request per instance with 4 GiB of
-memory ([cloud](deploy/cloud.md#voice-services)): a 4-hour call's two tracks of samples
-(about 460 MB each) and one track's file beside them while it decodes, about 1.4 GB of
-live data by arithmetic; the process measured 2.3 to 2.8 GB at its peak
-([below](#long-calls-measured-and-unmeasured)). A track's samples are let go once its last window
-is cut from them, and at once for a track sent whole; four windows in flight add about
-48 MB each. A window cut off after its track's samples went reads and decodes the track
-again for its pieces, checked against the hash it was planned from.
+memory ([cloud](deploy/cloud.md#voice-services)): one 4-hour track's samples (about
+460 MB) and its file (at most about 484 MB) while it decodes, then the samples and up to
+four windows in flight (about 48 MB each); the process measured about 0.9 to 1.0 GB at
+its peak ([below](#long-calls-measured-and-unmeasured)). A track with more than one
+window is finished, a cut-off window's pieces included, before the next track is read,
+so no track is read or decoded twice; its file is freed once decoded and its samples
+once its windows end (detached, not left for the collector).
 
 - `POST /internal/voice/tasks/transcribe` and `…/summarize` take
   `{user_id, recording_id, stage_version}` (task names `<recording>-<stage>-<version>`,
@@ -265,10 +265,13 @@ again for its pieces, checked against the hash it was planned from.
   skips a track without speech, sends a track of at most 25 minutes with no long pause
   at either end whole (as its `gs://` object), and otherwise verbatim FLAC windows
   under `stt-raw/` (deleted once sent); a spliced window's pieces are joined into one
-  file, sent from 0, and every time in its reply is mapped back to the track. Both tracks' windows go through one pool, four at a time
-  (`WINDOW_CONCURRENCY`): a 4-hour dual-track call is 20 to 40 windows, 5 to 10 rounds
-  of provider calls; whether that fits in one try has not been measured, as no call
-  that long has been run. When one window fails the pool starts no new window but lets
+  file, sent from 0, and every time in its reply is mapped back to the track. Windows go
+  through a pool, four at a time (`WINDOW_CONCURRENCY`): a track with more than one
+  window runs its own (with any track waiting with one window) before the next track is
+  read; tracks with one window each (a window without a skip, kept as a copy of its
+  range) run together. A 4-hour dual-track call is 20 to 40 windows, 5 to 10 rounds of
+  provider calls; whether that fits in one try has not been measured, as no call that
+  long has been run. When one window fails the pool starts no new window but lets
   the ones already running finish and be kept; it aborts nothing itself. A window starts
   only if the time left could plausibly carry its call: 30 s plus 15 s for each minute
   of its audio (405 s for 25 minutes), an estimate from the reply's size (about 150
@@ -541,13 +544,30 @@ and 10 windows a track), read from local disk:
 
 So decode and planning take about 10 to 20 s of a 690 s try, under the 60 s at which
 keeping each track's plan under `stt-raw/` (to skip decoding a track whose windows are
-all kept) would have been worth building; it is not built. The tracks are already
-decoded one after the other, and letting the first track's samples go before the
-second is read did not lower the peak (2.35 and 2.77 GB): the peak is set while the
-second track decodes, much of it garbage not yet collected (each frame's samples are
-a new array), so a forced collection did not lower it either. That is under the
-worker's 4 GiB with the four windows in flight (about 200 MB), with less room than the
-1.4 GB arithmetic suggests.
+all kept) would have been worth building; it is not built.
+
+Memory was measured on 2026-12-16 by a second throwaway script driving
+`transcribeRecording` itself over the same two tracks, with a stand-in Cloud Storage
+reading local disk and a stand-in provider answering each window after 1 ms per second
+of its audio, the third system window cut off once and split. It ran in the production
+runtime image (Node 26.13, linux/amd64 under emulation on that laptop, in a container
+of 4 GB and 2 CPUs), as Cloud Run runs Linux; the peak is the process's maximum
+resident memory:
+
+| Track files | Both tracks read, then one pool, each subframe a new array (before) | The same, decode reusing its buffers | Track by track, left to the collector | Track by track, freed (now) |
+| ----------- | ------------------------------------------------------------------- | ------------------------------------ | ------------------------------------- | --------------------------- |
+| Compressed  | 1.45 GB                                                             | 1.42 GB                              | 1.44 GB                               | 0.87 GB                     |
+| Verbatim    | 1.65 GB                                                             | 1.58 GB                              | 1.59 GB                               | 1.02 GB                     |
+
+Now one track's file and samples are the largest thing live, and each is freed when done
+rather than left for the collector: left to it, a finished track's 460 MB of samples
+were still held as the next track was read. On macOS the allocator keeps freed pages,
+so the same run shows 1.5 to 1.8 GB there (and the first table's 2.3 to 2.8 GB, measured
+on Bun before this change). The order cost no wall time to measure: 95.8 s against
+95.5 s (compressed) and 48.2 s against 46.9 s (verbatim), decode dominating under
+emulation. By arithmetic it costs at most one partly filled round of provider calls for
+each track of more than one window, and a cut-off window's pieces run without the other
+track's windows beside them.
 
 Unmeasured: the same steps on Cloud Run's 2 vCPU (expect slower than this laptop, by
 an unknown factor), reading the tracks from Cloud Storage instead of local disk,

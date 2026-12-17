@@ -71,7 +71,7 @@ const callMs = (audioMs: number) =>
 
 /** A window's kept transcript, as stored under stt-raw/ (sttResultObject);
  * or, for a window whose reply was cut off, that it was, so a retry goes
- * straight to its halves instead of paying for the cut-off call again. */
+ * straight to its pieces instead of paying for the cut-off call again. */
 const keptWindow = z.union([
   z.strictObject({ v: z.literal(1), truncated: z.literal(true) }),
   z.strictObject({
@@ -203,16 +203,17 @@ export class DeadlineError extends Error {
   }
 }
 
-/** A cut-off window's two halves, planned like a track's windows (cut at a
- * pause near the middle, sharing WINDOW_OVERLAP_MS for stitching), each
- * owning its share of the window; undefined when the window is too short to
- * share that overlap and still be halved. The planner may cut before the
- * middle, leaving a third piece; then the window is not split. */
-function halves(w: TranscribeWindow, regions: readonly TimeRange[]) {
+/** A cut-off window split into pieces of at most about half its audio,
+ * planned like a track's windows (cut at pauses, sharing WINDOW_OVERLAP_MS
+ * for stitching), each owning its share of the window: two when a pause
+ * falls near the middle, more when the planner cuts at earlier pauses
+ * (stitching takes any number). Undefined when the window is too short to
+ * share that overlap and still be split. */
+function pieces(w: TranscribeWindow, regions: readonly TimeRange[]) {
   const length = w.endMs - w.startMs;
   const maxWindowMs = Math.ceil(sentMs(w) / 2) + WINDOW_OVERLAP_MS;
   if (WINDOW_OVERLAP_MS * 2 >= maxWindowMs) return undefined;
-  const pieces = planWindows(
+  const planned = planWindows(
     length,
     regions
       .filter((r) => r.endMs > w.startMs && r.startMs < w.endMs)
@@ -236,9 +237,7 @@ function halves(w: TranscribeWindow, regions: readonly TimeRange[]) {
         }
       : {}),
   }));
-  return pieces.length === 2
-    ? (pieces as [TranscribeWindow, TranscribeWindow])
-    : undefined;
+  return planned.length >= 2 ? planned : undefined;
 }
 
 export async function transcribeRecording(
@@ -295,7 +294,7 @@ export async function transcribeRecording(
   // in the pool, so its samples go soon after its last window starts. Each window
   // in flight holds its verbatim FLAC (25 minutes, about 48 MB) while it
   // uploads, so four add about 200 MB. A window cut off after its track's
-  // samples went reads and decodes the track again for its halves (samples),
+  // samples went reads and decodes the track again for its pieces (samples),
   // one copy a track however many of its windows need it. Arithmetic from the
   // formats, not a measurement.
   const order = [...recording.tracks].sort((a, b) =>
@@ -312,7 +311,7 @@ export async function transcribeRecording(
     pcm: Int16Array | undefined;
     /** Windows not yet sliced from pcm: when none is left, pcm goes. */
     unsliced: number;
-    /** The track decoded again for cut-off windows' halves, shared by every
+    /** The track decoded again for cut-off windows' pieces, shared by every
      * window needing it, and how many still do. */
     reread: Promise<Int16Array> | undefined;
     rereaders: number;
@@ -381,11 +380,11 @@ export async function transcribeRecording(
   const timeFor = (audioMs: number) =>
     deps.deadlineAt === undefined || now() + callMs(audioMs) <= deps.deadlineAt;
   type Track = (typeof planned)[number];
-  /** The samples a cut-off window's halves are sliced from, asked for only
-   * when a half is sent (kept halves need none): the track's own while a
+  /** The samples a cut-off window's pieces are sliced from, asked for only
+   * when a piece is sent (kept pieces need none): the track's own while a
    * window still needs them, else the track read, checked against the hash
    * its windows were planned from, and decoded again. Shared by every window
-   * of the track being halved (rereaders) and let go when the last is done. */
+   * of the track being split (rereaders) and let go when the last is done. */
   const reread = (track: Track) =>
     (track.reread ??= track.pcm
       ? Promise.resolve(track.pcm)
@@ -415,7 +414,8 @@ export async function transcribeRecording(
     bounded.throwIfAborted();
     await deps.gcs.write(object, bytes, { ...options, signal: bounded });
   };
-  /** One provider call on a window (or a half of one), or its kept reply. */
+  /** One provider call on a window (or a piece of one, numbered from 1), or
+   * its kept reply. */
   const call = async (
     track: Track,
     n: number,
@@ -425,7 +425,7 @@ export async function transcribeRecording(
     pcm: () => Int16Array | undefined | Promise<Int16Array>,
     /** Called once the window no longer needs pcm. */
     sliced: () => void,
-    half?: 1 | 2,
+    part?: number,
   ): Promise<TranscribedUtterance[]> => {
     // The same file, provider and window bounds: nothing else may match.
     const kept = sttResultObject(
@@ -439,7 +439,7 @@ export async function transcribeRecording(
         )
         .digest("hex")
         .slice(0, 32),
-      half,
+      part,
     );
     const reused = await readKept(deps.gcs, kept, signal);
     // Cut off on an earlier try: it would be again.
@@ -453,7 +453,7 @@ export async function transcribeRecording(
       track.seconds += reused.audioSeconds;
       return reused.utterances;
     }
-    if (half && !timeFor(sentMs(w))) throw new DeadlineError();
+    if (part && !timeFor(sentMs(w))) throw new DeadlineError();
     // A whole track in one window is sent as uploaded; a window of a
     // longer one is written as its own file for the provider to read.
     const whole = isWhole(w, track.durationMs);
@@ -465,7 +465,7 @@ export async function transcribeRecording(
           recording.recordingId,
           track.role,
           n,
-          half,
+          part,
         );
     /** A kept reply, written as a guarded write. A lost lease (the
      * recording or account going) is thrown; any other failure only means
@@ -506,7 +506,7 @@ export async function transcribeRecording(
           const seconds = sentMs(w) / 1000;
           track.spent += seconds;
           await deps.onProviderUsage?.(seconds);
-          if (!half) await keep({ v: 1, truncated: true });
+          if (!part) await keep({ v: 1, truncated: true });
         }
         throw error;
       }
@@ -534,9 +534,9 @@ export async function transcribeRecording(
     }
   };
   /** One planned window. A reply cut off at the provider's output limit
-   * would be cut off again: the window is split once into halves, each
-   * transcribed (one after the other, in this window's place in the pool)
-   * and stitched like a track's windows. A half cut off again fails. */
+   * would be cut off again: the window is split once into pieces (pieces),
+   * each transcribed (one after the other, in this window's place in the
+   * pool) and stitched like a track's windows. A piece cut off again fails. */
   const one = async (j: number): Promise<TranscribedUtterance[]> => {
     const { t, n } = jobs[j]!;
     const track = planned[t]!;
@@ -555,24 +555,24 @@ export async function transcribeRecording(
       sliced();
       const split =
         error instanceof TranscriptionError && error.code === "truncated"
-          ? halves(w, track.regions)
+          ? pieces(w, track.regions)
           : undefined;
       if (!split) throw error;
       track.rereaders++;
       try {
         const heard = [];
-        for (const [k, half] of split.entries())
+        for (const [k, piece] of split.entries())
           heard.push({
-            window: half,
-            // A half whose own time is silent is not sent, as a window's.
-            utterances: half.hasSpeech
+            window: piece,
+            // A piece whose own time is silent is not sent, as a window's.
+            utterances: piece.hasSpeech
               ? await call(
                   track,
                   n,
-                  half,
+                  piece,
                   () => reread(track),
                   () => {},
-                  (k + 1) as 1 | 2,
+                  k + 1,
                 )
               : [],
           });

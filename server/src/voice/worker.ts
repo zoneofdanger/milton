@@ -432,7 +432,7 @@ export function createVoiceWorker(
       )
         logUnexpected("voice_transcribe", error);
       // Only what may pass later is tried again; a refused file, a blocked
-      // reply, a half still cut off or a 4xx fails at once.
+      // reply, a piece still cut off or a 4xx fails at once.
       return stageEnded(
         lease,
         "transcribe",

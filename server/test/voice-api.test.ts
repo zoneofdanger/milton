@@ -1353,18 +1353,21 @@ test("a try that runs out of time keeps what finished and goes on at once, using
   }
 });
 
-test("a window whose reply is cut off is split once into halves, stitched and kept, and not paid for whole again; a half cut off fails", async () => {
+test("a window whose reply is cut off is split once, into three pieces at its pauses, stitched and kept, and not paid for whole again; a piece cut off fails", async () => {
   const f = await voiceFixture();
   const quiet = spyOn(console, "log").mockImplementation(() => {});
   try {
     const { userId, token } = await f.account("voice-truncated");
     const transcribe = f.provider.provider.transcribeTrack;
-    // Three minutes, one window; pauses at 60, 100 and 170 s, so the halves
-    // cut at the 100 s pause: [0, 100.5 s) and [70.5 s, 180 s).
+    // Three minutes, one window; pauses at 40, 80, 120 and 170 s, so with
+    // pieces of at most 120 s the planner cuts at 80 and 170 s: [0, 80.5 s),
+    // [50.5 s, 170.5 s) and [140.5 s, 180 s).
     const long = toneFlac(180_000, [
-      [100, 60_000],
-      [61_000, 100_000],
-      [101_000, 170_000],
+      [100, 40_000],
+      [41_000, 80_000],
+      [81_000, 120_000],
+      [121_000, 170_000],
+      [171_000, 178_000],
     ]);
     let outage = true;
     f.provider.provider.transcribeTrack = async (input) => {
@@ -1372,7 +1375,7 @@ test("a window whose reply is cut off is split once into halves, stitched and ke
         f.provider.calls.push(input);
         throw new TranscriptionError("truncated", false);
       }
-      if (input.durationMs === 109_500 && outage) {
+      if (input.durationMs === 120_000 && outage) {
         outage = false;
         f.provider.calls.push(input);
         throw new TranscriptionError("http_error", true, 503);
@@ -1382,9 +1385,9 @@ test("a window whose reply is cut off is split once into halves, stitched and ke
     const read = spyOn(f.gcs.client, "read");
     const { id } = await f.upload(token, { mic: long });
     await f.call(token, "POST", `/v1/recordings/${id}/finalize`);
-    // The first half is kept, so the outage on the second uses no slot.
+    // The first piece is kept, so the outage on the second uses no slot.
     expect((await f.runTask(0)).body).toEqual({ status: "retry" });
-    // A track sent whole lets its samples go once planned, so its halves
+    // A track sent whole lets its samples go once planned, so its pieces
     // read and decode it again.
     const audio = `audio/${userId}/${id}/mic.flac`;
     expect(read.mock.calls.filter(([o]) => o === audio).length).toBe(2);
@@ -1392,13 +1395,14 @@ test("a window whose reply is cut off is split once into halves, stitched and ke
       sql`SELECT attempts FROM voice_recordings WHERE id=${id}`,
     );
     expect(row!.attempts).toBe(0);
-    // The retry pays for the second half only.
+    // The retry pays for the second and third pieces only.
     expect((await f.runTask(1)).body).toEqual({ status: "transcript_ready" });
     expect(f.provider.calls.map((c) => [c.offsetMs, c.durationMs])).toEqual([
       [0, 180_000],
-      [0, 100_500],
-      [70_500, 109_500],
-      [70_500, 109_500],
+      [0, 80_505],
+      [50_505, 120_000],
+      [50_505, 120_000],
+      [140_505, 39_495],
     ]);
     const segments = await f.local.db.query<{ text: string }>(
       sql`SELECT text FROM voice_segments WHERE user_id=${userId} AND recording_id=${id}`,
@@ -1406,7 +1410,7 @@ test("a window whose reply is cut off is split once into halves, stitched and ke
     expect(segments.map((s) => s.text)).toEqual([
       "Fictional mic words about lunch.",
     ]);
-    // A half cut off again is a real failure.
+    // A piece cut off again is a real failure.
     f.provider.provider.transcribeTrack = async (input) => {
       f.provider.calls.push(input);
       throw new TranscriptionError("truncated", false);
@@ -1416,8 +1420,8 @@ test("a window whose reply is cut off is split once into halves, stitched and ke
     expect((await f.runTask(f.tasks.queued.length - 1)).body).toEqual({
       status: "failed",
     });
-    expect(f.provider.calls.slice(4).map((c) => c.durationMs)).toEqual([
-      180_000, 100_500,
+    expect(f.provider.calls.slice(5).map((c) => c.durationMs)).toEqual([
+      180_000, 80_505,
     ]);
   } finally {
     quiet.mockRestore();

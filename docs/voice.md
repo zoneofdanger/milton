@@ -222,7 +222,7 @@ memory ([cloud](deploy/cloud.md#voice-services)): a 4-hour call's two tracks of 
 the peak by arithmetic, not measured. A track's samples are let go once its last window
 is cut from them, and at once for a track sent whole; four windows in flight add about
 48 MB each. A window cut off after its track's samples went reads and decodes the track
-again for its halves, checked against the hash it was planned from.
+again for its pieces, checked against the hash it was planned from.
 
 - `POST /internal/voice/tasks/transcribe` and `…/summarize` take
   `{user_id, recording_id, stage_version}` (task names `<recording>-<stage>-<version>`,
@@ -257,11 +257,12 @@ again for its halves, checked against the hash it was planned from.
   finished is kept, and a try that kept a new window made progress, so its next try is
   due at once (`continued`), uses no slot and prints nothing. A try out of time that
   kept nothing uses a slot as `deadline`. A reply cut off at the model's output limit
-  (`truncated`) would be cut off again, so that window is split once into two halves,
-  planned as a track's windows are (cut at a pause, sharing 30 s for stitching),
-  transcribed one after the other and stitched; a window too short to halve, or a half
-  cut off again, fails. The cut-off call's audio seconds count, as the provider billed
-  them, and its kept marker sends a retry straight to the halves. Then it stitches
+  (`truncated`) would be cut off again, so that window is split once into pieces of at
+  most about half its audio, planned as a track's windows are (cut at pauses, sharing
+  30 s for stitching, so two pieces or more, often three), each kept under its part
+  number, transcribed one after the other and stitched; a window too short to split,
+  or a piece cut off again, fails. The cut-off call's audio seconds count, as the
+  provider billed them, and its kept marker sends a retry straight to the pieces. Then it stitches
   each track's speakers.
   Each window's transcript is kept as it returns, under `stt-raw/` as JSON named by a
   hash of the track's bytes, the provider and the window's bounds, so a retry of the

@@ -36,11 +36,14 @@ export function audioObject(
   return `audio/${userId}/${recordingId}/${role}.flac`;
 }
 /** A window's name in stt-raw/: its index in the track's plan, and for a
- * half of a window split after a cut-off reply (transcribe.ts), which half. */
-const windowName = (role: TrackRole, window: number, half?: 1 | 2) => {
+ * piece of a window split after a cut-off reply (transcribe.ts), the piece's
+ * number, from 1. */
+const windowName = (role: TrackRole, window: number, part?: number) => {
   if (!Number.isInteger(window) || window < 0)
     throw new Error("invalid window");
-  return `${role}-${window}${half ? `.${half}` : ""}`;
+  if (part !== undefined && (!Number.isInteger(part) || part < 1))
+    throw new Error("invalid window part");
+  return `${role}-${window}${part ? `.${part}` : ""}`;
 };
 /** One provider window of a long track, deleted once transcribed. */
 export function sttRawObject(
@@ -48,10 +51,10 @@ export function sttRawObject(
   recordingId: string,
   role: TrackRole,
   window: number,
-  half?: 1 | 2,
+  part?: number,
 ) {
   checked(userId, recordingId);
-  return `stt-raw/${userId}/${recordingId}/${windowName(role, window, half)}.flac`;
+  return `stt-raw/${userId}/${recordingId}/${windowName(role, window, part)}.flac`;
 }
 /** One window's transcript as the provider returned it, kept so a retry of
  * the same audio and window re-uses it instead of paying again. `key` hashes
@@ -65,11 +68,11 @@ export function sttResultObject(
   role: TrackRole,
   window: number,
   key: string,
-  half?: 1 | 2,
+  part?: number,
 ) {
   checked(userId, recordingId);
   if (!/^[0-9a-f]{32}$/.test(key)) throw new Error("invalid window key");
-  return `stt-raw/${userId}/${recordingId}/${windowName(role, window, half)}-${key}.json`;
+  return `stt-raw/${userId}/${recordingId}/${windowName(role, window, part)}-${key}.json`;
 }
 /** Every stt-raw/ object of one recording: its windows and their results. */
 export function sttRawPrefix(userId: string, recordingId: string) {

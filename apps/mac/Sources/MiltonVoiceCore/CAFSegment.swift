@@ -68,10 +68,36 @@ public final class CAFSegmentWriter {
         }
     }
 
+    /// Appends whole frames. A write that fails partway (a full disk) may have put some of
+    /// them down: the count is then taken from the file itself (`measureAfterFailedWrite`),
+    /// so the seal patches, and the journal records, exactly the frames the file holds.
     public func append(_ samples: ArraySlice<Int16>) throws {
         precondition(!sealed, "append after seal")
-        try writeAll(PCM.littleEndianBytes(samples))
+        if lengthUnknown { throw VoiceError.io("\(url.lastPathComponent): an earlier write failed") }
+        do { try writeAll(PCM.littleEndianBytes(samples)) } catch {
+            measureAfterFailedWrite()
+            throw error
+        }
         framesWritten += Int64(samples.count)
+    }
+
+    /// Set when a failed write left a file whose length could not be measured: the seal then
+    /// refuses, so the segment stays `open` in the journal and crash recovery, which measures
+    /// the file, decides its frames.
+    public private(set) var lengthUnknown = false
+
+    /// After a failed write: the whole frames on disk become the count, a torn trailing
+    /// frame (half a sample, never audio) is cut off, and the next write goes after them.
+    private func measureAfterFailedWrite() {
+        var st = stat()
+        guard fstat(fd, &st) == 0 else { lengthUnknown = true; return }
+        let frames = max(0, (Int64(st.st_size) - Self.headerBytes) / Int64(Self.bytesPerFrame))
+        let end = Self.headerBytes + frames * Int64(Self.bytesPerFrame)
+        guard Int64(st.st_size) >= Self.headerBytes, ftruncate(fd, end) == 0, lseek(fd, end, SEEK_SET) == end else {
+            lengthUnknown = true
+            return
+        }
+        framesWritten = frames
     }
 
     public func append(_ samples: [Int16]) throws { try append(samples[...]) }
@@ -87,6 +113,7 @@ public final class CAFSegmentWriter {
     /// Patches the data chunk size, flushes to stable storage and closes. Idempotent.
     public func seal() throws {
         if sealed { return }
+        if lengthUnknown { throw VoiceError.io("\(url.lastPathComponent): a write failed and its length could not be measured") }
         try Self.patchDataSize(fd: fd, frames: framesWritten)
         try flushDurably()
         close(fd)

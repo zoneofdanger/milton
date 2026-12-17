@@ -198,6 +198,36 @@ final class CrashRecoveryTests: TempDirTestCase {
         XCTAssertFalse(j.isBeingWritten(s.id))
     }
 
+    /// A write that puts part of its samples down and then fails (the disk fills: here the
+    /// file size limit) leaves the count at what the file holds, a torn half-sample cut off,
+    /// so the capture failure's seal journals exactly the frames of the file it hashed.
+    func testAPartialWriteIsCountedFromTheFile() throws {
+        let j = try RecoveryJournal(directory: tmp)
+        let s = try RecordingSession(journal: j, captureMode: .micOnly)
+        try s.append(track: "mic", samples: TestSignal.block(track: "mic", from: 0, count: 16_000))
+        let path = try XCTUnwrap(j.segments(s.id).first).path
+        // Room for 500 more samples and one byte of the next: the write stops there with EFBIG.
+        var saved = rlimit()
+        getrlimit(RLIMIT_FSIZE, &saved)
+        let oldHandler = signal(SIGXFSZ, SIG_IGN)
+        var limit = saved
+        limit.rlim_cur = rlim_t(CAFSegmentWriter.headerBytes + 16_500 * 2 + 1)
+        setrlimit(RLIMIT_FSIZE, &limit)
+        XCTAssertThrowsError(try s.append(track: "mic", samples: TestSignal.block(track: "mic", from: 16_000, count: 1_000)))
+        setrlimit(RLIMIT_FSIZE, &saved)
+        signal(SIGXFSZ, oldHandler)
+        XCTAssertEqual(s.frames("mic"), 16_500)
+
+        let report = try s.fail(reason: "capture_failed", error: "disk full")
+        XCTAssertEqual(report.framesPerTrack["mic"], 16_500)
+        let seg = try XCTUnwrap(j.segments(s.id).first)
+        XCTAssertEqual(seg.framesFinal, 16_500)
+        XCTAssertEqual(seg.sha256, try FileDigest.sha256Hex(smallFile: URL(fileURLWithPath: path)))
+        XCTAssertEqual(try CAFSegment.inspect(URL(fileURLWithPath: path)),
+                       CAFRecoveryResult(frames: 16_500, tornBytesDropped: 0, wasUnsealed: false, headerValid: true))
+        XCTAssertEqual(try CAFSegment.readSamples(URL(fileURLWithPath: path)), TestSignal.block(track: "mic", from: 0, count: 16_500))
+    }
+
     /// A real child process writing both tracks is SIGKILLed mid-segment. Recovery holds the
     /// recording for the person; once they choose Upload anyway it keeps every whole frame (at
     /// least the journal's durable mark), seals the torn segment, and the recording encodes to

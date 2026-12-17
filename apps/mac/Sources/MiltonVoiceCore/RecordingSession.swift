@@ -108,7 +108,12 @@ public final class RecordingSession: @unchecked Sendable {
             if writers[track]?.sealed == true { try sealCurrent(track) }
             let w = try writers[track] ?? openNext(track)
             let take = min(Int(segmentFrames - w.framesWritten), rest.count)
-            try w.append(rest.prefix(take))
+            let before = w.framesWritten
+            do { try w.append(rest.prefix(take)) } catch {
+                // Part of it may be on disk: the track counts what the file holds.
+                totals[track]! += w.framesWritten - before
+                throw error
+            }
             totals[track]! += Int64(take)
             rest = rest.dropFirst(take)
             if w.framesWritten >= segmentFrames { try sealCurrent(track) }

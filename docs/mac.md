@@ -229,7 +229,10 @@ signed for distribution yet; the voice API it calls has been live since 2026-12-
 
 - Audio goes into rolling 30 s CAF segments written by hand: the data chunk is open-ended,
   so a file cut short by a crash is still valid up to its last whole frame. A short or
-  interrupted `write` is continued, so samples never shift. Sealing patches the size and
+  interrupted `write` is continued, so samples never shift; one that fails partway (a full
+  disk) leaves the segment counting the whole frames its file holds, a torn half-sample cut
+  off, so the seal after the failure journals exactly the file it hashes (a file that cannot
+  even be measured is left `open`, for crash recovery to measure). Sealing patches the size and
   calls `F_FULLFSYNC`. Once a second every open segment is `F_FULLFSYNC`ed, and only then
   are all their durable frame counts committed together in one journal transaction (one
   sync per second, however many tracks), so the journal never claims more than a file

@@ -112,20 +112,31 @@ export const PAUSED_AUDIO_DAYS = 60;
  * (WORKER_REQUEST_TIMEOUT_MS) plus a margin, so a lease outlives the request
  * holding it. */
 export const LEASE_SECONDS = 960;
-/** A stage due this long ago with no live lease is given a new try by the
+/** A stage due this long ago with no live lease is enqueued again by the
  * reaper: every enqueue runs right after its commit and gives up after 10 s
  * (tasks.ts), and Cloud Tasks dispatches at the due time, so two minutes
- * leaves margin for a slow request. The new try takes a new stage version,
- * so its task has a name of its own and never depends on Cloud Tasks
- * reusing a name (it refuses one for about an hour after it gave up on the
- * task); the older task, if it still arrives, is stale and does nothing. */
+ * leaves margin for a slow request. The reaper never changes the stage's
+ * version for that: it enqueues the same try, under its round's name. */
 export const REAP_MARGIN_SECONDS = 120;
-/** A stage still overdue this long is stuck, and the reaper says so
- * (voice_stage_overdue, which pages). A lost or abandoned task is replaced
- * within minutes, so only something that stops every new task too stays
- * overdue an hour: a paused queue, a worker that answers the reaper but
- * cannot run a stage, or a backlog the 2-dispatch cap cannot clear (8
- * full-length stages of 15 minutes ahead of it). */
+/** The reaper's rounds for a stage overdue with no lease: in its first 15
+ * minutes past due it enqueues under the stage's own task name (tasks.ts,
+ * taskName), which Cloud Tasks refuses while that task still waits in the
+ * queue (nothing changes) and accepts if the enqueue was lost; each later
+ * 15 minutes is a name of its own. Cloud Tasks gives up on a task after its
+ * 5 deliveries (about 8 minutes of backoff when the worker cannot answer)
+ * and then holds its name for about an hour, so a round of 15 minutes
+ * replaces a task it gave up on within 20 minutes (15, plus the reaper's 5),
+ * well inside that hour. A stage that is only waiting its turn keeps its
+ * task and version; each round past the first adds at most one more task of
+ * the same version, which does nothing once one of the two has run (the
+ * worker takes a lease only for the current version, never over a lease). */
+export const REAP_ROUND_SECONDS = 900;
+/** A stage still overdue this long is stuck or the queue is far behind, and
+ * the reaper says so (voice_stage_overdue, which pages). A lost or abandoned
+ * task is replaced within 20 minutes, so a stage overdue an hour means every
+ * task is held up: a paused queue, a worker that answers the reaper but
+ * cannot run a stage, or a backlog the 2-dispatch cap cannot clear in an
+ * hour (more than 8 full-length stages of 15 minutes ahead of it). */
 export const OVERDUE_LINE_SECONDS = 3600;
 /** Each stt-raw/ write a stage makes (a window's audio, its kept
  * transcript) gets this long, counted from before the lease check that
@@ -1158,11 +1169,13 @@ export interface StageTaskRef {
   stage_version: number;
 }
 /** A stage's next try, recorded and to be enqueued for `at` (Cloud Tasks'
- * scheduleTime; omitted when due now). */
+ * scheduleTime; omitted when due now), under its round's name when the
+ * reaper enqueues it again (REAP_ROUND_SECONDS). */
 export interface NextTry {
   stage: "transcribe" | "summarize";
   task: StageTaskRef;
   at?: Date;
+  round?: number;
   waitSeconds: number;
 }
 
@@ -1210,10 +1223,14 @@ export function voiceWorkerStore(db: StoreDatabase) {
   };
   return {
     /** Takes the stage's lease. Answers why not when the task is stale (its
-     * version moved on), the recording or account is gone or closing, or
-     * another worker holds an unexpired lease. Every try is enqueued under a
-     * version of its own (release, reap and Retry move it on), so a task for
-     * the current version is the try that is due. */
+     * version moved on), the recording or account is gone or closing, or a
+     * try already holds the lease. The fence is the stage version, never a
+     * task's name: the reaper may enqueue one try under several names
+     * (REAP_ROUND_SECONDS), and only the first delivery takes the lease; a
+     * later one finds it taken (leased) or the version moved on (stale). A
+     * lease that expired (its worker died) is the reaper's to count as a
+     * failed try (stalled) before the next is recorded, so no delivery takes
+     * it over. */
     async acquire(
       stage: "transcribe" | "summarize",
       task: StageTaskRef,
@@ -1223,7 +1240,7 @@ export function voiceWorkerStore(db: StoreDatabase) {
         if (!locked) return { skip: "account_unavailable" };
         const row = (
           await tx.query(
-            sql`SELECT ${RECORDING_COLUMNS},(lease_expires_at IS NULL OR lease_expires_at<now()) AS free FROM voice_recordings WHERE user_id=${task.user_id} AND id=${task.recording_id} FOR UPDATE`,
+            sql`SELECT ${RECORDING_COLUMNS},lease_id IS NULL AS free FROM voice_recordings WHERE user_id=${task.user_id} AND id=${task.recording_id} FOR UPDATE`,
           )
         )[0];
         if (!row || row.deleted_at) return { skip: "not_found" };
@@ -1629,9 +1646,9 @@ export function voiceWorkerStore(db: StoreDatabase) {
     },
 
     /** Stages overdue (DUE): due over REAP_MARGIN_SECONDS ago with no live
-     * lease, the one looked at longest ago first (each look moves its
-     * updated_at), so every overdue stage gets its turn. Only active accounts
-     * not being deleted, so closed ones never fill the batch. */
+     * lease, oldest due first (voice_recordings_due serves the order). Only
+     * active accounts not being deleted, so closed ones never fill the
+     * batch. */
     async due(limit: number) {
       return db.query<{
         user_id: string;
@@ -1640,17 +1657,17 @@ export function voiceWorkerStore(db: StoreDatabase) {
       }>(sql`SELECT r.user_id,r.id,r.stage_version FROM voice_recordings r
         JOIN users u ON u.id=r.user_id JOIN voice_accounts a ON a.user_id=r.user_id
         WHERE ${DUE} AND u.status='active' AND NOT coalesce(a.deleting,false)
-        ORDER BY r.updated_at LIMIT ${limit}`);
+        ORDER BY r.next_attempt_at LIMIT ${limit}`);
     },
 
     /** One overdue stage, rechecked under the row lock. A lease that expired
      * (its worker died mid-try) is a failed try: the next is scheduled as
      * release schedules one (code stalled), or the stage fails once every
-     * slot is used. With no lease (its enqueue lost, or a task Cloud Tasks
-     * gave up on), the same try is given a new stage version, using no slot,
-     * and returned to enqueue with how long it has been due: it keeps its
-     * due time, so that stays measured, and its updated_at moves to now, so
-     * other overdue stages get their turn. Null when it left the row alone. */
+     * slot is used. With no lease (its task still waiting in the queue, its
+     * enqueue lost, or a task Cloud Tasks gave up on) nothing changes: the
+     * same try, its version and due time kept, is returned to enqueue under
+     * the name of its round (REAP_ROUND_SECONDS), with how long it has been
+     * due. Null when the stage moved on meanwhile. */
     async reap(row: { user_id: string; id: string; stage_version: number }) {
       return db.transaction(
         async (
@@ -1686,19 +1703,17 @@ export function voiceWorkerStore(db: StoreDatabase) {
             await failStage(tx, stage, row.user_id, row.id, "stalled");
             return { failed: stage, reason: "stalled" };
           }
-          const version = recording.stage_version + 1;
-          await tx.query(
-            sql`UPDATE voice_recordings SET stage_version=${version},updated_at=now() WHERE user_id=${row.user_id} AND id=${row.id}`,
-          );
+          const overdueSeconds = Math.max(0, Number(current.overdue));
           return {
             stage,
             task: {
               user_id: row.user_id,
               recording_id: row.id,
-              stage_version: version,
+              stage_version: recording.stage_version,
             },
+            round: Math.floor(overdueSeconds / REAP_ROUND_SECONDS),
             waitSeconds: 0,
-            overdueSeconds: Number(current.overdue),
+            overdueSeconds,
           };
         },
       );

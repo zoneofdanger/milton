@@ -227,12 +227,15 @@ again for its halves, checked against the hash it was planned from.
 - `POST /internal/voice/tasks/transcribe` and `…/summarize` take
   `{user_id, recording_id, stage_version}` (task names `<recording>-<stage>-<version>`,
   so a repeat enqueue is a no-op: Cloud Tasks refuses a second task of one name, 409,
-  while it holds the first and for about an hour after). Every try of a stage is
-  enqueued under a version of its own. A try leases the recording for 960 s under its
-  version; a task for an older version, a deleted recording or a closing account
-  answers 200 and does nothing, and a publish or release whose lease is no longer
-  current is discarded (200 `discarded`), so a late or duplicate delivery never
-  overwrites newer work. A task body
+  while it holds the first and for about an hour after; the reaper's later rounds add
+  `-r<round>`, below). Every try of a stage is recorded under a version of its own. A
+  try leases the recording for 960 s under its version, only when no lease is
+  recorded: the fence is the version, never a task's name, so of several deliveries
+  for one version only the first runs, and a later one answers 200 `leased` or
+  `stale`; a lease that expired is left for the reaper to count (`stalled`). A task
+  for an older version, a deleted recording or a closing account answers 200 and does
+  nothing, and a publish or release whose lease is no longer current is discarded (200
+  `discarded`), so a late or duplicate delivery never overwrites newer work. A task body
   that does not parse answers 200 (it never would on a retry) and prints one fixed line,
   `{"severity":"ERROR","message":"voice_task_invalid","stage":…}`, never its payload.
 - Transcribe reads each track and checks it is the file finalize recorded (its size
@@ -329,27 +332,31 @@ again for its halves, checked against the hash it was planned from.
   for active accounts not being deleted (the purge owns those):
   - is the only backstop for a lost stage: it takes up to 50 stages due more than 2
     minutes ago (`REAP_MARGIN_SECONDS`: every enqueue runs right after its commit and
-    gives up after 10 s) with no live lease, oldest due first, each rechecked under the
-    row lock. One whose lease expired (its worker died) uses a slot of the schedule
-    (`stalled`): its next try is recorded under a new version and enqueued, or it fails
-    once the schedule is used. One with no lease (its enqueue lost, or its task given
-    up on by Cloud Tasks after 5 deliveries the worker never answered) gets the same try
-    under a new stage version, using no slot, and that is enqueued: a task name of its
-    own, so it never waits for Cloud Tasks to free a name (about an hour after it gave
-    up on one), and the older task, if it arrives, is stale and does nothing. It keeps
-    its due time (so how overdue it is stays measured) and goes to the back of the
-    reaper's order (`updated_at`), so other overdue stages get their turn. A stage that
-    only waits its turn behind a backlog over 2 minutes long is given a new version too,
-    once a pass: its older task, when dispatched, answers 200 after one transaction, and
-    its new one is queued behind tasks made since. A stage scheduled for later or
-    running is left alone. Worst-case recovery, with the reaper every 5 minutes: a lost
-    enqueue or an abandoned task, about 7 minutes after it was due (2 + 5); a worker
-    that died, its lease (960 s) plus 5 minutes, about 21 minutes, before its next try
-    is scheduled. A stage still overdue an hour after it was due prints
-    `{"severity":"WARNING","message":"voice_stage_overdue","stage":…}` on each pass
-    (`OVERDUE_LINE_SECONDS`), which pages ([alerts](deploy/alerts.md)): only what
-    stops every new task too lasts that long (a paused queue, a worker that answers the
-    reaper but cannot run a stage, or a backlog of 8 full-length stages);
+    gives up after 10 s) with no live lease, oldest due first (`next_attempt_at`, which
+    `voice_recordings_due` serves), each rechecked under the row lock. One whose lease
+    expired (its worker died) uses a slot of the schedule (`stalled`): its next try is
+    recorded under a new version and enqueued, or it fails once the schedule is used.
+    One with no lease is enqueued again, its version and due time kept, under the name
+    of its round (`REAP_ROUND_SECONDS`, 15 minutes): in its first 15 minutes past due
+    the name is the stage's own task's, which Cloud Tasks refuses while that task
+    still waits in the queue (nothing changes: the stage keeps its place, its version
+    and its task) and accepts if the enqueue was lost; each later 15 minutes is a name
+    of its own (`-r1`, `-r2`, …), which gets past a name Cloud Tasks still holds for
+    about an hour after it gave up on a task (5 deliveries the worker never answered,
+    about 8 minutes of backoff). So, with the reaper every 5 minutes: a lost enqueue
+    is enqueued again within about 7 minutes of its due time (2 + 5); a task Cloud
+    Tasks gave up on is replaced within about 20 minutes of giving up (15 + 5); a
+    worker that died has its next try scheduled within its lease (960 s) plus 5
+    minutes, about 21 minutes. A stage that only waits its turn behind a busy worker
+    keeps its place and causes no new try; past its first round each round adds at most
+    one task of the same version, which answers 200 after one transaction if the first
+    has run (or runs the try and leaves the first to do nothing). A stage scheduled for
+    later or running is left alone. A stage still overdue an hour after it was due
+    prints `{"severity":"WARNING","message":"voice_stage_overdue","stage":…}` on each
+    pass (`OVERDUE_LINE_SECONDS`), which pages ([alerts](deploy/alerts.md)): every task
+    is held up (a paused queue, a worker that answers the reaper but cannot run a
+    stage) or the queue is more than an hour behind (over 8 full-length stages ahead of
+    it at 2 dispatches);
   - tombstones up to 50 uploads left in `uploading` over 24 hours;
   - clears up to 50 tombstones' storage (sessions ended, prefixes deleted, a listing
     empty) and sets `storage_cleared_at`, only for tombstones deleted at least 10

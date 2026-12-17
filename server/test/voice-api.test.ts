@@ -279,6 +279,7 @@ test("a recording goes from upload to a summarized transcript, syncs, renames, a
       {
         stage: "transcribe",
         task: { user_id: userId, recording_id: id, stage_version: 1 },
+        name: `${id}-transcribe-1`,
       },
     ]);
     // A second finalize changes nothing.
@@ -1910,7 +1911,7 @@ test("one retry schedule: each retryable failure answers 200 and waits its slot 
   }
 });
 
-test("the reaper enqueues an overdue stage again under a new version, the old task stale, saying so after an hour, and leaves one scheduled, running or just due; a pass whose enqueue fails finishes the others and answers 503", async () => {
+test("stages waiting behind a busy worker keep their versions and task names across reaper passes; one overdue past its first round gets a name of its own and, after an hour, says so; a pass whose enqueue fails finishes the others and answers 503", async () => {
   const f = await voiceFixture();
   const quiet = spyOn(console, "error").mockImplementation(() => {});
   const printed = spyOn(console, "log").mockImplementation(() => {});
@@ -1924,10 +1925,18 @@ test("the reaper enqueues an overdue stage again under a new version, the old ta
       );
       return id;
     };
-    // Three whose enqueue or task was lost an hour ago.
-    const overdue = [];
+    // Three queued 10 minutes ago behind a busy worker, their tasks still
+    // waiting; one whose task Cloud Tasks gave up on, due over an hour ago.
+    const waiting: string[] = [];
     for (let i = 0; i < 3; i++)
-      overdue.push(await stage(sql`next_attempt_at=now()-interval '1 hour'`));
+      waiting.push(
+        await stage(
+          sql`next_attempt_at=now()-make_interval(secs=>${600 + i * 10})`,
+        ),
+      );
+    const abandoned = await stage(
+      sql`next_attempt_at=now()-interval '61 minutes'`,
+    );
     // Due within the margin, scheduled for later, and running.
     const fresh = await stage(
       sql`next_attempt_at=now()-make_interval(secs=>${REAP_MARGIN_SECONDS - 30})`,
@@ -1936,6 +1945,20 @@ test("the reaper enqueues an overdue stage again under a new version, the old ta
     const running = await stage(
       sql`next_attempt_at=now()-interval '1 hour',lease_id=gen_random_uuid(),lease_expires_at=now()+interval '5 minutes'`,
     );
+    const versions = async () =>
+      Object.fromEntries(
+        (
+          await f.local.db.query<{ id: string; v: number }>(
+            sql`SELECT id,stage_version AS v FROM voice_recordings WHERE id IN (${sql.join(
+              [...waiting, abandoned].map((id) => sql`${id}::uuid`),
+              sql`,`,
+            )})`,
+          )
+        ).map((r) => [r.id, Number(r.v)]),
+      );
+    const before = await versions();
+    const first = (id: string) =>
+      f.tasks.queued.find((q) => q.task.recording_id === id)!;
     const queued = f.tasks.queued.length;
     const enqueue = f.tasks.queue.enqueue;
     let refused = 0;
@@ -1950,50 +1973,57 @@ test("the reaper enqueues an overdue stage again under a new version, the old ta
           headers: { [WORKER_SECRET_HEADER]: WORKER_SECRET },
         }),
       );
+    // Oldest due first: the abandoned stage's enqueue is the refused one.
     const failed = await reap();
     expect(failed.status).toBe(503);
     expect(await failed.json()).toEqual({
-      requeued: 2,
+      requeued: 3,
       abandoned: 0,
       cleared: 0,
       retained: 0,
       expired: 0,
       orphans: 0,
     });
-    const requeued = f.tasks.queued.slice(queued);
-    expect(requeued).toHaveLength(2);
-    for (const { task } of requeued) {
-      expect(overdue).toContain(task.recording_id);
-      // A new version, so a name of its own: never a name Cloud Tasks may
-      // still refuse. The first task, if it arrives, is stale.
-      const first = f.tasks.queued.findIndex(
-        (q) => q.task.recording_id === task.recording_id,
-      );
-      expect(task.stage_version).toBe(
-        f.tasks.queued[first]!.task.stage_version + 1,
-      );
-      expect((await f.runTask(first)).body).toEqual({ status: "stale" });
-    }
     f.tasks.queue.enqueue = enqueue;
-    // A stage stays overdue until a try runs, so the next pass enqueues all
-    // three again, the refused one too, and never the others.
     const clean = await reap();
     expect(clean.status).toBe(200);
-    expect((await clean.json()).requeued).toBe(3);
-    const again = f.tasks.queued
-      .slice(queued + 2)
-      .map((q) => q.task.recording_id);
-    expect(again.sort()).toEqual([...overdue].sort());
+    expect((await clean.json()).requeued).toBe(4);
+    // Nothing changed: each waiting stage was enqueued under its own task's
+    // name (which Cloud Tasks refuses while that task waits), its version
+    // kept, so it keeps its place in the queue.
+    expect(await versions()).toEqual(before);
+    const again = f.tasks.queued.slice(queued);
+    for (const id of waiting) {
+      const mine = again.filter((q) => q.task.recording_id === id);
+      expect(mine).toHaveLength(2);
+      for (const q of mine) expect(q.name).toBe(first(id).name);
+    }
+    // Past its first round, a name of its own, its version kept.
+    expect(
+      again.filter((q) => q.task.recording_id === abandoned).map((q) => q.name),
+    ).toEqual([`${first(abandoned).name}-r4`]);
     for (const id of [fresh, later, running])
-      expect(
-        f.tasks.queued.slice(queued).map((q) => q.task.recording_id),
-      ).not.toContain(id);
-    // Due an hour: each look says the stage is stuck.
+      expect(again.map((q) => q.task.recording_id)).not.toContain(id);
+    // Due an hour: each look says so.
     expect(
       printed.mock.calls
         .map(([line]) => String(line))
         .filter((line) => line.includes("voice_stage_overdue")),
-    ).toEqual(Array(6).fill(stageOverdueLine("transcribe")));
+    ).toEqual(Array(2).fill(stageOverdueLine("transcribe")));
+    // The waiting task runs the try; a second delivery of it does nothing.
+    const index = f.tasks.queued.indexOf(first(waiting[0]!));
+    expect((await f.runTask(index)).body).toEqual({
+      status: "transcript_ready",
+    });
+    expect(
+      (
+        await f.runTask(
+          f.tasks.queued.lastIndexOf(
+            again.find((q) => q.task.recording_id === waiting[0])!,
+          ),
+        )
+      ).body,
+    ).toEqual({ status: "stale" });
   } finally {
     quiet.mockRestore();
     printed.mockRestore();

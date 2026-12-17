@@ -220,8 +220,9 @@ export const stageWaitingLine = (
     reason,
   });
 
-/** The line the reaper prints for each stage it enqueues again that has
- * been due for OVERDUE_LINE_SECONDS or more (store.ts). A WARNING;
+/** The line the reaper prints, on each pass, for each stage it enqueues
+ * again that has been due for OVERDUE_LINE_SECONDS or more (store.ts): every
+ * task is held up, or the queue is more than an hour behind. A WARNING;
  * milton-voice-stage-overdue counts it and pages. Fixed codes only. */
 export const stageOverdueLine = (stage: "transcribe" | "summarize") =>
   JSON.stringify({
@@ -283,9 +284,14 @@ export function createVoiceWorker(
   };
 
   /** Queues a stage's next try, recorded first: a lost enqueue is queued
-   * again by the reaper once the try is overdue (store.ts, DUE). */
-  const enqueue = (next: NextTry) =>
-    deps.tasks.enqueue(next.stage, next.task, next.at ? { at: next.at } : {});
+   * again by the reaper once the try is overdue (store.ts, DUE), under the
+   * name of its round. */
+  const enqueue = (next: NextTry, signal?: AbortSignal) =>
+    deps.tasks.enqueue(next.stage, next.task, {
+      ...(next.at ? { at: next.at } : {}),
+      ...(next.round ? { round: next.round } : {}),
+      ...(signal ? { signal } : {}),
+    });
 
   /** Deletes a live recording's stored audio (every track and window under
    * its prefixes) and forgets it once confirmed gone, if it is still in a
@@ -579,7 +585,8 @@ export function createVoiceWorker(
    * one failure never ends the pass:
    * - takes up overdue stages: one whose worker died (lease expired) gets
    *   its next try from the schedule, or fails once it is used up; one with
-   *   no lease gets the same try under a new stage version, enqueued;
+   *   no lease is enqueued again, its version kept, under its round's name
+   *   (store.ts, REAP_ROUND_SECONDS);
    * - tombstones uploads abandoned over a day;
    * - clears tombstones' storage (sessions ended, objects deleted, checked
    *   empty) before marking it cleared;

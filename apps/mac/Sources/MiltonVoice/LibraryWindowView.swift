@@ -123,9 +123,13 @@ struct RecordingDetailView: View {
     @State private var detail: RecordingDetail?
     /// Why the detail could not be loaded: shown in place of it.
     @State private var loadError: String?
-    @State private var names: [String: String] = [:]
+    /// Speaker names the person typed and has not had accepted yet, by speaker: kept across
+    /// reloads until Milton's name for that speaker is what they typed.
+    @State private var drafts: [String: String] = [:]
     @State private var confirmDelete = false
     @State private var loading = true
+    /// Numbers each load, so only the latest one's answer is shown.
+    @State private var loads = 0
     /// The transcript file sync wrote for it, if it is in the transcripts folder.
     @State private var file: URL?
 
@@ -139,17 +143,25 @@ struct RecordingDetailView: View {
     /// This account's local recording behind it, while it is not yet safely on Milton.
     var held: RecoveryJournal.Recording? { (model.attention + model.waiting).first { $0.serverID == id } }
 
-    /// Runs one action at a time; what it came to goes beside the action row, and the detail
-    /// reloads after it unless `reload` is false.
+    /// Runs one action at a time; what it came to goes beside the action row. Unless
+    /// `reload` is false the detail then reloads once: an action that changed Milton syncs,
+    /// and a new version of the recording reloads it (`version`); only when no new version
+    /// came does the action reload it itself.
     private func run(_ key: String? = nil, reload: Bool = true, then: (@MainActor (ActionResult) -> Void)? = nil,
                      _ action: @escaping @MainActor () async -> ActionResult) {
         let id = id, model = model
+        let before = detail?.syncSeq
         model.perform(key ?? self.key, title: detail?.title ?? "Untitled recording",
                       // Its detail is the one on screen now: not merely still in the library.
                       stillShown: { model.displayedDetail == id },
                       then: { result in
                           then?(result)
-                          if reload { Task { await load() } }
+                          guard reload else { return }
+                          Task {
+                              let now = await model.libraryVersion(id)
+                              if let now, let before, now > before { return } // the new version reloads it
+                              await load()
+                          }
                       }, action)
     }
 
@@ -175,7 +187,11 @@ struct RecordingDetailView: View {
         }
         .background(Theme.surface)
         .foregroundStyle(Theme.ink)
-        .task(id: version) { await load() }
+        .task(id: version) {
+            // Already showing this version or a newer one (an action's own reload got there first).
+            if let version, let shown = detail?.syncSeq, shown >= version { return }
+            await load()
+        }
         .confirmationDialog("Delete this recording everywhere?", isPresented: $confirmDelete) {
             Button("Delete", role: .destructive) {
                 // The detail stays until Milton has deleted it; a failure is said beside the
@@ -194,7 +210,8 @@ struct RecordingDetailView: View {
 
     /// Everything above the transcript's rows, ending with the Transcript title.
     @ViewBuilder private var header: some View {
-        if loading { ProgressView() }
+        // Only before anything is shown: a reload never moves the header.
+        if loading && detail == nil { ProgressView() }
         if let loadError {
             Text(loadError).font(.caption).foregroundStyle(Theme.stampRed)
             Button("Try again") { Task { await load() } }.controlSize(.small)
@@ -220,19 +237,34 @@ struct RecordingDetailView: View {
         }
     }
 
+    /// Loads the detail. Loads start from version changes, Try again and actions in any
+    /// order: only the latest one's answer is used, and never one older than the version shown.
     private func load() async {
+        loads += 1
+        let mine = loads
         loading = true
-        switch await model.detail(id) {
+        let answer = await model.detail(id)
+        let found = await model.fileURL(id)
+        guard mine == loads else { return } // a newer load is under way; its answer is the one shown
+        loading = false
+        switch answer {
         case .success(let d):
+            if let shown = detail, d.syncSeq < shown.syncSeq { return } // older than what is shown
             detail = d
             loadError = nil
+            // A typed name stays until Milton holds it; one Milton now holds is no longer a draft.
+            for s in d.speakers where drafts[s.id] == (s.displayName ?? "") { drafts[s.id] = nil }
         case .failure(let f):
             // A detail already shown stays; the failure is said above it.
             loadError = f.message
         }
-        file = await model.fileURL(id)
-        names = Dictionary(uniqueKeysWithValues: (detail?.speakers ?? []).map { ($0.id, $0.displayName ?? "") })
-        loading = false
+        file = found
+    }
+
+    /// What a speaker is called: the name Milton holds when the person set one, else "You"
+    /// for the person recorded and Milton's label for anyone else.
+    static func label(_ s: Speaker) -> String {
+        s.role == "self" && (s.displayName ?? "").isEmpty ? "You" : s.name
     }
 
     @ViewBuilder private func actions(_ d: RecordingDetail) -> some View {
@@ -279,10 +311,13 @@ struct RecordingDetailView: View {
     @ViewBuilder private func speakers(_ d: RecordingDetail) -> some View {
         ForEach(d.speakers) { s in
             HStack(alignment: .firstTextBaseline) {
-                Text(s.role == "self" ? "You" : s.name).frame(width: 110, alignment: .leading)
-                TextField("Name", text: Binding(get: { names[s.id] ?? "" }, set: { names[s.id] = $0 }))
+                Text(Self.label(s)).frame(width: 110, alignment: .leading)
+                TextField("Name", text: Binding(get: { drafts[s.id] ?? s.displayName ?? "" }, set: { drafts[s.id] = $0 }))
                     .textFieldStyle(.roundedBorder).frame(maxWidth: 180)
-                    .onSubmit { rename(s.id, to: (names[s.id] ?? "").isEmpty ? nil : names[s.id]) }
+                    .onSubmit {
+                        let typed = drafts[s.id] ?? s.displayName ?? ""
+                        rename(s.id, to: typed.isEmpty ? nil : typed)
+                    }
                 if let suggested = s.suggestedName, s.displayName == nil {
                     Button("Accept \"\(suggested)\"") { rename(s.id, to: suggested) }
                     .controlSize(.small)
@@ -298,7 +333,7 @@ struct RecordingDetailView: View {
     /// The transcript's rows, one per turn: placed straight in the body's lazy stack, not in
     /// a container of their own, so only those on screen are laid out.
     @ViewBuilder private func transcript(_ d: RecordingDetail) -> some View {
-        let names = Dictionary(uniqueKeysWithValues: d.speakers.map { ($0.id, $0.role == "self" ? "You" : $0.name) })
+        let names = Dictionary(uniqueKeysWithValues: d.speakers.map { ($0.id, Self.label($0)) })
         ForEach(d.segments, id: \.seq) { seg in
             (Text("[\(clock(Double(seg.startMs) / 1000))] ").font(Theme.mono(11)).foregroundColor(Theme.muted)
                 + Text("\(seg.speakerId.flatMap { names[$0] } ?? "Speaker"): ").bold()

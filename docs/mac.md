@@ -144,7 +144,12 @@ signed for distribution yet; the voice API it calls has been live since 2026-12-
   rendered with every link removed, so model or transcript text never becomes a clickable
   URL. The open recording follows the journal: when a sync brings a newer version of it
   (its transcript or summary arrived, it was renamed; a rename here syncs as soon as
-  Milton accepts it) its detail loads again, and when it
+  Milton accepts it) its detail loads again. Loads answer in any order: only the latest
+  one's answer is used, never one older than the version shown, and an action reloads the
+  detail itself only when no newer version has come by sync. A reload keeps what is shown
+  (the spinner appears only before anything is), and a speaker name typed but not yet
+  held by Milton stays in its field across reloads. A speaker is shown by the name the
+  person gave them, the person recorded as "You" only until named. When it
   is deleted (here, on the web or elsewhere), the account changes or the person signs out,
   it closes.
 - Settings: sign in with Milton (in the browser), sign out; the
@@ -693,4 +698,7 @@ Checked only by hand or not at all, because tests cannot reach the hardware or s
   tested there (which library may be shown, the upload status counts, Delete
   everywhere's outcome and the entry it keeps from before it starts); the detail's reload and
   close, which control a result belongs to, and the mapping of outcomes to words, are not;
+  nor are the detail's ordering of loads and its typed speaker names kept across reloads,
+  the speakers' labels, the account switch clearing what was shown, the kept-edit list,
+  and the sync engine replaced only after the old run stops;
 - notarization, Developer ID signing and the app's look on screen.

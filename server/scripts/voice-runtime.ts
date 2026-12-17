@@ -218,8 +218,11 @@ export function drift(desired: VoiceRuntime, live: Described): string[] {
       );
     // spec.template is the latest created revision: one that failed to start
     // leaves the one before ready and serving, so the settings above are a
-    // revision that serves nothing.
-    if (status.latestCreatedRevisionName !== latest)
+    // revision that serves nothing. A status without the field cannot say,
+    // and says so rather than reading as not ready.
+    if (status.latestCreatedRevisionName === undefined)
+      out.push(`${name}: the status has no latestCreatedRevisionName`);
+    else if (status.latestCreatedRevisionName !== latest)
       out.push(`${name}: the latest revision is not ready`);
   }
   const queue = obj(live.queue);

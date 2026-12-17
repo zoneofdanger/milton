@@ -242,6 +242,12 @@ test("the drift check names each setting production does not hold, and never a v
   expect(drift(settings, failed)).toEqual([
     "milton-voice: the latest revision is not ready",
   ]);
+  // A status without the field is named as such, not as not ready.
+  delete (failed.services["milton-voice"]!.service as any).status
+    .latestCreatedRevisionName;
+  expect(drift(settings, failed)).toEqual([
+    "milton-voice: the status has no latestCreatedRevisionName",
+  ]);
   expect(lines.join("\n")).not.toContain("secret");
   // The invoker check disabled on the worker opens it to anyone, though its
   // policy binds no allUsers; on the public API it changes nothing.

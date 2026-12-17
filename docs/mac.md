@@ -169,6 +169,11 @@ signed for distribution yet; the voice API it calls has been live since 2026-12-
   Time Machine. It holds recordings, segments, anchors, device restarts, upload sessions with
   their confirmed offsets, each FLAC's size, SHA-256 and CRC32C, and per account and
   transcripts folder the sync cursor, manifest and failed items. It holds no token or key.
+  Once a recording's audio is gone (finalized, or discarded), every file first, its
+  segment, anchor and device-restart rows are deleted in the transaction that records it,
+  so the journal does not grow with every recording ever made; the recording row and its
+  upload rows stay. Packaging reads anchors and device restarts through indexes on the
+  recording (and track and sample index).
 - The journal has one schema, created whole in a new file and recorded there by its
   SHA-256, so any change to the schema is a different schema. Until launch nothing is
   migrated: a journal with another schema was written by a different build, and the app

@@ -189,7 +189,7 @@ public final class RecoveryJournal: @unchecked Sendable {
       recording_id TEXT NOT NULL REFERENCES recordings(id),
       track TEXT NOT NULL CHECK (track IN ('mic','system')), seq INTEGER NOT NULL,
       path TEXT NOT NULL, start_sample INTEGER NOT NULL,
-      state TEXT NOT NULL CHECK (state IN ('open','sealed','recovered','deleted')),
+      state TEXT NOT NULL CHECK (state IN ('open','sealed','recovered')),
       frames_durable INTEGER NOT NULL DEFAULT 0, frames_final INTEGER, sha256 TEXT,
       UNIQUE(recording_id, track, seq));
     CREATE TABLE anchors(
@@ -227,6 +227,8 @@ public final class RecoveryJournal: @unchecked Sendable {
       title TEXT, recorded_at TEXT, duration_ms INTEGER, deleted INTEGER NOT NULL DEFAULT 0,
       PRIMARY KEY(account, recording_id));
     CREATE INDEX library_items_newest ON library_items(account, deleted, recorded_at DESC, recording_id);
+    CREATE INDEX anchors_by_track ON anchors(recording_id, track, sample_index);
+    CREATE INDEX route_changes_by_recording ON route_changes(recording_id);
     """
 
     deinit { sqlite3_close_v2(db) }
@@ -757,13 +759,18 @@ public final class RecoveryJournal: @unchecked Sendable {
     }
 
     /// Deletes a recording's audio (segments, FLACs and its whole folder, so nothing an
-    /// interrupted step wrote stays behind) and marks it so in the journal.
+    /// interrupted step wrote stays behind) and marks it so in the journal. Only once every
+    /// file is gone, and in the same transaction, its segment, anchor and route-change rows
+    /// are deleted: nothing reads them without the audio, and kept they would grow the journal
+    /// by every recording ever made (an hour adds 360 anchors per track).
     public func deleteLocalAudio(_ id: String) throws {
         for path in try localAudioFiles(id) { try FileManager.default.removeItem(atPath: path) }
         let dir = recordingDirectory(id)
         if FileManager.default.fileExists(atPath: dir.path) { try FileManager.default.removeItem(at: dir) }
         try transaction {
-            try run("UPDATE segments SET state='deleted' WHERE recording_id=?", [.text(id)])
+            for table in ["segments", "anchors", "route_changes"] {
+                try run("DELETE FROM \(table) WHERE recording_id=?", [.text(id)])
+            }
             try run("UPDATE uploads SET state='deleted' WHERE recording_id=?", [.text(id)])
         }
     }

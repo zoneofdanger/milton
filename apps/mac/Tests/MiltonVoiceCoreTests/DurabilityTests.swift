@@ -80,6 +80,40 @@ final class JournalTests: TempDirTestCase {
         XCTAssertEqual(try j.localAudioFiles(s.id), [])
     }
 
+    /// Once a recording's audio is gone (discarded here; finalized takes the same step), its
+    /// segment, anchor and route-change rows go with it, leaving every other recording's, and
+    /// packaging reads anchors and route changes through an index, not a scan.
+    func testARecordingsRowsGoWithItsAudioAndPackagingReadsAnIndex() throws {
+        let j = try RecoveryJournal(directory: tmp.appendingPathComponent("j"))
+        func clocked() throws -> RecordingSession {
+            let s = try RecordingSession(journal: j, captureMode: .micOnly)
+            try s.addAnchor(track: "mic", sampleIndex: 0, hostTime: 1_000)
+            try s.append(track: "mic", samples: TestSignal.block(track: "mic", from: 0, count: 16_000))
+            try s.addAnchor(track: "mic", sampleIndex: 16_000, hostTime: 2_000)
+            try s.addDiscontinuity(track: "mic", kind: "default_input_changed", detail: "test", hostTime: 2_000)
+            try s.sealAll(reason: "user_stop")
+            return s
+        }
+        let gone = try clocked(), kept = try clocked()
+        func rows(_ id: String) throws -> [Int64] {
+            try ["segments", "anchors", "route_changes"].map {
+                try j.query("SELECT COUNT(*) FROM \($0) WHERE recording_id=?", [.text(id)]).first?.first?.int ?? -1
+            }
+        }
+        XCTAssertEqual(try rows(gone.id), [1, 2, 1])
+        XCTAssertTrue(try j.discard(gone.id, reason: "user_discard"))
+        XCTAssertEqual(try rows(gone.id), [0, 0, 0])
+        XCTAssertEqual(try rows(kept.id), [1, 2, 1])
+
+        for sql in ["SELECT sample_index, host_time FROM anchors WHERE recording_id=? AND track=? ORDER BY sample_index",
+                    "SELECT mic_sample FROM route_changes WHERE recording_id=? AND mic_sample IS NOT NULL ORDER BY mic_sample"] {
+            let plan = try j.query("EXPLAIN QUERY PLAN " + sql, sql.contains("track=?") ? [.text("x"), .text("mic")] : [.text("x")])
+                .compactMap { $0.last?.text }.joined(separator: "; ")
+            XCTAssertTrue(plan.contains("USING INDEX") || plan.contains("USING COVERING INDEX"), plan)
+            XCTAssertFalse(plan.contains("SCAN anchors") || plan.contains("SCAN route_changes"), plan)
+        }
+    }
+
     /// Discard removes only this Mac's files, so what it says depends on whether Milton has a
     /// copy: none until an upload completed, maybe once every byte went up or finalize was
     /// asked (paused over quota, failed there), and none again once Milton deleted it. Driven

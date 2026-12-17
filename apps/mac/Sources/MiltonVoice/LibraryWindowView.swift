@@ -184,7 +184,7 @@ struct RecordingDetailView: View {
                 // server id given to it meanwhile does not change.
                 let id = id, model = model, onDeleted = onDeleted, localID = held?.id
                 run(reload: false, then: { if $0 == .ok { onDeleted() } }) {
-                    if let localID { await model.deleteHeld(localID) } else { await model.delete(id) }
+                    if let localID { await model.deleteHeld(localID, shownAs: id) } else { await model.delete(id) }
                 }
             }
         } message: {

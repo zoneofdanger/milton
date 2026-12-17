@@ -1011,10 +1011,14 @@ final class AppModel {
     /// Delete everywhere on a recording this Mac holds, by its local id: whatever server id
     /// it has by the time its upload has stopped is the one deleted on Milton
     /// (`LocalStore.deleteEverywhere(localID:account:)`), never one a row drawn earlier showed.
-    func deleteHeld(_ localID: String) async -> ActionResult {
+    /// `shownAs`: the server id it was chosen under in the library's detail, deleted too if the
+    /// recording has another by then.
+    func deleteHeld(_ localID: String, shownAs chosen: String? = nil) async -> ActionResult {
         guard let store else { return .failed("Not deleted: the recordings on this Mac cannot be read.") }
         guard let account = accountKey else { return .failed("Not deleted: sign in to the account it belongs to.") }
-        return await delete({ $0.localID == localID }) { await store.deleteEverywhere(localID: localID, account: account) }
+        return await delete({ $0.localID == localID || $0.serverID == chosen }) {
+            await store.deleteEverywhere(localID: localID, account: account, shownAs: chosen)
+        }
     }
 
     /// Delete on Milton again, for an entry still on Milton: as the account it was chosen for.

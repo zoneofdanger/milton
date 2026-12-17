@@ -321,9 +321,21 @@ public actor LocalStore {
     /// in between (`UploadManager.discardForDeletion`), its server id is read as it is now,
     /// the entry is noted for that id, and this Mac's copy is discarded; the DELETE goes to
     /// that id. As `deleteEverywhere(serverID:account:)` otherwise.
-    public func deleteEverywhere(localID: String, account: String) async -> DeleteOutcome {
-        await deleteHeld(localID, account: account, expecting: nil)
+    ///
+    /// `shownAs`: the server id the person chose it under (the library's detail of a recording
+    /// this Mac holds). If the recording has another id by the time it is deleted, the one
+    /// chosen is deleted on Milton too, so neither copy stays there; it is done only when both are.
+    public func deleteEverywhere(localID: String, account: String, shownAs chosen: String? = nil) async -> DeleteOutcome {
+        let outcome = await deleteHeld(localID, account: account, expecting: nil)
             ?? .notDeleted("it changed meanwhile") // only with an `expecting` id
+        guard let chosen, let now = (try? journal.recording(localID))??.serverID, now != chosen else { return outcome }
+        let other = await deleteEverywhere(serverID: chosen, account: account)
+        switch (outcome, other) {
+        case (.notDeleted, _), (_, .deleted): return outcome
+        case (_, .deletedLeavingLocal): return outcome
+        case (.deleted, .notDeleted(let why, _)), (.deletedLeavingLocal, .notDeleted(let why, _)):
+            return .notDeleted(why, localRemoved: outcome == .deleted)
+        }
     }
 
     /// The recording's server id was not `expecting` once its upload had stopped.

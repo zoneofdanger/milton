@@ -121,11 +121,19 @@ public actor UploadManager {
     /// deleted (`RecoveryJournal.discard`). Returns false when there was nothing to discard.
     @discardableResult
     public func discard(_ id: String, reason: String?) async throws -> Bool {
-        if let task = running[id] {
+        await stopDrive(id)
+        return try journal.discard(id, reason: reason)
+    }
+
+    /// Cancels the drive of `id` in flight and waits for it, and for any started while this
+    /// waited (a Retry let in by the wait): on return none is running, and none can start
+    /// before the caller's next suspension.
+    private func stopDrive(_ id: String) async {
+        while let task = running[id] {
             task.cancel()
             _ = await task.value
+            if running[id] == task { running[id] = nil } // finished: its own clean-up may not have run yet
         }
-        return try journal.discard(id, reason: reason)
     }
 
     /// What Delete everywhere's local half came to (`discardForDeletion`).
@@ -148,10 +156,7 @@ public actor UploadManager {
     /// Throws, with nothing deleted, if it is being written, the journal cannot be read or
     /// `note` refuses.
     public func discardForDeletion(_ id: String, note: @Sendable (RecoveryJournal.Recording) throws -> Void) async throws -> DeletionStart {
-        if let task = running[id] {
-            task.cancel()
-            _ = await task.value
-        }
+        await stopDrive(id)
         let begun = try journal.beginDeletion(id, reason: "deleted", note: note)
         var leftHere: String?
         if begun.marked {
@@ -195,7 +200,7 @@ public actor UploadManager {
         let task = Task { await self.drive(id, expectedAccountKey: expectedAccountKey, ask: ask) }
         running[id] = task
         let outcome = await task.value
-        running[id] = nil
+        if running[id] == task { running[id] = nil } // a Discard may have cleared it and a new drive begun
         return outcome
     }
 

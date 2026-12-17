@@ -400,7 +400,7 @@ signed for distribution yet; the voice API it calls has been live since 2026-12-
   `UPDATE … WHERE state IN (…)`, so a step that finishes after a network call never
   overwrites what a Discard, a Delete or a sync did meanwhile; that step stops instead.
   Discard and Delete everywhere go through the uploader, which first cancels any upload of
-  that recording in flight and waits for it to stop. A chunk `PUT` that cancelling cuts
+  that recording in flight and waits for it to stop (and for any a Retry started meanwhile). A chunk `PUT` that cancelling cuts
   short stops the upload at once: it is not a dropped connection, so it is never retried,
   paused on or probed.
 - A recording's server id can change under it (a new one when an upload session expires,
@@ -409,8 +409,9 @@ signed for distribution yet; the voice API it calls has been live since 2026-12-
   its upload, then in one journal transaction reads the server id it has now, notes the
   deletion for that id and marks it `discarding` (after which no id is ever given to it),
   discards this Mac's copy and sends the DELETE for that id
-  (`LocalStore.deleteEverywhere(localID:account:)`). Delete in the library's detail goes
-  this way when this Mac holds the recording shown; otherwise, as Delete on Milton again
+  (`LocalStore.deleteEverywhere(localID:account:shownAs:)`). Delete in the library's detail
+  goes this way when this Mac holds the recording shown, and if the recording has another
+  id by then, the id shown is deleted on Milton too, done only when both are; otherwise, as Delete on Milton again
   does, it deletes the server id chosen, and a local recording that had that id is deleted
   with it only if it still has it once its upload has stopped. A sync tombstone, opening an
   upload's sessions and marking finalize asked each act only while the recording still has

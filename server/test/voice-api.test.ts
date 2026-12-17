@@ -36,7 +36,7 @@ import {
   RETRY_SECONDS,
   SYNC_CONTENT_BATCH,
 } from "../src/voice/store";
-import { transcribeRecording } from "../src/voice/transcribe";
+import { SPLIT_FLOOR_MS, transcribeRecording } from "../src/voice/transcribe";
 import {
   parseSummaryResponse,
   SummarizeError,
@@ -1665,7 +1665,7 @@ test("a try that runs out of time keeps what finished and goes on at once, using
   }
 });
 
-test("a window whose reply is cut off is split once, into three pieces at its pauses, stitched and kept, and not paid for whole again; a piece cut off fails", async () => {
+test("a window whose reply is cut off is split into three pieces at its pauses, stitched and kept, and not paid for whole again; a piece cut off is split again down to the floor, below which it fails", async () => {
   const f = await voiceFixture();
   const quiet = spyOn(console, "log").mockImplementation(() => {});
   try {
@@ -1722,7 +1722,53 @@ test("a window whose reply is cut off is split once, into three pieces at its pa
     expect(segments.map((s) => s.text)).toEqual([
       "Fictional mic words about lunch.",
     ]);
-    // A piece cut off again is a real failure.
+    // A piece cut off again is split again while it sends at least
+    // SPLIT_FLOOR_MS. Each cut-off reply keeps a marker, and keeping one is
+    // progress: a try whose only gain was the window's marker uses no slot,
+    // and no try pays for a cut-off call twice.
+    const failOnce = new Set([80_505, 69_990]);
+    f.provider.provider.transcribeTrack = async (input) => {
+      if (input.durationMs >= SPLIT_FLOOR_MS) {
+        f.provider.calls.push(input);
+        throw new TranscriptionError("truncated", false, undefined, true);
+      }
+      if (failOnce.delete(input.durationMs)) {
+        f.provider.calls.push(input);
+        throw new TranscriptionError("http_error", true, 503);
+      }
+      return transcribe(input);
+    };
+    const again = await f.upload(token, { mic: long });
+    await f.call(token, "POST", `/v1/recordings/${again.id}/finalize`);
+    const from = f.provider.calls.length;
+    expect((await f.runTask(f.tasks.queued.length - 1)).body).toEqual({
+      status: "retry",
+    });
+    const [kept] = await f.local.db.query<{ attempts: number }>(
+      sql`SELECT attempts FROM voice_recordings WHERE id=${again.id}`,
+    );
+    expect(kept!.attempts).toBe(0);
+    expect((await f.runTask(f.tasks.queued.length - 1)).body).toEqual({
+      status: "retry",
+    });
+    expect((await f.runTask(f.tasks.queued.length - 1)).body).toEqual({
+      status: "transcript_ready",
+    });
+    // The window, then its second piece (120 s, at the floor), each cut off
+    // once and never sent again; that piece's own pieces stitched in.
+    expect(
+      f.provider.calls.slice(from).map((c) => [c.offsetMs, c.durationMs]),
+    ).toEqual([
+      [0, 180_000],
+      [0, 80_505],
+      [0, 80_505],
+      [50_505, 120_000],
+      [50_505, 69_990],
+      [50_505, 69_990],
+      [90_495, 80_010],
+      [140_505, 39_495],
+    ]);
+    // A piece cut off below SPLIT_FLOOR_MS is a real failure.
     f.provider.provider.transcribeTrack = async (input) => {
       f.provider.calls.push(input);
       throw new TranscriptionError("truncated", false, undefined, true);
@@ -1732,7 +1778,7 @@ test("a window whose reply is cut off is split once, into three pieces at its pa
     expect((await f.runTask(f.tasks.queued.length - 1)).body).toEqual({
       status: "failed",
     });
-    expect(f.provider.calls.slice(5).map((c) => c.durationMs)).toEqual([
+    expect(f.provider.calls.slice(-2).map((c) => c.durationMs)).toEqual([
       180_000, 80_505,
     ]);
   } finally {

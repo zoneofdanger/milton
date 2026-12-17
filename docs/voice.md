@@ -286,15 +286,17 @@ once its windows end (detached, not left for the collector).
   finished is kept, and a try that kept a new window made progress, so its next try is
   due at once (`continued`), uses no slot and prints nothing. A try out of time that
   kept nothing uses a slot as `deadline`. A reply cut off at the model's output limit
-  (`truncated`) would be cut off again, so that window is split once into pieces of at
+  (`truncated`) would be cut off again, so that window is split into pieces of at
   most about half its audio, planned as a track's windows are (cut at pauses, sharing
   30 s for stitching, so two pieces or more, often three), each kept under its part
-  number, transcribed one after the other and stitched; a window too short to split,
-  or a piece cut off again, fails. Any call whose successful reply arrived counts its
+  number, transcribed one after the other and stitched; a piece cut off again is split
+  the same way while it sends at least `SPLIT_FLOOR_MS` (its comment gives the
+  reasoning, a judgement, not a measurement), and one shorter that is cut off fails. Any call whose successful reply arrived counts its
   audio seconds as sent, whatever was wrong with the reply (cut off, blocked, unreadable,
   or stopped by a deadline while its body was read), as the provider billed it; an
-  error status counts nothing. A cut-off whole window's kept marker sends a retry
-  straight to the pieces. A window or piece whose reply the model refused (`blocked`)
+  error status counts nothing. A cut-off window's or piece's kept marker sends a retry
+  straight to its pieces, so no try pays for the same cut-off call twice, and keeping
+  one where none was is progress, as a kept transcript is. A window or piece whose reply the model refused (`blocked`)
   keeps a marker too, so a Retry within the bucket's one day fails it again without
   paying for it again. Known limit: one blocked window fails the whole recording, the
   rest of its transcript unpublished; publishing around a gap is not built, as a

@@ -194,15 +194,16 @@ final class AppModel {
 
     /// Runs an action pressed in a held recording's row; its result outlives the row.
     func perform(on r: RecoveryJournal.Recording, _ action: @escaping @MainActor () async -> ActionResult) {
-        let id = r.id, serverID = r.serverID
+        let id = r.id
         perform(id, title: r.title ?? "Recording", stillShown: { [weak self] in
             guard let self else { return false }
             // Listed in the menu (where the outcomes are listed too), or in the library's On
             // this Mac while the window is open: rows waiting to upload are only there.
             return (self.cleanup + self.attention + self.unowned).contains { $0.id == id }
                 || (self.libraryOpen && (self.onThisMac + self.otherAccount).contains { $0.id == id })
-                // Delete everywhere Milton has not confirmed: its entry there says why.
-                || self.stillOnMilton.contains { $0.serverID == serverID }
+                // Delete everywhere Milton has not confirmed: its entry there says why. Found by
+                // the local id, since the server id this row showed may have changed.
+                || self.stillOnMilton.contains { $0.localID == id }
         }, action)
     }
 
@@ -1004,21 +1005,32 @@ final class AppModel {
         guard let store else { return .failed("Not deleted: the recordings on this Mac cannot be read.") }
         // The account shown when the person chose Delete: it alone may delete it.
         guard let account = accountKey else { return .failed("Not deleted: sign in to the account it belongs to.") }
-        return await delete(id, as: account, in: store)
+        return await delete({ $0.serverID == id }) { await store.deleteEverywhere(serverID: id, account: account) }
+    }
+
+    /// Delete everywhere on a recording this Mac holds, by its local id: whatever server id
+    /// it has by the time its upload has stopped is the one deleted on Milton
+    /// (`LocalStore.deleteEverywhere(localID:account:)`), never one a row drawn earlier showed.
+    func deleteHeld(_ localID: String) async -> ActionResult {
+        guard let store else { return .failed("Not deleted: the recordings on this Mac cannot be read.") }
+        guard let account = accountKey else { return .failed("Not deleted: sign in to the account it belongs to.") }
+        return await delete({ $0.localID == localID }) { await store.deleteEverywhere(localID: localID, account: account) }
     }
 
     /// Delete on Milton again, for an entry still on Milton: as the account it was chosen for.
     func deleteOnMiltonAgain(_ item: LocalStore.StillOnMilton) async -> ActionResult {
         guard let store else { return .failed("Not deleted: the recordings on this Mac cannot be read.") }
-        return await delete(item.serverID, as: item.account, in: store)
+        let id = item.serverID
+        return await delete({ $0.serverID == id }) { await store.deleteEverywhere(serverID: id, account: item.account) }
     }
 
-    private func delete(_ id: String, as account: String, in store: LocalStore) async -> ActionResult {
-        let outcome = await store.deleteEverywhere(serverID: id, account: account)
+    /// `entry`: finds the deletion's entry still on Milton, if one is listed after.
+    private func delete(_ entry: (LocalStore.StillOnMilton) -> Bool, _ deletion: () async -> LocalStore.DeleteOutcome) async -> ActionResult {
+        let outcome = await deletion()
         await refreshAuthState()
         await syncNow()
         await refreshLocal() // a sync that cannot run leaves the list as the deletion left it
-        let listed = stillOnMilton.contains { $0.serverID == id } ? " It stays listed until Milton confirms the deletion." : ""
+        let listed = stillOnMilton.contains(where: entry) ? " It stays listed until Milton confirms the deletion." : ""
         switch outcome {
         case .deleted: return .ok
         case .deletedLeavingLocal(let why):

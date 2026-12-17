@@ -180,8 +180,12 @@ struct RecordingDetailView: View {
             Button("Delete", role: .destructive) {
                 // The detail stays until Milton has deleted it; a failure is said beside the
                 // actions, or listed under On this Mac if the detail has closed meanwhile.
-                let id = id, model = model, onDeleted = onDeleted
-                run(reload: false, then: { if $0 == .ok { onDeleted() } }) { await model.delete(id) }
+                // This Mac's recording behind it, if any, is named by its local id, which a new
+                // server id given to it meanwhile does not change.
+                let id = id, model = model, onDeleted = onDeleted, localID = held?.id
+                run(reload: false, then: { if $0 == .ok { onDeleted() } }) {
+                    if let localID { await model.deleteHeld(localID) } else { await model.delete(id) }
+                }
             }
         } message: {
             Text("Its transcript, summary and audio are removed from Milton and this Mac. Your own edits in ~/Transcripts stay.")

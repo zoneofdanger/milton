@@ -548,12 +548,17 @@ public actor TranscriptSyncEngine {
                   (RecordingState.holdingUnacceptedAudio + [.quotaPaused, .needsAttention]).contains(rec.state),
                   try Self.mayHoldAudio(journal, rec.id) else { break }
             do {
-                if rec.finalizeAttempted {
-                    try journal.setState(rec.id, .deletedOnServer, from: [rec.state], error: "deleted on the server")
-                    report.heldDeletedOnServer.append(rec.id)
-                } else if rec.state != .recording {
-                    try journal.reassignForReupload(rec.id)
-                    report.reuploads.append(rec.id)
+                // Only while it still has this id: one given a new id meanwhile (its upload
+                // session expired) is a recording Milton has not deleted.
+                try journal.transaction {
+                    guard try journal.recording(rec.id)?.serverID == item.id else { throw VoiceError.stateChanged(rec.id) }
+                    if rec.finalizeAttempted {
+                        try journal.setState(rec.id, .deletedOnServer, from: [rec.state], error: "deleted on the server")
+                        report.heldDeletedOnServer.append(rec.id)
+                    } else if rec.state != .recording {
+                        try journal.reassignForReupload(rec.id)
+                        report.reuploads.append(rec.id)
+                    }
                 }
                 break
             } catch VoiceError.stateChanged { continue }

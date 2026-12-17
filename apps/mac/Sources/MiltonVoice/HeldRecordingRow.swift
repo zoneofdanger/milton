@@ -87,7 +87,7 @@ struct HeldRecordingRow: View {
         .confirmationDialog("Discard this recording's audio from this Mac?", isPresented: $confirmDiscard) {
             Button("Discard", role: .destructive) { run { await model.discard(recording.id) } }
             if canDeleteEverywhere {
-                Button("Delete everywhere", role: .destructive) { run { await model.delete(recording.serverID) } }
+                Button("Delete everywhere", role: .destructive) { run { await model.deleteHeld(recording.id) } }
             }
         } message: {
             Text(discardMessage)

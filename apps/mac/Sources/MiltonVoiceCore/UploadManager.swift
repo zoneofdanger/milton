@@ -128,6 +128,38 @@ public actor UploadManager {
         return try journal.discard(id, reason: reason)
     }
 
+    /// What Delete everywhere's local half came to (`discardForDeletion`).
+    public struct DeletionStart: Sendable {
+        /// The recording as read when its deletion was noted: its `serverID` is the one to
+        /// delete on Milton.
+        public var recording: RecoveryJournal.Recording
+        /// This Mac's copy was discarded (false: there was none to discard).
+        public var removed: Bool
+        /// Why some of its files could not be removed yet; it stays `discarding`, retried.
+        public var leftHere: String?
+    }
+
+    /// Delete everywhere's local half, for a recording this Mac holds, addressed by its local
+    /// id: an upload of it in flight is cancelled and waited for; then, with no suspension in
+    /// between (so no upload of it can start, and none can give it a new server id),
+    /// `RecoveryJournal.beginDeletion` reads its server id as it is now, `note` journals the
+    /// intent for that id, and it is marked `discarding`; then its files are deleted. A sync
+    /// tombstone, which runs elsewhere, cannot reassign it either once it is `discarding`.
+    /// Throws, with nothing deleted, if it is being written, the journal cannot be read or
+    /// `note` refuses.
+    public func discardForDeletion(_ id: String, note: @Sendable (RecoveryJournal.Recording) throws -> Void) async throws -> DeletionStart {
+        if let task = running[id] {
+            task.cancel()
+            _ = await task.value
+        }
+        let begun = try journal.beginDeletion(id, reason: "deleted", note: note)
+        var leftHere: String?
+        if begun.marked {
+            do { try journal.finishDiscard(id) } catch { leftHere = LocalStore.describe(error) }
+        }
+        return DeletionStart(recording: begun.recording, removed: begun.marked && leftHere == nil, leftHere: leftHere)
+    }
+
     /// Tries again to delete the files of every recording whose discard could not finish
     /// (`discarding`). Returns those that still could not be removed, with why; throws if the
     /// journal cannot list them.
@@ -331,7 +363,7 @@ public actor UploadManager {
             else { throw VoiceError.verification("upload session for \(row.track) missing, mismatched or not Cloud Storage") }
             sessions.append((row.track, s.uploadUrl))
         }
-        try journal.startUpload(rec.id, sessions: sessions)
+        try journal.startUpload(rec.id, serverID: rec.serverID, sessions: sessions)
     }
 
     private func readRange(_ path: String, _ range: Range<Int64>) throws -> Data {
@@ -472,7 +504,7 @@ public actor UploadManager {
         if !(await api.isActiveAccount(accountKey)) { throw VoiceError.accountChanged }
         // Asked before: a missing server copy may have been accepted and deleted since.
         let askedBefore = rec.finalizeAttempted
-        try journal.markFinalizeAttempted(rec.id)
+        try journal.markFinalizeAttempted(rec.id, serverID: rec.serverID)
         let response: FinalizeResponse
         do {
             response = try await api.finalize(rec.serverID, account: accountKey)
@@ -512,7 +544,9 @@ public actor UploadManager {
         if response.audioAccepted {
             // Nothing else runs on this actor until the state is set, and Discard waits for
             // this drive; a sync tombstone that moved it meanwhile leaves its audio alone.
-            guard let current = try journal.recording(rec.id), [.uploaded, .quotaPaused].contains(current.state) else {
+            // Accepted for `rec.serverID`: proof for this recording only while it still has that id.
+            guard let current = try journal.recording(rec.id), [.uploaded, .quotaPaused].contains(current.state),
+                  current.serverID == rec.serverID else {
                 throw VoiceError.stateChanged(rec.id)
             }
             // Milton first, then this Mac: the audio is deleted here only once Milton has

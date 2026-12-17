@@ -252,6 +252,9 @@ public actor LocalStore {
         public var reason: String
         /// When it was last tried (seconds since 1970): orders the list.
         public var triedAt: Double
+        /// The local recording it was chosen on, when this Mac held one: a held row finds its
+        /// entry by it, whatever server id the recording had when the row was drawn.
+        public var localID: String?
         public var id: String { serverID }
     }
 
@@ -286,47 +289,83 @@ public actor LocalStore {
     /// writes its reason into that entry; only Milton's confirmation (or 404) clears it here,
     /// and otherwise a sync's tombstone for it (`snapshot`) or the person's Dismiss. If even
     /// the entry cannot be written, nothing is deleted.
+    ///
+    /// This one names the recording on Milton (a library row, or Delete on Milton again). If
+    /// this Mac holds a recording under that id, it is deleted as held (`deleteEverywhere(
+    /// localID:account:)`) as long as it still has that id once its upload has stopped; one
+    /// given another id meanwhile is another recording on Milton by then, and stays.
     public func deleteEverywhere(serverID: String, account: String) async -> DeleteOutcome {
         let local: RecoveryJournal.Recording?
         do { local = try journal.recording(serverID: serverID) } catch {
             return .notDeleted("the recordings on this Mac could not be read (\(Self.describe(error)))")
         }
-        if let local, local.accountKey != account {
-            return .notDeleted("it was recorded under another Milton account than the one signed in")
-        }
-        // Left alone, and nothing noted: nothing is done. (A writer is only ever made for a
-        // new recording, so one not being written now never is again.)
-        if let local, journal.isBeingWritten(local.id) { return .notDeleted(Self.stillBeingSavedReason) }
+        if let local, let outcome = await deleteHeld(local.id, account: account, expecting: serverID) { return outcome }
         // One deletion of a recording at a time (the actor lets a second call in while the
         // first awaits): a second one's answer could clear the entry only for the first's
         // failure to write it back, listing as undeleted a recording Milton deleted.
         guard deleting.insert(serverID).inserted else { return .notDeleted("its deletion is already under way") }
         defer { deleting.remove(serverID) }
         let known = (try? journal.libraryRow(serverID, account: account)) ?? nil
-        let key = Self.stillOnMiltonKey + serverID
-        func note(_ why: String) throws {
-            let item = StillOnMilton(serverID: serverID, account: account, title: known?.title ?? local?.title,
-                                     recordedAt: known?.recordedAt ?? local?.recordedAt, reason: why,
-                                     triedAt: Date().timeIntervalSince1970)
-            try journal.setMeta(key, String(decoding: try JSONEncoder().encode(item), as: UTF8.self))
+        let entry = StillOnMilton(serverID: serverID, account: account, title: known?.title, recordedAt: known?.recordedAt,
+                                  reason: Self.deletionUnconfirmed, triedAt: Date().timeIntervalSince1970)
+        do { try Self.note(entry, journal) } catch { return Self.notNoted(error) }
+        guard await auth.verifiedAccountID() == account else { return finish(entry, .notDeleted(Self.accountChangedReason)) }
+        return finish(entry, await deleteOnMilton(serverID, account: account, removed: false, leftHere: nil))
+    }
+
+    /// Delete everywhere on a recording this Mac holds, named by its local id, which never
+    /// changes: its server id does (a new one when an upload session expires, on a
+    /// conflicting upload, or on a sync tombstone), so a row drawn before that names it
+    /// wrongly. Any upload of it is stopped first; then, with nothing able to give it a new id
+    /// in between (`UploadManager.discardForDeletion`), its server id is read as it is now,
+    /// the entry is noted for that id, and this Mac's copy is discarded; the DELETE goes to
+    /// that id. As `deleteEverywhere(serverID:account:)` otherwise.
+    public func deleteEverywhere(localID: String, account: String) async -> DeleteOutcome {
+        await deleteHeld(localID, account: account, expecting: nil)
+            ?? .notDeleted("it changed meanwhile") // only with an `expecting` id
+    }
+
+    /// The recording's server id was not `expecting` once its upload had stopped.
+    private struct GivenAnotherID: Error {}
+    private struct OtherAccount: Error {}
+
+    /// Delete everywhere on the held recording `localID`. `expecting`: the server id the
+    /// person chose, if they chose one; nil is returned, with nothing done, when the
+    /// recording no longer has it.
+    private func deleteHeld(_ localID: String, account: String, expecting: String?) async -> DeleteOutcome? {
+        guard deletingHeld.insert(localID).inserted else { return .notDeleted("its deletion is already under way") }
+        defer { deletingHeld.remove(localID) }
+        guard await auth.verifiedAccountID() == account else { return .notDeleted(Self.accountChangedReason) }
+        let journal = journal
+        let start: UploadManager.DeletionStart
+        do {
+            start = try await uploads.discardForDeletion(localID) { rec in
+                if let expecting, rec.serverID != expecting { throw GivenAnotherID() }
+                guard rec.accountKey == account else { throw OtherAccount() }
+                try Self.note(Self.heldEntry(rec, account: account, journal), journal)
+            }
+        } catch is GivenAnotherID {
+            return nil
+        } catch is OtherAccount {
+            return .notDeleted("it was recorded under another Milton account than the one signed in")
+        } catch VoiceError.stillBeingSaved {
+            // Left alone, and nothing noted. (A writer is only ever made for a new recording,
+            // so one not being written now never is again.)
+            return .notDeleted(Self.stillBeingSavedReason)
+        } catch { return Self.notNoted(error) }
+        let serverID = start.recording.serverID
+        guard deleting.insert(serverID).inserted else {
+            return .notDeleted("its deletion is already under way", localRemoved: start.removed)
         }
-        do { try note(Self.deletionUnconfirmed) } catch {
-            return .notDeleted("this Mac could not note the deletion to finish it if interrupted, so nothing was deleted "
-                + "(\(Self.describe(error)))")
-        }
-        let outcome = await deleteEverywhereOnce(serverID: serverID, account: account, local: local)
-        switch outcome {
-        // Not cleared (a failed write): it stays listed as not confirmed until sync brings
-        // the tombstone, Delete on Milton again answers 404, or the person dismisses it.
-        case .deleted, .deletedLeavingLocal: try? journal.deleteMeta(key)
-        // Not written: it stays listed with "not confirmed yet", which is still true.
-        case .notDeleted(let why, _): try? note(why)
-        }
-        return outcome
+        defer { deleting.remove(serverID) }
+        return finish(Self.heldEntry(start.recording, account: account, journal),
+                      await deleteOnMilton(serverID, account: account, removed: start.removed, leftHere: start.leftHere))
     }
 
     /// Recordings (server ids) whose Delete everywhere is running now.
     private var deleting: Set<String> = []
+    /// Held recordings (local ids) whose Delete everywhere is running now.
+    private var deletingHeld: Set<String> = []
 
     /// What a Delete everywhere entry says while Milton has not answered: the DELETE is in
     /// flight, or the app ended before it was answered.
@@ -334,18 +373,40 @@ public actor LocalStore {
 
     static let stillBeingSavedReason = "it is still being saved on this Mac. Try again in a moment"
 
-    /// One Delete everywhere, once its intent is noted: this Mac's copy, then Milton's.
-    private func deleteEverywhereOnce(serverID: String, account: String, local: RecoveryJournal.Recording?) async -> DeleteOutcome {
-        var leftHere: String?
-        var removed = false
-        guard await auth.verifiedAccountID() == account else { return .notDeleted(Self.accountChangedReason) }
-        if let local {
-            do { removed = try await uploads.discard(local.id, reason: "deleted") } catch VoiceError.stillBeingSaved {
-                return .notDeleted(Self.stillBeingSavedReason)
-            } catch {
-                leftHere = Self.describe(error)
-            }
+    static func notNoted(_ error: Error) -> DeleteOutcome {
+        .notDeleted("this Mac could not note the deletion to finish it if interrupted, so nothing was deleted (\(describe(error)))")
+    }
+
+    /// A held recording's entry, not confirmed yet, under the server id it has now.
+    static func heldEntry(_ rec: RecoveryJournal.Recording, account: String, _ journal: RecoveryJournal) -> StillOnMilton {
+        let known = (try? journal.libraryRow(rec.serverID, account: account)) ?? nil
+        return StillOnMilton(serverID: rec.serverID, account: account, title: known?.title ?? rec.title,
+                             recordedAt: known?.recordedAt ?? rec.recordedAt, reason: deletionUnconfirmed,
+                             triedAt: Date().timeIntervalSince1970, localID: rec.id)
+    }
+
+    static func note(_ entry: StillOnMilton, _ journal: RecoveryJournal) throws {
+        try journal.setMeta(stillOnMiltonKey + entry.serverID, String(decoding: try JSONEncoder().encode(entry), as: UTF8.self))
+    }
+
+    /// The entry once Milton has answered: cleared when it deleted the recording (a failed
+    /// write leaves it listed as not confirmed until sync brings the tombstone, Delete on
+    /// Milton again answers 404, or the person dismisses it), and otherwise given why (a
+    /// failed write leaves "not confirmed yet", which is still true).
+    private func finish(_ entry: StillOnMilton, _ outcome: DeleteOutcome) -> DeleteOutcome {
+        switch outcome {
+        case .deleted, .deletedLeavingLocal: try? journal.deleteMeta(Self.stillOnMiltonKey + entry.serverID)
+        case .notDeleted(let why, _):
+            var e = entry
+            e.reason = why
+            e.triedAt = Date().timeIntervalSince1970
+            try? Self.note(e, journal)
         }
+        return outcome
+    }
+
+    /// The DELETE, once the intent is noted and this Mac's copy (if any) is discarded.
+    private func deleteOnMilton(_ serverID: String, account: String, removed: Bool, leftHere: String?) async -> DeleteOutcome {
         do {
             _ = try await api.delete(serverID, account: account)
         } catch let e as VoiceAPIError where e.status == 404 {

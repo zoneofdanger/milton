@@ -398,6 +398,19 @@ signed for distribution yet; the voice API it calls has been live since 2026-12-
   that recording in flight and waits for it to stop. A chunk `PUT` that cancelling cuts
   short stops the upload at once: it is not a dropped connection, so it is never retried,
   paused on or probed.
+- A recording's server id can change under it (a new one when an upload session expires,
+  on a taken id, or when a sync tombstone sends it again), so everything this Mac does to a
+  recording it holds names it by its local id. Delete everywhere on a held recording stops
+  its upload, then in one journal transaction reads the server id it has now, notes the
+  deletion for that id and marks it `discarding` (after which no id is ever given to it),
+  discards this Mac's copy and sends the DELETE for that id
+  (`LocalStore.deleteEverywhere(localID:account:)`). Delete in the library's detail goes
+  this way when this Mac holds the recording shown; otherwise, as Delete on Milton again
+  does, it deletes the server id chosen, and a local recording that had that id is deleted
+  with it only if it still has it once its upload has stopped. A sync tombstone, opening an
+  upload's sessions and marking finalize asked each act only while the recording still has
+  the id they are about, and finalize's acceptance deletes this Mac's audio only if the
+  recording still has the id Milton accepted.
 - An expired session (404, 410 or 499), a taken id, or a recording the server reaped before
   finalize was ever asked starts the upload again under a new recording id from the FLAC
   on disk, backing off exponentially if it fails again. Once finalize has been asked, a

@@ -553,9 +553,13 @@ public final class RecoveryJournal: @unchecked Sendable {
     }
 
     /// Set just before `POST …/finalize`: from then on a missing server copy may have been
-    /// accepted and deleted elsewhere, so it is never re-uploaded on its own.
-    public func markFinalizeAttempted(_ id: String) throws {
-        try run("UPDATE recordings SET finalize_attempted=1, updated_at=? WHERE id=?", [.real(Date().timeIntervalSince1970), .text(id)])
+    /// accepted and deleted elsewhere, so it is never re-uploaded on its own. `serverID`: the
+    /// id finalize is about to be asked for; if the recording has been given another since (a
+    /// sync tombstone), nothing is set and this throws `stateChanged`.
+    public func markFinalizeAttempted(_ id: String, serverID: String? = nil) throws {
+        let n = try change("UPDATE recordings SET finalize_attempted=1, updated_at=? WHERE id=? AND server_id=COALESCE(?, server_id)",
+                           [.real(Date().timeIntervalSince1970), .text(id), .opt(serverID)])
+        guard n == 1 else { throw VoiceError.stateChanged(id) }
     }
 
     /// A transient failure: try again after an exponential wait (1 min doubling, at most 1 h).
@@ -643,12 +647,37 @@ public final class RecoveryJournal: @unchecked Sendable {
     public func discard(_ id: String, reason: String?) throws -> Bool {
         try requireNoWriter(id)
         do { try setState(id, .discarding, from: Self.discardable, reason: reason) } catch VoiceError.stateChanged { return false }
+        try finishDiscard(id)
+        return true
+    }
+
+    /// Deletes the files of a recording marked `discarding`, then marks it `discarded`.
+    func finishDiscard(_ id: String) throws {
         do { try deleteLocalAudio(id) } catch {
             try? setError(id, "\(error.localizedDescription)")
             throw error
         }
         try setState(id, .discarded, from: [.discarding])
-        return true
+    }
+
+    /// Delete everywhere's first step for a recording this Mac holds, in one transaction: it
+    /// reads the recording (its server id as of now), `note` journals the intent for that id
+    /// (and may refuse, by throwing), and the recording is marked `discarding` when it can be
+    /// discarded. Once this commits its server id can no longer change: a new id is given
+    /// only to a recording still owing an upload (`reassignForReupload`, `resetForReencode`),
+    /// never to one `discarding`, `discarded` or `finalized`. So the id returned is the one to
+    /// delete on Milton, whatever ids the recording had before. Refuses one being written
+    /// (`stillBeingSaved`) and one not in the journal. `marked` false: nothing to discard here
+    /// (finalized or already discarded); then nothing was changed but the note.
+    public func beginDeletion(_ id: String, reason: String, note: (Recording) throws -> Void) throws -> (recording: Recording, marked: Bool) {
+        try requireNoWriter(id)
+        return try transaction {
+            guard let rec = try recording(id) else { throw VoiceError.io("the recording is no longer on this Mac") }
+            try note(rec)
+            guard Self.discardable.contains(rec.state) else { return (rec, false) }
+            try setState(id, .discarding, from: [rec.state], reason: reason)
+            return (rec, true)
+        }
     }
 
     public func setError(_ id: String, _ error: String?) throws {
@@ -735,9 +764,12 @@ public final class RecoveryJournal: @unchecked Sendable {
     }
 
     /// Upload sessions from `POST /v1/recordings`: each track's row starts uploading and the
-    /// recording moves from `encoded` to `uploading`, together or not at all.
-    public func startUpload(_ id: String, sessions: [(track: String, url: String)]) throws {
+    /// recording moves from `encoded` to `uploading`, together or not at all. `serverID`: the
+    /// id the sessions were opened for; a recording given another id since (a sync tombstone)
+    /// takes none of them, and this throws `stateChanged`.
+    public func startUpload(_ id: String, serverID: String, sessions: [(track: String, url: String)]) throws {
         try transaction {
+            guard try recording(id)?.serverID == serverID else { throw VoiceError.stateChanged(id) }
             for s in sessions {
                 try run("UPDATE uploads SET upload_url=?, confirmed_offset=0, state='in_progress' WHERE recording_id=? AND track=?",
                         [.text(s.url), .text(id), .text(s.track)])

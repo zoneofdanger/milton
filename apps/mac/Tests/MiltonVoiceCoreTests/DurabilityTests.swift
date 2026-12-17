@@ -529,6 +529,31 @@ final class LocalStoreTests: TempDirTestCase {
         XCTAssertNotEqual(after.first?.reason, LocalStore.deletionUnconfirmed, "the failure's reason replaces it")
     }
 
+    /// Delete everywhere on a held row names the recording by its local id. Its server id
+    /// changed after the row was drawn (here an upload session expired): the id it has now is
+    /// deleted on Milton, never the one the row showed, this Mac's copy is discarded, and no
+    /// upload of it starts again.
+    func testDeleteEverywhereOnAHeldRowDeletesTheIdTheRecordingHasNow() async throws {
+        let j = try RecoveryJournal(directory: tmp)
+        let api = ScriptedTransport([(200, [:], json(["recording_id": "x", "deleted": true]))])
+        let (store, _) = try await Self.store(j, account: accountA, api: api)
+        let held = try makeSealedRecording(j, seconds: 1, accountKey: accountA)
+        let drawn = try XCTUnwrap(j.recording(held.id)) // the row as drawn
+        let now = try j.reassignForReupload(held.id)
+        XCTAssertNotEqual(now, drawn.serverID)
+
+        let outcome = await store.deleteEverywhere(localID: drawn.id, account: accountA)
+        XCTAssertEqual(outcome, .deleted)
+        XCTAssertEqual(api.requests.map { "\($0.httpMethod ?? "") \($0.url?.lastPathComponent ?? "")" }, ["DELETE \(now)"])
+        XCTAssertEqual(try j.recording(held.id)?.state, .discarded)
+        XCTAssertEqual(try j.localAudioFiles(held.id), [])
+        let pending = try await store.uploads.processPending(accountKey: accountA)
+        XCTAssertEqual(pending, [:], "nothing left to upload")
+        XCTAssertEqual(api.requests.count, 1)
+        let listed = try await store.snapshot().stillOnMilton
+        XCTAssertEqual(listed, [], "Milton confirmed it")
+    }
+
     /// Delete everywhere is made for the account the person acted as. When another account
     /// signs in while it waits (here: for the upload in flight to stop before the local copy
     /// is discarded), no DELETE goes out under the new account, whose 404 would read as

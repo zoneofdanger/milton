@@ -57,7 +57,10 @@ client. Both services serve in production; which revisions serve is in
     segments' speaker foreign key (`voice_segments_speaker`), which `0019` left
     unindexed, so deleting a speaker no longer scans its recording's segments.
   - `voice_chunks`: bounded transcript and summary chunks (at most 8,000 characters)
-    with speaker names, searched through a generated `simple` text-search vector.
+    with speaker names, searched through a generated `simple` text-search vector. Since
+    `0020` its GIN index is on `(user_id, tsv)` (`voice_chunks_user_tsv`, through the
+    `btree_gin` extension), so a search reads only its own account's postings; `0019`'s
+    `voice_chunks_tsv` on `tsv` alone, which read every account's, is dropped.
   - `voice_summaries`: a recording's summary, one row (`is_current`, its unique index
     kept); publishing a new version deletes the older one in the same transaction.
   - `0020` adds to `voice_recordings` a stage's one retry schedule, `attempts` (failed

@@ -1,10 +1,16 @@
-import { PGlite } from "@electric-sql/pglite";
+import { PGlite, type PGliteOptions } from "@electric-sql/pglite";
+import { btree_gin } from "@electric-sql/pglite/contrib/btree_gin";
 import { drizzle } from "drizzle-orm/pglite";
 import { migrate } from "drizzle-orm/pglite/migrator";
 import type { SQL } from "drizzle-orm";
 import type { StoreDatabase } from "../src/store/database";
 
 const migrationsFolder = new URL("../drizzle/", import.meta.url).pathname;
+
+/** A local PGlite with the extensions Milton's migrations create (btree_gin,
+ * 0020): one without it can neither migrate nor search. */
+export const pglite = (options: PGliteOptions = {}) =>
+  PGlite.create({ ...options, extensions: { btree_gin } });
 let dump: Promise<Blob | File> | undefined;
 const checkpoint = () =>
   (dump ??= (async () => {
@@ -14,7 +20,7 @@ const checkpoint = () =>
     for (let i = 1; i < entries.length; i++)
       if (entries[i]!.when <= entries[i - 1]!.when)
         throw new Error("Migration timestamps must strictly increase.");
-    const pg = new PGlite();
+    const pg = await pglite();
     try {
       await migrate(drizzle(pg), { migrationsFolder });
       return await pg.dumpDataDir("none");
@@ -56,7 +62,7 @@ export function storeDatabase(pg: PGlite) {
 
 // Same PostgreSQL schema and transaction rules, no network or environment secrets.
 export async function localStore() {
-  const pg = await PGlite.create({ loadDataDir: await checkpoint() });
+  const pg = await pglite({ loadDataDir: await checkpoint() });
   const db = storeDatabase(pg);
   return {
     pg,

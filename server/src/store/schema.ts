@@ -899,7 +899,9 @@ export const voiceChunks = pgTable(
       columns: [t.userId, t.recordingId],
       foreignColumns: [voiceRecordings.userId, voiceRecordings.id],
     }).onDelete("cascade"),
-    index("voice_chunks_tsv").using("gin", t.tsv),
+    // Search within one account: btree_gin (0020) lets user_id share the GIN
+    // index, so a common word reads only this account's postings.
+    index("voice_chunks_user_tsv").using("gin", t.userId, t.tsv),
     index("voice_chunks_speaker_names").using("gin", t.speakerNames),
     check("voice_chunks_kind", sql`${t.kind} IN ('transcript','summary')`),
     check(

@@ -1,5 +1,5 @@
 import { afterAll, expect, test } from "bun:test";
-import { PGlite } from "@electric-sql/pglite";
+import type { PGlite } from "@electric-sql/pglite";
 import { drizzle } from "drizzle-orm/pglite";
 import { migrate } from "drizzle-orm/pglite/migrator";
 import { readFileSync } from "node:fs";
@@ -17,6 +17,7 @@ import {
   loadBootstrapManifest,
 } from "./fresh-schema";
 import { AUTH_MIGRATIONS } from "../../apps/auth/scripts/migrations";
+import { pglite } from "./local-store";
 
 const INVENTORY = "docs/deletion-inventory.txt";
 const CLASSES = ["deleted", "hidden", "retained", "not-personal"];
@@ -29,7 +30,7 @@ const read = (path: string) => readFileSync(new URL(path, root), "utf8");
  * files from 017 onward, then native auth from 012 onward (docs/database.md). */
 async function freshSchema() {
   const manifest = loadBootstrapManifest(root);
-  const pg = new PGlite();
+  const pg = await pglite();
   const scratch = await mkdtemp(join(tmpdir(), "milton-inventory-"));
   try {
     await cp(manifest.drizzleDir, scratch, { recursive: true });

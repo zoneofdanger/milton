@@ -1,9 +1,9 @@
 import { expect, test } from "bun:test";
-import { localStore, storeDatabase } from "./local-store";
+import { localStore, pglite, storeDatabase } from "./local-store";
 import { fixtureStore, memoSave, seedUsers } from "./store-fixtures";
 import { migrationUrl, resultLine } from "../scripts/migrate";
 import { Client } from "pg";
-import { PGlite } from "@electric-sql/pglite";
+import type { PGlite } from "@electric-sql/pglite";
 import { drizzle } from "drizzle-orm/pglite";
 import { migrate } from "drizzle-orm/pglite/migrator";
 import { generateDrizzleJson, generateMigration } from "drizzle-kit/api";
@@ -154,8 +154,8 @@ const installed = async (number: string) => {
     );
     dump = (async () => {
       const pg = from
-        ? await PGlite.create({ loadDataDir: await from })
-        : new PGlite();
+        ? await pglite({ loadDataDir: await from })
+        : await pglite();
       const scratch = await mkdtemp(join(tmpdir(), `milton-${number}-`));
       try {
         await cp(folder, scratch, { recursive: true });
@@ -175,7 +175,7 @@ const installed = async (number: string) => {
     })();
     installs.set(count, dump);
   }
-  return PGlite.create({ loadDataDir: await dump });
+  return pglite({ loadDataDir: await dump });
 };
 
 test("a release passes the owner URL in its own variable, checked, and an empty one is refused", async () => {
@@ -248,7 +248,7 @@ test("db:migrate's result line names only the host and port dialed and the datab
 
 test("the fresh baseline installs once and refuses populated pre-baseline databases atomically", async () => {
   const folder = new URL("../drizzle/", import.meta.url).pathname;
-  const pg = new PGlite();
+  const pg = await pglite();
   try {
     const journal = (await Bun.file(folder + "meta/_journal.json").json()) as {
       entries: { idx: number; tag: string; when: number }[];
@@ -300,13 +300,16 @@ test("the fresh baseline installs once and refuses populated pre-baseline databa
 
 test("schema declarations generate the same surviving tables, constraints and indexes as the baseline", async () => {
   const local = await localStore();
-  const generated = new PGlite();
+  const generated = await pglite();
   try {
     const statements = await generateMigration(
       generateDrizzleJson({}),
       generateDrizzleJson(schema),
     );
-    await generated.exec(statements.join("\n"));
+    // Drizzle declares no extension; 0020 creates the one its index uses.
+    await generated.exec(
+      ["CREATE EXTENSION btree_gin;", ...statements].join("\n"),
+    );
     const actual = await schemaCatalog(local.pg),
       expected = await schemaCatalog(generated);
     // Drizzle cannot declare SET NULL for one column of a composite key; 0019
@@ -688,9 +691,9 @@ test("0007 adds an empty usage_calls table the legacy group cannot reach and mov
 test("0008 drops usage_daily and the stored daily_calls; the maintenance job deletes usage rows past 90 days in bounded batches", async () => {
   const folder = new URL("../drizzle/", import.meta.url).pathname;
   const scratch = await mkdtemp(join(tmpdir(), "milton-0008-"));
-  const pg = new PGlite();
+  const pg = await pglite();
   // A fresh install through 0008, so later migrations leave this test alone.
-  const current = new PGlite();
+  const current = await pglite();
   try {
     await cp(folder, scratch, { recursive: true });
     const journal = await Bun.file(join(scratch, "meta/_journal.json")).json();
@@ -892,7 +895,7 @@ test("no request path deletes usage rows: only the maintenance job's prune does"
 test("0011 adds stripe_revision; existing trial rows keep their state and start at 0", async () => {
   const folder = new URL("../drizzle/", import.meta.url).pathname;
   const scratch = await mkdtemp(join(tmpdir(), "milton-0011-"));
-  const pg = new PGlite();
+  const pg = await pglite();
   try {
     await cp(folder, scratch, { recursive: true });
     const journal = await Bun.file(join(scratch, "meta/_journal.json")).json();
@@ -1764,7 +1767,7 @@ test("0016 loosens the rounds and request id checks: today's rows stay as they a
 test("0017 adds the request's line and paste rules: stored requests stay, a refused one fails it whole, and the database refuses no request the code accepts", async () => {
   const folder = new URL("../drizzle/", import.meta.url).pathname;
   const scratch = await mkdtemp(join(tmpdir(), "milton-0017-"));
-  const pg = new PGlite();
+  const pg = await pglite();
   try {
     await cp(folder, scratch, { recursive: true });
     const journal = await Bun.file(join(scratch, "meta/_journal.json")).json();
@@ -2193,7 +2196,7 @@ test("native 008 links each authorized registration from what survives, by ident
     Bun.file(
       new URL(`../../apps/auth/migrations/${name}`, import.meta.url),
     ).text();
-  const pg = new PGlite();
+  const pg = await pglite();
   try {
     await migrate(drizzle(pg), {
       migrationsFolder: new URL("../drizzle/", import.meta.url).pathname,
@@ -2288,7 +2291,7 @@ test("native 012 refuses until owner file 018 creates the voice login, then gran
     Bun.file(
       new URL(`../../apps/auth/migrations/${name}`, import.meta.url),
     ).text();
-  const pg = new PGlite();
+  const pg = await pglite();
   try {
     await pg.query("SELECT set_config('milton.retained_logins','[]',false)");
     await pg.exec(await native("000-owner-prerequisites.sql"));
@@ -2340,7 +2343,7 @@ test("native 010 skips malformed verification values in cleanup_operation while 
     Bun.file(
       new URL(`../../apps/auth/migrations/${name}`, import.meta.url),
     ).text();
-  const pg = new PGlite();
+  const pg = await pglite();
   try {
     await pg.query("SELECT set_config('milton.retained_logins','[]',false)");
     await pg.exec(await native("000-owner-prerequisites.sql"));

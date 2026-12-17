@@ -1,5 +1,6 @@
 -- Voice retries, retention and scale (docs/voice.md): four voice_recordings columns, one
--- check, five indexes and the one-row voice_reaper table.
+-- check, five indexes, the one-row voice_reaper table, and voice_chunks' search index
+-- replaced by one per account (the btree_gin extension).
 -- attempts and next_attempt_at are a stage's one retry schedule: the failed tries that
 -- made no progress, and when its next try is due; nothing else decides when a stage
 -- runs, and the reaper requeues a stage overdue with no live lease (voice_recordings_due
@@ -17,14 +18,17 @@
 -- for the existing rows), so no row is rewritten, and code before this release never
 -- reads them; traffic may stay open. Apply this, then owner file
 -- migrations/020-voice-retries-roles.sql, then release the code.
--- Locks: ADD COLUMN and ADD CONSTRAINT take ACCESS EXCLUSIVE on voice_recordings alone
--- until commit; the check scans the table once (every row passes: the counters start at
--- 0) and CREATE INDEX reads voice_recordings three times, voice_segments and
--- voice_usage_reservations once each (SHARE lock: writes to them wait until commit), all
--- small at v0 volume; the new table is empty but for its row. The 5 s
--- lock_timeout and 30 s statement_timeout are set inside the migration's transaction,
--- because Neon drops the limits a client passes at connect. A lock not free in time fails
--- this migration and its journal row together. Grants: only the legacy group's default
+-- Locks: ADD COLUMN and ADD CONSTRAINT take ACCESS EXCLUSIVE on voice_recordings, and
+-- DROP INDEX on voice_chunks, until commit; the check scans the table once (every row
+-- passes: the counters start at 0) and CREATE INDEX reads voice_recordings three times,
+-- voice_segments, voice_usage_reservations and voice_chunks once each (SHARE lock:
+-- writes to them wait until commit), all small at v0 volume; the new table is empty but
+-- for its row. A query that holds one of the two tables and waits for the other (search
+-- takes voice_chunks first, a publish voice_recordings first) can deadlock with this;
+-- Postgres ends one of them. The 5 s lock_timeout and 30 s statement_timeout are set
+-- inside the migration's transaction, because Neon drops the limits a client passes at
+-- connect. A lock not free in time, or a deadlock, fails this migration and its journal
+-- row together, and it is run again. Grants: only the legacy group's default
 -- grants on the new table are revoked here; owner file 020 grants the voice login its
 -- new columns and the table. Rollback is the pre-migration snapshot; there is no down
 -- script. Nothing touches neon_auth.
@@ -53,6 +57,15 @@ ALTER TABLE "voice_recordings" ADD CONSTRAINT "voice_recordings_retries" CHECK (
 -- The sweep's one row, starting at the top.
 INSERT INTO "voice_reaper" DEFAULT VALUES;
 --> statement-breakpoint
+-- Search reads one account's postings: user_id joins tsv in one GIN index through
+-- btree_gin, a contrib extension (Neon lists it; the release checks it is available
+-- before migrating, docs/deploy/migrations.md). The old tsv-only index goes in the same
+-- transaction;
+-- no code names an index, and the search query is the same before and after.
+CREATE EXTENSION IF NOT EXISTS btree_gin;
+--> statement-breakpoint
+DROP INDEX "voice_chunks_tsv";--> statement-breakpoint
+CREATE INDEX "voice_chunks_user_tsv" ON "voice_chunks" USING gin ("user_id","tsv");--> statement-breakpoint
 -- Only the voice login (owner file 020) reaches this table; the legacy writing group's
 -- default privileges (0000) never do, as 0019 did for the other voice tables.
 REVOKE ALL ON voice_reaper FROM milton_runtime;

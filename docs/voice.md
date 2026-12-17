@@ -262,8 +262,11 @@ again for its pieces, checked against the hash it was planned from.
   most about half its audio, planned as a track's windows are (cut at pauses, sharing
   30 s for stitching, so two pieces or more, often three), each kept under its part
   number, transcribed one after the other and stitched; a window too short to split,
-  or a piece cut off again, fails. The cut-off call's audio seconds count, as the
-  provider billed them, and its kept marker sends a retry straight to the pieces. Then it stitches
+  or a piece cut off again, fails. Any call whose successful reply arrived counts its
+  audio seconds as sent, whatever was wrong with the reply (cut off, blocked, unreadable,
+  or stopped by a deadline while its body was read), as the provider billed it; an
+  error status counts nothing. A cut-off whole window's kept marker sends a retry
+  straight to the pieces. Then it stitches
   each track's speakers.
   Each window's transcript is kept as it returns, under `stt-raw/` as JSON named by a
   hash of the track's bytes, the provider and the window's bounds, so a retry of the
@@ -616,7 +619,9 @@ fetches, so they make no network or paid call.
   parts is silence. A word missing a timestamp takes its other end, or the end of the
   word before it, so it keeps its place without adding or removing a pause. 429 and
   5xx errors are marked retryable, and their body is cancelled unread. A deadline or
-  abort while the body streams stays a `TimeoutError` or `AbortError`. Text loses NUL
+  abort while the body streams keeps the name `TimeoutError` or `AbortError`
+  (`ReplyAbortedError`). Every error after a successful reply arrived says so
+  (`replied`, `replyArrived`), so the caller counts the billed call. Text loses NUL
   characters and lone surrogates, which Postgres would refuse. Errors carry the HTTP
   status, never the reply's text.
 - `summarize/gemini-summarize`: `gemini-4-hydrogen` through Vertex AI's `v1` API in

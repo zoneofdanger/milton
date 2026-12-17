@@ -24,6 +24,7 @@ import {
   type TranscribeWindow,
 } from "@milton/voice/stt/energy-gate";
 import {
+  replyArrived,
   TranscriptionError,
   type TranscribedUtterance,
   type TranscriptionProvider,
@@ -500,13 +501,20 @@ export async function transcribeRecording(
           signal,
         });
       } catch (error) {
-        // A cut-off reply was paid for: its audio counts, as the provider
-        // billed it, and a whole window remembers it was cut off.
-        if (error instanceof TranscriptionError && error.code === "truncated") {
+        // A reply that arrived was paid for, whatever was wrong with it (cut
+        // off, blocked, unreadable, or stopped while its body was read): its
+        // audio counts as sent, as the provider billed it. A whole window
+        // cut off remembers it was.
+        if (replyArrived(error)) {
           const seconds = sentMs(w) / 1000;
           track.spent += seconds;
           await deps.onProviderUsage?.(seconds);
-          if (!part) await keep({ v: 1, truncated: true });
+          if (
+            !part &&
+            error instanceof TranscriptionError &&
+            error.code === "truncated"
+          )
+            await keep({ v: 1, truncated: true });
         }
         throw error;
       }

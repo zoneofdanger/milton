@@ -35,6 +35,7 @@ import {
 } from "../src/voice/store";
 import { transcribeRecording } from "../src/voice/transcribe";
 import { SummarizeError } from "@milton/voice/summarize/gemini-summarize";
+import { createGeminiTranscriptionProvider } from "@milton/voice/stt/gemini-transcribe";
 import { WORKER_SECRET_HEADER } from "../src/voice/tasks";
 import type { VoiceApiConfig } from "../src/voice/config";
 import { localStore } from "./local-store";
@@ -1095,7 +1096,7 @@ test("bodies are bounded before sign-in; create refuses no allowance, too many w
   }
 });
 
-test("each Gemini call counts as it returns, a deletion stops the next one, and a refused file fails at once", async () => {
+test("each Gemini call counts as it returns, a reply that arrives counts even unread, a deletion stops the next one, and a refused file fails at once", async () => {
   // One window at a time, so "the next call" is one not yet started: with
   // more, both tracks' windows start together.
   const f = await voiceFixture({ windowConcurrency: 1 });
@@ -1156,6 +1157,27 @@ test("each Gemini call counts as it returns, a deletion stops the next one, and 
       stage: "transcribe",
       reason: stored!.error_code,
     });
+    // A reply that arrived but could not be read was paid for: it counts as
+    // the audio sent, though the stage retries; an error status does not.
+    const replies = [
+      new Response("{}", { status: 200 }),
+      new Response("", { status: 503 }),
+    ];
+    f.provider.provider.transcribeTrack = createGeminiTranscriptionProvider({
+      project: "fictional-project",
+      accessToken: async () => "fictional-token",
+      fetch: (async () => replies.shift()!) as unknown as typeof fetch,
+    }).transcribeTrack;
+    const unread = await f.upload(token, { mic });
+    await f.call(token, "POST", `/v1/recordings/${unread.id}/finalize`);
+    expect((await f.runTask(f.tasks.queued.length - 1)).body).toEqual({
+      status: "retry",
+    });
+    expect(await gemini()).toBe(6);
+    expect((await f.runTask(f.tasks.queued.length - 1)).body).toEqual({
+      status: "retry",
+    });
+    expect(await gemini()).toBe(6);
   } finally {
     printed.mockRestore();
     await f.local.dispose();
@@ -1375,7 +1397,7 @@ test("a window whose reply is cut off is split once, into three pieces at its pa
     f.provider.provider.transcribeTrack = async (input) => {
       if (input.durationMs > 120_000) {
         f.provider.calls.push(input);
-        throw new TranscriptionError("truncated", false);
+        throw new TranscriptionError("truncated", false, undefined, true);
       }
       if (input.durationMs === 120_000 && outage) {
         outage = false;
@@ -1415,7 +1437,7 @@ test("a window whose reply is cut off is split once, into three pieces at its pa
     // A piece cut off again is a real failure.
     f.provider.provider.transcribeTrack = async (input) => {
       f.provider.calls.push(input);
-      throw new TranscriptionError("truncated", false);
+      throw new TranscriptionError("truncated", false, undefined, true);
     };
     const cut = await f.upload(token, { mic: long });
     await f.call(token, "POST", `/v1/recordings/${cut.id}/finalize`);

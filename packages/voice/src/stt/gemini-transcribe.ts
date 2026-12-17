@@ -10,6 +10,7 @@ import {
 } from "../types.ts";
 import { overlapsSpeech } from "./energy-gate.ts";
 import {
+  ReplyAbortedError,
   TranscriptionError,
   type AudioSource,
   type TranscribeTrackInput,
@@ -250,20 +251,43 @@ export function createGeminiTranscriptionProvider(
           response.status,
         );
       }
+      // From here the reply arrived and is billed: every error says so.
       let json: unknown;
       try {
         json = await response.json();
       } catch (error) {
         // A deadline or abort while the body streams keeps its own name; a
         // body cut off or not JSON may come back whole on a retry.
-        if (aborted(error)) throw error;
-        throw new TranscriptionError("malformed_response", true);
+        if (aborted(error)) throw new ReplyAbortedError(error as Error);
+        throw new TranscriptionError(
+          "malformed_response",
+          true,
+          undefined,
+          true,
+        );
       }
-      const parsed = parseTranscribeResponse(json, {
-        offsetMs: input.offsetMs,
-        speechRegions: input.speechRegions,
-      });
-      return { provider: GEMINI_PROVIDER_ID, model, ...parsed };
+      try {
+        const parsed = parseTranscribeResponse(json, {
+          offsetMs: input.offsetMs,
+          speechRegions: input.speechRegions,
+        });
+        return { provider: GEMINI_PROVIDER_ID, model, ...parsed };
+      } catch (error) {
+        // Anything the parse throws is a reply it could not read.
+        if (!(error instanceof TranscriptionError))
+          throw new TranscriptionError(
+            "malformed_response",
+            true,
+            undefined,
+            true,
+          );
+        throw new TranscriptionError(
+          error.code,
+          error.retryable,
+          error.status,
+          true,
+        );
+      }
     },
   };
 }

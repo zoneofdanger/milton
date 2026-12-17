@@ -344,8 +344,11 @@ once its windows end (detached, not left for the collector).
   so the paid transcript is kept. If all three fail, those seconds are not counted and
   one `voice_usage` line is logged (class and code, no account or recording). The cost
   is an undercount of that call's Gemini seconds: the count is the fair-use cap's soft
-  limit and a record of provider spend, and billing does not read it. A known gap of the
-  same kind: a call stopped before its reply arrived (the stage's deadline, a dropped
+  limit and a record of transcription's provider spend (summary calls write no usage,
+  so it is not all of it), and billing does not read it. The other way: a write whose
+  commit landed but whose reply was lost (a connection dropped after the commit) is
+  tried again and counts that window twice, erring toward the cap, not past it. A
+  known gap of the same kind: a call stopped before its reply arrived (the stage's deadline, a dropped
   connection) counts nothing, though Vertex AI may bill the audio it read; no window
   starts that its estimated time (`WINDOW_CALL_BASE_MS` plus
   `WINDOW_CALL_MS_PER_AUDIO_MINUTE`) would carry past the deadline, which keeps it rare.

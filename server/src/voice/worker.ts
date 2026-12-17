@@ -164,7 +164,10 @@ export const REAP_ITEMS_BUDGET_MS = 150_000;
  * is not counted, and logs one voice_usage line (class and code, no
  * account or recording); the paid transcript is never thrown away for it.
  * The cost is an undercount: the usage is the quota's soft cap and a
- * record of provider spend, and billing does not read it (docs/voice.md). */
+ * record of transcription's provider spend (summary calls write none), and
+ * billing does not read it (docs/voice.md). The write is not idempotent: one
+ * whose commit landed but whose reply was lost is tried again and counts the
+ * window twice, erring toward the cap. */
 export const USAGE_WRITE_TRIES = 3;
 /** The only objects the orphan sweep may delete: the voice services' own. */
 const ORPHAN_PREFIXES = new Set<string>(VOICE_PREFIXES);

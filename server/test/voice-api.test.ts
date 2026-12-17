@@ -28,6 +28,7 @@ import {
 } from "../src/voice/worker";
 import {
   voiceWorkerStore,
+  ACCOUNT_SETTLE_SECONDS,
   RECORDING_SETTLE_SECONDS,
   REAP_MARGIN_SECONDS,
   RETRY_SECONDS,
@@ -1088,6 +1089,51 @@ test("pre-erase stops publishing, ends uploads and empties storage; post-erase c
       logged.mockRestore();
       printed.mockRestore();
     }
+  } finally {
+    await f.local.dispose();
+  }
+});
+
+test("a deletion waits for writes to settle while a removed recording still holds an upload session, however long ago it was removed", async () => {
+  const f = await voiceFixture();
+  try {
+    const { userId, token } = await f.account("voice-purge-tombstone");
+    // Removed mid-upload: its tombstone keeps the session until the reaper
+    // ends it, so the Mac app's bytes may still be landing.
+    const { id } = await f.upload(token, { mic });
+    expect((await f.call(token, "DELETE", `/v1/recordings/${id}`)).status).toBe(
+      200,
+    );
+    await f.local.db.query(
+      sql`UPDATE voice_recordings SET updated_at=now()-make_interval(secs=>${ACCOUNT_SETTLE_SECONDS + 60}) WHERE user_id=${userId}`,
+    );
+    expect(
+      (
+        await f.local.db.query<{ open: boolean }>(
+          sql`SELECT deleted_at IS NOT NULL AND upload_sessions IS NOT NULL AND lease_id IS NULL AS open FROM voice_recordings WHERE id=${id}`,
+        )
+      )[0]!.open,
+    ).toBe(true);
+    await f.local.pg.exec(
+      `CREATE ROLE milton_voice_runtime; ${await Bun.file(new URL("../migrations/019-voice-purge.up.sql", import.meta.url)).text()}`,
+    );
+    const operationId = crypto.randomUUID();
+    await f.local.db.query(
+      sql`INSERT INTO milton_app.lifecycle(operation_id,issuer,subject,incarnation,user_id,requester_hash,kind,progress)
+        VALUES(${operationId}::uuid,'fixture','voice-purge-tombstone','1',${userId},${"0".repeat(64)},'delete','stripe-ended')`,
+    );
+    const response = await f.worker(
+      new Request("http://worker.example/internal/voice/purge-user", {
+        method: "POST",
+        headers: { Authorization: `Bearer ${PURGE_SECRET}` },
+        body: JSON.stringify({
+          operation_id: operationId,
+          user_id: userId,
+          phase: "pre-erase",
+        }),
+      }),
+    );
+    expect(await response.json()).toEqual({ finished: false });
   } finally {
     await f.local.dispose();
   }

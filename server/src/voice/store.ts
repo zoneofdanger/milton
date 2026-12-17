@@ -1585,7 +1585,8 @@ export function voiceWorkerStore(db: StoreDatabase) {
      * recorded once,
      * at the first marking (writes_settle_at): ACCOUNT_SETTLE_SECONDS from
      * then if anything could have been in flight (a lease recorded, an
-     * upload not yet finalized, or a recording changed within that time),
+     * upload not yet finalized, an upload session a removed recording still
+     * holds, or a recording changed within that time),
      * else the marking itself. The sessions stay recorded until
      * clearUploadSessions, after every abort succeeded, so a failed abort is
      * retried. Works on a closed account; nothing when the account is
@@ -1608,7 +1609,7 @@ export function voiceWorkerStore(db: StoreDatabase) {
           sql`UPDATE voice_accounts SET deleting=true,updated_at=now(),
               writes_settle_at=coalesce(writes_settle_at,now()+CASE WHEN EXISTS(
                 SELECT 1 FROM voice_recordings WHERE user_id=${userId} AND (lease_id IS NOT NULL
-                  OR (status='uploading' AND deleted_at IS NULL)
+                  OR (status='uploading' AND deleted_at IS NULL) OR upload_sessions IS NOT NULL
                   OR updated_at>now()-make_interval(secs=>${ACCOUNT_SETTLE_SECONDS})))
                 THEN make_interval(secs=>${ACCOUNT_SETTLE_SECONDS}) ELSE interval '0' END)
               WHERE user_id=${userId}`,

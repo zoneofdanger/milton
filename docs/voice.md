@@ -509,8 +509,10 @@ spend without bound.
     chunks and reservations with them through the foreign keys' indexes, so the
     erase's one cascade from `users` (the app login's statement timeout) has little
     left on a large account. The marking also records whether a write could still be
-    in flight: a stage holding a lease, an upload not yet finalized, or a recording
-    changed within `ACCOUNT_SETTLE_SECONDS`. If so, the account's
+    in flight: a stage holding a lease, an upload not yet finalized, an upload session a
+    removed recording still holds (the reaper ends it later, so its bytes may still be
+    landing however long ago it was removed), or a recording changed within
+    `ACCOUNT_SETTLE_SECONDS`. If so, the account's
     `voice_accounts.writes_settle_at` is set that far ahead (`ACCOUNT_SETTLE_SECONDS`
     bounds the longest write that passed its check before the marking: a stage's
     `stt-raw/` write, `STT_WRITE_TIMEOUT_MS`, or a finalize request's copies into

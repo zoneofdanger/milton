@@ -104,13 +104,21 @@ public final class RecordingSession: @unchecked Sendable {
         }
     }
 
-    /// Periodic durability point (the app calls it about once a second).
+    /// Periodic durability point (the app calls it about once a second): every open file is
+    /// F_FULLFSYNCed first, then all their durable frame counts are committed in one journal
+    /// transaction (one sync per tick, not one per track). Nothing is appended meanwhile
+    /// (`lock`), so each count is what its file held when it was synced, and a crash before
+    /// the commit leaves the journal at the previous, lower counts.
     public func checkpoint() throws {
         lock.lock(); defer { lock.unlock() }
         guard !isInterrupted else { return }
-        for (t, w) in writers where !w.sealed {
-            try w.flushDurably()
-            try journal.run("UPDATE segments SET frames_durable=? WHERE id=?", [.int(w.framesWritten), .int(rowIDs[t]!)])
+        let open = writers.filter { !$0.value.sealed }
+        guard !open.isEmpty else { return }
+        for w in open.values { try w.flushDurably() }
+        try journal.transaction {
+            for (t, w) in open {
+                try journal.run("UPDATE segments SET frames_durable=? WHERE id=?", [.int(w.framesWritten), .int(rowIDs[t]!)])
+            }
         }
     }
 

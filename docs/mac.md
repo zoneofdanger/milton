@@ -184,8 +184,8 @@ signed for distribution yet; the voice API it calls has been live since 2026-12-
   had made durable. Nothing uploads or deletes it until the person chooses. Upload anyway
   recovers the open segments (dropping a torn trailing frame), seals the recording, and
   it is trimmed and encoded, its encode proved lossless, and uploaded. One that never
-  wrote a frame (stopped while its devices were starting) holds nothing: it is sealed and
-  closed as holding no audio, never listed.
+  wrote a frame (stopped while its devices were starting) holds nothing to keep: it is
+  sealed, and packaging closes it as holding no audio.
 - Packaging checks again: every sealed or recovered segment must be on disk with its
   journaled SHA-256 before a track is encoded, or the recording is marked `damaged` and no
   shorter FLAC is made. Upload anyway encodes what is there, with a missing segment as

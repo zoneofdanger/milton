@@ -398,6 +398,32 @@ final class CrashRecoveryTests: TempDirTestCase {
         XCTAssertTrue(decoded[16_000..<32_000].allSatisfy { $0 == 0 }, "the missing second is silence")
         XCTAssertTrue(TestSignal.matches(track: "mic", Array(decoded[32_000...]), from: 32_000), "later audio keeps its place")
     }
+
+    /// Segments changed after sealing, their damage accepted: one now longer than its journaled
+    /// frames gives only those (nothing after it moves later, so the end is not cut off), and
+    /// one now shorter is followed by silence to its place's end.
+    func testAChangedSegmentKeepsItsPlaceOnTheTrack() throws {
+        let j = try RecoveryJournal(directory: tmp)
+        let s = try makeSealedRecording(j, seconds: 3, segmentSeconds: 1)
+        let segs = try j.segments(s.id)
+        let longer = try FileHandle(forWritingTo: URL(fileURLWithPath: segs[0].path))
+        try longer.seekToEnd()
+        try longer.write(contentsOf: PCM.littleEndianBytes([Int16](repeating: 1_234, count: 1_000)[...]))
+        try longer.close()
+        let shorter = try FileHandle(forWritingTo: URL(fileURLWithPath: segs[1].path))
+        try shorter.truncate(atOffset: UInt64(CAFSegmentWriter.headerBytes + 12_000 * 2))
+        try shorter.close()
+        XCTAssertThrowsError(try Packager.encode(j, s.id, cancel: Cancellation()))
+        _ = try CrashRecovery.recover(j, s.id, acceptDamage: true, cancel: Cancellation()) // Upload anyway
+
+        XCTAssertEqual(try Packager.encode(j, s.id, cancel: Cancellation()).first?.samples, 48_000)
+        let decoded = try FLACCodec.decode(URL(fileURLWithPath: try XCTUnwrap(j.uploads(s.id).first).flacPath))
+        XCTAssertEqual(decoded.count, 48_000)
+        XCTAssertTrue(TestSignal.matches(track: "mic", Array(decoded[..<16_000])))
+        XCTAssertTrue(TestSignal.matches(track: "mic", Array(decoded[16_000..<28_000]), from: 16_000))
+        XCTAssertTrue(decoded[28_000..<32_000].allSatisfy { $0 == 0 }, "the shortened segment's place ends in silence")
+        XCTAssertTrue(TestSignal.matches(track: "mic", Array(decoded[32_000...]), from: 32_000), "the last second is all there")
+    }
 }
 
 /// What the app reads and writes through `LocalStore`, the one way its main actor reaches

@@ -466,17 +466,30 @@ public enum CrashRecovery {
     }
 }
 
-/// Reads one track's segments in order as one stream of samples. A segment that starts past
-/// where the previous one ended (a missing segment, in a recording whose damage the person
-/// accepted) is preceded by silence, so the track keeps its timeline.
+/// Reads one track's segments in order as one stream of samples, each segment at its own
+/// place on the track: it covers `startSample` up to the next segment's `startSample` (or its
+/// journaled frames, when fewer), and never more. A segment that starts past where the previous
+/// one ended (a missing segment, in a recording whose damage the person accepted) is preceded
+/// by silence, so the track keeps its timeline. A file holding more than its place (a segment
+/// changed after it was sealed, its damage accepted) gives only its first samples, so nothing
+/// after it moves later; one holding less is followed by silence to its place's end.
 final class TrackReader {
-    struct Source { var url: URL; var startSample: Int64 }
+    struct Source {
+        var url: URL
+        var startSample: Int64
+        /// The frames the journal holds for it; nil reads it to its end (capped by the next).
+        var frames: Int64?
+    }
     private var sources: [Source]
     private var position: Int64 = 0
     private var silence: Int64 = 0
     private var fh: FileHandle?
+    /// Samples the open source may still give, and where its place ends (`Int64.max`: the
+    /// last source, with no journaled length, read to its end).
+    private var left: Int64 = 0
+    private var placeEnd: Int64 = 0
 
-    init(_ sources: [Source]) { self.sources = sources }
+    init(_ sources: [Source]) { self.sources = sources.sorted { $0.startSample < $1.startSample } }
     deinit { try? fh?.close() }
 
     /// Up to `n` samples; empty at the end of the track.
@@ -492,17 +505,27 @@ final class TrackReader {
                 guard let next = sources.first else { return [] }
                 if next.startSample > position { silence = next.startSample - position; continue }
                 sources.removeFirst()
+                var end = next.frames.map { next.startSample + $0 } ?? Int64.max
+                if let following = sources.first { end = min(end, following.startSample) }
+                guard end > position else { continue } // its whole place is already read
                 let h = try FileHandle(forReadingFrom: next.url)
-                try h.seek(toOffset: UInt64(CAFSegmentWriter.headerBytes))
+                let skip = position - next.startSample // 0 unless the journal overlaps two places
+                try h.seek(toOffset: UInt64(CAFSegmentWriter.headerBytes + skip * Int64(CAFSegmentWriter.bytesPerFrame)))
                 fh = h
+                left = end - position
+                placeEnd = end
             }
-            if let d = try fh?.read(upToCount: n * 2), d.count >= 2 {
+            if left > 0, let d = try fh?.read(upToCount: Int(min(Int64(n), left)) * 2), d.count >= 2 {
                 let out = PCM.samples(fromLittleEndian: d)
                 position += Int64(out.count)
+                left -= Int64(out.count)
                 return out
             }
             try? fh?.close()
             fh = nil
+            left = 0
+            // A file that ran short of its place: silence to the place's end.
+            if placeEnd != Int64.max, placeEnd > position { silence = placeEnd - position }
         }
     }
 }
@@ -640,7 +663,7 @@ public enum Packager {
             let encoder = try FLACCodec.Encoder(url: flac)
             var source = SHA256()
             let reader = TrackReader(segs.filter { $0.track == track && present[$0.id] == true }
-                .map { TrackReader.Source(url: URL(fileURLWithPath: $0.path), startSample: $0.startSample) })
+                .map { TrackReader.Source(url: URL(fileURLWithPath: $0.path), startSample: $0.startSample, frames: $0.framesFinal) })
             let emit: ([Int16]) throws -> Void = { chunk in
                 try cancel.check()
                 try encoder.write(chunk)

@@ -579,7 +579,8 @@ final class AppModel {
         case "failed": "Transcription failed on Milton again. Try Retry later."
         case "audio_gone": "Milton no longer has this recording's audio. Choose Upload again to send this Mac's copy as a new recording."
         case "retry_limit": ServerRetryOutcome.retryLimit.message
-        case "account changed", "belongs to another account": "Not uploaded: it belongs to another Milton account than the one signed in."
+        case "account changed": "Not uploaded: \(LocalStore.accountChangedReason)."
+        case "belongs to another account": "Not uploaded: it belongs to another Milton account than the one signed in."
         case "recorded while signed out": "Not uploaded: add it to this account first."
         case "changed meanwhile", "cancelled": "Not uploaded: it was discarded, deleted or changed meanwhile."
         case "unknown recording": "This recording is no longer on this Mac."
@@ -741,9 +742,9 @@ final class AppModel {
 
     /// Reads the confirmed account's settings; what went wrong is returned for Settings.
     func loadSettings() async -> ActionResult {
-        guard signedIn != nil else { return .ok }
+        guard signedIn != nil, let account = accountKey else { return .ok } // only a confirmed account's
         do {
-            let s = try await api.settings()
+            let s = try await api.settings(for: .account(account))
             settings = s.accountId == accountKey ? s : nil // only the confirmed account's
             return .ok
         } catch {
@@ -754,8 +755,9 @@ final class AppModel {
 
     /// Changes a setting; on failure the shown value goes back to what Milton holds.
     func update(_ change: SettingsChange) async -> ActionResult {
+        guard let account = accountKey else { return .failed("Not changed: sign in, and let Milton confirm the account.") }
         do {
-            let s = try await api.updateSettings(change)
+            let s = try await api.updateSettings(change, account: account)
             settings = s.accountId == accountKey ? s : nil
             return .ok
         } catch {
@@ -785,15 +787,17 @@ final class AppModel {
 
     /// A recording's detail from Milton, or why it could not be loaded (shown in the detail pane).
     func detail(_ id: String) async -> Result<RecordingDetail, ActionFailure> {
-        do { return .success(try await api.recording(id)) } catch {
+        guard let account = accountKey else { return .failure(ActionFailure(message: "Sign in to see this recording.")) }
+        do { return .success(try await api.recording(id, account: account)) } catch {
             await refreshAuthState()
             return .failure(ActionFailure(message: "Could not load this recording from Milton: \(Self.describe(error))"))
         }
     }
 
     func rename(recording: String, speaker: String, to name: String?) async -> ActionResult {
+        guard let account = accountKey else { return .failed("Not renamed: sign in first.") }
         do {
-            _ = try await api.renameSpeaker(recording: recording, speaker: speaker, SpeakerRename(displayName: name))
+            _ = try await api.renameSpeaker(recording: recording, speaker: speaker, SpeakerRename(displayName: name), account: account)
             return .ok
         } catch {
             await refreshAuthState()
@@ -804,14 +808,16 @@ final class AppModel {
     /// Retry on a recording Milton holds as failed or paused (this Mac no longer has its
     /// audio): the outcome in plain words, then a sync so the library shows the new status.
     func retryOnServer(_ id: String) async -> ActionResult {
-        let outcome = await api.retryRecording(id)
+        guard let account = accountKey else { return .failed("Not retried: sign in first.") }
+        let outcome = await api.retryRecording(id, account: account)
         await syncNow()
         return outcome == .transcribing ? .done(outcome.message) : .failed(outcome.message)
     }
 
     func resummarize(_ id: String) async -> ActionResult {
+        guard let account = accountKey else { return .failed("Not summarized again: sign in first.") }
         do {
-            _ = try await api.resummarize(id)
+            _ = try await api.resummarize(id, account: account)
             await syncNow()
             return .done("Summarizing again; the new summary shows when Milton has it.")
         } catch {
@@ -824,7 +830,9 @@ final class AppModel {
     /// (or no longer has it); otherwise why, and the recording stays shown.
     func delete(_ id: String) async -> ActionResult {
         guard let store else { return .failed("Not deleted: the recordings on this Mac cannot be read.") }
-        let outcome = await store.deleteEverywhere(serverID: id)
+        // The account shown when the person chose Delete: it alone may delete it.
+        guard let account = accountKey else { return .failed("Not deleted: sign in to the account it belongs to.") }
+        let outcome = await store.deleteEverywhere(serverID: id, account: account)
         await refreshAuthState()
         await syncNow()
         switch outcome {

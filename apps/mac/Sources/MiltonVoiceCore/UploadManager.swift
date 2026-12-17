@@ -307,7 +307,7 @@ public actor UploadManager {
 
     // MARK: Steps
 
-    private func register(_ rec: RecoveryJournal.Recording, accountKey: String?) async throws {
+    private func register(_ rec: RecoveryJournal.Recording, accountKey: String) async throws {
         let rows = try journal.uploads(rec.id)
         guard !rows.isEmpty else { throw VoiceError.verification("nothing to upload") }
         let mode = try journal.recording(rec.id)?.captureMode ?? rec.captureMode
@@ -315,7 +315,7 @@ public actor UploadManager {
             recordingId: rec.serverID, captureMode: mode.rawValue, recordedAt: rec.recordedAt, title: rec.title,
             space: rec.space, audioRetention: rec.audioRetention?.rawValue,
             tracks: rows.map { TrackDeclaration(role: $0.track, bytes: $0.flacBytes, crc32c: $0.crc32c) })
-        let response = try await api.createRecording(request, accountKey: accountKey)
+        let response = try await api.createRecording(request, account: accountKey)
         var sessions: [(track: String, url: String)] = []
         for row in rows {
             guard let s = response.uploadSessions.first(where: { $0.role == row.track }), s.bytes == row.flacBytes,
@@ -368,7 +368,7 @@ public actor UploadManager {
     }
 
     /// `encoded`: what this drive's own encode proved of the file, if it made it.
-    private func upload(_ rec: RecoveryJournal.Recording, _ row: RecoveryJournal.UploadRow, accountKey: String?,
+    private func upload(_ rec: RecoveryJournal.Recording, _ row: RecoveryJournal.UploadRow, accountKey: String,
                         encoded: Packager.TrackResult?) async throws {
         _ = try pinned(row.uploadURL)
         // The file must be the one encoded: same size and SHA-256. Just encoded in this drive,
@@ -385,7 +385,7 @@ public actor UploadManager {
         let total = row.flacBytes
         var offset = row.confirmedOffset
         if offset > 0 {
-            if let accountKey, !(await api.isActiveAccount(accountKey)) { throw VoiceError.accountChanged }
+            if !(await api.isActiveAccount(accountKey)) { throw VoiceError.accountChanged }
             guard let next = try await probe(row.uploadURL, total: total) else { return try finish(rec.id, row.track, total) }
             offset = next
             try setOffset(rec.id, row.track, offset)
@@ -393,7 +393,7 @@ public actor UploadManager {
         var failures = 0
         var stalls = 0
         while offset < total {
-            if let accountKey, !(await api.isActiveAccount(accountKey)) { throw VoiceError.accountChanged }
+            if !(await api.isActiveAccount(accountKey)) { throw VoiceError.accountChanged }
             let end = min(offset + Int64(chunkSize), total)
             let isFinal = end == total
             var req = URLRequest(url: try pinned(row.uploadURL))
@@ -429,7 +429,7 @@ public actor UploadManager {
                 guard failures <= maxNetworkRetries else { throw e }
                 resumes += 1
                 await pause(failures)
-                if let accountKey, !(await api.isActiveAccount(accountKey)) { throw VoiceError.accountChanged }
+                if !(await api.isActiveAccount(accountKey)) { throw VoiceError.accountChanged }
                 guard let next = try await probe(row.uploadURL, total: total) else { offset = total; break }
                 offset = next
                 try setOffset(rec.id, row.track, offset)
@@ -442,14 +442,14 @@ public actor UploadManager {
         try journal.confirmUpload(id, track: track, offset: total, done: true)
     }
 
-    private func finalize(_ rec: RecoveryJournal.Recording, accountKey: String?) async throws -> Outcome {
-        if let accountKey, !(await api.isActiveAccount(accountKey)) { throw VoiceError.accountChanged }
+    private func finalize(_ rec: RecoveryJournal.Recording, accountKey: String) async throws -> Outcome {
+        if !(await api.isActiveAccount(accountKey)) { throw VoiceError.accountChanged }
         // Asked before: a missing server copy may have been accepted and deleted since.
         let askedBefore = rec.finalizeAttempted
         try journal.markFinalizeAttempted(rec.id)
         let response: FinalizeResponse
         do {
-            response = try await api.finalize(rec.serverID, accountKey: accountKey)
+            response = try await api.finalize(rec.serverID, account: accountKey)
         } catch VoiceError.accountChanged {
             if !askedBefore { _ = try? journal.run("UPDATE recordings SET finalize_attempted=0 WHERE id=?", [.text(rec.id)]) }
             throw VoiceError.accountChanged
@@ -511,9 +511,9 @@ public actor UploadManager {
     /// which deletes this Mac's copy only once it answers that Milton holds the audio.
     /// Otherwise the outcome to show: still paused, audio gone (Upload again offered when
     /// this Mac's audio is intact), or retried too often.
-    private func retryOnServer(_ rec: RecoveryJournal.Recording, accountKey: String?) async throws -> Outcome? {
-        if let accountKey, !(await api.isActiveAccount(accountKey)) { throw VoiceError.accountChanged }
-        switch await api.retryRecording(rec.serverID, accountKey: accountKey) {
+    private func retryOnServer(_ rec: RecoveryJournal.Recording, accountKey: String) async throws -> Outcome? {
+        if !(await api.isActiveAccount(accountKey)) { throw VoiceError.accountChanged }
+        switch await api.retryRecording(rec.serverID, account: accountKey) {
         case .transcribing, .notRetryable:
             try journal.setState(rec.id, .uploaded, from: [.needsAttention])
             return nil

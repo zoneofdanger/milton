@@ -406,28 +406,35 @@ public final class LoopbackRedirectServer: @unchecked Sendable {
 
 // MARK: - The store
 
+/// Whom a voice API request is made for. Every authenticated call names one (there is no
+/// default), so no request can go out under whichever credential happens to be signed in by
+/// the time it is sent.
+public enum RequestOwner: Sendable, Equatable {
+    /// A Milton account Milton confirmed: the request is sent, and retried after a refresh,
+    /// only while the credential signed in still belongs to it (`VoiceError.accountChanged`
+    /// otherwise). What the person does to a recording or a setting is made for the account
+    /// shown when they acted; uploads and sync for the recording's or the cursor's owner.
+    case account(String)
+    /// Asking Milton which account a credential is (`AccountVerification`), before any
+    /// account is known: only the credential signed in at this auth generation may send it.
+    case credential(generation: UInt64)
+}
+
 /// What the API client needs from auth.
 public protocol AuthProviding: Sendable {
     /// The verified Milton account id of the credential signed in, or nil when signed out or
     /// not yet verified.
     func activeAccountKey() async -> String?
-    /// The bearer for the next request, refreshed first when it expires within a minute.
-    /// When `expectedAccountKey` is non-nil, throws `VoiceError.accountChanged` unless the
-    /// credential issuing the bearer belongs to that account.
-    func bearer(forAccount expectedAccountKey: String?) async throws -> String
-    /// After a 401 for `rejected`: a newer bearer to retry with, or nil to stop.
-    func refreshAfterUnauthorized(rejected: String, forAccount expectedAccountKey: String?) async throws -> String?
+    /// The bearer for the next request made for `owner`, refreshed first when it expires
+    /// within a minute; `VoiceError.accountChanged` unless the credential issuing it still
+    /// belongs to `owner`, before and after any refresh.
+    func bearer(for owner: RequestOwner) async throws -> String
+    /// After a 401 for `rejected`: a newer bearer to retry with (still `owner`'s), or nil to stop.
+    func refreshAfterUnauthorized(rejected: String, for owner: RequestOwner) async throws -> String?
     /// The voice API refused `bearer` for good (401 after any refresh, or a credential 403):
     /// signs out, keeping every local recording, if the credential signed in still issues it.
     /// True when it signed out; false when a newer sign-in or sign-out came first.
     func credentialRejected(bearer: String) async -> Bool
-}
-
-public extension AuthProviding {
-    func bearer() async throws -> String { try await bearer(forAccount: nil) }
-    func refreshAfterUnauthorized(rejected: String) async throws -> String? {
-        try await refreshAfterUnauthorized(rejected: rejected, forAccount: nil)
-    }
 }
 
 /// Holds the person's credential, a browser sign-in for the voice resource, read from and
@@ -522,6 +529,15 @@ public actor AuthStore: AuthProviding {
     /// a journal write), never on the caller's shared thread.
     public func serially<T: Sendable>(_ body: @Sendable () throws -> T) throws -> T { try body() }
 
+    /// Runs `body` (on this store's queue) only while `account` is the verified account of
+    /// the credential signed in, with no sign-in, sign-out or expiry in between; throws
+    /// `VoiceError.accountChanged` otherwise. For local changes made for an account, as
+    /// `RequestOwner.account` is for requests.
+    public func whileAccount<T: Sendable>(_ account: String, _ body: @Sendable () throws -> T) throws -> T {
+        guard verifiedAccountID() == account else { throw VoiceError.accountChanged }
+        return try body()
+    }
+
     private func save(_ c: Credential) throws {
         current = c
         loaded = true
@@ -582,13 +598,21 @@ public actor AuthStore: AuthProviding {
         return true
     }
 
-    public func bearer(forAccount expectedAccountKey: String? = nil) async throws -> String {
+    /// Whether the credential signed in may send a request made for `owner`.
+    private func issues(for owner: RequestOwner) -> Bool {
+        switch owner {
+        case .account(let id): verifiedAccountID() == id
+        case .credential(let generation): generation == authGeneration && (try? credential()) != nil
+        }
+    }
+
+    public func bearer(for owner: RequestOwner) async throws -> String {
         if unsavedCredential, let c = current { try? save(c) }
         guard let c = try credential() else {
-            if expectedAccountKey != nil { throw VoiceError.accountChanged }
+            if case .account = owner { throw VoiceError.accountChanged }
             throw VoiceError.auth("Sign in to Milton Voice.")
         }
-        if let expectedAccountKey, verifiedAccountID() != expectedAccountKey { throw VoiceError.accountChanged }
+        guard issues(for: owner) else { throw VoiceError.accountChanged }
         let t = c.tokens
         if t.expiresAt.timeIntervalSince(now()) > 60 { return t.accessToken }
         let fresh: OAuthTokens
@@ -596,22 +620,22 @@ public actor AuthStore: AuthProviding {
             fresh = try await refreshed(from: t)
         } catch let e as VoiceError {
             if case .auth(let m) = e, m.contains("expired") { throw e }
-            if let expectedAccountKey, verifiedAccountID() != expectedAccountKey { throw VoiceError.accountChanged }
+            guard issues(for: owner) else { throw VoiceError.accountChanged }
             throw e
         } catch {
-            if let expectedAccountKey, verifiedAccountID() != expectedAccountKey { throw VoiceError.accountChanged }
+            guard issues(for: owner) else { throw VoiceError.accountChanged }
             throw error
         }
-        if let expectedAccountKey, verifiedAccountID() != expectedAccountKey { throw VoiceError.accountChanged }
+        guard issues(for: owner) else { throw VoiceError.accountChanged }
         return fresh.accessToken
     }
 
-    public func refreshAfterUnauthorized(rejected: String, forAccount expectedAccountKey: String? = nil) async throws -> String? {
+    public func refreshAfterUnauthorized(rejected: String, for owner: RequestOwner) async throws -> String? {
         guard let c = try credential() else {
-            if expectedAccountKey != nil { throw VoiceError.accountChanged }
+            if case .account = owner { throw VoiceError.accountChanged }
             return nil
         }
-        if let expectedAccountKey, verifiedAccountID() != expectedAccountKey { throw VoiceError.accountChanged }
+        guard issues(for: owner) else { throw VoiceError.accountChanged }
         let t = c.tokens
         // Another request already refreshed past the rejected token: use the new one.
         if t.accessToken != rejected { return t.accessToken }
@@ -620,13 +644,13 @@ public actor AuthStore: AuthProviding {
             fresh = try await refreshed(from: t)
         } catch let e as VoiceError {
             if case .auth(let m) = e, m.contains("expired") { throw e }
-            if let expectedAccountKey, verifiedAccountID() != expectedAccountKey { throw VoiceError.accountChanged }
+            guard issues(for: owner) else { throw VoiceError.accountChanged }
             throw e
         } catch {
-            if let expectedAccountKey, verifiedAccountID() != expectedAccountKey { throw VoiceError.accountChanged }
+            guard issues(for: owner) else { throw VoiceError.accountChanged }
             throw error
         }
-        if let expectedAccountKey, verifiedAccountID() != expectedAccountKey { throw VoiceError.accountChanged }
+        guard issues(for: owner) else { throw VoiceError.accountChanged }
         return fresh.accessToken
     }
 
@@ -780,7 +804,9 @@ public enum AccountVerification {
         guard let credential = try await auth.credential() else { throw VoiceError.auth("Sign in to Milton Voice.") }
         let settings: VoiceSettings
         do {
-            settings = try await api.settings()
+            settings = try await api.settings(for: .credential(generation: generation))
+        } catch VoiceError.accountChanged {
+            return .superseded // a sign-in, sign-out or expiry came first: this credential is not the one held
         } catch VoiceError.signedOut(let why) {
             // The voice API refused this credential and the client signed it out.
             throw VoiceError.auth(why)

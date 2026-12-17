@@ -498,7 +498,7 @@ final class AuthTests: XCTestCase {
         let key1 = "account-exp"
         try await s1.bindAccount(key1, generation: await s1.authGeneration)
         do {
-            _ = try await s1.bearer(forAccount: key1)
+            _ = try await s1.bearer(for: .account(key1))
             XCTFail("expected sign-in expired")
         } catch VoiceError.auth(let msg) {
             XCTAssertTrue(msg.contains("expired"), msg)
@@ -514,7 +514,7 @@ final class AuthTests: XCTestCase {
         let key2 = "account-exp"
         try await s2.bindAccount(key2, generation: await s2.authGeneration)
         do {
-            _ = try await s2.refreshAfterUnauthorized(rejected: jwt, forAccount: key2)
+            _ = try await s2.refreshAfterUnauthorized(rejected: jwt, for: .account(key2))
             XCTFail("expected sign-in expired")
         } catch VoiceError.auth(let msg) {
             XCTAssertTrue(msg.contains("expired"), msg)

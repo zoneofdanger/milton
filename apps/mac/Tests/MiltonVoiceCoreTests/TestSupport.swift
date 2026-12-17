@@ -29,24 +29,47 @@ extension FLACCodec {
     }
 }
 
+/// The journal's per-account reads and writes for the active account and folder, as the
+/// tests set them up. The app always names the account (see `RecoveryJournal.lastSyncSeq`).
 extension RecoveryJournal {
     /// How SQLite runs `library` with these filters, one line per step.
     func libraryQueryPlan(titleContains: String? = nil, statuses: [String]? = nil) throws -> [String] {
-        let (filter, args) = try libraryFilter(includeDeleted: false, titleContains: titleContains, statuses: statuses)
+        let (filter, args) = libraryFilter(account: try activeSyncScope().account, includeDeleted: false,
+                                           titleContains: titleContains, statuses: statuses)
         return try query("EXPLAIN QUERY PLAN " + Self.librarySQL(filter), args + [.int(200), .int(0)]).compactMap { $0[3].text }
+    }
+    func lastSyncSeq() throws -> Int64 { try lastSyncSeq(in: activeSyncScope()) }
+    func setLastSyncSeq(_ v: Int64) throws { try setLastSyncSeq(v, in: activeSyncScope()) }
+    func manifest(_ id: String) throws -> ManifestRow? { try manifest(id, in: activeSyncScope()) }
+    func upsertManifest(_ m: ManifestRow) throws { try upsertManifest(m, in: activeSyncScope()) }
+    func upsertLibrary(_ r: LibraryRow) throws { try upsertLibrary(r, account: activeSyncScope().account) }
+    func library(titleContains: String? = nil, statuses: [String]? = nil, limit: Int? = nil, offset: Int = 0) throws -> [LibraryRow] {
+        try library(account: activeSyncScope().account, titleContains: titleContains, statuses: statuses, limit: limit, offset: offset)
+    }
+    func libraryCount(titleContains: String? = nil, statuses: [String]? = nil) throws -> Int {
+        try libraryCount(account: activeSyncScope().account, titleContains: titleContains, statuses: statuses)
     }
 }
 
-/// A fixed bearer, for tests that are not about auth.
+/// For tests of the refresh itself: a request made for whatever credential is signed in now.
+extension AuthStore {
+    func bearer() async throws -> String { try await bearer(for: .credential(generation: authGeneration)) }
+    func refreshAfterUnauthorized(rejected: String) async throws -> String? {
+        try await refreshAfterUnauthorized(rejected: rejected, for: .credential(generation: authGeneration))
+    }
+}
+
+/// A fixed bearer, for tests that are not about auth: with `accountKey` set, only requests
+/// made for that account get it; without, requests for any account do.
 struct StaticAuth: AuthProviding {
     var token = "at-fictional-test"
     var accountKey: String?
     func activeAccountKey() async -> String? { accountKey ?? "key:a" }
-    func bearer(forAccount expectedAccountKey: String?) async throws -> String {
-        if let accountKey, let expectedAccountKey, accountKey != expectedAccountKey { throw VoiceError.accountChanged }
+    func bearer(for owner: RequestOwner) async throws -> String {
+        if let accountKey, case .account(let expected) = owner, expected != accountKey { throw VoiceError.accountChanged }
         return token
     }
-    func refreshAfterUnauthorized(rejected: String, forAccount expectedAccountKey: String?) async throws -> String? { nil }
+    func refreshAfterUnauthorized(rejected: String, for owner: RequestOwner) async throws -> String? { nil }
     func credentialRejected(bearer: String) async -> Bool { false }
 }
 
@@ -114,6 +137,8 @@ final class FakeVoiceBackend: HTTPTransport, @unchecked Sendable {
     private(set) var objects: [String: Data] = [:]
     private(set) var created: [[String: Any]] = []
     private(set) var log: [String] = []
+    /// The bearer of every `DELETE /v1/recordings/:id`, in order.
+    private(set) var deletesBy: [String] = []
     private(set) var requestCount = 0
     private(set) var chunkPuts = 0
     private(set) var statusProbes = 0
@@ -222,6 +247,7 @@ final class FakeVoiceBackend: HTTPTransport, @unchecked Sendable {
             note("finalize -> 200 \(status)")
             return (json(["recording_id": finalizeAnswersFor ?? id, "status": status, "remaining_seconds": 3000]), http(url, 200))
         }
+        if method == "DELETE", path.hasPrefix("/v1/recordings/") { deletesBy.append(bearer) } // a recording this bearer's account lacks
         return (json(["error": "not_found", "message": "Not found."]), http(url, 404))
     }
 

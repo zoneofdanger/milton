@@ -106,7 +106,7 @@ public actor LocalStore {
     public func snapshot() async throws -> Snapshot {
         let shown = try await shownAccount()
         var s = Snapshot(accountKey: shown)
-        s.recent = shown == nil ? [] : try journal.library(limit: 5)
+        s.recent = try shown.map { try journal.library(account: $0, limit: 5) } ?? []
         // Every recording whose audio is on this Mac and not yet accepted by Milton, or held.
         let local = try journal.recordings(in: [.recording] + RecordingState.pendingUpload + RecordingState.needingPerson)
         for r in local {
@@ -116,8 +116,10 @@ public actor LocalStore {
         }
         s.askToAddUnowned = try shown != nil && !s.unowned.isEmpty && journal.meta(AccountSession.unownedAskedKey) != shown
         s.cleanup = try journal.recordings(in: [.discarding])
-        s.parkedTranscripts = try journal.parkedSyncItems(minAttempts: TranscriptSyncEngine.maxItemAttempts,
-                                                          in: journal.activeSyncScope()).count
+        s.parkedTranscripts = try shown.map {
+            try journal.parkedSyncItems(minAttempts: TranscriptSyncEngine.maxItemAttempts,
+                                        in: .init(account: $0, root: journal.syncRoot() ?? "")).count
+        } ?? 0
         return s
     }
 
@@ -150,30 +152,34 @@ public actor LocalStore {
     /// match in all; nothing while no account's library may be shown.
     public func libraryPage(titleContains: String, filter: LibraryFilter, limit: Int) async throws
         -> (rows: [RecoveryJournal.LibraryRow], total: Int) {
-        guard try await shownAccount() != nil else { return ([], 0) }
+        guard let shown = try await shownAccount() else { return ([], 0) }
         let statuses = filter.statuses
-        let rows = try journal.library(titleContains: titleContains, statuses: statuses, limit: limit)
-        return (rows, try journal.libraryCount(titleContains: titleContains, statuses: statuses))
+        let rows = try journal.library(account: shown, titleContains: titleContains, statuses: statuses, limit: limit)
+        return (rows, try journal.libraryCount(account: shown, titleContains: titleContains, statuses: statuses))
     }
 
     /// The version of `id` the last sync applied (its library row's `sync_seq`), or nil once
     /// it is deleted, not in the shown account's library, or no library may be shown: an
     /// open recording closes then.
     public func libraryVersion(_ id: String) async -> Int64? {
-        guard (try? await shownAccount()) != nil, let row = try? journal.libraryRow(id), !row.deleted else { return nil }
+        guard let shown = (try? await shownAccount()) ?? nil, let row = try? journal.libraryRow(id, account: shown), !row.deleted
+        else { return nil }
         return row.syncSeq
     }
 
-    /// The transcript file sync wrote for `id` under `root`, if it is still there.
-    public func transcriptFile(_ id: String, root: URL) -> URL? {
-        guard let rel = (try? journal.manifest(id))??.relativePath else { return nil }
+    /// The transcript file sync wrote for `id` under `root` for the shown account, if it is
+    /// still there.
+    public func transcriptFile(_ id: String, root: URL) async -> URL? {
+        guard let shown = (try? await shownAccount()) ?? nil,
+              let rel = (try? journal.manifest(id, in: .init(account: shown, root: root.standardizedFileURL.path)))??.relativePath
+        else { return nil }
         let url = root.appendingPathComponent(rel)
         return FileManager.default.fileExists(atPath: url.path) ? url : nil
     }
 
     /// Its text, read here rather than on the caller's thread.
-    public func transcriptText(_ id: String, root: URL) throws -> String? {
-        guard let url = transcriptFile(id, root: root) else { return nil }
+    public func transcriptText(_ id: String, root: URL) async throws -> String? {
+        guard let url = await transcriptFile(id, root: root) else { return nil }
         return try String(contentsOf: url, encoding: .utf8)
     }
 
@@ -203,16 +209,28 @@ public actor LocalStore {
         case notDeleted(String, localRemoved: Bool = false)
     }
 
-    /// Deletes a recording everywhere. Its local audio, if this Mac still holds any, is
-    /// discarded first, so the tombstone the next sync brings never meets a copy that could
-    /// upload again; one still being written is not touched, and nothing is deleted.
-    public func deleteEverywhere(serverID: String) async -> DeleteOutcome {
+    /// Why an action made for one account did nothing: the account signed in changed first.
+    public static let accountChangedReason = "the Milton account signed in changed, so nothing was sent for it"
+
+    /// Deletes a recording everywhere, for `account`: the account shown when the person
+    /// chose Delete, captured then. Its local audio, if this Mac still holds any, is discarded
+    /// first, so the tombstone the next sync brings never meets a copy that could upload
+    /// again; one still being written is not touched, and nothing is deleted. Nothing happens
+    /// unless `account` is still the one signed in and owns the local copy, and the DELETE
+    /// goes out only as `account` (`RequestOwner`), so its answer, a 404 ("already gone")
+    /// included, is about that account's recording; an account change before it is sent is a
+    /// failure, never a success.
+    public func deleteEverywhere(serverID: String, account: String) async -> DeleteOutcome {
         var leftHere: String?
         var removed = false
         let local: RecoveryJournal.Recording?
         do { local = try journal.recording(serverID: serverID) } catch {
             return .notDeleted("the recordings on this Mac could not be read (\(Self.describe(error)))")
         }
+        if let local, local.accountKey != account {
+            return .notDeleted("it was recorded under another Milton account than the one signed in")
+        }
+        guard await auth.verifiedAccountID() == account else { return .notDeleted(Self.accountChangedReason) }
         if let local {
             do { removed = try await uploads.discard(local.id, reason: "deleted") } catch VoiceError.stillBeingSaved {
                 return .notDeleted("it is still being saved on this Mac. Try again in a moment")
@@ -221,9 +239,11 @@ public actor LocalStore {
             }
         }
         do {
-            _ = try await api.delete(serverID)
+            _ = try await api.delete(serverID, account: account)
         } catch let e as VoiceAPIError where e.status == 404 {
-            // Already gone on Milton.
+            // Already gone on Milton: asked as `account`, so it is that account's answer.
+        } catch VoiceError.accountChanged {
+            return .notDeleted(Self.accountChangedReason, localRemoved: removed)
         } catch {
             return .notDeleted(Self.describe(error), localRemoved: removed)
         }
@@ -251,10 +271,15 @@ public actor LocalStore {
 
     /// The person's answer to adding the recordings made while signed out: all of them, or
     /// only `id`, to `accountKey`; `remember` notes the question as asked for that account.
-    public func claimUnowned(accountKey: String, only id: String?, add: Bool, remember: Bool) throws {
-        try journal.transaction {
-            if add { try journal.claimUnowned(accountKey: accountKey, only: id) }
-            if remember { try journal.setMeta(AccountSession.unownedAskedKey, accountKey) }
+    /// Only while `accountKey` is still the account signed in (checked and written with no
+    /// sign-in or sign-out in between); `VoiceError.accountChanged` otherwise.
+    public func claimUnowned(accountKey: String, only id: String?, add: Bool, remember: Bool) async throws {
+        let journal = journal
+        try await auth.whileAccount(accountKey) {
+            try journal.transaction {
+                if add { try journal.claimUnowned(accountKey: accountKey, only: id) }
+                if remember { try journal.setMeta(AccountSession.unownedAskedKey, accountKey) }
+            }
         }
     }
 

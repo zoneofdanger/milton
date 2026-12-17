@@ -26,7 +26,7 @@ public enum VoiceError: Error, CustomStringConvertible, Equatable {
         case .http(let s): "http: \(s)"
         case .verification(let s): "verification: \(s)"
         case .auth(let s): "auth: \(s)"
-        case .accountChanged: "account changed"
+        case .accountChanged: "the Milton account signed in changed, so nothing was sent for it"
         case .signedOut(let s): s
         case .stateChanged(let id): "recording \(id) changed meanwhile"
         case .stillBeingSaved: "this recording is still being saved on this Mac; try again in a moment"

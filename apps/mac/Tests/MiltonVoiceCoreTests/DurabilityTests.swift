@@ -376,22 +376,63 @@ final class LocalStoreTests: TempDirTestCase {
 
         let writing = try RecordingSession(journal: j, captureMode: .micOnly, accountKey: accountA)
         let r = try XCTUnwrap(try j.recordings(in: [.recording]).first { $0.id == writing.id })
-        var outcome = await store.deleteEverywhere(serverID: r.serverID)
+        var outcome = await store.deleteEverywhere(serverID: r.serverID, account: accountA)
         guard case .notDeleted(let why, localRemoved: false) = outcome else { return XCTFail("\(outcome)") }
         XCTAssertTrue(why.contains("still being saved"), why)
         XCTAssertEqual(api.requests.count, 0, "Milton is not asked while it is being written")
 
         let held = try makeSealedRecording(j, seconds: 1, accountKey: accountA)
         let serverID = try XCTUnwrap(try j.recordings(in: [.sealed]).first { $0.id == held.id }).serverID
-        outcome = await store.deleteEverywhere(serverID: serverID)
+        outcome = await store.deleteEverywhere(serverID: serverID, account: accountA)
         XCTAssertEqual(outcome, .notDeleted("Milton is busy", localRemoved: true))
         XCTAssertEqual(try j.recordings(in: [.discarded]).map(\.id), [held.id])
 
-        outcome = await store.deleteEverywhere(serverID: serverID)
+        outcome = await store.deleteEverywhere(serverID: serverID, account: accountA)
         XCTAssertEqual(outcome, .deleted)
-        outcome = await store.deleteEverywhere(serverID: "abcdef12-3456-4789-8abc-def012345678")
+        outcome = await store.deleteEverywhere(serverID: "abcdef12-3456-4789-8abc-def012345678", account: accountA)
         XCTAssertEqual(outcome, .deleted, "already gone on Milton")
         XCTAssertEqual(api.requests.map(\.httpMethod), ["DELETE", "DELETE", "DELETE"])
+    }
+
+    /// Delete everywhere is made for the account the person acted as. When another account
+    /// signs in while it waits (here: for the upload in flight to stop before the local copy
+    /// is discarded), no DELETE goes out under the new account, whose 404 would read as
+    /// "already gone" while the first account's copy stays on Milton: it fails, and says why.
+    func testAnAccountSwitchDuringDeleteEverywhereFailsAndSendsNothingAsTheOtherAccount() async throws {
+        let j = try RecoveryJournal(directory: tmp)
+        let backend = FakeVoiceBackend()
+        let auth = AuthStore(keychain: InMemoryKeychainStore(), oauth: OAuthClient(transport: ScriptedTransport([])))
+        try await auth.signIn(tokens: liveTokens("at-a"))
+        try await auth.bindAccount(accountA, generation: await auth.authGeneration)
+        try j.activateAccount(accountA)
+        let api = VoiceAPIClient(baseURL: URL(string: "https://voice.test")!, transport: backend, auth: auth)
+        let store = LocalStore(journal: j, auth: auth, api: api, storage: backend)
+        let held = try makeSealedRecording(j, seconds: 1, accountKey: accountA)
+
+        actor Gate {
+            var waiting: CheckedContinuation<Void, Never>?, isOpen = false
+            func wait() async { if !isOpen { await withCheckedContinuation { waiting = $0 } } }
+            func open() { isOpen = true; waiting?.resume(); waiting = nil }
+        }
+        let inFlight = Gate(), proceed = Gate()
+        backend.whileChunkPutInFlight = {
+            await inFlight.open()
+            await proceed.wait()
+            // Another account signs in while the upload and the deletion wait.
+            try? await auth.signIn(tokens: liveTokens("at-b"))
+            _ = try? await auth.bindAccount("7c1d2e3f-4a5b-4c6d-8e7f-9a0b1c2d3e4f", generation: await auth.authGeneration)
+        }
+        let a = accountA
+        let upload = Task { try await store.uploads.processPending(accountKey: a) }
+        await inFlight.wait()
+        let serverID = try XCTUnwrap(j.recording(held.id)).serverID
+        let deleting = Task { await store.deleteEverywhere(serverID: serverID, account: a) }
+        try await Task.sleep(nanoseconds: 200_000_000) // the deletion is waiting on the upload
+        await proceed.open()
+        let outcome = await deleting.value
+        _ = try await upload.value
+        XCTAssertEqual(outcome, .notDeleted(LocalStore.accountChangedReason, localRemoved: true))
+        XCTAssertEqual(backend.deletesBy, [], "no DELETE as the other account")
     }
 
     /// Signing out (or losing the credential) leaves no account's library on screen: the

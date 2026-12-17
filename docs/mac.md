@@ -105,7 +105,9 @@ signed for distribution yet; the voice API it calls has been live since 2026-12-
   once Milton has deleted it (or answers 404, already gone); otherwise it stays open and
   says why beside the actions, including when this Mac's copy was already discarded or is
   still being written, which is left alone with nothing deleted
-  (`LocalStore.deleteEverywhere`). A detail Milton cannot send says so with Try again, and
+  (`LocalStore.deleteEverywhere`). Delete is made for the account shown when the person
+  chose it: if another account has signed in by the time the request would go out, nothing
+  is sent (another account's 404 would only say it has no such recording) and it says so. A detail Milton cannot send says so with Try again, and
   a detail already shown stays. Retry acts on the audio this Mac
   still holds when it holds it; otherwise, for a recording Milton reports as `failed` or
   `quota_paused`, it calls `POST /v1/recordings/:id/retry` and says what came of it:
@@ -334,11 +336,18 @@ signed for distribution yet; the voice API it calls has been live since 2026-12-
   to upload again or discard, never re-uploaded on its own.
 - Recordings belong to the account confirmed when they were made; one made signed out (or
   before Milton confirmed the sign-in) uploads only after the person adds it to an
-  account. Only the signed-in account's recordings
-  upload, and every in-flight register, chunk upload, finalize and sync call verifies the
-  active credential still belongs to that account; switching accounts mid-flight stops
-  immediately without uploading or finalizing under the new account or overwriting the
-  new account's sync cursor. Another account's recordings stay on this Mac untouched
+  account. Only the signed-in account's recordings upload. Every voice API call names the
+  account it is made for, with no default (`RequestOwner`): an upload or finalize the
+  recording's owner, a sync page the cursor's account, and what the person does in the
+  library or Settings the account shown when they acted. The credential is checked to
+  belong to that account before the request is sent and again before a retry after a
+  refresh, so switching accounts mid-flight sends nothing under the new account and
+  overwrites none of its sync state; the step stops and the person sees why. Local changes
+  made for an account (adding the recordings made while signed out) are checked the same
+  way, with no sign-in or sign-out between the check and the write; and each read of the
+  library, sync cursor or manifest names its account rather than taking whichever is
+  active by then. The one call made before any account is known, the account check after
+  sign-in, is made for that sign-in's credential only. Another account's recordings stay on this Mac untouched
   until that account signs in again. An account is the Milton account id
   `GET /v1/settings` names (`account_id`), so two sign-ins to the same account, or a grant
   revoked and replaced by a new sign-in, are the same account.

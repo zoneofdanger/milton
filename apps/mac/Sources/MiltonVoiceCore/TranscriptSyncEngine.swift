@@ -161,8 +161,10 @@ public actor TranscriptSyncEngine {
             throw VoiceError.io("Transcripts folder is not writable")
         }
         guard !isInvalidated, !Task.isCancelled else { return Report() }
-        let activeAccount = try journal.activeAccountKey()
-        let scope = RecoveryJournal.SyncScope(account: activeAccount ?? "", root: syncRoot)
+        // The account this pass is for, read once before anything is fetched: every page is
+        // asked for as that account, and nothing is written once it is no longer the active one.
+        guard let activeAccount = try journal.activeAccountKey() else { return Report() }
+        let scope = RecoveryJournal.SyncScope(account: activeAccount, root: syncRoot)
         func stillValid() throws -> Bool {
             guard !isInvalidated, !Task.isCancelled else { return false }
             return try journal.activeSyncScope() == scope
@@ -173,7 +175,7 @@ public actor TranscriptSyncEngine {
         /// changed, or cancelled).
         func fetch(after seq: Int64) async throws -> SyncPage? {
             do {
-                let page = try await api.sync(afterSeq: seq, limit: pageSize, accountKey: activeAccount)
+                let page = try await api.sync(afterSeq: seq, limit: pageSize, account: activeAccount)
                 return try stillValid() ? page : nil
             } catch VoiceError.accountChanged {
                 return nil

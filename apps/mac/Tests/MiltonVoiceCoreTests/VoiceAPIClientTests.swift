@@ -5,6 +5,8 @@ import XCTest
 /// exact JSON bodies, status codes and error bodies.
 final class VoiceAPIClientTests: XCTestCase {
     let id = "1f0e4a52-9c3b-4d7e-8a21-5b6c7d8e9f01"
+    /// The account every call is made for: `StaticAuth`'s.
+    let a = "key:a"
     let speaker = "2a1b3c4d-5e6f-4a7b-8c9d-0e1f2a3b4c5d"
 
     func client(_ t: ScriptedTransport, auth: AuthProviding = StaticAuth()) -> VoiceAPIClient {
@@ -20,7 +22,7 @@ final class VoiceAPIClientTests: XCTestCase {
         let r = try await client(t).createRecording(CreateRecordingRequest(
             recordingId: id, captureMode: "dual_track", recordedAt: "2026-12-15T17:05:00.000Z", title: "Vendor sync",
             audioRetention: "30d",
-            tracks: [TrackDeclaration(role: "mic", bytes: 1200, crc32c: "4waSgw=="), TrackDeclaration(role: "system", bytes: 900, crc32c: nil)]))
+            tracks: [TrackDeclaration(role: "mic", bytes: 1200, crc32c: "4waSgw=="), TrackDeclaration(role: "system", bytes: 900, crc32c: nil)]), account: a)
         let req = t.requests[0]
         XCTAssertEqual(req.httpMethod, "POST")
         XCTAssertEqual(req.url?.absoluteString, "https://voice.test/v1/recordings")
@@ -39,13 +41,13 @@ final class VoiceAPIClientTests: XCTestCase {
             (202, [:], json(["recording_id": id, "status": "summarizing"])),
         ])
         let c = client(t)
-        let f = try await c.finalize(id)
+        let f = try await c.finalize(id, account: a)
         XCTAssertFalse(f.audioAccepted)
         XCTAssertEqual(FinalizeResponse.accepted, ["transcribing", "transcript_ready", "summarizing", "ready", "summary_failed"])
-        _ = try await c.cancel(id)
-        let d = try await c.delete(id)
+        _ = try await c.cancel(id, account: a)
+        let d = try await c.delete(id, account: a)
         XCTAssertTrue(d.deleted)
-        let s = try await c.resummarize(id)
+        let s = try await c.resummarize(id, account: a)
         XCTAssertEqual(s.status, "summarizing")
         XCTAssertEqual(t.requests.map { "\($0.httpMethod!) \($0.url!.path)" }, [
             "POST /v1/recordings/\(id)/finalize", "POST /v1/recordings/\(id)/cancel", "DELETE /v1/recordings/\(id)",
@@ -60,7 +62,7 @@ final class VoiceAPIClientTests: XCTestCase {
              "duration_ms": 61_000, "markdown": "# Vendor sync\n"],
             ["id": speaker, "sync_seq": 9, "deleted": true],
         ]]))])
-        let page = try await client(t).sync(afterSeq: 7, limit: 50)
+        let page = try await client(t).sync(afterSeq: 7, limit: 50, account: a)
         XCTAssertEqual(t.requests[0].url?.absoluteString, "https://voice.test/v1/sync?after_seq=7&limit=50")
         XCTAssertEqual(page.nextSeq, 9)
         XCTAssertTrue(page.hasMore)
@@ -78,7 +80,7 @@ final class VoiceAPIClientTests: XCTestCase {
             "summary": ["version": 1, "tldr": "Renewal moves to March.", "markdown": "- Renewal moves to March."],
             "segments": [["seq": 0, "speaker_id": speaker, "start_ms": 0, "end_ms": 2_500, "text": "Thanks, Dana."]],
         ]))])
-        let d = try await client(t).recording(id)
+        let d = try await client(t).recording(id, account: a)
         XCTAssertEqual(d.speakers[0].suggestedName, "Dana Whitfield")
         XCTAssertEqual(d.speakers[0].suggestionEvidence, "Thanks, Dana.")
         XCTAssertEqual(d.summary?.tldr, "Renewal moves to March.")
@@ -88,9 +90,9 @@ final class VoiceAPIClientTests: XCTestCase {
     func testRenameSendsDisplayNameEvenWhenNull() async throws {
         let t = ScriptedTransport([(200, [:], json(["sync_seq": 5])), (200, [:], json(["sync_seq": 6]))])
         let c = client(t)
-        let r = try await c.renameSpeaker(recording: id, speaker: speaker, SpeakerRename(displayName: "Dana Whitfield"))
+        let r = try await c.renameSpeaker(recording: id, speaker: speaker, SpeakerRename(displayName: "Dana Whitfield"), account: a)
         XCTAssertEqual(r.syncSeq, 5)
-        _ = try await c.renameSpeaker(recording: id, speaker: speaker, SpeakerRename(displayName: nil))
+        _ = try await c.renameSpeaker(recording: id, speaker: speaker, SpeakerRename(displayName: nil), account: a)
         XCTAssertEqual(t.requests[0].httpMethod, "PATCH")
         XCTAssertEqual(t.requests[0].url?.path, "/v1/recordings/\(id)/speakers/\(speaker)")
         XCTAssertEqual(t.requests.map(body), [#"{"display_name":"Dana Whitfield"}"#, #"{"display_name":null}"#])
@@ -105,9 +107,9 @@ final class VoiceAPIClientTests: XCTestCase {
         changed["mcp_transcripts_enabled"] = false
         let t = ScriptedTransport([(200, [:], json(settings)), (200, [:], json(changed))])
         let c = client(t)
-        let s = try await c.settings()
+        let s = try await c.settings(for: .account(a))
         XCTAssertEqual(s.quota.remainingSeconds, 17_400)
-        let s2 = try await c.updateSettings(SettingsChange(mcpTranscriptsEnabled: false))
+        let s2 = try await c.updateSettings(SettingsChange(mcpTranscriptsEnabled: false), account: a)
         XCTAssertFalse(s2.mcpTranscriptsEnabled)
         XCTAssertEqual(t.requests.map { "\($0.httpMethod!) \($0.url!.path) \(body($0))" }, [
             "GET /v1/settings ", #"PATCH /v1/settings {"mcp_transcripts_enabled":false}"#,
@@ -127,7 +129,7 @@ final class VoiceAPIClientTests: XCTestCase {
         ])
         let c = client(t)
         var outcomes: [ServerRetryOutcome] = []
-        for _ in 0..<6 { outcomes.append(await c.retryRecording(id)) }
+        for _ in 0..<6 { outcomes.append(await c.retryRecording(id, account: a)) }
         XCTAssertEqual(outcomes, [.transcribing, .stillQuotaPaused, .notRetryable, .audioGone, .retryLimit, .failed("Try again shortly.")])
         XCTAssertEqual(Set(t.requests.map { "\($0.httpMethod!) \($0.url!.path) \(body($0))" }), ["POST /v1/recordings/\(id)/retry "])
     }
@@ -138,25 +140,25 @@ final class VoiceAPIClientTests: XCTestCase {
             (429, ["Retry-After": "30"], json(["error": "too_many_pending", "message": "Too many."])),
         ])
         let c = client(t)
-        do { _ = try await c.finalize(id); XCTFail() } catch let e as VoiceAPIError {
+        do { _ = try await c.finalize(id, account: a); XCTFail() } catch let e as VoiceAPIError {
             XCTAssertEqual(e, VoiceAPIError(status: 422, code: "invalid_flac", message: "The upload is not 16 kHz mono 16-bit FLAC.", track: "system", reason: "no_streaminfo"))
         }
-        do { _ = try await c.createRecording(CreateRecordingRequest(recordingId: id, captureMode: "mic_only", recordedAt: "x", tracks: [])); XCTFail() }
+        do { _ = try await c.createRecording(CreateRecordingRequest(recordingId: id, captureMode: "mic_only", recordedAt: "x", tracks: []), account: a); XCTFail() }
         catch let e as VoiceAPIError { XCTAssertEqual(e.retryAfter, 30); XCTAssertEqual(e.code, "too_many_pending") }
-        do { _ = try await c.finalize("../settings"); XCTFail() } catch let e as VoiceAPIError { XCTAssertEqual(e.code, "not_found") }
+        do { _ = try await c.finalize("../settings", account: a); XCTFail() } catch let e as VoiceAPIError { XCTAssertEqual(e.code, "not_found") }
         XCTAssertEqual(t.requests.count, 2, "a malformed id never reaches the network")
     }
 
     func testUnauthorizedRefreshesOnceAndRetries() async throws {
         struct Rotating: AuthProviding {
             func activeAccountKey() async -> String? { nil }
-            func bearer(forAccount _: String?) async throws -> String { "at-1" }
-            func refreshAfterUnauthorized(rejected: String, forAccount _: String?) async throws -> String? { rejected == "at-1" ? "at-2" : nil }
+            func bearer(for _: RequestOwner) async throws -> String { "at-1" }
+            func refreshAfterUnauthorized(rejected: String, for _: RequestOwner) async throws -> String? { rejected == "at-1" ? "at-2" : nil }
             func credentialRejected(bearer _: String) async -> Bool { false }
         }
         let t = ScriptedTransport([(401, ["WWW-Authenticate": #"Bearer error="invalid_token""#], json(["error": "invalid_token", "message": "Sign in to Milton again."])),
                                    (200, [:], json(["recording_id": id, "status": "transcribing", "remaining_seconds": 10]))])
-        let f = try await client(t, auth: Rotating()).finalize(id)
+        let f = try await client(t, auth: Rotating()).finalize(id, account: a)
         XCTAssertTrue(f.audioAccepted)
         XCTAssertEqual(t.requests.map { $0.value(forHTTPHeaderField: "Authorization") }, ["Bearer at-1", "Bearer at-2"])
     }

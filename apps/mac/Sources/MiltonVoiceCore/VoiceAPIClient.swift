@@ -270,14 +270,15 @@ public struct VoiceAPIClient: Sendable {
     }
 
     /// One call: sends, retries once after a 401 with a refreshed token, decodes the answer or
-    /// throws `VoiceAPIError`. When `accountKey` is given, the bearer is verified to belong to
-    /// that account before sending and before any retry, so an account switch mid-flight never
-    /// sends one account's request under another's token.
+    /// throws `VoiceAPIError`. Every call is made for an `owner`, with no default: the bearer
+    /// is verified to be the owner's before sending and before any retry, so an account switch
+    /// mid-flight never sends one account's request under another's credential, and an answer
+    /// (a 404 included) is always the owner's.
     func call<T: Decodable>(_ method: String, _ path: String, query: [URLQueryItem] = [], body: Data? = nil,
-                            accountKey: String? = nil) async throws -> T {
-        var bearer = try await auth.bearer(forAccount: accountKey)
+                            for owner: RequestOwner) async throws -> T {
+        var bearer = try await auth.bearer(for: owner)
         var (data, resp) = try await transport.send(request(method, path, query: query, body: body, bearer: bearer))
-        if resp.statusCode == 401, let newer = try await auth.refreshAfterUnauthorized(rejected: bearer, forAccount: accountKey) {
+        if resp.statusCode == 401, let newer = try await auth.refreshAfterUnauthorized(rejected: bearer, for: owner) {
             bearer = newer
             (data, resp) = try await transport.send(request(method, path, query: query, body: body, bearer: bearer))
         }
@@ -309,42 +310,45 @@ public struct VoiceAPIClient: Sendable {
 
     // MARK: Recordings
 
-    public func createRecording(_ r: CreateRecordingRequest, accountKey: String? = nil) async throws -> CreateRecordingResponse {
-        try await call("POST", "v1/recordings", body: try Self.encoder.encode(r), accountKey: accountKey)
+    // Every call below names the account it is made for (`account`), except `settings`, which
+    // can also ask about a credential not yet tied to one (`RequestOwner.credential`).
+
+    public func createRecording(_ r: CreateRecordingRequest, account: String) async throws -> CreateRecordingResponse {
+        try await call("POST", "v1/recordings", body: try Self.encoder.encode(r), for: .account(account))
     }
 
-    public func finalize(_ id: String, accountKey: String? = nil) async throws -> FinalizeResponse {
-        try await call("POST", "v1/recordings/\(try Self.checkID(id))/finalize", accountKey: accountKey)
+    public func finalize(_ id: String, account: String) async throws -> FinalizeResponse {
+        try await call("POST", "v1/recordings/\(try Self.checkID(id))/finalize", for: .account(account))
     }
 
-    public func cancel(_ id: String, accountKey: String? = nil) async throws -> DeletedResponse {
-        try await call("POST", "v1/recordings/\(try Self.checkID(id))/cancel", accountKey: accountKey)
+    public func cancel(_ id: String, account: String) async throws -> DeletedResponse {
+        try await call("POST", "v1/recordings/\(try Self.checkID(id))/cancel", for: .account(account))
     }
 
-    public func delete(_ id: String, accountKey: String? = nil) async throws -> DeletedResponse {
-        try await call("DELETE", "v1/recordings/\(try Self.checkID(id))", accountKey: accountKey)
+    public func delete(_ id: String, account: String) async throws -> DeletedResponse {
+        try await call("DELETE", "v1/recordings/\(try Self.checkID(id))", for: .account(account))
     }
 
-    public func sync(afterSeq: Int64, limit: Int = 20, accountKey: String? = nil) async throws -> SyncPage {
+    public func sync(afterSeq: Int64, limit: Int = 20, account: String) async throws -> SyncPage {
         try await call("GET", "v1/sync", query: [URLQueryItem(name: "after_seq", value: String(afterSeq)),
                                                  URLQueryItem(name: "limit", value: String(min(max(limit, 1), 50)))],
-                       accountKey: accountKey)
+                       for: .account(account))
     }
 
-    public func recording(_ id: String) async throws -> RecordingDetail {
-        try await call("GET", "v1/recordings/\(try Self.checkID(id))")
+    public func recording(_ id: String, account: String) async throws -> RecordingDetail {
+        try await call("GET", "v1/recordings/\(try Self.checkID(id))", for: .account(account))
     }
 
-    public func renameSpeaker(recording id: String, speaker: String, _ change: SpeakerRename) async throws -> RenameResponse {
+    public func renameSpeaker(recording id: String, speaker: String, _ change: SpeakerRename, account: String) async throws -> RenameResponse {
         try await call("PATCH", "v1/recordings/\(try Self.checkID(id))/speakers/\(try Self.checkID(speaker))",
-                       body: try Self.encoder.encode(change))
+                       body: try Self.encoder.encode(change), for: .account(account))
     }
 
     /// The person's Retry on a recording the server holds as `failed` or `quota_paused`.
-    public func retryRecording(_ id: String, accountKey: String? = nil) async -> ServerRetryOutcome {
+    public func retryRecording(_ id: String, account: String) async -> ServerRetryOutcome {
         struct Status: Decodable { var status: String }
         do {
-            let s: Status = try await call("POST", "v1/recordings/\(try Self.checkID(id))/retry", accountKey: accountKey)
+            let s: Status = try await call("POST", "v1/recordings/\(try Self.checkID(id))/retry", for: .account(account))
             return s.status == "quota_paused" ? .stillQuotaPaused : .transcribing
         } catch let e as VoiceAPIError {
             switch (e.status, e.code) {
@@ -360,15 +364,15 @@ public struct VoiceAPIClient: Sendable {
         }
     }
 
-    public func resummarize(_ id: String) async throws -> ResummarizeResponse {
-        try await call("POST", "v1/recordings/\(try Self.checkID(id))/resummarize")
+    public func resummarize(_ id: String, account: String) async throws -> ResummarizeResponse {
+        try await call("POST", "v1/recordings/\(try Self.checkID(id))/resummarize", for: .account(account))
     }
 
     // MARK: Settings
 
-    public func settings() async throws -> VoiceSettings { try await call("GET", "v1/settings") }
+    public func settings(for owner: RequestOwner) async throws -> VoiceSettings { try await call("GET", "v1/settings", for: owner) }
 
-    public func updateSettings(_ change: SettingsChange) async throws -> VoiceSettings {
-        try await call("PATCH", "v1/settings", body: try Self.encoder.encode(change))
+    public func updateSettings(_ change: SettingsChange, account: String) async throws -> VoiceSettings {
+        try await call("PATCH", "v1/settings", body: try Self.encoder.encode(change), for: .account(account))
     }
 }

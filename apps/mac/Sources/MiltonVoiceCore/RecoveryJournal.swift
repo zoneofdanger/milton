@@ -369,16 +369,18 @@ public final class RecoveryJournal: @unchecked Sendable {
         SyncScope(account: try activeAccountKey() ?? "", root: try syncRoot() ?? "")
     }
 
-    /// The transcript sync cursor: the last `sync_seq` fully applied in `scope` (default: the
-    /// active one).
-    public func lastSyncSeq(in scope: SyncScope? = nil) throws -> Int64 {
-        let sc = try scope ?? activeSyncScope()
-        return try query("SELECT last_seq FROM sync_cursors WHERE account=? AND root=?", [.text(sc.account), .text(sc.root)])
+    // Everything kept per account (the sync cursor, manifest and failures, the library cache)
+    // is read and written for an account named by the caller, never "whichever is active
+    // now": a caller that awaited something since it chose the account would otherwise read
+    // or write another account's.
+
+    /// The transcript sync cursor: the last `sync_seq` fully applied in `scope`.
+    public func lastSyncSeq(in sc: SyncScope) throws -> Int64 {
+        try query("SELECT last_seq FROM sync_cursors WHERE account=? AND root=?", [.text(sc.account), .text(sc.root)])
             .first?.first?.int ?? 0
     }
 
-    public func setLastSyncSeq(_ v: Int64, in scope: SyncScope? = nil) throws {
-        let sc = try scope ?? activeSyncScope()
+    public func setLastSyncSeq(_ v: Int64, in sc: SyncScope) throws {
         try run("""
           INSERT INTO sync_cursors(account, root, last_seq) VALUES(?, ?, ?)
           ON CONFLICT(account, root) DO UPDATE SET last_seq=excluded.last_seq
@@ -790,10 +792,9 @@ public final class RecoveryJournal: @unchecked Sendable {
         public var tombstonedLocalEdit: Bool
     }
 
-    /// What sync last wrote for `recordingID` in `scope` (default: the active one).
-    public func manifest(_ recordingID: String, in scope: SyncScope? = nil) throws -> ManifestRow? {
-        let sc = try scope ?? activeSyncScope()
-        return try query("""
+    /// What sync last wrote for `recordingID` in `scope`.
+    public func manifest(_ recordingID: String, in sc: SyncScope) throws -> ManifestRow? {
+        try query("""
           SELECT recording_id, relative_path, last_synced_sha256, sync_seq, tombstoned, tombstoned_local_edit FROM sync_files
           WHERE account=? AND root=? AND recording_id=?
           """, [.text(sc.account), .text(sc.root), .text(recordingID)]).first.map {
@@ -802,8 +803,7 @@ public final class RecoveryJournal: @unchecked Sendable {
         }
     }
 
-    public func upsertManifest(_ m: ManifestRow, in scope: SyncScope? = nil) throws {
-        let sc = try scope ?? activeSyncScope()
+    public func upsertManifest(_ m: ManifestRow, in sc: SyncScope) throws {
         try run("""
           INSERT INTO sync_files(account, root, recording_id, relative_path, last_synced_sha256, sync_seq, tombstoned,
                                  tombstoned_local_edit, updated_at)
@@ -827,8 +827,7 @@ public final class RecoveryJournal: @unchecked Sendable {
         public var deleted: Bool
     }
 
-    public func upsertLibrary(_ r: LibraryRow, account: String? = nil) throws {
-        let a = try account ?? activeSyncScope().account
+    public func upsertLibrary(_ r: LibraryRow, account a: String) throws {
         try run("""
           INSERT INTO library_items(account, recording_id, sync_seq, status, title, recorded_at, duration_ms, deleted)
           VALUES(?,?,?,?,?,?,?,?)
@@ -838,26 +837,25 @@ public final class RecoveryJournal: @unchecked Sendable {
                 r.durationMs.map { .int($0) } ?? .null, .int(r.deleted ? 1 : 0)])
     }
 
-    /// The active account's library row for `id`, deleted or not; nil if it has none.
-    public func libraryRow(_ id: String) throws -> LibraryRow? {
+    /// `account`'s library row for `id`, deleted or not; nil if it has none.
+    public func libraryRow(_ id: String, account: String) throws -> LibraryRow? {
         try query("SELECT recording_id, sync_seq, status, title, recorded_at, duration_ms, deleted FROM library_items WHERE account=? AND recording_id=?",
-                  [.text(try activeSyncScope().account), .text(id)]).first.map {
+                  [.text(account), .text(id)]).first.map {
             LibraryRow(id: $0[0].text!, syncSeq: $0[1].int!, status: $0[2].text, title: $0[3].text, recordedAt: $0[4].text,
                        durationMs: $0[5].int, deleted: $0[6].int == 1)
         }
     }
 
-    public func librarySyncSeq(_ id: String, account: String? = nil) throws -> Int64? {
-        let a = try account ?? activeSyncScope().account
-        return try query("SELECT sync_seq FROM library_items WHERE account=? AND recording_id=?", [.text(a), .text(id)]).first?.first?.int
+    public func librarySyncSeq(_ id: String, account a: String) throws -> Int64? {
+        try query("SELECT sync_seq FROM library_items WHERE account=? AND recording_id=?", [.text(a), .text(id)]).first?.first?.int
     }
 
-    /// The active account's library, newest first: every recording unless `limit` asks for a
-    /// page (from `offset`), narrowed to titles containing `titleContains` (ignoring ASCII
-    /// case) and to `statuses`. There is no built-in cap: the library window pages through.
-    public func library(includeDeleted: Bool = false, titleContains: String? = nil, statuses: [String]? = nil,
+    /// `account`'s library, newest first: every recording unless `limit` asks for a page
+    /// (from `offset`), narrowed to titles containing `titleContains` (ignoring ASCII case)
+    /// and to `statuses`. There is no built-in cap: the library window pages through.
+    public func library(account: String, includeDeleted: Bool = false, titleContains: String? = nil, statuses: [String]? = nil,
                         limit: Int? = nil, offset: Int = 0) throws -> [LibraryRow] {
-        let (filter, args) = try libraryFilter(includeDeleted: includeDeleted, titleContains: titleContains, statuses: statuses)
+        let (filter, args) = libraryFilter(account: account, includeDeleted: includeDeleted, titleContains: titleContains, statuses: statuses)
         return try query(Self.librarySQL(filter), args + [.int(Int64(limit ?? -1)), .int(Int64(offset))]).map {
             LibraryRow(id: $0[0].text!, syncSeq: $0[1].int!, status: $0[2].text, title: $0[3].text, recordedAt: $0[4].text,
                        durationMs: $0[5].int, deleted: $0[6].int == 1)
@@ -892,14 +890,14 @@ public final class RecoveryJournal: @unchecked Sendable {
     }
 
     /// How many recordings `library` would list with the same filters and no limit.
-    public func libraryCount(includeDeleted: Bool = false, titleContains: String? = nil, statuses: [String]? = nil) throws -> Int {
-        let (filter, args) = try libraryFilter(includeDeleted: includeDeleted, titleContains: titleContains, statuses: statuses)
+    public func libraryCount(account: String, includeDeleted: Bool = false, titleContains: String? = nil, statuses: [String]? = nil) throws -> Int {
+        let (filter, args) = libraryFilter(account: account, includeDeleted: includeDeleted, titleContains: titleContains, statuses: statuses)
         return Int(try query("SELECT COUNT(*) FROM library_items WHERE \(filter)", args).first?.first?.int ?? 0)
     }
 
-    func libraryFilter(includeDeleted: Bool, titleContains: String?, statuses: [String]?) throws -> (String, [SQLValue]) {
+    func libraryFilter(account: String, includeDeleted: Bool, titleContains: String?, statuses: [String]?) -> (String, [SQLValue]) {
         var clauses = ["account=?"]
-        var args: [SQLValue] = [.text(try activeSyncScope().account)]
+        var args: [SQLValue] = [.text(account)]
         if !includeDeleted { clauses.append("deleted=0") }
         if let t = titleContains, !t.isEmpty {
             let escaped = t.replacingOccurrences(of: "\\", with: "\\\\").replacingOccurrences(of: "%", with: "\\%")

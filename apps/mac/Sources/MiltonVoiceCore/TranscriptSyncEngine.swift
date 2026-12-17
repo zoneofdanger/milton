@@ -57,12 +57,8 @@ public actor TranscriptSyncEngine {
     private let now: @Sendable () -> Date
     private var running: Task<Report, Error>?
     private let invalidated = OSAllocatedUnfairLock(initialState: false)
-    /// Tests only: runs at the last moment before Milton's version is swapped into place, or a
-    /// deleted recording's file is moved to .trash, after every check: where a save by the
-    /// person can still land.
-    private var beforeReplace: (@Sendable (URL) -> Void)?
-
-    func setBeforeReplaceForTesting(_ f: (@Sendable (URL) -> Void)?) { beforeReplace = f }
+    /// How files are renamed into and out of place (`FileMoves.system` in the app).
+    private let moves: FileMoves
     /// Attempts at one item before it is parked: enough to ride out a passing error (a file
     /// briefly locked), few enough that one bad item never holds the cursor for long.
     public static let maxItemAttempts = 5
@@ -76,13 +72,15 @@ public actor TranscriptSyncEngine {
     /// active account stay the ones in use now. An engine never makes its folder active
     /// itself, so one made for a folder since replaced never takes it back.
     public static func make(journal: RecoveryJournal, api: VoiceAPIClient?, root: URL,
-                            timeZone: TimeZone = .current, now: @escaping @Sendable () -> Date = { Date() }) throws -> TranscriptSyncEngine {
+                            timeZone: TimeZone = .current, now: @escaping @Sendable () -> Date = { Date() },
+                            moves: FileMoves = .system) throws -> TranscriptSyncEngine {
         try journal.activateSyncRoot(root.standardizedFileURL.path)
-        return TranscriptSyncEngine(journal: journal, api: api, root: root, timeZone: timeZone, now: now)
+        return TranscriptSyncEngine(journal: journal, api: api, root: root, timeZone: timeZone, now: now, moves: moves)
     }
 
     private init(journal: RecoveryJournal, api: VoiceAPIClient?, root: URL, timeZone: TimeZone,
-                 now: @escaping @Sendable () -> Date) {
+                 now: @escaping @Sendable () -> Date, moves: FileMoves) {
+        self.moves = moves
         self.journal = journal
         self.api = api
         self.root = root
@@ -335,7 +333,7 @@ public actor TranscriptSyncEngine {
                 report.unchanged += 1
             } else {
                 try fm.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
-                try Self.writeNew(data, to: url)
+                try writeNew(data, to: url)
                 manifest.lastSyncedSHA256 = newSHA
                 report.written += 1
             }
@@ -380,7 +378,7 @@ public actor TranscriptSyncEngine {
         }
         for candidate in conflictNames(beside: url) {
             do {
-                try Self.writeNew(data, to: candidate)
+                try writeNew(data, to: candidate)
                 return candidate
             } catch VoiceError.io(let m) where m == "exists" { continue }
         }
@@ -403,7 +401,7 @@ public actor TranscriptSyncEngine {
     /// returned: it is never deleted.
     private func keepBeside(_ url: URL, from: URL) -> URL {
         for candidate in conflictNames(beside: url) {
-            switch Self.moveNoReplace(from, to: candidate) {
+            switch moveNoReplace(from, to: candidate) {
             case 0: return candidate
             case EEXIST: continue
             default: return from
@@ -415,9 +413,9 @@ public actor TranscriptSyncEngine {
     /// `rename` that never replaces the destination: `RENAME_EXCL`, or where the volume lacks
     /// it a hard link then unlinking the source (`link` fails on an existing name too).
     /// Returns 0 or the errno.
-    static func moveNoReplace(_ from: URL, to: URL) -> Int32 {
-        if renamex_np(from.path, to.path, UInt32(RENAME_EXCL)) == 0 { return 0 }
-        guard errno == ENOTSUP else { return errno }
+    func moveNoReplace(_ from: URL, to: URL) -> Int32 {
+        let code = moves.rename(from, to, UInt32(RENAME_EXCL))
+        guard code == ENOTSUP else { return code }
         guard link(from.path, to.path) == 0 else { return errno }
         unlink(from.path)
         return 0
@@ -446,27 +444,30 @@ public actor TranscriptSyncEngine {
         let tmp = try Self.writeTemp(data, beside: url)
         var tmpHoldsOurs = true
         defer { if tmpHoldsOurs { unlink(tmp.path) } }
-        beforeReplace?(url)
         /// The file taken out of `url` is the person's unless it is Milton's last version: it
         /// is deleted only when it surely is, and otherwise kept beside the transcript.
         func settle(_ displaced: URL) -> URL? {
             if (try? FileDigest.sha256Hex(displaced)) == expectedSHA256 { unlink(displaced.path); return nil }
             return keepBeside(url, from: displaced)
         }
-        if renamex_np(tmp.path, url.path, UInt32(RENAME_SWAP)) == 0 {
+        let swapErrno = moves.rename(tmp, url, UInt32(RENAME_SWAP))
+        if swapErrno == 0 {
             tmpHoldsOurs = false // it holds what was at `url`
             return settle(tmp).map { .replacedKeeping($0) } ?? .replaced
         }
-        let swapErrno = errno
         // ENOENT: the person removed the file since it was read; nothing to displace.
         guard swapErrno == ENOTSUP || swapErrno == ENOENT else { throw Self.ioOrPOSIX("swap", code: swapErrno) }
         let aside = url.deletingLastPathComponent().appendingPathComponent(".\(url.lastPathComponent).milton-aside-\(UUID().uuidString.prefix(8))")
         var moved = false
         if swapErrno == ENOTSUP {
-            if rename(url.path, aside.path) == 0 { moved = true } else if errno != ENOENT { throw Self.ioOrPOSIX("move aside", code: errno) }
+            switch moves.rename(url, aside, 0) {
+            case 0: moved = true
+            case ENOENT: break
+            case let code: throw Self.ioOrPOSIX("move aside", code: code)
+            }
         }
         let keptAside = moved ? settle(aside) : nil
-        switch Self.moveNoReplace(tmp, to: url) {
+        switch moveNoReplace(tmp, to: url) {
         case 0:
             tmpHoldsOurs = false
             return keptAside.map { .replacedKeeping($0) } ?? .replaced
@@ -489,14 +490,14 @@ public actor TranscriptSyncEngine {
     /// Writes `data` to a new file at `url`, never replacing one already there (throws
     /// `.io("exists")`): a temp file beside it, synced, then renamed into place.
     /// An existing file is replaced only through `replace(_:with:expectedSHA256:)`.
-    static func writeNew(_ data: Data, to url: URL) throws {
-        let tmp = try writeTemp(data, beside: url)
+    func writeNew(_ data: Data, to url: URL) throws {
+        let tmp = try Self.writeTemp(data, beside: url)
         var ok = false
         defer { if !ok { unlink(tmp.path) } }
         switch moveNoReplace(tmp, to: url) {
         case 0: ok = true
         case EEXIST: throw VoiceError.io("exists")
-        case let code: throw ioOrPOSIX("rename", code: code)
+        case let code: throw Self.ioOrPOSIX("rename", code: code)
         }
     }
 
@@ -563,13 +564,12 @@ public actor TranscriptSyncEngine {
                 // Moved first and checked after, so a save between a check and the move is
                 // never trashed as unedited: an edited file goes back (or, if a new one took
                 // its place meanwhile, stays in .trash and is reported there).
-                beforeReplace?(url)
                 let moved = try moveToTrash(url)
                 if (try? FileDigest.sha256Hex(moved)) == m.lastSyncedSHA256 {
                     report.trashed.append(Self.relative(moved, to: root))
                     m.tombstonedLocalEdit = false
                 } else {
-                    let back = Self.moveNoReplace(moved, to: url) == 0
+                    let back = moveNoReplace(moved, to: url) == 0
                     m.tombstonedLocalEdit = true
                     report.keptLocalEdits.append(back ? m.relativePath : Self.relative(moved, to: root))
                 }
@@ -588,10 +588,19 @@ public actor TranscriptSyncEngine {
         let stem = url.deletingPathExtension().lastPathComponent
         for n in 1...10_000 {
             let dest = trash.appendingPathComponent(n == 1 ? url.lastPathComponent : "\(stem)-\(n).md")
-            let code = Self.moveNoReplace(url, to: dest)
+            let code = moveNoReplace(url, to: dest)
             if code == 0 { return dest }
             guard code == EEXIST else { throw Self.ioOrPOSIX("trash", code: code) }
         }
         throw VoiceError.io("no free trash name")
     }
+}
+
+/// How the sync engine renames files into and out of place: `renamex_np` with the flags given
+/// (`RENAME_SWAP`, `RENAME_EXCL`, or 0), returning 0 or the errno. The app uses `system`; a
+/// test passes one that does something first, as a person saving at that moment would.
+public struct FileMoves: Sendable {
+    public var rename: @Sendable (_ from: URL, _ to: URL, _ flags: UInt32) -> Int32
+    public init(rename: @escaping @Sendable (_ from: URL, _ to: URL, _ flags: UInt32) -> Int32) { self.rename = rename }
+    public static let system = FileMoves { from, to, flags in renamex_np(from.path, to.path, flags) == 0 ? 0 : errno }
 }

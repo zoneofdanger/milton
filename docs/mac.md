@@ -484,7 +484,8 @@ Checked only by hand or not at all, because tests cannot reach the hardware or s
   `ENOTSUP`, such as some network or FAT volumes) and the hard-link fallback for one
   without `RENAME_EXCL`: the tests run on APFS, which has both, so only the swap path is
   exercised; and real editors saving into the window (tested with one simulated atomic
-  save placed there by a test hook);
+  save made by the test's own `FileMoves`, the rename the engine is given, just before
+  the swap);
 - that the main actor stays free in the running app while the journal is stalled: the
   tests hold the journal's lock and show a read through `LocalStore` waits off the main
   actor, but no real stalled disk has been tried, and the will-sleep seal still waits on

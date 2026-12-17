@@ -14,12 +14,13 @@ final class TranscriptSyncTests: TempDirTestCase {
     /// An engine made as the app makes one (`TranscriptSyncEngine.make`), for `root`; with no
     /// `api`, it reads `feed`. A journal with no account yet is given one, as sync runs only
     /// for an account.
-    func engine(_ j: RecoveryJournal, api: VoiceAPIClient? = nil, root: URL? = nil, now: Date? = nil) throws -> TranscriptSyncEngine {
+    func engine(_ j: RecoveryJournal, api: VoiceAPIClient? = nil, root: URL? = nil, now: Date? = nil,
+                moves: FileMoves = .system) throws -> TranscriptSyncEngine {
         if try j.activeAccountKey() == nil { try j.activateAccount("key:a") }
         let at = now ?? fixedNow
         return try TranscriptSyncEngine.make(journal: j, api: api ?? VoiceAPIClient(baseURL: URL(string: "https://voice.test")!,
                                                                                transport: feed, auth: StaticAuth()),
-                                             root: root ?? self.root, timeZone: newYork, now: { at })
+                                             root: root ?? self.root, timeZone: newYork, now: { at }, moves: moves)
     }
 
     /// One change from Milton, through the app's way in: a sync pass whose page holds `item`.
@@ -106,10 +107,13 @@ final class TranscriptSyncTests: TempDirTestCase {
     /// trashed as unedited: the file goes back in place, flagged as the person's edit.
     func testASaveJustBeforeTheTombstoneMoveStaysInPlace() async throws {
         let j = try RecoveryJournal(directory: tmp.appendingPathComponent("j"))
-        let e = try engine(j)
-        _ = try await sync(e, item(1, "server v1\n"))
         let path = file.path
-        await e.setBeforeReplaceForTesting { _ in try? "edited just now\n".write(toFile: path, atomically: true, encoding: .utf8) }
+        // The person saves just as the file is moved to .trash, after every check.
+        let e = try engine(j, moves: FileMoves { from, to, flags in
+            if from.path == path { try? "edited just now\n".write(toFile: path, atomically: true, encoding: .utf8) }
+            return FileMoves.system.rename(from, to, flags)
+        })
+        _ = try await sync(e, item(1, "server v1\n"))
         let r = try await sync(e, SyncItem(id: id, syncSeq: 2, deleted: true))
         XCTAssertEqual(r.keptLocalEdits, ["2026/12/2026-12-15-1205-abcdef12.md"])
         XCTAssertEqual(r.trashed, [])
@@ -157,12 +161,16 @@ final class TranscriptSyncTests: TempDirTestCase {
     /// conflict file and reported. Nothing they saved is lost.
     func testASaveJustBeforeTheReplaceIsKeptBesideIt() async throws {
         let j = try RecoveryJournal(directory: tmp.appendingPathComponent("j"))
-        let e = try engine(j)
-        _ = try await sync(e, item(1, "server v1\n"))
         let path = file.path
-        await e.setBeforeReplaceForTesting { _ in try? "server v1\nmine, saved just now\n".write(toFile: path, atomically: true, encoding: .utf8) }
+        // The person saves just as Milton's version is swapped in, after every check.
+        let e = try engine(j, moves: FileMoves { from, to, flags in
+            if flags & UInt32(RENAME_SWAP) != 0 {
+                try? "server v1\nmine, saved just now\n".write(toFile: path, atomically: true, encoding: .utf8)
+            }
+            return FileMoves.system.rename(from, to, flags)
+        })
+        _ = try await sync(e, item(1, "server v1\n"))
         let r = try await sync(e, item(2, "server v2\n"))
-        await e.setBeforeReplaceForTesting(nil)
         let kept = "2026/12/2026-12-15-1205-abcdef12.conflict-20261216-115320.md"
         XCTAssertEqual(r.displacedEdits, [kept])
         XCTAssertEqual(try read(root.appendingPathComponent(kept)), "server v1\nmine, saved just now\n", "the person's save is kept")

@@ -324,27 +324,33 @@ const OPEN = sql`(u.status='active' AND NOT coalesce(a.deleting,false) AND NOT $
 
 /** The lock every voice writer takes first: the active account's users row,
  * then its voice_accounts row (made on first use). Refuses a closed account
- * or one whose deletion has begun. */
+ * or one whose deletion has begun. The deletion is read by the statement
+ * after the users lock, not the one taking it: under READ COMMITTED a
+ * statement's subqueries read its snapshot, taken before a lock it waited
+ * for, so a writer queued behind the request confirming the deletion (it
+ * holds the users row while it writes the lifecycle row) would miss it. */
 export async function lockVoiceAccount(
   tx: StoreSession,
   userId: string,
 ): Promise<Locked> {
   const user = (
-    await tx.query<{ usable: boolean; test_account: boolean }>(
-      sql`SELECT u.status='active' AND NOT ${DELETION_CONFIRMED} AS usable,test_account FROM users u WHERE id=${userId} FOR NO KEY UPDATE OF u`,
+    await tx.query<{ active: boolean; test_account: boolean }>(
+      sql`SELECT u.status='active' AS active,test_account FROM users u WHERE id=${userId} FOR NO KEY UPDATE OF u`,
     )
   )[0];
-  if (!user?.usable) throw accountUnavailable();
+  if (!user?.active) throw accountUnavailable();
   await tx.query(
     sql`INSERT INTO voice_accounts(user_id) VALUES(${userId}) ON CONFLICT DO NOTHING`,
   );
   const account = (
-    await tx.query<AccountRow>(
-      sql`SELECT last_sync_seq,default_audio_retention,mcp_transcripts_enabled,voice_test_enabled,deleting FROM voice_accounts WHERE user_id=${userId} FOR UPDATE`,
+    await tx.query<AccountRow & { confirmed: boolean }>(
+      sql`SELECT last_sync_seq,default_audio_retention,mcp_transcripts_enabled,voice_test_enabled,deleting,${deletionBegun(userId)} AS confirmed FROM voice_accounts WHERE user_id=${userId} FOR UPDATE`,
     )
   )[0];
-  if (!account || account.deleting) throw accountUnavailable();
-  return { testAccount: user.test_account, account };
+  if (!account || account.deleting || account.confirmed)
+    throw accountUnavailable();
+  const { confirmed: _, ...row } = account;
+  return { testAccount: user.test_account, account: row };
 }
 
 /** The next sync sequence; the caller holds the voice_accounts lock. */

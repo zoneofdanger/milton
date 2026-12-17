@@ -829,6 +829,68 @@ export const voiceStages: readonly IntegrationStage<ServerIntegrationContext>[] 
             },
           };
 
+          // A voice write queued behind the request confirming a deletion,
+          // which holds the users row while it records the operation, is
+          // refused once that commits: its fence is read after the lock, not
+          // from the snapshot its locking statement took before it.
+          const confirmed = randomUUID();
+          const confirming = await owner.connect();
+          try {
+            await confirming.query("BEGIN");
+            await confirming.query(
+              "SELECT 1 FROM users WHERE id=$1 FOR UPDATE",
+              [a.userId],
+            );
+            const queued = voiceStore(
+              postgresDatabase(ctx.url("voice")),
+              a.userId,
+            )
+              .createRecording({
+                id: randomUUID(),
+                capture_mode: "mic_only",
+                recorded_at: new Date("2026-12-01T19:00:00Z"),
+                tracks: [
+                  {
+                    role: "mic",
+                    object: `staging/${a.userId}/queued/mic.flac`,
+                    bytes: mic.length,
+                  },
+                ],
+              })
+              .then(
+                () => "written",
+                (error: { code?: string }) => error.code ?? "failed",
+              );
+            for (let waited = 0; ; waited += 20) {
+              const waiting = (
+                await owner.query<{ n: number }>(
+                  "SELECT count(*)::int n FROM pg_stat_activity WHERE usename='milton_voice_runtime' AND wait_event_type='Lock'",
+                )
+              ).rows[0]!.n;
+              if (waiting) break;
+              assert(waited < 5000, "the voice write waits for the users row");
+              await new Promise((resolve) => setTimeout(resolve, 20));
+            }
+            await confirming.query(
+              "INSERT INTO milton_app.lifecycle(operation_id,issuer,subject,incarnation,user_id,kind,requester_hash,progress) VALUES($1,'https://fictional-issuer.invalid','fictional-confirming','1',$2,'delete',repeat('0',64),'refused')",
+              [confirmed, a.userId],
+            );
+            await confirming.query("COMMIT");
+            assert.equal(
+              await queued,
+              "account_unavailable",
+              "a write queued behind the confirmation",
+            );
+          } finally {
+            // Nothing to end once committed; ends a failed step's transaction.
+            await confirming.query("ROLLBACK");
+            confirming.release();
+          }
+          await owner.query(
+            "DELETE FROM milton_app.lifecycle WHERE operation_id=$1",
+            [confirmed],
+          );
+
           // The person's request ends Stripe and stops, calling no worker.
           const operation = randomUUID();
           const started = await a.deletions.run("delete", operation);

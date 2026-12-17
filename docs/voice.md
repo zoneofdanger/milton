@@ -52,7 +52,8 @@ Each is stated here once.
 - **Deleting stops writes.** Once an account's deletion is confirmed (its lifecycle
   operation past `pending`) or it is marked `deleting`, no request writes, no stage
   takes a lease or publishes, the reaper skips it, and every route answers 403
-  `account_unavailable`.
+  `account_unavailable`. A writer reads the deletion in a statement after it holds the
+  users row, so one queued behind the request confirming it sees it.
 - **Deletion fails closed.** A deletion that needs the purge is not erased until the
   pre-erase is on record, and not completed until the post-erase finds nothing left.
 - **Storage confirmed gone.** `storage_cleared_at` is set only once every object and

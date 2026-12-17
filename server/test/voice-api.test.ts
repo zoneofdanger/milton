@@ -1321,6 +1321,39 @@ test("a pre-erase whose aborts run out its budget still records the uploads it e
   }
 });
 
+test("a publish that breaks a constraint fails the stage at once with the store's code; it would fail on every try", async () => {
+  const f = await voiceFixture();
+  const printed = spyOn(console, "log").mockImplementation(() => {});
+  const logged = spyOn(console, "error").mockImplementation(() => {});
+  try {
+    const { token } = await f.account("voice-publish-refused");
+    await f.local.pg
+      .exec(`CREATE FUNCTION fictional_refuse() RETURNS trigger LANGUAGE plpgsql AS $$
+      BEGIN RAISE EXCEPTION 'fictional refusal' USING ERRCODE = '23514'; END $$;
+      CREATE TRIGGER fictional_refuse BEFORE INSERT ON voice_segments FOR EACH ROW EXECUTE FUNCTION fictional_refuse();`);
+    const { id } = await f.upload(token, { mic });
+    await f.call(token, "POST", `/v1/recordings/${id}/finalize`);
+    expect(await f.runTask(0)).toEqual({
+      status: 200,
+      body: { status: "failed" },
+    });
+    expect(
+      await f.local.db.query(
+        sql`SELECT status,attempts,error_code FROM voice_recordings WHERE id=${id}`,
+      ),
+    ).toEqual([
+      { status: "failed", attempts: 0, error_code: "check_violation" },
+    ]);
+    expect(printed.mock.calls.map(([line]) => String(line))).toContain(
+      stageFailedLine("transcribe", "check_violation"),
+    );
+  } finally {
+    logged.mockRestore();
+    printed.mockRestore();
+    await f.local.dispose();
+  }
+});
+
 test("an utterance timed before the track's start is kept at its start, not refused by the segment check", async () => {
   const f = await voiceFixture();
   try {

@@ -424,15 +424,19 @@ export function createVoiceWorker(
     return reply({ status: outcome === "continue" ? "continued" : "retry" });
   }
 
-  /** Ends a stage that failed outside the provider (a publish): a database
-   * that may answer later, so tried again like a provider outage. */
+  /** Ends a stage whose publish failed: a database that may answer later
+   * (retryable: unavailable or busy) is tried again like a provider outage,
+   * as publish_failed; anything else (a constraint the transcript breaks)
+   * would fail again on every try, so it fails at once with its code. */
   async function publishFailed(
     lease: Lease,
     stage: "transcribe" | "summarize",
     error: unknown,
   ) {
     logUnexpected("voice_publish", error);
-    return stageEnded(lease, stage, "retry", "publish_failed");
+    return retryable(error)
+      ? stageEnded(lease, stage, "retry", "publish_failed")
+      : stageEnded(lease, stage, "failed", errorCode(error));
   }
 
   async function transcribe(lease: Lease) {

@@ -87,6 +87,22 @@ final class TranscriptSyncTests: TempDirTestCase {
         XCTAssertEqual(try j.manifest(id)?.tombstonedLocalEdit, true)
     }
 
+    /// A save landing after the tombstone's check and before the move to .trash is not
+    /// trashed as unedited: the file goes back in place, flagged as the person's edit.
+    func testASaveJustBeforeTheTombstoneMoveStaysInPlace() async throws {
+        let j = try RecoveryJournal(directory: tmp.appendingPathComponent("j"))
+        let e = engine(j)
+        _ = try await e.apply(item(1, "server v1\n"))
+        let path = file.path
+        await e.setBeforeReplaceForTesting { _ in try? "edited just now\n".write(toFile: path, atomically: true, encoding: .utf8) }
+        let r = try await e.apply(SyncItem(id: id, syncSeq: 2, deleted: true))
+        XCTAssertEqual(r.keptLocalEdits, ["2026/12/2026-12-15-1205-abcdef12.md"])
+        XCTAssertEqual(r.trashed, [])
+        XCTAssertEqual(try read(file), "edited just now\n")
+        XCTAssertEqual(try names(root.appendingPathComponent(".trash")), [])
+        XCTAssertEqual(try j.manifest(id)?.tombstonedLocalEdit, true)
+    }
+
     /// Offline over a day: the server reaped the stale upload and synced a tombstone. The
     /// unaccepted local audio is never deleted; it is set to upload under a new id.
     func testStaleUploadTombstoneKeepsUnuploadedAudioForReupload() async throws {

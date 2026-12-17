@@ -383,7 +383,9 @@ signed for distribution yet; the voice API it calls has been live since 2026-12-
   onto another (where `RENAME_EXCL` is missing, a hard link stands in). A file the person
   deleted is written again only when the server's text changes.
 - On a deletion, an unmodified file moves to `~/Transcripts/.trash/` and an edited one stays,
-  flagged `tombstoned_local_edit`. Audio the journal still holds under that id is never
+  flagged `tombstoned_local_edit`. The file is hashed again after the move, so one saved in
+  between goes back in place (or, if a new file took the place meanwhile, stays in `.trash`
+  and is reported there) rather than being trashed as unedited. Audio the journal still holds under that id is never
   deleted: uploaded again under a new id if finalize was never asked (the Mac was offline
   over a day and the server reaped the stale upload), otherwise kept as deleted on Milton
   (see Upload). Deleting from the app discards the local audio first, so its own deletion

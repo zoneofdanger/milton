@@ -54,8 +54,9 @@ public actor TranscriptSyncEngine {
     private let now: @Sendable () -> Date
     private var running: Task<Report, Error>?
     private let invalidated = OSAllocatedUnfairLock(initialState: false)
-    /// Tests only: runs at the last moment before Milton's version is swapped into place,
-    /// after every check, where a save by the person can still land.
+    /// Tests only: runs at the last moment before Milton's version is swapped into place, or a
+    /// deleted recording's file is moved to .trash, after every check: where a save by the
+    /// person can still land.
     private var beforeReplace: (@Sendable (URL) -> Void)?
 
     func setBeforeReplaceForTesting(_ f: (@Sendable (URL) -> Void)?) { beforeReplace = f }
@@ -550,9 +551,19 @@ public actor TranscriptSyncEngine {
         let url = root.appendingPathComponent(m.relativePath)
         if FileManager.default.fileExists(atPath: url.path) {
             if try FileDigest.sha256Hex(url) == m.lastSyncedSHA256 {
+                // Moved first and checked after, so a save between a check and the move is
+                // never trashed as unedited: an edited file goes back (or, if a new one took
+                // its place meanwhile, stays in .trash and is reported there).
+                beforeReplace?(url)
                 let moved = try moveToTrash(url)
-                report.trashed.append(Self.relative(moved, to: root))
-                m.tombstonedLocalEdit = false
+                if (try? FileDigest.sha256Hex(moved)) == m.lastSyncedSHA256 {
+                    report.trashed.append(Self.relative(moved, to: root))
+                    m.tombstonedLocalEdit = false
+                } else {
+                    let back = Self.moveNoReplace(moved, to: url) == 0
+                    m.tombstonedLocalEdit = true
+                    report.keptLocalEdits.append(back ? m.relativePath : Self.relative(moved, to: root))
+                }
             } else {
                 m.tombstonedLocalEdit = true
                 report.keptLocalEdits.append(m.relativePath)
@@ -575,8 +586,8 @@ public actor TranscriptSyncEngine {
         let stem = url.deletingPathExtension().lastPathComponent
         for n in 1...10_000 {
             let dest = trash.appendingPathComponent(n == 1 ? url.lastPathComponent : "\(stem)-\(n).md")
-            if renamex_np(url.path, dest.path, UInt32(RENAME_EXCL)) == 0 { return dest }
-            let code = errno
+            let code = Self.moveNoReplace(url, to: dest)
+            if code == 0 { return dest }
             guard code == EEXIST else { throw Self.ioOrPOSIX("trash", code: code) }
         }
         throw VoiceError.io("no free trash name")

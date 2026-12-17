@@ -264,8 +264,8 @@ UPDATE(last_used_at)` on `connection_keys`, which owner file `020` revokes; on t
 
 ## Migrations
 
-- There are three tracks: Drizzle (`server/drizzle/`, `0000` to `0019`), owner files
-  (`server/migrations/`, numbered up to `019`) and native auth (`apps/auth/migrations/`,
+- There are three tracks: Drizzle (`server/drizzle/`, `0000` to `0020`), owner files
+  (`server/migrations/`, numbered up to `020`) and native auth (`apps/auth/migrations/`,
   `000` to `013`).
 - Fresh installs use one Drizzle baseline (`0000_baseline.sql`: the original 14 tables,
   seven guard functions and triggers, the `milton_runtime` role and its grants, and the

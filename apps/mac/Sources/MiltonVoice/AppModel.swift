@@ -158,9 +158,10 @@ final class AppModel {
     func isBusy(_ key: String) -> Bool { busy.contains { $0 == key || $0.hasPrefix(key + ":") } }
 
     /// Runs the person's action for the control `key`, one at a time per control. Its result
-    /// goes to `notes[key]` while `stillShown` says the control is still on screen, else to
-    /// `outcomes` (titled `title`) so it is never lost with its row. `then` runs after, for
-    /// the view that started it (it may be gone by then).
+    /// goes to `notes[key]` while `stillShown` says the control is still on screen; a failure
+    /// whose control is not goes to `outcomes` (titled `title`) as well, so it is seen without
+    /// going back to it, while a success is only kept for the control (it does not nag).
+    /// `then` runs after, for the view that started it (it may be gone by then).
     func perform(_ key: String, title: String, stillShown: @escaping @MainActor () async -> Bool = { true },
                  then: (@MainActor (ActionResult) -> Void)? = nil, _ action: @escaping @MainActor () async -> ActionResult) {
         guard !busy.contains(key) else { return }
@@ -169,20 +170,28 @@ final class AppModel {
         Task {
             let result = await action()
             busy.remove(key)
-            if await stillShown() { notes[key] = result } else if result.message != nil {
-                outcomes.append(Outcome(title: title, result: result))
-            }
+            notes[key] = result
+            if result.failed, !(await stillShown()) { outcomes.append(Outcome(title: title, result: result)) }
             then?(result)
         }
     }
+
+    /// Whether the library window is open, and the recording whose detail it shows now (nil
+    /// while it is closed). Set by the window; they decide whether an action's failure is
+    /// seen where it was pressed (`perform`).
+    var libraryOpen = false
+    var displayedDetail: String?
 
     /// Runs an action pressed in a held recording's row; its result outlives the row.
     func perform(on r: RecoveryJournal.Recording, _ action: @escaping @MainActor () async -> ActionResult) {
         let id = r.id, serverID = r.serverID
         perform(id, title: r.title ?? "Recording", stillShown: { [weak self] in
             guard let self else { return false }
-            return (self.onThisMac + self.otherAccount).contains { $0.id == id }
-                // Delete everywhere that failed on Milton: its entry there says why.
+            // Listed in the menu (where the outcomes are listed too), or in the library's On
+            // this Mac while the window is open: rows waiting to upload are only there.
+            return (self.cleanup + self.attention + self.unowned).contains { $0.id == id }
+                || (self.libraryOpen && (self.onThisMac + self.otherAccount).contains { $0.id == id })
+                // Delete everywhere Milton has not confirmed: its entry there says why.
                 || self.stillOnMilton.contains { $0.serverID == serverID }
         }, action)
     }

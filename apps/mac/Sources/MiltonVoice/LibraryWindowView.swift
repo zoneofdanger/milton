@@ -94,6 +94,12 @@ struct LibraryWindowView: View {
         .task { await model.refreshLocal() }
         .task(id: Query(search: search, filter: filter, limit: limit, revision: model.libraryRevision)) { await reload() }
         .task(id: selection) { await followSelection() }
+        .onChange(of: selection, initial: true) { model.displayedDetail = selection }
+        .onAppear { model.libraryOpen = true }
+        .onDisappear { // the window closed: nothing in it is shown
+            model.libraryOpen = false
+            model.displayedDetail = nil
+        }
         .task(id: model.libraryOpenRequest) {
             // A recent recording chosen in the menu: open it here.
             guard let id = model.libraryOpenRequest else { return }
@@ -124,8 +130,9 @@ struct RecordingDetailView: View {
     @State private var file: URL?
 
     /// Where the model keeps what this detail's actions came to (`AppModel.perform`): the
-    /// action row's under `key`, each speaker's rename under `key:<speaker>`. A result whose
-    /// detail closed meanwhile (deleted, or an account switch) is listed under On this Mac.
+    /// action row's under `key`, each speaker's rename under `key:<speaker>`. A failure
+    /// whose detail is no longer the one on screen (another selected, the window closed, it
+    /// was deleted, or an account switch) is also listed under On this Mac and in the menu.
     private var key: String { "detail:\(id)" }
     private var busy: Bool { model.isBusy(key) }
 
@@ -138,7 +145,8 @@ struct RecordingDetailView: View {
                      _ action: @escaping @MainActor () async -> ActionResult) {
         let id = id, model = model
         model.perform(key ?? self.key, title: detail?.title ?? "Untitled recording",
-                      stillShown: { await model.libraryVersion(id) != nil || model.stillOnMilton.contains { $0.serverID == id } },
+                      // Its detail is the one on screen now: not merely still in the library.
+                      stillShown: { model.displayedDetail == id },
                       then: { result in
                           then?(result)
                           if reload { Task { await load() } }

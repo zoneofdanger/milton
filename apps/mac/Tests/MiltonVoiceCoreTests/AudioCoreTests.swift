@@ -122,8 +122,8 @@ final class AudioCoreTests: TempDirTestCase {
         let ppm = 37.0
         var host: Double = 1000
         var anchors = 0
-        for _ in 0..<3600 { // 1 h of 1 s buffers on a device clock 37 ppm fast
-            if t.onBuffer(hostTime: HostClock.ticks(seconds: host), count: 16_000) != nil { anchors += 1 }
+        for i in 0..<3600 { // 1 h of 1 s buffers on a device clock 37 ppm fast
+            if t.onBuffer(at: Int64(i) * 16_000, hostTime: HostClock.ticks(seconds: host)) != nil { anchors += 1 }
             host += 1 / (1 + ppm * 1e-6)
         }
         XCTAssertEqual(anchors, 360)
@@ -248,6 +248,31 @@ final class AudioCoreTests: TempDirTestCase {
         XCTAssertEqual(try j.recording(s.id)?.sealedReason, "will_sleep")
         XCTAssertEqual(try j.segments(s.id).map(\.state), ["sealed", "sealed"])
         XCTAssertTrue(s.sealed)
+    }
+
+    /// A device restart whose old converter still held samples: its tail is written, and the
+    /// new clock's first anchor and the journaled discontinuity both name the track's real
+    /// sample count at that point, so the packager's gap mapping lands where the samples are.
+    func testARestartAnchorsTheNewClockAtTheTracksRealSampleCount() throws {
+        let j = try RecoveryJournal(directory: tmp.appendingPathComponent("j"))
+        let s = try RecordingSession(journal: j, captureMode: .micOnly)
+        let engine = CaptureEngine(session: s) { _ in }
+        let fmt = AVAudioFormat(standardFormatWithSampleRate: 48_000, channels: 2)!
+        try engine.prepareForTesting(micFormat: fmt, systemFormat: nil)
+        let buf = AVAudioPCMBuffer(pcmFormat: fmt, frameCapacity: 4_800)!
+        buf.frameLength = 4_800
+        for c in 0..<2 { for i in 0..<4_800 { buf.floatChannelData![c][i] = 0.3 * sin(Float(i) * 0.06) } }
+        for _ in 0..<10 { engine.deliverForTesting(track: "mic", buf, hostTime: HostClock.now) }
+        engine.drainForTesting()
+        let converted = s.frames("mic")
+        try engine.restartForTesting(track: "mic", format: fmt)
+        let boundary = s.frames("mic")
+        XCTAssertGreaterThan(boundary, converted, "the old converter's tail was written")
+        engine.deliverForTesting(track: "mic", buf, hostTime: HostClock.now)
+        engine.drainForTesting()
+        XCTAssertEqual(try j.anchors(s.id, track: "mic").map(\.sampleIndex), [0, boundary])
+        XCTAssertEqual(try j.discontinuities(s.id, track: "mic"), [boundary])
+        _ = try engine.stop(reason: "user_stop")
     }
 
     /// System audio permission denied, decided by the probe: the system track reaches its 3 s

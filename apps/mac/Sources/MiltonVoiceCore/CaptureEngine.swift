@@ -356,9 +356,7 @@ public final class CaptureEngine: @unchecked Sendable {
 
     private func startLocked(runPermissionProbe: Bool) throws {
         let captureSystem = session.captureMode == .dualTrack
-        let s = session
-        routeMonitor = RouteChangeMonitor(engine: engine) { [weak self] kind, detail, host in
-            try? s.addRouteChange(hostTime: host, kind: kind, detail: detail)
+        routeMonitor = RouteChangeMonitor(engine: engine) { [weak self] kind, _, _ in
             guard let self else { return }
             self.onEvent(.routeChange(kind))
             self.lifecycle.async { self.respondLocked(to: kind) }
@@ -479,16 +477,17 @@ public final class CaptureEngine: @unchecked Sendable {
             .flatMap { CA.string($0, kAudioDevicePropertyDeviceUID) }
         switch Self.response(to: kind, capturesSystem: systemTap != nil, tapOutputUID: systemTap?.outputUID, currentOutputUID: current) {
         case .none: break
-        case .rebuildMic: rebuildMicLocked()
-        case .rebuildSystem: rebuildSystemLocked()
+        case .rebuildMic: rebuildMicLocked(kind: kind)
+        case .rebuildSystem: rebuildSystemLocked(kind: kind)
         }
     }
 
     /// The default output changed under the system tap: the old tap and its aggregate go
     /// (AudioDeviceStop returns once its IOProc has finished), the old converter's tail is
-    /// written, and a tap on the new output with a converter for its format comes in, its
-    /// first buffer anchoring the new clock. If that fails, capture fails visibly.
-    private func rebuildSystemLocked() {
+    /// written, the new clock's start journaled there, and a tap on the new output with a
+    /// converter for its format comes in, its first buffer anchoring the new clock. If that
+    /// fails, capture fails visibly.
+    private func rebuildSystemLocked(kind: String) {
         guard !stopped, !session.sealed, failure.withLock({ $0 }) == nil, let old = systemTap else { return }
         old.stop()
         systemTap = nil
@@ -496,11 +495,7 @@ public final class CaptureEngine: @unchecked Sendable {
             let me = CA.processObject(for: getpid())
             let tap = try ProcessTapCapture(mode: .globalExcluding(me.map { [$0] } ?? []), name: "system")
             let sc = try TrackConverter(inputFormat: tap.format)
-            work.sync {
-                drainConverter("system")
-                sysConverter = sc
-                systemAnchors.anchorNext()
-            }
+            work.sync { switchConverter("system", to: sc, kind: kind) }
             tap.onBuffer = { [weak self] buf, host in self?.enqueue(track: "system", buf, hostTime: host) }
             try tap.start()
             systemTap = tap
@@ -509,11 +504,11 @@ public final class CaptureEngine: @unchecked Sendable {
         }
     }
 
-    /// `AVAudioEngineConfigurationChange` (a new input device or format): the route change is
-    /// already journaled; the old tap and converter go (its tail written), a converter for the
-    /// new hardware format and a new tap come in, the next mic buffer anchors the new clock,
-    /// and the engine starts again.
-    private func rebuildMicLocked() {
+    /// `AVAudioEngineConfigurationChange` (a new input device or format): the old tap and
+    /// converter go (its tail written, the new clock's start journaled there), a converter
+    /// for the new hardware format and a new tap come in, the next mic buffer anchors the new
+    /// clock, and the engine starts again.
+    private func rebuildMicLocked(kind: String) {
         guard !stopped, !session.sealed, failure.withLock({ $0 }) == nil else { return }
         if micTapInstalled { engine.inputNode.removeTap(onBus: 0); micTapInstalled = false }
         engine.stop()
@@ -522,11 +517,7 @@ public final class CaptureEngine: @unchecked Sendable {
         guard fmt.sampleRate > 0, fmt.channelCount > 0 else { failCapture("mic: no input device after the change"); return }
         do {
             let conv = try TrackConverter(inputFormat: fmt)
-            work.sync {
-                drainConverter("mic")
-                micConverter = conv
-                micAnchors.anchorNext()
-            }
+            work.sync { switchConverter("mic", to: conv, kind: kind) }
             installMicTapLocked(format: fmt)
             engine.prepare()
             try engine.start()
@@ -566,12 +557,15 @@ public final class CaptureEngine: @unchecked Sendable {
             guard let conv = track == "mic" ? micConverter : sysConverter else { return }
             let out = try conv.convert(buf)
             guard !out.isEmpty else { return }
+            // The track's real sample count, so converter tails and anything dropped move the
+            // anchors exactly as they move the recording.
+            let at = session.frames(track)
             if track == "mic" {
-                if let a = micAnchors.onBuffer(hostTime: hostTime, count: out.count) { try session.addAnchor(track: "mic", sampleIndex: a.sampleIndex, hostTime: hostTime) }
+                if let a = micAnchors.onBuffer(at: at, hostTime: hostTime) { try session.addAnchor(track: "mic", sampleIndex: a.sampleIndex, hostTime: hostTime) }
                 pendingMic.append(out, cap: Self.fifoCapSamples)
                 levels.micDB = PCM.dbfs(rms: PCM.rms(out))
             } else {
-                if let a = systemAnchors.onBuffer(hostTime: hostTime, count: out.count) { try session.addAnchor(track: "system", sampleIndex: a.sampleIndex, hostTime: hostTime) }
+                if let a = systemAnchors.onBuffer(at: at, hostTime: hostTime) { try session.addAnchor(track: "system", sampleIndex: a.sampleIndex, hostTime: hostTime) }
                 pendingSys.append(out, cap: Self.fifoCapSamples)
                 levels.systemDB = PCM.dbfs(rms: PCM.rms(out))
             }
@@ -667,6 +661,26 @@ public final class CaptureEngine: @unchecked Sendable {
         } catch {
             writeFailed = true
             failCapture("\(track) flush: \(error)")
+        }
+    }
+
+    /// A device restart on `track` (work queue, after every buffer of the old device): the
+    /// old converter's tail is written, the new clock's start journaled exactly where its
+    /// first sample will land, and the new converter takes over, its first buffer anchoring.
+    private func switchConverter(_ track: String, to conv: TrackConverter, kind: String) {
+        drainConverter(track)
+        if !writeFailed {
+            do { try session.addDiscontinuity(track: track, kind: kind, detail: "\(conv.inputFormat)", hostTime: HostClock.now) } catch {
+                writeFailed = true
+                failCapture("\(track): journaling a device change: \(error)")
+            }
+        }
+        if track == "mic" {
+            micConverter = conv
+            micAnchors.anchorNext()
+        } else {
+            sysConverter = conv
+            systemAnchors.anchorNext()
         }
     }
 
@@ -791,6 +805,13 @@ public final class CaptureEngine: @unchecked Sendable {
     func deliverForTesting(track: String, _ buf: AVAudioPCMBuffer, hostTime: UInt64) {
         guard let copy = PCM.copy(buf) else { return }
         enqueue(track: track, copy, hostTime: hostTime)
+    }
+
+    /// A device restart on `track` with a new converter, as a route change runs it once the
+    /// old device has stopped.
+    func restartForTesting(track: String, format: AVAudioFormat) throws {
+        let conv = try TrackConverter(inputFormat: format)
+        work.sync { switchConverter(track, to: conv, kind: "test") }
     }
 
     /// Waits until the capture queue has handled everything given to it so far.

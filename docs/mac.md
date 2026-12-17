@@ -92,22 +92,26 @@ signed for distribution yet; the voice API it calls has been live since 2026-12-
   inputs stop, what is queued is written, each segment is sealed as far as the disk
   allows, and the recording is marked `damaged` ("Recording stopped early" and the
   reason) for the person to Upload anyway or Discard.
-- An engine configuration change (a new input device or format) is journaled, the old tap
-  and converter are replaced by ones for the new format (the old tail written), the next
-  buffer anchors the new clock, and the engine restarts.
+- An engine configuration change (a new input device or format) replaces the old tap and
+  converter with ones for the new format, and the engine restarts. On the capture queue,
+  after the old device's last buffer, the old converter's tail is written and the new
+  clock's start is journaled at the track's sample count there; the next buffer anchors
+  the new clock.
 - The system tap's aggregate device stays bound to the output it was made on, so when the
   default output changes (headphones plugged in or removed) and the default system output
-  is no longer that device, the change is journaled the same way and the system tap is
-  rebuilt: the old tap stops, its converter's tail is written, a tap on the new output
-  with a converter for its format comes in, and its first buffer anchors the new clock. A
-  rebuild that fails is a capture failure.
+  is no longer that device, the system tap is rebuilt the same way: the old tap stops, its
+  converter's tail is written and the new clock's start journaled there, a tap on the new
+  output with a converter for its format comes in, and its first buffer anchors the new
+  clock. A rebuild that fails is a capture failure.
 - System-audio permission fails silently (the tap delivers zeros), so a private, muted
   tap of the app's own process listens for the first 3 seconds (at most 5) while the app
   plays a quiet tone. The tap starts before the tone and the tone stops first, so the tone
   is never heard; if the tap cannot start, no tone plays. Zeros on both mean the
   permission is off, and the UI says so.
-- Each track gets a clock anchor (sample index, buffer host time) every 10 s; a default
-  device change is journaled as a discontinuity that no alignment interpolates across.
+- Each track gets a clock anchor (sample index, buffer host time) every 10 s, the index
+  being the track's own sample count, so converter tails move anchors exactly as they move
+  the recording. A device restart (above) is a discontinuity no alignment interpolates
+  across; a device change that restarts nothing journals nothing.
   When packaging a dual-track recording with anchors on both tracks, both tracks go on one
   common timeline. Each track is a run of stretches, one per device clock; a stretch that
   started at least 10 ms after the previous one ended (a device restarting after a route
@@ -138,7 +142,7 @@ signed for distribution yet; the voice API it calls has been live since 2026-12-
   never seals the first copy's live recording.
 - The journal is SQLite (`~/Library/Application Support/MiltonVoice/journal.db`, WAL,
   `synchronous=FULL`, `fullfsync` and `checkpoint_fullfsync` on), in a folder excluded from
-  Time Machine. It holds recordings, segments, anchors, route changes, upload sessions with
+  Time Machine. It holds recordings, segments, anchors, device restarts, upload sessions with
   their confirmed offsets, each FLAC's size, SHA-256 and CRC32C, and per account and
   transcripts folder the sync cursor, manifest and failed items. It holds no token or key.
 - The journal has one schema, created whole in a new file and recorded there by its

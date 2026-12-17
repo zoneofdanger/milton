@@ -111,13 +111,14 @@ public final class RecordingSession: @unchecked Sendable {
                         [.text(id), .text(track), .int(sampleIndex), .int(Int64(bitPattern: hostTime))])
     }
 
-    public func addRouteChange(hostTime: UInt64, kind: String, detail: String) throws {
-        lock.lock()
-        let mic = totals["mic"], sys = totals["system"]
-        lock.unlock()
+    /// A new device clock starts on `track` with its next sample: journaled at the track's
+    /// sample count now, so the caller (the capture queue, once the old converter's tail is
+    /// written) names exactly where the new clock begins.
+    public func addDiscontinuity(track: String, kind: String, detail: String, hostTime: UInt64) throws {
+        let at = frames(track)
         try journal.run("INSERT INTO route_changes(recording_id, host_time, mic_sample, system_sample, kind, detail) VALUES(?,?,?,?,?,?)",
-                        [.text(id), .int(Int64(bitPattern: hostTime)), mic.map { .int($0) } ?? .null, sys.map { .int($0) } ?? .null,
-                         .text(kind), .text(detail)])
+                        [.text(id), .int(Int64(bitPattern: hostTime)), track == "mic" ? .int(at) : .null,
+                         track == "system" ? .int(at) : .null, .text(kind), .text(detail)])
     }
 
     public struct SealReport: Sendable {

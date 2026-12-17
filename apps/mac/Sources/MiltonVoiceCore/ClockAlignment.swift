@@ -113,28 +113,29 @@ extension AnchorTimeline {
     }
 }
 
-/// Emits an anchor every `interval` seconds of output samples, stamped with the input
-/// buffer's `mHostTime`.
+/// Emits an anchor every `interval` seconds of a track's samples, stamped with the input
+/// buffer's `mHostTime`. It keeps no count of its own: the caller passes the track's real
+/// sample count (`RecordingSession.frames`), which converter tails and dropped buffers move
+/// exactly as they move the recording.
 public struct ClockAnchorTracker: Sendable {
     public var interval: Double
-    public private(set) var samples: Int64 = 0
     private var nextAnchorAt: Int64 = 0
     public private(set) var anchors: [ClockAnchor] = []
     public init(interval: Double = 10) { self.interval = interval }
 
-    /// Call before appending a converted buffer of `count` 16 kHz samples whose first input
-    /// frame was captured at `hostTime`. Returns an anchor when one is due.
-    public mutating func onBuffer(hostTime: UInt64, count: Int) -> ClockAnchor? {
-        defer { samples += Int64(count) }
-        guard samples >= nextAnchorAt else { return nil }
-        nextAnchorAt = samples + Int64(interval * PCM.sampleRate)
-        let a = ClockAnchor(sampleIndex: samples, hostSeconds: HostClock.seconds(hostTime))
+    /// Call before appending a converted buffer whose first sample will be the track's sample
+    /// `sampleIndex` and whose first input frame was captured at `hostTime`. Returns an
+    /// anchor when one is due.
+    public mutating func onBuffer(at sampleIndex: Int64, hostTime: UInt64) -> ClockAnchor? {
+        guard sampleIndex >= nextAnchorAt else { return nil }
+        nextAnchorAt = sampleIndex + Int64(interval * PCM.sampleRate)
+        let a = ClockAnchor(sampleIndex: sampleIndex, hostSeconds: HostClock.seconds(hostTime))
         anchors.append(a)
         return a
     }
 
     /// Anchors the next buffer whatever the interval: a new device means a new clock.
-    public mutating func anchorNext() { nextAnchorAt = samples }
+    public mutating func anchorNext() { nextAnchorAt = 0 }
 
     /// Measured clock rate against the host clock, in ppm (positive: the device runs fast).
     public var measuredPPM: Double? {

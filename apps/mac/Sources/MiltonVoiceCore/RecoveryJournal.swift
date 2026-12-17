@@ -886,8 +886,9 @@ public final class RecoveryJournal: @unchecked Sendable {
     /// Runs `body`'s statements, each committed atomically but without a disk barrier of its
     /// own (`synchronous=NORMAL`, which in WAL mode skips the sync on commit): they become
     /// durable at the next full commit, which syncs the log through them. Only for
-    /// bookkeeping a replay rebuilds, and never around file I/O: the lock is held throughout,
-    /// so every other commit (capture, upload) keeps `synchronous=FULL`. Inside an open
+    /// bookkeeping a replay rebuilds (a sync page) or a probe re-asks (upload progress), and
+    /// never around file I/O: the lock is held throughout, so every other commit keeps
+    /// `synchronous=FULL`. Inside an open
     /// transaction it simply joins it, as SQLite does not change the level there.
     public func withoutCommitBarrier<T>(_ body: () throws -> T) throws -> T {
         lock.lock(); defer { lock.unlock() }

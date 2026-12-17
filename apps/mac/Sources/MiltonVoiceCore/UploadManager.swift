@@ -341,8 +341,15 @@ public actor UploadManager {
         return Int64(r[r.index(after: dash)...])
     }
 
+    /// Progress within a track, after each chunk: committed without a disk barrier of its own,
+    /// since it is only a hint. A resumed session is asked what it holds before anything is
+    /// sent (`upload`), so an offset a power cut rolls back costs nothing; the commit's check
+    /// that the recording is still uploading (a Discard meanwhile) is unchanged. What decides
+    /// the next step (the session opened, a track finished, the recording uploaded) keeps
+    /// its full sync.
     private func setOffset(_ id: String, _ track: String, _ offset: Int64) throws {
-        try journal.confirmUpload(id, track: track, offset: offset)
+        let journal = journal
+        try journal.withoutCommitBarrier { try journal.confirmUpload(id, track: track, offset: offset) }
     }
 
     /// The session URL, checked again before every request: a journaled URL is trusted no

@@ -315,6 +315,9 @@ signed for distribution yet; the voice API it calls has been live since 2026-12-
   A session opened before the current pass (after a crash, sleep or relaunch) is probed
   the same way before anything is sent, whatever offset the journal holds, since Cloud
   Storage may have taken a chunk whose offset was never committed: no byte goes twice.
+  Because of that probe, the offset saved after each chunk is only a hint and is committed
+  without a disk barrier of its own (`synchronous=NORMAL` for that commit only); opening
+  the sessions, finishing a track and marking the recording uploaded keep the full sync.
   More than three 308s in a row that do not move the offset stop the upload. The Mac
   never sends its sign-in to Cloud Storage.
 - Audio goes only to a session URL starting
@@ -455,8 +458,8 @@ signed for distribution yet; the voice API it calls has been live since 2026-12-
   its file is written (or its failure noted, the library row still recorded), committed
   without a disk barrier of its own (`synchronous=NORMAL` for that commit only); the page's cursor commit,
   at `synchronous=FULL`, makes the whole page durable with one barrier, and a page cut
-  short by a crash is applied again from the cursor. Capture and upload commits are always
-  `FULL`.
+  short by a crash is applied again from the cursor. Capture commits, and every upload
+  commit but a chunk's progress (see Upload), are always `FULL`.
 - The cursor, manifest and failed items belong to one account and transcripts folder, and
   the cached library to one account; switching never clears another's. Choosing another
   folder or switching accounts invalidates and cancels any running sync, so a stale page

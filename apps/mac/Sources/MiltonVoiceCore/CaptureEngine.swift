@@ -389,13 +389,7 @@ public final class CaptureEngine: @unchecked Sendable {
             if probing, let me {
                 do {
                     let probe = try ProcessTapCapture(mode: .onlyProcesses([me]), muteWhenTapped: true, name: "probe")
-                    probe.onBuffer = { [weak self] buf, _ in
-                        guard let self else { return }
-                        self.work.async {
-                            guard let ch = buf.floatChannelData else { return }
-                            self.permission.feedProbe(UnsafeBufferPointer(start: ch[0], count: Int(buf.frameLength)), sampleRate: buf.format.sampleRate)
-                        }
-                    }
+                    probe.onBuffer = { [weak self] buf, host in self?.enqueue(track: Self.probeTrack, buf, hostTime: host) }
                     try probe.start()
                     probeTap = probe
                     try attachToneLocked()
@@ -566,15 +560,9 @@ public final class CaptureEngine: @unchecked Sendable {
 
     private func ingest(track: String, _ buf: AVAudioPCMBuffer, hostTime: UInt64) {
         guard !session.sealed, !writeFailed else { return }
+        if track == Self.probeTrack || track == "system" { feedPermission(probe: track == Self.probeTrack, buf) }
+        guard track != Self.probeTrack else { return }
         do {
-            if track == "system", let ch = buf.floatChannelData {
-                let before = permission.verdict
-                permission.feedMain(UnsafeBufferPointer(start: ch[0], count: Int(buf.frameLength)), sampleRate: buf.format.sampleRate)
-                if permission.verdict != before {
-                    onEvent(.permission(permission.verdict))
-                    lifecycle.async { [weak self] in self?.stopProbeLocked() }
-                }
-            }
             guard let conv = track == "mic" ? micConverter : sysConverter else { return }
             let out = try conv.convert(buf)
             guard !out.isEmpty else { return }
@@ -595,6 +583,28 @@ public final class CaptureEngine: @unchecked Sendable {
             writeFailed = true
             failCapture("\(track): \(error)")
         }
+    }
+
+    /// The permission probe's buffers share the capture queue (and its bound) with the tracks
+    /// but are never written: they only feed the detector.
+    static let probeTrack = "probe"
+
+    /// Feeds one system-track or probe buffer to the permission detector (work queue). Either
+    /// feed can decide the verdict (the probe's can, when the system track reached its window
+    /// first), so a change after either is published here, once, and a decided verdict ends
+    /// the probe.
+    private func feedPermission(probe: Bool, _ buf: AVAudioPCMBuffer) {
+        guard let ch = buf.floatChannelData else { return }
+        let before = permission.verdict
+        let samples = UnsafeBufferPointer(start: ch[0], count: Int(buf.frameLength))
+        if probe {
+            permission.feedProbe(samples, sampleRate: buf.format.sampleRate)
+        } else {
+            permission.feedMain(samples, sampleRate: buf.format.sampleRate)
+        }
+        guard permission.verdict != before else { return }
+        onEvent(.permission(permission.verdict))
+        lifecycle.async { [weak self] in self?.stopProbeLocked() }
     }
 
     /// Stops capture for good after a failure, from any queue: the event goes out once, the
@@ -740,14 +750,15 @@ public final class CaptureEngine: @unchecked Sendable {
 
     // MARK: Tests
 
-    /// Converters for the given formats, without touching a device.
-    func prepareForTesting(micFormat: AVAudioFormat, systemFormat: AVAudioFormat?) throws {
+    /// Converters for the given formats, without touching a device. `probe`: the permission
+    /// probe counts as running, so its buffers (`deliverForTesting(track: "probe", …)`) decide.
+    func prepareForTesting(micFormat: AVAudioFormat, systemFormat: AVAudioFormat?, probe: Bool = false) throws {
         let mic = try TrackConverter(inputFormat: micFormat)
         let sys = try systemFormat.map { try TrackConverter(inputFormat: $0) }
         work.sync {
             micConverter = mic
             sysConverter = sys
-            permission.probeAvailable = false
+            permission.probeAvailable = probe
         }
     }
 

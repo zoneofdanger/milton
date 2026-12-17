@@ -250,6 +250,31 @@ final class AudioCoreTests: TempDirTestCase {
         XCTAssertTrue(s.sealed)
     }
 
+    /// System audio permission denied, decided by the probe: the system track reaches its 3 s
+    /// window of zeros first, so it is the probe's next buffer that decides. The app still
+    /// hears the verdict, once, through the same capture queue the devices feed.
+    func testADeniedVerdictTheProbeDecidesReachesTheApp() throws {
+        let j = try RecoveryJournal(directory: tmp.appendingPathComponent("j"))
+        let s = try RecordingSession(journal: j, captureMode: .dualTrack)
+        final class Verdicts: @unchecked Sendable { let lock = NSLock(); var seen: [SystemAudioPermissionDetector.Verdict] = [] }
+        let verdicts = Verdicts()
+        let engine = CaptureEngine(session: s) { e in
+            if case .permission(let v) = e { verdicts.lock.withLock { verdicts.seen.append(v) } }
+        }
+        let fmt = AVAudioFormat(standardFormatWithSampleRate: 48_000, channels: 2)!
+        try engine.prepareForTesting(micFormat: fmt, systemFormat: fmt, probe: true)
+        let zeros = AVAudioPCMBuffer(pcmFormat: fmt, frameCapacity: 4_800)! // 0.1 s, zero-filled
+        zeros.frameLength = 4_800
+        for _ in 0..<31 { // main then probe, as the device callbacks happen to arrive
+            engine.deliverForTesting(track: "system", zeros, hostTime: HostClock.now)
+            engine.deliverForTesting(track: "probe", zeros, hostTime: HostClock.now)
+        }
+        engine.drainForTesting()
+        XCTAssertEqual(verdicts.lock.withLock { verdicts.seen }, [.systemAudioPermissionDenied])
+        XCTAssertLessThanOrEqual(s.frames("system"), 31 * 1_600, "probe buffers are never written")
+        _ = try engine.stop(reason: "user_stop")
+    }
+
     /// A sleep seal whose capture queue cannot drain in time (a stalled disk write holds it)
     /// does not seal the recording as whole: what is on disk is kept and it is marked damaged,
     /// with the reason, for the person to upload anyway or discard.

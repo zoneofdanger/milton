@@ -287,6 +287,11 @@ public actor LocalStore {
         // Left alone, and nothing noted: nothing is done. (A writer is only ever made for a
         // new recording, so one not being written now never is again.)
         if let local, journal.isBeingWritten(local.id) { return .notDeleted(Self.stillBeingSavedReason) }
+        // One deletion of a recording at a time (the actor lets a second call in while the
+        // first awaits): a second one's answer could clear the entry only for the first's
+        // failure to write it back, listing as undeleted a recording Milton deleted.
+        guard deleting.insert(serverID).inserted else { return .notDeleted("its deletion is already under way") }
+        defer { deleting.remove(serverID) }
         let known = (try? journal.libraryRow(serverID, account: account)) ?? nil
         let key = Self.stillOnMiltonKey + serverID
         func note(_ why: String) throws {
@@ -309,6 +314,9 @@ public actor LocalStore {
         }
         return outcome
     }
+
+    /// Recordings (server ids) whose Delete everywhere is running now.
+    private var deleting: Set<String> = []
 
     /// What a Delete everywhere entry says while Milton has not answered: the DELETE is in
     /// flight, or the app ended before it was answered.

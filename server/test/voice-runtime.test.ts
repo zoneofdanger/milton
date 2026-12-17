@@ -237,6 +237,33 @@ test("the drift check names each setting production does not hold, and never a v
   ]);
 });
 
+test("with instance bounds on both the service and its revision, the ones binding the revision are compared: the lowest maximum, the highest minimum under it", () => {
+  // Production's shape: a service maxScale of 100 beside a revision's 3.
+  const both = live();
+  for (const name of ["milton-voice", "milton-voice-worker"]) {
+    const s = both.services[name]!.service as any;
+    s.metadata.annotations["run.googleapis.com/maxScale"] = "100";
+    s.spec.template.metadata = {
+      annotations: { "autoscaling.knative.dev/maxScale": "3" },
+    };
+  }
+  expect(drift(settings, both)).toEqual([
+    `milton-voice-worker: maxInstances is 3, the file says ${worker.maxInstances}`,
+  ]);
+  // The higher minimum wins, wherever it sits, and a maximum caps it.
+  const api = both.services["milton-voice"]!.service as any;
+  api.metadata.annotations["run.googleapis.com/minScale"] = "1";
+  api.spec.template.metadata.annotations["autoscaling.knative.dev/minScale"] =
+    "2";
+  expect(drift(settings, both)[0]).toBe(
+    "milton-voice: minInstances is 2, the file says 0",
+  );
+  api.metadata.annotations["run.googleapis.com/minScale"] = "10";
+  expect(drift(settings, both)[0]).toBe(
+    "milton-voice: minInstances is 3, the file says 0",
+  );
+});
+
 test("the reap job may call any of the worker's listed addresses, with that address as its audience; the bucket keeps no soft-deleted copies, no public objects and no ACLs, and its rules delete on age and prefix alone", () => {
   // Cloud Run lists both address forms; the job calls the deterministic one.
   const deterministic =

@@ -106,9 +106,10 @@ export async function connections(config: RuntimeConfig, user: SessionUser) {
   return { items: [...clients.values()], full: parsed.data.length === 64 };
 }
 type Kind = Operation["kind"];
-/** How long a person's request may spend on an operation, from when its
- * page handler begins: 50 s of milton-app's 60 s request timeout
- * (server/deploy/app.service.json), the rest for the page after. */
+/** How long a person's request may spend on an operation, from when it
+ * begins to find or start it: 50 s of milton-app's 60 s request timeout
+ * (server/deploy/app.service.json), the rest for reading the form before
+ * and the page after. */
 export const APP_ADVANCE_MS = 50_000;
 /** What the erase (the transaction that deletes the account's rows) needs
  * before its caller's deadline, so it starts only with this left: Stripe's
@@ -130,9 +131,6 @@ export function lifecycle({
   signedIn,
   fresh,
 }: LifecycleContext) {
-  // Made as the page handler begins: what runs before an advance (finding
-  // or starting its operation) counts against the request's time.
-  const deadlineAt = Date.now() + APP_ADVANCE_MS;
   return {
     /** The incomplete operations this session can retry: its latest deletion,
      * or every disconnect. */
@@ -146,6 +144,9 @@ export function lifecycle({
      * `connection`), then advances it as far as it can go. A failed step
      * returns the operation as it stands, with `failed`, for a retry page. */
     async run(kind: Kind, id: string, connection?: string | null) {
+      // From before the operation is found or started, which count against
+      // the request's time too.
+      const deadlineAt = Date.now() + APP_ADVANCE_MS;
       let op = await findOperation(config, token, id, kind);
       if (!op) {
         const user = await signedIn();

@@ -566,7 +566,7 @@ spend without bound.
     does. The app waits at most `PURGE_TIMEOUT_MS` for an answer, so a
     person's request (milton-app's request timeout) holds both calls, and advancing an
     operation starts no purge call that could end after its caller's deadline:
-    `APP_ADVANCE_MS` from the start of a person's request, `RUN_DEADLINE_MS` into a `milton-finish`
+    `APP_ADVANCE_MS` from when a person's request begins to find or start the operation, `RUN_DEADLINE_MS` into a `milton-finish`
     run (under its `TASK_TIMEOUT_MS`), which starts no operation after `BUDGET_MS`
     (room for one operation: Stripe's calls and two purge calls). A call of either
     phase that ran out of its budget after deleting something (objects or rows) answers

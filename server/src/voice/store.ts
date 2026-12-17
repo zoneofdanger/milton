@@ -1141,7 +1141,6 @@ export function voiceStore(db: StoreDatabase, userId: string) {
   };
   return store;
 }
-export type VoiceStore = ReturnType<typeof voiceStore>;
 
 /** A stage the worker holds: the recording as leased and the fence that
  * every write of the stage's result must still match. */
@@ -1869,7 +1868,6 @@ const PAST_RETENTION = sql`r.deleted_at IS NULL AND (
 const DUE = sql`r.deleted_at IS NULL AND r.status IN ('transcribing','transcript_ready','summarizing')
   AND r.next_attempt_at<now()-make_interval(secs=>${REAP_MARGIN_SECONDS})
   AND (r.lease_id IS NULL OR r.lease_expires_at<now())`;
-export type VoiceWorkerStore = ReturnType<typeof voiceWorkerStore>;
 
 /** Records a stage's next try under a new version, its lease let go: due
  * `waitSeconds` from now, using a slot of the schedule when `counted`, with

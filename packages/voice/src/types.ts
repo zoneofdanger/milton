@@ -30,9 +30,6 @@ export type SpeakerRole = (typeof SPEAKER_ROLES)[number];
 export const CHUNK_KINDS = ["transcript", "summary"] as const;
 export type ChunkKind = (typeof CHUNK_KINDS)[number];
 
-export const TITLE_SOURCES = ["ai", "user"] as const;
-export type TitleSource = (typeof TITLE_SOURCES)[number];
-
 // Audio format the Mac app uploads (Core Audio FLAC): 16 kHz, mono, 16-bit.
 export const SAMPLE_RATE_HZ = 16_000;
 export const CHANNELS = 1;
@@ -64,7 +61,6 @@ export const MAX_TRACK_BYTES = Math.ceil(
 );
 /** gemini-3.5-transcribe diarizes at most 30 minutes per request; windows stay
  * at 25 minutes or less, overlap included, to keep a margin. */
-export const GEMINI_DIARIZATION_LIMIT_MS = 30 * 60 * 1000;
 export const GEMINI_CHUNK_MAX_MS = 25 * 60 * 1000;
 /** Gemini audio input tokens per second (measured: 60 s of audio billed 1,500
  * AUDIO tokens), used to settle reservations on what the provider counted. */
@@ -90,35 +86,12 @@ export const MAX_SUGGESTION_EVIDENCE_CHARS = 500;
 export const MAX_CHUNK_CHARS = 8_000;
 export const MAX_SUMMARY_MARKDOWN_BYTES = 262_144;
 
-export interface Recording {
-  id: string;
-  title: string | null;
-  titleSource: TitleSource | null;
-  captureMode: CaptureMode;
-  audioRetention: AudioRetention;
-  status: RecordingStatus;
-  syncSeq: number;
-  recordedAt: Date;
-  durationMs: number | null;
-  space: string | null;
-  deletedAt: Date | null;
-}
-
 export interface Speaker {
   id: string;
   recordingId: string;
   rawLabel: string;
   displayName: string | null;
   role: SpeakerRole;
-}
-
-export interface Segment {
-  speakerId: string;
-  seq: number;
-  startMs: number;
-  endMs: number;
-  text: string;
-  bleedSuppressed: boolean;
 }
 
 export interface Chunk {
@@ -142,13 +115,6 @@ export interface Summary {
   tldr: string;
   markdown: string;
   speakerSuggestions: SpeakerSuggestion[];
-}
-
-/** One change a sync reports: the recording as it is now, or its tombstone. */
-export interface SyncChange {
-  recordingId: string;
-  syncSeq: number;
-  deleted: boolean;
 }
 
 /** A time range in milliseconds from the start of a track. */

@@ -56,10 +56,14 @@ export const listTranscriptsInput = z.strictObject({
 });
 /** Matching passages one search ranks: the account's newest this many.
  * The simple dictionary keeps every word, so a common one ("the") matches
- * nearly every passage, and ranking reads each match's vector; at about 25
+ * nearly every passage. The matches are first picked by key and recording
+ * time alone, reading no passage's text or vector beyond what the match
+ * itself needs, and only these are ranked, each rank reading its passage's
+ * vector (about 3 KB for 2,000 characters, measured locally). At about 25
  * passages of 2,000 characters an hour of speech, 1,000 is the newest 40
- * hours or so of calls, about 2 MB read, well inside MCP's statement
- * timeout. A rarer word matches fewer, so all its passages are ranked. */
+ * hours or so of calls, about 3 MB of vectors ranked, well inside MCP's
+ * statement timeout; only the passages served (at most `limit`) have their
+ * text read. A rarer word matches fewer, so all its passages are ranked. */
 export const SEARCH_CANDIDATES = 1_000;
 export const searchTranscriptsInput = z.strictObject({
   query: oneLine(200).describe(
@@ -308,7 +312,9 @@ export function voiceTranscripts(
             ]
           : []),
       ];
-      // Ranked among the newest SEARCH_CANDIDATES matching passages only.
+      // Ranked among the newest SEARCH_CANDIDATES matching passages only:
+      // the inner query picks them by key and recording time alone, and
+      // only those are joined back by key to be ranked and read.
       const rows = await db.query<{
         recording_id: string;
         title: string | null;
@@ -317,15 +323,18 @@ export function voiceTranscripts(
         start_ms: number | null;
         speaker_names: string[] | null;
         content: string;
-      }>(sql`SELECT m.recording_id, m.title, m.recorded_at, m.kind, m.start_ms, m.speaker_names, m.content
-        FROM (SELECT c.recording_id, r.title, r.recorded_at, c.kind, c.chunk_index, c.start_ms, c.speaker_names, c.content, ts_rank(c.tsv, q.q) AS rank
+      }>(sql`SELECT m.recording_id, r.title, m.recorded_at, m.kind, c.start_ms, c.speaker_names, c.content
+        FROM (SELECT c.id, c.recording_id, r.recorded_at, c.kind, c.chunk_index
           FROM websearch_to_tsquery('simple', ${input.query}) AS q(q),
           voice_recordings r
           JOIN voice_chunks c ON c.user_id = r.user_id AND c.recording_id = r.id
           WHERE ${sql.join(where, sql` AND `)}
           ORDER BY r.recorded_at DESC, c.recording_id, c.kind, c.chunk_index
           LIMIT ${SEARCH_CANDIDATES}) m
-        ORDER BY m.rank DESC, m.recorded_at DESC, m.recording_id, m.kind, m.chunk_index
+        JOIN voice_chunks c ON c.id = m.id
+        JOIN voice_recordings r ON r.user_id = ${userId} AND r.id = m.recording_id,
+        websearch_to_tsquery('simple', ${input.query}) AS q(q)
+        ORDER BY ts_rank(c.tsv, q.q) DESC, m.recorded_at DESC, m.recording_id, m.kind, m.chunk_index
         LIMIT ${limit}`);
       const results: Record<string, unknown>[] = [];
       let truncated = false;

@@ -148,8 +148,9 @@ signed for distribution yet; the voice API it calls has been live since 2026-12-
   URL. The open recording follows the journal: when a sync brings a newer version of it
   (its transcript or summary arrived, it was renamed; a rename here syncs as soon as
   Milton accepts it) its detail loads again. Loads answer in any order: only the latest
-  one's answer is used, never one older than the version shown, and an action reloads the
-  detail itself only when no newer version has come by sync. A reload keeps what is shown
+  one's answer is used, never one older than the version shown, and every action that can
+  change the recording reloads the detail itself once it ends, so a detail whose last load
+  failed never stays behind. A reload keeps what is shown
   (the spinner appears only before anything is), and a speaker name typed but not yet
   held by Milton stays in its field across reloads. A speaker is shown by the name the
   person gave them, the person recorded as "You" only until named. When it

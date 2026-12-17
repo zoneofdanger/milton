@@ -155,24 +155,20 @@ struct RecordingDetailView: View {
     var held: RecoveryJournal.Recording? { (model.attention + model.waiting).first { $0.serverID == id } }
 
     /// Runs one action at a time; what it came to goes beside the action row. Unless
-    /// `reload` is false the detail then reloads once: an action that changed Milton syncs,
-    /// and a new version of the recording reloads it (`version`); only when no new version
-    /// came does the action reload it itself.
+    /// `reload` is false the detail then reloads once, always: whether a new version of the
+    /// recording also reloads it depends on the list noticing it, and a detail whose last
+    /// load failed may already be behind. Loads use only the latest answer and never go back
+    /// (`load`), so a reload that a version change also starts costs one read.
     private func run(_ key: String? = nil, reload: Bool = true, then: (@MainActor (ActionResult) -> Void)? = nil,
                      _ action: @escaping @MainActor () async -> ActionResult) {
         let id = id, model = model
-        let before = detail?.syncSeq
         model.perform(key ?? self.key, title: detail?.title ?? "Untitled recording",
                       // Its detail is the one on screen now: not merely still in the library.
                       stillShown: { model.displayedDetail == id },
                       then: { result in
                           then?(result)
                           guard reload else { return }
-                          Task {
-                              let now = await model.libraryVersion(id)
-                              if let now, let before, now > before { return } // the new version reloads it
-                              await load()
-                          }
+                          Task { await load() }
                       }, action)
     }
 

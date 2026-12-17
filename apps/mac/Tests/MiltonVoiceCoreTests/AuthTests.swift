@@ -402,6 +402,12 @@ final class AuthTests: XCTestCase {
         let bound = await session.state()
         XCTAssertEqual(bound, AccountSession.State(signedIn: true, accountKey: accountB))
         XCTAssertEqual(try j.activeAccountKey(), accountB)
+        // Confirming the account already kept rewrites no Keychain item.
+        let writes = keychain.writeCount
+        guard case .active(accountB, _, _, false) = try await session.confirm() else {
+            return XCTFail("B is no longer active")
+        }
+        XCTAssertEqual(keychain.writeCount, writes)
         let out = try await uploads.processPending(accountKey: accountB)
         XCTAssertEqual(out, [ofB.id: .finalizedAndDeleted(status: "transcribing")])
         XCTAssertNil(try j.recording(unowned.id)?.accountKey, "still waits for the person")

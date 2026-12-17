@@ -611,8 +611,13 @@ public actor AuthStore: AuthProviding {
     public func bindAccount<T: Sendable>(_ id: String, generation: UInt64, then body: @Sendable () throws -> T) throws -> T? {
         guard generation == authGeneration, let c = try credential() else { return nil }
         let result = try body()
-        accountID = id
-        try? save(c) // kept in memory if the Keychain refuses, and saved on the next request
+        // The Keychain item is written only when it would change (a new account) or holds an
+        // older credential: confirming the account already kept writes nothing. A refused
+        // write keeps it in memory, saved on the next request (`bearer`).
+        if accountID != id || unsavedCredential {
+            accountID = id
+            try? save(c)
+        }
         return result
     }
 

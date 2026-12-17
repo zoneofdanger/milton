@@ -175,15 +175,15 @@ signed for distribution yet; the voice API it calls has been live since 2026-12-
   is the bound these budgets stay well inside.
 - At launch, on wake and before each recording starts, crash recovery (off the main
   thread, one pass at a time, skipping a recording this copy is still sealing; a pass
-  that fails is shown) looks for recordings still `recording`: never sealed, because the app crashed or was killed, the
-  Mac lost power, or a sleep seal never finished. Each is held as damaged with its files
-  exactly as found, never treated as whole, since it was cut short at a moment nothing
-  recorded: "Cut short" when every segment checks out, or "Damaged by a crash" with what
-  is wrong when a segment is missing, a sealed segment's SHA-256 changed, or an open one
-  holds fewer frames than the journal had made durable. Nothing uploads or deletes it
-  until the person chooses. Upload anyway recovers the open segments (dropping a torn
-  trailing frame), seals the recording, and it is trimmed and encoded, its encode proved
-  lossless, and uploaded.
+  that fails is shown) looks for recordings still `recording`: never sealed, because the
+  app crashed or was killed, the Mac lost power, or a sleep seal never finished. Each is
+  held as damaged with its files exactly as found, never treated as whole, since it was
+  cut short at a moment nothing recorded: "Cut short" when every segment checks out, or
+  "Cut short, with audio missing or changed" and what is wrong when a segment is missing,
+  a sealed segment's SHA-256 changed, or an open one holds fewer frames than the journal
+  had made durable. Nothing uploads or deletes it until the person chooses. Upload anyway
+  recovers the open segments (dropping a torn trailing frame), seals the recording, and
+  it is trimmed and encoded, its encode proved lossless, and uploaded.
 - Packaging checks again: every sealed or recovered segment must be on disk with its
   journaled SHA-256 before a track is encoded, or the recording is marked `damaged` and no
   shorter FLAC is made. Upload anyway encodes what is there, with a missing segment as

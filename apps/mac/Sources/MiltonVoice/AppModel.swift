@@ -540,7 +540,8 @@ final class AppModel {
         case .damaged: (r.sealedReason == "capture_failed" ? "Recording stopped early"
             : r.sealedReason == CaptureEngine.sleepInterrupted ? "Cut short when the Mac slept"
             : r.sealedReason == CrashRecovery.interrupted ? "Cut short"
-            : r.sealedReason == "packaging" ? "Audio missing or changed" : "Damaged by a crash") + (r.lastError.map { ": \($0)" } ?? "")
+            : r.sealedReason == "packaging" ? "Audio missing or changed"
+            : "Cut short, with audio missing or changed") + (r.lastError.map { ": \($0)" } ?? "")
         case .needsAttention where r.serverStatus == "failed": "Transcription failed on Milton" + (r.lastError.map { " (\($0))" } ?? "")
         case .needsAttention: "Upload stopped" + (r.lastError.map { ": \($0)" } ?? "")
         case .deletedOnServer where r.lastError == UploadManager.audioGoneReason:

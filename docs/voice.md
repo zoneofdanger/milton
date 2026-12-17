@@ -423,7 +423,10 @@ once its windows end (detached, not left for the collector).
     due prints `{"severity":"WARNING","message":"voice_stage_overdue","stage":…}` on each
     pass, which pages ([alerts](deploy/alerts.md)): every task
     is held up (a paused queue, a worker that answers the reaper but cannot run a
-    stage) or the queue is that far behind;
+    stage) or the queue is that far behind. A stage whose deliveries never take a
+    lease uses no slot, so it is enqueued again every round without end and pages on
+    every pass from its first hour; it ends only by a person's action (deleting the
+    recording) or an operator's;
   - tombstones up to a batch of uploads left in `uploading` over 24 hours;
   - clears up to a batch of tombstones' storage (sessions ended, prefixes deleted, a listing
     empty) and sets `storage_cleared_at`, only for tombstones deleted at least
@@ -649,7 +652,8 @@ Core Audio's own FLAC (the measurement used ffmpeg's encoder), the provider's ti
 10-minute window, and the model's output limit (its documentation, read on 2026-12-16,
 gives none for `gemini-3.5-transcribe`, so no `maxOutputTokens` is set; whether a dense
 window's transcript fits it is unknown) (a reply cut short is split and retried, [the
-worker](#the-worker)).
+worker](#the-worker)), and the summarizer's: a summary cut off at it fails
+(`truncated`) and is not retried shorter.
 
 ## Decided: kept as built
 
@@ -666,6 +670,14 @@ reason.
 - `voice_usage_reservations` stays its own table: a reservation is made at admission,
   settled at publish or failure and moved to the current period by a Retry, apart from
   the recording's row.
+- The purge keeps its three answer shapes (`{"remaining":n}`, `{"finished":false}`,
+  `{"finished":false,"more":true}`) and its callers' `PURGE_CALLS_PER_PHASE` cap until
+  the voice hardening release has passed; then one shape, `{finished, more}`, and no
+  call cap.
+- A summary cut off at the summarizer's output limit fails and is not retried shorter:
+  the limit is unmeasured ([above](#long-calls-measured-and-unmeasured)).
+- Every try reads and decodes every track, including tracks whose windows are all
+  kept: proportionate today ([above](#long-calls-measured-and-unmeasured)).
 
 ## Checks
 

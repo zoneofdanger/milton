@@ -49,6 +49,10 @@ public actor TranscriptSyncEngine {
     private let journal: RecoveryJournal
     private let api: VoiceAPIClient?
     public let root: URL
+    /// The engine's own serial queue: its journal calls and file writes never hold one of
+    /// Swift's shared threads, so a stalled disk or transcripts volume stalls only this.
+    private let queue = DispatchSerialQueue(label: "com.meetmilton.voice.sync")
+    public nonisolated var unownedExecutor: UnownedSerialExecutor { queue.asUnownedSerialExecutor() }
     private let timeZone: TimeZone
     private let now: @Sendable () -> Date
     private var running: Task<Report, Error>?

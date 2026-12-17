@@ -10,6 +10,10 @@ import Foundation
 /// refusal retrying cannot fix (another 4xx, `failed`, a verification error) is held as
 /// `needs_attention` for the person. Every step is journaled first, so a crash, sleep or
 /// relaunch resumes where it stopped. Only recordings of the signed-in account upload.
+///
+/// The actor runs on a serial queue of its own, so its journal calls never hold one of Swift's
+/// shared threads; packaging, crash recovery and file digests run on `FileWork`, so the actor
+/// stays free while they do, and a Discard cancels them between pieces.
 public actor UploadManager {
     /// 8 MiB: a multiple of Cloud Storage's 256 KiB chunk unit.
     public static let chunkSize = 8 * 1024 * 1024
@@ -20,6 +24,8 @@ public actor UploadManager {
     }
 
     private let journal: RecoveryJournal
+    private let queue: DispatchSerialQueue
+    public nonisolated var unownedExecutor: UnownedSerialExecutor { queue.asUnownedSerialExecutor() }
     private let api: VoiceAPIClient
     private let storage: HTTPTransport
     private let allowLoopbackUploads: Bool
@@ -40,8 +46,10 @@ public actor UploadManager {
     /// the app never sets it.
     public init(journal: RecoveryJournal, api: VoiceAPIClient, storage: HTTPTransport, allowLoopbackUploads: Bool = false,
                 pause: @escaping @Sendable (Int) async -> Void = { n in try? await Task.sleep(nanoseconds: UInt64(min(n, 6)) * 500_000_000) },
-                now: @escaping @Sendable () -> Double = { Date().timeIntervalSince1970 }) {
+                now: @escaping @Sendable () -> Double = { Date().timeIntervalSince1970 },
+                queue: DispatchSerialQueue = DispatchSerialQueue(label: "com.meetmilton.voice.uploads")) {
         self.journal = journal
+        self.queue = queue
         self.api = api
         self.storage = storage
         self.allowLoopbackUploads = allowLoopbackUploads
@@ -94,7 +102,9 @@ public actor UploadManager {
                 return await process(id, expectedAccountKey: accountKey, ask: .retryOnServer)
             case .needsAttention: try journal.resumeFromAttention(id)
             case .deletedOnServer: try journal.reassignForReupload(id)
-            case .damaged: _ = try CrashRecovery.recover(journal, id, acceptDamage: true)
+            case .damaged:
+                let journal = journal
+                _ = try await FileWork.run { _ in try CrashRecovery.recover(journal, id, acceptDamage: true) }
             default: try journal.clearBackoff(id)
             }
         } catch { return .preserved(Self.describe(error)) }
@@ -156,6 +166,10 @@ public actor UploadManager {
         var ask = ask
         var reassigned = false
         var reencoded = false
+        /// The FLACs this drive encoded, with the digests encoding proved: uploading them in the
+        /// same drive reads no file twice. A later drive (or a relaunch) hashes them from disk.
+        var encoded: [String: Packager.TrackResult] = [:]
+        let journal = journal
         for _ in 0..<10 {
             // Discard cancelled this drive: whatever it was doing, it stops here.
             if Task.isCancelled { return .preserved("cancelled") }
@@ -168,12 +182,13 @@ public actor UploadManager {
                 if !(await api.isActiveAccount(owner)) { throw VoiceError.accountChanged }
                 switch rec.state {
                 case .sealed:
-                    try Packager.encode(journal, id)
+                    let results = try await FileWork.run { cancel in try Packager.encode(journal, id, cancel: cancel) }
+                    encoded = Dictionary(results.map { ($0.track, $0) }, uniquingKeysWith: { $1 })
                 case .encoded:
                     try await register(rec, accountKey: owner)
                 case .uploading:
                     for row in try journal.uploads(id) where row.state != "uploaded" {
-                        try await upload(rec, row, accountKey: owner)
+                        try await upload(rec, row, accountKey: owner, encoded: encoded[row.track])
                         if Task.isCancelled { return .preserved("cancelled") }
                     }
                     try journal.setState(id, .uploaded, from: [.uploading])
@@ -213,7 +228,7 @@ public actor UploadManager {
                 // The FLAC is not what was encoded. With intact segments, encode it again;
                 // otherwise hold it for the person rather than retry forever.
                 let why = "verification: local FLAC changed since encode"
-                if !reencoded, Self.segmentsIntact(journal, id) {
+                if !reencoded, (try? await FileWork.run({ _ in Self.segmentsIntact(journal, id) })) == true {
                     guard (try? journal.resetForReencode(id)) != nil else { return .preserved(why) }
                     reencoded = true
                     continue
@@ -328,12 +343,21 @@ public actor UploadManager {
         }
     }
 
-    private func upload(_ rec: RecoveryJournal.Recording, _ row: RecoveryJournal.UploadRow, accountKey: String?) async throws {
+    /// `encoded`: what this drive's own encode proved of the file, if it made it.
+    private func upload(_ rec: RecoveryJournal.Recording, _ row: RecoveryJournal.UploadRow, accountKey: String?,
+                        encoded: Packager.TrackResult?) async throws {
         _ = try pinned(row.uploadURL)
-        // The file must be the one encoded: same size and SHA-256.
-        guard FileManager.default.fileExists(atPath: row.flacPath) else { throw FLACChanged() }
-        let d = try FileDigest.fileDigests(URL(fileURLWithPath: row.flacPath))
-        guard d.bytes == row.flacBytes, d.sha256 == row.sha256 else { throw FLACChanged() }
+        // The file must be the one encoded: same size and SHA-256. Just encoded in this drive,
+        // its digests are known and only its size is checked; otherwise it is hashed again.
+        let size = (try? FileManager.default.attributesOfItem(atPath: row.flacPath)[.size] as? Int64) ?? nil
+        guard let size else { throw FLACChanged() }
+        if let encoded, encoded.bytes == row.flacBytes, encoded.sha256 == row.sha256 {
+            guard size == row.flacBytes else { throw FLACChanged() }
+        } else {
+            let path = row.flacPath
+            let d = try await FileWork.run { cancel in try FileDigest.fileDigests(URL(fileURLWithPath: path), cancel: cancel) }
+            guard d.bytes == row.flacBytes, d.sha256 == row.sha256 else { throw FLACChanged() }
+        }
         let total = row.flacBytes
         var offset = row.confirmedOffset
         if offset > 0 {
@@ -473,7 +497,8 @@ public actor UploadManager {
             try journal.setState(rec.id, .quotaPaused, from: [.needsAttention], serverStatus: "quota_paused")
             return .preserved("quota_paused")
         case .audioGone:
-            guard Self.localAudioIntact(journal, rec.id) else {
+            let journal = journal, id = rec.id
+            guard (try? await FileWork.run({ _ in Self.localAudioIntact(journal, id) })) == true else {
                 try journal.setError(rec.id, "\(Self.audioGoneReason), and the audio on this Mac changed", whileIn: [.needsAttention])
                 return .preserved("audio_gone")
             }

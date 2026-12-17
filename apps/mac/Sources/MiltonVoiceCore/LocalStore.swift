@@ -243,17 +243,30 @@ public actor LocalStore {
     }
 
     /// Crash recovery (`CrashRecovery.recoverAll`), after marking `failedCaptures` damaged so
-    /// recovery never calls one merely interrupted. One pass at a time: the store runs one
-    /// call at a time, and this one never suspends. Returns the ids it marked.
-    public func recoverLeftOpen(failedCaptures: Set<String>) throws -> Set<String> {
-        var marked = Set<String>()
-        for id in failedCaptures {
-            try journal.run("""
-              UPDATE recordings SET state='damaged', sealed_reason='capture_failed', updated_at=? WHERE id=? AND state IN ('recording','sealed')
-              """, [.real(Date().timeIntervalSince1970), .text(id)])
-            marked.insert(id)
+    /// recovery never calls one merely interrupted. It hashes every segment left open, so it
+    /// runs on `FileWork` and the store keeps answering meanwhile; one pass at a time, a
+    /// second waiting for the first. Returns the ids it marked.
+    public func recoverLeftOpen(failedCaptures: Set<String>) async throws -> Set<String> {
+        while let running = recovering { _ = try? await running.value }
+        let journal = journal
+        let pass = Task {
+            try await FileWork.run { _ in
+                var marked = Set<String>()
+                for id in failedCaptures {
+                    try journal.run("""
+                      UPDATE recordings SET state='damaged', sealed_reason='capture_failed', updated_at=? WHERE id=? AND state IN ('recording','sealed')
+                      """, [.real(Date().timeIntervalSince1970), .text(id)])
+                    marked.insert(id)
+                }
+                _ = try CrashRecovery.recoverAll(journal)
+                return marked
+            }
         }
-        _ = try CrashRecovery.recoverAll(journal)
-        return marked
+        recovering = pass
+        defer { recovering = nil }
+        return try await pass.value
     }
+
+    /// The crash-recovery pass in flight, if any.
+    private var recovering: Task<Set<String>, Error>?
 }

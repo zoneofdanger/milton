@@ -210,6 +210,13 @@ signed for distribution yet; the voice API it calls has been live since 2026-12-
   from the main actor each call is an `await` that suspends rather than blocks. Stop, the
   sleep seal and the quit reply await no journal call before doing what has the deadline.
   Only the capture path writes the journal directly, from its own queues.
+- No journal call or long file work runs on Swift's shared cooperative threads either. The
+  uploader and the transcript sync are actors on serial queues of their own. Packaging,
+  crash recovery and file digests (on a 4-hour call, about a gigabyte read and hashed) run
+  on a dispatch queue of their own (`FileWork`), so the actor that asked stays free: a
+  Discard or Delete everywhere during packaging cancels it, packaging stops at its next
+  piece (a segment, or 64 Ki samples encoded, decoded or hashed), removes its partial FLAC
+  and leaves the recording sealed, and Discard goes on at once.
 - The journal is SQLite (`~/Library/Application Support/MiltonVoice/journal.db`, WAL,
   `synchronous=FULL`, `fullfsync` and `checkpoint_fullfsync` on), in a folder excluded from
   Time Machine. It holds recordings, segments, anchors, device restarts, upload sessions with
@@ -265,7 +272,9 @@ signed for distribution yet; the voice API it calls has been live since 2026-12-
   4-hour track never sits in memory, and checked: the decoded samples' SHA-256 equals the
   source's and STREAMINFO is the format the server accepts. Its path is journaled before
   the file is made, and its size and digests only after it is `F_FULLFSYNC`ed. A dual-track recording whose system track captured
-  nothing uploads as mic only.
+  nothing uploads as mic only. Uploading right after encoding, in the same pass, checks
+  only each FLAC's size, since encoding has just proved its digests; any later pass, or the
+  first after a relaunch, hashes the file again before sending it.
 - `POST /v1/recordings` declares each track's size and CRC32C. Each track then goes to its
   Cloud Storage resumable session in 8 MiB `PUT`s (`Content-Range`), the last carrying
   `x-goog-hash: crc32c=`; a dropped connection is resumed from a `bytes */N` probe (308).

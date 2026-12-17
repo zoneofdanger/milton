@@ -367,6 +367,37 @@ final class UploadTests: TempDirTestCase {
         XCTAssertEqual(pending, [:])
     }
 
+    /// Discard during packaging returns promptly. Packaging a long recording (hashing its
+    /// segments, encoding, decoding the FLAC back and hashing it) runs off the uploader's
+    /// actor and stops at its next piece when the drive is cancelled, so the person's
+    /// Discard waits for none of it: the recording is discarded, its files gone, and nothing
+    /// was registered with Milton.
+    func testDiscardDuringPackagingReturnsPromptly() async throws {
+        let j = try RecoveryJournal(directory: tmp)
+        let backend = FakeVoiceBackend()
+        let manager = makeManager(j, backend)
+        // Twenty minutes of audio: packaging it takes about a second here (with packaging run
+        // on the actor, Discard waited 0.99 s), ten times the bound below.
+        let s = try makeSealedRecording(j, seconds: 1200, segmentSeconds: 30)
+        let drive = Task { await manager.process(s.id, accountKey: "key:a") }
+        // Packaging has begun once its first FLAC is journaled (before the file exists).
+        let deadline = Date().addingTimeInterval(10)
+        while try j.uploads(s.id).isEmpty {
+            guard Date() < deadline else { return XCTFail("packaging never began") }
+            try await Task.sleep(nanoseconds: 1_000_000)
+        }
+        let started = Date()
+        let discarded = try await manager.discard(s.id, reason: "discarded")
+        let waited = Date().timeIntervalSince(started)
+        XCTAssertTrue(discarded)
+        XCTAssertLessThan(waited, 0.1, "Discard waited \(waited) s for packaging")
+        let outcome = await drive.value
+        XCTAssertEqual(outcome, .preserved("cancelled"))
+        XCTAssertEqual(try j.recording(s.id)?.state, .discarded)
+        XCTAssertEqual(try j.localAudioFiles(s.id), [])
+        XCTAssertTrue(backend.created.isEmpty, "nothing registered with Milton")
+    }
+
     /// A Discard while the last PUT is in flight wins. Made straight in the journal (as a
     /// sync or the app could), the finishing upload cannot overwrite it; made through the
     /// uploader, it cancels the drive and waits for it. Either way nothing is marked uploaded

@@ -229,15 +229,17 @@ public enum FileDigest {
     public static func hex(_ d: some Sequence<UInt8>) -> String { d.map { String(format: "%02x", $0) }.joined() }
     public static func sha256Hex(_ d: Data) -> String { hex(SHA256.hash(data: d)) }
 
-    public static func sha256Hex(_ url: URL) throws -> String { try fileDigests(url).sha256 }
+    public static func sha256Hex(_ url: URL, cancel: Cancellation? = nil) throws -> String { try fileDigests(url, cancel: cancel).sha256 }
 
-    public static func fileDigests(_ url: URL) throws -> (sha256: String, crc32c: String, bytes: Int64) {
+    /// `cancel` is checked between 1 MiB pieces.
+    public static func fileDigests(_ url: URL, cancel: Cancellation? = nil) throws -> (sha256: String, crc32c: String, bytes: Int64) {
         let fh = try FileHandle(forReadingFrom: url)
         defer { try? fh.close() }
         var sha = SHA256()
         var crc = CRC32C()
         var bytes: Int64 = 0
         while let chunk = try fh.read(upToCount: 1 << 20), !chunk.isEmpty {
+            try cancel?.check()
             sha.update(data: chunk)
             crc.update(chunk)
             bytes += Int64(chunk.count)

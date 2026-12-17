@@ -390,8 +390,11 @@ public enum Packager {
         public var sha256: String
     }
 
+    /// `cancel` is checked between segments and between every piece encoded, decoded or
+    /// hashed, so a Discard during packaging waits for none of it; a cancelled encode removes
+    /// its partial FLAC and leaves the recording sealed.
     @discardableResult
-    public static func encode(_ journal: RecoveryJournal, _ id: String) throws -> [TrackResult] {
+    public static func encode(_ journal: RecoveryJournal, _ id: String, cancel: Cancellation? = nil) throws -> [TrackResult] {
         guard let rec = try journal.recording(id) else { throw VoiceError.verification("unknown recording") }
         try journal.requireNoWriter(id) // every upload starts here: never under a live writer
         let segs = try journal.segments(id)
@@ -420,11 +423,12 @@ public enum Packager {
             let url = URL(fileURLWithPath: s.path)
             let exists = FileManager.default.fileExists(atPath: s.path)
             present[s.id] = exists
+            try cancel?.check()
             // A recovered row whose file never appeared and held no durable frame lost nothing.
             if !exists && (s.framesFinal ?? 0) == 0 && (s.sha256 ?? "").isEmpty { continue }
             if !exists {
                 problems.append("\(url.lastPathComponent) missing")
-            } else if try FileDigest.sha256Hex(url) != s.sha256 {
+            } else if try FileDigest.sha256Hex(url, cancel: cancel) != s.sha256 {
                 problems.append("\(url.lastPathComponent) changed")
             }
         }
@@ -446,6 +450,7 @@ public enum Packager {
         let trimmed = trimFrames.map { alignment?.reference.outputIndex(ofSample: $0) ?? $0 }
         let maxFrames = min(trimmed ?? RecordingLimits.maxTrackFrames, RecordingLimits.maxTrackFrames)
         for track in tracks {
+            try cancel?.check()
             let flac = rec.directory.appendingPathComponent("\(track).flac")
             // Journaled before the file exists, so Reveal and Discard know it even if encoding
             // fails halfway; its size and digests are filled in once it is proved.
@@ -472,6 +477,7 @@ public enum Packager {
             let reader = TrackReader(segs.filter { $0.track == track && present[$0.id] == true }
                 .map { TrackReader.Source(url: URL(fileURLWithPath: $0.path), startSample: $0.startSample) })
             let emit: ([Int16]) throws -> Void = { chunk in
+                try cancel?.check()
                 try encoder.write(chunk)
                 source.update(data: PCM.littleEndianBytes(chunk[...]))
             }
@@ -491,14 +497,14 @@ public enum Packager {
             let written = encoder.samplesWritten
             encoder.finish()
             guard written > 0 else { throw VoiceError.verification("no \(track) audio recorded") }
-            let decoded = try FLACCodec.decodedPCMDigest(flac)
+            let decoded = try FLACCodec.decodedPCMDigest(flac, cancel: cancel)
             guard decoded.samples == written, decoded.sha256 == FileDigest.hex(source.finalize()) else {
                 throw VoiceError.verification("FLAC round trip mismatch on \(track)")
             }
             guard let si = try FLACCodec.parseStreamInfo(flac), si.isVoiceFormat, si.totalSamples == written else {
                 throw VoiceError.verification("FLAC STREAMINFO is not 16 kHz mono 16-bit on \(track)")
             }
-            let d = try FileDigest.fileDigests(flac)
+            let d = try FileDigest.fileDigests(flac, cancel: cancel)
             guard d.bytes >= RecordingLimits.minTrackBytes, d.bytes <= RecordingLimits.maxTrackBytes else {
                 throw VoiceError.verification("\(track) FLAC size \(d.bytes) outside the server's bounds")
             }

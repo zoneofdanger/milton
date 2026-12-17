@@ -553,8 +553,6 @@ export const voiceRecordings = pgTable(
     stageVersion: integer("stage_version").notNull().default(0),
     leaseId: uuid("lease_id"),
     leaseExpiresAt: timestamp("lease_expires_at", { withTimezone: true }),
-    // Unused since 0020 (attempts replaced it); dropped by a later migration.
-    summarizeAttempts: integer("summarize_attempts").notNull().default(0),
     // The current stage's retry schedule (0020): failed tries that made no
     // progress (each uses one slot of RETRY_SECONDS), and when its next try
     // is due. Only these decide when a stage runs; the reaper requeues one
@@ -589,11 +587,6 @@ export const voiceRecordings = pgTable(
     unique("voice_recordings_user_sync_seq").on(t.userId, t.syncSeq),
     index("voice_recordings_by_user").on(t.userId, t.recordedAt),
     // The reaper's scans, each a partial index so none reads the table.
-    index("voice_recordings_active_stage")
-      .on(t.updatedAt)
-      .where(
-        sql`${t.deletedAt} IS NULL AND ${t.status} IN ('transcribing','transcript_ready','summarizing')`,
-      ),
     index("voice_recordings_pending_clear")
       .on(t.deletedAt)
       .where(sql`${t.deletedAt} IS NOT NULL AND ${t.storageClearedAt} IS NULL`),
@@ -647,7 +640,7 @@ export const voiceRecordings = pgTable(
     ),
     check(
       "voice_recordings_counters",
-      sql`${t.syncSeq} >= 1 AND ${t.stageVersion} >= 0 AND ${t.summarizeAttempts} >= 0 AND (${t.durationMs} IS NULL OR ${t.durationMs} >= 0)`,
+      sql`${t.syncSeq} >= 1 AND ${t.stageVersion} >= 0 AND (${t.durationMs} IS NULL OR ${t.durationMs} >= 0)`,
     ),
     check("voice_recordings_lease", leasePair(t.leaseId, t.leaseExpiresAt)),
     check(
@@ -771,8 +764,6 @@ export const voiceChunks = pgTable(
     kind: text("kind").notNull(),
     startMs: integer("start_ms"),
     endMs: integer("end_ms"),
-    // Never read, and no longer written; dropped by a later migration.
-    speakerIds: uuid("speaker_ids").array(),
     speakerNames: text("speaker_names").array(),
     content: text("content").notNull(),
     tsv: tsvector("tsv").generatedAlwaysAs(

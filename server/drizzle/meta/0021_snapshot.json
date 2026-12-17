@@ -1,6 +1,6 @@
 {
-  "id": "95dd53b1-eec4-47ba-a59c-ea221bf1d37f",
-  "prevId": "58193e47-a6be-40cf-979b-60430088b8e7",
+  "id": "46c5e5c4-7641-4af6-84d0-6f5e23e6dac1",
+  "prevId": "0629ab41-4dbb-4503-971a-156aa1cefd1b",
   "version": "7",
   "dialect": "postgresql",
   "tables": {
@@ -1347,12 +1347,6 @@
           "primaryKey": false,
           "notNull": false
         },
-        "speaker_ids": {
-          "name": "speaker_ids",
-          "type": "uuid[]",
-          "primaryKey": false,
-          "notNull": false
-        },
         "speaker_names": {
           "name": "speaker_names",
           "type": "text[]",
@@ -1377,9 +1371,15 @@
         }
       },
       "indexes": {
-        "voice_chunks_tsv": {
-          "name": "voice_chunks_tsv",
+        "voice_chunks_user_tsv": {
+          "name": "voice_chunks_user_tsv",
           "columns": [
+            {
+              "expression": "user_id",
+              "isExpression": false,
+              "asc": true,
+              "nulls": "last"
+            },
             {
               "expression": "tsv",
               "isExpression": false,
@@ -1555,38 +1555,19 @@
           "primaryKey": false,
           "notNull": false
         },
-        "summarize_attempts": {
-          "name": "summarize_attempts",
+        "attempts": {
+          "name": "attempts",
           "type": "integer",
           "primaryKey": false,
           "notNull": true,
           "default": 0
         },
-        "transcribe_attempts": {
-          "name": "transcribe_attempts",
-          "type": "integer",
-          "primaryKey": false,
-          "notNull": true,
-          "default": 0
-        },
-        "retry_round": {
-          "name": "retry_round",
-          "type": "integer",
-          "primaryKey": false,
-          "notNull": true,
-          "default": 0
-        },
-        "retry_at": {
-          "name": "retry_at",
+        "next_attempt_at": {
+          "name": "next_attempt_at",
           "type": "timestamp with time zone",
           "primaryKey": false,
-          "notNull": false
-        },
-        "enqueued_at": {
-          "name": "enqueued_at",
-          "type": "timestamp with time zone",
-          "primaryKey": false,
-          "notNull": false
+          "notNull": true,
+          "default": "now()"
         },
         "person_retries": {
           "name": "person_retries",
@@ -1687,22 +1668,6 @@
           "method": "btree",
           "with": {}
         },
-        "voice_recordings_active_stage": {
-          "name": "voice_recordings_active_stage",
-          "columns": [
-            {
-              "expression": "updated_at",
-              "isExpression": false,
-              "asc": true,
-              "nulls": "last"
-            }
-          ],
-          "isUnique": false,
-          "where": "\"voice_recordings\".\"deleted_at\" IS NULL AND \"voice_recordings\".\"status\" IN ('transcribing','transcript_ready','summarizing')",
-          "concurrently": false,
-          "method": "btree",
-          "with": {}
-        },
         "voice_recordings_pending_clear": {
           "name": "voice_recordings_pending_clear",
           "columns": [
@@ -1751,6 +1716,22 @@
           "method": "btree",
           "with": {}
         },
+        "voice_recordings_due": {
+          "name": "voice_recordings_due",
+          "columns": [
+            {
+              "expression": "next_attempt_at",
+              "isExpression": false,
+              "asc": true,
+              "nulls": "last"
+            }
+          ],
+          "isUnique": false,
+          "where": "\"voice_recordings\".\"deleted_at\" IS NULL AND \"voice_recordings\".\"status\" IN ('transcribing','transcript_ready','summarizing')",
+          "concurrently": false,
+          "method": "btree",
+          "with": {}
+        },
         "voice_recordings_paused": {
           "name": "voice_recordings_paused",
           "columns": [
@@ -1763,6 +1744,28 @@
           ],
           "isUnique": false,
           "where": "\"voice_recordings\".\"deleted_at\" IS NULL AND \"voice_recordings\".\"status\" = 'quota_paused'",
+          "concurrently": false,
+          "method": "btree",
+          "with": {}
+        },
+        "voice_recordings_pending": {
+          "name": "voice_recordings_pending",
+          "columns": [
+            {
+              "expression": "user_id",
+              "isExpression": false,
+              "asc": true,
+              "nulls": "last"
+            },
+            {
+              "expression": "status",
+              "isExpression": false,
+              "asc": true,
+              "nulls": "last"
+            }
+          ],
+          "isUnique": false,
+          "where": "\"voice_recordings\".\"deleted_at\" IS NULL AND \"voice_recordings\".\"status\" IN ('uploading','quota_paused')",
           "concurrently": false,
           "method": "btree",
           "with": {}
@@ -1838,7 +1841,7 @@
         },
         "voice_recordings_counters": {
           "name": "voice_recordings_counters",
-          "value": "\"voice_recordings\".\"sync_seq\" >= 1 AND \"voice_recordings\".\"stage_version\" >= 0 AND \"voice_recordings\".\"summarize_attempts\" >= 0 AND (\"voice_recordings\".\"duration_ms\" IS NULL OR \"voice_recordings\".\"duration_ms\" >= 0)"
+          "value": "\"voice_recordings\".\"sync_seq\" >= 1 AND \"voice_recordings\".\"stage_version\" >= 0 AND (\"voice_recordings\".\"duration_ms\" IS NULL OR \"voice_recordings\".\"duration_ms\" >= 0)"
         },
         "voice_recordings_lease": {
           "name": "voice_recordings_lease",
@@ -1846,7 +1849,7 @@
         },
         "voice_recordings_retries": {
           "name": "voice_recordings_retries",
-          "value": "\"voice_recordings\".\"transcribe_attempts\" >= 0 AND \"voice_recordings\".\"retry_round\" >= 0 AND \"voice_recordings\".\"person_retries\" >= 0 AND \"voice_recordings\".\"resummarize_requests\" >= 0"
+          "value": "\"voice_recordings\".\"attempts\" >= 0 AND \"voice_recordings\".\"person_retries\" >= 0 AND \"voice_recordings\".\"resummarize_requests\" >= 0"
         }
       },
       "isRLSEnabled": false
@@ -1911,7 +1914,35 @@
           "default": false
         }
       },
-      "indexes": {},
+      "indexes": {
+        "voice_segments_speaker": {
+          "name": "voice_segments_speaker",
+          "columns": [
+            {
+              "expression": "user_id",
+              "isExpression": false,
+              "asc": true,
+              "nulls": "last"
+            },
+            {
+              "expression": "recording_id",
+              "isExpression": false,
+              "asc": true,
+              "nulls": "last"
+            },
+            {
+              "expression": "speaker_id",
+              "isExpression": false,
+              "asc": true,
+              "nulls": "last"
+            }
+          ],
+          "isUnique": false,
+          "concurrently": false,
+          "method": "btree",
+          "with": {}
+        }
+      },
       "foreignKeys": {
         "voice_segments_speaker_fk": {
           "name": "voice_segments_speaker_fk",

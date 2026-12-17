@@ -243,8 +243,8 @@ UPDATE(last_used_at)` on `connection_keys`, which owner file `020` revokes; on t
   `(user_id, tsv)` through the `btree_gin` extension (`0020` creates it and drops
   `0019`'s index on `tsv` alone), and at most one summary per recording is kept.
   Recordings carry `finalized_at` and `storage_cleared_at`, with partial indexes for the
-  reaper's scans (four in `0019`, of which `voice_recordings_active_stage` is unused
-  since `0020`; four more in `0020`: overdue stages by due time,
+  reaper's scans (three left from `0019`, `0021` dropping the unused
+  `voice_recordings_active_stage`; four more in `0020`: overdue stages by due time,
   paused audio by finalize time, `delete_after_stt` audio not yet cleared, and an
   account's uploads and paused recordings by status, which create and finalize count);
   `0020` also indexes an account's open reservations by period

@@ -64,7 +64,7 @@ client. Both services serve in production; which revisions serve is in
   - `0020` adds to `voice_recordings` a stage's one retry schedule, `attempts` (failed
     tries without progress) and `next_attempt_at` (when its next try is due, served by
     `voice_recordings_due`), and the person's own counts, `person_retries` and
-    `resummarize_requests`; `summarize_attempts` (`0019`) is unused.
+    `resummarize_requests`.
   - `voice_reaper` (`0020`): one row (`singleton = 1`) holding where the orphan sweep
     stopped (`orphan_cursor`, an object name or NULL). It names no account and holds
     nothing a person wrote.
@@ -75,8 +75,10 @@ client. Both services serve in production; which revisions serve is in
   `voice_speakers.person_id`; nothing could create one), per-track jobs
   (`voice_stt_jobs`; a stage's tries are counted on the recording), the never-read
   `time_anchors`, `language_mode` and `requested_template_id` of recordings and
-  `template_id` of summaries, and the GIN index on chunks' speaker names, which the
-  speaker filter could not use.
+  `template_id` of summaries, `summarize_attempts` (replaced by `attempts` in `0020`),
+  `voice_chunks.speaker_ids` (written, never read), the GIN index on chunks' speaker
+  names, which the speaker filter could not use, and `voice_recordings_active_stage`,
+  unused since `0020`.
 - `usage_calls` accepts `list_transcripts`, `search_transcripts` and `get_transcript`
   beside the existing tools.
 - `store_config.voice_enabled` (default false) is the owner's activation switch: set it

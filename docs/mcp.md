@@ -225,9 +225,9 @@ duration_ms, status}`, any status, with `next_cursor` (base64url of the last
   `after`, `before`, `space`, `speaker`, a speaker's shown name in any
   case; `limit` 1 to 20, default 8): among the account's newest 1,000 matching chunks
   (`SEARCH_CANDIDATES`: `simple` keeps every word, so a common one matches nearly every
-  chunk; the 1,000, roughly the newest 40 hours of calls, are picked by key and
-  recording time alone, and only they are ranked, and only the chunks served read their
-  text),
+  chunk; the 1,000, roughly the newest 40 hours of calls, are picked by recording time,
+  which still visits every matching chunk's row, as the GIN index cannot return them in
+  that order; only they are ranked, and only the chunks served read their text),
   the best-ranked transcript and summary chunks as
   `{recording_id, title, recorded_at, kind, at, speakers, text}`, where `at` is the
   chunk's start as `[HH:MM:SS]`. A passage that does not fit is cut to the room left,

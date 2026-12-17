@@ -513,7 +513,10 @@ signed for distribution yet; the voice API it calls has been live since 2026-12-
   upload starts over. Every new id names the id it replaces and why
   (`RecoveryJournal.ReuploadReason`), and is given only while the recording still has that
   id and is in a state that reason allows; the automatic ones (an expired session, a taken
-  id, a stale-upload tombstone) never once finalize has been asked. Once finalize has been
+  id, a stale-upload tombstone) never once finalize has been asked. Keeping the id when only
+  the upload sessions are gone (Milton opening fresh sessions for the same id) is left for
+  after the release: the person's Upload again after a deletion on Milton needs a new id in
+  any case, so the id change stays either way. Once finalize has been
   asked, a missing server copy (a 404 from finalize, an upload session gone, or a deletion
   from sync) may have been accepted and deleted elsewhere: the audio is kept as deleted on
   Milton ("Milton no longer has its upload" for a session gone) for the person to upload

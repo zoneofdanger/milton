@@ -108,8 +108,9 @@ through composite `(user_id, …)` foreign keys
 - `voice_stt_jobs`: one speech-to-text job per track (`mic` or `system`).
 - `voice_people`, `voice_speakers`, `voice_segments`: named people, each recording's
   diarized speakers (`self`, `remote` or `unknown`; deleting a person clears only
-  `person_id`) and the verbatim transcript, one row per turn, with `bleed_suppressed`
-  for mic speech the system track overlapped.
+  `person_id`) and the verbatim transcript, one row per turn. Mic echoes of the system
+  track are not stored; `bleed_suppressed` marks ones stored before, which no reader
+  returns.
 - `voice_chunks`: bounded transcript and summary chunks with speaker names, searched
   through a generated `simple` text-search vector. Its GIN index
   (`voice_chunks_user_tsv`, `user_id` through `btree_gin`) intersects the account's

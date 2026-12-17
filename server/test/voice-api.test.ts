@@ -1453,7 +1453,7 @@ test("a window whose reply is cut off is split once, into three pieces at its pa
   }
 });
 
-test("a usage write that keeps failing loses no transcript: its seconds are counted when the transcript is stored", async () => {
+test("a usage write that keeps failing loses no transcript, only its count, and logs one line naming nothing", async () => {
   const f = await voiceFixture();
   const quiet = spyOn(console, "error").mockImplementation(() => {});
   try {
@@ -1478,10 +1478,22 @@ test("a usage write that keeps failing loses no transcript: its seconds are coun
     };
     expect((await f.runTask(0)).body).toEqual({ status: "transcript_ready" });
     expect(refuse).toBe(0);
+    // The provider's seconds go uncounted; the transcript's still settle.
     const [usage] = await f.local.db.query<{ g: number; b: number }>(
       sql`SELECT gemini_seconds::int AS g,billed_seconds::int AS b FROM voice_usage_periods WHERE user_id=${userId}`,
     );
-    expect(usage).toEqual({ g: 2, b: 2 });
+    expect(usage).toEqual({ g: 0, b: 2 });
+    const lines = quiet.mock.calls
+      .map(([line]) => String(line))
+      .filter((line) => line.includes("voice_usage"));
+    expect(lines).toEqual([
+      JSON.stringify({
+        event: "unexpected_error",
+        where: "voice_usage",
+        class: "StoreError",
+        code: "store_unavailable",
+      }),
+    ]);
   } finally {
     quiet.mockRestore();
     await f.local.dispose();

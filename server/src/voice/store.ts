@@ -1318,21 +1318,9 @@ export function voiceWorkerStore(db: StoreDatabase) {
      * transcript_ready with a new stage version for its summary. Null, with
      * nothing written, when the lease no longer holds (deleted, account
      * closing or erased, or a newer stage). */
-    async publishTranscript(
-      lease: Lease,
-      result: TranscriptResult,
-      uncountedSeconds = 0,
-    ) {
+    async publishTranscript(lease: Lease, result: TranscriptResult) {
       return db.transaction(async (tx) => {
         if (!(await lockIfLive(tx, lease.userId))) return null;
-        // Paid seconds whose usage write failed are counted here, before
-        // the fence, so they count even when the publish is discarded.
-        await addGeminiSeconds(
-          tx,
-          lease.userId,
-          lease.recordingId,
-          uncountedSeconds,
-        );
         const row = await fenced(tx, lease);
         if (!row) return null;
         const ids = new Map(
@@ -1451,25 +1439,17 @@ export function voiceWorkerStore(db: StoreDatabase) {
      * of the schedule, or failed once every slot is used. `failed`:
      * transcription fails (its seconds go back) or the summary fails, the
      * transcript staying readable. A next try takes a new stage version, so
-     * its task has a name of its own and any older task is stale. Paid
-     * seconds whose usage write failed are counted first, whatever the
-     * outcome. Null, with nothing recorded, when the lease no longer holds or
+     * its task has a name of its own and any older task is stale. Null, with nothing recorded, when the lease no longer holds or
      * the account is gone or closing. */
     async release(
       lease: Lease,
       stage: "transcribe" | "summarize",
       outcome: "continue" | "retry" | "failed",
       code: string,
-      { uncountedSeconds = 0, progress = false } = {},
+      progress = false,
     ): Promise<NextTry | { failed: true } | null> {
       return db.transaction(async (tx) => {
         if (!(await lockIfLive(tx, lease.userId))) return null;
-        await addGeminiSeconds(
-          tx,
-          lease.userId,
-          lease.recordingId,
-          uncountedSeconds,
-        );
         const row = await fenced(tx, lease);
         if (!row) return null;
         if (outcome === "continue")

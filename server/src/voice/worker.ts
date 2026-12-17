@@ -147,14 +147,11 @@ export const ORPHAN_BUDGET_MS = 60_000;
  * next pass, five minutes later. */
 export const REAP_ITEMS_BUDGET_MS = 150_000;
 /** A provider call's usage write is tried this many times, 0.5 s and then
- * 1 s apart, before its seconds wait for the stage's end (publish or
- * release), which adds them in its own transaction: a connection blip passes
- * in that time, and the paid transcript is never thrown away for it.
- * Leaving a failed write to the stage's next try instead would lose the
- * seconds: the window is kept under stt-raw/ and the next try re-uses it
- * without a provider call (transcribe.ts), so nothing counts it again.
- * Only a database down from the call through the stage's end loses them
- * (one voice_usage line each time; at most one try's windows). */
+ * 1 s apart: a connection blip passes in that time. One that still fails
+ * is not counted, and logs one voice_usage line (class and code, no
+ * account or recording); the paid transcript is never thrown away for it.
+ * The cost is an undercount: the usage is the quota's soft cap and a
+ * record of provider spend, and billing does not read it (docs/voice.md). */
 export const USAGE_WRITE_TRIES = 3;
 /** An object younger than this may belong to a recording whose create or
  * finalize is still committing; the orphan sweep leaves it. */
@@ -336,13 +333,7 @@ export function createVoiceWorker(
    * the time any write that passed its lease check can land
    * (RECORDING_SETTLE_SECONDS, ACCOUNT_SETTLE_SECONDS); a lease lost to
    * another stage leaves its windows for that one. */
-  async function discarded(lease: Lease, uncountedSeconds = 0) {
-    // Paid seconds whose usage write failed still count, the recording gone
-    // or not (as recordProviderUsage counts them).
-    if (uncountedSeconds > 0)
-      await store
-        .recordProviderUsage(lease, uncountedSeconds)
-        .catch((error) => logUnexpected("voice_usage", error));
+  async function discarded() {
     return reply({ status: "discarded" });
   }
 
@@ -355,10 +346,10 @@ export function createVoiceWorker(
     stage: "transcribe" | "summarize",
     outcome: "continue" | "retry" | "failed",
     code: string,
-    options = { uncountedSeconds: 0, progress: false },
+    progress = false,
   ) {
-    const end = await store.release(lease, stage, outcome, code, options);
-    if (!end) return discarded(lease);
+    const end = await store.release(lease, stage, outcome, code, progress);
+    if (!end) return discarded();
     if ("failed" in end) {
       logStageFailed(stage, code);
       return reply({
@@ -377,20 +368,13 @@ export function createVoiceWorker(
     lease: Lease,
     stage: "transcribe" | "summarize",
     error: unknown,
-    uncountedSeconds = 0,
   ) {
     logUnexpected("voice_publish", error);
-    return stageEnded(lease, stage, "retry", "publish_failed", {
-      uncountedSeconds,
-      progress: false,
-    });
+    return stageEnded(lease, stage, "retry", "publish_failed");
   }
 
   async function transcribe(lease: Lease) {
     const tracks = lease.recording.audio_tracks ?? [];
-    // Seconds paid for whose usage write failed USAGE_WRITE_TRIES times:
-    // counted by whatever ends the stage.
-    const uncounted = { seconds: 0 };
     // Windows newly paid for and kept in this try: its progress.
     let kept = 0;
     const now = deps.now ?? Date.now;
@@ -400,8 +384,8 @@ export function createVoiceWorker(
           return await store.recordProviderUsage(lease, seconds);
         } catch (error) {
           if (tries >= USAGE_WRITE_TRIES) {
+            // Not counted (USAGE_WRITE_TRIES): the class and code only.
             logUnexpected("voice_usage", error);
-            uncounted.seconds += Math.ceil(seconds);
             return;
           }
           await new Promise((done) => setTimeout(done, 500 * tries));
@@ -433,8 +417,7 @@ export function createVoiceWorker(
       );
     } catch (error) {
       // Deleted, closing or taken over meanwhile: nothing more to do.
-      if (error instanceof LeaseLostError)
-        return discarded(lease, uncounted.seconds);
+      if (error instanceof LeaseLostError) return discarded();
       const progress = kept > 0;
       // Out of time: not a failure. With new windows kept the next try is
       // due at once; with none, the try is spent like an error's.
@@ -444,7 +427,7 @@ export function createVoiceWorker(
           "transcribe",
           progress ? "continue" : "retry",
           "deadline",
-          { uncountedSeconds: uncounted.seconds, progress },
+          progress,
         );
       if (
         !(error instanceof TranscriptionError) &&
@@ -458,22 +441,17 @@ export function createVoiceWorker(
         "transcribe",
         retryable(error) ? "retry" : "failed",
         errorCode(error),
-        { uncountedSeconds: uncounted.seconds, progress },
+        progress,
       );
     }
     let published;
     try {
-      published = await store.publishTranscript(
-        lease,
-        result,
-        uncounted.seconds,
-      );
+      published = await store.publishTranscript(lease, result);
     } catch (error) {
-      return publishFailed(lease, "transcribe", error, uncounted.seconds);
+      return publishFailed(lease, "transcribe", error);
     }
-    // Deleted, or the account began closing, meanwhile: nothing was kept
-    // (the publish counted any uncounted seconds before its fence).
-    if (!published) return discarded(lease);
+    // Deleted, or the account began closing, meanwhile: nothing was kept.
+    if (!published) return discarded();
     // A lost enqueue is queued again by the reaper (store.ts, DUE).
     await enqueue({
       stage: "summarize",
@@ -539,7 +517,7 @@ export function createVoiceWorker(
     if (summary === "silent") {
       // A normal outcome: no stage-failed line.
       if (!(await store.release(lease, "summarize", "failed", "no_speech")))
-        return discarded(lease);
+        return discarded();
       return reply({ status: "summary_failed" });
     }
     let published;

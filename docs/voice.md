@@ -290,10 +290,11 @@ again for its pieces, checked against the hash it was planned from.
   live, account active and not deleting); if not, it stops and answers `discarded`.
   Each provider call's Gemini seconds are added to the reservation's period as the call
   returns, even if the recording is later deleted or fails. A usage write that fails is
-  tried 3 times (`USAGE_WRITE_TRIES`, 0.5 s and 1 s apart) and never fails the window:
-  seconds still uncounted are added by whatever ends the stage, in its own transaction
-  (the publish, a release, or a discard), so the paid transcript is kept and the seconds
-  still count. Only if that last write fails too are they lost. Publishing settles only
+  tried 3 times (`USAGE_WRITE_TRIES`, 0.5 s and 1 s apart) and never fails the window,
+  so the paid transcript is kept. If all three fail, those seconds are not counted and
+  one `voice_usage` line is logged (class and code, no account or recording). The cost
+  is an undercount of that call's Gemini seconds: the count is the fair-use cap's soft
+  limit and a record of provider spend, and billing does not read it. Publishing settles only
   the recorded seconds, on what the provider counted and never more than reserved. With
   `delete_after_stt` the audio and windows are then deleted, and forgotten
   (`storage_cleared_at`) only once all deletes succeeded; otherwise the reaper retries.

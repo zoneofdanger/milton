@@ -48,17 +48,19 @@ public enum VoiceError: Error, CustomStringConvertible, Equatable {
 
 /// 16 kHz mono 16-bit PCM: the format every track is kept and uploaded in (as FLAC).
 public enum PCM {
-    /// A copy of a device buffer's samples, made inside the callback that lends it.
+    /// A copy of a device buffer's samples, made inside the callback that lends it; nil
+    /// when it cannot be copied whole (no memory, or a buffer without its samples), for the
+    /// caller to fail capture rather than record a gap or silence in its place.
     public static func copy(_ buf: AVAudioPCMBuffer) -> AVAudioPCMBuffer? {
         guard let out = AVAudioPCMBuffer(pcmFormat: buf.format, frameCapacity: max(buf.frameLength, 1)) else { return nil }
         out.frameLength = buf.frameLength
         let src = UnsafeMutableAudioBufferListPointer(UnsafeMutablePointer(mutating: buf.audioBufferList))
         let dst = UnsafeMutableAudioBufferListPointer(out.mutableAudioBufferList)
-        for (i, b) in src.enumerated() where i < dst.count {
-            guard let from = b.mData, let to = dst[i].mData else { continue }
-            let n = min(b.mDataByteSize, dst[i].mDataByteSize)
-            memcpy(to, from, Int(n))
-            dst[i].mDataByteSize = n
+        guard src.count == dst.count else { return nil }
+        for (i, b) in src.enumerated() {
+            guard let from = b.mData, let to = dst[i].mData, b.mDataByteSize <= dst[i].mDataByteSize else { return nil }
+            memcpy(to, from, Int(b.mDataByteSize))
+            dst[i].mDataByteSize = b.mDataByteSize
         }
         return out
     }
@@ -144,7 +146,11 @@ public final class TrackConverter: @unchecked Sendable {
     public func convert(_ buffer: AVAudioPCMBuffer) throws -> [Float] {
         let ratio = outputFormat.sampleRate / inputFormat.sampleRate
         let capacity = AVAudioFrameCount(Double(buffer.frameLength) * ratio) + 64
-        guard let out = AVAudioPCMBuffer(pcmFormat: outputFormat, frameCapacity: capacity) else { return [] }
+        // No buffer to convert into: this input's samples cannot be kept, so capture fails
+        // (and the recording is held damaged) rather than record a gap unmarked.
+        guard let out = AVAudioPCMBuffer(pcmFormat: outputFormat, frameCapacity: capacity) else {
+            throw VoiceError.audio("no memory for a conversion buffer")
+        }
         final class Feed: @unchecked Sendable { var given = false }
         let feed = Feed()
         var err: NSError?
@@ -163,7 +169,10 @@ public final class TrackConverter: @unchecked Sendable {
     public func flush() throws -> [Float] {
         var all: [Float] = []
         while true {
-            guard let out = AVAudioPCMBuffer(pcmFormat: outputFormat, frameCapacity: 4096) else { break }
+            // As in `convert`: a tail that cannot be drained fails, never ends the track short.
+            guard let out = AVAudioPCMBuffer(pcmFormat: outputFormat, frameCapacity: 4096) else {
+                throw VoiceError.audio("no memory for a conversion buffer")
+            }
             var err: NSError?
             let status = converter.convert(to: out, error: &err) { _, inputStatus in
                 inputStatus.pointee = .endOfStream

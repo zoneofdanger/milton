@@ -179,6 +179,21 @@ final class AudioCoreTests: TempDirTestCase {
         XCTAssertEqual(try FLACCodec.parseStreamInfo(URL(fileURLWithPath: try XCTUnwrap(j.uploads(s.id).first?.flacPath)))?.totalSamples, 230_400_000)
     }
 
+    /// Packaging reads only sealed and recovered segments. A sealed recording with a segment
+    /// the journal still has `open` (its seal's journal write failed) is held damaged, never
+    /// encoded with that segment's audio left out.
+    func testPackagerHoldsARecordingWithASegmentNeverJournaledSealed() throws {
+        let j = try RecoveryJournal(directory: tmp.appendingPathComponent("j"))
+        let s = try makeSealedRecording(j, seconds: 3, segmentSeconds: 1)
+        let last = try XCTUnwrap(j.segments(s.id).last)
+        try j.run("UPDATE segments SET state='open', frames_final=NULL, sha256=NULL WHERE id=?", [.int(last.id)])
+        XCTAssertThrowsError(try Packager.encode(j, s.id, cancel: Cancellation()))
+        let held = try XCTUnwrap(j.recording(s.id))
+        XCTAssertEqual(held.state, .damaged)
+        XCTAssertTrue(held.lastError?.contains("never sealed") == true, held.lastError ?? "")
+        XCTAssertEqual(try j.uploads(s.id), [], "nothing encoded")
+    }
+
     /// With anchors on both tracks, the system track is laid onto the mic's timeline: it
     /// started 0.5 s later (silence before it) and its clock runs 1,000 ppm fast (samples
     /// dropped to match), so each output sample is the one heard at the same host time.

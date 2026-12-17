@@ -492,6 +492,13 @@ public enum Packager {
             try journal.setState(id, .damaged, from: [.sealed], reason: "packaging", error: why)
             throw VoiceError.verification(why)
         }
+        // Only sealed and recovered segments are read below: one still `open` in the journal
+        // would be left out of the FLAC unmarked. Unless it provably holds nothing, the
+        // recording is held; Upload anyway recovers it first.
+        let unsealed = segs.filter { $0.state == "open" }
+        if !unsealed.isEmpty, !CrashRecovery.provenEmpty(unsealed) {
+            try holdUnreadable(unsealed.map { URL(fileURLWithPath: $0.path).lastPathComponent + " was never sealed" }.joined(separator: "; "))
+        }
         if frameCounts.values.reduce(0, +) == 0 {
             guard CrashRecovery.provenEmpty(segs) else {
                 try holdUnreadable("none of its audio can be read, though its files are not empty or frames were saved")

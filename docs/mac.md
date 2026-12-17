@@ -175,8 +175,9 @@ signed for distribution yet; the voice API it calls has been live since 2026-12-
   inside its callback and converted and written on a second serial queue. At most 10 s of
   a track's audio may wait on that queue (a healthy writer is well under the 1 s
   checkpoint); beyond that storage is not keeping up, and capture fails as below.
-- A capture failure (a write, the journal, a conversion, a device rebuild, or storage
-  falling 10 s behind) stops the recording at once rather than dropping buffers: the
+- A capture failure (a write, the journal, a conversion, a device rebuild, storage
+  falling 10 s behind, or no memory to copy or convert a buffer, the converter's tail
+  included) stops the recording at once rather than dropping buffers: the
   inputs stop, what is queued is written, each segment is sealed as far as the disk
   allows, and the recording is marked `damaged` ("Recording stopped early" and the
   reason) for the person to Upload anyway or Discard.
@@ -338,7 +339,8 @@ signed for distribution yet; the voice API it calls has been live since 2026-12-
   write still running after an interrupted sleep seal and a Stop still sealing.
 - Packaging checks again: every sealed or recovered segment must be on disk with its
   journaled SHA-256 before a track is encoded, or the recording is marked `damaged` and no
-  shorter FLAC is made. Upload anyway encodes what is there, with a missing segment as
+  shorter FLAC is made; so is one with a segment the journal never recorded as sealed,
+  unless that segment provably holds nothing. Upload anyway encodes what is there, with a missing segment as
   silence so the tracks keep their timeline. A segment file that is there but cannot be
   read is never encoded around, even after Upload anyway (finalize would delete it with the
   folder): the recording is held `damaged` with the system's reason and the file as found. Packaging deletes a recording as holding no

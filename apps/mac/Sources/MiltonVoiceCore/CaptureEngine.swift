@@ -117,7 +117,9 @@ public final class ProcessTapCapture: @unchecked Sendable {
     /// when the tap was made.
     public let outputUID: String
     private let queue = DispatchQueue(label: "com.meetmilton.voice.tap-io", qos: .userInteractive)
-    public var onBuffer: (@Sendable (AVAudioPCMBuffer, UInt64) -> Void)?
+    /// Each IO cycle's samples, copied off the IO buffer, with its host time; nil when they
+    /// could not be copied (no memory for the copy): those samples are lost.
+    public var onBuffer: (@Sendable (AVAudioPCMBuffer?, UInt64) -> Void)?
 
     public enum Mode { case globalExcluding([AudioObjectID]), onlyProcesses([AudioObjectID]) }
 
@@ -175,7 +177,7 @@ public final class ProcessTapCapture: @unchecked Sendable {
             guard let first = abl.first, first.mDataByteSize > 0 else { return }
             let frames = AVAudioFrameCount(first.mDataByteSize / fmt.streamDescription.pointee.mBytesPerFrame)
             // Copy out of the IO buffer; conversion and disk writes happen off the IO thread.
-            guard let copy = AVAudioPCMBuffer(pcmFormat: fmt, frameCapacity: frames) else { return }
+            guard let copy = AVAudioPCMBuffer(pcmFormat: fmt, frameCapacity: frames) else { return cb(nil, inInputTime.pointee.mHostTime) }
             copy.frameLength = frames
             let dst = UnsafeMutableAudioBufferListPointer(copy.mutableAudioBufferList)
             for (i, b) in abl.enumerated() where i < dst.count {
@@ -384,13 +386,14 @@ public final class CaptureEngine: @unchecked Sendable {
             let tap = try ProcessTapCapture(mode: .globalExcluding(me.map { [$0] } ?? []), name: "system")
             let sc = try TrackConverter(inputFormat: tap.format)
             work.sync { sysConverter = sc }
-            tap.onBuffer = { [weak self] buf, host in self?.enqueue(track: "system", buf, hostTime: host) }
+            tap.onBuffer = { [weak self] buf, host in self?.enqueueSystem(buf, hostTime: host) }
             try tap.start()
             systemTap = tap
             if probing, let me {
                 do {
                     let probe = try ProcessTapCapture(mode: .onlyProcesses([me]), muteWhenTapped: true, name: "probe")
-                    probe.onBuffer = { [weak self] buf, host in self?.enqueue(track: Self.probeTrack, buf, hostTime: host) }
+                    // The probe's samples are never recorded: one it could not copy is skipped.
+                    probe.onBuffer = { [weak self] buf, host in if let buf { self?.enqueue(track: Self.probeTrack, buf, hostTime: host) } }
                     try probe.start()
                     probeTap = probe
                     try attachToneLocked()
@@ -499,7 +502,7 @@ public final class CaptureEngine: @unchecked Sendable {
             let tap = try ProcessTapCapture(mode: .globalExcluding(me.map { [$0] } ?? []), name: "system")
             let sc = try TrackConverter(inputFormat: tap.format)
             work.sync { switchConverter("system", to: sc, kind: kind) }
-            tap.onBuffer = { [weak self] buf, host in self?.enqueue(track: "system", buf, hostTime: host) }
+            tap.onBuffer = { [weak self] buf, host in self?.enqueueSystem(buf, hostTime: host) }
             try tap.start()
             systemTap = tap
         } catch {
@@ -532,6 +535,12 @@ public final class CaptureEngine: @unchecked Sendable {
 
     // MARK: Samples (work queue)
 
+    /// A system tap buffer, or capture fails when its samples could not be copied.
+    private func enqueueSystem(_ buf: AVAudioPCMBuffer?, hostTime: UInt64) {
+        guard let buf else { return failCapture("system: no memory to copy a buffer") }
+        enqueue(track: "system", buf, hostTime: hostTime)
+    }
+
     /// Hands a copied buffer to `work` unless that track already has `maxPendingSeconds`
     /// waiting there; then capture fails visibly instead of queueing without limit.
     private func enqueue(track: String, _ buf: AVAudioPCMBuffer, hostTime: UInt64) {
@@ -557,7 +566,7 @@ public final class CaptureEngine: @unchecked Sendable {
         if track == Self.probeTrack || track == "system" { feedPermission(probe: track == Self.probeTrack, buf) }
         guard track != Self.probeTrack else { return }
         do {
-            guard let conv = track == "mic" ? micConverter : sysConverter else { return }
+            guard let conv = track == "mic" ? micConverter : sysConverter else { throw VoiceError.audio("no converter") }
             let out = try conv.convert(buf)
             guard !out.isEmpty else { return }
             // The track's real sample count, so converter tails and anything dropped move the

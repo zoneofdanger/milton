@@ -175,7 +175,9 @@ UPDATE(last_used_at)` on `connection_keys`, which owner file `020` revokes; on t
   MCP and voice settings, and with `MILTON_SERVICE=voice` also that the voice login can
   read no memo, reads only those lifecycle and purge columns (never the requester) and
   writes neither table; for the app, that it reads only `voice_accounts.user_id` and
-  nothing of recordings; for MCP, that it reaches no stored voice key.
+  nothing of recordings; for MCP, that it reaches no stored voice key, writes no voice
+  table or `milton_app.voice_purge`, and reads no upload session, suggested name, usage,
+  reservation, reaper cursor or purge record.
 - Runtime queries borrow bounded direct PostgreSQL TLS connections from one process pool
   per URL and statement timeout (at most 40, waiting at most 5 s for one). The pools
   pass 20 s, or 30 s for the voice services, matching their logins. A connection idle over 30 s by the

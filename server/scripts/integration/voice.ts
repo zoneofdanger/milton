@@ -570,7 +570,7 @@ export const voiceStages: readonly IntegrationStage<ServerIntegrationContext>[] 
           await denied(
             voiceLogin,
             "SELECT * FROM milton_app.voice_purge",
-            "voice reads no purge record",
+            "voice reads only the purge columns it checks, never created_at",
           );
           await denied(
             voiceLogin,

@@ -109,7 +109,10 @@ export async function checkProductRuntimeRole(
           OR n.nspname='milton_app' AND c.relname='voice_purge')=13
         AND NOT has_column_privilege('public.voice_recordings','upload_sessions','SELECT')
         AND NOT has_column_privilege('public.voice_speakers','suggested_name','SELECT')
-        AND NOT has_any_column_privilege('public.voice_usage_periods','SELECT')))
+        AND NOT has_any_column_privilege('public.voice_usage_periods','SELECT')
+        AND NOT has_any_column_privilege('public.voice_usage_reservations','SELECT')
+        AND NOT has_any_column_privilege('public.voice_reaper','SELECT')
+        AND NOT has_any_column_privilege('milton_app.voice_purge','SELECT')))
       AS scoped,
       EXISTS(SELECT 1 FROM pg_db_role_setting s JOIN pg_database d ON d.oid=s.setdatabase
         WHERE d.datname=current_database() AND s.setrole=r.oid

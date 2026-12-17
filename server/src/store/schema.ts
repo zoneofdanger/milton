@@ -626,8 +626,17 @@ export const voiceRecordings = pgTable(
     recordedAt: timestamp("recorded_at", { withTimezone: true }).notNull(),
     errorCode: text("error_code"),
     deletedAt: timestamp("deleted_at", { withTimezone: true }),
-    // When finalize accepted the audio: the 30d retention clock.
+    // When finalize first accepted the audio: the 30d retention clock. Set
+    // once, never reset.
     finalizedAt: timestamp("finalized_at", { withTimezone: true }),
+    // When the recording entered its current status (0020): the clock of
+    // the 7-day failed and 60-day paused rules. Only a status change moves
+    // it (store.ts, setStatus). The default stamps existing rows with the
+    // migration's time, so their clocks start then: never sooner than they
+    // would have.
+    statusChangedAt: timestamp("status_changed_at", { withTimezone: true })
+      .notNull()
+      .defaultNow(),
     // When every storage object (audio, stt-raw, open upload sessions) was
     // confirmed gone; NULL on a tombstone means the reaper still owes it.
     storageClearedAt: timestamp("storage_cleared_at", { withTimezone: true }),
@@ -664,10 +673,11 @@ export const voiceRecordings = pgTable(
         sql`${t.deletedAt} IS NULL AND ${t.status} IN ('transcribing','transcript_ready','summarizing')`,
       ),
     // Retention's other two scans (0020): audio paused over quota, by when
-    // it was finalized, and delete_after_stt audio not yet cleared (few rows:
-    // in-flight, paused, failed in the last 7 days, or a delete that failed).
+    // it was paused, and delete_after_stt audio not yet cleared (few rows:
+    // in-flight, paused, failed in the last 7 days, or a delete that failed),
+    // by when it entered its status.
     index("voice_recordings_paused")
-      .on(t.finalizedAt)
+      .on(t.statusChangedAt)
       .where(sql`${t.deletedAt} IS NULL AND ${t.status} = 'quota_paused'`),
     // An account's uploads and paused recordings, counted under its lock by
     // create and finalize (0020): few rows each, never the whole account.
@@ -677,7 +687,7 @@ export const voiceRecordings = pgTable(
         sql`${t.deletedAt} IS NULL AND ${t.status} IN ('uploading','quota_paused')`,
       ),
     index("voice_recordings_delete_after_stt")
-      .on(t.updatedAt)
+      .on(t.statusChangedAt)
       .where(
         sql`${t.deletedAt} IS NULL AND ${t.audioTracks} IS NOT NULL AND ${t.storageClearedAt} IS NULL AND ${t.audioRetention} = 'delete_after_stt'`,
       ),

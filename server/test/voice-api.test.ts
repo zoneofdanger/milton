@@ -503,9 +503,21 @@ test("the fair-use cap allows twice the allowance with headroom, and stops any t
       (await f.call(token, "POST", `/v1/recordings/${id}/finalize`)).body
         .status,
     ).toBe("transcribing");
-    // At three times, the queued try starts nothing and the call waits.
+    // At three times, the queued try starts nothing and the call waits. Its
+    // finalize stays when it was (the 30d clock); its paused time starts now
+    // and a Retry that keeps it paused leaves it.
     await spent(3 * 18_000);
+    const clocks = async () =>
+      (
+        await f.local.db.query<{ finalized: number; changed: number }>(
+          sql`SELECT round(extract(epoch FROM now()-finalized_at)/86400)::int AS finalized,round(extract(epoch FROM now()-status_changed_at)/86400)::int AS changed FROM voice_recordings WHERE id=${id}`,
+        )
+      )[0];
+    await f.local.db.query(
+      sql`UPDATE voice_recordings SET finalized_at=now()-interval '20 days',status_changed_at=now()-interval '20 days' WHERE id=${id}`,
+    );
     expect((await f.runTask(0)).body).toEqual({ status: "quota_paused" });
+    expect(await clocks()).toEqual({ finalized: 20, changed: 0 });
     expect(f.provider.calls).toEqual([]);
     expect(
       await f.local.db.query(
@@ -513,7 +525,11 @@ test("the fair-use cap allows twice the allowance with headroom, and stops any t
       ),
     ).toEqual([{ status: "quota_paused", reserved_seconds: 0, settled: true }]);
     const retry = () => f.call(token, "POST", `/v1/recordings/${id}/retry`);
+    await f.local.db.query(
+      sql`UPDATE voice_recordings SET status_changed_at=now()-interval '10 days' WHERE id=${id}`,
+    );
     expect((await retry()).body).toEqual({ status: "quota_paused" });
+    expect(await clocks()).toEqual({ finalized: 20, changed: 10 });
     await spent(0);
     expect((await retry()).body).toEqual({ status: "transcribing" });
     expect((await f.runTask(1)).body).toEqual({ status: "transcript_ready" });
@@ -1605,7 +1621,7 @@ test("a removal stands when storage can't be cleared, and the reaper finishes it
       );
       await f.call(token, "POST", `/v1/recordings/${id}/finalize`);
       await f.local.db.query(
-        sql`UPDATE voice_recordings SET status='failed',updated_at=now()-make_interval(days=>${days}) WHERE id=${id}`,
+        sql`UPDATE voice_recordings SET status='failed',status_changed_at=now()-make_interval(days=>${days}) WHERE id=${id}`,
       );
       return id;
     };
@@ -1638,13 +1654,13 @@ test("a removal stands when storage can't be cleared, and the reaper finishes it
     const paused = await f.upload(token, { mic });
     await f.call(token, "POST", `/v1/recordings/${paused.id}/finalize`);
     await f.local.db.query(
-      sql`UPDATE voice_recordings SET updated_at=now()-interval '30 days' WHERE id=${paused.id}`,
+      sql`UPDATE voice_recordings SET status_changed_at=now()-interval '30 days' WHERE id=${paused.id}`,
     );
     // Paused for 61 days: its audio goes and it ends failed.
     const expired = await f.upload(token, { mic });
     await f.call(token, "POST", `/v1/recordings/${expired.id}/finalize`);
     await f.local.db.query(
-      sql`UPDATE voice_recordings SET finalized_at=now()-interval '61 days' WHERE id=${expired.id}`,
+      sql`UPDATE voice_recordings SET status_changed_at=now()-interval '61 days' WHERE id=${expired.id}`,
     );
     // Audio no recording owns.
     const orphan = `audio/${userId}/${crypto.randomUUID()}/mic.flac`;

@@ -1904,6 +1904,13 @@
           "primaryKey": false,
           "notNull": false
         },
+        "status_changed_at": {
+          "name": "status_changed_at",
+          "type": "timestamp with time zone",
+          "primaryKey": false,
+          "notNull": true,
+          "default": "now()"
+        },
         "storage_cleared_at": {
           "name": "storage_cleared_at",
           "type": "timestamp with time zone",
@@ -2031,7 +2038,7 @@
           "name": "voice_recordings_paused",
           "columns": [
             {
-              "expression": "finalized_at",
+              "expression": "status_changed_at",
               "isExpression": false,
               "asc": true,
               "nulls": "last"
@@ -2069,7 +2076,7 @@
           "name": "voice_recordings_delete_after_stt",
           "columns": [
             {
-              "expression": "updated_at",
+              "expression": "status_changed_at",
               "isExpression": false,
               "asc": true,
               "nulls": "last"

@@ -45,7 +45,11 @@ client. Both services serve in production; which revisions serve is in
     `byok_key_error`, `transcribing`, `transcript_ready`, `summarizing`, `ready`,
     `summary_failed`, `failed`), stage version and lease, upload and track details,
     `sync_seq` (unique per account), a `deleted_at` tombstone, `finalized_at` (when
-    finalize accepted the audio: the `30d` clock) and `storage_cleared_at` (when every
+    finalize first accepted the audio: the `30d` clock, set once and never reset),
+    `status_changed_at` (`0020`: when it entered its current status, the clock of the
+    7-day failed and 60-day paused rules, moved only by a status change, so a rename, a
+    lease or a re-finalize that keeps it paused leaves it; existing rows start at the
+    migration) and `storage_cleared_at` (when every
     object and upload session was confirmed gone; a tombstone without it still owes
     storage). Partial indexes serve the reaper's scans (pending clears, retention due,
     stale uploads), so none reads the whole table; `voice_recordings_active_stage`
@@ -129,7 +133,11 @@ statement timeout (its pool sets the same 30 s).
   `too_many_pending`), bounding the storage one account can claim: each paused
   recording keeps up to two 4-hour tracks (about 0.97 GB) for up to 60 days, so about
   19 GB for a paid or early-access account and about 1.9 GB for a trial, whose one
-  hour leaves its paused calls waiting for a subscription.
+  hour leaves its paused calls waiting for a subscription. A recording paused when its
+  transcription try finds the fair-use cap reached (below) is not held to this cap: it
+  was already admitted against the allowance, so what can pause that way is bounded by
+  the seconds the account reserved (for a trial, its one hour of audio, about 0.24 GB
+  in two tracks), and refusing it would leave nothing to do with the audio but fail it.
 - `POST /v1/recordings/{id}/finalize` first checks the recording is live and the
   account active and not being deleted, then that each upload is there, the declared
   size (and checksum), and that its first 64 KiB is 16 kHz mono 16-bit FLAC (`flac`),
@@ -152,7 +160,8 @@ statement timeout (its pool sets the same 30 s).
   schedule starts afresh, it takes a new stage version and is queued (200
   `{"status":"transcribing"}`), or, as its failure gave its reserved seconds back and
   the quota is decided again, it waits in `quota_paused` (200
-  `{"status":"quota_paused"}`, its paused time starting anew; past the paused cap, 429
+  `{"status":"quota_paused"}`, its paused time starting as it enters `quota_paused`;
+  past the paused cap, 429
   `too_many_pending`, still failed). A stage waiting for its
   next scheduled try (no live lease, due later) is made due now under a new stage
   version and queued, its schedule kept (200 with its status). A stage running or
@@ -160,7 +169,7 @@ statement timeout (its pool sets the same 30 s).
   has its quota checked again, as a repeated finalize would. Other statuses answer 409
   `not_retryable`; audio no longer stored, or past the time it is kept for a Retry
   (failed under `delete_after_stt` 7 days ago, failed under `30d` 30 days past
-  finalize, paused 60 days past finalize; the reaper may be deleting it), 409
+  finalize, paused 60 days ago; the reaper may be deleting it), 409
   `audio_gone`. At most 3 retries of a
   recording start or bring forward a try (429 `retry_limit`): each may run a whole
   transcription again, up to 7 tries a stage.
@@ -370,13 +379,13 @@ again for its pieces, checked against the hash it was planned from.
   - deletes the audio of up to 50 recordings due under their retention, one query per
     mode: `delete_after_stt` ones readable (a transcribe could not clear them) or
     `failed` 7 days ago (`FAILED_AUDIO_DAYS`, the person's window to Retry, which needs
-    the audio; a failed row's `updated_at` is when it failed), then readable or `failed`
+    the audio; `status_changed_at` is when it failed), then readable or `failed`
     `30d` ones 30 days after `finalized_at`. Retry refuses a failed one past that time
     (`audio_gone`), and the audio is forgotten (`audio_tracks` cleared) only in the same
     statement that checks the recording is still in a status the caller expects, so a
     recording admitted again is never left transcribing with its audio forgotten;
-  - deletes the audio of up to 50 recordings paused over quota 60 days after
-    `finalized_at` (`PAUSED_AUDIO_DAYS`: past the next monthly period with margin), then
+  - deletes the audio of up to 50 recordings paused over quota 60 days ago
+    (`status_changed_at`, `PAUSED_AUDIO_DAYS`: past the next monthly period with margin), then
     ends each `failed` with `quota_expired`, which a sync shows; meanwhile finalize and
     Retry answer 409 `audio_gone` for it;
   - walks the bucket's pages (`audio/`, `staging/` and `stt-raw/`, in name order) from

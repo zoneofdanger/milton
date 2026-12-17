@@ -100,14 +100,16 @@ export const MAX_PERSON_RETRIES = 3;
  * apart (resummarize_requests) so an outage never uses up the person's. */
 export const MAX_RESUMMARIZE_REQUESTS = 3;
 /** A failed recording's audio under delete_after_stt is kept this many days
- * after it failed: the window the person has to press Retry, which needs the
- * audio. Its updated_at is when it failed: nothing else changes a failed row
- * (a Retry moves it out of failed, and a new failure sets it again). */
+ * after it failed (status_changed_at, setStatus): the window the person has
+ * to press Retry, which needs the audio. A rename or any other change to a
+ * failed row leaves the clock; a Retry moves it out of failed, and a new
+ * failure starts it again. */
 export const FAILED_AUDIO_DAYS = 7;
-/** Audio paused over quota is kept this many days after finalize: past the
- * start of the next monthly period (at most about 31 days away) with margin,
- * so a paused call gets a period with room. Then its audio is deleted and
- * the recording ends failed with quota_expired. */
+/** Audio paused over quota is kept this many days after it was paused
+ * (status_changed_at, setStatus): past the start of the next monthly period
+ * (at most about 31 days away) with margin, so a paused call gets a period
+ * with room. Then its audio is deleted and the recording ends failed with
+ * quota_expired. A re-finalize that keeps it paused leaves the clock. */
 export const PAUSED_AUDIO_DAYS = 60;
 /** A stage's lease: the worker's 900 s request timeout
  * (WORKER_REQUEST_TIMEOUT_MS) plus a margin, so a lease outlives the request
@@ -336,6 +338,15 @@ async function nextSyncSeq(tx: StoreSession, userId: string) {
   )[0];
   if (!row) throw accountUnavailable();
   return Number(row.seq);
+}
+
+/** Sets a recording's status. status_changed_at (0020) moves only when the
+ * status does, so it is when the recording entered its current status: the
+ * clock of the 7-day failed rule (FAILED_AUDIO_DAYS) and the 60-day paused
+ * rule (PAUSED_AUDIO_DAYS). Nothing else sets it; a rename, a re-finalize of
+ * a paused recording or a lease leaves it. */
+function setStatus(status: RecordingStatus) {
+  return sql`status=${status},status_changed_at=CASE WHEN status=${status} THEN status_changed_at ELSE now() END`;
 }
 
 /** Changes a recording and gives it the next sync sequence, so a sync shows
@@ -623,9 +634,10 @@ export function voiceStore(db: StoreDatabase, userId: string) {
   };
   /** Refuses a failed or paused recording past its retention time
    * (PAST_RETENTION): the reaper may be deleting its audio, so nothing may
-   * queue it meanwhile. Each clock only moves forward (nothing changes a
-   * failed row, and finalized_at is set once), so once the reaper may take
-   * a recording, no Retry or finalize can admit it. */
+   * queue it meanwhile. Each clock is fixed while the recording stays in
+   * its status (status_changed_at moves only with the status, finalized_at
+   * is set once), so once the reaper may take a recording, no Retry or
+   * finalize can admit it. */
   const refuseExpired = async (tx: StoreSession, row: RecordingRow) => {
     const expired = await tx.query(
       sql`SELECT 1 FROM voice_recordings r WHERE r.user_id=${userId} AND r.id=${row.id} AND ${PAST_RETENTION}`,
@@ -637,8 +649,8 @@ export function voiceStore(db: StoreDatabase, userId: string) {
    * otherwise its seconds are reserved and it is queued for transcription
    * under a new stage version, every automatic count afresh. A failed one
    * (the person's Retry) that starts again counts against person_retries;
-   * one that pauses instead starts its paused time (finalized_at) anew, as
-   * it was never paused before. One that would pause past the account's
+   * one that pauses instead starts its paused time (status_changed_at), as
+   * it enters quota_paused; one already paused keeps it. One that would pause past the account's
    * paused cap (pausedCap) is refused instead, changing nothing: an upload
    * is reaped as stale, a failed recording stays failed. The caller holds
    * the account lock. */
@@ -668,7 +680,7 @@ export function voiceStore(db: StoreDatabase, userId: string) {
         tx,
         userId,
         id,
-        sql`status='quota_paused',audio_tracks=${JSON.stringify(audio)}::jsonb,upload_sessions=NULL,duration_ms=${durationMs},error_code=NULL,finalized_at=${retried ? sql`now()` : sql`coalesce(finalized_at,now())`}`,
+        sql`${setStatus("quota_paused")},audio_tracks=${JSON.stringify(audio)}::jsonb,upload_sessions=NULL,duration_ms=${durationMs},error_code=NULL,finalized_at=coalesce(finalized_at,now())`,
       );
       return {
         status: "quota_paused" as const,
@@ -688,7 +700,7 @@ export function voiceStore(db: StoreDatabase, userId: string) {
       tx,
       userId,
       id,
-      sql`status='transcribing',stage_version=${stage},lease_id=NULL,lease_expires_at=NULL,audio_tracks=${JSON.stringify(audio)}::jsonb,upload_sessions=NULL,duration_ms=${durationMs},error_code=NULL,finalized_at=coalesce(finalized_at,now()),attempts=0,next_attempt_at=now()${retried ? sql`,person_retries=person_retries+1` : sql``}`,
+      sql`${setStatus("transcribing")},stage_version=${stage},lease_id=NULL,lease_expires_at=NULL,audio_tracks=${JSON.stringify(audio)}::jsonb,upload_sessions=NULL,duration_ms=${durationMs},error_code=NULL,finalized_at=coalesce(finalized_at,now()),attempts=0,next_attempt_at=now()${retried ? sql`,person_retries=person_retries+1` : sql``}`,
     );
     return {
       status: "transcribing" as const,
@@ -977,7 +989,7 @@ export function voiceStore(db: StoreDatabase, userId: string) {
           tx,
           userId,
           id,
-          sql`status='summarizing',stage_version=${stage},lease_id=NULL,lease_expires_at=NULL,error_code=NULL,resummarize_requests=resummarize_requests+1,attempts=0,next_attempt_at=now()`,
+          sql`${setStatus("summarizing")},stage_version=${stage},lease_id=NULL,lease_expires_at=NULL,error_code=NULL,resummarize_requests=resummarize_requests+1,attempts=0,next_attempt_at=now()`,
         );
         return { stage_version: stage };
       });
@@ -1285,7 +1297,7 @@ export function voiceWorkerStore(db: StoreDatabase) {
               tx,
               task.user_id,
               task.recording_id,
-              sql`status='quota_paused',lease_id=NULL,lease_expires_at=NULL,attempts=0,error_code=NULL,finalized_at=now()`,
+              sql`${setStatus("quota_paused")},lease_id=NULL,lease_expires_at=NULL,attempts=0,error_code=NULL`,
             );
             return { skip: "quota_paused" };
           }
@@ -1296,7 +1308,7 @@ export function voiceWorkerStore(db: StoreDatabase) {
             tx,
             task.user_id,
             task.recording_id,
-            sql`status='summarizing'`,
+            setStatus("summarizing"),
           );
         await tx.query(
           sql`UPDATE voice_recordings SET lease_id=${leaseId},lease_expires_at=now()+make_interval(secs=>${LEASE_SECONDS}),updated_at=now() WHERE user_id=${task.user_id} AND id=${task.recording_id}`,
@@ -1372,7 +1384,7 @@ export function voiceWorkerStore(db: StoreDatabase) {
           tx,
           lease.userId,
           lease.recordingId,
-          sql`status='transcript_ready',stage_version=${stage},lease_id=NULL,lease_expires_at=NULL,error_code=NULL,attempts=0,next_attempt_at=now()`,
+          sql`${setStatus("transcript_ready")},stage_version=${stage},lease_id=NULL,lease_expires_at=NULL,error_code=NULL,attempts=0,next_attempt_at=now()`,
         );
         return { stage_version: stage, recording: row };
       });
@@ -1426,7 +1438,7 @@ export function voiceWorkerStore(db: StoreDatabase) {
           tx,
           lease.userId,
           lease.recordingId,
-          sql`status='ready',lease_id=NULL,lease_expires_at=NULL,error_code=NULL${row.title_source === "user" ? sql`` : sql`,title=${summary.title},title_source='ai'`}`,
+          sql`${setStatus("ready")},lease_id=NULL,lease_expires_at=NULL,error_code=NULL${row.title_source === "user" ? sql`` : sql`,title=${summary.title},title_source='ai'`}`,
         );
         return true;
       });
@@ -1789,9 +1801,9 @@ export function voiceWorkerStore(db: StoreDatabase) {
           WHERE r.deleted_at IS NULL AND r.audio_tracks IS NOT NULL AND r.storage_cleared_at IS NULL
           AND r.audio_retention='delete_after_stt'
           AND (r.status IN ('transcript_ready','summarizing','ready','summary_failed')
-            OR (r.status='failed' AND r.updated_at<now()-make_interval(days=>${FAILED_AUDIO_DAYS})))
+            OR (r.status='failed' AND r.status_changed_at<now()-make_interval(days=>${FAILED_AUDIO_DAYS})))
           AND u.status='active' AND NOT coalesce(a.deleting,false)
-          ORDER BY r.updated_at LIMIT ${limit}`,
+          ORDER BY r.status_changed_at LIMIT ${limit}`,
       );
       const thirtyDays = await db.query<{ user_id: string; id: string }>(
         sql`SELECT r.user_id,r.id FROM voice_recordings r
@@ -1806,7 +1818,7 @@ export function voiceWorkerStore(db: StoreDatabase) {
       return [...afterStt, ...thirtyDays];
     },
 
-    /** Recordings paused over quota PAUSED_AUDIO_DAYS past finalize, of
+    /** Recordings paused over quota PAUSED_AUDIO_DAYS ago, of
      * active accounts not being deleted: their audio goes, then expirePaused
      * ends them. */
     async pausedExpired(limit: number) {
@@ -1814,9 +1826,9 @@ export function voiceWorkerStore(db: StoreDatabase) {
         sql`SELECT r.user_id,r.id FROM voice_recordings r
           JOIN users u ON u.id=r.user_id JOIN voice_accounts a ON a.user_id=r.user_id
           WHERE r.deleted_at IS NULL AND r.status='quota_paused'
-          AND r.finalized_at<now()-make_interval(days=>${PAUSED_AUDIO_DAYS})
+          AND r.status_changed_at<now()-make_interval(days=>${PAUSED_AUDIO_DAYS})
           AND u.status='active' AND NOT coalesce(a.deleting,false)
-          ORDER BY r.finalized_at LIMIT ${limit}`,
+          ORDER BY r.status_changed_at LIMIT ${limit}`,
       );
     },
 
@@ -1829,14 +1841,14 @@ export function voiceWorkerStore(db: StoreDatabase) {
         const current = await tx.query(
           sql`SELECT 1 FROM voice_recordings WHERE user_id=${row.user_id} AND id=${row.id} AND deleted_at IS NULL
             AND status='quota_paused' AND audio_tracks IS NULL
-            AND finalized_at<now()-make_interval(days=>${PAUSED_AUDIO_DAYS}) FOR UPDATE`,
+            AND status_changed_at<now()-make_interval(days=>${PAUSED_AUDIO_DAYS}) FOR UPDATE`,
         );
         if (!current.length) return false;
         await touch(
           tx,
           row.user_id,
           row.id,
-          sql`status='failed',error_code='quota_expired'`,
+          sql`${setStatus("failed")},error_code='quota_expired'`,
         );
         return true;
       });
@@ -1880,9 +1892,9 @@ export function voiceWorkerStore(db: StoreDatabase) {
  * finalize. The reaper deletes such audio (retentionDue, pausedExpired), so
  * Retry and finalize refuse it (refuseExpired). */
 const PAST_RETENTION = sql`r.deleted_at IS NULL AND (
-  (r.status='failed' AND r.audio_retention='delete_after_stt' AND r.updated_at<now()-make_interval(days=>${FAILED_AUDIO_DAYS}))
+  (r.status='failed' AND r.audio_retention='delete_after_stt' AND r.status_changed_at<now()-make_interval(days=>${FAILED_AUDIO_DAYS}))
   OR (r.status='failed' AND r.audio_retention='30d' AND r.finalized_at<now()-interval '30 days')
-  OR (r.status='quota_paused' AND r.finalized_at<now()-make_interval(days=>${PAUSED_AUDIO_DAYS})))`;
+  OR (r.status='quota_paused' AND r.status_changed_at<now()-make_interval(days=>${PAUSED_AUDIO_DAYS})))`;
 
 /** A stage the reaper takes up, for the recording aliased r: live, in a
  * stage, due over REAP_MARGIN_SECONDS ago, and with no live lease (none, or
@@ -1947,7 +1959,7 @@ async function failStage(
     tx,
     userId,
     recordingId,
-    sql`status='summary_failed',lease_id=NULL,lease_expires_at=NULL,error_code=${code}`,
+    sql`${setStatus("summary_failed")},lease_id=NULL,lease_expires_at=NULL,error_code=${code}`,
   );
 }
 
@@ -1987,6 +1999,6 @@ async function failTranscription(
     tx,
     userId,
     recordingId,
-    sql`status='failed',lease_id=NULL,lease_expires_at=NULL,error_code=${code}`,
+    sql`${setStatus("failed")},lease_id=NULL,lease_expires_at=NULL,error_code=${code}`,
   );
 }

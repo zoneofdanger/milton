@@ -126,8 +126,10 @@ and native `012` ([migrations](migrations.md)). Without those tables every trans
 fails as `store_unavailable`. The image also carries `voice-api.js` and `voice-worker.js`,
 which `milton-voice` and `milton-voice-worker` run ([cloud](cloud.md#voice-services)):
 a server release that changes voice code moves the worker, then the API, to the new
-image with their own secret mounts, and app, admission and `milton-finish` keep their
-purge settings on every release ([serving](serving.md#the-floor)).
+image with their own secret mounts (when the purge's answers change, its callers, app,
+admission and `milton-finish`, move first, so no old client meets the new worker's
+answers), and app, admission and `milton-finish` keep their purge settings on every
+release ([serving](serving.md#the-floor)).
 
 ### The voice hardening release (`0020`)
 
@@ -187,7 +189,9 @@ Peter's go, in this order:
    reap pass and a purge call at once): step 1's drift check prints
    `milton-voice-worker: maxInstances is 3, the file says 4`, the one line expected
    there, which this step settles. Watch one reap pass answer 200 in its request log
-   (every 5 minutes). Expect a possible false `voice_stage_overdue` page until step 9:
+   (every 5 minutes). Expect a possible false `voice_stage_overdue` until step 9, a
+   WARNING line only, as its alert is applied at step 11 (from then it pages, so on a
+   later rollback of the voice API, below, it pages):
    the old voice API never sets `next_attempt_at` (0020 gives it `now()` when the row
    is made), so a recording made over an hour before the old API finalizes it, or
    re-summarized there long after its transcript, reads an hour overdue, and a reap pass
@@ -237,8 +241,8 @@ old purge client meets the new worker's answers.
   image accepts MCP's tokens); connection keys answer 503, as from step 5; Milton Voice
   tokens are refused (an audience it does not know), so the Mac app signs out. It never
   sets `next_attempt_at` at finalize or re-summarize, so the false
-  `voice_stage_overdue` of step 8 can page again while it serves; it clears as the
-  stage runs.
+  `voice_stage_overdue` of step 8 can come back while it serves, a page now that step
+  11 applied its alert; it clears as the stage runs.
 - **App, admission and `milton-finish`**, after the worker: the old purge client waits
   up to 120 seconds for the old worker's `{"remaining":n}`, as before this release;
   Connected AIs no longer names Milton Voice. Rolled back while the new worker serves,

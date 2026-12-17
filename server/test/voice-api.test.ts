@@ -2315,6 +2315,15 @@ test("stages waiting behind a busy worker keep their versions and task names acr
     const running = await stage(
       sql`next_attempt_at=now()-interval '1 hour',lease_id=gen_random_uuid(),lease_expires_at=now()+interval '5 minutes'`,
     );
+    // A worker that died mid-try, due more recently than every waiting
+    // stage: taken first all the same, so no backlog of waiting stages
+    // longer than a batch can hide it.
+    const crashed = await stage(
+      sql`next_attempt_at=now()-interval '5 minutes',lease_id=gen_random_uuid(),lease_expires_at=now()-interval '1 minute'`,
+    );
+    expect(
+      (await voiceWorkerStore(f.local.db).due(1)).map((row) => row.id),
+    ).toEqual([crashed]);
     const versions = async () =>
       Object.fromEntries(
         (
@@ -2343,11 +2352,12 @@ test("stages waiting behind a busy worker keep their versions and task names acr
           headers: { [WORKER_SECRET_HEADER]: WORKER_SECRET },
         }),
       );
-    // Oldest due first: the abandoned stage's enqueue is the refused one.
+    // The crashed worker's stage first, its next try scheduled: its enqueue
+    // is the refused one. Then the waiting ones, oldest due first.
     const failed = await reap();
     expect(failed.status).toBe(503);
     expect(await failed.json()).toEqual({
-      requeued: 3,
+      requeued: 4,
       abandoned: 0,
       cleared: 0,
       retained: 0,
@@ -2370,7 +2380,7 @@ test("stages waiting behind a busy worker keep their versions and task names acr
     // Past its first round, a name of its own, its version kept.
     expect(
       again.filter((q) => q.task.recording_id === abandoned).map((q) => q.name),
-    ).toEqual([`${first(abandoned).name}-r4`]);
+    ).toEqual(Array(2).fill(`${first(abandoned).name}-r4`));
     for (const id of [fresh, later, running])
       expect(again.map((q) => q.task.recording_id)).not.toContain(id);
     // Due an hour: each look says so.

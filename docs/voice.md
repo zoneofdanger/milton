@@ -392,8 +392,10 @@ once its windows end (detached, not left for the collector).
   for active accounts not being deleted (the purge owns those):
   - is the only backstop for a lost stage: it takes up to 50 stages due more than 2
     minutes ago (`REAP_MARGIN_SECONDS`: every enqueue runs right after its commit and
-    gives up after 10 s) with no live lease, oldest due first (`next_attempt_at`, which
-    `voice_recordings_due` serves), each rechecked under the row lock. One whose lease
+    gives up after 10 s) with no live lease: those whose lease expired first, then
+    those with none, each oldest due first (`next_attempt_at`, one query each, which
+    `voice_recordings_due` serves), so a backlog of waiting stages longer than a batch
+    never hides a worker that died; each is rechecked under the row lock. One whose lease
     expired (its worker died) uses a slot of the schedule (`stalled`): its next try is
     recorded under a new version and enqueued, or it fails once the schedule is used.
     One with no lease is enqueued again, its version and due time kept, under the name

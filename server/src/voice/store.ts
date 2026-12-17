@@ -1692,17 +1692,29 @@ export function voiceWorkerStore(db: StoreDatabase) {
     },
 
     /** Stages overdue (DUE): due over REAP_MARGIN_SECONDS ago with no live
-     * lease, oldest due first (voice_recordings_due serves the order). Only
-     * active accounts not being deleted, so closed ones never fill the
-     * batch. */
+     * lease, those whose lease expired (a worker that died) first, then
+     * those merely waiting with none, each oldest due first, one query each
+     * so voice_recordings_due serves both orders and a backlog of waiting
+     * stages larger than `limit` never hides a crashed worker's. Only active
+     * accounts not being deleted, so closed ones never fill the batch. */
     async due(limit: number) {
-      return db.query<{
-        user_id: string;
-        id: string;
-        stage_version: number;
-      }>(sql`SELECT r.user_id,r.id,r.stage_version FROM users u JOIN voice_accounts a ON a.user_id=u.id JOIN voice_recordings r ON r.user_id=u.id
-        WHERE ${DUE} AND u.status='active' AND NOT coalesce(a.deleting,false)
-        ORDER BY r.next_attempt_at LIMIT ${limit}`);
+      const due = [];
+      for (const lease of [
+        sql`r.lease_id IS NOT NULL`,
+        sql`r.lease_id IS NULL`,
+      ]) {
+        if (due.length >= limit) break;
+        due.push(
+          ...(await db.query<{
+            user_id: string;
+            id: string;
+            stage_version: number;
+          }>(sql`SELECT r.user_id,r.id,r.stage_version FROM users u JOIN voice_accounts a ON a.user_id=u.id JOIN voice_recordings r ON r.user_id=u.id
+            WHERE ${DUE} AND ${lease} AND u.status='active' AND NOT coalesce(a.deleting,false)
+            ORDER BY r.next_attempt_at LIMIT ${limit - due.length}`)),
+        );
+      }
+      return due;
     },
 
     /** One overdue stage, rechecked under the row lock. A lease that expired

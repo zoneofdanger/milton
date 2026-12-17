@@ -795,6 +795,9 @@ export function createVoiceWorker(
         await attempt("voice_reap_retention", async () => {
           if (await dropAudio(row.user_id, row.id, budget)) retained++;
         });
+    });
+    // Its own step, so its query too waits on the budget like every other.
+    await attempt("voice_reap_retention", async () => {
       for (const row of await store.claimedAudio(REAP_BATCH))
         await attempt("voice_reap_retention", async () => {
           if (await clearClaimed(row.user_id, row.id, budget)) retained++;

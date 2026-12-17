@@ -96,6 +96,6 @@ struct SettingsView: View {
         panel.canChooseFiles = false
         panel.canCreateDirectories = true
         panel.directoryURL = model.transcriptsFolder
-        if panel.runModal() == .OK, let url = panel.url { model.transcriptsFolder = url }
+        if panel.runModal() == .OK, let url = panel.url { run(.transcripts) { await model.chooseTranscriptsFolder(url) } }
     }
 }

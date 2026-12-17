@@ -9,14 +9,17 @@ import os
 /// - Each recording has one immutable file, `YYYY/MM/YYYY-MM-DD-HHmm-<shortid>.md` (the first
 ///   8 characters of its id, as `packages/voice/src/markdown.ts` names it), in this Mac's
 ///   time zone when first written; a retitled recording keeps its file.
-/// - Writes are atomic: a temp file in the same folder, then `rename()`.
+/// - The folder must be on a volume that swaps files atomically and renames without
+///   replacing (APFS and Mac OS Extended do), probed once per engine (`checkFolder`); on any
+///   other, sync writes nothing and says so.
+/// - Writes are atomic: a temp file in the same folder, then a rename that never replaces.
 /// - A file is replaced only when its SHA-256 on disk is what Milton last wrote there. If the
 ///   person edited it, their file is left untouched and the server's version goes to
 ///   `<stem>.conflict-YYYYMMDD-HHmmss.md` (with `-2`, `-3`… so no earlier conflict file is
 ///   ever overwritten). The replace itself is an atomic swap, and the file it displaced goes
 ///   to `~/Transcripts/.trash/` and is checked there: Milton's last version stays in the
 ///   trash (never deleted, as an editor may still save into it), and a save by the person is
-///   kept beside the transcript as a conflict file. A temp or moved-aside file a crash left
+///   kept beside the transcript as a conflict file. A temp file a crash left
 ///   beside a transcript is settled the same way at the start of the next run.
 /// - A deletion (tombstone): an unmodified file moves to `~/Transcripts/.trash/`; an edited one
 ///   stays and the manifest flags `tombstoned_local_edit`. Local audio the server never
@@ -88,6 +91,8 @@ public actor TranscriptSyncEngine {
     private let invalidated = OSAllocatedUnfairLock(initialState: false)
     /// How files are renamed into and out of place (`FileMoves.system` in the app).
     private let moves: FileMoves
+    /// The folder's volume passed `checkFolder` for this engine (one folder per engine).
+    private var folderChecked = false
     /// Attempts at one item before it is parked: enough to ride out a passing error (a file
     /// briefly locked), few enough that one bad item never holds the cursor for long.
     public static let maxItemAttempts = 5
@@ -220,6 +225,10 @@ public actor TranscriptSyncEngine {
         try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
         guard FileManager.default.isWritableFile(atPath: root.path) else {
             throw VoiceError.io("Transcripts folder is not writable")
+        }
+        if !folderChecked {
+            try Self.checkFolder(root, moves: moves)
+            folderChecked = true
         }
         guard !isInvalidated, !Task.isCancelled else { return Report() }
         // The account this pass is for, read once before anything is fetched: every page is
@@ -482,15 +491,37 @@ public actor TranscriptSyncEngine {
         return from
     }
 
-    /// `rename` that never replaces the destination: `RENAME_EXCL`, or where the volume lacks
-    /// it a hard link then unlinking the source (`link` fails on an existing name too).
-    /// Returns 0 or the errno.
+    /// `rename` that never replaces the destination (`RENAME_EXCL`, which `checkFolder`
+    /// proved the volume honors). Returns 0 or the errno.
     func moveNoReplace(_ from: URL, to: URL) -> Int32 {
-        let code = moves.rename(from, to, UInt32(RENAME_EXCL))
-        guard code == ENOTSUP else { return code }
-        guard link(from.path, to.path) == 0 else { return errno }
-        unlink(from.path)
-        return 0
+        moves.rename(from, to, UInt32(RENAME_EXCL))
+    }
+
+    /// Whether `root` can hold transcripts: its volume must swap two files atomically
+    /// (`RENAME_SWAP`) and refuse a rename onto an existing name (`RENAME_EXCL`), which APFS
+    /// and Mac OS Extended do. Every replace and every new file relies on both, so no write
+    /// can overwrite a save of the person's. Probed with two empty temp files inside the
+    /// folder rather than trusted from the volume's name; both are removed. Throws
+    /// `VoiceError.transcriptsFolderUnsupported` when the volume cannot, or the error that
+    /// stopped the probe. The app runs it before Settings takes a folder, and each sync
+    /// engine before its first write.
+    public static func checkFolder(_ root: URL, moves: FileMoves = .system) throws {
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        let probe = root.appendingPathComponent("milton-probe.md")
+        let a = try writeTemp(Data(), beside: probe)
+        defer { unlink(a.path) }
+        let b = try writeTemp(Data(), beside: probe)
+        defer { unlink(b.path) }
+        let swap = moves.rename(a, b, UInt32(RENAME_SWAP))
+        guard swap != ENOTSUP else { throw VoiceError.transcriptsFolderUnsupported }
+        guard swap == 0 else { throw ioOrPOSIX("swap", code: swap) }
+        // Onto a name that exists: a volume that honors the flag refuses with EEXIST; one that
+        // replaced `b` ignored it.
+        switch moves.rename(a, b, UInt32(RENAME_EXCL)) {
+        case EEXIST: return
+        case 0, ENOTSUP: throw VoiceError.transcriptsFolderUnsupported
+        case let code: throw ioOrPOSIX("rename", code: code)
+        }
     }
 
     enum Replace: Equatable {
@@ -508,10 +539,9 @@ public actor TranscriptSyncEngine {
     /// editor saves, so nothing is checked first: Milton's version is swapped into place
     /// atomically (`RENAME_SWAP`), and the file it displaced is settled after (`settle`):
     /// Milton's last version goes to `.trash`, never deleted, and anything else is the
-    /// person's save, kept beside the transcript as a conflict file. Where the volume cannot
-    /// swap, whatever is at `url` is moved aside first and Milton's version goes in only if
-    /// nothing has appeared there since (`RENAME_EXCL`); a save that did appear keeps the
-    /// place, and Milton's version goes beside it.
+    /// person's save, kept beside the transcript as a conflict file. If the person removed
+    /// the file meanwhile, Milton's version goes in only if nothing has appeared there since
+    /// (`RENAME_EXCL`); a save that did appear keeps the place, and Milton's goes beside it.
     private func replace(_ url: URL, with data: Data, expectedSHA256: String) throws -> Replace {
         let tmp = try Self.writeTemp(data, beside: url)
         var tmpHoldsOurs = true
@@ -522,21 +552,11 @@ public actor TranscriptSyncEngine {
             return settle(tmp, of: url, lastSynced: expectedSHA256).map { .replacedKeeping($0) } ?? .replaced
         }
         // ENOENT: the person removed the file since it was read; nothing to displace.
-        guard swapErrno == ENOTSUP || swapErrno == ENOENT else { throw Self.ioOrPOSIX("swap", code: swapErrno) }
-        let aside = url.deletingLastPathComponent().appendingPathComponent(".\(url.lastPathComponent).milton-aside-\(UUID().uuidString.prefix(8))")
-        var moved = false
-        if swapErrno == ENOTSUP {
-            switch moves.rename(url, aside, 0) {
-            case 0: moved = true
-            case ENOENT: break
-            case let code: throw Self.ioOrPOSIX("move aside", code: code)
-            }
-        }
-        let keptAside = moved ? settle(aside, of: url, lastSynced: expectedSHA256) : nil
+        guard swapErrno == ENOENT else { throw Self.ioOrPOSIX("swap", code: swapErrno) }
         switch moveNoReplace(tmp, to: url) {
         case 0:
             tmpHoldsOurs = false
-            return keptAside.map { .replacedKeeping($0) } ?? .replaced
+            return .replaced
         case EEXIST:
             // A save landed in the moment the place was empty: it stays; Milton's goes beside.
             let milton = keepBeside(url, from: tmp)
@@ -611,8 +631,8 @@ public actor TranscriptSyncEngine {
     }
 
     /// Files a crash (or a trash move that failed) left beside transcripts: Milton's temp
-    /// files (`.<name>.milton-XXXXXXXX.tmp`) and files moved aside (`.<name>.milton-aside-
-    /// XXXXXXXX`). The file itself is the record, so nothing is journaled for it. Each is
+    /// files (`.<name>.milton-XXXXXXXX.tmp`), which after a swap hold the file it displaced.
+    /// The file itself is the record, so nothing is journaled for it. Each is
     /// settled as a displaced file (`settle`): Milton's last synced version, or Milton's own
     /// new version that never reached its place (the transcript still holds the last synced
     /// version, or there is none and sync never wrote one), goes to `.trash`; anything else
@@ -631,14 +651,12 @@ public actor TranscriptSyncEngine {
             let url = found.deletingLastPathComponent().appendingPathComponent(name)
             let manifest = (try? journal.manifest(relativePath: Self.relative(url, to: root), in: scope)) ?? nil
             let last = manifest?.lastSyncedSHA256
+            // Milton wrote it; it holds Milton's new version unless a swap put the old one in it.
             var miltons = false
-            if found.lastPathComponent.hasSuffix(".tmp") {
-                // Milton wrote it; it holds Milton's new version unless a swap put the old one in it.
-                switch try? FileProbe.exists(url.path) {
-                case false?: miltons = manifest == nil // never placed (a swap needs a file there)
-                case true?: miltons = last != nil && (try? FileDigest.sha256Hex(smallFile: url)) == last // no swap happened
-                case nil: break // cannot be looked at: kept as if it were the person's
-                }
+            switch try? FileProbe.exists(url.path) {
+            case false?: miltons = manifest == nil // never placed (a swap needs a file there)
+            case true?: miltons = last != nil && (try? FileDigest.sha256Hex(smallFile: url)) == last // no swap happened
+            case nil: break // cannot be looked at: kept as if it were the person's
             }
             if miltons, (try? moveToTrash(found, named: name)) != nil { continue }
             if let kept = settle(found, of: url, lastSynced: last) {
@@ -647,15 +665,13 @@ public actor TranscriptSyncEngine {
         }
     }
 
-    /// The transcript a leftover file belongs to, from its name: `.<name>.milton-<8>.tmp` or
-    /// `.<name>.milton-aside-<8>`; nil for any other file.
+    /// The transcript a leftover file belongs to, from its name: `.<name>.milton-<8>.tmp`;
+    /// nil for any other file.
     static func transcriptName(ofLeftover file: String) -> String? {
         guard file.hasPrefix("."), let mark = file.range(of: ".milton-", options: .backwards) else { return nil }
         let tail = file[mark.upperBound...]
-        let tag: Substring
-        if tail.hasPrefix("aside-") { tag = tail.dropFirst("aside-".count) } else if tail.hasSuffix(".tmp") { tag = tail.dropLast(".tmp".count) } else {
-            return nil
-        }
+        guard tail.hasSuffix(".tmp") else { return nil }
+        let tag = tail.dropLast(".tmp".count)
         guard tag.count == 8, tag.allSatisfy(\.isHexDigit) else { return nil }
         let name = file[file.index(after: file.startIndex)..<mark.lowerBound]
         return name.isEmpty ? nil : String(name)

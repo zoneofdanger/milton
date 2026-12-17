@@ -18,6 +18,9 @@ public enum VoiceError: Error, CustomStringConvertible, Equatable {
     /// interrupted sleep seal, or a stop still sealing): nothing may recover, encode or
     /// upload it until its writer has finished.
     case stillBeingSaved(String)
+    /// The transcripts folder is on a volume that cannot swap files atomically or rename
+    /// without replacing (`TranscriptSyncEngine.checkFolder`): sync writes nothing there.
+    case transcriptsFolderUnsupported
     public var description: String {
         switch self {
         case .audio(let s): "audio: \(s)"
@@ -30,6 +33,8 @@ public enum VoiceError: Error, CustomStringConvertible, Equatable {
         case .signedOut(let s): s
         case .stateChanged(let id): "recording \(id) changed meanwhile"
         case .stillBeingSaved: "this recording is still being saved on this Mac; try again in a moment"
+        case .transcriptsFolderUnsupported:
+            "Milton Voice cannot keep transcripts in this folder. Choose a folder on this Mac's disk."
         case .journalFromAnotherBuild(let path):
             "The recording journal at \(path) was written by a different build of Milton Voice. It was left exactly as it is; "
                 + "move its folder aside to start a new one."

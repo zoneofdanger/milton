@@ -742,6 +742,8 @@ final class AppModel {
             }
         } catch VoiceError.signedOut(let why) {
             result = .failed(why)
+        } catch VoiceError.transcriptsFolderUnsupported {
+            result = .failed(VoiceError.transcriptsFolderUnsupported.description)
         } catch { result = .failed("Sync failed: \(Self.describe(error))") }
         return result
     }
@@ -1202,6 +1204,19 @@ final class AppModel {
     /// Opens the transcripts folder, made first (off the main actor: it may be on a slow or
     /// unmounted volume).
     /// `folder`: the transcripts folder when it was pressed.
+    /// Settings' Choose…: a folder whose volume cannot keep transcripts safely
+    /// (`TranscriptSyncEngine.checkFolder`, probed off the main actor) is refused saying why,
+    /// and the folder in use stays.
+    func chooseTranscriptsFolder(_ folder: URL) async -> ActionResult {
+        do { try await Self.offMain { try TranscriptSyncEngine.checkFolder(folder) } } catch VoiceError.transcriptsFolderUnsupported {
+            return .failed(VoiceError.transcriptsFolderUnsupported.description)
+        } catch {
+            return .failed("Could not use this folder for transcripts: \(Self.describe(error))")
+        }
+        transcriptsFolder = folder
+        return .ok
+    }
+
     func openTranscriptsFolder(_ folder: URL) async -> ActionResult {
         do { _ = try await Self.offMain { try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true) } } catch {
             return .failed("Could not make the transcripts folder: \(Self.describe(error))")

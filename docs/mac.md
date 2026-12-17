@@ -157,7 +157,8 @@ signed for distribution yet; the voice API it calls has been live since 2026-12-
   is deleted (here, on the web or elsewhere), the account changes or the person signs out,
   it closes.
 - Settings: sign in with Milton (in the browser), sign out; the
-  transcripts folder and Sync Now; default audio retention (`keep`, `30d`,
+  transcripts folder (Choose… refuses one on a volume sync cannot write safely, see
+  Transcript sync) and Sync Now; default audio retention (`keep`, `30d`,
   `delete_after_stt`); whether AIs may read transcripts (`mcp_transcripts_enabled`); the
   period's quota. A setting Milton refuses goes back to what Milton holds.
 - Every action the person takes (each row's Retry, Upload now, Add to this account, Reveal
@@ -660,14 +661,21 @@ signed for distribution yet; the voice API it calls has been live since 2026-12-
   the transcript's name and hashed there. Milton's last version stays in `.trash`, never
   deleted, since an editor that opened the transcript before the swap may still save into
   it. Anything else is the person's save: it is kept beside the transcript as a conflict
-  file holding their text, and the app says so. On a volume that
-  cannot swap, the file is moved aside first and Milton's goes in only if nothing appeared
-  there meanwhile (`RENAME_EXCL`); a save that did keeps the place. A file is never moved
-  onto another (where `RENAME_EXCL` is missing, a hard link stands in). A file the person
-  deleted is written again only when the server's text changes.
+  file holding their text, and the app says so. A file the person removed just before the
+  swap gets Milton's only if nothing appeared there meanwhile (`RENAME_EXCL`); a save that
+  did keeps the place. A file is never moved onto another. A file the person deleted is
+  written again only when the server's text changes.
+- So the transcripts folder must be on a volume that swaps atomically and renames without
+  replacing (APFS and Mac OS Extended do). Each sync engine, before its first write, and
+  Settings, before it takes a folder, probe the folder itself with two empty temp files
+  (a swap, then an exclusive rename onto the other), never trusting the volume's name
+  (`TranscriptSyncEngine.checkFolder`). On any other volume sync writes nothing and the
+  app says "Milton Voice cannot keep transcripts in this folder. Choose a folder on this
+  Mac's disk."; Settings refuses such a folder with the same words and keeps the one in
+  use. There is no fallback for other volumes.
 - A crash between writing and settling can leave a temp file
-  (`.<name>.milton-XXXXXXXX.tmp`) or a file moved aside (`.<name>.milton-aside-XXXXXXXX`)
-  beside a transcript. Each run starts by settling them as displaced files: Milton's (its
+  (`.<name>.milton-XXXXXXXX.tmp`, which after a swap holds the file it displaced) beside a
+  transcript. Each run starts by settling them as displaced files: Milton's (its
   last version, or a new version that never reached its place) goes to `.trash`, and
   anything else may be the person's save and is kept beside the transcript as a conflict
   file and reported. Nothing is journaled for them: the file is the record.
@@ -724,12 +732,11 @@ Checked only by hand or not at all, because tests cannot reach the hardware or s
 - that the library opens and scrolls a call of several thousand turns smoothly: the
   transcript's rows are children of the detail's lazy stack, so only those on screen are
   laid out, by construction; no long call has been opened in the running app;
-- the transcript replace's fallback for a volume that cannot swap (`RENAME_SWAP` answering
-  `ENOTSUP`, such as some network or FAT volumes) and the hard-link fallback for one
-  without `RENAME_EXCL`: the tests run on APFS, which has both, so only the swap path is
-  exercised; and real editors saving into the window (tested with one simulated atomic
-  save made by the test's own `FileMoves`, the rename the engine is given, just before
-  the swap);
+- the folder probe on a real volume without swap or exclusive rename (a network share,
+  FAT or exFAT): the tests run on APFS, where it passes, and the refusal is tested with
+  the renames answering `ENOTSUP` as such a volume does; and real editors saving into the
+  window (tested with one simulated atomic save made by the test's own `FileMoves`, the
+  rename the engine is given, just before the swap);
 - that the main actor stays free in the running app while the journal is stalled: the
   tests hold the journal's lock and show a read through `LocalStore` waits off the main
   actor, but no real stalled disk has been tried, and the will-sleep seal still waits on

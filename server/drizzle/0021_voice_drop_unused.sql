@@ -115,13 +115,13 @@ ALTER TABLE "voice_recordings" ADD CONSTRAINT "voice_recordings_counters" CHECK 
 --> statement-breakpoint
 ALTER TABLE "voice_summaries" DROP COLUMN "template_id";
 --> statement-breakpoint
+DELETE FROM "voice_summaries" AS "older" USING "voice_summaries" AS "newer" WHERE "newer"."user_id" = "older"."user_id" AND "newer"."recording_id" = "older"."recording_id" AND "newer"."version" > "older"."version";
+--> statement-breakpoint
 ALTER TABLE "voice_summaries" DROP CONSTRAINT "voice_summaries_version";
 --> statement-breakpoint
 DROP INDEX "voice_summaries_current";
 --> statement-breakpoint
 ALTER TABLE "voice_summaries" DROP COLUMN "is_current";
---> statement-breakpoint
-DELETE FROM "voice_summaries" AS "older" USING "voice_summaries" AS "newer" WHERE "newer"."user_id" = "older"."user_id" AND "newer"."recording_id" = "older"."recording_id" AND "newer"."version" > "older"."version";
 --> statement-breakpoint
 ALTER TABLE "voice_summaries" ADD CONSTRAINT "voice_summaries_recording" UNIQUE("user_id","recording_id");
 --> statement-breakpoint

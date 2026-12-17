@@ -182,13 +182,13 @@ public enum CAFSegment {
         if torn > 0 {
             guard ftruncate(fd, CAFSegmentWriter.headerBytes + frames * 2) == 0 else { throw VoiceError.io("ftruncate") }
         }
-        if unsealed || torn > 0 {
-            try CAFSegmentWriter.patchDataSize(fd: fd, frames: frames)
-            // The caller journals the segment as recovered next: a repair that never reached
-            // the disk throws instead, as `CAFSegmentWriter.flushDurably` does.
-            if fcntl(fd, F_FULLFSYNC) != 0 {
-                guard fsync(fd) == 0 else { throw io("fsync", url) }
-            }
+        if unsealed || torn > 0 { try CAFSegmentWriter.patchDataSize(fd: fd, frames: frames) }
+        // The caller journals the segment as recovered next, so the file must be on the disk
+        // as it reads now: synced whether or not this call changed it, since a header that
+        // reads as sealed may be an earlier repair whose sync failed and is still only in the
+        // cache. One that cannot be synced throws, as `CAFSegmentWriter.flushDurably` does.
+        if fcntl(fd, F_FULLFSYNC) != 0 {
+            guard fsync(fd) == 0 else { throw io("fsync", url) }
         }
         return CAFRecoveryResult(frames: frames, tornBytesDropped: torn, wasUnsealed: unsealed, headerValid: true)
     }

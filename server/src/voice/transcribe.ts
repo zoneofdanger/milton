@@ -126,7 +126,7 @@ async function readKept(
 ): Promise<KeptWindow | "unusable" | undefined> {
   let bytes;
   try {
-    if (!(await gcs.head(object, { signal }))) return undefined;
+    // One call: a window never kept answers 404.
     bytes = await gcs.read(object, { signal });
   } catch (error) {
     if (error instanceof GoogleError && error.status === 404) return undefined;

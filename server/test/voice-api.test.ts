@@ -1499,9 +1499,13 @@ test("a window transcribed once is kept until published: a retry re-uses it with
     expect((await f.runTask(1)).body).toEqual({ status: "retry" });
     f.gcs.client.read = read;
     expect(f.provider.calls.map((c) => c.trackRole)).toEqual(["system"]);
-    // The retry pays for the mic only, and counts only it.
+    // The retry pays for the mic only, and counts only it; each kept
+    // window is looked for with one read, no separate metadata call.
     f.provider.provider.transcribeTrack = transcribe;
+    const head = spyOn(f.gcs.client, "head");
     expect((await f.runTask(2)).body).toEqual({ status: "transcript_ready" });
+    expect(head).not.toHaveBeenCalled();
+    head.mockRestore();
     expect(f.provider.calls.map((c) => c.trackRole)).toEqual(["system", "mic"]);
     expect(await gemini()).toBe(4);
     const [segments] = await f.local.db.query<{ n: number }>(

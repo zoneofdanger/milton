@@ -156,11 +156,10 @@ public enum Durable {
         }
     }
 
-    /// Puts `file` in place of `target` in one step (`rename`, which replaces it atomically, so
-    /// at every moment one whole file or the other is there) and makes the change durable by
-    /// syncing their folder. Both must be in the same folder.
-    public static func replace(_ target: URL, with file: URL) throws {
-        guard rename(file.path, target.path) == 0 else {
+    /// Renames `file` to `target`, which must not exist (`RENAME_EXCL`: it is never replaced),
+    /// and makes the change durable by syncing their folder. Both must be in the same folder.
+    public static func place(_ file: URL, at target: URL) throws {
+        guard renamex_np(file.path, target.path, UInt32(RENAME_EXCL)) == 0 else {
             throw VoiceError.io("rename \(file.lastPathComponent): \(String(cString: strerror(errno)))")
         }
         let folder = target.deletingLastPathComponent()

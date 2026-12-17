@@ -263,7 +263,9 @@ only in its own state.
   decoded samples' SHA-256 equals the source's and STREAMINFO is what the server accepts. A
   track under 4,608 samples (0.29 s) is padded with silence (`FLACCodec.blockFrames`: Core
   Audio writes no audio frame for fewer; measured on macOS 27.2). It is written to
-  `<track>.encoding.flac` and renamed into place, the folder synced.
+  `<track>.encoding.flac` and renamed into place, the folder synced, both names unused
+  (else `<track>-2…`; `RENAME_EXCL`). Packaging removes only its own failed file, never an
+  earlier pass's or a changed FLAC; acceptance or Discard removes them with the folder.
 - Packaging decides once what audio each track has, proved FLACs first. A FLAC an earlier
   pass proved (size, SHA-256 and CRC32C match) is kept as that track's audio, its segments
   not checked; one that cannot be read stops packaging. A track has no audio only with no

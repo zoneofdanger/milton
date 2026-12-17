@@ -474,6 +474,18 @@ final class UploadTests: TempDirTestCase {
         let o2 = await makeManager(j, backend).process(s2.id, accountKey: "key:a")
         XCTAssertEqual(o2, .preserved("verification: local FLAC changed since encode"))
         XCTAssertEqual(try j.recording(s2.id)?.state, .needsAttention)
+
+        // Encoding again never removes or replaces the changed FLAC: the new one goes beside it.
+        let s3 = try makeSealedRecording(j, seconds: 1)
+        try Packager.encode(j, s3.id, cancel: Cancellation())
+        let changed = URL(fileURLWithPath: try XCTUnwrap(j.uploads(s3.id).first?.flacPath))
+        try Data("changed".utf8).write(to: changed)
+        try j.resetForReencode(s3.id)
+        try Packager.encode(j, s3.id, cancel: Cancellation())
+        XCTAssertEqual(try Data(contentsOf: changed), Data("changed".utf8))
+        let again = URL(fileURLWithPath: try XCTUnwrap(j.uploads(s3.id).first?.flacPath))
+        XCTAssertEqual(again.lastPathComponent, "mic-2.flac")
+        XCTAssertEqual(try FLACCodec.decode(again), TestSignal.block(track: "mic", from: 0, count: 16_000))
     }
 
     func testReapedUploadIsReuploadedUnderANewIDKeepingAudio() async throws {

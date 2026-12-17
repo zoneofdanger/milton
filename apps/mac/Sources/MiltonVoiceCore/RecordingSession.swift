@@ -698,11 +698,19 @@ public enum Packager {
 
         /// Encodes `track` (or `silence` samples of silence) to its FLAC and journals the proof.
         func produce(_ track: String, silence: Int64?) throws -> TrackResult {
-            let flac = rec.directory.appendingPathComponent("\(track).flac")
-            // Encoded beside the FLAC, never over it: whatever is at `flac` stays until the new
-            // file is proved and renamed over it. A failed or cancelled encode removes only
-            // its own file. (The `.flac` ending is how Core Audio picks the file type.)
-            let partial = rec.directory.appendingPathComponent("\(track).encoding.flac")
+            // Under names no file has: packaging never removes or replaces a file it did not
+            // make in this pass. An earlier pass's unproved FLAC or partial, or a FLAC changed
+            // since it was proved, may hold audio no segment still has; it stays until Milton
+            // accepts the recording or the person discards it, which remove the whole folder.
+            // (The `.flac` ending is how Core Audio picks the file type.)
+            var flac: URL, partial: URL
+            var n = 1
+            repeat {
+                let base = n == 1 ? track : "\(track)-\(n)"
+                flac = rec.directory.appendingPathComponent("\(base).flac")
+                partial = rec.directory.appendingPathComponent("\(base).encoding.flac")
+                n += 1
+            } while try FileProbe.exists(flac.path) || FileProbe.exists(partial.path)
             // Journaled before the file exists, so Reveal and Discard know it even if encoding
             // fails halfway (Discard also sweeps the folder, `partial` included); its size and
             // digests are filled in once it is proved. No proved FLAC has this row (above).
@@ -712,11 +720,10 @@ public enum Packager {
               """, [.text(id), .text(track), .text(flac.path)])
             let result: TrackResult
             do {
-                try? FileManager.default.removeItem(at: partial) // an earlier pass's, never proved
                 result = try encodeTrack(track, to: partial, silence: silence)
-                try Durable.replace(flac, with: partial)
+                try Durable.place(partial, at: flac)
             } catch {
-                try? FileManager.default.removeItem(at: partial)
+                try? FileManager.default.removeItem(at: partial) // this pass's own, never proved
                 throw error
             }
             try journal.run("""

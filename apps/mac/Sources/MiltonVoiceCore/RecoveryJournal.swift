@@ -724,9 +724,10 @@ public final class RecoveryJournal: @unchecked Sendable {
     }
 
     /// The FLAC on disk no longer matches what was encoded but the segments are intact: drop
-    /// the FLAC and its upload rows and encode again, under a fresh server id.
+    /// its upload rows and encode again, under a fresh server id. The changed file stays
+    /// (packaging writes beside it), and goes with the folder once Milton accepts the new one
+    /// or the person discards the recording.
     public func resetForReencode(_ id: String) throws {
-        let flacs = try uploads(id).map(\.flacPath)
         try transaction {
             let n = try change("""
               UPDATE recordings SET server_id=?, state='sealed',
@@ -736,7 +737,6 @@ public final class RecoveryJournal: @unchecked Sendable {
             guard n == 1 else { throw VoiceError.stateChanged(id) }
             try run("DELETE FROM uploads WHERE recording_id=?", [.text(id)])
         }
-        for f in flacs { try? FileManager.default.removeItem(atPath: f) }
     }
 
     /// Moves `id` to `state`, only from one of the states in `from`. Every state change names

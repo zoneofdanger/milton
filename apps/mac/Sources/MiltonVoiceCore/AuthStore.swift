@@ -171,18 +171,29 @@ public struct OAuthClient: Sendable {
     }
 
     /// RFC 8414 §3.3: the metadata's issuer is the one configured, and each endpoint is on the
-    /// issuer's own origin over HTTPS, so a tampered document cannot send the code, the PKCE
-    /// verifier or a refresh token anywhere else.
+    /// issuer's own origin over HTTPS (`checkedEndpoint`), so a tampered document cannot send
+    /// the code, the PKCE verifier or a refresh token anywhere else.
     func validate(_ m: OAuthMetadata) throws {
-        guard m.issuer == config.issuer, let issuer = URL(string: config.issuer) else { throw VoiceError.auth("discovery issuer mismatch") }
+        guard m.issuer == config.issuer else { throw VoiceError.auth("discovery issuer mismatch") }
+        for e in [m.authorizationEndpoint, m.tokenEndpoint] + (m.registrationEndpoint.map { [$0] } ?? []) {
+            _ = try checkedEndpoint(e)
+        }
+    }
+
+    /// `endpoint` as a URL the app may send a code, verifier or token to: on the configured
+    /// issuer's own origin, over HTTPS (loopback HTTP only when the config allows it, in
+    /// tests), with no user info. Discovery checks every endpoint it names, and each request
+    /// checks again the one it is about to use, since an endpoint kept with the credential
+    /// in the Keychain is trusted no more than discovery's answer was.
+    func checkedEndpoint(_ endpoint: String) throws -> URL {
+        guard let issuer = URL(string: config.issuer) else { throw VoiceError.auth("bad issuer") }
         func origin(_ u: URL) -> String { "\(u.scheme ?? "")://\(u.host?.lowercased() ?? ""):\(u.port ?? (u.scheme == "https" ? 443 : 80))" }
         let secure = issuer.scheme == "https" || (config.allowLoopback && VoiceEndpoints.isLoopbackHTTP(issuer))
-        guard secure, issuer.user == nil else { throw VoiceError.auth("discovery issuer is not HTTPS") }
-        for e in [m.authorizationEndpoint, m.tokenEndpoint] + (m.registrationEndpoint.map { [$0] } ?? []) {
-            guard let u = URL(string: e), u.user == nil, u.password == nil, origin(u) == origin(issuer) else {
-                throw VoiceError.auth("discovery endpoint off the issuer's origin")
-            }
+        guard secure, issuer.user == nil else { throw VoiceError.auth("issuer is not HTTPS") }
+        guard let u = URL(string: endpoint), u.user == nil, u.password == nil, origin(u) == origin(issuer) else {
+            throw VoiceError.auth("endpoint off the issuer's origin")
         }
+        return u
     }
 
     /// Registers a native public client for the voice resource: the auth service links a new
@@ -233,12 +244,18 @@ public struct OAuthClient: Sendable {
         /// The token endpoint refused with this OAuth error code (RFC 6749 §5.2).
         case refused(String)
         case http(Int)
+        /// The token endpoint kept with the credential is not on the issuer's origin over
+        /// HTTPS (`checkedEndpoint`): nothing was sent, and the grant is never used again.
+        case untrustedEndpoint
 
-        /// The grant cannot be used again (used, revoked, expired, or not for the voice
-        /// resource): sign in again.
+        /// The grant cannot be used again (used, revoked, expired, not for the voice
+        /// resource, or kept with an endpoint it must never be sent to): sign in again.
         public var endsGrant: Bool {
-            if case .refused(let code) = self { return OAuthClient.grantRefusals.contains(code) }
-            return false
+            switch self {
+            case .refused(let code): OAuthClient.grantRefusals.contains(code)
+            case .untrustedEndpoint: true
+            case .http: false
+            }
         }
 
         /// The auth service does not know this client or will not let it use this grant type:
@@ -260,8 +277,9 @@ public struct OAuthClient: Sendable {
     /// client id is dropped only on these, never on a Deny, a timeout or a network error.
     static let clientRefusals: Set<String> = ["invalid_client", "unauthorized_client"]
 
+    /// `endpoint` is checked first (`checkedEndpoint`): a refresh's comes from the Keychain.
     private func token(_ items: [(String, String)], clientID: String, endpoint: String, now: Date) async throws -> OAuthTokens {
-        guard let url = URL(string: endpoint) else { throw VoiceError.auth("bad token endpoint") }
+        guard let url = try? checkedEndpoint(endpoint) else { throw TokenError.untrustedEndpoint }
         var req = URLRequest(url: url)
         req.httpMethod = "POST"
         req.setValue("application/x-www-form-urlencoded", forHTTPHeaderField: "Content-Type")

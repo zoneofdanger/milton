@@ -171,6 +171,23 @@ final class AuthTests: XCTestCase {
         XCTAssertNotNil(try stored(keychain), "a network failure keeps the grant")
     }
 
+    /// A refresh checks the token endpoint kept with the credential as discovery checks it:
+    /// one off the issuer's origin, or not HTTPS, is never sent the refresh token, and the
+    /// grant ends (sign in again) rather than being tried there.
+    func testRefreshNeverSendsTheTokenToAStoredEndpointOffTheIssuersOrigin() async throws {
+        for endpoint in ["https://evil.test/api/auth/oauth2/token", "http://auth.test/api/auth/oauth2/token"] {
+            let server = FakeAuthServer()
+            let keychain = InMemoryKeychainStore()
+            let store = AuthStore(keychain: keychain, oauth: OAuthClient(config: FakeAuthServer.config, transport: server))
+            var tampered = expired()
+            tampered.tokenEndpoint = endpoint
+            try await store.signIn(tokens: tampered)
+            do { _ = try await store.bearer(); XCTFail(endpoint) } catch {}
+            XCTAssertEqual(server.tokenCalls, 0, endpoint)
+            XCTAssertNil(try stored(keychain), "signed out: \(endpoint)")
+        }
+    }
+
     /// The whole browser flow against the fake auth service, with the real loopback listener
     /// on 127.0.0.1 receiving the redirect. Registration, the authorize page and the code
     /// exchange all name the voice resource and `offline_access milton:voice`; a client kept

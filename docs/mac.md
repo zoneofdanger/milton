@@ -556,6 +556,9 @@ signed for distribution yet; the voice API it calls has been live since 2026-12-
   signing in, since the code exchange and account check are still to come. The code exchange and
   every refresh send the same resource. Discovery must name the issuer
   `https://auth.meetmilton.com/api/auth`, and every endpoint must be HTTPS on its origin.
+  Each request checks again the endpoint it is about to use (`OAuthClient.checkedEndpoint`):
+  a refresh reads its token endpoint from the Keychain item, and one that fails the check is
+  never sent the refresh token; the grant ends and the app asks for a new sign-in.
   The registered client id is kept per issuer and resource and reused, so signing in again
   registers no new client, and a client registered for another resource is never reused.
   Each registration is a permanent row on the auth service, so a kept client is forgotten

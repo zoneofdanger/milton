@@ -520,6 +520,10 @@ in the repository.
   item's access control protect it instead.
 - **Revoking on Sign out is best effort:** the sign-in ends here whatever the auth service
   answers, and the 30-day refresh token may stay usable until disconnected on Milton.
+- **`AppModel` clears what belongs to an account field by field** when the account
+  changes (the views are discarded whole by their account identity). Holding it all in
+  one struct replaced on a change is the better shape; it waits until the app has run
+  against the real service, since nothing tests `AppModel` (TODO.md).
 - **A deleted Milton account leaves this Mac's copies.** The app signs out, but every
   recording and transcript file here stays as the person's copy; the recordings keep that
   account's id and never upload to another.

@@ -164,7 +164,7 @@ public enum ServerRetryOutcome: Sendable, Equatable {
         case .underWay("transcribing"): "Milton is transcribing it."
         case .underWay("transcript_ready"), .underWay("summarizing"): "Its transcript is ready; Milton is summarizing it."
         case .underWay(let status): "Milton has it as \(status)."
-        case .stillQuotaPaused: "Still over this period's hours. It will wait, with its audio kept, until there are hours left."
+        case .stillQuotaPaused: "Still over this period's hours. Its audio is kept: press Retry again once there are hours left."
         case .notRetryable: "This recording can't be retried now: it is no longer failed or paused."
         case .audioGone: "Milton no longer has this recording's audio, so it can't be transcribed again."
         case .retryLimit: "Milton has retried this recording as many times as it allows, so retrying again, now or later, will "

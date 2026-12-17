@@ -119,8 +119,10 @@ covers:
   begun); an account that never used voice is deleted without it, within the person's
   request. For one that needs it, the person's request ends Stripe and stops there,
   answering 202; only `milton-finish` calls the worker
-  ([below](#finishing-what-stalled)). A required purge that is not configured on the
-  job (`VOICE_WORKER_URL`, `VOICE_PURGE_SECRET`) fails the deletion closed, erasing
+  ([below](#finishing-what-stalled)). Voice stops at that confirmation: from then no
+  stage takes a lease and every voice request is refused, before the job runs. A
+  required purge that is not configured on the job (`VOICE_WORKER_URL`,
+  `VOICE_PURGE_SECRET`) fails the deletion closed, erasing
   nothing. The job first asks the worker to pre-erase (mark the account's voice
   `deleting`, end every upload session, wait until no write in flight before the marking
   can still land, `ACCOUNT_SETTLE_SECONDS` after it and at once when nothing was in

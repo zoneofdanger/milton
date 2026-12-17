@@ -11,6 +11,7 @@ import type { VoicePurgeConfig } from "../src/config";
 import { finishStalled, type FinishConfig } from "../scripts/finish";
 import { createVoiceWorker } from "../src/voice/worker";
 import { voiceStore } from "../src/voice/store";
+import { WORKER_SECRET_HEADER } from "../src/voice/tasks";
 import { PURGE_BUDGET_MS } from "../src/voice/purge-client";
 import {
   fakeGcs,
@@ -175,6 +176,52 @@ test("a person's request ends Stripe and answers 202 without the worker; milton-
       sql`SELECT (SELECT count(*) FROM voice_accounts)+(SELECT count(*) FROM voice_recordings) AS n`,
     );
     expect(Number(voice!.n)).toBe(0);
+  } finally {
+    await fixture.dispose();
+  }
+}, 30000);
+
+test("voice stops at the person's confirmation, before any milton-finish run: a queued stage takes no lease and a voice request is refused", async () => {
+  const { fixture, confirm, worker, userId } = await voiceDeletion();
+  try {
+    const [queued] = await fixture.local.db.query<{
+      id: string;
+      stage_version: number;
+      status: string;
+    }>(
+      sql`SELECT id,stage_version,status FROM voice_recordings WHERE user_id=${userId} AND finalized_at IS NOT NULL`,
+    );
+    expect(queued!.status).toBe("transcribing");
+    expect((await confirm()).status).toBe(202);
+    const task = await worker(
+      new Request("http://worker.example/internal/voice/tasks/transcribe", {
+        method: "POST",
+        headers: {
+          [WORKER_SECRET_HEADER]: WORKER_SECRET,
+          "Content-Type": "application/json",
+        },
+        body: JSON.stringify({
+          user_id: userId,
+          recording_id: queued!.id,
+          stage_version: Number(queued!.stage_version),
+        }),
+      }),
+    );
+    expect(await task.json()).toEqual({ status: "account_unavailable" });
+    const [lease] = await fixture.local.db.query<{ lease_id: string | null }>(
+      sql`SELECT lease_id FROM voice_recordings WHERE id=${queued!.id}`,
+    );
+    expect(lease!.lease_id).toBeNull();
+    // No pre-erase ran: the account is not yet marked deleting.
+    const [marked] = await fixture.local.db.query<{ deleting: boolean }>(
+      sql`SELECT deleting FROM voice_accounts WHERE user_id=${userId}`,
+    );
+    expect(marked!.deleting).toBe(false);
+    await expect(
+      voiceStore(fixture.local.db, userId).settings(),
+    ).rejects.toMatchObject({
+      code: "account_unavailable",
+    });
   } finally {
     await fixture.dispose();
   }

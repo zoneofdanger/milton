@@ -49,8 +49,10 @@ Each is stated here once.
   call a stage checks its lease still holds (recording live, account active and not
   deleting). Each `stt-raw/` write is bounded from before that check
   (`STT_WRITE_TIMEOUT_MS`), so a deletion can wait out any write that passed it.
-- **Deleting stops writes.** Once an account is marked `deleting`, no request writes,
-  no stage publishes, and every route answers 403 `account_unavailable`.
+- **Deleting stops writes.** Once an account's deletion is confirmed (its lifecycle
+  operation past `pending`) or it is marked `deleting`, no request writes, no stage
+  takes a lease or publishes, the reaper skips it, and every route answers 403
+  `account_unavailable`.
 - **Deletion fails closed.** A deletion that needs the purge is not erased until the
   pre-erase is on record, and not completed until the post-erase finds nothing left.
 - **Storage confirmed gone.** `storage_cleared_at` is set only once every object and
@@ -135,9 +137,9 @@ through composite `(user_id, …)` foreign keys
   switch; never a key, usage, a job or an operational column.
 - The app's login (the app and `milton-finish`) reads only `voice_accounts.user_id`
   and records the purge in `milton_app.voice_purge`.
-- The voice login reads, never writes, the deletion a purge names: `kind`, `user_id`
-  and `progress` of `milton_app.lifecycle`, and `milton_app.voice_purge` (owner file
-  019).
+- The voice login reads, never writes, `kind`, `user_id` and `progress` of
+  `milton_app.lifecycle` (the deletion a purge names, and whether an account's deletion
+  is confirmed) and `milton_app.voice_purge` (owner file 019).
 
 ## The voice API
 

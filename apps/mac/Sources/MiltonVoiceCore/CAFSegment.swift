@@ -28,7 +28,9 @@ public final class CAFSegmentWriter {
 
     public init(url: URL) throws {
         self.url = url
-        fd = open(url.path, O_CREAT | O_TRUNC | O_WRONLY | O_CLOEXEC, 0o600)
+        // A new file only: a segment's path is never in use, and a writer never truncates a
+        // file that may hold audio.
+        fd = open(url.path, O_CREAT | O_EXCL | O_WRONLY | O_CLOEXEC, 0o600)
         guard fd >= 0 else { throw VoiceError.io("open \(url.lastPathComponent): \(String(cString: strerror(errno)))") }
         try writeAll(Data(Self.header(dataChunkSize: -1)))
     }
@@ -68,10 +70,36 @@ public final class CAFSegmentWriter {
         }
     }
 
+    /// Appends whole frames. A write that fails partway (a full disk) may have put some of
+    /// them down: the count is then taken from the file itself (`measureAfterFailedWrite`),
+    /// so the seal patches, and the journal records, exactly the frames the file holds.
     public func append(_ samples: ArraySlice<Int16>) throws {
         precondition(!sealed, "append after seal")
-        try writeAll(PCM.littleEndianBytes(samples))
+        if lengthUnknown { throw VoiceError.io("\(url.lastPathComponent): an earlier write failed") }
+        do { try writeAll(PCM.littleEndianBytes(samples)) } catch {
+            measureAfterFailedWrite()
+            throw error
+        }
         framesWritten += Int64(samples.count)
+    }
+
+    /// Set when a failed write left a file whose length could not be measured: the seal then
+    /// refuses, so the segment stays `open` in the journal and crash recovery, which measures
+    /// the file, decides its frames.
+    public private(set) var lengthUnknown = false
+
+    /// After a failed write: the whole frames on disk become the count, a torn trailing
+    /// frame (half a sample, never audio) is cut off, and the next write goes after them.
+    private func measureAfterFailedWrite() {
+        var st = stat()
+        guard fstat(fd, &st) == 0 else { lengthUnknown = true; return }
+        let frames = max(0, (Int64(st.st_size) - Self.headerBytes) / Int64(Self.bytesPerFrame))
+        let end = Self.headerBytes + frames * Int64(Self.bytesPerFrame)
+        guard Int64(st.st_size) >= Self.headerBytes, ftruncate(fd, end) == 0, lseek(fd, end, SEEK_SET) == end else {
+            lengthUnknown = true
+            return
+        }
+        framesWritten = frames
     }
 
     public func append(_ samples: [Int16]) throws { try append(samples[...]) }
@@ -87,6 +115,7 @@ public final class CAFSegmentWriter {
     /// Patches the data chunk size, flushes to stable storage and closes. Idempotent.
     public func seal() throws {
         if sealed { return }
+        if lengthUnknown { throw VoiceError.io("\(url.lastPathComponent): a write failed and its length could not be measured") }
         try Self.patchDataSize(fd: fd, frames: framesWritten)
         try flushDurably()
         close(fd)
@@ -124,6 +153,22 @@ public enum Durable {
             }
             guard w > 0 else { throw VoiceError.io("write returned 0") }
             done += w
+        }
+    }
+
+    /// Puts `file` in place of `target` in one step (`rename`, which replaces it atomically, so
+    /// at every moment one whole file or the other is there) and makes the change durable by
+    /// syncing their folder. Both must be in the same folder.
+    public static func replace(_ target: URL, with file: URL) throws {
+        guard rename(file.path, target.path) == 0 else {
+            throw VoiceError.io("rename \(file.lastPathComponent): \(String(cString: strerror(errno)))")
+        }
+        let folder = target.deletingLastPathComponent()
+        let fd = open(folder.path, O_RDONLY | O_CLOEXEC)
+        guard fd >= 0 else { throw VoiceError.io("open \(folder.lastPathComponent): \(String(cString: strerror(errno)))") }
+        defer { close(fd) }
+        if fcntl(fd, F_FULLFSYNC) != 0 {
+            guard fsync(fd) == 0 else { throw VoiceError.io("fsync \(folder.lastPathComponent) failed") }
         }
     }
 

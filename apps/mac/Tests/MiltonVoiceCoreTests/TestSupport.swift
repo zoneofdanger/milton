@@ -57,6 +57,12 @@ extension RecoveryJournal {
     func libraryCount(titleContains: String? = nil, statuses: [String]? = nil) throws -> Int {
         try libraryCount(account: activeSyncScope().account, titleContains: titleContains, statuses: statuses)
     }
+    /// A clock anchor written straight into the journal, for a recording the test has
+    /// already sealed (a live session journals its own at each checkpoint).
+    func insertAnchor(_ id: String, track: String, sampleIndex: Int64, hostTime: UInt64) throws {
+        try run("INSERT INTO anchors(recording_id, track, sample_index, host_time) VALUES(?,?,?,?)",
+                [.text(id), .text(track), .int(sampleIndex), .int(Int64(bitPattern: hostTime))])
+    }
 }
 
 /// For tests of the refresh itself: a request made for whatever credential is signed in now.

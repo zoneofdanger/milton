@@ -370,7 +370,7 @@ public final class CaptureEngine: @unchecked Sendable {
         try input.setVoiceProcessingEnabled(false) // voice processing explicitly off
         let fmt = input.outputFormat(forBus: 0)
         let conv = try TrackConverter(inputFormat: fmt)
-        work.sync { micConverter = conv }
+        work.sync { install(conv, on: "mic") }
         installMicTapLocked(format: fmt)
         let probing = captureSystem && runPermissionProbe
         // The mixer joins the graph before start; the probe's tone joins it only once the
@@ -385,7 +385,7 @@ public final class CaptureEngine: @unchecked Sendable {
             let me = CA.processObject(for: getpid())
             let tap = try ProcessTapCapture(mode: .globalExcluding(me.map { [$0] } ?? []), name: "system")
             let sc = try TrackConverter(inputFormat: tap.format)
-            work.sync { sysConverter = sc }
+            work.sync { install(sc, on: "system") }
             tap.onBuffer = { [weak self] buf, host in self?.enqueueSystem(buf, hostTime: host) }
             try tap.start()
             systemTap = tap
@@ -567,17 +567,21 @@ public final class CaptureEngine: @unchecked Sendable {
         guard track != Self.probeTrack else { return }
         do {
             guard let conv = track == "mic" ? micConverter : sysConverter else { throw VoiceError.audio("no converter") }
+            // Where this buffer's first frame lands on the track (`nextInputSample`), not how
+            // much the converter has emitted, which lags by what it holds back; a buffer that
+            // emits nothing still anchors its own time.
+            let at = conv.nextInputSample
             let out = try conv.convert(buf)
-            guard !out.isEmpty else { return }
-            // The track's real sample count, so converter tails and anything dropped move the
-            // anchors exactly as they move the recording.
-            let at = session.frames(track)
             if track == "mic" {
-                if let a = micAnchors.onBuffer(at: at, hostTime: hostTime) { try session.addAnchor(track: "mic", sampleIndex: a.sampleIndex, hostTime: hostTime) }
+                if let a = micAnchors.onBuffer(at: at, hostTime: hostTime) { session.addAnchor(track: "mic", sampleIndex: a.sampleIndex, hostTime: hostTime) }
+            } else if let a = systemAnchors.onBuffer(at: at, hostTime: hostTime) {
+                session.addAnchor(track: "system", sampleIndex: a.sampleIndex, hostTime: hostTime)
+            }
+            guard !out.isEmpty else { return }
+            if track == "mic" {
                 pendingMic.append(out, cap: Self.fifoCapSamples)
                 levels.micDB = PCM.dbfs(rms: PCM.rms(out))
             } else {
-                if let a = systemAnchors.onBuffer(at: at, hostTime: hostTime) { try session.addAnchor(track: "system", sampleIndex: a.sampleIndex, hostTime: hostTime) }
                 pendingSys.append(out, cap: Self.fifoCapSamples)
                 levels.systemDB = PCM.dbfs(rms: PCM.rms(out))
             }
@@ -691,13 +695,15 @@ public final class CaptureEngine: @unchecked Sendable {
                 failCapture("\(track): journaling a device change: \(error)")
             }
         }
-        if track == "mic" {
-            micConverter = conv
-            micAnchors.anchorNext()
-        } else {
-            sysConverter = conv
-            systemAnchors.anchorNext()
-        }
+        install(conv, on: track)
+        if track == "mic" { micAnchors.anchorNext() } else { systemAnchors.anchorNext() }
+    }
+
+    /// Makes `conv` the track's converter (work queue), its output starting at the track's
+    /// sample count now: after the previous converter's tail, if there was one.
+    private func install(_ conv: TrackConverter, on track: String) {
+        conv.firstOutputSample = session.frames(track)
+        if track == "mic" { micConverter = conv } else { sysConverter = conv }
     }
 
     /// Ends the recording (work queue): the converters' tails written, then sealed; or, once
@@ -828,8 +834,8 @@ public final class CaptureEngine: @unchecked Sendable {
         let mic = try TrackConverter(inputFormat: micFormat)
         let sys = try systemFormat.map { try TrackConverter(inputFormat: $0) }
         work.sync {
-            micConverter = mic
-            sysConverter = sys
+            install(mic, on: "mic")
+            if let sys { install(sys, on: "system") }
             permission.probeAvailable = probe
         }
     }

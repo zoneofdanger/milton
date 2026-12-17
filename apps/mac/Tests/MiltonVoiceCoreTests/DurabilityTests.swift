@@ -81,6 +81,24 @@ final class JournalTests: TempDirTestCase {
         XCTAssertEqual(try j.localAudioFiles(s.id), [])
     }
 
+    /// A clock anchor costs no full-sync commit of its own: the next checkpoint journals it
+    /// with the durable frame counts, and the seal journals any the last checkpoint missed.
+    func testAnchorsAreJournaledByTheCheckpointAndTheSeal() throws {
+        let j = try RecoveryJournal(directory: tmp.appendingPathComponent("j"))
+        let s = try RecordingSession(journal: j, captureMode: .micOnly)
+        func journaled() throws -> [Int64] { try j.anchors(s.id, track: "mic").map(\.sampleIndex) }
+        s.addAnchor(track: "mic", sampleIndex: 0, hostTime: 1_000)
+        try s.append(track: "mic", samples: TestSignal.block(track: "mic", from: 0, count: 16_000))
+        XCTAssertEqual(try journaled(), [], "not a commit of its own")
+        try s.checkpoint()
+        XCTAssertEqual(try journaled(), [0])
+        s.addAnchor(track: "mic", sampleIndex: 16_000, hostTime: 2_000)
+        try s.sealAll(reason: "user_stop")
+        XCTAssertEqual(try journaled(), [0, 16_000])
+        s.addAnchor(track: "mic", sampleIndex: 32_000, hostTime: 3_000)
+        XCTAssertEqual(try journaled(), [0, 16_000], "nothing after the end")
+    }
+
     /// Once a recording's audio is gone (discarded here; finalized takes the same step), its
     /// segment, anchor and route-change rows go with it, leaving every other recording's, and
     /// packaging reads anchors and route changes through an index, not a scan.
@@ -88,9 +106,9 @@ final class JournalTests: TempDirTestCase {
         let j = try RecoveryJournal(directory: tmp.appendingPathComponent("j"))
         func clocked() throws -> RecordingSession {
             let s = try RecordingSession(journal: j, captureMode: .micOnly)
-            try s.addAnchor(track: "mic", sampleIndex: 0, hostTime: 1_000)
+            s.addAnchor(track: "mic", sampleIndex: 0, hostTime: 1_000)
             try s.append(track: "mic", samples: TestSignal.block(track: "mic", from: 0, count: 16_000))
-            try s.addAnchor(track: "mic", sampleIndex: 16_000, hostTime: 2_000)
+            s.addAnchor(track: "mic", sampleIndex: 16_000, hostTime: 2_000)
             try s.addDiscontinuity(track: "mic", kind: "default_input_changed", detail: "test", hostTime: 2_000)
             try s.sealAll(reason: "user_stop")
             return s
@@ -196,6 +214,36 @@ final class CrashRecoveryTests: TempDirTestCase {
         XCTAssertThrowsError(try s.sealAll(reason: "user_stop"), "a second seal does not report success")
         XCTAssertEqual(try j.recording(s.id)?.state, .damaged)
         XCTAssertFalse(j.isBeingWritten(s.id))
+    }
+
+    /// A write that puts part of its samples down and then fails (the disk fills: here the
+    /// file size limit) leaves the count at what the file holds, a torn half-sample cut off,
+    /// so the capture failure's seal journals exactly the frames of the file it hashed.
+    func testAPartialWriteIsCountedFromTheFile() throws {
+        let j = try RecoveryJournal(directory: tmp)
+        let s = try RecordingSession(journal: j, captureMode: .micOnly)
+        try s.append(track: "mic", samples: TestSignal.block(track: "mic", from: 0, count: 16_000))
+        let path = try XCTUnwrap(j.segments(s.id).first).path
+        // Room for 500 more samples and one byte of the next: the write stops there with EFBIG.
+        var saved = rlimit()
+        getrlimit(RLIMIT_FSIZE, &saved)
+        let oldHandler = signal(SIGXFSZ, SIG_IGN)
+        var limit = saved
+        limit.rlim_cur = rlim_t(CAFSegmentWriter.headerBytes + 16_500 * 2 + 1)
+        setrlimit(RLIMIT_FSIZE, &limit)
+        XCTAssertThrowsError(try s.append(track: "mic", samples: TestSignal.block(track: "mic", from: 16_000, count: 1_000)))
+        setrlimit(RLIMIT_FSIZE, &saved)
+        signal(SIGXFSZ, oldHandler)
+        XCTAssertEqual(s.frames("mic"), 16_500)
+
+        let report = try s.fail(reason: "capture_failed", error: "disk full")
+        XCTAssertEqual(report.framesPerTrack["mic"], 16_500)
+        let seg = try XCTUnwrap(j.segments(s.id).first)
+        XCTAssertEqual(seg.framesFinal, 16_500)
+        XCTAssertEqual(seg.sha256, try FileDigest.sha256Hex(smallFile: URL(fileURLWithPath: path)))
+        XCTAssertEqual(try CAFSegment.inspect(URL(fileURLWithPath: path)),
+                       CAFRecoveryResult(frames: 16_500, tornBytesDropped: 0, wasUnsealed: false, headerValid: true))
+        XCTAssertEqual(try CAFSegment.readSamples(URL(fileURLWithPath: path)), TestSignal.block(track: "mic", from: 0, count: 16_500))
     }
 
     /// A real child process writing both tracks is SIGKILLed mid-segment. Recovery holds the
@@ -350,6 +398,74 @@ final class CrashRecoveryTests: TempDirTestCase {
         XCTAssertTrue(decoded[16_000..<32_000].allSatisfy { $0 == 0 }, "the missing second is silence")
         XCTAssertTrue(TestSignal.matches(track: "mic", Array(decoded[32_000...]), from: 32_000), "later audio keeps its place")
     }
+
+    /// Packaging proved the mic FLAC and the app died before the system track was done and
+    /// the recording became `encoded`; the mic's segments were lost after. The next pass keeps
+    /// the proved mic FLAC byte for byte (never deleted, re-encoded from less audio, or its row
+    /// reset) and encodes only the system track, beside its own FLAC's place.
+    func testAProvedFLACIsKeptWhenItsSegmentsAreLostAfter() throws {
+        let j = try RecoveryJournal(directory: tmp)
+        let s = try makeSealedRecording(j, seconds: 3, mode: .dualTrack, segmentSeconds: 1)
+        try Packager.encode(j, s.id, cancel: Cancellation())
+        let mic = try XCTUnwrap(j.uploads(s.id).first { $0.track == "mic" })
+        let micBytes = try Data(contentsOf: URL(fileURLWithPath: mic.flacPath))
+        try FileManager.default.removeItem(atPath: try XCTUnwrap(j.uploads(s.id).first { $0.track == "system" }).flacPath)
+        try j.run("DELETE FROM uploads WHERE recording_id=? AND track='system'", [.text(s.id)])
+        try j.run("UPDATE recordings SET state='sealed' WHERE id=?", [.text(s.id)])
+        for seg in try j.segments(s.id) where seg.track == "mic" { try FileManager.default.removeItem(atPath: seg.path) }
+
+        XCTAssertEqual(try Packager.encode(j, s.id, cancel: Cancellation()).map(\.track), ["mic", "system"])
+        XCTAssertEqual(try j.recording(s.id)?.state, .encoded)
+        XCTAssertEqual(try Data(contentsOf: URL(fileURLWithPath: mic.flacPath)), micBytes, "the proved FLAC is kept as it was")
+        XCTAssertEqual(try j.uploads(s.id).first { $0.track == "mic" }, mic)
+        let system = try XCTUnwrap(j.uploads(s.id).first { $0.track == "system" })
+        XCTAssertEqual(try FLACCodec.decode(URL(fileURLWithPath: system.flacPath)), TestSignal.block(track: "system", from: 0, count: 48_000))
+        XCTAssertEqual(try FileManager.default.contentsOfDirectory(atPath: s.directory.path).filter { $0.contains("encoding") }, [])
+    }
+
+    /// Every segment of one track lost, the damage accepted: that track goes as silence as long
+    /// as the other, so the other party's audio still uploads, on every retry alike.
+    func testATrackWithNoAudioLeftGoesAsSilenceOnceTheDamageIsAccepted() throws {
+        let j = try RecoveryJournal(directory: tmp)
+        let s = try makeSealedRecording(j, seconds: 3, mode: .dualTrack, segmentSeconds: 1)
+        for seg in try j.segments(s.id) where seg.track == "mic" { try FileManager.default.removeItem(atPath: seg.path) }
+        XCTAssertThrowsError(try Packager.encode(j, s.id, cancel: Cancellation()))
+        _ = try CrashRecovery.recover(j, s.id, acceptDamage: true, cancel: Cancellation()) // Upload anyway
+
+        XCTAssertEqual(try Packager.encode(j, s.id, cancel: Cancellation()).map(\.samples), [48_000, 48_000])
+        func decoded(_ track: String) throws -> [Int16] {
+            try FLACCodec.decode(URL(fileURLWithPath: try XCTUnwrap(j.uploads(s.id).first { $0.track == track }).flacPath))
+        }
+        XCTAssertEqual(try decoded("mic"), [Int16](repeating: 0, count: 48_000))
+        XCTAssertEqual(try decoded("system"), TestSignal.block(track: "system", from: 0, count: 48_000))
+        XCTAssertEqual(try j.recording(s.id)?.state, .encoded)
+    }
+
+    /// Segments changed after sealing, their damage accepted: one now longer than its journaled
+    /// frames gives only those (nothing after it moves later, so the end is not cut off), and
+    /// one now shorter is followed by silence to its place's end.
+    func testAChangedSegmentKeepsItsPlaceOnTheTrack() throws {
+        let j = try RecoveryJournal(directory: tmp)
+        let s = try makeSealedRecording(j, seconds: 3, segmentSeconds: 1)
+        let segs = try j.segments(s.id)
+        let longer = try FileHandle(forWritingTo: URL(fileURLWithPath: segs[0].path))
+        try longer.seekToEnd()
+        try longer.write(contentsOf: PCM.littleEndianBytes([Int16](repeating: 1_234, count: 1_000)[...]))
+        try longer.close()
+        let shorter = try FileHandle(forWritingTo: URL(fileURLWithPath: segs[1].path))
+        try shorter.truncate(atOffset: UInt64(CAFSegmentWriter.headerBytes + 12_000 * 2))
+        try shorter.close()
+        XCTAssertThrowsError(try Packager.encode(j, s.id, cancel: Cancellation()))
+        _ = try CrashRecovery.recover(j, s.id, acceptDamage: true, cancel: Cancellation()) // Upload anyway
+
+        XCTAssertEqual(try Packager.encode(j, s.id, cancel: Cancellation()).first?.samples, 48_000)
+        let decoded = try FLACCodec.decode(URL(fileURLWithPath: try XCTUnwrap(j.uploads(s.id).first).flacPath))
+        XCTAssertEqual(decoded.count, 48_000)
+        XCTAssertTrue(TestSignal.matches(track: "mic", Array(decoded[..<16_000])))
+        XCTAssertTrue(TestSignal.matches(track: "mic", Array(decoded[16_000..<28_000]), from: 16_000))
+        XCTAssertTrue(decoded[28_000..<32_000].allSatisfy { $0 == 0 }, "the shortened segment's place ends in silence")
+        XCTAssertTrue(TestSignal.matches(track: "mic", Array(decoded[32_000...]), from: 32_000), "the last second is all there")
+    }
 }
 
 /// What the app reads and writes through `LocalStore`, the one way its main actor reaches
@@ -408,6 +524,25 @@ final class LocalStoreTests: TempDirTestCase {
         XCTAssertEqual(try j.recording(next.id)?.state, .recording, "a new recording starts")
         try FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: bad.path)
         XCTAssertEqual(try Data(contentsOf: URL(fileURLWithPath: bad.path)), before, "the file is kept exactly as found")
+    }
+
+    /// Many callers asking for a recovery pass at once (launch, wake, a start, Upload anyway)
+    /// all come back: one waiting on a pass that has finished clears it itself rather than
+    /// await it again on the store's queue, where the pass's own clean-up could never run.
+    func testRecoveryPassesAskedForAtOnceAllFinish() async throws {
+        let j = try RecoveryJournal(directory: tmp)
+        let (store, _) = try await Self.store(j, account: accountA)
+        for _ in 0..<3 { _ = try RecordingSession(journal: j, captureMode: .micOnly, accountKey: accountA) } // left open
+        let finished = expectation(description: "every caller returns")
+        Task {
+            for _ in 0..<40 {
+                await withTaskGroup(of: Void.self) { group in
+                    for _ in 0..<8 { group.addTask { _ = try? await store.recoverLeftOpen(failedCaptures: []) } }
+                }
+            }
+            finished.fulfill()
+        }
+        await fulfillment(of: [finished], timeout: 60)
     }
 
     /// Every status Milton sends is found under a named filter, not only under All: Ready

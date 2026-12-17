@@ -197,7 +197,10 @@ signed for distribution yet; the voice API it calls has been live since 2026-12-
   included) stops the recording at once rather than dropping buffers: the
   inputs stop, what is queued is written, each segment is sealed as far as the disk
   allows, and the recording is marked `damaged` ("Recording stopped early" and the
-  reason) for the person to Upload anyway or Discard.
+  reason) for the person to Upload anyway or Discard. A recording ends once: the end a
+  failure queues and the Stop that follows it (or any later seal) return the first end's
+  result and touch no file or journal row, so an Upload anyway chosen in between stands;
+  after the end, no checkpoint, anchor or device change writes to the recording either.
 - A seal that fails (a segment that cannot be synced or read back to hash, or the journal
   refusing the commit) stays failed: Stop shows the error, the recording is marked
   `damaged` ("Cut short when saving failed") for Upload anyway or Discard, and a second
@@ -220,8 +223,12 @@ signed for distribution yet; the voice API it calls has been live since 2026-12-
   is never heard; if the tap cannot start, no tone plays. Zeros on both mean the
   permission is off, and the UI says so.
 - Each track gets a clock anchor (sample index, buffer host time) every 10 s, the index
-  being the track's own sample count, so converter tails move anchors exactly as they move
-  the recording. A device restart (above) is a discontinuity no alignment interpolates
+  being where that buffer's first frame lands on the track. It is counted from the input
+  frames given to the converter, whose sample-rate conversion starts with no latency
+  (measured), not from what the converter has emitted, which lags by what it holds back
+  (about 11 samples at 48 kHz and 12 at 44.1 kHz, so the two tracks would differ), and from
+  where that converter took the track over, so a previous converter's tail moves anchors
+  exactly as it moves the recording; a buffer that emits nothing still anchors its time. A device restart (above) is a discontinuity no alignment interpolates
   across; a device change that restarts nothing journals nothing.
   When packaging a dual-track recording with anchors on both tracks, both tracks go on one
   common timeline. Each track is a run of stretches, one per device clock; a stretch that
@@ -246,11 +253,16 @@ signed for distribution yet; the voice API it calls has been live since 2026-12-
 
 - Audio goes into rolling 30 s CAF segments written by hand: the data chunk is open-ended,
   so a file cut short by a crash is still valid up to its last whole frame. A short or
-  interrupted `write` is continued, so samples never shift. Sealing patches the size and
+  interrupted `write` is continued, so samples never shift; one that fails partway (a full
+  disk) leaves the segment counting the whole frames its file holds, a torn half-sample cut
+  off, so the seal after the failure journals exactly the file it hashes (a file that cannot
+  even be measured is left `open`, for crash recovery to measure). Sealing patches the size and
   calls `F_FULLFSYNC`. Once a second every open segment is `F_FULLFSYNC`ed, and only then
   are all their durable frame counts committed together in one journal transaction (one
   sync per second, however many tracks), so the journal never claims more than a file
-  holds.
+  holds. The clock anchors noted since the last checkpoint go in that same transaction (an
+  anchor is no commit of its own), and the end of the recording journals any left; only
+  packaging reads anchors, never while the recording is being written.
 - One copy of the app runs per user: `LSMultipleInstancesProhibited`, and an exclusive
   `flock` on `app.lock` beside the journal taken before crash recovery, so a second copy
   never seals the first copy's live recording. The journal opens only through that held
@@ -273,8 +285,8 @@ signed for distribution yet; the voice API it calls has been live since 2026-12-
   crash recovery and file digests (on a 4-hour call, about a gigabyte read and hashed) run
   on a dispatch queue of their own (`FileWork`), so the actor that asked stays free: a
   Discard or Delete everywhere during packaging cancels it, packaging stops at its next
-  piece (a segment, or 64 Ki samples encoded, decoded or hashed), removes its partial FLAC
-  and leaves the recording sealed, and Discard goes on at once. Every long step there
+  piece (a segment, or 64 Ki samples encoded, decoded or hashed), removes the FLAC it was
+  making (never one made before) and leaves the recording sealed, and Discard goes on at once. Every long step there
   (hashing a FLAC or a recording's segments, crash recovery, the checks that a recording's
   audio is still intact) takes the stop request as a required argument and checks it
   between files and 1 MiB pieces, and work that was asked to stop always comes back
@@ -358,7 +370,14 @@ signed for distribution yet; the voice API it calls has been live since 2026-12-
   journaled SHA-256 before a track is encoded, or the recording is marked `damaged` and no
   shorter FLAC is made; so is one with a segment the journal never recorded as sealed,
   unless that segment provably holds nothing. Upload anyway encodes what is there, with a missing segment as
-  silence so the tracks keep their timeline. A segment file that is there but cannot be
+  silence so the tracks keep their timeline. Each segment keeps its own place on its track,
+  from its start to the next segment's start and at most its journaled frames: one that
+  changed and now holds more gives only its first frames (what is past them is left out, so
+  nothing after it moves later or is cut off at the 4-hour limit or the trim), and one that
+  holds less is followed by silence to its place's end. A track left with no audio at all
+  (every segment of it lost) goes as silence as long as the other track, so the other
+  side's audio still uploads and Milton finds no speech on the silent one; a recording with
+  no audio on any track is not uploaded. A segment file that is there but cannot be
   read is never encoded around, even after Upload anyway (finalize would delete it with the
   folder): the recording is held `damaged` with the system's reason and the file as found. Packaging deletes a recording as holding no
   audio (`no_audio`), or drops a dual-track recording's system track, only when the files
@@ -370,7 +389,13 @@ signed for distribution yet; the voice API it calls has been live since 2026-12-
 - FLAC is encoded with Core Audio's own encoder (16 kHz, mono, 16-bit), streamed so a
   4-hour track never sits in memory, and checked: the decoded samples' SHA-256 equals the
   source's and STREAMINFO is the format the server accepts. Its path is journaled before
-  the file is made, and its size and digests only after it is `F_FULLFSYNC`ed. A dual-track recording whose system track provably
+  the file is made, and its size and digests only after it is `F_FULLFSYNC`ed. It is encoded
+  into a file of its own beside the FLAC (`<track>.encoding.flac`) and renamed over the FLAC
+  only once proved, the folder synced, so a FLAC already there is never deleted or
+  overwritten first; a failed or cancelled encode removes only its own file. A track whose
+  FLAC an earlier pass proved (the file matches its journaled size, SHA-256 and CRC32C) keeps
+  that FLAC and is not encoded again, and its segments are not checked, even if they were
+  lost since; a FLAC that cannot be read to find out stops packaging rather than be replaced. A dual-track recording whose system track provably
   captured nothing uploads as mic only. Uploading right after encoding, in the same pass, checks
   only each FLAC's size, since encoding has just proved its digests; any later pass, or the
   first after a relaunch, hashes the file again before sending it.
@@ -644,7 +669,11 @@ Checked only by hand or not at all, because tests cannot reach the hardware or s
   restart after a configuration change, the system tap rebuild after an output change
   (only the decision to rebuild is tested), drift on real clocks, and the restart gaps the
   packager keeps as silence (tested only with written anchors, never with a real device
-  restart);
+  restart), and where each anchor lands (the converter's lack of latency and look-ahead
+  were measured on synthetic 48 kHz and 44.1 kHz buffers, never with real devices' buffer
+  sizes and timestamps);
+- a real full disk: a write that fails partway is tested with the process's file-size
+  limit, which stops a write the same way, never with a full volume;
 - starting and stopping the devices from a global queue instead of the main thread
   (built from Apple's documented behavior, never run with real devices), and Quit,
   logout, restart and shutdown waiting for the seal (only `QuitSeal`'s decision and budget

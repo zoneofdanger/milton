@@ -131,6 +131,22 @@ public final class TrackConverter: @unchecked Sendable {
     public let inputFormat: AVAudioFormat
     public let outputFormat: AVAudioFormat
     private let converter: AVAudioConverter
+    /// Input frames given to `convert` so far.
+    public private(set) var inputFrames: Int64 = 0
+    /// The track sample this converter's first output lands on, set by its owner when it
+    /// takes the track over (after the previous converter's tail).
+    public var firstOutputSample: Int64 = 0
+
+    /// The track sample where the next input buffer's first frame lands, whatever the
+    /// converter has emitted so far. Its sample-rate converter is primed with no latency
+    /// (output sample 0 is input frame 0; measured: an impulse at input frame i comes out at
+    /// exactly i × 16 kHz / input rate) and only holds back the frames it still needs to look
+    /// ahead at (about 11 samples at 48 kHz, 12 at 44.1 kHz), so input frame i is output sample
+    /// i × 16 kHz / input rate from where it started. Counting output instead would place
+    /// each buffer that much late, by an amount that differs between the two tracks' rates.
+    public var nextInputSample: Int64 {
+        firstOutputSample + Int64((Double(inputFrames) * outputFormat.sampleRate / inputFormat.sampleRate).rounded())
+    }
 
     public init(inputFormat: AVAudioFormat) throws {
         self.inputFormat = inputFormat
@@ -162,11 +178,13 @@ public final class TrackConverter: @unchecked Sendable {
             return buffer
         }
         if status == .error { throw VoiceError.audio("convert failed: \(err?.localizedDescription ?? "?")") }
+        inputFrames += Int64(buffer.frameLength)
         return Array(UnsafeBufferPointer(start: out.floatChannelData![0], count: Int(out.frameLength)))
     }
 
-    /// End of stream: drains the samples the sample-rate converter still holds (its filter
-    /// latency, about 17 ms at 48 to 16 kHz). Without it every track loses its tail at stop.
+    /// End of stream: drains the samples the sample-rate converter still holds (its filter's
+    /// look-ahead, measured at about 11 samples, 0.7 ms, at 48 to 16 kHz). Without it every
+    /// track loses its tail at stop.
     public func flush() throws -> [Float] {
         var all: [Float] = []
         while true {

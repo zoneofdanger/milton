@@ -27,6 +27,11 @@ public final class RecordingSession: @unchecked Sendable {
     private var rowIDs: [String: Int64] = [:]
     private var seqs: [String: Int64] = [:]
     private var totals: [String: Int64] = [:]
+    /// Clock anchors not yet in the journal (under `lock`): each checkpoint commits them in its
+    /// one transaction, and the end of the recording commits the rest. Nothing reads anchors
+    /// before the recording ends (only packaging does, never under a live writer), and a crash
+    /// loses at most the last second's, which the next anchor or the nearest slope covers.
+    private var pendingAnchors: [(track: String, sampleIndex: Int64, hostTime: UInt64)] = []
     /// Held across each append, checkpoint and seal, disk writes and syncs included.
     private let lock = NSLock()
     /// Readable without `lock`, so a caller on a deadline never waits on a stalled write.
@@ -44,9 +49,13 @@ public final class RecordingSession: @unchecked Sendable {
         public var error: String
     }
     private let interruption = OSAllocatedUnfairLock<Interruption?>(initialState: nil)
-    /// Why the seal failed (under `lock`): every later seal throws it again, never reporting
-    /// a recording that was not saved as sealed.
-    private var sealFailure: Error?
+    /// How the recording ended (under `lock`), set by the first `fail` or `sealAll` to finish:
+    /// every later call returns this same report, or throws this same error (never reporting
+    /// a recording that was not saved as sealed), and touches no file and no journal row. A
+    /// failed capture ends twice (the end the failure queues, then the person's Stop), and by
+    /// the second the person may already have chosen Upload anyway, so the recording is
+    /// `sealed` again and being packaged: a second end must not mark it damaged.
+    private var ended: Result<SealReport, Error>?
     /// The sealed reason of a recording whose seal failed: held damaged, cut short.
     public static let sealFailed = "seal_failed"
     public var tracks: [String] { captureMode.tracks }
@@ -108,7 +117,12 @@ public final class RecordingSession: @unchecked Sendable {
             if writers[track]?.sealed == true { try sealCurrent(track) }
             let w = try writers[track] ?? openNext(track)
             let take = min(Int(segmentFrames - w.framesWritten), rest.count)
-            try w.append(rest.prefix(take))
+            let before = w.framesWritten
+            do { try w.append(rest.prefix(take)) } catch {
+                // Part of it may be on disk: the track counts what the file holds.
+                totals[track]! += w.framesWritten - before
+                throw error
+            }
             totals[track]! += Int64(take)
             rest = rest.dropFirst(take)
             if w.framesWritten >= segmentFrames { try sealCurrent(track) }
@@ -122,27 +136,54 @@ public final class RecordingSession: @unchecked Sendable {
     /// the commit leaves the journal at the previous, lower counts.
     public func checkpoint() throws {
         lock.lock(); defer { lock.unlock() }
-        guard !isInterrupted else { return }
+        // Once the recording has ended its exclusion is released and packaging may be reading
+        // it: a writer whose seal failed is left as it is, for recovery to measure.
+        guard ended == nil, !isInterrupted else { return }
         let open = writers.filter { !$0.value.sealed }
-        guard !open.isEmpty else { return }
+        guard !open.isEmpty || !pendingAnchors.isEmpty else { return }
         for w in open.values { try w.flushDurably() }
         try journal.transaction {
+            try insertAnchorsLocked()
             for (t, w) in open {
                 try journal.run("UPDATE segments SET frames_durable=? WHERE id=?", [.int(w.framesWritten), .int(rowIDs[t]!)])
             }
         }
+        pendingAnchors.removeAll()
     }
 
-    public func addAnchor(track: String, sampleIndex: Int64, hostTime: UInt64) throws {
-        try journal.run("INSERT INTO anchors(recording_id, track, sample_index, host_time) VALUES(?,?,?,?)",
-                        [.text(id), .text(track), .int(sampleIndex), .int(Int64(bitPattern: hostTime))])
+    /// Notes a clock anchor; the next checkpoint (or the end) journals it. Not a journal
+    /// write of its own: a full-sync commit per anchor on the capture queue would buy nothing
+    /// the once-a-second checkpoint does not. Ignored once the recording has ended.
+    public func addAnchor(track: String, sampleIndex: Int64, hostTime: UInt64) {
+        lock.lock(); defer { lock.unlock() }
+        guard ended == nil else { return }
+        pendingAnchors.append((track, sampleIndex, hostTime))
+    }
+
+    /// Inserts the pending anchors; the caller holds a journal transaction and clears them
+    /// once it commits.
+    private func insertAnchorsLocked() throws {
+        for a in pendingAnchors {
+            try journal.run("INSERT INTO anchors(recording_id, track, sample_index, host_time) VALUES(?,?,?,?)",
+                            [.text(id), .text(a.track), .int(a.sampleIndex), .int(Int64(bitPattern: a.hostTime))])
+        }
+    }
+
+    /// At the end of the recording, the anchors no checkpoint journaled. Best effort: an
+    /// anchor that cannot be journaled costs alignment precision, never audio, so it never
+    /// fails a seal.
+    private func journalPendingAnchorsLocked() {
+        guard !pendingAnchors.isEmpty, (try? journal.transaction { try insertAnchorsLocked() }) != nil else { return }
+        pendingAnchors.removeAll()
     }
 
     /// A new device clock starts on `track` with its next sample: journaled at the track's
     /// sample count now, so the caller (the capture queue, once the old converter's tail is
     /// written) names exactly where the new clock begins.
     public func addDiscontinuity(track: String, kind: String, detail: String, hostTime: UInt64) throws {
-        let at = frames(track)
+        lock.lock(); defer { lock.unlock() }
+        guard ended == nil else { return } // a rebuild finishing after the end journals nothing
+        let at = totals[track] ?? 0
         try journal.run("INSERT INTO route_changes(recording_id, host_time, mic_sample, system_sample, kind, detail) VALUES(?,?,?,?,?,?)",
                         [.text(id), .int(Int64(bitPattern: hostTime)), track == "mic" ? .int(at) : .null,
                          track == "system" ? .int(at) : .null, .text(kind), .text(detail)])
@@ -171,19 +212,26 @@ public final class RecordingSession: @unchecked Sendable {
 
     /// Ends a recording whose capture failed: each open segment sealed as far as the disk
     /// allows, nothing more accepted, and the recording marked `damaged` (unless it has
-    /// already moved past `sealed`), so it is never packaged as whole. Idempotent.
+    /// already moved past `sealed`), so it is never packaged as whole. Once per session: a
+    /// recording that already ended (`ended`) is left as it is.
     @discardableResult
     public func fail(reason: String, error: String) throws -> SealReport {
         let t0 = monotonicSeconds()
         lock.lock(); defer { lock.unlock() }
+        if let ended { return try ended.get() }
         defer { journal.endWriting(id) } // nothing is written after this, sealed or not
         var n = 0, fs = 0
         for t in captureMode.tracks {
             if let w = writers[t], (try? sealCurrent(t)) != nil { n += 1; fs += w.fullFsyncCount }
         }
         _sealed = true
-        try markDamagedLocked(reason: reason, error: error)
-        return SealReport(seconds: monotonicSeconds() - t0, segmentsSealed: n, fullFsyncs: fs, framesPerTrack: totals)
+        journalPendingAnchorsLocked()
+        let result = Result {
+            try markDamagedLocked(reason: reason, error: error)
+            return SealReport(seconds: monotonicSeconds() - t0, segmentsSealed: n, fullFsyncs: fs, framesPerTrack: totals)
+        }
+        ended = result
+        return try result.get()
     }
 
     private func markDamagedLocked(reason: String, error: String) throws {
@@ -195,7 +243,7 @@ public final class RecordingSession: @unchecked Sendable {
 
     /// Local-only seal: F_FULLFSYNC, patch the CAF headers, commit the journal. Makes no
     /// network call. A recording interrupted meanwhile (`interrupt`) is ended damaged instead,
-    /// never sealed as whole. Idempotent.
+    /// never sealed as whole. Once per session, as `fail`.
     @discardableResult
     public func sealAll(reason: String, trimAt: Double? = nil) throws -> SealReport {
         if let i = interruption.withLock({ $0 }) { return try fail(reason: i.reason, error: i.error) }
@@ -206,29 +254,32 @@ public final class RecordingSession: @unchecked Sendable {
             _sealed = true
             journal.endWriting(id)
         }
-        if let sealFailure { throw sealFailure }
-        if _sealed { return SealReport(seconds: 0, segmentsSealed: 0, fullFsyncs: 0, framesPerTrack: totals) }
+        if let ended { return try ended.get() }
         var n = 0, fs = 0
         do {
             for t in captureMode.tracks {
                 if let w = writers[t] { try sealCurrent(t); n += 1; fs += w.fullFsyncCount }
             }
+            journalPendingAnchorsLocked()
             if let i = interruption.withLock({ $0 }) { // interrupted while those seals ran
                 try markDamagedLocked(reason: i.reason, error: i.error)
-                return SealReport(seconds: monotonicSeconds() - t0, segmentsSealed: n, fullFsyncs: fs, framesPerTrack: totals)
-            }
-            try journal.transaction {
-                if let trimAt { try journal.setTrim(id, at: trimAt) }
-                try journal.setState(id, .sealed, from: [.recording], reason: reason)
+            } else {
+                try journal.transaction {
+                    if let trimAt { try journal.setTrim(id, at: trimAt) }
+                    try journal.setState(id, .sealed, from: [.recording], reason: reason)
+                }
             }
         } catch {
             // Never sealed as whole: held damaged (cut short) for Upload anyway or Discard. If
             // the journal refuses even that, it stays `recording` and recovery holds it.
-            sealFailure = error
+            ended = .failure(error)
+            journalPendingAnchorsLocked()
             try? markDamagedLocked(reason: Self.sealFailed, error: "saving it failed: \(error)")
             throw error
         }
-        return SealReport(seconds: monotonicSeconds() - t0, segmentsSealed: n, fullFsyncs: fs, framesPerTrack: totals)
+        let report = SealReport(seconds: monotonicSeconds() - t0, segmentsSealed: n, fullFsyncs: fs, framesPerTrack: totals)
+        ended = .success(report)
+        return report
     }
 }
 
@@ -419,16 +470,30 @@ public enum CrashRecovery {
     }
 }
 
-/// Reads one track's segments in order as one stream of samples. A segment that starts past
-/// where the previous one ended (a missing segment, in a recording whose damage the person
-/// accepted) is preceded by silence, so the track keeps its timeline.
+/// Reads one track's segments in order as one stream of samples, each segment at its own
+/// place on the track: it covers `startSample` up to the next segment's `startSample` (or its
+/// journaled frames, when fewer), and never more. A segment that starts past where the previous
+/// one ended (a missing segment, in a recording whose damage the person accepted) is preceded
+/// by silence, so the track keeps its timeline. A file holding more than its place (a segment
+/// changed after it was sealed, its damage accepted) gives only its first samples, so nothing
+/// after it moves later; one holding less is followed by silence to its place's end.
 final class TrackReader {
-    struct Source { var url: URL; var startSample: Int64 }
+    struct Source {
+        var url: URL
+        var startSample: Int64
+        /// The frames the journal holds for it; nil reads it to its end (capped by the next).
+        var frames: Int64?
+    }
     private var sources: [Source]
     private var position: Int64 = 0
     private var silence: Int64 = 0
     private var fh: FileHandle?
+    /// Samples the open source may still give, and where its place ends (`Int64.max`: the
+    /// last source, with no journaled length, read to its end).
+    private var left: Int64 = 0
+    private var placeEnd: Int64 = 0
 
+    /// `sources` in the journal's order (by sequence number, which is start order).
     init(_ sources: [Source]) { self.sources = sources }
     deinit { try? fh?.close() }
 
@@ -445,17 +510,28 @@ final class TrackReader {
                 guard let next = sources.first else { return [] }
                 if next.startSample > position { silence = next.startSample - position; continue }
                 sources.removeFirst()
+                var end = next.frames.map { next.startSample + $0 } ?? Int64.max
+                // The next source that starts later (an empty one may share this start).
+                if let following = sources.first(where: { $0.startSample > next.startSample }) { end = min(end, following.startSample) }
+                guard end > position else { continue } // its whole place is already read
                 let h = try FileHandle(forReadingFrom: next.url)
-                try h.seek(toOffset: UInt64(CAFSegmentWriter.headerBytes))
+                let skip = position - next.startSample // 0 unless the journal overlaps two places
+                try h.seek(toOffset: UInt64(CAFSegmentWriter.headerBytes + skip * Int64(CAFSegmentWriter.bytesPerFrame)))
                 fh = h
+                left = end - position
+                placeEnd = end
             }
-            if let d = try fh?.read(upToCount: n * 2), d.count >= 2 {
+            if left > 0, let d = try fh?.read(upToCount: Int(min(Int64(n), left)) * 2), d.count >= 2 {
                 let out = PCM.samples(fromLittleEndian: d)
                 position += Int64(out.count)
+                left -= Int64(out.count)
                 return out
             }
             try? fh?.close()
             fh = nil
+            left = 0
+            // A file that ran short of its place: silence to the place's end.
+            if placeEnd != Int64.max, placeEnd > position { silence = placeEnd - position }
         }
     }
 }
@@ -520,13 +596,23 @@ public enum Packager {
             tracks = ["mic"]
             try journal.run("UPDATE recordings SET capture_mode='mic_only' WHERE id=?", [.text(id)])
         }
+        // A track this recording already has a proved FLAC for (an earlier pass encoded and
+        // verified it, then stopped before the recording became `encoded`) keeps that file: it
+        // was made from segments that all checked out then, so encoding again could only give
+        // the same audio or, with segments lost since, less. Its segments are not needed.
+        var proved: [String: TrackResult] = [:]
+        let rows = try journal.uploads(id)
+        for track in tracks {
+            try cancel.check()
+            if let row = rows.first(where: { $0.track == track }), let kept = try provedFLAC(row, cancel: cancel) { proved[track] = kept }
+        }
         // Every source segment must be on disk with the SHA-256 the journal recorded: a missing
         // or changed one would encode into a shorter FLAC that still decodes and round-trips.
         // Only a recording whose damage the person accepted encodes what is there.
         var problems: [String] = []
         var unreadable: [String] = []
         var present: [Int64: Bool] = [:]
-        for s in segs where s.state == "sealed" || s.state == "recovered" {
+        for s in segs where (s.state == "sealed" || s.state == "recovered") && proved[s.track] == nil {
             let url = URL(fileURLWithPath: s.path)
             try cancel.check()
             do {
@@ -567,39 +653,74 @@ public enum Packager {
         // or not; a trim names a mic sample, which the common timeline may have moved later.
         let trimmed = trimFrames.map { alignment?.reference.outputIndex(ofSample: $0) ?? $0 }
         let maxFrames = min(trimmed ?? RecordingLimits.maxTrackFrames, RecordingLimits.maxTrackFrames)
+        // A track left with no audio at all (every segment of it lost) in a recording whose
+        // damage the person accepted is sent as silence as long as the other track, so the
+        // other party's audio still uploads and the transcript has no speech on this one (the
+        // server takes a silent track: it finds no speech in it and transcribes the other).
+        var silent: [String] = []
         for track in tracks {
             try cancel.check()
+            if let kept = proved[track] { results.append(kept); continue }
+            do { results.append(try produce(track, silence: nil)) } catch is NoSamples {
+                guard rec.sealedReason == "damage_accepted" else { throw VoiceError.verification("no \(track) audio recorded") }
+                silent.append(track)
+            }
+        }
+        if !silent.isEmpty {
+            // No audio on any track: nothing to send, as before.
+            guard let length = results.map(\.samples).max(), length > 0 else { throw VoiceError.verification("no audio recorded") }
+            for track in silent { results.append(try produce(track, silence: length)) }
+            results.sort { a, b in tracks.firstIndex(of: a.track)! < tracks.firstIndex(of: b.track)! }
+        }
+        try journal.setState(id, .encoded, from: [.sealed])
+        return results
+
+        /// Encodes `track` (or `silence` samples of silence) to its FLAC and journals the proof.
+        func produce(_ track: String, silence: Int64?) throws -> TrackResult {
             let flac = rec.directory.appendingPathComponent("\(track).flac")
+            // Encoded beside the FLAC, never over it: whatever is at `flac` stays until the new
+            // file is proved and renamed over it. A failed or cancelled encode removes only
+            // its own file. (The `.flac` ending is how Core Audio picks the file type.)
+            let partial = rec.directory.appendingPathComponent("\(track).encoding.flac")
             // Journaled before the file exists, so Reveal and Discard know it even if encoding
-            // fails halfway; its size and digests are filled in once it is proved.
+            // fails halfway (Discard also sweeps the folder, `partial` included); its size and
+            // digests are filled in once it is proved. No proved FLAC has this row (above).
             try journal.run("""
               INSERT OR REPLACE INTO uploads(recording_id, track, flac_path, flac_bytes, flac_sha256, crc32c, state)
               VALUES(?,?,?,0,'','','pending')
               """, [.text(id), .text(track), .text(flac.path)])
             let result: TrackResult
-            do { result = try encodeTrack(track, to: flac) } catch {
-                try? FileManager.default.removeItem(at: flac)
+            do {
+                try? FileManager.default.removeItem(at: partial) // an earlier pass's, never proved
+                result = try encodeTrack(track, to: partial, silence: silence)
+                try Durable.replace(flac, with: partial)
+            } catch {
+                try? FileManager.default.removeItem(at: partial)
                 throw error
             }
             try journal.run("""
               UPDATE uploads SET flac_bytes=?, flac_sha256=?, crc32c=? WHERE recording_id=? AND track=?
               """, [.int(result.bytes), .text(result.sha256), .text(result.crc32c), .text(id), .text(track)])
-            results.append(result)
+            return result
         }
-        try journal.setState(id, .encoded, from: [.sealed])
-        return results
 
-        func encodeTrack(_ track: String, to flac: URL) throws -> TrackResult {
+        func encodeTrack(_ track: String, to flac: URL, silence: Int64?) throws -> TrackResult {
             let encoder = try FLACCodec.Encoder(url: flac)
             var source = SHA256()
             let reader = TrackReader(segs.filter { $0.track == track && present[$0.id] == true }
-                .map { TrackReader.Source(url: URL(fileURLWithPath: $0.path), startSample: $0.startSample) })
+                .map { TrackReader.Source(url: URL(fileURLWithPath: $0.path), startSample: $0.startSample, frames: $0.framesFinal) })
             let emit: ([Int16]) throws -> Void = { chunk in
                 try cancel.check()
                 try encoder.write(chunk)
                 source.update(data: PCM.littleEndianBytes(chunk[...]))
             }
-            if track == "system", let alignment {
+            if var left = silence {
+                while left > 0 {
+                    let n = min(left, 65_536)
+                    try emit([Int16](repeating: 0, count: Int(n)))
+                    left -= n
+                }
+            } else if track == "system", let alignment {
                 try align(reader, reference: alignment.reference, track: alignment.system, maxFrames: maxFrames, emit)
             } else if let alignment {
                 try layOut(reader, alignment.reference, maxFrames: maxFrames, emit)
@@ -614,7 +735,7 @@ public enum Packager {
             }
             let written = encoder.samplesWritten
             encoder.finish()
-            guard written > 0 else { throw VoiceError.verification("no \(track) audio recorded") }
+            guard written > 0 else { throw NoSamples() }
             let decoded = try FLACCodec.decodedPCMDigest(flac, cancel: cancel)
             guard decoded.samples == written, decoded.sha256 == FileDigest.hex(source.finalize()) else {
                 throw VoiceError.verification("FLAC round trip mismatch on \(track)")
@@ -629,6 +750,23 @@ public enum Packager {
             try Durable.fullSync(flac)
             return TrackResult(track: track, samples: written, bytes: d.bytes, crc32c: d.crc32c, sha256: d.sha256)
         }
+    }
+
+    /// A track that gave no sample to encode.
+    struct NoSamples: Error {}
+
+    /// The FLAC `row` names, when it is the one an earlier pass proved: its journaled size,
+    /// SHA-256 and CRC32C (written only after the proof) match the file, and it is the voice
+    /// format. Nil when no proof was journaled, the file is absent, or it differs; a file that
+    /// cannot be read throws, since "could not find out" is never "not proved", and a proved
+    /// file is never encoded over.
+    static func provedFLAC(_ row: RecoveryJournal.UploadRow, cancel: Cancellation) throws -> TrackResult? {
+        guard row.flacBytes > 0, !row.sha256.isEmpty, !row.crc32c.isEmpty, try FileProbe.exists(row.flacPath) else { return nil }
+        let url = URL(fileURLWithPath: row.flacPath)
+        let d = try FileDigest.fileDigests(url, cancel: cancel)
+        guard d.bytes == row.flacBytes, d.sha256 == row.sha256, d.crc32c == row.crc32c,
+              let si = try FLACCodec.parseStreamInfo(url), si.isVoiceFormat else { return nil }
+        return TrackResult(track: row.track, samples: si.totalSamples, bytes: d.bytes, crc32c: d.crc32c, sha256: d.sha256)
     }
 
     /// Streams `reader` (the mic track) onto the common timeline: each stretch on one device

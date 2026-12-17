@@ -582,6 +582,9 @@ Checked only by hand or not at all, because tests cannot reach the hardware or s
   network loss;
 - how long a first sync of hundreds of transcripts takes now: one disk barrier per page
   is by construction, not measured;
+- that the library opens and scrolls a call of several thousand turns smoothly: the
+  transcript's rows are children of the detail's lazy stack, so only those on screen are
+  laid out, by construction; no long call has been opened in the running app;
 - the transcript replace's fallback for a volume that cannot swap (`RENAME_SWAP` answering
   `ENOTSUP`, such as some network or FAT volumes) and the hard-link fallback for one
   without `RENAME_EXCL`: the tests run on APFS, which has both, so only the swap path is

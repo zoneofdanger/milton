@@ -160,31 +160,15 @@ struct RecordingDetailView: View {
 
     var body: some View {
         ScrollView {
-            VStack(alignment: .leading, spacing: 18) {
-                if loading { ProgressView() }
-                if let loadError {
-                    Text(loadError).font(.caption).foregroundStyle(Theme.stampRed)
-                    Button("Try again") { Task { await load() } }.controlSize(.small)
+            // The transcript's rows are this lazy stack's own children, so a call of several
+            // thousand turns lays out only the rows on screen; everything above them is one
+            // eager block. The 4 + 4 below it makes the 8 a section puts under its title.
+            LazyVStack(alignment: .leading, spacing: 4) {
+                VStack(alignment: .leading, spacing: 18) {
+                    header
                 }
-                if let d = detail {
-                    Text(d.title ?? "Untitled recording").font(.title2.weight(.semibold))
-                    HStack(spacing: 12) {
-                        Text(ISO8601.date(d.recordedAt)?.formatted(date: .long, time: .shortened) ?? d.recordedAt)
-                        if let ms = d.durationMs { Text(clock(Double(ms) / 1000)) }
-                        Text(d.status)
-                    }
-                    .font(Theme.mono(11)).foregroundStyle(Theme.muted)
-                    actions(d)
-                    ActionNote(result: model.notes[key])
-                    if let tldr = d.summary?.tldr {
-                        section("TL;DR") { Text(tldr) }
-                    }
-                    if let md = d.summary?.markdown {
-                        section("Summary") { Text(Self.inertMarkdown(md)).textSelection(.enabled) }
-                    }
-                    section("Speakers") { speakers(d) }
-                    section("Transcript") { transcript(d) }
-                }
+                .padding(.bottom, 4)
+                if let d = detail { transcript(d) }
             }
             .padding(24)
             .frame(maxWidth: .infinity, alignment: .leading)
@@ -201,6 +185,34 @@ struct RecordingDetailView: View {
             }
         } message: {
             Text("Its transcript, summary and audio are removed from Milton and this Mac. Your own edits in ~/Transcripts stay.")
+        }
+    }
+
+    /// Everything above the transcript's rows, ending with the Transcript title.
+    @ViewBuilder private var header: some View {
+        if loading { ProgressView() }
+        if let loadError {
+            Text(loadError).font(.caption).foregroundStyle(Theme.stampRed)
+            Button("Try again") { Task { await load() } }.controlSize(.small)
+        }
+        if let d = detail {
+            Text(d.title ?? "Untitled recording").font(.title2.weight(.semibold))
+            HStack(spacing: 12) {
+                Text(ISO8601.date(d.recordedAt)?.formatted(date: .long, time: .shortened) ?? d.recordedAt)
+                if let ms = d.durationMs { Text(clock(Double(ms) / 1000)) }
+                Text(d.status)
+            }
+            .font(Theme.mono(11)).foregroundStyle(Theme.muted)
+            actions(d)
+            ActionNote(result: model.notes[key])
+            if let tldr = d.summary?.tldr {
+                section("TL;DR") { Text(tldr) }
+            }
+            if let md = d.summary?.markdown {
+                section("Summary") { Text(Self.inertMarkdown(md)).textSelection(.enabled) }
+            }
+            section("Speakers") { speakers(d) }
+            sectionTitle("Transcript")
         }
     }
 
@@ -250,10 +262,14 @@ struct RecordingDetailView: View {
 
     private func section<C: View>(_ title: String, @ViewBuilder _ content: () -> C) -> some View {
         VStack(alignment: .leading, spacing: 8) {
-            Text(title.uppercased()).font(Theme.mono(10, weight: .semibold)).foregroundStyle(Theme.muted)
-                .padding(.horizontal, 6).padding(.vertical, 2).background(Theme.sheetBar)
+            sectionTitle(title)
             content()
         }
+    }
+
+    private func sectionTitle(_ title: String) -> some View {
+        Text(title.uppercased()).font(Theme.mono(10, weight: .semibold)).foregroundStyle(Theme.muted)
+            .padding(.horizontal, 6).padding(.vertical, 2).background(Theme.sheetBar)
     }
 
     @ViewBuilder private func speakers(_ d: RecordingDetail) -> some View {
@@ -275,15 +291,15 @@ struct RecordingDetailView: View {
         }
     }
 
+    /// The transcript's rows, one per turn: placed straight in the body's lazy stack, not in
+    /// a container of their own, so only those on screen are laid out.
     @ViewBuilder private func transcript(_ d: RecordingDetail) -> some View {
         let names = Dictionary(uniqueKeysWithValues: d.speakers.map { ($0.id, $0.role == "self" ? "You" : $0.name) })
-        LazyVStack(alignment: .leading, spacing: 4) {
-            ForEach(d.segments, id: \.seq) { seg in
-                (Text("[\(clock(Double(seg.startMs) / 1000))] ").font(Theme.mono(11)).foregroundColor(Theme.muted)
-                    + Text("\(seg.speakerId.flatMap { names[$0] } ?? "Speaker"): ").bold()
-                    + Text(seg.text))
-                    .textSelection(.enabled)
-            }
+        ForEach(d.segments, id: \.seq) { seg in
+            (Text("[\(clock(Double(seg.startMs) / 1000))] ").font(Theme.mono(11)).foregroundColor(Theme.muted)
+                + Text("\(seg.speakerId.flatMap { names[$0] } ?? "Speaker"): ").bold()
+                + Text(seg.text))
+                .textSelection(.enabled)
         }
     }
 }

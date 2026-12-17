@@ -810,6 +810,9 @@ public final class CaptureEngine: @unchecked Sendable {
 
     // MARK: Tests
 
+    // Reached only through `@testable import` by the tests, which build in debug: never in a
+    // release build.
+    #if DEBUG
     /// Converters for the given formats, without touching a device. `probe`: the permission
     /// probe counts as running, so its buffers (`deliverForTesting(track: "probe", …)`) decide.
     func prepareForTesting(micFormat: AVAudioFormat, systemFormat: AVAudioFormat?, probe: Bool = false) throws {
@@ -851,6 +854,7 @@ public final class CaptureEngine: @unchecked Sendable {
         lifecycle.suspend()
         return { self.lifecycle.resume() }
     }
+    #endif
 }
 
 /// Microphone and system-audio permission state, read without prompting.

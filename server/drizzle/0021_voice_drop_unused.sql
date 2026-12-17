@@ -1,4 +1,4 @@
--- code-stopped-by: (the merged PR of agent/voice-hardening-server; set before this lands)
+-- code-stopped-by: #302
 -- Drops what no code uses (docs/voice.md): own-provider keys (voice_byok_keys,
 -- voice_accounts.byok_stt_provider and byok_stt_model, voice_recordings.used_byok,
 -- voice_usage_periods.byok_seconds and the byok_key_error status), named people

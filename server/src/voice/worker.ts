@@ -809,8 +809,8 @@ export function createVoiceWorker(
             console.log(stageWaitingLine(next.stage, "stalled"));
           if (next.overdueSeconds >= OVERDUE_LINE_SECONDS)
             console.log(stageOverdueLine(next.stage));
-          await enqueue(next, budget);
-          requeued++;
+          // A task of its name still queued was not requeued.
+          if (await enqueue(next, budget)) requeued++;
         });
     });
     let abandoned = 0;

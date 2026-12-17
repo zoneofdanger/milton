@@ -178,6 +178,7 @@ export function fakeTasks() {
         ...(at ? { at } : {}),
         name: taskName(stage, task, round),
       });
+      return true;
     },
   };
   return { queue, queued };

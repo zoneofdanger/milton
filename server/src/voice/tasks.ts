@@ -20,12 +20,13 @@ export interface TaskQueue {
    * once, under taskName (below). A task of that name already queued, or run
    * or given up on within about an hour, is no error: Cloud Tasks refuses a
    * second task of one name (409), and the first stands. `signal` bounds the
-   * call beside its own 10 s. */
+   * call beside its own 10 s. True when this call created the task, false
+   * when one of its name stood. */
   enqueue(
     stage: Stage,
     task: StageTask,
     options?: { at?: Date; round?: number; signal?: AbortSignal },
-  ): Promise<void>;
+  ): Promise<boolean>;
 }
 
 /** A stage task's name: its recording, stage and stage version, and for the
@@ -101,6 +102,7 @@ export function cloudTasks(options: {
       // 409: a task of this name exists (or existed recently): already queued.
       if (!response.ok && response.status !== 409)
         throw new GoogleError("tasks_error", response.status);
+      return response.ok;
     },
   };
 }

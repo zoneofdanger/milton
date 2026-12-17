@@ -196,7 +196,7 @@ test("a stage task is named for its recording, stage and version, carries the wo
     recording_id: "3f2b8c1e-7a4d-4e2f-9b6a-0c1d2e3f4a5b",
     stage_version: 2,
   };
-  await queue.enqueue("transcribe", task);
+  expect(await queue.enqueue("transcribe", task)).toBe(true);
   const sent = JSON.parse(String(calls[0]!.init.body)).task;
   expect(calls[0]!.url.href).toBe(
     "https://cloudtasks.googleapis.com/v2/projects/fictional-proj/locations/us-east4/queues/milton-voice/tasks",
@@ -224,8 +224,9 @@ test("a stage task is named for its recording, stage and version, carries the wo
   expect(JSON.parse(String(calls[1]!.init.body)).task.scheduleTime).toBe(
     "2026-12-16T20:30:00.000Z",
   );
+  // One of its name stands: no error, and not created.
   status = 409;
-  await queue.enqueue("transcribe", task);
+  expect(await queue.enqueue("transcribe", task)).toBe(false);
   status = 503;
   const error = await queue.enqueue("summarize", task).catch((e) => e);
   expect(error.message).toBe("tasks_error_503");

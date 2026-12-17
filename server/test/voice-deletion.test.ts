@@ -46,9 +46,11 @@ async function voiceDeletion() {
   // Every purge call, with whether the account's row still existed then.
   const calls: { phase: string; account: number }[] = [];
   // down: no answer. answers: replies given instead of the worker's.
+  // before: run before each call reaches the worker.
   const state = {
     down: false,
     answers: [] as unknown[],
+    before: undefined as ((phase: string) => Promise<void>) | undefined,
   };
   const voicePurge: VoicePurgeConfig = {
     url: "http://127.0.0.1:9",
@@ -62,6 +64,7 @@ async function voiceDeletion() {
           await local.db.query(sql`SELECT 1 FROM users WHERE id=${userId}`)
         ).length,
       });
+      await state.before?.(phase);
       const given = state.answers.shift();
       if (given === undefined) return worker(new Request(input, init));
       return Response.json(given);
@@ -247,6 +250,43 @@ test("not finished is no error: the phase waits for the next run, one call a run
   } finally {
     errors.mockRestore();
     for (const spy of others) spy.mockRestore();
+    await fixture.dispose();
+  }
+}, 30000);
+
+test("objects left after the erase: the post-erase answers not finished, so the deletion is incomplete, native cleanup waits and storage_purged_at stays null; the next run completes it", async () => {
+  const { fixture, gcs, state, confirm, finish, purgeRow, userId } =
+    await voiceDeletion();
+  const native = async () =>
+    (
+      await fixture.local.db.query<{ app: string; native: string }>(
+        sql`SELECT l.progress AS app,f.progress AS native FROM milton_app.lifecycle l JOIN milton_guard.fixture_operation f ON f.operation_id=l.operation_id::text`,
+      )
+    )[0];
+  try {
+    expect((await confirm()).status).toBe(202);
+    // A late write found by the post-erase, which this run cannot delete.
+    const late = `stt-raw/${userId}/${crypto.randomUUID()}/mic-0.flac`;
+    state.before = async (phase) => {
+      if (phase !== "post-erase") return;
+      await gcs.client.write(late, new Uint8Array(10));
+      gcs.limits.deletePrefix = 0;
+    };
+    expect(await finish()).toEqual({ found: 1, finished: 0, failed: 0 });
+    expect((await fixture.remains()).account).toBe(0);
+    expect(await purgeRow()).toEqual({ pre: true, purged: false });
+    expect(await native()).toEqual({
+      app: "writing-erased",
+      native: "refused",
+    });
+    expect([...gcs.objects.keys()]).toEqual([late]);
+    state.before = undefined;
+    gcs.limits.deletePrefix = Number.POSITIVE_INFINITY;
+    expect(await finish()).toEqual({ found: 1, finished: 1, failed: 0 });
+    expect(await purgeRow()).toEqual({ pre: true, purged: true });
+    expect(await native()).toEqual({ app: "complete", native: "complete" });
+    expect(gcs.objects.size).toBe(0);
+  } finally {
     await fixture.dispose();
   }
 }, 30000);

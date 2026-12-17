@@ -496,6 +496,12 @@ export async function transcribeRecording(
         // cut off remembers it was; a window or piece refused (blocked)
         // remembers that, so the person's Retry within the bucket's one day
         // fails it again without paying (docs/voice.md, known limit).
+        // A known gap: a call stopped before its reply arrived (the stage's
+        // deadline, a dropped connection) counts nothing, though the
+        // provider may have billed the audio it read. The count is the
+        // fair-use cap's soft guard on cost, not billing; WINDOW_CALL_BASE_MS
+        // and its per-minute allowance keep a call from starting that the
+        // deadline would cut off, which bounds how often that happens.
         if (replyArrived(error)) {
           const seconds = sentMs(w) / 1000;
           track.spent += seconds;

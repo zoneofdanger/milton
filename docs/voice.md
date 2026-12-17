@@ -339,7 +339,12 @@ once its windows end (detached, not left for the collector).
   so the paid transcript is kept. If all three fail, those seconds are not counted and
   one `voice_usage` line is logged (class and code, no account or recording). The cost
   is an undercount of that call's Gemini seconds: the count is the fair-use cap's soft
-  limit and a record of provider spend, and billing does not read it. Publishing settles only
+  limit and a record of provider spend, and billing does not read it. A known gap of the
+  same kind: a call stopped before its reply arrived (the stage's deadline, a dropped
+  connection) counts nothing, though Vertex AI may bill the audio it read; no window
+  starts that its estimated time (`WINDOW_CALL_BASE_MS` plus
+  `WINDOW_CALL_MS_PER_AUDIO_MINUTE`) would carry past the deadline, which keeps it rare.
+  Not measured. Publishing settles only
   the recorded seconds, on what the provider counted and never more than reserved. With
   `delete_after_stt` the audio is then claimed, deleted with the windows, and recorded
   gone (`storage_cleared_at`) only once all deletes succeeded; otherwise the reaper

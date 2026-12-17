@@ -116,6 +116,11 @@ export const CLEANUP_STORAGE_MS = 40_000;
  * cascade from users could outrun its 20 s timeout on a large account and
  * never finish. */
 export const PURGE_ROW_BATCH = 50;
+/** How far past its budget a purge call's prefix delete may run before it
+ * is stopped: one prefix's deletes (DELETE_PREFIX_LIMIT, about 30 s at
+ * DELETE_CONCURRENCY, gcs.ts), the batch PURGE_TIMEOUT_MS (purge-client.ts)
+ * allows to be begun just before the budget ran out. */
+export const PURGE_PREFIX_GRACE_MS = 30_000;
 /** Recordings one reap pass looks at, of each kind. */
 export const REAP_BATCH = 50;
 /** Objects one list page checks (1,000, the most Cloud Storage returns),
@@ -597,6 +602,9 @@ export function createVoiceWorker(
     const deadline = Date.now() + PURGE_BUDGET_MS;
     const spent = () => Date.now() >= deadline;
     const unfinished = () => reply({ finished: false });
+    // Stops a prefix's deletes that outrun the budget's grace; what they
+    // deleted stays deleted.
+    const stop = AbortSignal.timeout(PURGE_BUDGET_MS + PURGE_PREFIX_GRACE_MS);
     // Only a deletion of this account at this phase's step: anything else
     // touches nothing.
     if (!(await store.verifyPurgeOperation(operationId, userId, phase)))
@@ -631,14 +639,21 @@ export function createVoiceWorker(
     }
     // A prefix past DELETE_PREFIX_LIMIT (gcs.ts) says what remains, and the
     // next pass goes on. The budget is checked before each prefix (the
-    // first's by the check after a pass) and each row batch, so a call
-    // answers not finished within PURGE_TIMEOUT_MS instead of being cut off.
+    // first's by the check after a pass) and each row batch, and a prefix's
+    // deletes stop PURGE_PREFIX_GRACE_MS past it, so a call answers not
+    // finished within PURGE_TIMEOUT_MS instead of being cut off.
     for (;;) {
       let remaining = 0;
       let deleted = 0;
       for (const [n, prefix] of accountPrefixes(userId).entries()) {
         if (n > 0 && spent()) return unfinished();
-        const prefixResult = await deps.gcs.deletePrefix(prefix);
+        let prefixResult;
+        try {
+          prefixResult = await deps.gcs.deletePrefix(prefix, { signal: stop });
+        } catch (error) {
+          if (stoppedByBudget(error, stop.aborted)) return unfinished();
+          throw error;
+        }
         remaining += prefixResult.remaining;
         deleted += prefixResult.deleted;
       }

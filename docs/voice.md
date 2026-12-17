@@ -467,7 +467,8 @@ Two phases, each called until finished and then recorded once:
   prefixes at once, and the deletion goes on only when nothing is left.
 
 **Answers.** 200 `{"finished":true}` once nothing is left; 200 `{"finished":false}`,
-keeping what it did, when `PURGE_BUDGET_MS` is spent or a pass deleted none of what it
+keeping what it did, when `PURGE_BUDGET_MS` is spent, a prefix's deletes ran
+`PURGE_PREFIX_GRACE_MS` past it and were stopped, or a pass deleted none of what it
 found. A 5xx means something is wrong.
 
 - The client (`purge-client.ts`) counts a phase finished only on `{"finished":true}`;
@@ -591,7 +592,8 @@ Each constant's comment gives its derivation. What sizes it:
   - `STAGE_TIMEOUT_MS`, `STAGE_TAIL_MS`, `CLEANUP_STORAGE_MS`: inside the request
     timeout (tested).
   - `PURGE_ROW_BATCH`: one statement far inside the statement timeout (measured
-    locally).
+    locally). `PURGE_PREFIX_GRACE_MS`: one prefix's deletes begun as the budget ran
+    out.
   - `REAP_ITEMS_BUDGET_MS`, `ORPHAN_BUDGET_MS`: inside Cloud Scheduler's deadline.
   - `ORPHAN_PAGE_SIZE` (Cloud Storage's largest page), `ORPHAN_MAX_PAGES`: the bucket
     walked within a day. `ORPHAN_DELETE_CAP`: what a misjudging pass could remove.

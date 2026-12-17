@@ -511,7 +511,8 @@ spend without bound.
   (`operation_id`), and the worker answers 403 and touches nothing unless the database
   shows that deletion of that account at the phase's step (pre-erase: Stripe ended, or
   writing erased with no pre-erase on record; post-erase: writing erased). Account
-  deletion calls the worker twice:
+  deletion calls the worker in two phases, each called until it finishes (up to
+  `PURGE_CALLS_PER_PHASE` calls a phase in one attempt) and then recorded once:
   - pre-erase, after Stripe and before the account's rows are erased: the account is
     marked `deleting` and, at that first marking only, the stage version of every
     recording leased or in a stage moves on, so no request writes and no stage

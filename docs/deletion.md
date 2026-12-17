@@ -46,8 +46,9 @@ covers:
   check, and the deletion confirms the storage gone only from a sweep begun after any
   such write could land. For an account, the pre-erase marks it deleting and, when
   anything could have been in flight, is not finished until `ACCOUNT_SETTLE_SECONDS`
-  have passed since that marking (the longest such write plus a margin; its next call
-  sweeps again after them), and the post-erase sweeps once more after the erase; for a
+  have passed since that marking (the longest such write plus a margin; it sweeps and
+  deletes nothing until then, and the call after them sweeps), and the post-erase
+  sweeps once more after the erase; for a
   recording, the reaper's clear begins `RECORDING_SETTLE_SECONDS` after it was deleted
   (both in `server/src/voice/store.ts`; [voice](voice.md#deletion)).
 

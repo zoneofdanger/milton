@@ -316,7 +316,7 @@ final class CrashRecoveryTests: TempDirTestCase {
             // Never sealed, so cut short at a moment nothing recorded: held for the person.
             XCTAssertEqual(try j.recording(id)?.state, .damaged)
             XCTAssertEqual(try j.recording(id)?.sealedReason, .interrupted)
-            XCTAssertTrue(try j.segments(id).contains { $0.state == "open" }, "no file touched until the person chooses")
+            XCTAssertTrue(try j.segments(id).contains { $0.state == .open }, "no file touched until the person chooses")
             _ = try CrashRecovery.recover(j, id, acceptDamage: true, cancel: Cancellation()) // Upload anyway
             XCTAssertEqual(try j.recording(id)?.state, .sealed)
             for t in ["mic", "system"] {
@@ -353,7 +353,7 @@ final class CrashRecoveryTests: TempDirTestCase {
             return s.id
         }()
         let segs = try j.segments(id)
-        XCTAssertEqual(segs.map(\.state), ["sealed", "open"])
+        XCTAssertEqual(segs.map(\.state), [.sealed, .open])
         let sealedURL = URL(fileURLWithPath: segs[0].path), openURL = URL(fileURLWithPath: segs[1].path)
         var bytes = try Data(contentsOf: sealedURL)
         bytes[100] ^= 0xFF
@@ -367,7 +367,7 @@ final class CrashRecoveryTests: TempDirTestCase {
         XCTAssertEqual(rec.state, .damaged)
         XCTAssertTrue(rec.lastError?.contains("changed") == true)
         XCTAssertEqual([try Data(contentsOf: sealedURL), try Data(contentsOf: openURL)], before, "no file touched")
-        XCTAssertEqual(try j.segments(id).map(\.state), ["sealed", "open"])
+        XCTAssertEqual(try j.segments(id).map(\.state), [.sealed, .open])
 
         let backend = FakeVoiceBackend()
         let manager = UploadManager(journal: j, api: VoiceAPIClient(baseURL: URL(string: "https://voice.test")!, transport: backend, auth: StaticAuth()),
@@ -400,7 +400,7 @@ final class CrashRecoveryTests: TempDirTestCase {
         XCTAssertTrue(try j.recording(id)?.lastError?.contains("cannot be read") == true)
         XCTAssertThrowsError(try CrashRecovery.recover(j, id, acceptDamage: true, cancel: Cancellation()))
         XCTAssertEqual(try j.recording(id)?.state, .damaged)
-        XCTAssertEqual(try j.segments(id).map(\.state), ["open"], "nothing recovered from it")
+        XCTAssertEqual(try j.segments(id).map(\.state), [.open], "nothing recovered from it")
 
         try j.setState(id, .sealed, from: [.damaged])
         XCTAssertThrowsError(try Packager.encode(j, id, cancel: Cancellation()))
@@ -731,7 +731,7 @@ final class LocalStoreTests: TempDirTestCase {
         let held = try XCTUnwrap(j.recording(bad.id))
         XCTAssertEqual(held.state, .damaged)
         XCTAssertTrue(held.lastError?.contains("cannot be read") == true, held.lastError ?? "")
-        XCTAssertEqual(try j.segments(bad.id).map(\.state), ["sealed", "open"], "nothing recovered from it")
+        XCTAssertEqual(try j.segments(bad.id).map(\.state), [.sealed, .open], "nothing recovered from it")
         XCTAssertEqual(try j.recording(good.id)?.state, .damaged)
         XCTAssertEqual(try j.recording(good.id)?.sealedReason, .interrupted)
         let after = try await store.snapshot()

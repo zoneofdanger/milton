@@ -267,7 +267,7 @@ final class AudioCoreTests: TempDirTestCase {
         for t in ["mic", "system"] { XCTAssertEqual(Double(report.framesPerTrack[t] ?? 0), 16_000, accuracy: 2, "\(t) whole, tail included") }
         XCTAssertEqual(try j.recording(s.id)?.state, .sealed)
         XCTAssertEqual(try j.recording(s.id)?.sealedReason, .willSleep)
-        XCTAssertEqual(try j.segments(s.id).map(\.state), ["sealed", "sealed"])
+        XCTAssertEqual(try j.segments(s.id).map(\.state), [.sealed, .sealed])
         XCTAssertTrue(s.sealed)
     }
 
@@ -387,7 +387,7 @@ final class AudioCoreTests: TempDirTestCase {
         XCTAssertEqual(r.sealedReason, .sleepInterrupted)
         XCTAssertEqual(r.lastError, "the Mac went to sleep before the last audio was written")
         XCTAssertTrue(s.sealed)
-        XCTAssertEqual(try j.segments(s.id).map(\.state), ["sealed"], "what reached the disk is sealed")
+        XCTAssertEqual(try j.segments(s.id).map(\.state), [.sealed], "what reached the disk is sealed")
     }
 
     /// A sleep while the device queue is still busy (a start bringing the devices up): the
@@ -412,7 +412,7 @@ final class AudioCoreTests: TempDirTestCase {
         let r = try XCTUnwrap(j.recording(s.id))
         XCTAssertEqual(r.state, .damaged)
         XCTAssertEqual(r.sealedReason, .sleepInterrupted)
-        XCTAssertEqual(try j.segments(s.id).map(\.state), ["sealed"])
+        XCTAssertEqual(try j.segments(s.id).map(\.state), [.sealed])
     }
 
     /// While a stalled write from an interrupted sleep seal still runs, neither the wake's
@@ -511,7 +511,7 @@ final class AudioCoreTests: TempDirTestCase {
         XCTAssertEqual(rec.state, .damaged)
         XCTAssertEqual(rec.sealedReason, .captureFailed)
         let first = try XCTUnwrap(j.segments(s.id).first)
-        XCTAssertEqual(first.state, "sealed")
+        XCTAssertEqual(first.state, .sealed)
         XCTAssertTrue(FileManager.default.fileExists(atPath: first.path), "what was written is kept")
         _ = try engine.stop(reason: .userStop)
         XCTAssertEqual(try j.recording(s.id)?.state, .damaged, "a later Stop never seals it as whole")

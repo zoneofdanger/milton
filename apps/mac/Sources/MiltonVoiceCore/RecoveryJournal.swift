@@ -100,6 +100,26 @@ public enum HoldReason: String, Sendable, CaseIterable {
     public var state: RecordingState { self == .retryLimit ? .needsAttention : .deletedOnServer }
 }
 
+/// Where one segment file is (`segments.state`): a closed set the journal's schema checks,
+/// so code that picks audio by it never meets a value it does not know.
+public enum SegmentState: String, Sendable, CaseIterable {
+    /// Being written, or left unsealed by a crash: only its durable frames are counted.
+    case open
+    /// Sealed by its writer, with its final frame count and SHA-256.
+    case sealed
+    /// An open segment the person's Upload anyway recovered, with its frames and SHA-256.
+    case recovered
+
+    /// Holds finished audio, with a final frame count and SHA-256 to check it against: the
+    /// only segments packaging reads.
+    public var holdsFinishedAudio: Bool {
+        switch self {
+        case .sealed, .recovered: true
+        case .open: false
+        }
+    }
+}
+
 public enum CaptureMode: String, Sendable, Codable, CaseIterable {
     case dualTrack = "dual_track", micOnly = "mic_only"
     public var tracks: [String] { self == .dualTrack ? ["mic", "system"] : ["mic"] }
@@ -222,8 +242,9 @@ public final class RecoveryJournal: @unchecked Sendable {
         }
     }
 
-    /// The `sealed_reason` and `hold_reason` checks are written from `SealedReason` and
-    /// `HoldReason` themselves, so the schema always allows exactly the values the code knows.
+    /// The `sealed_reason`, `hold_reason` and segment `state` checks are written from
+    /// `SealedReason`, `HoldReason` and `SegmentState` themselves, so the schema always allows
+    /// exactly the values the code knows.
     static let schema = """
     CREATE TABLE meta(key TEXT PRIMARY KEY, value TEXT NOT NULL);
     CREATE TABLE recordings(
@@ -248,7 +269,7 @@ public final class RecoveryJournal: @unchecked Sendable {
       recording_id TEXT NOT NULL REFERENCES recordings(id),
       track TEXT NOT NULL CHECK (track IN ('mic','system')), seq INTEGER NOT NULL,
       path TEXT NOT NULL, start_sample INTEGER NOT NULL,
-      state TEXT NOT NULL CHECK (state IN ('open','sealed','recovered')),
+      state TEXT NOT NULL CHECK (state IN (\(SegmentState.allCases.map { "'\($0.rawValue)'" }.joined(separator: ",")))),
       frames_durable INTEGER NOT NULL DEFAULT 0, frames_final INTEGER, sha256 TEXT,
       UNIQUE(recording_id, track, seq));
     CREATE TABLE anchors(
@@ -962,15 +983,20 @@ public final class RecoveryJournal: @unchecked Sendable {
     // MARK: Segments, anchors, route changes
 
     public struct SegmentRow: Sendable {
-        public var id: Int64, track: String, seq: Int64, path: String, startSample: Int64, state: String
+        public var id: Int64, track: String, seq: Int64, path: String, startSample: Int64, state: SegmentState
         public var framesDurable: Int64, framesFinal: Int64?, sha256: String?
     }
 
+    /// A row whose state is not a `SegmentState` (the schema allows none) throws rather than
+    /// being read as some state, so no segment is ever picked or left out by a guess.
     public func segments(_ recordingID: String) throws -> [SegmentRow] {
         try query("SELECT id, track, seq, path, start_sample, state, frames_durable, frames_final, sha256 FROM segments WHERE recording_id=? ORDER BY track, seq",
                   [.text(recordingID)]).map {
-            SegmentRow(id: $0[0].int!, track: $0[1].text!, seq: $0[2].int!, path: $0[3].text!, startSample: $0[4].int!,
-                       state: $0[5].text!, framesDurable: $0[6].int!, framesFinal: $0[7].int, sha256: $0[8].text)
+            guard let state = $0[5].text.flatMap(SegmentState.init(rawValue:)) else {
+                throw VoiceError.sqlite("segment \($0[0].int ?? -1) has a state this build does not know")
+            }
+            return SegmentRow(id: $0[0].int!, track: $0[1].text!, seq: $0[2].int!, path: $0[3].text!, startSample: $0[4].int!,
+                              state: state, framesDurable: $0[6].int!, framesFinal: $0[7].int, sha256: $0[8].text)
         }
     }
 

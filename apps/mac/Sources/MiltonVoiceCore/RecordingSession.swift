@@ -80,8 +80,8 @@ public final class RecordingSession: @unchecked Sendable {
         let seq = seqs[track]! + 1
         seqs[track] = seq
         let url = directory.appendingPathComponent("\(track)-\(String(format: "%05d", seq)).caf")
-        let row = try journal.run("INSERT INTO segments(recording_id, track, seq, path, start_sample, state) VALUES(?,?,?,?,?, 'open')",
-                                  [.text(id), .text(track), .int(seq), .text(url.path), .int(totals[track]!)])
+        let row = try journal.run("INSERT INTO segments(recording_id, track, seq, path, start_sample, state) VALUES(?,?,?,?,?,?)",
+                                  [.text(id), .text(track), .int(seq), .text(url.path), .int(totals[track]!), .text(SegmentState.open.rawValue)])
         let w = try CAFSegmentWriter(url: url)
         #if DEBUG
         w.writeGranularity = writeGranularity
@@ -99,8 +99,8 @@ public final class RecordingSession: @unchecked Sendable {
         guard let w = writers[track] else { return }
         try w.seal() // idempotent
         let sha = try FileDigest.sha256Hex(smallFile: w.url)
-        try journal.run("UPDATE segments SET state='sealed', frames_durable=?, frames_final=?, sha256=? WHERE id=?",
-                        [.int(w.framesWritten), .int(w.framesWritten), .text(sha), .int(rowIDs[track]!)])
+        try journal.run("UPDATE segments SET state=?, frames_durable=?, frames_final=?, sha256=? WHERE id=?",
+                        [.text(SegmentState.sealed.rawValue), .int(w.framesWritten), .int(w.framesWritten), .text(sha), .int(rowIDs[track]!)])
         writers[track] = nil
     }
 
@@ -375,7 +375,7 @@ public enum CrashRecovery {
                 // Absent only when the system says there is no such file (`FileProbe`).
                 let exists = try FileProbe.exists(s.path)
                 switch s.state {
-                case "sealed", "recovered":
+                case .sealed, .recovered:
                     if !exists {
                         r.missingSegments += 1
                         problems.append("\(url.lastPathComponent) missing")
@@ -383,7 +383,7 @@ public enum CrashRecovery {
                         r.sealedChecksumFailures += 1
                         problems.append("\(url.lastPathComponent) changed")
                     }
-                case "open":
+                case .open:
                     // An open row whose file never appeared lost nothing unless frames were durable.
                     let found = exists ? try CAFSegment.inspect(url) : nil
                     if let found, !found.headerValid, found.tornBytesDropped > CAFSegmentWriter.headerBytes {
@@ -401,7 +401,6 @@ public enum CrashRecovery {
                         r.lostBelowDurableMark += s.framesDurable - frames
                         if exists { problems.append("\(url.lastPathComponent) short of its durable frames") }
                     }
-                default: continue
                 }
             } catch is CancellationError {
                 throw CancellationError()
@@ -438,11 +437,11 @@ public enum CrashRecovery {
         }
         for s in segs {
             let url = URL(fileURLWithPath: s.path)
-            if s.state == "sealed" || s.state == "recovered" {
+            if s.state.holdsFinishedAudio {
                 r.framesPerTrack[s.track, default: 0] += s.framesFinal ?? 0
                 continue
             }
-            guard s.state == "open" else { continue }
+            guard s.state == .open else { continue }
             try cancel.check()
             var frames: Int64 = 0
             // Proven absent, or it throws: a file that may be there is never recovered as empty.
@@ -453,7 +452,8 @@ public enum CrashRecovery {
                 r.tornBytesDropped += res.tornBytesDropped
             }
             let sha = exists ? try FileDigest.sha256Hex(url, cancel: cancel) : ""
-            try journal.run("UPDATE segments SET state='recovered', frames_final=?, sha256=? WHERE id=?", [.int(frames), .text(sha), .int(s.id)])
+            try journal.run("UPDATE segments SET state=?, frames_final=?, sha256=? WHERE id=?",
+                            [.text(SegmentState.recovered.rawValue), .int(frames), .text(sha), .int(s.id)])
             r.segmentsRecovered += 1
             r.framesPerTrack[s.track, default: 0] += frames
         }
@@ -572,7 +572,7 @@ public enum Packager {
         /// looked at is never nothing: it is held below, kept as found.
         func holdsNothing(_ s: RecoveryJournal.SegmentRow) -> Bool {
             if CrashRecovery.provenEmpty([s]) { return true }
-            guard accepted, s.state == "sealed" || s.state == "recovered" else { return false }
+            guard accepted, s.state.holdsFinishedAudio else { return false }
             if (s.framesFinal ?? 0) == 0 { return true }
             let found: stat?
             do { found = try FileProbe.status(s.path) } catch { return false } // could not find out
@@ -583,7 +583,7 @@ public enum Packager {
         // Only sealed and recovered segments are read below: one still `open` in the journal
         // would be left out of the FLAC unmarked. Unless it provably holds nothing, the
         // recording is held; Upload anyway recovers it first.
-        let unsealed = segs.filter { $0.state == "open" }
+        let unsealed = segs.filter { !$0.state.holdsFinishedAudio }
         if !unsealed.isEmpty, !CrashRecovery.provenEmpty(unsealed) {
             try holdUnreadable(unsealed.map { URL(fileURLWithPath: $0.path).lastPathComponent + " was never sealed" }.joined(separator: "; "))
         }
@@ -626,7 +626,7 @@ public enum Packager {
         var problems: [String] = []
         var unreadable: [String] = []
         var present: [Int64: Bool] = [:]
-        for s in segs where (s.state == "sealed" || s.state == "recovered") && proved[s.track] == nil {
+        for s in segs where s.state.holdsFinishedAudio && proved[s.track] == nil {
             let url = URL(fileURLWithPath: s.path)
             try cancel.check()
             do {

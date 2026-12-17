@@ -371,7 +371,7 @@ public actor UploadManager {
     /// `CancellationError`, and a journal or a segment that cannot be read throws its error,
     /// so none of them is mistaken for changed audio.
     static func segmentsIntact(_ journal: RecoveryJournal, _ id: String, cancel: Cancellation) throws -> Bool {
-        let segs = try journal.segments(id).filter { $0.state == "sealed" || $0.state == "recovered" }
+        let segs = try journal.segments(id).filter(\.state.holdsFinishedAudio)
         guard !segs.isEmpty else { return false }
         for s in segs {
             try cancel.check()

@@ -603,15 +603,18 @@ final class AppModel {
         if !confirmed { await verifyAccount() }
         guard signedIn != nil, let accountKey, let uploads else { return }
         uploadPasses += 1
+        var touched = true
         do {
-            try await uploads.processPending(accountKey: accountKey)
+            touched = !(try await uploads.processPending(accountKey: accountKey)).isEmpty
             uploadFailure = nil
         } catch {
             uploadFailure = Self.describe(error) // shown as the upload status
         }
         uploadPasses -= 1
         await refreshAuthState()
-        await refreshLocal()
+        // What the upload pass did is shown now, while sync runs. A pass that drove no
+        // recording changed nothing since the read above, and sync reads again when it ends.
+        if touched { await refreshLocal() }
         await syncNow()
     }
 
@@ -651,10 +654,15 @@ final class AppModel {
 
     private func runSync(retryParked: Bool) async -> ActionResult {
         guard signedIn != nil, accountKey != nil, let sync else { return .ok }
+        let pass: Result<TranscriptSyncEngine.Report, Error>
+        do { pass = .success(try await sync.syncNow(retryParked: retryParked)) } catch { pass = .failure(error) }
+        // One read after the pass, on success and failure alike: an account change here
+        // reads that account's library itself (`showAuthState`).
+        await refreshAuthState()
+        await refreshLocal()
         let result: ActionResult
         do {
-            let r = try await sync.syncNow(retryParked: retryParked)
-            await refreshLocal()
+            let r = try pass.get()
             if parkedTranscripts > 0 {
                 result = .failed("\(parkedTranscripts) transcript(s) could not be saved in the transcripts folder. Fix the "
                     + "problem, then choose Sync Now in Settings to try them again.")
@@ -670,8 +678,6 @@ final class AppModel {
         } catch VoiceError.signedOut(let why) {
             result = .failed(why)
         } catch { result = .failed("Sync failed: \(Self.describe(error))") }
-        await refreshAuthState()
-        await refreshLocal()
         return result
     }
 

@@ -230,6 +230,21 @@ final class TranscriptSyncTests: TempDirTestCase {
         XCTAssertEqual(try read(root.appendingPathComponent(".trash/2026-12-15-1205-abcdef12.md")), "v1\n", "Milton's last version is trashed")
         XCTAssertEqual(try names(month), ["2026-12-15-1205-abcdef12.conflict-20261216-115320.md", "2026-12-15-1205-abcdef12.md"])
         XCTAssertEqual(try read(file), "v2\n")
+
+        // A folder the sweep could not read keeps it due: the engine's next run looks again.
+        let hidden = root.appendingPathComponent("2025/01")
+        try FileManager.default.createDirectory(at: hidden, withIntermediateDirectories: true)
+        let orphan = hidden.appendingPathComponent(".2025-01-02-0304-abcdef12.md.milton-11223344.tmp")
+        try "never placed\n".write(to: orphan, atomically: false, encoding: .utf8)
+        try FileManager.default.setAttributes([.posixPermissions: 0], ofItemAtPath: hidden.path)
+        defer { try? FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: hidden.path) }
+        let e3 = try engine(j)
+        _ = try await sync(e3, item(2, "v2\n"))
+        try FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: hidden.path)
+        XCTAssertTrue(FileManager.default.fileExists(atPath: orphan.path), "not swept: it could not be seen")
+        _ = try await sync(e3, item(2, "v2\n"))
+        XCTAssertFalse(FileManager.default.fileExists(atPath: orphan.path), "the next run swept it")
+        XCTAssertEqual(try read(root.appendingPathComponent(".trash/2025-01-02-0304-abcdef12.md")), "never placed\n")
     }
 
     /// A transcripts folder on a volume that cannot swap atomically (or rename without

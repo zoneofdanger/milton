@@ -411,7 +411,8 @@ only in its own state.
   folder. On failure sync writes nothing, and the app says "Milton Voice cannot keep
   transcripts in this folder. Choose a folder on this Mac's disk."
 - A temp file a crash left (`.<name>.milton-XXXXXXXX.tmp`) is settled as a displaced file
-  at an engine's first run, and again only after a swap, trash move or temp removal fails.
+  at an engine's first run, and again only after a swap, trash move or temp removal fails,
+  or a sweep that could not read every folder or manifest (the next run, not the same one).
 - On a deletion an unmodified file moves to `.trash/` and an edited one stays
   (`tombstoned_local_edit`); a file saved during the move goes back. Audio the journal holds under that id is never deleted (a
   folder that cannot be looked at counts as holding audio): it uploads again under a new

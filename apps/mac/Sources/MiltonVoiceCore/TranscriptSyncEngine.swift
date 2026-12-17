@@ -255,8 +255,10 @@ public actor TranscriptSyncEngine {
         guard try stillValid() else { return Report() }
         var report = Report()
         if leftoversPossible {
-            leftoversPossible = false // set again by a failure during the sweep itself
-            settleLeftovers(scope: scope, into: &report)
+            // Set again by a failure during the sweep itself, and kept when the sweep could
+            // not look everywhere: the next run sweeps again (this one does not retry).
+            leftoversPossible = false
+            if !settleLeftovers(scope: scope, into: &report) { leftoversPossible = true }
         }
         /// One page after `seq`, or nil when the pass must stop quietly (account or folder
         /// changed, or cancelled).
@@ -679,19 +681,29 @@ public actor TranscriptSyncEngine {
     /// version, or there is none and sync never wrote one), goes to `.trash`; anything else
     /// may be the person's save and is kept beside the transcript as a conflict file and
     /// reported. Runs at the start of a run that may find one (`leftoversPossible`), when this
-    /// engine is writing nothing (one run at a time); a folder that cannot be listed is
-    /// skipped, never fails the run.
-    private func settleLeftovers(scope: RecoveryJournal.SyncScope, into report: inout Report) {
+    /// engine is writing nothing (one run at a time); a folder that cannot be listed, or a
+    /// leftover whose manifest cannot be read, is skipped, never fails the run. Returns
+    /// whether it looked everywhere: false after any of those, so a later run sweeps again.
+    private func settleLeftovers(scope: RecoveryJournal.SyncScope, into report: inout Report) -> Bool {
         let fm = FileManager.default
-        guard let walk = fm.enumerator(at: root, includingPropertiesForKeys: nil, options: [], errorHandler: { _, _ in true })
-        else { return }
+        let unread = OSAllocatedUnfairLock(initialState: false)
+        guard let walk = fm.enumerator(at: root, includingPropertiesForKeys: nil, options: [], errorHandler: { _, _ in
+            unread.withLock { $0 = true }
+            return true // go on with the rest
+        }) else { return false }
+        var complete = true
         let trash = root.appendingPathComponent(".trash").standardizedFileURL.path
         while let found = walk.nextObject() as? URL {
             let path = found.standardizedFileURL.path
             if path == trash { walk.skipDescendants(); continue }
             guard let name = Self.transcriptName(ofLeftover: found.lastPathComponent) else { continue }
             let url = found.deletingLastPathComponent().appendingPathComponent(name)
-            let manifest = (try? journal.manifest(relativePath: Self.relative(url, to: root), in: scope)) ?? nil
+            // A journal that cannot be read says nothing about whose file it is: left for later.
+            let manifest: RecoveryJournal.ManifestRow?
+            do { manifest = try journal.manifest(relativePath: Self.relative(url, to: root), in: scope) } catch {
+                complete = false
+                continue
+            }
             let last = manifest?.lastSyncedSHA256
             // Milton wrote it; it holds Milton's new version unless a swap put the old one in it.
             var miltons = false
@@ -705,6 +717,7 @@ public actor TranscriptSyncEngine {
                 report.displacedEdits.append(Self.relative(kept, to: root))
             }
         }
+        return complete && !unread.withLock { $0 }
     }
 
     /// The transcript a leftover file belongs to, from its name: `.<name>.milton-<8>.tmp`;

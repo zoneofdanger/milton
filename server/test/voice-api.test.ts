@@ -1248,6 +1248,26 @@ test("each Gemini call counts as it returns, a reply that arrives counts even un
       status: "retry",
     });
     expect(await gemini()).toBe(6);
+    // A reply refused as blocked was paid for and fails at once; the
+    // person's Retry fails it again from its kept marker, paying nothing.
+    let refused = 0;
+    f.provider.provider.transcribeTrack = async () => {
+      refused++;
+      throw new TranscriptionError("blocked", false, undefined, true);
+    };
+    const blocked = await f.upload(token, { mic });
+    await f.call(token, "POST", `/v1/recordings/${blocked.id}/finalize`);
+    expect((await f.runTask(f.tasks.queued.length - 1)).body).toEqual({
+      status: "failed",
+    });
+    expect(await gemini()).toBe(8);
+    expect(
+      (await f.call(token, "POST", `/v1/recordings/${blocked.id}/retry`)).body,
+    ).toEqual({ status: "transcribing" });
+    expect((await f.runTask(f.tasks.queued.length - 1)).body).toEqual({
+      status: "failed",
+    });
+    expect([refused, await gemini()]).toEqual([1, 8]);
   } finally {
     printed.mockRestore();
     await f.local.dispose();

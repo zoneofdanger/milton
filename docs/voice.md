@@ -290,8 +290,12 @@ once its windows end (detached, not left for the collector).
   audio seconds as sent, whatever was wrong with the reply (cut off, blocked, unreadable,
   or stopped by a deadline while its body was read), as the provider billed it; an
   error status counts nothing. A cut-off whole window's kept marker sends a retry
-  straight to the pieces. Then it stitches
-  each track's speakers.
+  straight to the pieces. A window or piece whose reply the model refused (`blocked`)
+  keeps a marker too, so a Retry within the bucket's one day fails it again without
+  paying for it again. Known limit: one blocked window fails the whole recording, the
+  rest of its transcript unpublished; publishing around a gap is not built, as a
+  transcript silently missing minutes is worse than a failure the person sees, and the
+  model refuses the same audio again. Then it stitches each track's speakers.
   Each window's transcript is kept as it returns, under `stt-raw/` as JSON named by a
   hash of the track's bytes, the provider and the window's bounds, so a retry of the
   same audio and window (after another window's failure, a failed publish, a later try

@@ -76,9 +76,12 @@ const callMs = (audioMs: number) =>
 
 /** A window's kept transcript, as stored under stt-raw/ (sttResultObject);
  * or, for a window whose reply was cut off, that it was, so a retry goes
- * straight to its pieces instead of paying for the cut-off call again. */
+ * straight to its pieces instead of paying for the cut-off call again; or,
+ * for a window (or piece) the model refused to transcribe (blocked), that it
+ * did, so a retry fails it again without paying for it again. */
 const keptWindow = z.union([
   z.strictObject({ v: z.literal(1), truncated: z.literal(true) }),
+  z.strictObject({ v: z.literal(1), blocked: z.literal(true) }),
   z.strictObject({
     v: z.literal(1),
     audioSeconds: z.number().min(0),
@@ -411,9 +414,11 @@ export async function transcribeRecording(
       part,
     );
     const reused = await readKept(deps.gcs, kept, signal);
-    // Cut off on an earlier try: it would be again.
+    // Cut off or refused on an earlier try: it would be again.
     if (reused && "truncated" in reused)
       throw new TranscriptionError("truncated", false);
+    if (reused && "blocked" in reused)
+      throw new TranscriptionError("blocked", false);
     if (reused) {
       // Paid and counted on an earlier try: no provider call, no usage.
       track.seconds += reused.audioSeconds;
@@ -470,12 +475,16 @@ export async function transcribeRecording(
         // A reply that arrived was paid for, whatever was wrong with it (cut
         // off, blocked, unreadable, or stopped while its body was read): its
         // audio counts as sent, as the provider billed it. A whole window
-        // cut off remembers it was.
+        // cut off remembers it was; a window or piece refused (blocked)
+        // remembers that, so the person's Retry within the bucket's one day
+        // fails it again without paying (docs/voice.md, known limit).
         if (replyArrived(error)) {
           const seconds = sentMs(w) / 1000;
           track.spent += seconds;
           await deps.onProviderUsage?.(seconds);
-          if (
+          if (error instanceof TranscriptionError && error.code === "blocked")
+            await keep({ v: 1, blocked: true });
+          else if (
             !part &&
             error instanceof TranscriptionError &&
             error.code === "truncated"

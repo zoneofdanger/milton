@@ -345,8 +345,8 @@ once its windows end (detached, not left for the collector).
   `delete_after_stt` the audio is then claimed, deleted with the windows, and recorded
   gone (`storage_cleared_at`) only once all deletes succeeded; otherwise the reaper
   finishes it.
-- **One retry schedule.** Only errors that may pass later are retried: rate limits
-  and 5xx, a dropped, reset or refused connection to Vertex AI, Cloud Storage, Cloud
+- **One retry schedule.** Only errors that may pass later are retried: rate limits,
+  a request timeout (408) and 5xx, a dropped, reset or refused connection to Vertex AI, Cloud Storage, Cloud
   Tasks or the metadata server (recorded as `network_error`), a deadline (`timeout`),
   a reply that could not be read or parsed, and a failed publish (`publish_failed`).
   Each error class that may pass says so in its own typed `retryable`. The recording
@@ -743,8 +743,9 @@ fetches, so they make no network or paid call.
   candidate, no finish reason or no AUDIO token count, a body that could not be read
   or parsed, or one of the wrong shape is malformed and retryable; a `STOP` with no
   parts is silence. A word missing a timestamp takes its other end, or the end of the
-  word before it, so it keeps its place without adding or removing a pause. 429 and
-  5xx errors are marked retryable, and their body is cancelled unread. A deadline or
+  word before it, so it keeps its place without adding or removing a pause. 408, 429
+  and 5xx errors are marked retryable (`httpMayPass`; the summarizer's too), and their
+  body is cancelled unread. A deadline or
   abort while the body streams keeps the name `TimeoutError` or `AbortError`
   (`ReplyAbortedError`). Every error after a successful reply arrived says so
   (`replied`, `replyArrived`), so the caller counts the billed call. Text loses NUL

@@ -71,6 +71,13 @@ export const aborted = (error: unknown) =>
   error instanceof Error &&
   (error.name === "AbortError" || error.name === "TimeoutError");
 
+/** Whether an HTTP error from Vertex AI may pass on a later try: 408 (the
+ * request timed out at the server), 429 (a rate limit or quota) and 5xx (an
+ * outage). Any other 4xx is the request's
+ * own fault and would be again. */
+export const httpMayPass = (status: number) =>
+  status === 408 || status === 429 || status >= 500;
+
 /** "1.250s" -> 1250. */
 function offsetMs(value: unknown): number | undefined {
   if (typeof value !== "string" || !/^\d+(\.\d+)?s$/.test(value)) return;
@@ -236,7 +243,7 @@ export function createGeminiTranscriptionProvider(
         await response.body?.cancel().catch(() => {});
         throw new TranscriptionError(
           "http_error",
-          response.status === 429 || response.status >= 500,
+          httpMayPass(response.status),
           response.status,
         );
       }

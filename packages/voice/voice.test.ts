@@ -705,7 +705,7 @@ describe("gemini-3.5-transcribe", () => {
     ]);
   });
 
-  test("calls v1beta1 in locations/global with a bearer token; refuses windows over 10 minutes; marks 429 and 5xx retryable", async () => {
+  test("calls v1beta1 in locations/global with a bearer token; refuses windows over 10 minutes; marks 408, 429 and 5xx retryable", async () => {
     const calls: { url: string; init: RequestInit }[] = [];
     let status = 200;
     const provider = createGeminiTranscriptionProvider({
@@ -742,12 +742,12 @@ describe("gemini-3.5-transcribe", () => {
     await expect(
       provider.transcribeTrack({ ...input, durationMs: 10 * MIN + 1 }),
     ).rejects.toMatchObject({ code: "too_long" });
-    status = 429;
-    await expect(provider.transcribeTrack(input)).rejects.toMatchObject({
-      code: "http_error",
-      retryable: true,
-      status: 429,
-    });
+    for (status of [408, 429, 503])
+      await expect(provider.transcribeTrack(input)).rejects.toMatchObject({
+        code: "http_error",
+        retryable: true,
+        status,
+      });
     status = 400;
     await expect(provider.transcribeTrack(input)).rejects.toMatchObject({
       retryable: false,

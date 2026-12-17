@@ -361,7 +361,7 @@ only in its own state.
   offers no choice, gives the app full control of Milton Voice: uploading, reading every
   transcript, renaming speakers, deleting recordings and changing the Voice settings.
 - A new sign-in or sign-out closes an older sign-in's listener, and an older one's code
-  keeps none of its tokens.
+  keeps none of its tokens: any it was given are revoked, as Sign out does, best effort.
 - A credential becomes the active account only once `GET /v1/settings` names its
   `account_id`, checked after sign-in and on every upload pass (`AccountSession`). No
   `account_id` or a network error leaves it signed in but unconfirmed, uploading nothing

@@ -443,6 +443,7 @@ final class AuthTests: XCTestCase {
         do { try await late.value; XCTFail("the late sign-in was kept") } catch is CancellationError {}
         XCTAssertNil(try stored(keychain))
         XCTAssertEqual(server.tokenCalls, 2, "the late code was exchanged, and its tokens dropped")
+        XCTAssertEqual(server.revocations.map { $0["token"] }, ["rt-3"], "and its grant revoked")
     }
 
     /// The browser's callback can reach the loopback listener in several TCP deliveries: the

@@ -850,7 +850,7 @@ public actor AuthStore: AuthProviding {
     /// Keychain. A newer browser sign-in cancels this one's listener; and if any sign-in,
     /// sign-out or newer browser sign-in happened while this one waited, its tokens are not
     /// kept (it throws `CancellationError`), so an old authorization never replaces a newer
-    /// session.
+    /// session; tokens it was already given are revoked first.
     public func signInWithBrowser(open: @Sendable (URL) -> Void) async throws {
         let pkce = PKCE.generate()
         let server = try LoopbackRedirectServer(expectedState: pkce.state)
@@ -883,8 +883,13 @@ public actor AuthStore: AuthProviding {
                 throw VoiceError.auth(cb.error == "access_denied" ? "Sign-in was denied." : "Sign-in did not finish.")
             }
             let tokens = try await oauth.exchange(code: code, pkce: pkce, redirectURI: server.redirectURI, clientID: clientID, metadata: metadata, now: now())
-            // Checked with nothing else on this actor until the tokens are kept.
-            if superseded() { throw CancellationError() }
+            // Checked with nothing else on this actor until the tokens are kept. A superseded
+            // one's grant is revoked as Sign out's is (best effort), so Milton does not keep
+            // listing it under Connected AIs.
+            if superseded() {
+                _ = await oauth.revoke(tokens)
+                throw CancellationError()
+            }
             try signIn(tokens: tokens)
         } catch is CancellationError {
             server.cancel()

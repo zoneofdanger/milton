@@ -303,7 +303,7 @@ once its windows end (detached, not left for the collector).
     (`malformed_response`) keeps a count of such replies for that window and audio; it
     is tried again like any error that may pass, and the `UNREADABLE_TRIES`th fails the
     recording, not retried, so a window unreadable every time costs at most that many
-    paid calls. The count is not progress. Known limit: one blocked window fails the whole
+    paid calls (and one more for each Retry while the count is kept). The count is not progress. Known limit: one blocked window fails the whole
     recording; publishing around a gap is not built, as a transcript silently missing
     minutes is worse than a failure the person sees (no blocked reply has been seen).
   - **Kept windows.** Each window's transcript is kept as it returns, under `stt-raw/`

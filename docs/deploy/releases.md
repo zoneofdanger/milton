@@ -128,6 +128,21 @@ a server release that changes voice code moves the worker, then the API, to the 
 image with their own secret mounts, and app, admission and `milton-finish` keep their
 purge settings on every release ([serving](serving.md#the-floor)).
 
+**The voice retries and cleanup releases** (Drizzle `0020` and `0021`) are two releases,
+never one migrate run: the `0021` PR merges only after the voice retries code it
+depends on is released. In order, each schema step after a snapshot
+([migrations](migrations.md#the-voice-cleanup) has each step's checks):
+
+1. `btree_gin` available (`pg_available_extensions`), then Drizzle `0020` and owner
+   file `020`.
+2. `milton-voice-worker`, then `milton-voice`, on the voice retries image, after
+   `bun server/scripts/voice-runtime.ts` prints no difference.
+3. The native auth migrator (native `013`), then the role audit with
+   `MILTON_SERVICE=voice`.
+4. Once that release serves all voice traffic: merge the `0021` PR, run its preflight,
+   then Drizzle `0021` alone.
+5. Record the new voice floor in [serving](serving.md#the-floor).
+
 **Milton Voice's own sign-in.** The voice API takes only a Milton Voice token, for its
 own resource, which auth issues only to an app on the person's computer
 ([voice](../voice.md#the-voice-api), [accounts](../accounts.md#the-auth-service)). The

@@ -888,7 +888,7 @@ describe("gemini-4-hydrogen summaries", () => {
     expect(retryable({ candidates: [{ finishReason: "OTHER" }] })).toBe(true);
   });
 
-  test("calls v1 in locations/global with low thinking and 8,192 output tokens", async () => {
+  test("calls v1 in locations/global with low thinking and 8,192 output tokens, asking for a summary of at most 600 words", async () => {
     let seen: { url: string; body: Record<string, unknown> } | undefined;
     const summarizer = createGeminiSummarizer({
       project: "fictional-project",
@@ -914,6 +914,9 @@ describe("gemini-4-hydrogen summaries", () => {
       responseMimeType: "application/json",
       thinkingConfig: { thinkingLevel: "LOW" },
     });
+    expect(JSON.stringify(seen!.body.systemInstruction)).toContain(
+      "- markdown: the summary in Markdown, at most 600 words however long the call:",
+    );
   });
 });
 

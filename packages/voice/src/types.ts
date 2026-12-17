@@ -96,8 +96,18 @@ export const GEMINI_AUDIO_TOKENS_PER_SECOND = 25;
 export function fairUseGeminiSeconds(allowanceSeconds: number): number {
   return 3 * allowanceSeconds;
 }
-/** Summary output cap (gemini-4-hydrogen maxOutputTokens). */
+/** Summary output cap (gemini-4-hydrogen maxOutputTokens). Gemini's
+ * documentation (read 2026-12-16) counts thinking tokens against it; it gives
+ * no output limit for this model, so it is not raised (docs/voice.md, "Long
+ * calls"). */
 export const SUMMARY_MAX_OUTPUT_TOKENS = 8_192;
+/** The summary's Markdown is asked to stay within this many words, however
+ * long the call: at about 1.5 tokens a word with its Markdown, about 900
+ * tokens, and the title, the two or three sentences of tldr, a few speaker
+ * suggestions and the JSON around them well under 1,000 more, so over 6,000
+ * of SUMMARY_MAX_OUTPUT_TOKENS stay for the model's low thinking. A bound
+ * the model is told, not one the code enforces. */
+export const SUMMARY_MAX_WORDS = 600;
 /** Database bounds (0019 checks). */
 export const MAX_TITLE_CHARS = 200;
 export const MAX_NAME_CHARS = 100;

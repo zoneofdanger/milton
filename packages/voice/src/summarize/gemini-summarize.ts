@@ -11,6 +11,7 @@ import {
   MAX_SUMMARY_MARKDOWN_BYTES,
   MAX_TITLE_CHARS,
   SUMMARY_MAX_OUTPUT_TOKENS,
+  SUMMARY_MAX_WORDS,
   type SpeakerRole,
   type Summary,
 } from "../types.ts";
@@ -75,7 +76,7 @@ Reply with one JSON object and nothing else:
 {"title": string, "tldr": string, "markdown": string, "speaker_suggestions": [{"speaker_id": string, "name": string, "evidence": string}]}
 - title: at most ${MAX_TITLE_CHARS} characters, one line, naming what the call was about.
 - tldr: two or three sentences.
-- markdown: the summary in Markdown: decisions, action items with owners, and open questions, each only if the call had them.
+- markdown: the summary in Markdown, at most ${SUMMARY_MAX_WORDS} words however long the call: decisions, action items with owners, and open questions, each only if the call had them.
 - speaker_suggestions: only for a speaker whose name the call states (for example "Thanks, Maya"); evidence quotes those words. Never guess a name, and never suggest one for self.`;
 
 /** The transcript lines the model reads, with "</transcript>" neutralized. */

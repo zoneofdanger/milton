@@ -642,7 +642,15 @@ Core Audio's own FLAC (the measurement used ffmpeg's encoder), the provider's ti
 gives none for `gemini-3.5-transcribe`, so no `maxOutputTokens` is set; whether a dense
 window's transcript fits it is unknown) (a reply cut short is split and retried, [the
 worker](#the-worker)), and the summarizer's: a summary cut off at it fails
-(`truncated`) and is not retried shorter.
+(`truncated`) and is not retried shorter. For the summarizer, Gemini's documentation
+(ai.google.dev, read 2026-12-16; no Vertex AI page for the model was found) says thinking
+tokens count against `maxOutputTokens`, and gives output limits only for
+`gemini-4-argon` (32,768 a non-streaming request on one page, 65,536 on another), none
+for `gemini-4-hydrogen`; so `SUMMARY_MAX_OUTPUT_TOKENS` stays 8,192, and the prompt asks
+for a summary of at most `SUMMARY_MAX_WORDS` (600) words however long the call, leaving
+most of the cap to the model's low thinking (the arithmetic is beside the constant).
+Whether real summaries of long calls now fit has not been observed: no paid call was
+made.
 
 ## Decided: kept as built
 
@@ -737,7 +745,8 @@ fetches, so they make no network or paid call.
     of the one before); tracks of at most about 484 MB; Gemini
     audio up to three times a period's quota (`fairUseGeminiSeconds`): a dual-track
     recording is transcribed twice, and the third share is headroom for retries;
-    summaries of at most 8,192 output tokens.
+    summaries of at most 8,192 output tokens, thinking included, asked to keep their
+    Markdown to 600 words.
 - `flac`: checks an upload is FLAC as the Mac app records it (16 kHz, mono, 16-bit,
   at least one sample, a frame after the metadata) and reads its exact duration from
   STREAMINFO; anything else is refused by code (`not_flac`, `truncated`,

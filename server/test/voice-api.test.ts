@@ -2163,16 +2163,22 @@ test("a window whose paid reply cannot be read fails after UNREADABLE_TRIES call
     expect(await state()).toEqual([
       { status: "transcribing", attempts: 0, error_code: "malformed_response" },
     ]);
-    // Nothing new kept: a slot, as for any error that may pass.
-    expect((await f.runTask(f.tasks.queued.length - 1)).body).toEqual({
-      status: "retry",
-    });
+    // Nothing new kept: a slot each, as for any error that may pass, until
+    // the UNREADABLE_TRIES-th unreadable reply fails it.
+    for (let n = 2; n < UNREADABLE_TRIES; n++)
+      expect((await f.runTask(f.tasks.queued.length - 1)).body).toEqual({
+        status: "retry",
+      });
     expect((await f.runTask(f.tasks.queued.length - 1)).body).toEqual({
       status: "failed",
     });
     expect(unreadable).toBe(UNREADABLE_TRIES);
     expect(await state()).toEqual([
-      { status: "failed", attempts: 1, error_code: "malformed_response" },
+      {
+        status: "failed",
+        attempts: UNREADABLE_TRIES - 2,
+        error_code: "malformed_response",
+      },
     ]);
   } finally {
     quiet.mockRestore();

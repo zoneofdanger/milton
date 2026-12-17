@@ -81,10 +81,17 @@ const callMs = (audioMs: number) =>
  * does. */
 const KEPT_VERSION = 1;
 /** Paid replies a window (or piece) may return that cannot be read before it
- * fails, not retryable: each is a paid call. An unreadable reply usually
- * reads on the next call, so one costs its try nothing more; one unreadable
- * every time would otherwise be paid for on every try. */
-export const UNREADABLE_TRIES = 3;
+ * fails, not retryable: each is a paid call, so a window unreadable every
+ * time costs at most 5 paid calls (one more for each Retry while its count is
+ * kept) rather than one on every try of the whole schedule. An unreadable
+ * reply usually reads on the next call, so one costs its try nothing more.
+ * Why 5: a short call makes no other progress, so its tries follow the
+ * schedule (store.ts, RETRY_SECONDS) from its first: 0 s, 30 s, 2.5 min,
+ * 17.5 min and about 77 min. Five ride out a provider answering broken
+ * replies for over an hour, where 3 (2.5 min) failed every short call in
+ * flight during a few minutes of it; a 5xx outage still gets the whole
+ * schedule. */
+export const UNREADABLE_TRIES = 5;
 
 /** A window's kept transcript, as stored under stt-raw/ (sttResultObject);
  * or, for a window whose reply was cut off, that it was, so a retry goes

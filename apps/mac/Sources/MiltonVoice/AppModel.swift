@@ -414,6 +414,7 @@ final class AppModel {
             askToAddUnowned = false
             libraryRevision &+= 1
             problems[.sync] = nil // the previous account's sync
+            uploadFailure = nil // and its upload pass
             lastError = nil // its advice was about the previous account's recordings; each row keeps its own status
             // Another account's (or no account's) settings and quota are never shown.
             if settings?.accountId != accountKey { settings = nil }
@@ -694,9 +695,10 @@ final class AppModel {
         var touched = true
         do {
             touched = !(try await uploads.processPending(accountKey: accountKey)).isEmpty
-            uploadFailure = nil
+            if self.accountKey == accountKey { uploadFailure = nil }
         } catch {
-            uploadFailure = Self.describe(error) // shown as the upload status
+            // Shown as the upload status, only while the account it listed for is shown.
+            if self.accountKey == accountKey { uploadFailure = Self.describe(error) }
         }
         uploadPasses -= 1
         await refreshAuthState()
@@ -1032,6 +1034,7 @@ final class AppModel {
     @discardableResult
     private func verifyAccount(_ check: (AccountSession) async throws -> AccountVerification.Outcome? = { try await $0.confirm() }) async -> String? {
         var problem: String?
+        var confirmedSettings: VoiceSettings?
         do {
             switch try await check(account) {
             case nil:
@@ -1043,7 +1046,7 @@ final class AppModel {
                     await rebuildSync()
                     await refreshLocal()
                 }
-                settings = s
+                confirmedSettings = s
             case .superseded:
                 break // a newer sign-in, a sign-out, or Milton ending this grant: shown below
             case .unconfirmed(let why):
@@ -1060,6 +1063,9 @@ final class AppModel {
             problem = "Could not switch to this account: \(Self.describe(error))"
         }
         await refreshAuthState()
+        // Shown once the account it was read for is the one shown (a new sign-in's is shown by
+        // `refreshAuthState`), and never if another took its place meanwhile.
+        if let s = confirmedSettings, s.accountId == accountKey { settings = s }
         problems[.account] = problem
         return problem
     }
@@ -1101,7 +1107,10 @@ final class AppModel {
         }
         do {
             let s = try await api.settings(for: .account(account))
-            settings = s.accountId == accountKey ? s : nil // only the confirmed account's
+            // Only the account shown: an answer for one no longer shown changes nothing, so it
+            // never clears the settings the account now shown has read meanwhile.
+            guard s.accountId == accountKey else { return .failed("Not loaded: \(LocalStore.accountChangedReason).") }
+            settings = s
             return .ok
         } catch {
             await refreshAuthState()
@@ -1122,7 +1131,7 @@ final class AppModel {
         guard let account else { return .failed("Not changed: sign in, and let Milton confirm the account.") }
         do {
             let s = try await api.updateSettings(change, account: account)
-            settings = s.accountId == accountKey ? s : nil
+            if s.accountId == accountKey { settings = s } // never another account's, nor cleared by one
             return .ok
         } catch {
             let why = Self.describe(error)

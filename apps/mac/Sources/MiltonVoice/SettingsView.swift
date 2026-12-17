@@ -86,6 +86,7 @@ struct SettingsView: View {
         .task(id: model.accountKey) {
             model.setNote("settings:transcripts", nil) // about the previous account's sync
             let result = await model.loadSettings()
+            guard !Task.isCancelled else { return } // the account changed meanwhile: its own task says
             model.setNote("settings:recordings", result.failed ? result : nil)
         }
     }

@@ -498,8 +498,6 @@ export type SummaryRow = {
   version: number;
   markdown: string;
   tldr: string | null;
-  model: string | null;
-  created_at: Date;
 };
 
 export type RecordingContent = {
@@ -533,7 +531,7 @@ export async function recordingContents(
     await db.query<SummaryRow & { recording_id: string }>(
       // The newest version: since this release a recording keeps one row,
       // but one written before it may have kept older ones.
-      sql`SELECT DISTINCT ON (recording_id) recording_id,version,markdown,structured_json->>'tldr' AS tldr,model,created_at FROM voice_summaries WHERE user_id=${userId} AND recording_id=${ids} ORDER BY recording_id,version DESC`,
+      sql`SELECT DISTINCT ON (recording_id) recording_id,version,markdown,structured_json->>'tldr' AS tldr FROM voice_summaries WHERE user_id=${userId} AND recording_id=${ids} ORDER BY recording_id,version DESC`,
     ),
   ];
   for (const { recording_id, ...row } of speakers)

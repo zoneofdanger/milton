@@ -518,7 +518,7 @@ export async function transcribeRecording(
       let transcript;
       try {
         transcript = await deps.provider.transcribeTrack({
-          audio: { kind: "gcs", uri: deps.gcs.uri(object) },
+          audio: { uri: deps.gcs.uri(object) },
           mimeType: "audio/flac",
           trackRole: track.role,
           durationMs: sentMs(w),

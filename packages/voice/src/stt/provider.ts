@@ -5,7 +5,7 @@
 import type { TimeRange, TrackRole } from "../types.ts";
 
 /** Where a track's audio is: a Cloud Storage object the provider reads. */
-export type AudioSource = { kind: "gcs"; uri: string };
+export type AudioSource = { uri: string };
 
 export interface TranscribeTrackInput {
   audio: AudioSource;

@@ -303,14 +303,12 @@ test("a recording goes from upload to a summarized transcript, syncs, renames, a
       [
         "system",
         {
-          kind: "gcs",
           uri: f.gcs.client.uri(`audio/${userId}/${id}/system.flac`),
         },
       ],
       [
         "mic",
         {
-          kind: "gcs",
           uri: f.gcs.client.uri(`audio/${userId}/${id}/mic.flac`),
         },
       ],

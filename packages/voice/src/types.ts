@@ -86,20 +86,11 @@ export const MAX_SUGGESTION_EVIDENCE_CHARS = 500;
 export const MAX_CHUNK_CHARS = 8_000;
 export const MAX_SUMMARY_MARKDOWN_BYTES = 262_144;
 
-export interface Speaker {
-  id: string;
-  recordingId: string;
-  rawLabel: string;
-  displayName: string | null;
-  role: SpeakerRole;
-}
-
 export interface Chunk {
   kind: ChunkKind;
   chunkIndex: number;
   startMs: number | null;
   endMs: number | null;
-  speakerIds: string[];
   speakerNames: string[];
   content: string;
 }

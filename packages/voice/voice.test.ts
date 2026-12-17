@@ -533,30 +533,30 @@ describe("gemini-3.5-transcribe", () => {
   });
 
   test("asks for verbatim diarized text with word timestamps, from Cloud Storage", () => {
-    expect(
-      transcribeRequestBody({ kind: "gcs", uri: "gs://b/audio/u/r/mic.flac" }),
-    ).toEqual({
-      contents: [
-        {
-          role: "user",
-          parts: [
-            {
-              fileData: {
-                mimeType: "audio/flac",
-                fileUri: "gs://b/audio/u/r/mic.flac",
+    expect(transcribeRequestBody({ uri: "gs://b/audio/u/r/mic.flac" })).toEqual(
+      {
+        contents: [
+          {
+            role: "user",
+            parts: [
+              {
+                fileData: {
+                  mimeType: "audio/flac",
+                  fileUri: "gs://b/audio/u/r/mic.flac",
+                },
               },
-            },
-          ],
-        },
-      ],
-      generationConfig: {
-        audioTranscriptionConfig: {
-          mode: "VERBATIM",
-          diarization: true,
-          wordTimestamp: true,
+            ],
+          },
+        ],
+        generationConfig: {
+          audioTranscriptionConfig: {
+            mode: "VERBATIM",
+            diarization: true,
+            wordTimestamp: true,
+          },
         },
       },
-    });
+    );
   });
 
   test("parses utterances into whole-track time, drops stray artifacts outside speech, counts audio seconds", () => {
@@ -696,7 +696,7 @@ describe("gemini-3.5-transcribe", () => {
       }) as unknown as typeof fetch,
     });
     const input = {
-      audio: { kind: "gcs" as const, uri: "gs://b/audio/u/r/system.flac" },
+      audio: { uri: "gs://b/audio/u/r/system.flac" },
       mimeType: "audio/flac" as const,
       trackRole: "system" as const,
       durationMs: 20 * MIN,
@@ -1001,7 +1001,6 @@ describe("Markdown and search chunks", () => {
     );
     expect(transcript[0]).toMatchObject({
       startMs: 0,
-      speakerIds: ["s1", "s2"],
       speakerNames: ["Jordan", "Maya *Lead*"],
     });
     expect(transcript[0]!.content.split("\n")[0]).toBe(
@@ -1012,7 +1011,7 @@ describe("Markdown and search chunks", () => {
     expect(summary[0]).toMatchObject({
       chunkIndex: 0,
       startMs: null,
-      speakerIds: [],
+      speakerNames: [],
     });
     expect(
       summary

@@ -623,12 +623,14 @@ test("the person's Retry starts a failed recording again or rechecks a paused on
     await f.local.db.query(
       sql`UPDATE voice_recordings SET person_retries=0 WHERE id=${limited}`,
     );
+    // Leaving failed counts, paused or not; a paused one rechecked does not.
     expect((await retry(limited)).body).toEqual({ status: "quota_paused" });
-    expect(await column(limited, "person_retries")).toBe(0);
+    expect(await column(limited, "person_retries")).toBe(1);
     await f.local.db.query(
       sql`UPDATE voice_usage_periods SET billed_seconds=0 WHERE user_id=${userId}`,
     );
     expect((await retry(limited)).body).toEqual({ status: "transcribing" });
+    expect(await column(limited, "person_retries")).toBe(1);
     // An outage that used the summary's automatic tries leaves the person's
     // re-summaries; those are limited on their own.
     await f.local.db.query(

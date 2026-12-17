@@ -171,8 +171,9 @@ statement timeout (its pool sets the same 30 s).
   (failed under `delete_after_stt` 7 days ago, failed under `30d` 30 days past
   finalize, paused 60 days ago; the reaper may be deleting it), 409
   `audio_gone`. At most 3 retries of a
-  recording start or bring forward a try (429 `retry_limit`): each may run a whole
-  transcription again, up to 7 tries a stage.
+  recording take it out of `failed` (queued or paused alike) or bring forward a try
+  (429 `retry_limit`): each may run a whole transcription again, up to 7 tries a
+  stage. Rechecking a paused one counts none.
 - `POST /v1/recordings/{id}/cancel` (before transcription) and `DELETE
 /v1/recordings/{id}` tombstone the recording: its words, speakers, summaries and
   chunks go at once, and unused reserved seconds go back. Its storage is cleared at

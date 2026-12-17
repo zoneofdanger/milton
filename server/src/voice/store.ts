@@ -648,8 +648,8 @@ export function voiceStore(db: StoreDatabase, userId: string) {
    * allowance or the fair-use cap it waits in quota_paused, its audio kept;
    * otherwise its seconds are reserved and it is queued for transcription
    * under a new stage version, every automatic count afresh. A failed one
-   * (the person's Retry) that starts again counts against person_retries;
-   * one that pauses instead starts its paused time (status_changed_at), as
+   * (the person's Retry) counts against person_retries whether it starts
+   * again or pauses; one that pauses starts its paused time (status_changed_at), as
    * it enters quota_paused; one already paused keeps it. One that would pause past the account's
    * paused cap (pausedCap) is refused instead, changing nothing: an upload
    * is reaped as stale, a failed recording stays failed. The caller holds
@@ -661,7 +661,10 @@ export function voiceStore(db: StoreDatabase, userId: string) {
     quota: Quota,
   ) => {
     const id = row.id;
+    // A Retry that takes a recording out of failed counts against
+    // person_retries whichever status it lands in, queued or paused.
     const retried = row.status === "failed";
+    const counted = retried ? sql`,person_retries=person_retries+1` : sql``;
     const durationMs = Math.max(...audio.map((t) => t.duration_ms));
     const seconds = Math.ceil(durationMs / 1000);
     if (
@@ -680,7 +683,7 @@ export function voiceStore(db: StoreDatabase, userId: string) {
         tx,
         userId,
         id,
-        sql`${setStatus("quota_paused")},audio_tracks=${JSON.stringify(audio)}::jsonb,upload_sessions=NULL,duration_ms=${durationMs},error_code=NULL,finalized_at=coalesce(finalized_at,now())`,
+        sql`${setStatus("quota_paused")},audio_tracks=${JSON.stringify(audio)}::jsonb,upload_sessions=NULL,duration_ms=${durationMs},error_code=NULL,finalized_at=coalesce(finalized_at,now())${counted}`,
       );
       return {
         status: "quota_paused" as const,
@@ -700,7 +703,7 @@ export function voiceStore(db: StoreDatabase, userId: string) {
       tx,
       userId,
       id,
-      sql`${setStatus("transcribing")},stage_version=${stage},lease_id=NULL,lease_expires_at=NULL,audio_tracks=${JSON.stringify(audio)}::jsonb,upload_sessions=NULL,duration_ms=${durationMs},error_code=NULL,finalized_at=coalesce(finalized_at,now()),attempts=0,next_attempt_at=now()${retried ? sql`,person_retries=person_retries+1` : sql``}`,
+      sql`${setStatus("transcribing")},stage_version=${stage},lease_id=NULL,lease_expires_at=NULL,audio_tracks=${JSON.stringify(audio)}::jsonb,upload_sessions=NULL,duration_ms=${durationMs},error_code=NULL,finalized_at=coalesce(finalized_at,now()),attempts=0,next_attempt_at=now()${counted}`,
     );
     return {
       status: "transcribing" as const,
@@ -837,7 +840,8 @@ export function voiceStore(db: StoreDatabase, userId: string) {
      * failure gave its reserved seconds back, so the quota is decided again
      * and it may wait in quota_paused. A stage waiting for its next scheduled
      * try (no live lease, due later) is made due now under a new version, its
-     * schedule kept. Each of those counts against MAX_PERSON_RETRIES. A stage
+     * schedule kept. Each of those counts against MAX_PERSON_RETRIES, a
+     * failed one whether it is queued or paused. A stage
      * running or already due is left as it is and answers its status. A
      * paused one has its quota checked again, as a repeated finalize would. */
     async retry(id: string): Promise<{

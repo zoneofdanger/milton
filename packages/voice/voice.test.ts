@@ -532,7 +532,7 @@ describe("gemini-3.5-transcribe", () => {
     },
   });
 
-  test("asks for verbatim diarized text with word timestamps, from Cloud Storage or inline FLAC", () => {
+  test("asks for verbatim diarized text with word timestamps, from Cloud Storage", () => {
     expect(
       transcribeRequestBody({ kind: "gcs", uri: "gs://b/audio/u/r/mic.flac" }),
     ).toEqual({
@@ -556,13 +556,6 @@ describe("gemini-3.5-transcribe", () => {
           wordTimestamp: true,
         },
       },
-    });
-    const inline = transcribeRequestBody({
-      kind: "inline",
-      data: new Uint8Array([1, 2, 3]),
-    });
-    expect(inline.contents[0]!.parts[0]).toEqual({
-      inlineData: { mimeType: "audio/flac", data: "AQID" },
     });
   });
 

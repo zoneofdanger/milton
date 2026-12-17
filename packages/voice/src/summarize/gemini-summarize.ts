@@ -29,8 +29,6 @@ export interface SummarizeInput {
     text: string;
     bleedSuppressed?: boolean;
   }[];
-  /** A template's guidance, such as what a standup summary lists. */
-  template?: { id: string; guidance: string };
   signal?: AbortSignal;
 }
 
@@ -93,10 +91,7 @@ export function summaryPrompt(input: SummarizeInput): string {
       (s) => `- [${s.id}] ${s.role === "self" ? "self" : s.label} (${s.role})`,
     )
     .join("\n");
-  const template = input.template
-    ? `\nTemplate (${input.template.id}): ${input.template.guidance}\n`
-    : "";
-  return `Speakers:\n${roster}\n${template}\n<transcript>\n${lines}\n</transcript>`;
+  return `Speakers:\n${roster}\n\n<transcript>\n${lines}\n</transcript>`;
 }
 
 export function summarizeRequestBody(input: SummarizeInput) {

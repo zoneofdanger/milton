@@ -4,9 +4,8 @@
 // behind the same interface.
 import type { TimeRange, TrackRole } from "../types.ts";
 
-/** Where a track's audio is: a Cloud Storage object, or the bytes themselves. */
-export type AudioSource =
-  { kind: "gcs"; uri: string } | { kind: "inline"; data: Uint8Array };
+/** Where a track's audio is: a Cloud Storage object the provider reads. */
+export type AudioSource = { kind: "gcs"; uri: string };
 
 export interface TranscribeTrackInput {
   audio: AudioSource;

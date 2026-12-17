@@ -634,7 +634,7 @@ fetches, so they make no network or paid call.
     transcript rows but out of the Markdown, the chunks and the summary.
 - `stt/gemini-transcribe`: the default provider, `gemini-3.5-transcribe` through
   Vertex AI's `v1beta1` API in `locations/global`, asking for verbatim, diarized text
-  with word timestamps from a `gs://` file or inline FLAC. Times are shifted to the
+  with word timestamps from a `gs://` file (the only source it takes). Times are shifted to the
   whole track; one- and two-character fragments outside detected speech are dropped;
   billed seconds come from the AUDIO tokens (25 a second). A blocked prompt or a reply
   cut short (`MAX_TOKENS`) or ending other than `STOP` is refused; one with no

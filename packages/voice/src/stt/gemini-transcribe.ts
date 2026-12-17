@@ -2,7 +2,7 @@
 // through generateContent on v1beta1 in locations/global, with verbatim
 // text, diarization and word timestamps. One request carries one window of at
 // most 25 minutes (energy-gate.ts plans them); the audio is a Cloud Storage
-// object (fileData) or inline FLAC (inlineData). Fetch and the access token
+// object (fileData). Fetch and the access token
 // are injected, so tests and the worker supply their own.
 import {
   GEMINI_AUDIO_TOKENS_PER_SECOND,
@@ -39,15 +39,7 @@ export function geminiTranscribeUrl(project: string, model: string): string {
 }
 
 export function transcribeRequestBody(audio: AudioSource) {
-  const part =
-    audio.kind === "gcs"
-      ? { fileData: { mimeType: "audio/flac", fileUri: audio.uri } }
-      : {
-          inlineData: {
-            mimeType: "audio/flac",
-            data: Buffer.from(audio.data).toString("base64"),
-          },
-        };
+  const part = { fileData: { mimeType: "audio/flac", fileUri: audio.uri } };
   return {
     contents: [{ role: "user", parts: [part] }],
     generationConfig: {
@@ -223,10 +215,7 @@ export function createGeminiTranscriptionProvider(
     async transcribeTrack(input): Promise<TrackTranscript> {
       if (input.durationMs > GEMINI_CHUNK_MAX_MS)
         throw new TranscriptionError("too_long");
-      if (
-        input.audio.kind === "gcs" &&
-        !/^gs:\/\/[^/]+\/.+/.test(input.audio.uri)
-      )
+      if (!/^gs:\/\/[^/]+\/.+/.test(input.audio.uri))
         throw new TranscriptionError("invalid_input");
       const signals = [
         input.signal,

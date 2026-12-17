@@ -103,6 +103,14 @@ struct LibraryWindowView: View {
         .task { await model.refreshLocal() }
         .task(id: Query(search: search, filter: filter, limit: limit, revision: model.libraryRevision)) { await reload() }
         .task(id: selection) { await followSelection() }
+        .task(id: model.libraryOpenRequest) {
+            // A recent recording chosen in the menu: open it here.
+            guard let id = model.libraryOpenRequest else { return }
+            model.libraryOpenRequest = nil
+            search = ""
+            filter = .all
+            selection = id
+        }
         .onChange(of: search) { limit = Self.pageSize }
         .onChange(of: filter) { limit = Self.pageSize }
     }

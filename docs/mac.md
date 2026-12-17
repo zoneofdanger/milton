@@ -42,7 +42,8 @@ signed for distribution yet; the voice API it calls has been live since 2026-12-
   held, were made while signed out or are another account's, and All recordings uploaded
   only when none is left; signed out or waiting for Milton to confirm the account, it says
   so with how many wait),
-  quota, the recordings held on this Mac, five recent recordings, Open Library (⌘L),
+  quota, the recordings held on this Mac, five recent recordings (each opens in the library
+  window, search and filter cleared), Open Library (⌘L),
   Open `~/Transcripts`, Settings (⌘,) and Quit. Stop takes effect in the menu at once;
   the recording is drained and sealed off the main thread, so a slow disk never freezes
   the app. Quit, logout, restart and shutdown all reach the app delegate's

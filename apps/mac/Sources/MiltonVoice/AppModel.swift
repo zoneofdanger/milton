@@ -102,6 +102,9 @@ final class AppModel {
     var recent: [RecoveryJournal.LibraryRow] = []
     /// Bumped whenever the local state is re-read, so an open library window reloads its page.
     var libraryRevision = 0
+    /// A recording the menu asked the library window to open (one of the five recent); the
+    /// window takes it and clears it.
+    var libraryOpenRequest: String?
     /// This account's recordings held on this Mac for the person: paused, stopped, damaged
     /// or deleted on the server.
     var attention: [RecoveryJournal.Recording] = []

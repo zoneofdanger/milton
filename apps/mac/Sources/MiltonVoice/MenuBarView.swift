@@ -89,7 +89,11 @@ struct MenuBarView: View {
                     .font(.caption).foregroundStyle(Theme.muted)
             }
             ForEach(model.recent) { r in
-                Button { openWindow(id: "library"); NSApp.activate(ignoringOtherApps: true) } label: {
+                Button {
+                    model.libraryOpenRequest = r.id // opens on this recording, not just the window
+                    openWindow(id: "library")
+                    NSApp.activate(ignoringOtherApps: true)
+                } label: {
                     HStack {
                         Text(r.title ?? "Untitled recording").lineLimit(1)
                         Spacer()

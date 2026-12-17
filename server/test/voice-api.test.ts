@@ -19,6 +19,7 @@ import {
   invalidTaskLine,
   ORPHAN_DELETE_CAP,
   ORPHAN_MAX_PAGES,
+  POST_ERASE_SWEEPS,
   PURGE_ROW_BATCH,
   STAGE_TIMEOUT_MS,
   stageFailedLine,
@@ -1034,17 +1035,17 @@ test("pre-erase stops publishing, ends uploads and empties storage; post-erase c
     );
     // Nothing can still land, so the sweep answers at once.
     expect(await purge("post-erase")).toEqual({ remaining: 0 });
-    // Objects that will not go: it gives up after its sweeps and says what
-    // is left, so the deletion is not finished (auth-lifecycle.ts).
-    const stuck = spyOn(f.gcs.client, "deletePrefix").mockResolvedValue({
-      deleted: 0,
-      remaining: 1,
-    });
-    try {
-      expect((await purge("post-erase")).remaining).toBeGreaterThan(0);
-    } finally {
-      stuck.mockRestore();
-    }
+    // More objects than its sweeps delete (each prefix call stops at its
+    // limit): it says what is left, so the deletion is not finished
+    // (auth-lifecycle.ts), and the next call finishes the rest.
+    f.gcs.limits.deletePrefix = 2;
+    const late = crypto.randomUUID();
+    for (let n = 0; n < 2 * POST_ERASE_SWEEPS + 1; n++)
+      f.gcs.put(`audio/${userId}/${late}/part-${n}.flac`, mic);
+    expect(await purge("post-erase")).toEqual({ remaining: 1 });
+    expect(f.gcs.under(`audio/${userId}/`)).toHaveLength(1);
+    expect(await purge("post-erase")).toEqual({ remaining: 0 });
+    f.gcs.limits.deletePrefix = Number.POSITIVE_INFINITY;
     // A call that runs out of time is not finished, with one WARNING line
     // naming only the phase: a storage call stopped by its deadline, or a
     // statement the database cancelled at what was left of the budget.

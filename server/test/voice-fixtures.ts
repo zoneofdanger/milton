@@ -49,6 +49,9 @@ export function fakeGcs() {
   >();
   /** Set to make every abort fail, as an outage would. */
   const faults = { abort: false };
+  /** Objects one deletePrefix call deletes before it reports what remains
+   * (the real client's DELETE_PREFIX_LIMIT); set lower to leave some. */
+  const limits = { deletePrefix: Number.POSITIVE_INFINITY };
   const client: GcsClient = {
     uri: (object) => `gs://fixture-voice-bucket/${object}`,
     async createUploadSession(object, { size }) {
@@ -122,10 +125,13 @@ export function fakeGcs() {
         ...(next ? { next } : {}),
       };
     },
-    async deletePrefix(prefix) {
+    async deletePrefix(prefix, { signal } = {}) {
+      // Stopped by its signal before each delete, as the real client's
+      // calls are.
       let deleted = 0;
-      for (const name of [...objects.keys()])
-        if (name.startsWith(prefix)) {
+      for (const name of [...objects.keys()].sort())
+        if (name.startsWith(prefix) && deleted < limits.deletePrefix) {
+          signal?.throwIfAborted();
           objects.delete(name);
           deleted++;
         }
@@ -141,6 +147,7 @@ export function fakeGcs() {
     objects,
     sessions,
     faults,
+    limits,
     /** Backdates an object, as one written before the reaper's grace. */
     age(object: string, ms: number) {
       updated.set(object, new Date(Date.now() - ms));

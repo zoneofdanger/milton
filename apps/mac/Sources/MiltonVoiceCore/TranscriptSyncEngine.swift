@@ -173,12 +173,17 @@ public actor TranscriptSyncEngine {
         if retryParked {
             let parked = try journal.parkedSyncItems(minAttempts: Self.maxItemAttempts, in: scope)
             if let oldest = parked.values.min() {
-                // Replays up to the saved cursor; the pass below takes what comes after it.
+                // Replays from just before the oldest parked item, never from 0, and only until
+                // every parked item has come by (each recording appears once in the feed, at
+                // its latest change) or the saved cursor is reached; the pass below takes what
+                // comes after the cursor.
                 var replay = oldest - 1
-                while replay < cursor {
+                var unseen = Set(parked.keys)
+                while replay < cursor, !unseen.isEmpty {
                     guard let page = try await fetch(after: replay) else { return report }
                     report.pages += 1
                     for item in page.items where item.syncSeq <= cursor && parked[item.id] != nil {
+                        unseen.remove(item.id)
                         guard try stillValid() else { return report }
                         do {
                             try apply(item, into: &report, scope: scope)

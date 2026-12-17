@@ -341,8 +341,10 @@ signed for distribution yet; the voice API it calls has been live since 2026-12-
   A per-item error holds the cursor just before it while the rest of the page still applies;
   after five failed tries it is parked: the cursor moves past it, but it stays listed in
   the journal and the app says how many could not be saved. Sync Now in Settings fetches
-  the parked items again from just before the oldest (the saved cursor never moves back)
-  and writes each one once whatever blocked it is fixed; a newer item for the same
+  the parked items again from just before the oldest (the saved cursor never moves back),
+  stopping once every parked item has come by (the feed lists each recording once, at its
+  latest change) rather than walking every page up to the cursor, and writes each one once
+  whatever blocked it is fixed; a newer item for the same
   recording that applies also clears it. Five tries is enough for a passing error (a file
   briefly locked) and few enough that one bad item never stalls the rest for long. A systemic storage error (unwritable folder,
   read-only volume, out of space, or SQLite failure) stops the page immediately and never

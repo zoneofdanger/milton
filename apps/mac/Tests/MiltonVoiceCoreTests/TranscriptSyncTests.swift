@@ -266,6 +266,32 @@ final class TranscriptSyncTests: TempDirTestCase {
         XCTAssertEqual(t.requests.suffix(2).map { $0.url!.query! }, ["after_seq=6&limit=50", "after_seq=8&limit=50"])
     }
 
+    /// Sync Now's replay of a parked item starts just before it, not at 0, and stops once
+    /// every parked item has come by, instead of walking every page up to the cursor.
+    func testSyncNowReplaysOnlyUntilEveryParkedItemHasComeBy() async throws {
+        let j = try RecoveryJournal(directory: tmp.appendingPathComponent("j"))
+        _ = try j.activateSyncRoot(root.standardizedFileURL.path)
+        let scope = try j.activeSyncScope()
+        try j.setLastSyncSeq(100, in: scope)
+        let parked = "0badf00d-0000-4000-8000-000000000000"
+        for _ in 0..<TranscriptSyncEngine.maxItemAttempts {
+            _ = try j.noteSyncFailure(parked, syncSeq: 7, error: "the folder was in the way", in: scope)
+        }
+        let replay: [String: Any] = ["next_seq": 8, "has_more": true, "items": [
+            ["id": parked, "sync_seq": 7, "deleted": false, "status": "ready", "recorded_at": recordedAt, "markdown": "p\n"],
+            ["id": "600df00d-0000-4000-8000-000000000000", "sync_seq": 8, "deleted": false, "status": "ready",
+             "recorded_at": recordedAt, "markdown": "g\n"],
+        ]]
+        let caughtUp: [String: Any] = ["next_seq": 100, "has_more": false, "items": [Any]()]
+        let t = ScriptedTransport([(200, [:], json(replay)), (200, [:], json(caughtUp))])
+        let e = engine(j, api: VoiceAPIClient(baseURL: URL(string: "https://voice.test")!, transport: t, auth: StaticAuth()))
+        let r = try await e.syncNow(pageSize: 2, retryParked: true)
+        XCTAssertEqual(r.written, 1, "the parked item, and only it")
+        XCTAssertEqual(t.requests.map { $0.url!.query! }, ["after_seq=6&limit=2", "after_seq=100&limit=2"],
+                       "one replay page, then the pass from the cursor")
+        XCTAssertEqual(try j.parkedSyncItems(minAttempts: 1, in: scope), [:])
+    }
+
     /// An account switch or folder change during an in-flight sync stops the old pass from
     /// writing its stale cursor or files into the new account or folder.
     func testAccountSwitchDuringInFlightSyncDoesNotWriteStaleCursor() async throws {

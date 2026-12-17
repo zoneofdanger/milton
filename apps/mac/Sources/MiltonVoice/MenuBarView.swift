@@ -24,7 +24,7 @@ struct MenuBarView: View {
             }
             .buttonStyle(.plain)
             .keyboardShortcut("r")
-            .disabled(model.isStarting || model.journal == nil)
+            .disabled(model.isStarting || model.isQuitting || model.journal == nil)
 
             if let why = model.unavailable {
                 Text(why).font(.caption).foregroundStyle(Theme.stampRed)
@@ -101,6 +101,7 @@ struct MenuBarView: View {
             SettingsLink { Text("Settings…") }.keyboardShortcut(",")
             Button("Quit Milton Voice") { model.quit() }
             .keyboardShortcut("q")
+            .disabled(model.isQuitting)
         }
         .buttonStyle(.plain)
         .padding(14)

@@ -697,3 +697,41 @@ public final class SleepSealController: @unchecked Sendable {
 
     deinit { tokens.forEach(center.removeObserver) }
 }
+
+/// Ending the app (Quit, logout, restart or shutdown, which all reach
+/// `applicationShouldTerminate`) while a recording may still be open: the app waits for its
+/// capture to stop and seal, within a budget, then lets the system go. The app delegate
+/// turns `.later` into `.terminateLater` and `reply` into `reply(toApplicationShouldTerminate:)`.
+public enum QuitSeal {
+    public enum Reply: Equatable, Sendable { case now, later }
+
+    /// 5 s: the sleep seal's own budgets (0.2 s to stop the inputs, 2 s to write what is
+    /// queued and seal) with room for the journal commit and a slow disk's full fsync. Chosen
+    /// here, not given by macOS: a logout, restart or shutdown waits on it, so it stays
+    /// short. A seal still running after it is left to the recovery hold at next launch.
+    public static let budget: TimeInterval = 5
+
+    /// With nothing to seal, the app may end now. Otherwise `seal` runs and `reply` is called
+    /// exactly once on the main actor: `true` when the seal finished within `budget`, `false`
+    /// when the budget ran out first (the app should end anyway; the seal is not awaited).
+    @MainActor
+    public static func shouldTerminate(sealing: Bool, budget: TimeInterval = QuitSeal.budget,
+                                       seal: @escaping @Sendable () async -> Void,
+                                       reply: @escaping @MainActor @Sendable (_ sealed: Bool) -> Void) -> Reply {
+        guard sealing else { return .now }
+        let once = OSAllocatedUnfairLock(initialState: false)
+        let answer: @Sendable (Bool) -> Void = { sealed in
+            guard once.withLock({ (done: inout Bool) -> Bool in defer { done = true }; return !done }) else { return }
+            Task { @MainActor in reply(sealed) }
+        }
+        Task.detached {
+            await seal()
+            answer(true)
+        }
+        Task.detached {
+            try? await Task.sleep(nanoseconds: UInt64(budget * 1_000_000_000))
+            answer(false)
+        }
+        return .later
+    }
+}

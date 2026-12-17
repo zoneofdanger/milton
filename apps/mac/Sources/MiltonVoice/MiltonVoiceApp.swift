@@ -6,6 +6,7 @@ import SwiftUI
 /// and the floating recording pill.
 @main
 struct MiltonVoiceApp: App {
+    @NSApplicationDelegateAdaptor(AppDelegate.self) private var delegate
     @State private var model: AppModel
 
     init() {
@@ -22,6 +23,7 @@ struct MiltonVoiceApp: App {
         } catch { lock = .failure(error) }
         let m = AppModel(instance: lock)
         m.pill = FloatingPillController(model: m)
+        AppDelegate.model = m
         _model = State(initialValue: m)
     }
 
@@ -43,5 +45,29 @@ struct MiltonVoiceApp: App {
         Settings {
             SettingsView(model: model)
         }
+    }
+}
+
+/// Quit, logout, restart and shutdown all ask here. While a recording is open or sealing,
+/// the app waits for its seal (`QuitSeal`, at most `QuitSeal.budget`) and then lets the
+/// system go, so a normal logout seals the recording instead of leaving it cut short.
+final class AppDelegate: NSObject, NSApplicationDelegate {
+    @MainActor static var model: AppModel?
+    @MainActor private var waiting = false
+
+    @MainActor
+    func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
+        // A second request while waiting (Quit clicked again, or a logout meanwhile) is
+        // answered by the reply already pending.
+        if waiting { return .terminateLater }
+        guard let model = Self.model else { return .terminateNow }
+        let reply = QuitSeal.shouldTerminate(sealing: model.hasCaptureToSeal, seal: { await model.sealBeforeQuit() }) { _ in
+            // Sealed, or the budget ran out: either way the app ends, and a recording still
+            // sealing is held by crash recovery at next launch.
+            sender.reply(toApplicationShouldTerminate: true)
+        }
+        if reply == .now { return .terminateNow }
+        waiting = true
+        return .terminateLater
     }
 }

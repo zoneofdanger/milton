@@ -48,6 +48,9 @@ final class AppModel {
     /// while the microphone prompt is up) and crash recovery never touch the recording being
     /// started.
     var isStarting = false
+    /// Set once the app is ending: no recording starts after it.
+    private(set) var isQuitting = false
+    @ObservationIgnored private var starting: Task<Void, Never>?
     var recordingStartedAt: Date?
     var levels = CaptureEngine.Levels()
     var captureMode: CaptureMode {
@@ -213,9 +216,9 @@ final class AppModel {
     func toggleRecording() { isRecording ? stop(reason: "user_stop") : start() }
 
     func start() {
-        guard !isRecording, !isStarting, let journal else { return }
+        guard !isRecording, !isStarting, !isQuitting, let journal else { return }
         isStarting = true
-        Task {
+        starting = Task {
             defer { isStarting = false }
             if CapturePermissions.microphone == .notDetermined { _ = await CapturePermissions.requestMicrophone() }
             micPermission = CapturePermissions.microphone
@@ -290,15 +293,22 @@ final class AppModel {
         }
     }
 
-    /// Quit: a recording is stopped and every capture still ending is waited for, so what was
-    /// recorded is sealed before the app exits.
-    func quit() {
+    /// Quit: AppKit asks the app delegate, as it does at logout, restart and shutdown, and
+    /// the delegate waits on `sealBeforeQuit` within `QuitSeal.budget`.
+    func quit() { NSApp.terminate(nil) }
+
+    /// Whether ending the app now would cut a recording short: one is recording, starting or
+    /// still ending.
+    var hasCaptureToSeal: Bool { isRecording || isStarting || !ending.isEmpty }
+
+    /// Stops any recording (after a start in flight settles) and waits until every capture
+    /// still ending has sealed. Nothing starts after it is called.
+    func sealBeforeQuit() async {
+        isQuitting = true
+        await starting?.value
         stop(reason: "quit")
-        Task {
-            if !ending.isEmpty { statusLine = "Saving the recording…" }
-            for t in Array(ending.values) { await t.value }
-            NSApp.terminate(nil)
-        }
+        if !ending.isEmpty { statusLine = "Saving the recording…" }
+        for t in Array(ending.values) { await t.value }
     }
 
     /// Blocking work (devices starting and stopping, disk syncs, hashing every segment) on a

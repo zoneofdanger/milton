@@ -40,8 +40,14 @@ signed for distribution yet; the voice API it calls has been live since 2026-12-
   quota, the recordings held on this Mac, five recent recordings, Open Library (⌘L),
   Open `~/Transcripts`, Settings (⌘,) and Quit. Stop takes effect in the menu at once;
   the recording is drained and sealed off the main thread, so a slow disk never freezes
-  the app, and Quit stops a recording and waits until every recording is sealed before
-  the app exits. Starting the devices runs off the main thread too.
+  the app. Quit, logout, restart and shutdown all reach the app delegate's
+  `applicationShouldTerminate`: with a recording open, starting or still sealing, it
+  answers `.terminateLater`, stops the recording (after a start in flight settles), waits
+  for every seal, then replies so the system goes on (`QuitSeal`). It waits at most 5 s:
+  the sleep seal's 0.2 s and 2 s budgets with room for the journal commit and a slow
+  disk's full fsync, short because a logout or shutdown waits on it. A seal still running
+  then is let go, and crash recovery holds that recording at next launch ("Cut short").
+  Quit and Start are disabled meanwhile. Starting the devices runs off the main thread too.
 - A recording held on this Mac (paused over quota, upload stopped, transcription failed on
   Milton, damaged, or deleted on Milton or its audio gone there) shows what it waits for and
   offers Retry (Upload anyway when damaged, Upload again when deleted on Milton or its
@@ -382,8 +388,10 @@ Checked only by hand or not at all, because tests cannot reach the hardware or s
   packager keeps as silence (tested only with written anchors, never with a real device
   restart);
 - starting and stopping the devices from a global queue instead of the main thread
-  (built from Apple's documented behavior, never run with real devices), and Quit
-  waiting for the seal;
+  (built from Apple's documented behavior, never run with real devices), and Quit,
+  logout, restart and shutdown waiting for the seal (only `QuitSeal`'s decision and budget
+  are tested; the delegate's `.terminateLater` and reply have never run, nor a second
+  termination request arriving while one waits);
 - the sleep seal's timing on a real sleep with live devices (whether 2 s to drain and seal
   is ever needed, or ever too little), the interrupted seal against a disk that really
   stalls (tested only with writes slowed inside the session's lock), and resuming after

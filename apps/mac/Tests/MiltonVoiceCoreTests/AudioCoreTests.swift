@@ -1,5 +1,6 @@
 @preconcurrency import AVFoundation
 import XCTest
+import os
 @testable import MiltonVoiceCore
 
 final class AudioCoreTests: TempDirTestCase {
@@ -359,6 +360,38 @@ final class AudioCoreTests: TempDirTestCase {
         XCTAssertEqual(try j.recording(s.id)?.sealedReason, CaptureEngine.sleepInterrupted)
         _ = try CrashRecovery.recover(j, s.id, acceptDamage: true) // Upload anyway, now
         XCTAssertEqual(try j.recording(s.id)?.state, .sealed)
+    }
+
+    /// Quit, logout, restart or shutdown with nothing recording ends at once. While a
+    /// recording seals, the app answers once: after the seal when it finishes in time, or when
+    /// the budget runs out, never waiting on a seal that stalls.
+    @MainActor
+    func testQuitWaitsForTheSealOnlyWithinItsBudget() async throws {
+        XCTAssertEqual(QuitSeal.shouldTerminate(sealing: false, seal: { XCTFail("nothing to seal") }, reply: { _ in XCTFail("no reply") }), .now)
+
+        let finished = OSAllocatedUnfairLock(initialState: false)
+        let sealed = expectation(description: "answered after the seal")
+        XCTAssertEqual(QuitSeal.shouldTerminate(sealing: true, budget: 2, seal: {
+            try? await Task.sleep(nanoseconds: 100_000_000)
+            finished.withLock { $0 = true }
+        }, reply: { ok in
+            XCTAssertTrue(ok)
+            XCTAssertTrue(finished.withLock { $0 }, "the seal finished first")
+            sealed.fulfill()
+        }), .later)
+        await fulfillment(of: [sealed], timeout: 3)
+
+        let t0 = Date()
+        let letGo = expectation(description: "answered when the budget ran out") // fulfilled twice fails
+        XCTAssertEqual(QuitSeal.shouldTerminate(sealing: true, budget: 0.2, seal: {
+            try? await Task.sleep(nanoseconds: 1_000_000_000) // a stalled seal
+        }, reply: { ok in
+            XCTAssertFalse(ok)
+            XCTAssertLessThan(Date().timeIntervalSince(t0), 0.8, "never waited on the stalled seal")
+            letGo.fulfill()
+        }), .later)
+        await fulfillment(of: [letGo], timeout: 3)
+        try await Task.sleep(nanoseconds: 1_200_000_000) // the stalled seal ends: no second answer
     }
 
     /// A write that fails mid-recording (the recording's folder stops taking new files, as on

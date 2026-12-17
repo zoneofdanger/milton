@@ -71,6 +71,25 @@ export const aborted = (error: unknown) =>
   error instanceof Error &&
   (error.name === "AbortError" || error.name === "TimeoutError");
 
+/** The finish reasons by which the model refused the content itself, as
+ * Vertex AI's FinishReason documents them (read 2026-12-16): a safety
+ * filter, prohibited content, a configured blocklist term, sensitive
+ * personal data, a likely recitation of a source, or Model Armor. The same
+ * audio would be refused again, so these are `blocked` and never retried.
+ * Every other reason that is not STOP or MAX_TOKENS (OTHER, unspecified, a
+ * malformed tool call, or one added later) says nothing about the content
+ * and is a malformed reply that may pass on a retry. */
+const REFUSALS = new Set([
+  "SAFETY",
+  "PROHIBITED_CONTENT",
+  "BLOCKLIST",
+  "SPII",
+  "RECITATION",
+  "MODEL_ARMOR",
+]);
+export const refusedFinish = (finish: unknown) =>
+  typeof finish === "string" && REFUSALS.has(finish);
+
 /** Whether an HTTP error from Vertex AI may pass on a later try: 408 (the
  * request timed out at the server), 429 (a rate limit or quota) and 5xx (an
  * outage). Any other 4xx is the request's
@@ -117,9 +136,9 @@ function timedWords(raw: RawWord[], offset: number) {
 }
 
 /** Parses one generateContent response into utterances in whole-track time.
- * A blocked prompt or a finish other than STOP is refused; no candidate, no
- * finish reason, no AUDIO token count or a body of the wrong shape is
- * malformed and retryable (the same request may come back whole); a STOP with
+ * A blocked prompt or a content refusal (refusedFinish) is refused; no
+ * candidate, any other finish reason than STOP, no AUDIO token count or a
+ * body of the wrong shape is malformed and retryable (the same request may come back whole); a STOP with
  * no parts is silence (no utterances). A part without word timestamps keeps
  * its text, timed at the end of the utterance before it. An utterance of at
  * most 2 letters or digits outside every speech region is an artifact and is
@@ -153,8 +172,7 @@ export function parseTranscribeResponse(
     { finishReason?: unknown; content?: { parts?: unknown } } | undefined;
   const finish = candidate?.finishReason;
   if (finish === "MAX_TOKENS") throw new TranscriptionError("truncated", false);
-  if (typeof finish === "string" && finish !== "" && finish !== "STOP")
-    throw new TranscriptionError("blocked", false);
+  if (refusedFinish(finish)) throw new TranscriptionError("blocked", false);
   if (finish !== "STOP")
     throw new TranscriptionError("malformed_response", true);
   const parts = candidate?.content?.parts ?? [];

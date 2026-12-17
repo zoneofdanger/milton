@@ -656,6 +656,11 @@ describe("gemini-3.5-transcribe", () => {
     );
     expect(code({ candidates: [{ finishReason: "SAFETY" }] })).toBe("blocked");
     expect(code({ promptFeedback: { blockReason: "OTHER" } })).toBe("blocked");
+    // Only a content refusal is blocked: any other finish (OTHER, one added
+    // later) is a malformed reply, retried.
+    expect(code({ candidates: [{ finishReason: "OTHER" }] })).toBe(
+      "malformed_response",
+    );
     // No candidate, no finish reason, or no AUDIO count: retried, never
     // read as silence.
     expect(code({ candidates: [] })).toBe("malformed_response");
@@ -880,6 +885,7 @@ describe("gemini-4-hydrogen summaries", () => {
     expect(retryable(answer("not json"))).toBe(true);
     expect(retryable(answer(""))).toBe(true);
     expect(retryable({ candidates: [{ finishReason: "SAFETY" }] })).toBe(false);
+    expect(retryable({ candidates: [{ finishReason: "OTHER" }] })).toBe(true);
   });
 
   test("calls v1 in locations/global with low thinking and 8,192 output tokens", async () => {

@@ -355,7 +355,11 @@ once its windows end (detached, not left for the collector).
 - **One retry schedule.** Only errors that may pass later are retried: rate limits,
   a request timeout (408) and 5xx, a dropped, reset or refused connection to Vertex AI, Cloud Storage, Cloud
   Tasks or the metadata server (recorded as `network_error`), a deadline (`timeout`),
-  a reply that could not be read or parsed, and a failed publish (`publish_failed`).
+  a reply that could not be read or parsed, or that stopped for a reason other than the
+  model's own refusal (`OTHER`, unspecified; `malformed_response`), and a failed publish
+  (`publish_failed`). Only Vertex AI's content refusals are `blocked`, never retried:
+  finish reasons `SAFETY`, `PROHIBITED_CONTENT`, `BLOCKLIST`, `SPII`, `RECITATION` and
+  `MODEL_ARMOR` (`refusedFinish`), or a prompt blocked outright.
   Each error class that may pass says so in its own typed `retryable`. The recording
   carries one counter for its current stage, `attempts`, and one due time,
   `next_attempt_at`; nothing else decides when a stage runs. A try that fails on an

@@ -2,6 +2,14 @@
 // of Drizzle 0019 (server/src/store/schema.ts); a value outside them is refused
 // by the database too.
 
+/** A recording's id, and any voice uuid a request or task names: the
+ * canonical lowercase form, as the Mac app makes it and Postgres prints it. */
+export const UUID =
+  /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
+/** An account id as voice object names and tasks accept it (users.id):
+ * nothing that could step out of a bucket prefix. */
+export const ACCOUNT_ID = /^[A-Za-z0-9_-]{1,128}$/;
+
 export const RECORDING_STATUSES = [
   "uploading",
   "quota_paused",

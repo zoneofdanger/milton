@@ -16,6 +16,7 @@ import {
   MAX_TRACK_BYTES,
   SAMPLE_RATE_HZ,
   TRACK_ROLES,
+  UUID,
   type TrackRole,
 } from "@milton/voice/types";
 import { lookupIdentityAccount, StoreError } from "../store";
@@ -66,8 +67,6 @@ export const maxTrackBytes = (durationMs: number) =>
   );
 const BODY_BYTES = 65_536;
 
-const RECORDING_ID =
-  /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
 /** One line of text: trimmed, no control or bidirectional characters. */
 const line = (max: number) =>
   z
@@ -82,7 +81,7 @@ const line = (max: number) =>
     );
 const createInput = z
   .strictObject({
-    recording_id: z.string().regex(RECORDING_ID),
+    recording_id: z.string().regex(UUID),
     capture_mode: z.enum(CAPTURE_MODES),
     recorded_at: z.iso.datetime({ offset: true }),
     title: line(200).optional(),
@@ -185,8 +184,7 @@ export function createVoiceApi(config: VoiceApiConfig, deps: VoiceApiDeps) {
       work(c, await authenticate(c.req.raw));
   const recordingId = (c: Context) => {
     const id = c.req.param("id") ?? "";
-    if (!RECORDING_ID.test(id))
-      throw refusal("not_found", "No such recording.", 404);
+    if (!UUID.test(id)) throw refusal("not_found", "No such recording.", 404);
     return id;
   };
   const storeFor = (access: Access) =>
@@ -511,7 +509,7 @@ export function createVoiceApi(config: VoiceApiConfig, deps: VoiceApiDeps) {
     route(async (c, access) => {
       const id = recordingId(c);
       const speakerId = c.req.param("speakerId") ?? "";
-      if (!RECORDING_ID.test(speakerId))
+      if (!UUID.test(speakerId))
         throw refusal("not_found", "No such speaker.", 404);
       const change = await body(c.req.raw, renameInput);
       return reply(await storeFor(access).renameSpeaker(id, speakerId, change));

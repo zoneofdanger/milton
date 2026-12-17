@@ -18,7 +18,12 @@ import {
   SummarizeError,
   type SummarizeInput,
 } from "@milton/voice/summarize/gemini-summarize";
-import type { RecordingStatus, Summary } from "@milton/voice/types";
+import {
+  ACCOUNT_ID,
+  UUID,
+  type RecordingStatus,
+  type Summary,
+} from "@milton/voice/types";
 import { bodyJson, boundRequest, loggedFront, rebuildRequest } from "../http";
 import { database, StoreError, type StoreBindings } from "../store";
 import { statementCancelled } from "../store/database";
@@ -166,8 +171,6 @@ const ORPHAN_PREFIXES = new Set<string>(VOICE_PREFIXES);
  * finalize is still committing; the orphan sweep leaves it. */
 export const ORPHAN_GRACE_MS = 10 * 60 * 1000;
 
-const ACCOUNT_ID = /^[A-Za-z0-9_-]{1,128}$/;
-const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
 const taskInput = z.strictObject({
   user_id: z.string().regex(ACCOUNT_ID),
   recording_id: z.string().regex(UUID),

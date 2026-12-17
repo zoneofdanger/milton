@@ -4,16 +4,13 @@
 // from a caller's text, under one of three prefixes the bucket's lifecycle
 // rules know: staging/ (1-day TTL), audio/ and stt-raw/ (1-day TTL: provider
 // windows and the transcript each returned).
-import type { TrackRole } from "@milton/voice/types";
+import { ACCOUNT_ID, UUID, type TrackRole } from "@milton/voice/types";
 import { GoogleError, type Fetch } from "./google";
 import { inPool } from "./pool";
 
-const ACCOUNT_ID = /^[A-Za-z0-9_-]{1,128}$/;
-const RECORDING_ID =
-  /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
 const checked = (userId: string, recordingId?: string) => {
   if (!ACCOUNT_ID.test(userId)) throw new Error("invalid account id");
-  if (recordingId !== undefined && !RECORDING_ID.test(recordingId))
+  if (recordingId !== undefined && !UUID.test(recordingId))
     throw new Error("invalid recording id");
 };
 

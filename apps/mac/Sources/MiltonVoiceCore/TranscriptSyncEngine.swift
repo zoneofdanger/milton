@@ -51,7 +51,13 @@ public actor TranscriptSyncEngine {
         /// was displaced by Milton's version and kept beside it.
         public var displacedEdits: [String] = []
         public var pages = 0
+        /// Items the pages brought, applied or not.
+        public var items = 0
         public init() {}
+
+        /// Nothing in the journal or the folder changed: no item came, and no leftover file
+        /// was kept. What the app shows needs no new read after it.
+        public var touchedNothing: Bool { items == 0 && displacedEdits.isEmpty }
 
         /// Two passes of one run as one report.
         mutating func add(_ o: Report) {
@@ -66,6 +72,7 @@ public actor TranscriptSyncEngine {
             failed = o.failed // what is still failing after the last pass
             displacedEdits += o.displacedEdits
             pages += o.pages
+            items += o.items
         }
     }
 
@@ -278,6 +285,7 @@ public actor TranscriptSyncEngine {
                 while replay < cursor, !unseen.isEmpty {
                     guard let page = try await fetch(after: replay) else { return report }
                     report.pages += 1
+                    report.items += page.items.count
                     for item in page.items where item.syncSeq <= cursor && parked[item.id] != nil {
                         unseen.remove(item.id)
                         guard try stillValid() else { return report }
@@ -307,6 +315,7 @@ public actor TranscriptSyncEngine {
             guard try stillValid() else { return report }
             guard let page = try await fetch(after: cursor) else { return report }
             report.pages += 1
+            report.items += page.items.count
             // Held back to just before the first item that failed and may still succeed.
             var hold: Int64?
             var systemic: Error?

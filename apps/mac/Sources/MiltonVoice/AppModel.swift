@@ -663,7 +663,7 @@ final class AppModel {
         // What the upload pass did is shown now, while sync runs. A pass that drove no
         // recording changed nothing since the read above, and sync reads again when it ends.
         if touched { await refreshLocal() }
-        await syncNow()
+        await syncNow(background: true)
     }
 
     /// Crash recovery for recordings left open (`CrashRecovery`), off the main actor (it
@@ -701,8 +701,11 @@ final class AppModel {
 
     /// Transcript sync in the background: a failure is shown in the menu and Settings; where
     /// it kept an edit of the person's is listed until they dismiss it (`noteKeptEdits`).
-    func syncNow() async {
-        let result = await runSync(retryParked: false)
+    /// `background`: the idle pass's sync, which has just read the journal itself
+    /// (`recoverAndUpload`), so a sync that touched nothing reads nothing again; a sync
+    /// after a person's action always reads.
+    func syncNow(background: Bool = false) async {
+        let result = await runSync(retryParked: false, background: background)
         problems[.sync] = result.failed ? result.message : nil
     }
 
@@ -717,14 +720,15 @@ final class AppModel {
         return result
     }
 
-    private func runSync(retryParked: Bool) async -> ActionResult {
+    private func runSync(retryParked: Bool, background: Bool = false) async -> ActionResult {
         guard signedIn != nil, accountKey != nil, let sync else { return .ok }
         let pass: Result<TranscriptSyncEngine.Report, Error>
         do { pass = .success(try await sync.syncNow(retryParked: retryParked)) } catch { pass = .failure(error) }
-        // One read after the pass, on success and failure alike: an account change here
-        // reads that account's library itself (`showAuthState`).
+        // One read after the pass, on success and failure alike (except a background pass
+        // that touched nothing, read just before it): an account change here reads that
+        // account's library itself (`showAuthState`).
         await refreshAuthState()
-        await refreshLocal()
+        if !(background && (try? pass.get())?.touchedNothing == true) { await refreshLocal() }
         let result: ActionResult
         do {
             let r = try pass.get()

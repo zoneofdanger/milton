@@ -201,10 +201,10 @@ final class AudioCoreTests: TempDirTestCase {
         let j = try RecoveryJournal(directory: tmp.appendingPathComponent("j"))
         let s = try makeSealedRecording(j, seconds: 10, mode: .dualTrack, segmentSeconds: 4)
         let sec = { (x: Double) in HostClock.ticks(seconds: x) }
-        try s.addAnchor(track: "mic", sampleIndex: 0, hostTime: sec(100))
-        try s.addAnchor(track: "mic", sampleIndex: 160_000, hostTime: sec(110))
-        try s.addAnchor(track: "system", sampleIndex: 0, hostTime: sec(100.5))
-        try s.addAnchor(track: "system", sampleIndex: 160_000, hostTime: sec(100.5 + 10 / 1.001))
+        try j.insertAnchor(s.id, track: "mic", sampleIndex: 0, hostTime: sec(100))
+        try j.insertAnchor(s.id, track: "mic", sampleIndex: 160_000, hostTime: sec(110))
+        try j.insertAnchor(s.id, track: "system", sampleIndex: 0, hostTime: sec(100.5))
+        try j.insertAnchor(s.id, track: "system", sampleIndex: 160_000, hostTime: sec(100.5 + 10 / 1.001))
         try Packager.encode(j, s.id, cancel: Cancellation())
         let sys = try FLACCodec.decode(URL(fileURLWithPath: try XCTUnwrap(j.uploads(s.id).first { $0.track == "system" }?.flacPath)))
         let mic = try FLACCodec.decode(URL(fileURLWithPath: try XCTUnwrap(j.uploads(s.id).first { $0.track == "mic" }?.flacPath)))
@@ -227,10 +227,10 @@ final class AudioCoreTests: TempDirTestCase {
         let j = try RecoveryJournal(directory: tmp.appendingPathComponent("j"))
         let s = try makeSealedRecording(j, seconds: 10, mode: .dualTrack, segmentSeconds: 4)
         let sec = { (x: Double) in HostClock.ticks(seconds: x) }
-        try s.addAnchor(track: "mic", sampleIndex: 0, hostTime: sec(100))
-        try s.addAnchor(track: "mic", sampleIndex: 80_000, hostTime: sec(105.5))
-        try s.addAnchor(track: "system", sampleIndex: 0, hostTime: sec(100))
-        try s.addAnchor(track: "system", sampleIndex: 48_000, hostTime: sec(103.25))
+        try j.insertAnchor(s.id, track: "mic", sampleIndex: 0, hostTime: sec(100))
+        try j.insertAnchor(s.id, track: "mic", sampleIndex: 80_000, hostTime: sec(105.5))
+        try j.insertAnchor(s.id, track: "system", sampleIndex: 0, hostTime: sec(100))
+        try j.insertAnchor(s.id, track: "system", sampleIndex: 48_000, hostTime: sec(103.25))
         for (host, mic, sys) in [(105.0, 80_000, 48_000), (103.0, 48_000, 48_000)] as [(Double, Int64, Int64)] {
             try j.run("INSERT INTO route_changes(recording_id, host_time, mic_sample, system_sample, kind, detail) VALUES(?,?,?,?,'test','')",
                       [.text(s.id), .int(Int64(sec(host))), .int(mic), .int(sys)])
@@ -290,10 +290,9 @@ final class AudioCoreTests: TempDirTestCase {
         let boundary = s.frames("mic")
         XCTAssertGreaterThan(boundary, converted, "the old converter's tail was written")
         engine.deliverForTesting(track: "mic", buf, hostTime: HostClock.now)
-        engine.drainForTesting()
+        _ = try engine.stop(reason: "user_stop") // anchors are journaled by the checkpoint or the seal
         XCTAssertEqual(try j.anchors(s.id, track: "mic").map(\.sampleIndex), [0, boundary])
         XCTAssertEqual(try j.discontinuities(s.id, track: "mic"), [boundary])
-        _ = try engine.stop(reason: "user_stop")
     }
 
     /// System audio permission denied, decided by the probe: the system track reaches its 3 s

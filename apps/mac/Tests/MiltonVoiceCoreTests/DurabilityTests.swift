@@ -81,6 +81,24 @@ final class JournalTests: TempDirTestCase {
         XCTAssertEqual(try j.localAudioFiles(s.id), [])
     }
 
+    /// A clock anchor costs no full-sync commit of its own: the next checkpoint journals it
+    /// with the durable frame counts, and the seal journals any the last checkpoint missed.
+    func testAnchorsAreJournaledByTheCheckpointAndTheSeal() throws {
+        let j = try RecoveryJournal(directory: tmp.appendingPathComponent("j"))
+        let s = try RecordingSession(journal: j, captureMode: .micOnly)
+        func journaled() throws -> [Int64] { try j.anchors(s.id, track: "mic").map(\.sampleIndex) }
+        s.addAnchor(track: "mic", sampleIndex: 0, hostTime: 1_000)
+        try s.append(track: "mic", samples: TestSignal.block(track: "mic", from: 0, count: 16_000))
+        XCTAssertEqual(try journaled(), [], "not a commit of its own")
+        try s.checkpoint()
+        XCTAssertEqual(try journaled(), [0])
+        s.addAnchor(track: "mic", sampleIndex: 16_000, hostTime: 2_000)
+        try s.sealAll(reason: "user_stop")
+        XCTAssertEqual(try journaled(), [0, 16_000])
+        s.addAnchor(track: "mic", sampleIndex: 32_000, hostTime: 3_000)
+        XCTAssertEqual(try journaled(), [0, 16_000], "nothing after the end")
+    }
+
     /// Once a recording's audio is gone (discarded here; finalized takes the same step), its
     /// segment, anchor and route-change rows go with it, leaving every other recording's, and
     /// packaging reads anchors and route changes through an index, not a scan.
@@ -88,9 +106,9 @@ final class JournalTests: TempDirTestCase {
         let j = try RecoveryJournal(directory: tmp.appendingPathComponent("j"))
         func clocked() throws -> RecordingSession {
             let s = try RecordingSession(journal: j, captureMode: .micOnly)
-            try s.addAnchor(track: "mic", sampleIndex: 0, hostTime: 1_000)
+            s.addAnchor(track: "mic", sampleIndex: 0, hostTime: 1_000)
             try s.append(track: "mic", samples: TestSignal.block(track: "mic", from: 0, count: 16_000))
-            try s.addAnchor(track: "mic", sampleIndex: 16_000, hostTime: 2_000)
+            s.addAnchor(track: "mic", sampleIndex: 16_000, hostTime: 2_000)
             try s.addDiscontinuity(track: "mic", kind: "default_input_changed", detail: "test", hostTime: 2_000)
             try s.sealAll(reason: "user_stop")
             return s

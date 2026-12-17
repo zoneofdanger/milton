@@ -573,11 +573,11 @@ public final class CaptureEngine: @unchecked Sendable {
             // anchors exactly as they move the recording.
             let at = session.frames(track)
             if track == "mic" {
-                if let a = micAnchors.onBuffer(at: at, hostTime: hostTime) { try session.addAnchor(track: "mic", sampleIndex: a.sampleIndex, hostTime: hostTime) }
+                if let a = micAnchors.onBuffer(at: at, hostTime: hostTime) { session.addAnchor(track: "mic", sampleIndex: a.sampleIndex, hostTime: hostTime) }
                 pendingMic.append(out, cap: Self.fifoCapSamples)
                 levels.micDB = PCM.dbfs(rms: PCM.rms(out))
             } else {
-                if let a = systemAnchors.onBuffer(at: at, hostTime: hostTime) { try session.addAnchor(track: "system", sampleIndex: a.sampleIndex, hostTime: hostTime) }
+                if let a = systemAnchors.onBuffer(at: at, hostTime: hostTime) { session.addAnchor(track: "system", sampleIndex: a.sampleIndex, hostTime: hostTime) }
                 pendingSys.append(out, cap: Self.fifoCapSamples)
                 levels.systemDB = PCM.dbfs(rms: PCM.rms(out))
             }

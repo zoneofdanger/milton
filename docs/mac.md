@@ -238,7 +238,9 @@ signed for distribution yet; the voice API it calls has been live since 2026-12-
   calls `F_FULLFSYNC`. Once a second every open segment is `F_FULLFSYNC`ed, and only then
   are all their durable frame counts committed together in one journal transaction (one
   sync per second, however many tracks), so the journal never claims more than a file
-  holds.
+  holds. The clock anchors noted since the last checkpoint go in that same transaction (an
+  anchor is no commit of its own), and the end of the recording journals any left; only
+  packaging reads anchors, never while the recording is being written.
 - One copy of the app runs per user: `LSMultipleInstancesProhibited`, and an exclusive
   `flock` on `app.lock` beside the journal taken before crash recovery, so a second copy
   never seals the first copy's live recording. The journal opens only through that held

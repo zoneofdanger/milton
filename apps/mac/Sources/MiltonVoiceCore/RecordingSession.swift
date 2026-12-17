@@ -27,6 +27,11 @@ public final class RecordingSession: @unchecked Sendable {
     private var rowIDs: [String: Int64] = [:]
     private var seqs: [String: Int64] = [:]
     private var totals: [String: Int64] = [:]
+    /// Clock anchors not yet in the journal (under `lock`): each checkpoint commits them in its
+    /// one transaction, and the end of the recording commits the rest. Nothing reads anchors
+    /// before the recording ends (only packaging does, never under a live writer), and a crash
+    /// loses at most the last second's, which the next anchor or the nearest slope covers.
+    private var pendingAnchors: [(track: String, sampleIndex: Int64, hostTime: UInt64)] = []
     /// Held across each append, checkpoint and seal, disk writes and syncs included.
     private let lock = NSLock()
     /// Readable without `lock`, so a caller on a deadline never waits on a stalled write.
@@ -133,18 +138,41 @@ public final class RecordingSession: @unchecked Sendable {
         lock.lock(); defer { lock.unlock() }
         guard !isInterrupted else { return }
         let open = writers.filter { !$0.value.sealed }
-        guard !open.isEmpty else { return }
+        guard !open.isEmpty || !pendingAnchors.isEmpty else { return }
         for w in open.values { try w.flushDurably() }
         try journal.transaction {
+            try insertAnchorsLocked()
             for (t, w) in open {
                 try journal.run("UPDATE segments SET frames_durable=? WHERE id=?", [.int(w.framesWritten), .int(rowIDs[t]!)])
             }
         }
+        pendingAnchors.removeAll()
     }
 
-    public func addAnchor(track: String, sampleIndex: Int64, hostTime: UInt64) throws {
-        try journal.run("INSERT INTO anchors(recording_id, track, sample_index, host_time) VALUES(?,?,?,?)",
-                        [.text(id), .text(track), .int(sampleIndex), .int(Int64(bitPattern: hostTime))])
+    /// Notes a clock anchor; the next checkpoint (or the end) journals it. Not a journal
+    /// write of its own: a full-sync commit per anchor on the capture queue would buy nothing
+    /// the once-a-second checkpoint does not. Ignored once the recording has ended.
+    public func addAnchor(track: String, sampleIndex: Int64, hostTime: UInt64) {
+        lock.lock(); defer { lock.unlock() }
+        guard ended == nil else { return }
+        pendingAnchors.append((track, sampleIndex, hostTime))
+    }
+
+    /// Inserts the pending anchors; the caller holds a journal transaction and clears them
+    /// once it commits.
+    private func insertAnchorsLocked() throws {
+        for a in pendingAnchors {
+            try journal.run("INSERT INTO anchors(recording_id, track, sample_index, host_time) VALUES(?,?,?,?)",
+                            [.text(id), .text(a.track), .int(a.sampleIndex), .int(Int64(bitPattern: a.hostTime))])
+        }
+    }
+
+    /// At the end of the recording, the anchors no checkpoint journaled. Best effort: an
+    /// anchor that cannot be journaled costs alignment precision, never audio, so it never
+    /// fails a seal.
+    private func journalPendingAnchorsLocked() {
+        guard !pendingAnchors.isEmpty, (try? journal.transaction { try insertAnchorsLocked() }) != nil else { return }
+        pendingAnchors.removeAll()
     }
 
     /// A new device clock starts on `track` with its next sample: journaled at the track's
@@ -193,6 +221,7 @@ public final class RecordingSession: @unchecked Sendable {
             if let w = writers[t], (try? sealCurrent(t)) != nil { n += 1; fs += w.fullFsyncCount }
         }
         _sealed = true
+        journalPendingAnchorsLocked()
         let result = Result {
             try markDamagedLocked(reason: reason, error: error)
             return SealReport(seconds: monotonicSeconds() - t0, segmentsSealed: n, fullFsyncs: fs, framesPerTrack: totals)
@@ -227,6 +256,7 @@ public final class RecordingSession: @unchecked Sendable {
             for t in captureMode.tracks {
                 if let w = writers[t] { try sealCurrent(t); n += 1; fs += w.fullFsyncCount }
             }
+            journalPendingAnchorsLocked()
             if let i = interruption.withLock({ $0 }) { // interrupted while those seals ran
                 try markDamagedLocked(reason: i.reason, error: i.error)
             } else {
@@ -239,6 +269,7 @@ public final class RecordingSession: @unchecked Sendable {
             // Never sealed as whole: held damaged (cut short) for Upload anyway or Discard. If
             // the journal refuses even that, it stays `recording` and recovery holds it.
             ended = .failure(error)
+            journalPendingAnchorsLocked()
             try? markDamagedLocked(reason: Self.sealFailed, error: "saving it failed: \(error)")
             throw error
         }

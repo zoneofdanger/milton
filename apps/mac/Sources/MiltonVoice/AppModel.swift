@@ -130,6 +130,9 @@ final class AppModel {
     /// Recordings made while signed out: kept on this Mac until the person adds them to an
     /// account (asked once per sign-in, `askToAddUnowned`) or discards them.
     var unowned: [RecoveryJournal.Recording] = []
+    /// Recordings left `recording` with no writer in this copy (`Snapshot.leftOpen`): listed
+    /// with Reveal Audio and Discard rather than as being recorded.
+    var leftOpen: Set<String> = []
     /// The once-per-sign-in question: add the recordings made while signed out to this account?
     var askToAddUnowned = false
     /// Transcripts that failed for good in this folder.
@@ -314,6 +317,7 @@ final class AppModel {
             otherAccount = s.otherAccount
             cleanup = s.cleanup
             unowned = s.unowned
+            leftOpen = s.leftOpen
             askToAddUnowned = s.askToAddUnowned
             parkedTranscripts = s.parkedTranscripts
             stillOnMilton = s.stillOnMilton
@@ -369,7 +373,10 @@ final class AppModel {
             var engineMade: CaptureEngine?
             do {
                 // Any pass in flight finishes first, then one more: nothing a crash left open
-                // is mixed up with this recording, and no pass sees it.
+                // is mixed up with this recording, and no pass sees it. Only a pass that did
+                // not finish (Quit stopped it, or the recordings left open could not even be
+                // listed) refuses the start, with why; one recording it could not hold is
+                // listed for the person and does not.
                 guard await recoverLeftOpen() else {
                     if !isQuitting { lastError = "Recording did not start: \(problems[.recovery] ?? "recordings left open could not be checked")" }
                     return
@@ -620,15 +627,28 @@ final class AppModel {
 
     /// Crash recovery for recordings left open (`CrashRecovery`), off the main actor (it
     /// hashes every segment), one pass at a time; the core skips one still ending here. A failed
-    /// capture is marked first so recovery never calls it merely interrupted. Returns false,
-    /// with the reason shown, if the pass failed: a recording it could not hold would
-    /// otherwise be listed nowhere.
+    /// capture is marked first so recovery never calls it merely interrupted.
+    ///
+    /// What Start's wait on this protects: no pass runs while a recording is being made, so
+    /// none can hold a recording this copy is about to write, and every recording a crash left
+    /// open has been looked at first. It returns false (and Start refuses, saying why) only
+    /// when the pass did not finish: Quit stopped it, or the journal could not list the
+    /// recordings left open. A recording the pass could not hold (the journal refused the
+    /// change) does not stop it or Start: it stays `recording` with no writer, listed in the
+    /// menu and the library with Reveal Audio and Discard (`leftOpen`), the reason is shown,
+    /// and the next pass tries again.
     @discardableResult
     private func recoverLeftOpen() async -> Bool {
         guard let store else { return false }
         do {
-            for id in try await store.recoverLeftOpen(failedCaptures: Set(failedCaptures.keys)) { failedCaptures[id] = nil }
-            problems[.recovery] = nil
+            let pass = try await store.recoverLeftOpen(failedCaptures: Set(failedCaptures.keys))
+            for id in pass.marked { failedCaptures[id] = nil }
+            problems[.recovery] = pass.failed.values.first.map {
+                "\(pass.failed.count) recording(s) left open could not be checked (\($0)). Each is listed with Reveal Audio "
+                    + "and Discard, and Milton Voice checks again on the next pass."
+            }
+            // What it held or could not hold is listed now, not at the next refresh.
+            if pass.held > 0 || !pass.failed.isEmpty { Task { await refreshLocal() } }
             return true
         } catch is CancellationError {
             return false // Quit stopped the pass; the next launch checks again
@@ -760,8 +780,10 @@ final class AppModel {
     }
 
     /// What a held recording is waiting for, in words.
-    static func status(_ r: RecoveryJournal.Recording) -> String {
-        switch r.state {
+    /// `leftOpen`: still `recording` with no writer in this copy (`Snapshot.leftOpen`).
+    static func status(_ r: RecoveryJournal.Recording, leftOpen: Bool = false) -> String {
+        if leftOpen { return "Left open when Milton Voice or the Mac stopped, and not checked yet" }
+        return switch r.state {
         case .quotaPaused: "Paused: over this period's hours"
         case .damaged: (r.sealedReason == "capture_failed" ? "Recording stopped early"
             : r.sealedReason == CaptureEngine.sleepInterrupted ? "Cut short when the Mac slept"

@@ -65,7 +65,10 @@ signed for distribution yet; the voice API it calls has been live since 2026-12-
   when it next tries and why the last try failed, with Upload now (no wait), Reveal Audio
   and Discard, including before Milton has registered it, when sync has no row for it
   yet. One still being recorded or saved offers nothing to do but Reveal Audio, and no
-  Discard ever deletes the files of a recording this copy is still writing.
+  Discard ever deletes the files of a recording this copy is still writing. One still
+  `recording` that no writer in this copy holds (left open by a crash, before a recovery
+  pass holds it or when one could not) is listed in the menu too, as left open and not
+  checked yet, with Reveal Audio and Discard.
 - A recording held on this Mac (paused over quota, upload stopped, transcription failed on
   Milton, damaged, or deleted on Milton or its audio gone there) shows what it waits for and
   offers Retry (Upload anyway when damaged, Upload again when deleted on Milton or its
@@ -296,15 +299,19 @@ signed for distribution yet; the voice API it calls has been live since 2026-12-
   recording, its devices are stopped and its end is awaited, and a device start that had
   not begun by then starts no device.
 - At launch, on wake and before each recording starts, crash recovery (off the main
-  thread, one pass at a time; a pass that fails is shown) looks for recordings still
+  thread, one pass at a time) looks for recordings still
   `recording`: never sealed, because the
   app crashed or was killed, the Mac lost power, or a sleep seal never finished. Each is
   held as damaged with its files exactly as found, never treated as whole, since it was
   cut short at a moment nothing recorded: "Cut short" when every segment checks out, or
   "Cut short, with audio missing or changed" and what is wrong when a segment is missing,
   a sealed segment's SHA-256 changed, an open one holds fewer frames than the journal
-  had made durable, or an open one has bytes past a header this writer did not write
-  (unreadable: damage, never read as zero frames). Nothing uploads or deletes it until the
+  had made durable, or a segment's file is unreadable: it is there but cannot be opened,
+  read or hashed (permissions, an I/O error, a folder in its place; the system's reason is
+  shown), or an open one has bytes past a header this writer did not write. Unreadable is
+  damage, never read as zero frames. A file counts as missing only when the system says
+  there is no such file (`FileProbe`, an `lstat` answering `ENOENT`); a path it cannot look
+  at is unreadable, never absent. Nothing uploads or deletes it until the
   person chooses. Upload anyway recovers the open segments (dropping a torn trailing
   frame), seals the recording, and it is trimmed and encoded, its encode proved lossless,
   and uploaded; with an unreadable segment it refuses and the recording stays held with
@@ -313,6 +320,12 @@ signed for distribution yet; the voice API it calls has been live since 2026-12-
   (`CrashRecovery.provenEmpty`: no frame journaled, and every segment file absent or no
   longer than its 68-byte header, which the writer writes before any sample) is sealed
   and closed by packaging as holding no audio.
+- One recording never stops a recovery pass: if the journal refuses to hold one, it stays
+  `recording` (listed with Reveal Audio and Discard, as above), the reason is shown, the
+  pass goes on to the others, and the next pass tries it again. Only cancellation (Quit)
+  or a journal that cannot list the recordings left open ends a pass early, and only such
+  a pass that did not finish makes Start refuse, saying why. Start waits for the pass so
+  that none runs while its recording is being made.
 - No path recovers, encodes or uploads a recording this copy may still write to. The
   journal keeps the recordings whose `RecordingSession` is still live, from its creation
   until its seal, failure or release, and crash recovery and packaging check it first: the

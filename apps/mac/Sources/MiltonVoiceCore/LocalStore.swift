@@ -81,6 +81,10 @@ public actor LocalStore {
         public var cleanup: [RecoveryJournal.Recording] = []
         /// Made while signed out: kept until the person adds them to an account.
         public var unowned: [RecoveryJournal.Recording] = []
+        /// Recordings still `recording` that no writer in this process holds: left open by a
+        /// crash and not yet held by a recovery pass (or one that could not hold them). Listed
+        /// with those held for the person, with Reveal Audio and Discard.
+        public var leftOpen: Set<String> = []
         /// The once-per-sign-in question: add `unowned` to this account?
         public var askToAddUnowned = false
         /// Transcripts that failed for good in the active account and folder.
@@ -113,7 +117,9 @@ public actor LocalStore {
         // Every recording whose audio is on this Mac and not yet accepted by Milton, or held.
         let local = try journal.recordings(in: [.recording] + RecordingState.pendingUpload + RecordingState.needingPerson)
         for r in local {
-            if r.accountKey == nil { s.unowned.append(r) } else if r.accountKey != shown { s.otherAccount.append(r) } else if RecordingState.needingPerson.contains(r.state) {
+            let leftOpen = r.state == .recording && !journal.isBeingWritten(r.id)
+            if leftOpen { s.leftOpen.insert(r.id) }
+            if r.accountKey == nil { s.unowned.append(r) } else if r.accountKey != shown { s.otherAccount.append(r) } else if leftOpen || RecordingState.needingPerson.contains(r.state) {
                 s.attention.append(r)
             } else { s.waiting.append(r) }
         }
@@ -403,13 +409,26 @@ public actor LocalStore {
         return true
     }
 
+    /// What a crash-recovery pass came to.
+    public struct RecoveryPass: Sendable, Equatable {
+        /// Failed captures marked damaged.
+        public var marked: Set<String> = []
+        /// Recordings left open it held (damaged, or sealed when provably empty).
+        public var held = 0
+        /// Recordings it could not mark or hold (the journal refused the change), with why:
+        /// left as they were for the next pass, and listed for the person meanwhile.
+        public var failed: [String: String] = [:]
+    }
+
     /// Crash recovery (`CrashRecovery.recoverAll`), after marking `failedCaptures` damaged so
     /// recovery never calls one merely interrupted. It hashes every segment left open, so it
     /// runs on `FileWork` and the store keeps answering meanwhile; one pass at a time, a
-    /// second waiting for the first. Returns the ids it marked. Cancelling the caller (Quit
-    /// while a start waits on this) stops its own pass at the next segment, with
-    /// `CancellationError`; whatever that pass had not reached is checked by the next one.
-    public func recoverLeftOpen(failedCaptures: Set<String>) async throws -> Set<String> {
+    /// second waiting for the first. One recording it cannot mark or hold never stops it: it
+    /// is reported in `failed` and the pass goes on. Cancelling the caller (Quit while a start
+    /// waits on this) stops its own pass at the next segment, with `CancellationError`;
+    /// whatever that pass had not reached is checked by the next one. Otherwise it throws only
+    /// when the recordings left open cannot be listed at all.
+    public func recoverLeftOpen(failedCaptures: Set<String>) async throws -> RecoveryPass {
         while let running = recovering {
             try Task.checkCancellation()
             _ = try? await running.value // another caller's pass: its outcome is that caller's
@@ -418,15 +437,19 @@ public actor LocalStore {
         let journal = journal
         let pass = Task {
             try await FileWork.run { cancel in
-                var marked = Set<String>()
+                var out = RecoveryPass()
                 for id in failedCaptures {
-                    try journal.run("""
-                      UPDATE recordings SET state='damaged', sealed_reason='capture_failed', updated_at=? WHERE id=? AND state IN ('recording','sealed')
-                      """, [.real(Date().timeIntervalSince1970), .text(id)])
-                    marked.insert(id)
+                    do {
+                        try journal.run("""
+                          UPDATE recordings SET state='damaged', sealed_reason='capture_failed', updated_at=? WHERE id=? AND state IN ('recording','sealed')
+                          """, [.real(Date().timeIntervalSince1970), .text(id)])
+                        out.marked.insert(id)
+                    } catch { out.failed[id] = Self.describe(error) } // kept: marked again next pass
                 }
-                _ = try CrashRecovery.recoverAll(journal, cancel: cancel)
-                return marked
+                for r in try CrashRecovery.recoverAll(journal, cancel: cancel) {
+                    if let why = r.failure { out.failed[r.recordingID] = why } else { out.held += 1 }
+                }
+                return out
             }
         }
         recovering = pass
@@ -435,5 +458,5 @@ public actor LocalStore {
     }
 
     /// The crash-recovery pass in flight, if any.
-    private var recovering: Task<Set<String>, Error>?
+    private var recovering: Task<RecoveryPass, Error>?
 }

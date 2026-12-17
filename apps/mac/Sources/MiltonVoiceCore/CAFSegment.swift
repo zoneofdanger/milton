@@ -134,20 +134,28 @@ public enum Durable {
 public enum CAFSegment {
     /// What a segment holds, read only: whole frames, a torn trailing frame's bytes, whether
     /// its header is this writer's and whether its size was ever patched.
+    /// A file that cannot be opened or read, or is not a regular file, throws with the
+    /// system's reason: that is damage to the caller, never a file holding nothing.
     public static func inspect(_ url: URL) throws -> CAFRecoveryResult {
         let fd = open(url.path, O_RDONLY | O_CLOEXEC)
-        guard fd >= 0 else { throw VoiceError.io("open \(url.lastPathComponent)") }
+        guard fd >= 0 else { throw io("open", url) }
         defer { close(fd) }
-        return try inspect(fd: fd)
+        return try inspect(fd: fd, url)
     }
 
-    private static func inspect(fd: Int32) throws -> CAFRecoveryResult {
+    private static func io(_ what: String, _ url: URL, _ code: Int32 = errno) -> VoiceError {
+        VoiceError.io("\(what) \(url.lastPathComponent): \(String(cString: strerror(code)))")
+    }
+
+    private static func inspect(fd: Int32, _ url: URL) throws -> CAFRecoveryResult {
         var st = stat()
-        guard fstat(fd, &st) == 0 else { throw VoiceError.io("fstat") }
-        guard lseek(fd, 0, SEEK_SET) == 0 else { throw VoiceError.io("lseek") }
+        guard fstat(fd, &st) == 0 else { throw io("fstat", url) }
+        guard st.st_mode & S_IFMT == S_IFREG else { throw VoiceError.io("\(url.lastPathComponent) is not a file") }
+        guard lseek(fd, 0, SEEK_SET) == 0 else { throw io("lseek", url) }
         let len = Int64(st.st_size)
         var head = [UInt8](repeating: 0, count: Int(CAFSegmentWriter.headerBytes))
         let r = read(fd, &head, head.count)
+        guard r >= 0 else { throw io("read", url) }
         let expected = CAFSegmentWriter.header(dataChunkSize: -1)
         // Everything but the data size field (bytes 56..<64) must match.
         let headerValid = r == head.count && head[0..<56] == expected[0..<56] && head[64..<68] == expected[64..<68]
@@ -166,9 +174,9 @@ public enum CAFSegment {
     /// the file: drops a partial trailing frame, patches the data size, F_FULLFSYNCs.
     public static func recover(_ url: URL) throws -> CAFRecoveryResult {
         let fd = open(url.path, O_RDWR | O_CLOEXEC)
-        guard fd >= 0 else { throw VoiceError.io("open \(url.lastPathComponent)") }
+        guard fd >= 0 else { throw io("open", url) }
         defer { close(fd) }
-        let r = try inspect(fd: fd)
+        let r = try inspect(fd: fd, url)
         guard r.headerValid else { return r }
         let frames = r.frames, torn = r.tornBytesDropped, unsealed = r.wasUnsealed
         if torn > 0 {

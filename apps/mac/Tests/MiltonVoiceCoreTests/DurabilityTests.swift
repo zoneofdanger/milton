@@ -370,6 +370,46 @@ final class LocalStoreTests: TempDirTestCase {
         return (LocalStore(journal: j, auth: auth, api: api, storage: ScriptedTransport([])), auth)
     }
 
+    /// A segment file that is there but cannot be read (mode 000) is damage, never a reason to
+    /// stop: the pass holds that recording damaged with the file as found, still holds the
+    /// recording left open beside it, finishes, and a new recording can start. Until a pass
+    /// holds them, recordings left open are listed for the person (with Discard).
+    func testAnUnreadableSegmentFileIsHeldAndRecoveryGoesOn() async throws {
+        let j = try RecoveryJournal(directory: tmp)
+        let (store, _) = try await Self.store(j, account: accountA)
+        // Each writer is released unsealed, as when its process died: one sealed segment and
+        // one open one at 8,000 durable frames.
+        func leftOpen() throws -> (id: String, path: String) {
+            let s = try RecordingSession(journal: j, captureMode: .micOnly, segmentSeconds: 1, accountKey: accountA)
+            try s.append(track: "mic", samples: TestSignal.block(track: "mic", from: 0, count: 24_000))
+            try s.checkpoint()
+            return (s.id, try XCTUnwrap(j.segments(s.id).first).path)
+        }
+        let bad = try leftOpen(), good = try leftOpen()
+        let before = try Data(contentsOf: URL(fileURLWithPath: bad.path))
+        try FileManager.default.setAttributes([.posixPermissions: 0], ofItemAtPath: bad.path)
+        defer { try? FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: bad.path) }
+        let listed = try await store.snapshot()
+        XCTAssertEqual(listed.leftOpen, [bad.id, good.id], "listed with Discard before any pass holds them")
+        XCTAssertEqual(Set(listed.attention.map(\.id)), [bad.id, good.id])
+
+        let pass = try await store.recoverLeftOpen(failedCaptures: [])
+        XCTAssertEqual(pass.failed, [:])
+        XCTAssertEqual(pass.held, 2)
+        let held = try XCTUnwrap(j.recording(bad.id))
+        XCTAssertEqual(held.state, .damaged)
+        XCTAssertTrue(held.lastError?.contains("cannot be read") == true, held.lastError ?? "")
+        XCTAssertEqual(try j.segments(bad.id).map(\.state), ["sealed", "open"], "nothing recovered from it")
+        XCTAssertEqual(try j.recording(good.id)?.state, .damaged)
+        XCTAssertEqual(try j.recording(good.id)?.sealedReason, CrashRecovery.interrupted)
+        let after = try await store.snapshot()
+        XCTAssertEqual(after.leftOpen, [])
+        let next = try await store.newRecording(captureMode: .micOnly, accountKey: accountA)
+        XCTAssertEqual(try j.recording(next.id)?.state, .recording, "a new recording starts")
+        try FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: bad.path)
+        XCTAssertEqual(try Data(contentsOf: URL(fileURLWithPath: bad.path)), before, "the file is kept exactly as found")
+    }
+
     /// Every status Milton sends is found under a named filter, not only under All: Ready
     /// holds every readable recording, a summary that failed included, and Failed holds
     /// the failed ones.

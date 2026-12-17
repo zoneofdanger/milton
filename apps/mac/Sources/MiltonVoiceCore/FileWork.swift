@@ -35,6 +35,26 @@ public enum FileWork {
     }
 }
 
+/// What is at a path, proven. `FileManager.fileExists` answers false for a path it cannot
+/// reach (a folder it may not search, an I/O error) exactly as for one that is not there, so
+/// it is never proof of absence: here "nothing there" is only the system's own answer for
+/// that (`ENOENT`), and any other failure throws with the system's reason, for the caller to
+/// treat as damage or an error, never as absent or empty.
+public enum FileProbe {
+    /// The path's `lstat` (a link itself, not where it points), or nil when there is provably
+    /// nothing there.
+    public static func status(_ path: String) throws -> stat? {
+        var st = stat()
+        if lstat(path, &st) == 0 { return st }
+        let e = errno
+        if e == ENOENT { return nil }
+        throw VoiceError.io("\((path as NSString).lastPathComponent): \(String(cString: strerror(e)))")
+    }
+
+    /// Whether something is at `path`; false only when there provably is nothing.
+    public static func exists(_ path: String) throws -> Bool { try status(path) != nil }
+}
+
 /// A request to stop long file work, checked between pieces of it. In the app only
 /// `FileWork.run` makes one (tests make their own).
 public final class Cancellation: Sendable {

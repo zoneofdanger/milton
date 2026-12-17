@@ -238,8 +238,9 @@ public enum CrashRecovery {
         public var sealedChecksumFailures = 0
         public var missingSegments = 0
         public var lostBelowDurableMark: Int64 = 0
-        /// Open segments whose file has bytes but not this writer's header: what follows it
-        /// may be audio, but it cannot be read as such.
+        /// Segments whose file is there but cannot be read as audio: it cannot be opened,
+        /// read or hashed (permissions, an I/O error, a folder in its place), or an open one
+        /// has bytes but not this writer's header. What it holds may be audio.
         public var unreadableSegments = 0
         /// A segment was missing, changed or unreadable, or held fewer frames than the
         /// journal had made durable: the recording is `damaged` and nothing uploads or
@@ -247,36 +248,53 @@ public enum CrashRecovery {
         public var damaged: Bool {
             sealedChecksumFailures > 0 || missingSegments > 0 || lostBelowDurableMark > 0 || unreadableSegments > 0
         }
+        /// Set by `recoverAll` when this recording could not even be held (the journal
+        /// refused the change), with why: it stays `recording`, listed for the person with
+        /// Reveal Audio and Discard, and the next pass checks it again.
+        public var failure: String?
     }
 
     /// Call at launch and on wake, before any new recording starts. A recording this process
     /// is still writing or sealing is not left open and is skipped (`recover` refuses it), as
     /// is one another pass held meanwhile. It hashes every segment, so it runs on `FileWork`
-    /// and stops at the next segment once `cancel` is set.
+    /// and stops at the next segment once `cancel` is set (`CancellationError`). One
+    /// recording that cannot be held (its journal change refused) never stops the others: it
+    /// is reported with its `failure` and left `recording` for the next pass. Throws only when
+    /// cancelled or when the recordings left open cannot even be listed.
     public static func recoverAll(_ journal: RecoveryJournal, cancel: Cancellation) throws -> [Report] {
         var out: [Report] = []
         for r in try journal.recordings(in: [.recording]) {
-            do { out.append(try recover(journal, r.id, cancel: cancel)) } catch VoiceError.stateChanged { continue } catch VoiceError.stillBeingSaved { continue }
+            do { out.append(try recover(journal, r.id, cancel: cancel)) } catch VoiceError.stateChanged { continue } catch VoiceError.stillBeingSaved {
+                continue
+            } catch is CancellationError {
+                throw CancellationError()
+            } catch {
+                var failed = Report(recordingID: r.id)
+                failed.failure = LocalStore.describe(error)
+                out.append(failed)
+            }
         }
         return out
     }
 
     /// Whether these segments provably hold no audio, so closing their recording loses
     /// nothing. Each must be counted by the journal as holding no durable and no final frame,
-    /// and its file must be absent (with no checksum recorded for it: a sealed file that
-    /// vanished cannot be proved to have been empty) or no longer than the 68-byte header.
+    /// and its file must be provably absent (`FileProbe`: the system said there is no such
+    /// file, and no checksum is recorded for it: a sealed file that vanished cannot be proved
+    /// to have been empty) or a regular file no longer than the 68-byte header.
     /// The writer writes a segment's header first and its samples only after it, from byte
     /// 68 on, so a file of 68 bytes or fewer (none, part of a header, or a whole one, damaged
     /// or not) holds no sample: there is no byte where one could be. Anything else is audio
-    /// or damage, never emptiness: one byte past the header, a file whose size cannot be
-    /// read, or a frame the journal counted.
+    /// or damage, never emptiness: one byte past the header, a path that cannot be looked at
+    /// (it may hold a file), something other than a file in its place, or a frame the journal
+    /// counted.
     public static func provenEmpty(_ segs: [RecoveryJournal.SegmentRow]) -> Bool {
         segs.allSatisfy { s in
             guard s.framesDurable == 0, (s.framesFinal ?? 0) == 0 else { return false }
-            let fm = FileManager.default
-            guard fm.fileExists(atPath: s.path) else { return (s.sha256 ?? "").isEmpty }
-            guard let size = (try? fm.attributesOfItem(atPath: s.path)[.size] as? Int64) ?? nil else { return false }
-            return size <= CAFSegmentWriter.headerBytes
+            let found: stat?
+            do { found = try FileProbe.status(s.path) } catch { return false } // could not find out
+            guard let st = found else { return (s.sha256 ?? "").isEmpty }
+            return st.st_mode & S_IFMT == S_IFREG && Int64(st.st_size) <= CAFSegmentWriter.headerBytes
         }
     }
 
@@ -297,38 +315,51 @@ public enum CrashRecovery {
             try cancel.check()
             r.segmentsChecked += 1
             let url = URL(fileURLWithPath: s.path)
-            let exists = FileManager.default.fileExists(atPath: s.path)
-            switch s.state {
-            case "sealed", "recovered":
-                if !exists {
-                    r.missingSegments += 1
-                    problems.append("\(url.lastPathComponent) missing")
-                } else if try FileDigest.sha256Hex(url, cancel: cancel) != s.sha256 {
-                    r.sealedChecksumFailures += 1
-                    problems.append("\(url.lastPathComponent) changed")
+            // Only files are read in here, never the journal, so a journal error can never be
+            // taken for damage; cancellation goes straight out.
+            do {
+                // Absent only when the system says there is no such file (`FileProbe`).
+                let exists = try FileProbe.exists(s.path)
+                switch s.state {
+                case "sealed", "recovered":
+                    if !exists {
+                        r.missingSegments += 1
+                        problems.append("\(url.lastPathComponent) missing")
+                    } else if try FileDigest.sha256Hex(url, cancel: cancel) != s.sha256 {
+                        r.sealedChecksumFailures += 1
+                        problems.append("\(url.lastPathComponent) changed")
+                    }
+                case "open":
+                    // An open row whose file never appeared lost nothing unless frames were durable.
+                    let found = exists ? try CAFSegment.inspect(url) : nil
+                    if let found, !found.headerValid, found.tornBytesDropped > CAFSegmentWriter.headerBytes {
+                        // Bytes past a header this writer did not write (`inspect` counts the
+                        // whole file): damage, never "no frames". The file is kept as found.
+                        r.unreadableSegments += 1
+                        problems.append("\(url.lastPathComponent) cannot be read as audio (its header is damaged)")
+                    }
+                    let frames = found.map { $0.headerValid ? $0.frames : 0 } ?? 0
+                    if !exists && s.framesDurable > 0 {
+                        r.missingSegments += 1
+                        problems.append("\(url.lastPathComponent) missing")
+                    }
+                    if frames < s.framesDurable {
+                        r.lostBelowDurableMark += s.framesDurable - frames
+                        if exists { problems.append("\(url.lastPathComponent) short of its durable frames") }
+                    }
+                default: continue
                 }
-            case "open":
-                // An open row whose file never appeared lost nothing unless frames were durable.
-                let found = exists ? try CAFSegment.inspect(url) : nil
-                if let found, !found.headerValid, found.tornBytesDropped > CAFSegmentWriter.headerBytes {
-                    // Bytes past a header this writer did not write (`inspect` counts the
-                    // whole file): damage, never "no frames". The file is kept as found.
-                    r.unreadableSegments += 1
-                    problems.append("\(url.lastPathComponent) cannot be read as audio (its header is damaged)")
-                }
-                let frames = found.map { $0.headerValid ? $0.frames : 0 } ?? 0
-                if !exists && s.framesDurable > 0 {
-                    r.missingSegments += 1
-                    problems.append("\(url.lastPathComponent) missing")
-                }
-                if frames < s.framesDurable {
-                    r.lostBelowDurableMark += s.framesDurable - frames
-                    if exists { problems.append("\(url.lastPathComponent) short of its durable frames") }
-                }
-            default: continue
+            } catch is CancellationError {
+                throw CancellationError()
+            } catch {
+                // A file that is there (or may be) but cannot be looked at, opened, read or
+                // hashed: damage like any other, kept exactly as found, and never "missing" or
+                // "no frames". The system's reason goes to the person.
+                r.unreadableSegments += 1
+                problems.append("\(url.lastPathComponent) cannot be read (\(LocalStore.describe(error)))")
             }
         }
-        if !acceptDamage && provenEmpty(segs) {
+        if !acceptDamage && r.unreadableSegments == 0 && provenEmpty(segs) {
             // Nothing was ever written (stopped while its devices were starting): nothing to
             // hold, so it is sealed and packaging closes it as holding no audio.
             try journal.setState(id, .sealed, from: [.recording], reason: "crash_recovery")
@@ -360,7 +391,8 @@ public enum CrashRecovery {
             guard s.state == "open" else { continue }
             try cancel.check()
             var frames: Int64 = 0
-            let exists = FileManager.default.fileExists(atPath: s.path)
+            // Proven absent, or it throws: a file that may be there is never recovered as empty.
+            let exists = try FileProbe.exists(s.path)
             if exists {
                 let res = try CAFSegment.recover(url)
                 frames = res.frames

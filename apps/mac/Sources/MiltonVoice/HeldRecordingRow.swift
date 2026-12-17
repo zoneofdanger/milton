@@ -17,6 +17,11 @@ struct HeldRecordingRow: View {
     var unowned: Bool { recording.accountKey == nil }
     /// Discarded or deleted, with files left that could not be removed yet.
     var pendingCleanup: Bool { recording.state == .discarding }
+    /// Still `recording` with no writer in this copy: a crash left it open and no recovery
+    /// pass has held it yet (or one could not). Reveal Audio and Discard are offered.
+    var leftOpen: Bool { model.leftOpen.contains(recording.id) }
+    /// Being recorded or saved by this copy now: nothing to do until its writer is done.
+    var live: Bool { recording.state == .recording && !leftOpen }
     @State private var confirmDiscard = false
     /// What the last action on this row came to.
     private var note: ActionResult? { model.notes[recording.id] }
@@ -56,11 +61,12 @@ struct HeldRecordingRow: View {
             }
             Text(otherAccount ? (model.accountKey == nil ? "Recorded under a Milton account: sign in to it to upload."
                     : "Recorded under another Milton account: sign in to it to upload.")
-                : unowned ? "Recorded while signed out: add it to your account to upload it." : AppModel.status(recording))
+                : unowned ? "Recorded while signed out: add it to your account to upload it." : AppModel.status(recording, leftOpen: leftOpen))
                 .font(.caption).foregroundStyle(otherAccount || unowned ? Theme.muted : Theme.stampRed).lineLimit(3)
             HStack(spacing: 10) {
                 if recording.state == .recording {
-                    // Being recorded or saved: nothing to do until its writer is done.
+                    // Being recorded or saved, or left open for the next recovery pass to hold:
+                    // nothing to upload yet.
                 } else if unowned {
                     Button("Add to this account") { run { await model.answerUnowned(add: true, only: recording.id) } }
                         .disabled(model.accountKey == nil)
@@ -69,7 +75,7 @@ struct HeldRecordingRow: View {
                 }
                 Button("Reveal Audio") { run { await model.revealAudio(recording.id) } }
                 Spacer()
-                if recording.state != .recording {
+                if !live {
                     Button("Discard…", role: .destructive) { confirmDiscard = true }
                 }
             }

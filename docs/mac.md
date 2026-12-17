@@ -461,11 +461,13 @@ only in its own state.
   Delete closes it only once Milton has deleted it. Retry acts on audio this Mac holds,
   otherwise calls Milton's retry endpoint and says what it answered.
 - The open recording reloads when a sync brings a newer version, one load at a time (a
-  newer version the running load already brought loads nothing more); an action on it
-  waits for the version its own sync brought, so its change is fetched once, never replacing a newer answer with an older one, and keeping any speaker name
-  typed but not saved. It
-  closes when the recording is deleted anywhere, the account changes or the person signs
-  out.
+  newer version the running load already brought loads nothing more), never replacing a
+  newer answer with an older one, and keeping any speaker name typed but not saved. An
+  action on it waits for the version its own sync brought, so its change is fetched once.
+  It closes when the recording is deleted anywhere. One whose version cannot be read stays
+  open, but only within one account: the library window's state (list, search, open
+  recording, typed names, a load in flight) belongs to the account shown and is discarded
+  when it changes or the person signs out, as is a held row's Discard question in the menu.
 - Settings: sign in and out; the transcripts folder and Sync Now; default audio retention
   (`keep`, `30d`, `delete_after_stt`); whether AIs may read transcripts
   (`mcp_transcripts_enabled`); the period's quota. A refused setting reverts.

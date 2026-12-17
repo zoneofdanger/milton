@@ -76,7 +76,9 @@ struct MenuBarView: View {
             ForEach(model.outcomes) { OutcomeRow(model: model, outcome: $0) }
             ForEach(model.stillOnMilton) { StillOnMiltonRow(model: model, item: $0) }
             ForEach(model.cleanup + model.attention + model.unowned, id: \.id) { r in
-                HeldRecordingRow(model: model, recording: r)
+                // Its state (the Discard question and what it acts on) belongs to the account
+                // shown: discarded when that changes.
+                HeldRecordingRow(model: model, recording: r).id(model.accountKey)
             }
             if !model.otherAccount.isEmpty {
                 Text(model.accountKey == nil ? "\(model.otherAccount.count) recording(s) wait on this Mac for their Milton account: sign in to upload."

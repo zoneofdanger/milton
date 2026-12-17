@@ -2,10 +2,29 @@ import AppKit
 import MiltonVoiceCore
 import SwiftUI
 
-/// The library: recordings on the left (search and a status filter, queried from the journal
-/// a page at a time), one recording on the right with its TL;DR, summary, speakers and
-/// verbatim transcript.
+/// The library window. Everything it shows and holds of an account (the list, the open
+/// recording, the search, typed speaker names) is `LibraryContent`'s state, which belongs to
+/// the account shown: it is made afresh, and the previous one discarded with any load it was
+/// running, whenever `AppModel.accountKey` changes, a sign-out to no account included.
 struct LibraryWindowView: View {
+    @Bindable var model: AppModel
+
+    var body: some View {
+        LibraryContent(model: model)
+            .id(model.accountKey)
+            .task { await model.refreshLocal() }
+            .onAppear { model.libraryOpen = true }
+            .onDisappear { // the window closed: nothing in it is shown
+                model.libraryOpen = false
+                model.displayedDetail = nil
+            }
+    }
+}
+
+/// The library for one account: recordings on the left (search and a status filter, queried
+/// from the journal a page at a time), one recording on the right with its TL;DR, summary,
+/// speakers and verbatim transcript.
+private struct LibraryContent: View {
     @Bindable var model: AppModel
     @State private var selection: String?
     @State private var search = ""
@@ -31,8 +50,9 @@ struct LibraryWindowView: View {
     }
 
     /// Keeps the open recording in step with the journal: a newer version reloads its detail,
-    /// and one deleted (here, on the web or by another sync) or gone with an account switch
-    /// is closed.
+    /// and one deleted (here, on the web or by another sync) is closed. One that cannot be
+    /// read stays open as it is: only within this account, since an account change discards
+    /// this whole view (`LibraryWindowView`).
     private func followSelection() async {
         guard let id = selection else { selectedVersion = nil; return }
         let v: Int64?
@@ -93,15 +113,9 @@ struct LibraryWindowView: View {
         }
         .background(Theme.ground)
         .frame(minWidth: 760, minHeight: 480)
-        .task { await model.refreshLocal() }
         .task(id: Query(search: search, filter: filter, limit: limit, revision: model.libraryRevision)) { await reload() }
         .task(id: selection) { await followSelection() }
         .onChange(of: selection, initial: true) { model.displayedDetail = selection }
-        .onAppear { model.libraryOpen = true }
-        .onDisappear { // the window closed: nothing in it is shown
-            model.libraryOpen = false
-            model.displayedDetail = nil
-        }
         .task(id: model.libraryOpenRequest) {
             // A recent recording chosen in the menu: open it here.
             guard let id = model.libraryOpenRequest else { return }
@@ -146,9 +160,10 @@ struct RecordingDetailView: View {
         let serverID: String
     }
     @State private var loading = true
-    /// One load runs at a time (`requestLoad`): whether one is running, and the load asked for
-    /// while it ran, which follows it.
-    @State private var loadRunning = false
+    /// One load runs at a time (`requestLoad`): the one running, cancelled when this detail
+    /// leaves the screen (another recording, the window closed, an account change), and the
+    /// load asked for while it ran, which follows it.
+    @State private var loader: Task<Void, Never>?
     @State private var nextLoad: LoadRequest?
     /// The transcript file sync wrote for it, if it is in the transcripts folder.
     @State private var file: URL?
@@ -216,7 +231,14 @@ struct RecordingDetailView: View {
         }
         .background(Theme.surface)
         .foregroundStyle(Theme.ink)
-        .onChange(of: version, initial: true) { requestLoad(.unlessShown(version)) }
+        // On screen (again): loads unless it already shows the journal's version.
+        .onAppear { requestLoad(.unlessShown(version)) }
+        .onChange(of: version) { requestLoad(.unlessShown(version)) }
+        .onDisappear {
+            loader?.cancel()
+            loader = nil
+            nextLoad = nil
+        }
         .confirmationDialog("Delete this recording everywhere?",
                             isPresented: Binding(get: { deleteTarget != nil }, set: { if !$0 { deleteTarget = nil } }),
                             presenting: deleteTarget) { target in
@@ -276,27 +298,32 @@ struct RecordingDetailView: View {
     /// Loads the detail, one load at a time. A request made while one runs waits for it and
     /// then loads once more, unless it asked only for a version that load brought; requests
     /// made meanwhile become that one load (`always` wins, else the newest version). The loop
-    /// is not tied to the view's tasks, so a version change never cancels a load half-read.
+    /// is not one of the view's `task`s, so a version change never cancels a load half-read;
+    /// it is cancelled only when this detail leaves the screen (`onDisappear`).
     private func requestLoad(_ request: LoadRequest) {
         if case .always? = nextLoad {} else { nextLoad = request }
-        guard !loadRunning else { return }
-        loadRunning = true
-        Task {
-            while let request = nextLoad {
+        guard loader == nil else { return }
+        loader = Task {
+            while !Task.isCancelled, let request = nextLoad {
                 nextLoad = nil
                 // Already showing this version or a newer one (say a reload got there first).
                 if case .unlessShown(let version?) = request, let shown = detail?.syncSeq, shown >= version { continue }
                 await load()
             }
-            loadRunning = false
+            // A cancelled loop's place was already given up (`onDisappear`), maybe to a new one.
+            if !Task.isCancelled { loader = nil }
         }
     }
 
-    /// One load (`requestLoad` runs them): an answer older than the version shown is dropped.
+    /// One load (`requestLoad` runs them): an answer older than the version shown is dropped,
+    /// and so is any answer once the load is cancelled. `AppModel.detail` and `fileURL` only
+    /// return what they read (asked as the account shown when called): nothing of it is kept
+    /// anywhere but this view.
     private func load() async {
         loading = true
         let answer = await model.detail(id)
         let found = await model.fileURL(id)
+        guard !Task.isCancelled else { return } // this detail has left the screen
         loading = false
         switch answer {
         case .success(let d):

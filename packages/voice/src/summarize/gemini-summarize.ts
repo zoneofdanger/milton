@@ -15,7 +15,11 @@ import {
   type Summary,
 } from "../types.ts";
 import { timestamp } from "../markdown.ts";
-import { aborted, httpMayPass } from "../stt/gemini-transcribe.ts";
+import {
+  aborted,
+  httpMayPass,
+  refusedFinish,
+} from "../stt/gemini-transcribe.ts";
 
 export const GEMINI_SUMMARIZE_MODEL = "gemini-4-hydrogen";
 const MAX_TLDR_CHARS = 1_000;
@@ -149,8 +153,12 @@ export function parseSummaryResponse(
   const candidate = body?.candidates?.[0];
   if (candidate?.finishReason === "MAX_TOKENS")
     throw new SummarizeError("truncated", false);
-  if (candidate?.finishReason && candidate.finishReason !== "STOP")
+  if (refusedFinish(candidate?.finishReason))
     throw new SummarizeError("blocked", false);
+  // Any other reason but STOP says nothing about the content: a reply that
+  // may come back whole on a retry.
+  if (candidate?.finishReason && candidate.finishReason !== "STOP")
+    throw new SummarizeError("malformed_response", true);
   const text = (candidate?.content?.parts ?? [])
     .filter((p) => !p.thought && typeof p.text === "string")
     .map((p) => p.text as string)

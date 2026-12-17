@@ -56,14 +56,17 @@ export const listTranscriptsInput = z.strictObject({
 });
 /** Matching passages one search ranks: the account's newest this many.
  * The simple dictionary keeps every word, so a common one ("the") matches
- * nearly every passage. The matches are first picked by key and recording
- * time alone, reading no passage's text or vector beyond what the match
- * itself needs, and only these are ranked, each rank reading its passage's
- * vector (about 3 KB for 2,000 characters, measured locally). At about 25
- * passages of 2,000 characters an hour of speech, 1,000 is the newest 40
- * hours or so of calls, about 3 MB of vectors ranked, well inside MCP's
- * statement timeout; only the passages served (at most `limit`) have their
- * text read. A rarer word matches fewer, so all its passages are ranked. */
+ * nearly every passage. The GIN index finds the matches but cannot return
+ * them index-only or in time order, so every matching passage's row is
+ * still visited to pick the newest (and its vector read where the match
+ * must be rechecked: a quoted phrase, or a bitmap too large to keep exact).
+ * What this bounds is the ranking and the text: only these are ranked, each
+ * rank reading its passage's vector (about 3 KB for 2,000 characters,
+ * measured locally), and only the passages served (at most `limit`) have
+ * their text read. At about 25 passages of 2,000 characters an hour of
+ * speech, 1,000 is the newest 40 hours or so of calls, about 3 MB of
+ * vectors ranked, well inside MCP's statement timeout. A rarer word matches
+ * fewer, so all its passages are ranked. */
 export const SEARCH_CANDIDATES = 1_000;
 export const searchTranscriptsInput = z.strictObject({
   query: oneLine(200).describe(
@@ -313,10 +316,11 @@ export function voiceTranscripts(
           : []),
       ];
       // Ranked among the newest SEARCH_CANDIDATES matching passages only:
-      // the inner query picks them by key and recording time alone, and
-      // only those are joined back by key to be ranked and read. The key is
-      // the unique (user_id, recording_id, kind, chunk_index): the MCP login
-      // may not read a chunk's id (owner file 018).
+      // the inner query picks them by recording time, carrying their keys
+      // and recording's title, and only those are joined back by key to be
+      // ranked and read. The key is the unique (user_id, recording_id, kind,
+      // chunk_index): the MCP login may not read a chunk's id (owner file
+      // 018).
       const rows = await db.query<{
         recording_id: string;
         title: string | null;
@@ -325,8 +329,8 @@ export function voiceTranscripts(
         start_ms: number | null;
         speaker_names: string[] | null;
         content: string;
-      }>(sql`SELECT m.recording_id, r.title, m.recorded_at, m.kind, c.start_ms, c.speaker_names, c.content
-        FROM (SELECT c.recording_id, r.recorded_at, c.kind, c.chunk_index
+      }>(sql`SELECT m.recording_id, m.title, m.recorded_at, m.kind, c.start_ms, c.speaker_names, c.content
+        FROM (SELECT c.recording_id, r.recorded_at, r.title, c.kind, c.chunk_index
           FROM websearch_to_tsquery('simple', ${input.query}) AS q(q),
           voice_recordings r
           JOIN voice_chunks c ON c.user_id = r.user_id AND c.recording_id = r.id
@@ -334,8 +338,7 @@ export function voiceTranscripts(
           ORDER BY r.recorded_at DESC, c.recording_id, c.kind, c.chunk_index
           LIMIT ${SEARCH_CANDIDATES}) m
         JOIN voice_chunks c ON c.user_id = ${userId} AND c.recording_id = m.recording_id
-          AND c.kind = m.kind AND c.chunk_index = m.chunk_index
-        JOIN voice_recordings r ON r.user_id = ${userId} AND r.id = m.recording_id,
+          AND c.kind = m.kind AND c.chunk_index = m.chunk_index,
         websearch_to_tsquery('simple', ${input.query}) AS q(q)
         ORDER BY ts_rank(c.tsv, q.q) DESC, m.recorded_at DESC, m.recording_id, m.kind, m.chunk_index
         LIMIT ${limit}`);

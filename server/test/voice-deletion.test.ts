@@ -7,6 +7,7 @@ import { expect, spyOn, test } from "bun:test";
 import { sql } from "drizzle-orm";
 import { appFor, browser, deletionFixture, operationIn } from "./auth-fixtures";
 import type { VoicePurgeConfig } from "../src/config";
+import { PURGE_CALLS_PER_PHASE } from "../src/auth-lifecycle";
 import { createVoiceWorker } from "../src/voice/worker";
 import { voiceStore } from "../src/voice/store";
 import {
@@ -39,9 +40,15 @@ async function voiceDeletion() {
   );
   // Every purge call, with whether the account's row still existed then.
   const calls: { phase: string; account: number }[] = [];
-  // outOfBudget: pre-erase calls answered as a worker whose budget ran out
-  // with work left, before the worker itself is called.
-  const state = { down: false, settling: false, outOfBudget: 0 };
+  // outOfBudget and postOutOfBudget: pre-erase and post-erase calls
+  // answered as a worker whose budget ran out after deleting something,
+  // before the worker itself is called.
+  const state = {
+    down: false,
+    settling: false,
+    outOfBudget: 0,
+    postOutOfBudget: 0,
+  };
   const voicePurge: VoicePurgeConfig = {
     url: "http://127.0.0.1:9",
     secret: PURGE_SECRET,
@@ -51,6 +58,11 @@ async function voiceDeletion() {
       if (phase === "pre-erase" && state.outOfBudget > 0) {
         state.outOfBudget--;
         calls.push({ phase, account: 1 });
+        return Response.json({ finished: false, more: true });
+      }
+      if (phase === "post-erase" && state.postOutOfBudget > 0) {
+        state.postOutOfBudget--;
+        calls.push({ phase, account: 0 });
         return Response.json({ finished: false, more: true });
       }
       // The settle wait (ACCOUNT_SETTLE_SECONDS) taken as already passed,
@@ -156,20 +168,25 @@ test("account deletion purges voice storage around the erase and records both st
   }
 }, 30000);
 
-test("a pre-erase that ran out of budget with work left is called again at once, so one attempt finishes", async () => {
+test("a purge phase that ran out of budget with work left is called again at once, up to its cap, and the next attempt goes on", async () => {
   const { fixture, calls, state, send, purgeRow } = await voiceDeletion();
   try {
-    state.outOfBudget = 2;
+    state.outOfBudget = PURGE_CALLS_PER_PHASE + 1;
+    state.postOutOfBudget = 1;
     const operation = operationIn(await (await send("/account/delete")).text());
-    const done = await send("/account/delete", {
-      operation,
-      confirm: "delete my account",
-    });
+    const confirm = { operation, confirm: "delete my account" };
+    const first = await send("/account/delete", confirm);
+    expect(first.status).toBe(202);
+    expect(calls.map((c) => c.phase)).toEqual(
+      Array(PURGE_CALLS_PER_PHASE).fill("pre-erase"),
+    );
+    calls.length = 0;
+    const done = await send("/account/delete", confirm);
     expect(done.status).toBe(200);
     expect(calls.map((c) => c.phase)).toEqual([
       "pre-erase",
       "pre-erase",
-      "pre-erase",
+      "post-erase",
       "post-erase",
     ]);
     expect(await purgeRow()).toEqual({ pre: true, purged: true });

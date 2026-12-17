@@ -176,6 +176,8 @@ test("the Cloud Storage adapter reads, pins, copies and refuses as the JSON API 
   expect(refused).toBeInstanceOf(GoogleError);
   expect(refused.message).toBe("storage_error_403");
   expect(refused.retryable).toBe(false);
+  // A request that timed out at Cloud Storage may pass, as an outage may.
+  expect(new GoogleError("storage_error", 408).retryable).toBe(true);
 });
 
 test("a stage task is named for its recording, stage and version, carries the worker secret and OIDC audience and its due time, and an existing one is no error", async () => {

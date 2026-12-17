@@ -35,8 +35,8 @@ covers:
   deletion.
 - Usage rows are pruned on the schedule in [billing](billing.md#usage).
 - Voice audio follows each recording's retention (`keep`, `30d` or `delete_after_stt`).
-  Audio of a recording that failed under `delete_after_stt` goes 7 days after the
-  failure, the window to Retry; audio paused over quota goes after 60 days, and the
+  Audio of a recording that failed goes 7 days after the failure, the window to Retry
+  (under `30d`, not before 30 days past finalize either); audio paused over quota goes after 60 days, and the
   recording then ends failed ([voice](voice.md#the-worker)). A long call's window
   transcripts, kept in storage so a retry does not pay again, go when its transcript is
   stored, with the recording or account, or after one day at most. Once a deletion is
@@ -128,12 +128,14 @@ covers:
   caller's timeout or answers not finished, and the next attempt goes on. Each call names the
   deletion, which the worker checks before acting. Not finished (writes still settling,
   more to delete than one call does, objects left after a sweep) is expected; a
-  pre-erase that ran out of its budget with work left is called again at once while the
-  caller's deadline allows ([voice](voice.md#deletion)). Not finished leaves the
+  call that ran out of its budget after deleting something is called again at once
+  while the caller's deadline allows, up to a few calls an attempt
+  ([voice](voice.md#deletion)). Not finished leaves the
   deletion incomplete but not failed, the retry page answers 202 instead of 503, and
   neither the app nor `milton-finish` logs an error for it. A purge that fails (no
   answer, a 5xx, an answer it cannot read) leaves the operation incomplete and
-  retryable, logged as unexpected, and both steps run at most once per operation
+  retryable, logged as unexpected. Each step is called until it finishes, and is then
+  recorded done once per operation and never called again for it
   ([voice](voice.md#deletion)).
 - No sign-in recreates a deleted account: once the deletion is past `pending`,
   admission makes no account for that identity, even for a sign-in native read before

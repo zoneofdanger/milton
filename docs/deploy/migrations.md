@@ -199,7 +199,8 @@ any new code serves:
 4. The native auth migrator, which applies `013-voice-drop-key-status`.
 5. The role audit with `MILTON_SERVICE=voice`, which now also requires 020's grants and
    refuses a voice login that can read `connection_keys` or execute
-   `connection_key_status`: `ok` before the code release, as for every grant change.
+   `connection_key_status`, then with `MILTON_SERVICE=mcp`: `ok` for both before the code
+   release, as for every grant change.
 
 ## The voice cleanup
 

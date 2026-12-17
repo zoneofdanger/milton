@@ -68,7 +68,7 @@ test("the committed voice settings hold every relation the code relies on", () =
       VOICE_STATEMENT_TIMEOUT_MS,
   ).toBeLessThan(deadline * 1000);
   expect(deadline).toBeLessThanOrEqual(worker.timeoutSeconds);
-  // docs/voice.md: the orphan sweep walks 2.88 million objects a day.
+  // ORPHAN_PAGE_SIZE's comment: the orphan sweep walks 2.88 million objects a day.
   expect(ORPHAN_MAX_PAGES * ORPHAN_PAGE_SIZE * (86_400 / period)).toBe(
     2_880_000,
   );

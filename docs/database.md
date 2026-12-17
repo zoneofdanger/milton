@@ -158,7 +158,12 @@ UPDATE(last_used_at)` on `connection_keys`, which owner file `020` revokes; on t
   owner file 020 makes (UPDATE on `voice_recordings`' `attempts`, `next_attempt_at`,
   `person_retries`, `resummarize_requests` and `status_changed_at`, on
   `voice_accounts.writes_settle_at` and `voice_usage_reservations.period_key`, and
-  SELECT and UPDATE of `orphan_cursor` and `updated_at` on `voice_reaper`).
+  SELECT and UPDATE of `orphan_cursor` and `updated_at` on `voice_reaper`). It also fails
+  while the voice login can set `voice_accounts.voice_test_enabled` or read
+  `trial_accounts.stripe_customer_id`; with `MILTON_SERVICE=mcp`, while the MCP login can
+  write any voice table or `milton_app.voice_purge`, or read
+  `voice_recordings.upload_sessions`, `voice_speakers.suggested_name` or
+  `voice_usage_periods`.
 - `public.prune_usage_calls(batch)` (Drizzle `0008`) is SECURITY DEFINER, owned by the
   table owner, with a fixed `pg_catalog, pg_temp` search path and EXECUTE revoked from
   PUBLIC.

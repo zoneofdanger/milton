@@ -4,8 +4,10 @@
 // 20 s, migrations/007-role-timeouts.up.sql; voice 30 s, 018-voice-roles.sql;
 // Neon drops the client's connect-time ones). Voice reads only the deletion a
 // purge names (milton_app.lifecycle and voice_purge, column-scoped) and no
-// connection key (neither the table nor connection_key_status); the app
-// reads only voice_accounts.user_id, so deletion can fail closed.
+// connection key (neither the table nor connection_key_status), sets no
+// voice_test_enabled and reads no Stripe customer; MCP writes no voice table and
+// reads no upload session, speaker suggestion or usage; the app reads only
+// voice_accounts.user_id, so deletion can fail closed.
 // Only ok/fail is printed; no credentials or database errors reach the log.
 import { sql } from "drizzle-orm";
 import { postgresDatabase, type StoreDatabase } from "../src/store/database";
@@ -83,6 +85,8 @@ export async function checkProductRuntimeRole(
         AND has_column_privilege('public.voice_recordings','resummarize_requests','UPDATE')
         AND has_column_privilege('public.voice_recordings','status_changed_at','UPDATE')
         AND has_column_privilege('public.voice_accounts','writes_settle_at','UPDATE')
+        AND NOT has_column_privilege('public.voice_accounts','voice_test_enabled','INSERT,UPDATE')
+        AND NOT has_column_privilege('public.trial_accounts','stripe_customer_id','SELECT')
         AND has_column_privilege('public.voice_usage_reservations','period_key','UPDATE')
         AND has_table_privilege('public.voice_reaper','SELECT')
         AND has_column_privilege('public.voice_reaper','orphan_cursor','UPDATE')
@@ -94,6 +98,17 @@ export async function checkProductRuntimeRole(
         AND NOT has_any_column_privilege('public.voice_accounts','INSERT,UPDATE,REFERENCES')
         AND NOT has_table_privilege('public.voice_accounts','DELETE')
         AND NOT has_any_column_privilege('public.voice_recordings','SELECT,INSERT,UPDATE,REFERENCES')))
+      AND (${service}<>'mcp' OR (
+        (SELECT count(*) FILTER (WHERE NOT has_any_column_privilege(c.oid,'INSERT,UPDATE,REFERENCES')
+          AND NOT has_table_privilege(c.oid,'DELETE,TRUNCATE'))
+          FROM pg_class c JOIN pg_namespace n ON n.oid=c.relnamespace
+          WHERE n.nspname='public' AND c.relname IN ('voice_accounts','voice_usage_periods',
+            'voice_usage_reservations','voice_recordings','voice_speakers','voice_segments',
+            'voice_chunks','voice_summaries','voice_reaper')
+          OR n.nspname='milton_app' AND c.relname='voice_purge')=10
+        AND NOT has_column_privilege('public.voice_recordings','upload_sessions','SELECT')
+        AND NOT has_column_privilege('public.voice_speakers','suggested_name','SELECT')
+        AND NOT has_any_column_privilege('public.voice_usage_periods','SELECT')))
       AS scoped,
       EXISTS(SELECT 1 FROM pg_db_role_setting s JOIN pg_database d ON d.oid=s.setdatabase
         WHERE d.datname=current_database() AND s.setrole=r.oid

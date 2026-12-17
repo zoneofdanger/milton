@@ -37,11 +37,11 @@ export const RUN_DEADLINE_MS = TASK_TIMEOUT_MS - 20_000;
 /** No operation starts after this. One operation needs at least Stripe's
  * two phases, a few calls of at most 5 s each (about 20 s), and two voice
  * purge calls of at most PURGE_TIMEOUT_MS (30 s) each, about 80 s; so one
- * started by 200 s can finish by the 280 s deadline. A pre-erase that ran
- * out of its budget with work left is called again while the deadline
- * leaves room (auth-lifecycle.ts, voicePreErase), so a large account may
- * take the rest of the run, and the operations after it wait for the next
- * one. */
+ * started by 200 s can finish by the 280 s deadline. A purge call that ran
+ * out of its budget after deleting something is called again while the
+ * deadline leaves room, up to PURGE_CALLS_PER_PHASE a phase
+ * (auth-lifecycle.ts, purgePhase), so a large account may take most of the
+ * run, and the operations after it wait for the next one. */
 export const BUDGET_MS = RUN_DEADLINE_MS - 20_000 - 2 * PURGE_TIMEOUT_MS;
 /** Incomplete past this, an operation pages (milton-finish). */
 export const STALLED_HOURS = 24;

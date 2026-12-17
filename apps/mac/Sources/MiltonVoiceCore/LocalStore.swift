@@ -323,7 +323,10 @@ public actor LocalStore {
     public func deleteEverywhere(localID: String, account: String, shownAs chosen: String? = nil) async -> DeleteOutcome {
         let outcome = await deleteHeld(localID, account: account, expecting: nil)
             ?? .notDeleted("it changed meanwhile") // only with an `expecting` id
-        guard let chosen, let now = (try? journal.recording(localID))??.serverID, now != chosen else { return outcome }
+        guard let chosen else { return outcome }
+        // Skipped only when the recording provably still has the id chosen: one that cannot be
+        // read is asked again (a 404 for one already deleted is "already gone").
+        if case .some(.some(let rec)) = try? journal.recording(localID), rec.serverID == chosen { return outcome }
         let other = await deleteEverywhere(serverID: chosen, account: account)
         switch (outcome, other) {
         case (.notDeleted, _), (_, .deleted): return outcome

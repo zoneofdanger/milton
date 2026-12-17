@@ -27,6 +27,7 @@ import {
   stageFailedLine,
   stageOverdueLine,
   stageWaitingLine,
+  UPLOAD_CLEAR_MS,
   WAITING_LINE_SECONDS,
 } from "../src/voice/worker";
 import {
@@ -1256,11 +1257,13 @@ test("a deletion waits for writes to settle while a removed recording still hold
   }
 });
 
-test("a pre-erase whose aborts run out its budget still records the uploads it ended, and answers an abort's fault as a fault", async () => {
+test("a pre-erase whose aborts run out its budget still records the uploads it ended, and answers an abort's or the clear's fault as a fault", async () => {
   const f = await voiceFixture();
   const printed = spyOn(console, "log").mockImplementation(() => {});
   const logged = spyOn(console, "error").mockImplementation(() => {});
   const abort = spyOn(f.gcs.client, "abortUploadSession");
+  const transact = f.local.db.transaction.bind(f.local.db);
+  const transaction = spyOn(f.local.db, "transaction");
   try {
     const { userId, token } = await f.account("voice-purge-clear");
     const first = await f.upload(token, { mic });
@@ -1330,8 +1333,23 @@ test("a pre-erase whose aborts run out its budget still records the uploads it e
     expect((await preErase()).status).toBeGreaterThanOrEqual(500);
     setSystemTime();
     expect(await open()).not.toContain(first.id);
+    // The late abort stopped by the budget, and the clear then out of its
+    // own time: the clear's failure is a fault, though the budget is spent.
+    await f.local.db.query(
+      sql`UPDATE voice_recordings SET upload_sessions=${JSON.stringify(sessions)}::jsonb WHERE id=${first.id}`,
+    );
+    aborts(async () => {
+      transaction.mockImplementationOnce((work) => {
+        setSystemTime(new Date(Date.now() + UPLOAD_CLEAR_MS));
+        return transact(work);
+      });
+      throw new DOMException("slow", "TimeoutError");
+    });
+    expect((await preErase()).status).toBeGreaterThanOrEqual(500);
+    expect(await open()).toContain(first.id);
   } finally {
     setSystemTime();
+    transaction.mockRestore();
     abort.mockRestore();
     logged.mockRestore();
     printed.mockRestore();

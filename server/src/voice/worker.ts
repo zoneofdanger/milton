@@ -668,6 +668,9 @@ export function createVoiceWorker(
         progress > 0 ? { finished: false, more: true } : { finished: false },
       );
     };
+    // Forgetting ended upload sessions has a bound of its own, not the
+    // budget's, so its failure, its own timeout included, is a fault.
+    let unclear: unknown;
     try {
       // Only a deletion of this account at this phase's step: anything else
       // touches nothing.
@@ -704,11 +707,9 @@ export function createVoiceWorker(
         } catch (error) {
           failure = error;
         }
-        // The clear has its own bound, so sessions already ended are
-        // forgotten (and counted) even when the aborts ran to the budget's
-        // end. Of what the aborts and the clear threw, a fault is answered
-        // before a budget stop, so neither hides a fault of the other.
-        let unclear: unknown;
+        // Sessions already ended are forgotten (and counted) even when the
+        // aborts ran to the budget's end. An abort's fault is answered first,
+        // then the clear's, then an abort stopped by the budget.
         if (ended.length)
           try {
             await store.clearUploadSessions(
@@ -720,11 +721,10 @@ export function createVoiceWorker(
           } catch (error) {
             unclear = error;
           }
-        const thrown = [failure, unclear].filter((e) => e !== undefined);
-        if (thrown.length)
-          throw (
-            thrown.find((e) => !stoppedByBudget(e, spent(), true)) ?? thrown[0]
-          );
+        if (failure !== undefined && !stoppedByBudget(failure, spent(), true))
+          throw failure;
+        if (unclear !== undefined) throw unclear;
+        if (failure !== undefined) throw failure;
         if (!complete) return outOfBudget();
         // Writes that passed their check before the marking may still land:
         // not finished until they cannot, and nothing swept or deleted
@@ -771,7 +771,11 @@ export function createVoiceWorker(
       // Not finished, and the caller calls again. Anything else is a fault:
       // a refusal or an outage near the budget's end, or a timeout or cancel
       // with budget left, is still a 5xx.
-      if (!stoppedByBudget(error, spent(), true)) throw error;
+      if (
+        (unclear !== undefined && error === unclear) ||
+        !stoppedByBudget(error, spent(), true)
+      )
+        throw error;
       return outOfBudget();
     }
   }

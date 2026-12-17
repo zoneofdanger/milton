@@ -513,7 +513,8 @@ spend without bound.
     of its own are ended (a failed abort fails the call, the rest kept for its retry),
     so a retry does not start over. No abort starts in the last `UPLOAD_CLEAR_MS` of the
     call's budget, and forgetting the ended sessions has that long of its own, so aborts
-    that landed are recorded even when the budget ran out around them. The marking also records whether a write could
+    that landed are recorded even when the budget ran out around them; as that bound is
+    its own, its failure (its own timeout included) is a fault, answered 5xx. The marking also records whether a write could
     still be in flight: a stage holding a lease, an upload not yet finalized, an upload
     session a removed recording still holds (the reaper ends it later, so its bytes may
     still be landing however long ago it was removed), or a recording changed within

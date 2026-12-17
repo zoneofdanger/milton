@@ -16,11 +16,14 @@ public final class CAFSegmentWriter {
     private var fd: Int32
     public private(set) var framesWritten: Int64 = 0
     public private(set) var sealed = false
-    /// Splits each append into write() calls of this many bytes (crash tests use an odd number
-    /// so a SIGKILL can leave a torn trailing frame). 0 means one write per append.
+    #if DEBUG
+    /// Crash tests only, never in a release build: splits each append into write() calls of
+    /// this many bytes (an odd number, so a SIGKILL can leave a torn trailing frame). 0 means
+    /// one write per append.
     public var writeGranularity = 0
     /// Crash tests only: a pause between granular writes so a SIGKILL can land mid-frame.
     public var interWriteDelayMicros: UInt32 = 0
+    #endif
     public private(set) var fullFsyncCount = 0
 
     public init(url: URL) throws {
@@ -50,6 +53,7 @@ public final class CAFSegmentWriter {
 
     private func writeAll(_ bytes: Data) throws {
         try bytes.withUnsafeBytes { raw in
+            #if DEBUG
             var off = 0
             let step = writeGranularity > 0 ? writeGranularity : raw.count
             while off < raw.count {
@@ -58,6 +62,9 @@ public final class CAFSegmentWriter {
                 off += n
                 if interWriteDelayMicros > 0 && off < raw.count { usleep(interWriteDelayMicros) }
             }
+            #else
+            try Durable.writeFully(fd, raw.baseAddress!, raw.count)
+            #endif
         }
     }
 

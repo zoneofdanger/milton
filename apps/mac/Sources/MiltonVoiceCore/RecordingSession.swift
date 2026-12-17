@@ -17,8 +17,12 @@ public final class RecordingSession: @unchecked Sendable {
     /// Internal: written from the capture queue; the app reaches the journal through `LocalStore`.
     let journal: RecoveryJournal
     public let segmentFrames: Int64
+    #if DEBUG
+    /// Crash tests only, never in a release build: passed to each segment writer
+    /// (`CAFSegmentWriter.writeGranularity`, `interWriteDelayMicros`).
     public var writeGranularity = 0
     public var interWriteDelayMicros: UInt32 = 0
+    #endif
     private var writers: [String: CAFSegmentWriter] = [:]
     private var rowIDs: [String: Int64] = [:]
     private var seqs: [String: Int64] = [:]
@@ -72,8 +76,10 @@ public final class RecordingSession: @unchecked Sendable {
         let row = try journal.run("INSERT INTO segments(recording_id, track, seq, path, start_sample, state) VALUES(?,?,?,?,?, 'open')",
                                   [.text(id), .text(track), .int(seq), .text(url.path), .int(totals[track]!)])
         let w = try CAFSegmentWriter(url: url)
+        #if DEBUG
         w.writeGranularity = writeGranularity
         w.interWriteDelayMicros = interWriteDelayMicros
+        #endif
         writers[track] = w
         rowIDs[track] = row
         return w

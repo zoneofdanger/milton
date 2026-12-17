@@ -13,9 +13,12 @@ guard args.count == 3 else {
 do {
     let journal = try RecoveryJournal(directory: URL(fileURLWithPath: args[1]))
     let session = try RecordingSession(journal: journal, id: args[2], captureMode: .dualTrack, segmentSeconds: 2)
-    // An odd write size with a pause between writes, so the kill can land mid-frame.
+    // An odd write size with a pause between writes, so the kill can land mid-frame. Debug
+    // builds only (as the tests run): a release build has no such controls.
+    #if DEBUG
     session.writeGranularity = 1001
     session.interWriteDelayMicros = 1_500
+    #endif
     var index: Int64 = 0
     var iteration = 0
     print("READY"); fflush(stdout)

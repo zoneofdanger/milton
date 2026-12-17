@@ -129,7 +129,7 @@ public actor LocalStore {
 
         /// Every recording status Milton's voice API sends (`RECORDING_STATUSES` in
         /// `packages/voice`).
-        public static let serverStatuses = ["uploading", "quota_paused", "byok_key_error", "transcribing", "transcript_ready",
+        public static let serverStatuses = ["uploading", "quota_paused", "transcribing", "transcript_ready",
                                             "summarizing", "ready", "summary_failed", "failed"]
 
         /// The statuses it shows; nil for every one.
@@ -140,7 +140,7 @@ public actor LocalStore {
             case .ready: ["ready", "transcript_ready", "summary_failed"]
             case .processing: ["uploading", "transcribing", "summarizing"]
             // Waiting on the person: over this period's hours, or their own transcription key.
-            case .paused: ["quota_paused", "byok_key_error"]
+            case .paused: ["quota_paused"]
             case .failed: ["failed"]
             }
         }

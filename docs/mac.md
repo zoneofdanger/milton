@@ -95,7 +95,7 @@ signed for distribution yet; the voice API it calls has been live since 2026-12-
   the status filter query the journal, so they cover all of them. The filters
   (`LocalStore.LibraryFilter`) are All; Ready (`ready`, `transcript_ready` and
   `summary_failed`: the transcript is readable); Processing (`uploading`, `transcribing`,
-  `summarizing`); Paused (`quota_paused`, `byok_key_error`: waiting on the person); and
+  `summarizing`); Paused (`quota_paused`: waiting on the person); and
   Failed (`failed`). Every status Milton sends is under one besides All. It shows one recording:
   TL;DR, summary, speakers with rename and Accept for a suggested name (with the quoted
   evidence), the verbatim `[HH:MM:SS]` transcript as Milton sends it, Copy Markdown, Reveal

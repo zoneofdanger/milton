@@ -1478,6 +1478,11 @@ test("bodies are bounded before sign-in; create refuses no allowance, too many w
       status: 402,
       body: { error: "subscription_required" },
     });
+    // With the trial ended (no paid period) the trial's cap still holds: an
+    // upload opened during it cannot pause past 2.
+    expect(
+      await f.call(token, "POST", `/v1/recordings/${id}/finalize`),
+    ).toMatchObject({ status: 429, body: { error: "too_many_pending" } });
   } finally {
     await f.local.dispose();
   }

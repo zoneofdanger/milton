@@ -174,8 +174,8 @@ resumable upload URL per track and the seconds left.
   `recording_exists`. Of two racing retries the first to record its sessions wins; the
   other's are ended.
 - 429 `too_many_pending` when the account already holds `MAX_PENDING_RECORDINGS` (20)
-  waiting for uploads or 20 paused over quota, or a trial account
-  `MAX_TRIAL_PAUSED_RECORDINGS` (2) paused.
+  waiting for uploads or 20 paused over quota, or a trial account (or one with no
+  period) `MAX_TRIAL_PAUSED_RECORDINGS` (2) paused.
 - A recording a transcription try paused at the fair-use cap is not held to that cap:
   it was already admitted, and refusing it would leave nothing to do but fail it.
 - Nothing relies on Cloud Storage holding an upload to its declared size. A larger
@@ -416,7 +416,9 @@ transaction that locks the account.
   them on what the provider counted; deleting an unsettled recording returns them.
 - Over the allowance a recording waits in `quota_paused`, audio kept up to
   `PAUSED_AUDIO_DAYS` (60), until a Retry or repeated finalize finds room; then the
-  reaper fails it (`quota_expired`).
+  reaper fails it (`quota_expired`). An account with no paid or early-access period (a
+  trial, or one whose trial or subscription ended) may hold
+  `MAX_TRIAL_PAUSED_RECORDINGS` paused.
 - Gemini seconds count per provider call (a kept window counts none). At
   `fairUseGeminiSeconds`, or with no allowance, no transcription starts. Each try
   checks the cap against its reservation's period (possibly an earlier one) and, if it

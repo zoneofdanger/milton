@@ -172,7 +172,8 @@ export const RECORDING_SETTLE_SECONDS = 600;
  * PAUSED_AUDIO_DAYS, which a paid or early-access month's hours cover).
  * Bounds storage one account can claim. */
 export const MAX_PENDING_RECORDINGS = 20;
-/** Recordings paused over quota a trial account may hold. Its allowance is
+/** Recordings paused over quota a trial account (or one with no period at
+ * all, its trial or subscription ended) may hold. Its allowance is
  * one hour for the trial's life, so a paused call waits for room only a
  * subscription brings; 2 bound its stored audio at about 1.9 GB for the 60
  * days, about 9 cents at Standard storage's list price (about $0.023 a
@@ -235,9 +236,11 @@ const sameTracks = (a: UploadSession[] | null, b: UploadSession[]) => {
  * owes (upload_sessions, audio_tracks) until storage_cleared_at is set. */
 const TOMBSTONE = sql`deleted_at=now(),storage_cleared_at=NULL,title=NULL,title_source=NULL,space=NULL,lease_id=NULL,lease_expires_at=NULL,stage_version=stage_version+1`;
 
-/** Paused recordings the account may hold under its allowance now. */
+/** Paused recordings the account may hold under its allowance now: the
+ * trial's cap unless it has a paid or early-access period, so a trial that
+ * ended (no period) cannot pause the uploads it opened past it. */
 const pausedCap = (quota: Quota) =>
-  quota.period_key === "trial"
+  quota.period_key === null || quota.period_key === "trial"
     ? MAX_TRIAL_PAUSED_RECORDINGS
     : MAX_PENDING_RECORDINGS;
 const tooManyPending = () =>

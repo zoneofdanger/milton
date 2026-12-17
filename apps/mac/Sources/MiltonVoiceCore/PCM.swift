@@ -264,32 +264,41 @@ public enum FileDigest {
 
     /// Long file work: `cancel` (from `FileWork.run`) is required and checked between 1 MiB
     /// pieces, so a FLAC or a recording's segments are never hashed past a Discard.
-    public static func sha256Hex(_ url: URL, cancel: Cancellation) throws -> String { try fileDigests(url, cancel: cancel).sha256 }
+    public static func sha256Hex(_ url: URL, cancel: Cancellation) throws -> String { try digests(url, cancel: cancel, crc32c: false).sha256 }
 
+    /// The SHA-256 and size without the CRC32C, for checks that compare only those.
     /// `cancel` is checked between 1 MiB pieces.
+    public static func sha256AndSize(_ url: URL, cancel: Cancellation) throws -> (sha256: String, bytes: Int64) {
+        let d = try digests(url, cancel: cancel, crc32c: false)
+        return (d.sha256, d.bytes)
+    }
+
+    /// With the CRC32C storage checks an upload by. `cancel` is checked between 1 MiB pieces.
     public static func fileDigests(_ url: URL, cancel: Cancellation) throws -> (sha256: String, crc32c: String, bytes: Int64) {
-        try digests(url, cancel: cancel)
+        try digests(url, cancel: cancel, crc32c: true)
     }
 
     /// One small file, hashed where it is with no way to stop: a single segment as it is
     /// sealed on the capture queue (30 s of 16 kHz 16-bit audio, about 1 MB) or one transcript
     /// on the sync engine's queue. Anything longer, or a run over many files, is long file work
     /// and takes a token (`sha256Hex(_:cancel:)`).
-    public static func sha256Hex(smallFile url: URL) throws -> String { try digests(url, cancel: nil).sha256 }
+    public static func sha256Hex(smallFile url: URL) throws -> String { try digests(url, cancel: nil, crc32c: false).sha256 }
 
-    private static func digests(_ url: URL, cancel: Cancellation?) throws -> (sha256: String, crc32c: String, bytes: Int64) {
+    /// The CRC32C (a software loop over every byte) only when asked: only a FLAC's record for
+    /// storage needs it (`fileDigests`); segments and other checks do without, and get "".
+    private static func digests(_ url: URL, cancel: Cancellation?, crc32c: Bool) throws -> (sha256: String, crc32c: String, bytes: Int64) {
         let fh = try FileHandle(forReadingFrom: url)
         defer { try? fh.close() }
         var sha = SHA256()
-        var crc = CRC32C()
+        var crc = crc32c ? CRC32C() : nil
         var bytes: Int64 = 0
         while let chunk = try fh.read(upToCount: 1 << 20), !chunk.isEmpty {
             try cancel?.check()
             sha.update(data: chunk)
-            crc.update(chunk)
+            crc?.update(chunk)
             bytes += Int64(chunk.count)
         }
-        return (hex(sha.finalize()), CRC32C.base64(crc.value), bytes)
+        return (hex(sha.finalize()), crc.map { CRC32C.base64($0.value) } ?? "", bytes)
     }
 }
 

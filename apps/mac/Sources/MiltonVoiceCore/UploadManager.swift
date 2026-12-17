@@ -380,9 +380,9 @@ public actor UploadManager {
     /// A file's digests, or nil when it is provably missing (`FileProbe`). One that cannot be
     /// looked at or read throws, as cancellation does, so "could not find out" is never
     /// taken for missing or changed audio.
-    private static func digest(_ path: String, cancel: Cancellation) throws -> (sha256: String, crc32c: String, bytes: Int64)? {
+    private static func digest(_ path: String, cancel: Cancellation) throws -> (sha256: String, bytes: Int64)? {
         guard try FileProbe.exists(path) else { return nil }
-        return try FileDigest.fileDigests(URL(fileURLWithPath: path), cancel: cancel)
+        return try FileDigest.sha256AndSize(URL(fileURLWithPath: path), cancel: cancel)
     }
 
     // MARK: Steps
@@ -472,7 +472,7 @@ public actor UploadManager {
             guard size == row.flacBytes else { throw FLACChanged() }
         } else {
             let path = row.flacPath
-            let d = try await FileWork.run { cancel in try FileDigest.fileDigests(URL(fileURLWithPath: path), cancel: cancel) }
+            let d = try await FileWork.run { cancel in try FileDigest.sha256AndSize(URL(fileURLWithPath: path), cancel: cancel) }
             guard d.bytes == row.flacBytes, d.sha256 == row.sha256 else { throw FLACChanged() }
         }
         let total = row.flacBytes

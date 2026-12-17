@@ -9,7 +9,7 @@ import os
 ///
 /// Cancelling the awaiting task asks the work to stop (`Cancellation`). The work cannot ignore
 /// that silently: every long helper it can call (`FileDigest.sha256Hex(_:cancel:)`,
-/// `fileDigests`, `FLACCodec.decodedPCMDigest`, `Packager.encode`, `CrashRecovery.recover`
+/// `sha256AndSize`, `fileDigests`, `FLACCodec.decodedPCMDigest`, `Packager.encode`, `CrashRecovery.recover`
 /// and `recoverAll`, the uploader's intactness checks) takes the token as a required
 /// argument and checks it between files and pieces, and once the token is set `run` throws
 /// `CancellationError` whatever the work returned, so a caller never takes a cancelled

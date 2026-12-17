@@ -12,7 +12,7 @@ covers:
 Alerts are code: [server/deploy/monitoring/](../../server/deploy/monitoring/) holds one JSON
 file per resource in the Monitoring and Logging APIs' own shapes (`*.metric.json`,
 `*.uptime.json`, `*.policy.json`), and each policy's `documentation` says what to check first
-and why each threshold is what it is. [`server/scripts/monitoring.ts`](../../server/scripts/monitoring.ts)
+and why each threshold is what it is, within the API's 8,192 characters (a test holds it). [`server/scripts/monitoring.ts`](../../server/scripts/monitoring.ts)
 plans by default and changes nothing; `--apply` upserts by display name (log metrics by
 name), then deletes only the ten hand-made policies it names (`milton-*-5xx-ratio`,
 `-latency-p95`, `-instances`, `-errors-log` and `milton-auth-jobs-errors-log`), which stayed

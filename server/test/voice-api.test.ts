@@ -2353,11 +2353,11 @@ test("a call returned as one part per track is stored as alternating turns, blee
 
 test("after a long pause a window sends the 30 s before the cut spliced to the next speech, and its times map back to the track", async () => {
   const MIN = 60_000;
-  // Remote speech for 10 minutes, 18 minutes of silence, then 4 minutes.
+  // Remote speech for 8 minutes, 18 minutes of silence, then 4 minutes.
   const gcs = fakeGcs();
-  const bytes = toneFlac(32 * MIN, [
-    [0, 10 * MIN],
-    [28 * MIN, 32 * MIN],
+  const bytes = toneFlac(30 * MIN, [
+    [0, 8 * MIN],
+    [26 * MIN, 30 * MIN],
   ]);
   gcs.put("audio/system.flac", bytes);
   const word = (text: string, startMs: number) => ({
@@ -2423,15 +2423,15 @@ test("after a long pause a window sends the 30 s before the cut spliced to the n
           role: "system",
           object: "audio/system.flac",
           bytes: bytes.byteLength,
-          duration_ms: 32 * MIN,
+          duration_ms: 30 * MIN,
         },
       ],
     },
   );
-  // 10 minutes and a second, then the 30 s before the cut and the 4 minutes
-  // from a second before the speech at 28: the pause is never sent.
+  // 8 minutes and a second, then the 30 s before the cut and the 4 minutes
+  // from a second before the speech at 26: the pause is never sent.
   expect(calls).toEqual([
-    { offsetMs: 0, durationMs: 10 * MIN + 1_000 },
+    { offsetMs: 0, durationMs: 8 * MIN + 1_000 },
     { offsetMs: 0, durationMs: 30_000 + 4 * MIN + 1_000 },
   ]);
   // Times on the far side of the pause are the track's, and the speaker
@@ -2441,10 +2441,10 @@ test("after a long pause a window sends the 30 s before the cut spliced to the n
   ).toEqual([
     [
       "system:speaker_1",
-      10 * MIN - 3_000,
-      10 * MIN - 1_400,
+      8 * MIN - 3_000,
+      8 * MIN - 1_400,
       "alpha bravo charlie",
     ],
-    ["system:speaker_1", 32 * MIN - 3_000, 32 * MIN - 2_000, "delta echo"],
+    ["system:speaker_1", 30 * MIN - 3_000, 30 * MIN - 2_000, "delta echo"],
   ]);
 });

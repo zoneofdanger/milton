@@ -144,8 +144,8 @@ export const OVERDUE_LINE_SECONDS = 3600;
 /** Each stt-raw/ write a stage makes (a window's audio, its kept
  * transcript) gets this long, counted from before the lease check that
  * admits it (transcribe.ts), so nothing a stage writes can land long after a
- * deletion it did not see. A 25-minute window is about 48 MB, which needs
- * 2.4 MB/s to finish in time; Cloud Run reaches Cloud Storage in its own
+ * deletion it did not see. A 10-minute window is about 19 MB, which needs
+ * about 1 MB/s to finish in time; Cloud Run reaches Cloud Storage in its own
  * region far faster (not measured here). A write cut off by it is a
  * retryable timeout. */
 export const STT_WRITE_TIMEOUT_MS = 20_000;

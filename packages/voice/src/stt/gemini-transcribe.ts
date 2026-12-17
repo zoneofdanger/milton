@@ -1,7 +1,7 @@
 // Milton's default speech-to-text: Vertex AI gemini-3.5-transcribe, called
 // through generateContent on v1beta1 in locations/global, with verbatim
 // text, diarization and word timestamps. One request carries one window of at
-// most 25 minutes (energy-gate.ts plans them); the audio is a Cloud Storage
+// most GEMINI_CHUNK_MAX_MS (energy-gate.ts plans them); the audio is a Cloud Storage
 // object (fileData). Fetch and the access token
 // are injected, so tests and the worker supply their own.
 import {
@@ -201,8 +201,8 @@ export function parseTranscribeResponse(
   };
 }
 
-/** The gemini provider. It refuses a window over 25 minutes rather than let
- * the 30-minute diarization limit scramble speakers. */
+/** The gemini provider. It refuses a window over GEMINI_CHUNK_MAX_MS (types.ts
+ * says why), which also keeps it under the 30-minute diarization limit. */
 export function createGeminiTranscriptionProvider(
   options: GeminiTranscribeOptions,
 ): TranscriptionProvider {

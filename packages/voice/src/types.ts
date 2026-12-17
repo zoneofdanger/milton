@@ -59,9 +59,20 @@ export const MAX_TRACK_SAMPLES = (MAX_RECORDING_MS / 1000) * SAMPLE_RATE_HZ;
 export const MAX_TRACK_BYTES = Math.ceil(
   (MAX_RECORDING_MS / 1000) * SAMPLE_RATE_HZ * (BITS_PER_SAMPLE / 8) * 1.05,
 );
-/** gemini-3.5-transcribe diarizes at most 30 minutes per request; windows stay
- * at 25 minutes or less, overlap included, to keep a margin. */
-export const GEMINI_CHUNK_MAX_MS = 25 * 60 * 1000;
+/** Longest audio one transcription request sends, overlap included: 10
+ * minutes. gemini-3.5-transcribe diarizes at most 30 minutes a request, but
+ * the reply is the limit that matters: at about 2,250 output tokens a minute
+ * of fast speech (150 words, each with two timestamps), 25 minutes is 56k to
+ * 70k tokens, which a stage could start only in its first 285 s
+ * (transcribe.ts, callMs: 405 s of its 690 s) and which, cut off at the
+ * model's output limit, is paid for twice. Ten minutes is about 22,500
+ * tokens, may start until 510 s into a stage (callMs: 180 s), and a cut-off
+ * one wastes 10 minutes, not 25. The cost is overlap: each window after the
+ * first sends the 30 s before its cut again (WINDOW_OVERLAP_MS), so a window
+ * cut at its bound sends 30 s in 10 minutes again (5 percent) where one of
+ * 25 minutes sent 30 s in 25 (2 percent): about 3 percent more audio sent
+ * and counted for a long call. */
+export const GEMINI_CHUNK_MAX_MS = 10 * 60 * 1000;
 /** Gemini audio input tokens per second (measured: 60 s of audio billed 1,500
  * AUDIO tokens), used to settle reservations on what the provider counted. */
 export const GEMINI_AUDIO_TOKENS_PER_SECOND = 25;

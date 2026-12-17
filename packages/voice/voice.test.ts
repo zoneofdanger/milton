@@ -163,15 +163,25 @@ describe("energy gate", () => {
     expect(gated.peakDbfs).toBeCloseTo(-20, 0);
   });
 
-  test("windows send at most 25 minutes, overlap included, cut in silence, and never send a long pause at their edges", () => {
+  test("windows send at most 10 minutes, overlap included, cut in silence, and never send a long pause at their edges", () => {
+    // Speech that never pauses is cut at the bound, 10 minutes by default.
+    const bound = planWindows(25 * MIN, [{ startMs: 0, endMs: 25 * MIN }]);
+    expect(bound.map((w) => [w.startMs, w.endMs])).toEqual([
+      [0, 10 * MIN],
+      [9.5 * MIN, 19.5 * MIN],
+      [19 * MIN, 25 * MIN],
+    ]);
+    // The rest plans with 25-minute windows, so the pauses fall where the
+    // geometry is easy to read; the rules do not depend on the bound.
+    const W25 = { maxWindowMs: 25 * MIN };
     const regions = [
       { startMs: 0, endMs: 18 * MIN },
       { startMs: 19 * MIN, endMs: 40 * MIN },
       { startMs: 41 * MIN, endMs: 70 * MIN },
     ];
-    const windows = planWindows(70 * MIN, regions);
-    for (const w of windows)
+    for (const w of planWindows(70 * MIN, regions))
       expect(sentMs(w)).toBeLessThanOrEqual(GEMINI_CHUNK_MAX_MS);
+    const windows = planWindows(70 * MIN, regions, W25);
     // Each cut falls a second after the speech before a pause, so the next
     // window's 30 s of shared audio holds that speech; the minute's pause
     // after it is not sent: the window's own audio starts a second before
@@ -190,7 +200,7 @@ describe("energy gate", () => {
     for (let k = 1; k < windows.length; k++)
       expect(windows[k]!.ownedStartMs).toBe(windows[k - 1]!.ownedEndMs);
     // Speech that never pauses is cut at the bound.
-    const solid = planWindows(60 * MIN, [{ startMs: 0, endMs: 60 * MIN }]);
+    const solid = planWindows(60 * MIN, [{ startMs: 0, endMs: 60 * MIN }], W25);
     expect(solid.map((w) => [w.startMs, w.endMs, w.skip])).toEqual([
       [0, 25 * MIN, undefined],
       [24.5 * MIN, 49.5 * MIN, undefined],
@@ -199,10 +209,14 @@ describe("energy gate", () => {
     // A pause from 11 to 26 minutes, starting in the window's first half:
     // the window is cut at it instead of sending 14 minutes of silence, and
     // the next sends the 30 s before the cut and then the speech at 26.
-    const early = planWindows(40 * MIN, [
-      { startMs: 0, endMs: 11 * MIN },
-      { startMs: 26 * MIN, endMs: 40 * MIN },
-    ]);
+    const early = planWindows(
+      40 * MIN,
+      [
+        { startMs: 0, endMs: 11 * MIN },
+        { startMs: 26 * MIN, endMs: 40 * MIN },
+      ],
+      W25,
+    );
     expect(
       early.map((w) => [w.startMs, w.ownedStartMs, w.ownedEndMs, w.skip]),
     ).toEqual([
@@ -216,19 +230,25 @@ describe("energy gate", () => {
     ]);
     expect(sentMs(early[1]!)).toBe(30_000 + 14 * MIN + 1_000);
     // A pause longer than a window is never sent, whole or in part.
-    const long = planWindows(70 * MIN, [
-      { startMs: 0, endMs: 10 * MIN },
-      { startMs: 60 * MIN, endMs: 70 * MIN },
-    ]);
+    const long = planWindows(
+      70 * MIN,
+      [
+        { startMs: 0, endMs: 10 * MIN },
+        { startMs: 60 * MIN, endMs: 70 * MIN },
+      ],
+      W25,
+    );
     expect(long.map((w) => sentMs(w))).toEqual([
       10 * MIN + 1_000,
       30_000 + 10 * MIN + 1_000,
     ]);
     // Silence before the first speech and after the last is not sent; the
     // windows still own the whole track.
-    const edges = planWindows(50 * MIN, [
-      { startMs: 5 * MIN, endMs: 20 * MIN },
-    ]);
+    const edges = planWindows(
+      50 * MIN,
+      [{ startMs: 5 * MIN, endMs: 20 * MIN }],
+      W25,
+    );
     expect(
       edges.map((w) => [w.startMs, w.endMs, w.ownedStartMs, w.ownedEndMs]),
     ).toEqual([[5 * MIN - 1_000, 20 * MIN + 1_000, 0, 50 * MIN]]);
@@ -265,10 +285,14 @@ describe("energy gate", () => {
     };
     // A minute's pause after 20 minutes: the shared words are real speech
     // before it, which the second window's overlap must cover.
-    const [first, second] = planWindows(40 * MIN, [
-      { startMs: 0, endMs: 20 * MIN },
-      { startMs: 21 * MIN, endMs: 40 * MIN },
-    ]);
+    const [first, second] = planWindows(
+      40 * MIN,
+      [
+        { startMs: 0, endMs: 20 * MIN },
+        { startMs: 21 * MIN, endMs: 40 * MIN },
+      ],
+      { maxWindowMs: 25 * MIN },
+    );
     const shared = 19 * MIN + 35_000;
     expect(second!.startMs).toBeLessThan(shared);
     const stitched = stitchSpeakers([
@@ -475,7 +499,7 @@ describe("energy gate", () => {
       expect(texts(backChannel(1_500))).toEqual(["we should ship it"]);
     });
 
-    test("a track over 25 minutes is stitched across windows, then split into turns", () => {
+    test("a track over one window is stitched across windows, then split into turns", () => {
       const [first, second] = planWindows(40 * MIN, [
         { startMs: 0, endMs: 20 * MIN },
         { startMs: 21 * MIN, endMs: 40 * MIN },
@@ -681,7 +705,7 @@ describe("gemini-3.5-transcribe", () => {
     ]);
   });
 
-  test("calls v1beta1 in locations/global with a bearer token; refuses windows over 25 minutes; marks 429 and 5xx retryable", async () => {
+  test("calls v1beta1 in locations/global with a bearer token; refuses windows over 10 minutes; marks 429 and 5xx retryable", async () => {
     const calls: { url: string; init: RequestInit }[] = [];
     let status = 200;
     const provider = createGeminiTranscriptionProvider({
@@ -699,7 +723,7 @@ describe("gemini-3.5-transcribe", () => {
       audio: { uri: "gs://b/audio/u/r/system.flac" },
       mimeType: "audio/flac" as const,
       trackRole: "system" as const,
-      durationMs: 20 * MIN,
+      durationMs: 10 * MIN,
       offsetMs: 0,
       speechRegions: [{ startMs: 0, endMs: 1_000 }],
     };
@@ -716,7 +740,7 @@ describe("gemini-3.5-transcribe", () => {
       (calls[0]!.init.headers as Record<string, string>).authorization,
     ).toBe("Bearer fictional-token");
     await expect(
-      provider.transcribeTrack({ ...input, durationMs: 26 * MIN }),
+      provider.transcribeTrack({ ...input, durationMs: 10 * MIN + 1 }),
     ).rejects.toMatchObject({ code: "too_long" });
     status = 429;
     await expect(provider.transcribeTrack(input)).rejects.toMatchObject({

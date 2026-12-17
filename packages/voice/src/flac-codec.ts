@@ -283,8 +283,8 @@ const frameNumberBytes = (f: number) =>
 
 /** A FLAC file holding `pcm` uncompressed (verbatim subframes), 16 kHz mono
  * 16-bit, for sending one window of a long track to a provider. The buffer is
- * sized exactly, so it is returned as allocated: a 25-minute window is about
- * 48 MB, and a trimming copy would hold two of them at once. */
+ * sized exactly, so it is returned as allocated: a 10-minute window is about
+ * 19 MB, and a trimming copy would hold two of them at once. */
 export function encodeFlacVerbatim(pcm: Int16Array): Uint8Array {
   if (pcm.length === 0) throw new FlacError("no_samples");
   const frames = Math.ceil(pcm.length / BLOCK);

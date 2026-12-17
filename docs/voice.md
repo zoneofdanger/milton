@@ -188,7 +188,8 @@ statement timeout (its pool sets the same 30 s).
   chunks go at once, and unused reserved seconds go back. Its storage is cleared at
   once (every session ended, every object under its prefixes deleted), but a stage
   that passed its lease check just before may still write a window, so the tombstone
-  keeps its upload sessions and tracks until the reaper clears it again at least `RECORDING_SETTLE_SECONDS` after `deleted_at` ([deletion](#deletion)) and a
+  keeps its upload sessions and tracks until the reaper clears it again at least
+  `RECORDING_SETTLE_SECONDS` after `deleted_at` ([deletion](#deletion)) and a
   full listing is empty; only then is `storage_cleared_at` set. If Cloud Storage fails,
   the removal still answers 200 and the reaper finishes the clear.
 - `GET /v1/sync?after_seq=&limit=` (1 to 50, default 20, at most 8 MiB) answers changes
@@ -238,7 +239,7 @@ cleanup after a publish: the summary's enqueue (10 s), every storage delete unde
 statement). It runs one request per instance with 4 GiB of
 memory ([cloud](deploy/cloud.md#voice-services)): one 4-hour track's samples (about
 460 MB) and its file (at most about 484 MB) while it decodes, then the samples and up to
-four windows in flight (about 48 MB each); the process measured about 0.9 to 1.0 GB at
+four windows in flight (about 19 MB each); the process measured about 1.0 to 1.2 GB at
 its peak ([below](#long-calls-measured-and-unmeasured)). A track with more than one
 window is finished, a cut-off window's pieces included, before the next track is read,
 so no track is read or decoded twice; its file is freed once decoded and its samples
@@ -261,19 +262,20 @@ once its windows end (detached, not left for the collector).
 - Transcribe reads each track and checks it is the file finalize recorded (its size
   and STREAMINFO duration) before decoding, letting the file go once decoded and before
   the next track is read, so a file is held beside samples only while it decodes. It
-  skips a track without speech, sends a track of at most 25 minutes with no long pause
+  skips a track without speech, sends a track of at most a window's length with no long pause
   at either end whole (as its `gs://` object), and otherwise verbatim FLAC windows
   under `stt-raw/` (deleted once sent); a spliced window's pieces are joined into one
   file, sent from 0, and every time in its reply is mapped back to the track. Windows go
   through a pool, four at a time (`WINDOW_CONCURRENCY`): a track with more than one
   window runs its own (with any track waiting with one window) before the next track is
   read; tracks with one window each (a window without a skip, kept as a copy of its
-  range) run together. A 4-hour dual-track call is 20 to 40 windows, 5 to 10 rounds of
-  provider calls; whether that fits in one try has not been measured, as no call that
-  long has been run. When one window fails the pool starts no new window but lets
+  range) run together. A 4-hour dual-track call is about 52 to 100 windows, 14 to 26
+  rounds of provider calls; by the estimate below it takes several tries (each going on
+  at once from what the last kept), and none that long has been run. When one window
+  fails the pool starts no new window but lets
   the ones already running finish and be kept; it aborts nothing itself. A window starts
   only if the time left could plausibly carry its call: 30 s plus 15 s for each minute
-  of its audio (405 s for 25 minutes), an estimate from the reply's size (about 150
+  of its audio (180 s for a 10-minute window, so one may start until 510 s into a try), an estimate from the reply's size (about 150
   words a minute, about 15 output tokens a word with its timestamps, 150 to 250 tokens
   a second), not a measurement. When time runs out (a window not started for lack of
   time, or calls stopped at the deadline) the try ends cleanly as `deadline`: what
@@ -393,7 +395,8 @@ once its windows end (detached, not left for the collector).
     it at 2 dispatches);
   - tombstones up to 50 uploads left in `uploading` over 24 hours;
   - clears up to 50 tombstones' storage (sessions ended, prefixes deleted, a listing
-    empty) and sets `storage_cleared_at`, only for tombstones deleted at least `RECORDING_SETTLE_SECONDS` before, so nothing can be written after;
+    empty) and sets `storage_cleared_at`, only for tombstones deleted at least
+    `RECORDING_SETTLE_SECONDS` before, so nothing can be written after;
   - deletes the audio of up to 50 recordings due under their retention, one query per
     rule: `delete_after_stt` ones readable (a transcribe could not clear them) or
     `failed` 7 days ago (`FAILED_AUDIO_DAYS`, the person's window to Retry, which needs
@@ -535,7 +538,7 @@ Every transcription try reads, checks and decodes both tracks before it knows wh
 windows are already kept. Measured on 2026-12-16 on an Apple M3 Pro (36 GB, macOS),
 Bun 1.4.4, with a throwaway script (not in the repository) on two synthetic 4-hour
 16 kHz mono tracks of speech-like noise bursts and pauses (about 800 speech regions
-and 10 windows a track), read from local disk:
+and 10 windows a track at the 25-minute bound then), read from local disk:
 
 | Track files                                        | Read, size and STREAMINFO check, SHA-256 | `decodeFlac`     | Bleed tags, gate, `planWindows` | Both tracks | Peak resident memory |
 | -------------------------------------------------- | ---------------------------------------- | ---------------- | ------------------------------- | ----------- | -------------------- |
@@ -552,16 +555,19 @@ reading local disk and a stand-in provider answering each window after 1 ms per 
 of its audio, the third system window cut off once and split. It ran in the production
 runtime image (Node 26.13, linux/amd64 under emulation on that laptop, in a container
 of 4 GB and 2 CPUs), as Cloud Run runs Linux; the peak is the process's maximum
-resident memory:
+resident memory. The first four columns planned 25-minute windows (12 and 10 a track,
+22 calls), the last the 10-minute windows of `GEMINI_CHUNK_MAX_MS` (27 and 25, 52 calls):
 
-| Track files | Both tracks read, then one pool, each subframe a new array (before) | The same, decode reusing its buffers | Track by track, left to the collector | Track by track, freed (now) |
-| ----------- | ------------------------------------------------------------------- | ------------------------------------ | ------------------------------------- | --------------------------- |
-| Compressed  | 1.45 GB                                                             | 1.42 GB                              | 1.44 GB                               | 0.87 GB                     |
-| Verbatim    | 1.65 GB                                                             | 1.58 GB                              | 1.59 GB                               | 1.02 GB                     |
+| Track files | Both tracks read, then one pool, each subframe a new array (before) | The same, decode reusing its buffers | Track by track, left to the collector | Track by track, freed | Track by track, freed, 10-minute windows (now) |
+| ----------- | ------------------------------------------------------------------- | ------------------------------------ | ------------------------------------- | --------------------- | ---------------------------------------------- |
+| Compressed  | 1.45 GB                                                             | 1.42 GB                              | 1.44 GB                               | 0.87 GB               | 1.00 GB                                        |
+| Verbatim    | 1.65 GB                                                             | 1.58 GB                              | 1.59 GB                               | 1.02 GB               | 1.16 GB                                        |
 
 Now one track's file and samples are the largest thing live, and each is freed when done
 rather than left for the collector: left to it, a finished track's 460 MB of samples
-were still held as the next track was read. On macOS the allocator keeps freed pages,
+were still held as the next track was read. The peak falls while the second track
+decodes, its file and samples beside about 240 MB of what the first track's windows left
+for the collector (more windows leave more, hence the last column). On macOS the allocator keeps freed pages,
 so the same run shows 1.5 to 1.8 GB there (and the first table's 2.3 to 2.8 GB, measured
 on Bun before this change). The order cost no wall time to measure: 95.8 s against
 95.5 s (compressed) and 48.2 s against 46.9 s (verbatim), decode dominating under
@@ -572,8 +578,10 @@ track's windows beside them.
 Unmeasured: the same steps on Cloud Run's 2 vCPU (expect slower than this laptop, by
 an unknown factor), reading the tracks from Cloud Storage instead of local disk,
 Core Audio's own FLAC (the measurement used ffmpeg's encoder), the provider's time per
-25-minute window, and whether the model's output limit holds a dense 25-minute
-window's transcript (a reply cut short is split and retried, [the worker](#the-worker)).
+10-minute window, and the model's output limit (its documentation, read on 2026-12-16,
+gives none for `gemini-3.5-transcribe`, so no `maxOutputTokens` is set; whether a dense
+window's transcript fits it is unknown) (a reply cut short is split and retried, [the
+worker](#the-worker)).
 
 ## Checks
 
@@ -637,8 +645,11 @@ fetches, so they make no network or paid call.
     [billing](billing.md) reads it (trials off, or no trial row and no subscription),
     gets the paid hours per UTC month (period `early:YYYY-MM`). Ended or unknown
     statuses get none (`voiceAllowance`).
-  - Fair use: recordings of at most 4 hours; transcription windows of at most
-    25 minutes (the model diarizes at most 30); tracks of at most about 484 MB; Gemini
+  - Fair use: recordings of at most 4 hours; transcription windows of at most 10 minutes
+    (`GEMINI_CHUNK_MAX_MS`: the model diarizes at most 30, but a 25-minute reply of fast
+    speech is 56k to 70k output tokens, which a try could start only early and a cut-off
+    one is paid twice; at about 3 percent more audio sent, as each window resends 30 s
+    of the one before); tracks of at most about 484 MB; Gemini
     audio up to three times a period's quota (`fairUseGeminiSeconds`): a dual-track
     recording is transcribed twice, and the third share is headroom for retries;
     summaries of at most 8,192 output tokens.
@@ -652,14 +663,14 @@ fetches, so they make no network or paid call.
   past STREAMINFO's count or bytes after the last frame are refused, never cut),
   for the worker's energy gate, windows and bleed tagging, and writes a window of a long
   track as an uncompressed (verbatim) FLAC for the provider, into a buffer sized exactly
-  so it is never copied (a 25-minute window is about 48 MB). Its test decodes a file
+  so it is never copied (a 10-minute window is about 19 MB). Its test decodes a file
   another encoder (ffmpeg) made, to the samples that encoder decodes.
 - `stt/provider`: the `TranscriptionProvider` interface (one track in, timed diarized
   utterances and billed audio seconds out), which Gemini, the only provider, implements.
 - `stt/energy-gate`, on 16-bit PCM:
   - Speech is 300 ms or more of 30 ms frames above −40 dBFS; a track without it is
     never sent to a provider.
-  - Tracks are planned as windows that send at most 25 minutes, 30 seconds of overlap
+  - Tracks are planned as windows that send at most 10 minutes, 30 seconds of overlap
     included. A window is cut at the last pause before that bound when no speech
     follows it before the bound (wherever in the window it falls), else at the latest
     pause after half its own audio, or at the bound when speech never pauses. A cut

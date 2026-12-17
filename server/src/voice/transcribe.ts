@@ -1,6 +1,6 @@
 // One recording's transcription (docs/voice.md): each track is checked against
 // what finalize recorded, decoded, gated for speech (a silent track is never
-// sent) and cut into windows of at most 25 minutes, transcribed a few at a
+// sent) and cut into windows of at most 10 minutes, transcribed a few at a
 // time in one pool: a track of several windows is finished before the next
 // track is read, and tracks of one window each run together. Each track's
 // speakers are stitched across its windows. Then every track's utterances are split into turns at
@@ -47,21 +47,22 @@ import {
 
 const SAMPLES_PER_MS = SAMPLE_RATE_HZ / 1000;
 /** Windows transcribed at once in one pool (a track's own, or every track's
- * when each has one window; transcribeRecording). A 4-hour
- * track is about 10 windows when its cuts fall near the 25-minute bound, and
- * up to about 20 when every cut comes at the first pause past half a window,
- * so a 4-hour dual-track call is 20 to 40 windows: 5 to 10 rounds of provider
- * calls. Whether that finishes inside one stage try (worker.ts,
- * STAGE_TIMEOUT_MS) has not been measured: no call that long has been run;
- * a try that runs out of time keeps what finished and the next try goes on
- * from there (DeadlineError). Four keeps memory bounded (each
- * window in flight holds about 48 MB, below) and Vertex AI's per-minute
- * request rate low. */
+ * when each has one window; transcribeRecording). A 4-hour track is about
+ * 26 windows when its cuts fall near the 10-minute bound (GEMINI_CHUNK_MAX_MS,
+ * each owning 9.5 minutes past its 30 s of shared audio), and up to about 50
+ * when every cut comes at the first pause past half a window, so a 4-hour
+ * dual-track call is about 52 to 100 windows: 14 to 26 rounds of provider
+ * calls, one track's after the other's. Whether that finishes inside one
+ * stage try (worker.ts, STAGE_TIMEOUT_MS) has not been measured, and by the
+ * estimate below (up to 180 s a round) it would not: a try that runs out of
+ * time keeps what finished and the next try goes on from there at once
+ * (DeadlineError). Four keeps memory bounded (each window in flight holds
+ * about 19 MB, below) and Vertex AI's per-minute request rate low. */
 export const WINDOW_CONCURRENCY = 4;
 
 /** How long a window's provider call is allowed to need before the stage's
  * deadline when it starts: 30 s, plus 15 s for each minute of its audio (a
- * 25-minute window: 405 s). Not measured, as no long call has been run; it
+ * 10-minute window: 180 s, so one may start until 510 s into a 690 s stage). Not measured, as no long call has been run; it
  * comes from the reply's size: about 150 spoken words a minute, each word
  * returned with its two timestamps (about 15 output tokens), written at about
  * 150 to 250 tokens a second, so a minute of audio is about 9 to 15 s of
@@ -334,9 +335,9 @@ export async function transcribeRecording(
   // decoded twice; what bleed tagging needs of the system track is its tags
   // (one byte per 20 ms frame, about 720 KB for 4 hours). A track with one
   // window and no skip waits with a copy of that window's range (at most a
-  // window's length, about 48 MB) and runs beside the next track's windows,
+  // window's length, about 19 MB) and runs beside the next track's windows,
   // so a short dual-track call still sends both tracks at once. Each window
-  // in flight holds its verbatim FLAC (about 48 MB) while it uploads.
+  // in flight holds its verbatim FLAC (about 19 MB) while it uploads.
   // docs/voice.md, "Long calls", has the measured peak.
   const order = [...recording.tracks].sort((a, b) =>
     a.role === b.role ? 0 : a.role === "system" ? -1 : 1,

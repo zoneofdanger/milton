@@ -238,7 +238,9 @@ All under `server/scripts/`.
 - `voice-runtime.ts` compares `server/deploy/voice-runtime.json` (the voice services'
   instance, timeout, concurrency, ingress and invoker settings, all of a service's
   traffic on its latest ready revision (a release deploys with `--no-traffic`, so a
-  forgotten traffic move shows as drift), a service whose
+  forgotten traffic move shows as drift), that revision being its latest created one
+  (the settings read are the latest created revision's, so a new revision that failed
+  to start shows as drift too), a service whose
   invoker check is disabled (`run.googleapis.com/invoker-iam-disabled`) reading as
   open to `allUsers` whatever its policy binds, the instance bounds
   being those binding the serving revision when both the service and its revision

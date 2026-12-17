@@ -511,7 +511,8 @@ export function createVoiceWorker(
       )
         logUnexpected("voice_transcribe", error);
       // Only what may pass later is tried again; a refused file, a blocked
-      // reply, a piece cut off below SPLIT_FLOOR_MS or a 4xx fails at once.
+      // reply, a piece cut off below SPLIT_FLOOR_MS, a window whose
+      // unreadable replies reach UNREADABLE_TRIES or a 4xx fails at once.
       return stageEnded(
         lease,
         "transcribe",
@@ -808,8 +809,8 @@ export function createVoiceWorker(
             console.log(stageWaitingLine(next.stage, "stalled"));
           if (next.overdueSeconds >= OVERDUE_LINE_SECONDS)
             console.log(stageOverdueLine(next.stage));
-          await enqueue(next, budget);
-          requeued++;
+          // A task of its name still queued was not requeued.
+          if (await enqueue(next, budget)) requeued++;
         });
     });
     let abandoned = 0;

@@ -216,6 +216,11 @@ export function drift(desired: VoiceRuntime, live: Described): string[] {
       out.push(
         `${name}: the latest ready revision serves ${serving} percent of traffic, not 100`,
       );
+    // spec.template is the latest created revision: one that failed to start
+    // leaves the one before ready and serving, so the settings above are a
+    // revision that serves nothing.
+    if (status.latestCreatedRevisionName !== latest)
+      out.push(`${name}: the latest revision is not ready`);
   }
   const queue = obj(live.queue);
   const rate = obj(queue.rateLimits);

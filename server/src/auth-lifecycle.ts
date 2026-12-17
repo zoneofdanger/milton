@@ -115,7 +115,14 @@ export const APP_ADVANCE_MS = 50_000;
  * before its caller's deadline, so it starts only with this left: Stripe's
  * calls (a customer linked meanwhile is ended inside it: a DELETE and, if
  * that fails, the GET that confirms it) and the account's delete under the
- * app login's statement timeout. Its other statements take milliseconds. */
+ * app login's statement timeout. Its other statements take milliseconds,
+ * except that the user's SELECT ... FOR UPDATE can wait the login's 10 s
+ * lock_timeout behind a memo save. The request can then run past
+ * APP_ADVANCE_MS: started with ERASE_MS left, at most 50 - 30 = 20 s into
+ * it, the erase ends by 20 + 10 (Stripe) + 10 (the lock) + 20 (the delete) =
+ * 60 s after the advance began, 10 s past APP_ADVANCE_MS, into the 10 s kept
+ * for the form and page: inside milton-app's 60 s unless every one of those
+ * bounds is reached at once. */
 export const ERASE_MS = 2 * STRIPE_TIMEOUT_MS + DEFAULT_STATEMENT_TIMEOUT_MS;
 /** What a lifecycle page provides: the browser's session token and its
  * sign-in checks. */

@@ -1953,31 +1953,30 @@ async function bounded<T>(
   deadlineAt: number,
   work: (tx: StoreSession) => Promise<T>,
 ): Promise<T> {
-  return db.transaction(async (raw) => {
-    const result = await work({
-      async query<Row extends Record<string, unknown>>(statement: SQL) {
-        // Rounded up, so a statement cancelled by it ends at or past the
-        // deadline, as the caller's check of its budget (and
-        // databaseFailure's) reads it: a cancel's reply comes at least
-        // `left` after this.
-        const left = Math.ceil(deadlineAt - Date.now());
-        if (left <= 0)
-          throw new DOMException("deadline passed", "TimeoutError");
-        await raw.query(
-          sql`SELECT set_config('statement_timeout',${String(left)},true)`,
-        );
-        return withStatementDeadline(deadlineAt, () =>
-          raw.query<Row>(statement),
-        );
-      },
-    });
-    // Under the last statement's timeout still, so like it: a cancel past the
-    // deadline is the caller's to answer.
-    await withStatementDeadline(deadlineAt, () =>
-      raw.query(sql`SET LOCAL statement_timeout TO DEFAULT`),
-    );
-    return result;
-  });
+  // Every statement the transaction sends (BEGIN, each set_config and
+  // statement, the reset, COMMIT or ROLLBACK) runs under the deadline, so a
+  // cancel of any of them past it is the caller's to answer, not a fault.
+  return withStatementDeadline(deadlineAt, () =>
+    db.transaction(async (raw) => {
+      const result = await work({
+        async query<Row extends Record<string, unknown>>(statement: SQL) {
+          // Rounded up, so a statement cancelled by it ends at or past the
+          // deadline, as the caller's check of its budget (and
+          // databaseFailure's) reads it: a cancel's reply comes at least
+          // `left` after this.
+          const left = Math.ceil(deadlineAt - Date.now());
+          if (left <= 0)
+            throw new DOMException("deadline passed", "TimeoutError");
+          await raw.query(
+            sql`SELECT set_config('statement_timeout',${String(left)},true)`,
+          );
+          return raw.query<Row>(statement);
+        },
+      });
+      await raw.query(sql`SET LOCAL statement_timeout TO DEFAULT`);
+      return result;
+    }),
+  );
 }
 
 /** Records a stage's next try under a new version, its lease let go: due

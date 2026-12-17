@@ -216,6 +216,7 @@ async function voiceFixture({
     tasks,
     provider,
     summarizer,
+    api,
     worker,
     account,
     call,
@@ -733,6 +734,33 @@ test("only a Milton Voice token gets in: no connection key, no AI's token, and t
         (await f.call(credential, "DELETE", `/v1/recordings/${id}`)).status,
       ).toBe(401);
     }
+    // In the Mac app's words, not an AI's; with no credential sent, a bare
+    // challenge (RFC 6750 section 3.1).
+    for (const [authorization, challenge] of [
+      [
+        "Bearer not-a-token",
+        `Bearer error="invalid_token", scope="milton:voice"`,
+      ],
+      [undefined, `Bearer scope="milton:voice"`],
+    ] as const) {
+      const response = await f.api(
+        new Request("https://voice.example/v1/sync", {
+          headers: authorization ? { Authorization: authorization } : {},
+        }),
+      );
+      expect({
+        status: response.status,
+        challenge: response.headers.get("WWW-Authenticate"),
+        body: await response.json(),
+      }).toEqual({
+        status: 401,
+        challenge,
+        body: {
+          error: "invalid_token",
+          message: "Sign in to Milton Voice again.",
+        },
+      });
+    }
     expect(
       await f.call(
         await f.fixture.token("voice-tenant-a", "voice-app", "offline_access"),
@@ -1121,14 +1149,15 @@ test("pre-erase stops publishing, ends uploads and empties storage; post-erase c
     const spent = () => setSystemTime(new Date(Date.now() + PURGE_BUDGET_MS));
     const transaction = f.local.db.transaction;
     /** The database cancels the call's first statement (after its timeout
-     * is set), once the budget is spent or with budget left. */
-    const cancelStatement = (spend: boolean) =>
+     * is set), or with `at` 0 the set_config that sets it, once the budget is
+     * spent or with budget left. */
+    const cancelStatement = (spend: boolean, at = 1) =>
       cancelled.mockImplementationOnce(((work: (tx: StoreSession) => unknown) =>
         transaction.call(f.local.db, (tx) => {
           let n = 0;
           return work({
             query: async (statement) => {
-              if (n++ === 0) return tx.query(statement);
+              if (n++ < at) return tx.query(statement);
               if (spend) spent();
               throw cancel();
             },
@@ -1174,6 +1203,11 @@ test("pre-erase stops publishing, ends uploads and empties storage; post-erase c
       expect(await purge("post-erase")).toEqual({ finished: false });
       setSystemTime();
       expect(cancelLines()).toBe(1);
+      // The same for the set_config before a statement.
+      cancelStatement(true, 0);
+      expect(await purge("post-erase")).toEqual({ finished: false });
+      setSystemTime();
+      expect(cancelLines()).toBe(1);
       // Out of time after deleting something: another call would go on.
       f.gcs.put(`audio/${userId}/${late}/part-again.flac`, mic);
       slow.mockImplementationOnce(async (_prefix, options) => {
@@ -1191,7 +1225,7 @@ test("pre-erase stops publishing, ends uploads and empties storage; post-erase c
         .map(([line]) => String(line))
         .filter((line) => line.includes("voice_purge"));
       expect(lines.map((line) => JSON.parse(line))).toEqual(
-        Array(3).fill({
+        Array(4).fill({
           severity: "WARNING",
           message: "voice_purge_out_of_time",
           phase: "post-erase",
@@ -2157,16 +2191,22 @@ test("a window whose paid reply cannot be read fails after UNREADABLE_TRIES call
     expect(await state()).toEqual([
       { status: "transcribing", attempts: 0, error_code: "malformed_response" },
     ]);
-    // Nothing new kept: a slot, as for any error that may pass.
-    expect((await f.runTask(f.tasks.queued.length - 1)).body).toEqual({
-      status: "retry",
-    });
+    // Nothing new kept: a slot each, as for any error that may pass, until
+    // the UNREADABLE_TRIES-th unreadable reply fails it.
+    for (let n = 2; n < UNREADABLE_TRIES; n++)
+      expect((await f.runTask(f.tasks.queued.length - 1)).body).toEqual({
+        status: "retry",
+      });
     expect((await f.runTask(f.tasks.queued.length - 1)).body).toEqual({
       status: "failed",
     });
     expect(unreadable).toBe(UNREADABLE_TRIES);
     expect(await state()).toEqual([
-      { status: "failed", attempts: 1, error_code: "malformed_response" },
+      {
+        status: "failed",
+        attempts: UNREADABLE_TRIES - 2,
+        error_code: "malformed_response",
+      },
     ]);
   } finally {
     quiet.mockRestore();

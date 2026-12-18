@@ -401,11 +401,11 @@ of main `646d5eed`, #302 and #303: every service and job moved, the server ones 
   2026-12-09, the other two in tests only).
 - A client metadata document offering only `private_key_jwt` refused at authorize in
   production (#267; no known client publishes one; the integration suite covers it).
-- #278 doing real work: `milton-finish` has only found 0 operations (none has stalled
-  since it began); a deletion or disconnect that stalls and is finished by the job, the
-  `lifecycle_stalled` line and its page, a start that fails and leaves no row, and the
-  new retry wording have been seen in tests only. No account was deleted in production
-  to try them.
+- #278 doing real work: `milton-finish` has finished one operation, a fictional voice
+  account's deletion handed to it by design on 2026-12-18 ([history](../history.md));
+  none has stalled since it began. A deletion or disconnect that stalls and is finished
+  by the job, the `lifecycle_stalled` line and its page, a start that fails and leaves
+  no row, and the new retry wording have been seen in tests only.
 - #276 in a browser: a sign-in still good on its eighth day, after a use on a later day
   (the integration suite backdates a session; production has not waited); an expired
   session's sign-out page; and the restart page from a real client's unreturnable
@@ -428,10 +428,13 @@ of main `646d5eed`, #302 and #303: every service and job moved, the server ones 
 - The transcript tools on a real client (#294): the daily check lists five tools, and
   hand calls with a fictional account's key returned its one recording from all three;
   no AI has called one.
-- Voice with the Mac app (#295): production has only seen a script upload two 53 s
-  synthetic tracks. Not seen: the app's sign-in, a real call, a long call's latency (a
-  4-hour track and its windows), the monthly cap being reached, a failed
-  transcription's retry, the reap job doing real work, and `~/Transcripts` sync.
+- Voice with the Mac app (#295): production has seen a script upload two 53 s
+  synthetic tracks and, on 2026-12-18, the app's core sign in, upload the same two
+  tracks and sync the transcript into a folder, from a command-line harness
+  ([history](../history.md), [mac](../mac.md#unverified)). Not seen: the app itself
+  and its browser sign-in, a real call, a long call's latency (a 4-hour track and its
+  windows), the monthly cap being reached, a failed transcription's retry, and the
+  reap job doing real work.
 - Turn splitting (#298) on real calls: one synthetic two-track call came back as nine
   alternating turns with punctuation kept. Its 300 ms and 2 s thresholds are chosen,
   not measured: cross-talk, a long monologue and a single-track recording have not
@@ -442,15 +445,15 @@ of main `646d5eed`, #302 and #303: every service and job moved, the server ones 
   line into the `milton-voice-stage-failed` metric is not seen, and neither is a reap
   pass answering 503. The thresholds are chosen or copied from the other services, not
   backtested.
-- The voice hardening release (#302, #303), 2026-12-17: production has seen its health
-  checks, one reap pass every 5 minutes, `/v1/sync` refusing no credential and a
-  connection key (401), and `milton-finish` finding 0 operations. Not seen: a Mac
-  sign-in for the voice resource (authorize, its consent screen, the token) and a
-  sync with it; an AI's token refused by the voice API; any recording through the new
-  worker (the retry schedule, a pause, retention, a window unreadable five times); a
-  voice account's deletion stopping at 202 and finishing in `milton-finish`; a
+- The voice hardening release (#302, #303), 2026-12-17: checked on 2026-12-18 with a
+  fictional account ([history](../history.md)): a sign-in for the voice resource
+  (authorize, its consent screen, the token), one two-track recording through the new
+  worker and its sync, a connection key refused by the voice API (401), a
   transcription under Gemini's conditional grant
-  ([cloud](cloud.md#voice-services)); the `voice_stage_waiting` and
+  ([cloud](cloud.md#voice-services)), and the account's deletion stopping at 202 and
+  finishing in `milton-finish` 24 minutes later. Not seen: an AI's OAuth token refused
+  by the voice API; a token refresh; the worker's retry schedule, a pause, retention
+  and a window unreadable five times; the `voice_stage_waiting` and
   `voice_stage_overdue` lines reaching their metrics; and the purge's budget and
-  clean-up timings, which are chosen, not measured. No voice account or recording
-  existed when it was released.
+  clean-up timings, which are chosen, not measured (the one purge seen, of two
+  objects, took 0.2 s a call).

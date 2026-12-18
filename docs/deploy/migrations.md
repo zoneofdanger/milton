@@ -237,8 +237,13 @@ migrate run at that release finds `0020` alone.
 
 Applying `0021` raises the voice floor: the voice API and worker never roll back below
 the voice hardening release, since older revisions query the dropped objects; going
-below it needs the pre-`0021` snapshot, which loses every write since. App, MCP, admission and auth read none of these objects, so their
-floors do not move. What `0021` destroys is in its header: no transcript, served
+below it needs the pre-`0021` snapshot, which loses every write since. App, admission
+and auth read none of these objects, so their floors do not move. MCP before the voice
+hardening release reads one: `get_transcript` in the `143303d8` image selects the
+summary `WHERE is_current`, so `milton-mcp-voice-143303d` is no rollback target after
+`0021` (found on 2026-12-18, after it was applied; `0021`'s header, which cannot be
+edited, says MCP reads none). MCP revisions from before voice have no transcript tools
+and run on either schema. What `0021` destroys is in its header: no transcript, served
 summary, speaker name, audio location or usage count.
 
 ## Neon lessons

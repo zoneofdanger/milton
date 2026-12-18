@@ -237,8 +237,12 @@ Peter's go, in this order:
     and the app's `VOICE_WORKER_URL` and `VOICE_PURGE_SECRET` (the app no longer calls
     the purge), and take `milton-app@` out of the worker's `invokers` in
     `server/deploy/voice-runtime.json` in the same change.
+    Done on 2026-12-18 ([history](../history.md)).
 
-**What a rollback of each does.** No schema step is rolled back; the snapshot is for a
+**What a rollback of each does.** Since Drizzle `0021` (2026-12-18) none of the
+worker, voice API, app, admission, `milton-finish` and MCP rollbacks below can be used
+([the floor](serving.md#the-floor)); they are kept as the record of what each did
+while it could. No schema step is rolled back; the snapshot is for a
 restore only, which loses every write since ([migrations](migrations.md#database-recovery)).
 
 Roll back in the reverse of the deploy order: the worker before the callers, so no

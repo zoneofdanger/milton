@@ -324,11 +324,9 @@ Live since 2026-12-16 ([voice](../voice.md); what serves now is in
   the queue's dispatches plus one for a reap pass and one for a purge call
   ([voice](../voice.md#the-worker); the numbers are in `voice-runtime.json`). Its ingress is `all`, because Cloud
   Tasks, Cloud Scheduler and the other services call its `run.app` address; only
-  `milton-voice-tasks@` (tasks and the reap job), `milton-admit@` (deletion's purge,
-  which only `milton-finish` calls) and `milton-app@` hold `roles/run.invoker`. The
-  app no longer calls the worker; its binding stays for a rollback of the voice
-  hardening release and goes with that release's last step
-  ([releases](releases.md#the-voice-hardening-release-0020)).
+  `milton-voice-tasks@` (tasks and the reap job) and `milton-admit@` (deletion's purge,
+  which only `milton-finish` calls) hold `roles/run.invoker`. The app does not call
+  the worker and holds no binding on it.
 - **The settings the worker relies on** (each service's instances, timeout,
   concurrency, ingress and invokers; the queue's dispatch cap, retries and state; the
   reap job's schedule, deadline, retries, state, method, target, OIDC audience and that
@@ -399,8 +397,7 @@ Live since 2026-12-16 ([voice](../voice.md); what serves now is in
   values never equal each other: `VOICE_WORKER_SECRET` (Cloud Tasks and the reap job)
   and `VOICE_PURGE_SECRET` (admission's configuration, which `milton-finish` runs
   with, for deletion's purge); the worker holds both, admission and the job only the
-  purge secret with `VOICE_WORKER_URL`. The app's mount of the two is unread since
-  the voice hardening release and goes with that release's last step.
+  purge secret with `VOICE_WORKER_URL`. The app holds neither.
   To rotate the worker secret without refusing tasks already queued under it (they
   carry it in their headers) or the reap job: give the worker the new value as
   `VOICE_WORKER_SECRET` and the old one as `VOICE_WORKER_SECRET_PREVIOUS` (optional; 32

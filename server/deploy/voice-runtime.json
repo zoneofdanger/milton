@@ -24,7 +24,6 @@
       "maxInstances": 4,
       "invokers": [
         "serviceAccount:milton-admit@milton-510506.iam.gserviceaccount.com",
-        "serviceAccount:milton-app@milton-510506.iam.gserviceaccount.com",
         "serviceAccount:milton-voice-tasks@milton-510506.iam.gserviceaccount.com"
       ]
     }

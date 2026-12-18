@@ -227,12 +227,16 @@ Peter's go, in this order:
     `voice-test@milton-test.invalid` and syncing one synthetic recording (a paid
     transcription: Peter's go); then the release gate from step 7's time.
 14. **Later, a separate release**: the voice-drops pull request (Drizzle `0021`), which
-    drops what this release stopped using. With it, once no rollback to the old app is
-    wanted: remove `milton-app@`'s `roles/run.invoker` on `milton-voice-worker` and the
-    app's `VOICE_WORKER_URL` and `VOICE_PURGE_SECRET` (the app no longer calls the
-    purge), and take `milton-app@` out of the worker's `invokers` in
-    `server/deploy/voice-runtime.json` in the same change. Its `code-stopped-by` line moves the floor
-    to this release, so it waits until this release has served without a rollback.
+    drops what this release stopped using. Its `code-stopped-by` line moves the floor
+    to this release, so it waits until this release has served all voice traffic
+    without a rollback. Then merge it, take a snapshot, run its preflight, run Drizzle
+    `0021` alone in a migrate run of its own, and record the new voice floor in
+    [serving](serving.md#the-floor) ([migrations](migrations.md#the-voice-cleanup) has
+    each step's checks). No image moves for it. With it, once no rollback to the old
+    app is wanted: remove `milton-app@`'s `roles/run.invoker` on `milton-voice-worker`
+    and the app's `VOICE_WORKER_URL` and `VOICE_PURGE_SECRET` (the app no longer calls
+    the purge), and take `milton-app@` out of the worker's `invokers` in
+    `server/deploy/voice-runtime.json` in the same change.
 
 **What a rollback of each does.** No schema step is rolled back; the snapshot is for a
 restore only, which loses every write since ([migrations](migrations.md#database-recovery)).

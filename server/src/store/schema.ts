@@ -470,10 +470,9 @@ export const memoSettings = pgTable("memo_settings", {
 // transcripts and summaries. Every table carries user_id and cascades from
 // users, directly or through a composite (user_id, ...) foreign key, so no
 // row can name another account's parent and account erasure removes them all.
-// Runtime grants: migrations/018-voice-roles.sql.
+// Runtime grants: migrations/018-voice-roles.sql and 020; 0021 dropped what
+// nothing used (own-provider keys, people, per-track jobs, time anchors).
 const AUDIO_RETENTION = sql.raw(`('keep','30d','delete_after_stt')`);
-const providerCheck = (column: unknown) =>
-  sql`${column} ~ '^[a-z0-9_-]{2,32}$'`;
 const leasePair = (id: unknown, expires: unknown) =>
   sql`(${id} IS NULL) = (${expires} IS NULL)`;
 
@@ -492,8 +491,6 @@ export const voiceAccounts = pgTable(
     defaultAudioRetention: text("default_audio_retention")
       .notNull()
       .default("keep"),
-    byokSttProvider: text("byok_stt_provider"),
-    byokSttModel: text("byok_stt_model"),
     mcpTranscriptsEnabled: boolean("mcp_transcripts_enabled")
       .notNull()
       .default(true),
@@ -513,50 +510,10 @@ export const voiceAccounts = pgTable(
       sql`${t.defaultAudioRetention} IN ${AUDIO_RETENTION}`,
     ),
     check("voice_accounts_sync_seq", sql`${t.lastSyncSeq} >= 0`),
-    check(
-      "voice_accounts_byok",
-      sql`(${t.byokSttProvider} IS NULL OR ${providerCheck(t.byokSttProvider)}) AND (${t.byokSttModel} IS NULL OR char_length(${t.byokSttModel}) BETWEEN 1 AND 128)`,
-    ),
-  ],
-);
-// A person's own speech-to-text provider key, envelope-encrypted with Cloud
-// KMS: a wrapped data key, the AES-256-GCM ciphertext and its nonce, bound by
-// AAD to (user_id, provider, key_version). Only the last characters are kept
-// in the clear, to show which key is stored.
-export const voiceByokKeys = pgTable(
-  "voice_byok_keys",
-  {
-    userId: text("user_id")
-      .notNull()
-      .references(() => users.id, { onDelete: "cascade" }),
-    provider: text("provider").notNull(),
-    keyVersion: integer("key_version").notNull(),
-    wrappedDek: customType<{ data: Buffer }>({ dataType: () => "bytea" })(
-      "wrapped_dek",
-    ).notNull(),
-    ciphertext: customType<{ data: Buffer }>({ dataType: () => "bytea" })(
-      "ciphertext",
-    ).notNull(),
-    nonce: customType<{ data: Buffer }>({ dataType: () => "bytea" })(
-      "nonce",
-    ).notNull(),
-    last4: text("last4").notNull(),
-    createdAt: createdAt(),
-    revokedAt: timestamp("revoked_at", { withTimezone: true }),
-  },
-  (t) => [
-    primaryKey({ columns: [t.userId, t.provider, t.keyVersion] }),
-    check("voice_byok_keys_provider", providerCheck(t.provider)),
-    check("voice_byok_keys_version", sql`${t.keyVersion} >= 1`),
-    check(
-      "voice_byok_keys_last4",
-      sql`char_length(${t.last4}) BETWEEN 1 AND 8`,
-    ),
-    check("voice_byok_keys_nonce", sql`octet_length(${t.nonce}) = 12`),
   ],
 );
 // Recorded seconds used per billing period (a Stripe period start, or the
-// trial's lifetime key), split by who transcribed them.
+// trial's lifetime key), and the Gemini audio seconds spent on them.
 export const voiceUsagePeriods = pgTable(
   "voice_usage_periods",
   {
@@ -565,7 +522,6 @@ export const voiceUsagePeriods = pgTable(
       .references(() => users.id, { onDelete: "cascade" }),
     periodKey: text("period_key").notNull(),
     billedSeconds: integer("billed_seconds").notNull().default(0),
-    byokSeconds: integer("byok_seconds").notNull().default(0),
     geminiSeconds: integer("gemini_seconds").notNull().default(0),
   },
   (t) => [
@@ -576,7 +532,7 @@ export const voiceUsagePeriods = pgTable(
     ),
     check(
       "voice_usage_periods_seconds",
-      sql`${t.billedSeconds} >= 0 AND ${t.byokSeconds} >= 0 AND ${t.geminiSeconds} >= 0`,
+      sql`${t.billedSeconds} >= 0 AND ${t.geminiSeconds} >= 0`,
     ),
   ],
 );
@@ -595,17 +551,12 @@ export const voiceRecordings = pgTable(
     title: text("title"),
     titleSource: text("title_source"),
     captureMode: text("capture_mode").notNull(),
-    requestedTemplateId: text("requested_template_id"),
     space: text("space"),
-    languageMode: text("language_mode"),
     audioRetention: text("audio_retention").notNull(),
-    usedByok: boolean("used_byok").notNull().default(false),
     status: text("status").notNull(),
     stageVersion: integer("stage_version").notNull().default(0),
     leaseId: uuid("lease_id"),
     leaseExpiresAt: timestamp("lease_expires_at", { withTimezone: true }),
-    // Unused since 0020 (attempts replaced it); dropped by a later migration.
-    summarizeAttempts: integer("summarize_attempts").notNull().default(0),
     // The current stage's retry schedule (0020): failed tries that made no
     // progress (each uses one slot of RETRY_SECONDS), and when its next try
     // is due. Only these decide when a stage runs; the reaper requeues one
@@ -621,7 +572,6 @@ export const voiceRecordings = pgTable(
     resummarizeRequests: integer("resummarize_requests").notNull().default(0),
     audioTracks: jsonb("audio_tracks"),
     uploadSessions: jsonb("upload_sessions"),
-    timeAnchors: jsonb("time_anchors"),
     durationMs: integer("duration_ms"),
     recordedAt: timestamp("recorded_at", { withTimezone: true }).notNull(),
     errorCode: text("error_code"),
@@ -650,11 +600,6 @@ export const voiceRecordings = pgTable(
     unique("voice_recordings_user_sync_seq").on(t.userId, t.syncSeq),
     index("voice_recordings_by_user").on(t.userId, t.recordedAt),
     // The reaper's scans, each a partial index so none reads the table.
-    index("voice_recordings_active_stage")
-      .on(t.updatedAt)
-      .where(
-        sql`${t.deletedAt} IS NULL AND ${t.status} IN ('transcribing','transcript_ready','summarizing')`,
-      ),
     index("voice_recordings_pending_clear")
       .on(t.deletedAt)
       .where(sql`${t.deletedAt} IS NOT NULL AND ${t.storageClearedAt} IS NULL`),
@@ -712,11 +657,11 @@ export const voiceRecordings = pgTable(
     ),
     check(
       "voice_recordings_status",
-      sql`${t.status} IN ('uploading','quota_paused','byok_key_error','transcribing','transcript_ready','summarizing','ready','summary_failed','failed')`,
+      sql`${t.status} IN ('uploading','quota_paused','transcribing','transcript_ready','summarizing','ready','summary_failed','failed')`,
     ),
     check(
       "voice_recordings_counters",
-      sql`${t.syncSeq} >= 1 AND ${t.stageVersion} >= 0 AND ${t.summarizeAttempts} >= 0 AND (${t.durationMs} IS NULL OR ${t.durationMs} >= 0)`,
+      sql`${t.syncSeq} >= 1 AND ${t.stageVersion} >= 0 AND (${t.durationMs} IS NULL OR ${t.durationMs} >= 0)`,
     ),
     check("voice_recordings_lease", leasePair(t.leaseId, t.leaseExpiresAt)),
     check(
@@ -756,71 +701,7 @@ export const voiceUsageReservations = pgTable(
       .where(sql`${t.settledAt} IS NULL`),
   ],
 );
-// One speech-to-text job per recording track.
-export const voiceSttJobs = pgTable(
-  "voice_stt_jobs",
-  {
-    id: uuid("id").primaryKey().defaultRandom(),
-    userId: text("user_id").notNull(),
-    recordingId: uuid("recording_id").notNull(),
-    trackRole: text("track_role").notNull(),
-    provider: text("provider").notNull(),
-    externalJobId: text("external_job_id"),
-    rawOutputGcsUri: text("raw_output_gcs_uri"),
-    status: text("status").notNull(),
-    stageVersion: integer("stage_version").notNull().default(0),
-    leaseId: uuid("lease_id"),
-    leaseExpiresAt: timestamp("lease_expires_at", { withTimezone: true }),
-    attempts: integer("attempts").notNull().default(0),
-    errorCode: text("error_code"),
-    updatedAt: timestamp("updated_at", { withTimezone: true })
-      .notNull()
-      .defaultNow(),
-  },
-  (t) => [
-    unique("voice_stt_jobs_track").on(t.userId, t.recordingId, t.trackRole),
-    foreignKey({
-      name: "voice_stt_jobs_recording_fk",
-      columns: [t.userId, t.recordingId],
-      foreignColumns: [voiceRecordings.userId, voiceRecordings.id],
-    }).onDelete("cascade"),
-    check("voice_stt_jobs_track_role", sql`${t.trackRole} IN ('mic','system')`),
-    check("voice_stt_jobs_provider", providerCheck(t.provider)),
-    check(
-      "voice_stt_jobs_status",
-      sql`${t.status} IN ('queued','submitting','ambiguous','processing','completed','deleted','failed')`,
-    ),
-    check(
-      "voice_stt_jobs_counters",
-      sql`${t.stageVersion} >= 0 AND ${t.attempts} >= 0`,
-    ),
-    check("voice_stt_jobs_lease", leasePair(t.leaseId, t.leaseExpiresAt)),
-  ],
-);
-// People the account names across recordings.
-export const voicePeople = pgTable(
-  "voice_people",
-  {
-    id: uuid("id").primaryKey().defaultRandom(),
-    userId: text("user_id")
-      .notNull()
-      .references(() => users.id, { onDelete: "cascade" }),
-    canonicalName: text("canonical_name").notNull(),
-    aliases: text("aliases")
-      .array()
-      .notNull()
-      .default(sql`'{}'::text[]`),
-    createdAt: createdAt(),
-  },
-  (t) => [
-    unique("voice_people_user_id_id").on(t.userId, t.id),
-    index("voice_people_by_name").on(t.userId, sql`lower(${t.canonicalName})`),
-    check("voice_people_name", oneLineCheck(t.canonicalName, 100)),
-  ],
-);
 // A diarized speaker in one recording. The mic track is always self.
-// Deleting a person leaves the speaker, with person_id cleared (the
-// migration names only that column in ON DELETE SET NULL).
 export const voiceSpeakers = pgTable(
   "voice_speakers",
   {
@@ -832,7 +713,6 @@ export const voiceSpeakers = pgTable(
     suggestedName: text("suggested_name"),
     suggestionEvidence: text("suggestion_evidence"),
     role: text("role").notNull(),
-    personId: uuid("person_id"),
   },
   (t) => [
     unique("voice_speakers_user_recording_id").on(
@@ -846,11 +726,6 @@ export const voiceSpeakers = pgTable(
       columns: [t.userId, t.recordingId],
       foreignColumns: [voiceRecordings.userId, voiceRecordings.id],
     }).onDelete("cascade"),
-    foreignKey({
-      name: "voice_speakers_person_fk",
-      columns: [t.userId, t.personId],
-      foreignColumns: [voicePeople.userId, voicePeople.id],
-    }).onDelete("set null"),
     check("voice_speakers_role", sql`${t.role} IN ('self','remote','unknown')`),
     check(
       "voice_speakers_names",
@@ -897,7 +772,9 @@ export const voiceSegments = pgTable(
 // Bounded search chunks of a transcript or summary, with speaker names
 // denormalized for filtering. tsv is generated ('simple', no stemming). The
 // unique (user_id, recording_id, kind, chunk_index) index also serves lookups
-// by recording, so there is no separate one.
+// by recording, so there is no separate one. No index on speaker_names: the
+// speaker filter compares lower() of each name (store/voice-mcp.ts), which a
+// GIN index on the array cannot serve, on the chunks the query matched.
 export const voiceChunks = pgTable(
   "voice_chunks",
   {
@@ -908,8 +785,6 @@ export const voiceChunks = pgTable(
     kind: text("kind").notNull(),
     startMs: integer("start_ms"),
     endMs: integer("end_ms"),
-    // Never read, and no longer written; dropped by a later migration.
-    speakerIds: uuid("speaker_ids").array(),
     speakerNames: text("speaker_names").array(),
     content: text("content").notNull(),
     tsv: tsvector("tsv").generatedAlwaysAs(
@@ -932,7 +807,6 @@ export const voiceChunks = pgTable(
     // one GIN index, which keeps no per-account postings but intersects the
     // user_id entry with each word's entry before the table is read.
     index("voice_chunks_user_tsv").using("gin", t.userId, t.tsv),
-    index("voice_chunks_speaker_names").using("gin", t.speakerNames),
     check("voice_chunks_kind", sql`${t.kind} IN ('transcript','summary')`),
     check(
       "voice_chunks_times",
@@ -944,11 +818,9 @@ export const voiceChunks = pgTable(
     ),
   ],
 );
-// A recording's summary: publishing a new version deletes the older one, so
-// there is at most one row. version rises with each, as the voice API's
-// summary.version does. Code reads the newest version and never names
-// is_current, template_id or the two unique indexes on version and
-// is_current: is_current takes its default (0020) until 0021 drops them.
+// A recording's summary: publishing a new version replaces the older one in
+// one transaction, so there is at most one row (voice_summaries_recording,
+// 0021). version rises with each, as the voice API's summary.version does.
 export const voiceSummaries = pgTable(
   "voice_summaries",
   {
@@ -956,18 +828,13 @@ export const voiceSummaries = pgTable(
     userId: text("user_id").notNull(),
     recordingId: uuid("recording_id").notNull(),
     version: integer("version").notNull(),
-    templateId: text("template_id"),
     model: text("model"),
-    isCurrent: boolean("is_current").notNull().default(true),
     markdown: text("markdown").notNull(),
     structuredJson: jsonb("structured_json"),
     createdAt: createdAt(),
   },
   (t) => [
-    unique("voice_summaries_version").on(t.userId, t.recordingId, t.version),
-    uniqueIndex("voice_summaries_current")
-      .on(t.userId, t.recordingId)
-      .where(sql`${t.isCurrent}`),
+    unique("voice_summaries_recording").on(t.userId, t.recordingId),
     foreignKey({
       name: "voice_summaries_recording_fk",
       columns: [t.userId, t.recordingId],

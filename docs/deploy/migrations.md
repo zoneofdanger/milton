@@ -42,8 +42,10 @@ are in [serving](serving.md); applied one-time migrations are recorded in
   it is never rerun; its other grants stay in place. After `0018`,
   `014-memos-roles.sql` and `016-memo-evidence-roles.sql` likewise name dropped tables and
   are never rerun (`017-memo-roles.sql` is the rerunnable grant set on the four surviving
-  memo tables). A fresh install applies owner files through `015` before `0013`, `016`
-  between `0017` and `0018`, and `017` after `0018`, and `server/drizzle/` migrations
+  memo tables). After `0021`, `018-voice-roles.sql` names dropped voice tables and
+  columns and is never rerun; `020-voice-retries-roles.sql` stays rerunnable. A fresh
+  install applies owner files through `015` before `0013`, `016` between `0017` and
+  `0018`, `017` after `0018`, and `018` to `020` before `0021`, and `server/drizzle/` migrations
   never assume Cloud Run roles without a PL/pgSQL role guard
   ([database](../database.md#migrations)).
 
@@ -199,6 +201,45 @@ any new code serves:
    refuses a voice login that can read `connection_keys` or execute
    `connection_key_status`, then with `MILTON_SERVICE=mcp`: `ok` for both before the code
    release, as for every grant change.
+
+## The voice cleanup
+
+Drizzle `0021_voice_drop_unused` drops the voice tables, columns and indexes no code
+used (listed in its header and in [voice](../voice.md#tables)), with the summary
+versioning nothing needs: `voice_summaries.is_current` and its two unique indexes give
+way to one unique `(user_id, recording_id)`, after it deletes any older summary of a
+recording. The voice release before the voice hardening release reads or writes them
+(the own-provider settings in every account lock, `voice_stt_jobs` in every stage,
+`time_anchors` at create, `summarize_attempts`, `voice_chunks.speaker_ids`,
+`is_current`), so the order is fixed, each step after a snapshot. `0020` and `0021` are never applied in the same migrate run: `0021`
+reaches main only after the PR that stopped using these objects has merged, since its
+`code-stopped-by` line must name a PR merged on main
+([checks](../checks.md#migration-guards)), and that PR's code is released first. A
+migrate run at that release finds `0020` alone.
+
+1. The voice hardening release
+   ([releases](releases.md#the-voice-hardening-release-0020)): `0020`, owner file
+   `020`, native `013`, the role audit, then the voice worker and API that stopped
+   using these objects.
+2. Only once that release serves 100% of both voice services' traffic, merge the
+   `0021` PR with its `code-stopped-by` line naming the voice hardening PR.
+3. A snapshot, then the read-only preflight in `0021`'s header, a count of recordings
+   whose status is `byok_key_error`, which must return 0.
+4. Drizzle `0021` as `neondb_owner`, in a migrate run of its own. It locks the voice
+   tables it changes and `users` in `ACCESS EXCLUSIVE` mode, in voice's one lock order
+   (`users`, `voice_accounts`, `voice_recordings`, then a recording's rows, then the
+   rest; [database](../database.md#timeouts-and-pools)), so it waits behind running work,
+   under 5 s lock and 30 s statement limits; a lock not free in time, or a deadlock,
+   fails it whole and changes nothing, and it is run again. No owner file follows it,
+   and `018` is never rerun after it.
+5. Record the new voice floor, the snapshot's name and the schema head in
+   [serving](serving.md#the-floor).
+
+Applying `0021` raises the voice floor: the voice API and worker never roll back below
+the voice hardening release, since older revisions query the dropped objects; going
+below it needs the pre-`0021` snapshot, which loses every write since. App, MCP, admission and auth read none of these objects, so their
+floors do not move. What `0021` destroys is in its header: no transcript, served
+summary, speaker name, audio location or usage count.
 
 ## Neon lessons
 

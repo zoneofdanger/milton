@@ -1,6 +1,7 @@
 // Shared voice domain types and limits. The enums mirror the CHECK constraints
-// of Drizzle 0019 (server/src/store/schema.ts); a value outside them is refused
-// by the database too.
+// of Drizzle 0019, with the recording status as 0021 narrowed it
+// (server/src/store/schema.ts); a value outside them is refused by the
+// database too.
 
 /** A recording's id, and any voice uuid a request or task names: the
  * canonical lowercase form, as the Mac app makes it and Postgres prints it. */

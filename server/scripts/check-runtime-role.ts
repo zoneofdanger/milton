@@ -100,15 +100,14 @@ export async function checkProductRuntimeRole(
         AND NOT has_any_column_privilege('public.voice_accounts','INSERT,UPDATE,REFERENCES')
         AND NOT has_table_privilege('public.voice_accounts','DELETE')
         AND NOT has_any_column_privilege('public.voice_recordings','SELECT,INSERT,UPDATE,REFERENCES')))
-      AND coalesce(${service}<>'mcp' OR NOT has_any_column_privilege((SELECT c.oid FROM pg_class c JOIN pg_namespace n ON n.oid=c.relnamespace WHERE n.nspname='public' AND c.relname='voice_byok_keys'),'SELECT,INSERT,UPDATE,REFERENCES'),true)
       AND (${service}<>'mcp' OR (
         (SELECT count(*) FILTER (WHERE NOT has_any_column_privilege(c.oid,'INSERT,UPDATE,REFERENCES')
           AND NOT has_table_privilege(c.oid,'DELETE,TRUNCATE'))
           FROM pg_class c JOIN pg_namespace n ON n.oid=c.relnamespace
-          WHERE n.nspname='public' AND c.relname IN ('voice_accounts','voice_byok_keys',
-            'voice_usage_periods','voice_usage_reservations','voice_recordings','voice_stt_jobs',
-            'voice_people','voice_speakers','voice_segments','voice_chunks','voice_summaries','voice_reaper')
-          OR n.nspname='milton_app' AND c.relname='voice_purge')=13
+          WHERE n.nspname='public' AND c.relname IN ('voice_accounts','voice_usage_periods',
+            'voice_usage_reservations','voice_recordings','voice_speakers','voice_segments',
+            'voice_chunks','voice_summaries','voice_reaper')
+          OR n.nspname='milton_app' AND c.relname='voice_purge')=10
         AND NOT has_column_privilege('public.voice_recordings','upload_sessions','SELECT')
         AND NOT has_column_privilege('public.voice_speakers','suggested_name','SELECT')
         AND NOT has_any_column_privilege('public.voice_usage_periods','SELECT')

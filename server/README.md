@@ -77,8 +77,8 @@ so it needs no model credential, project or budget.
 | `STRIPE_SECRET_KEY`            | App and admit only. The restricted Stripe API key for customers, subscriptions, Checkout and the billing portal ([billing](../docs/billing.md)).                                     |
 | `STRIPE_WEBHOOK_SECRET`        | App only. The signing secret of the Stripe endpoint for `POST /billing/webhook`.                                                                                                     |
 | `STRIPE_PRICE_ID`              | App and admit only. The one recurring price sign-in's trial and Checkout subscribe to.                                                                                               |
-| `VOICE_WORKER_URL`             | App and admit only, optional. The voice worker's origin, which account deletion asks to purge voice storage ([voice](../docs/voice.md#deletion)).                                    |
-| `VOICE_PURGE_SECRET`           | App and admit only, with `VOICE_WORKER_URL`. The purge's bearer secret, 32 to 512 characters; never the worker's task secret.                                                        |
+| `VOICE_WORKER_URL`             | Admit only, optional. The voice worker's origin, which account deletion asks to purge voice storage ([voice](../docs/voice.md#deletion)).                                            |
+| `VOICE_PURGE_SECRET`           | Admit only, with `VOICE_WORKER_URL`. The purge's bearer secret, 32 to 512 characters; never the worker's task secret.                                                                |
 
 The three Stripe settings are all or nothing on the app; on admit, key and price come
 together or neither. The two voice worker settings come together or neither (without

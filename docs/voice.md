@@ -73,27 +73,23 @@ Each is stated here once.
 
 ## Tables
 
-Drizzle `0019` adds the voice tables and `0020` the retry schedule, retention clocks
-and reaper state. Each has `user_id NOT NULL` and cascades from `users` directly or
-through composite `(user_id, …)` foreign keys
+Drizzle `0019` adds the voice tables, `0020` the retry schedule, retention clocks and
+reaper state, and `0021` drops what no code used. Each has `user_id NOT NULL` and
+cascades from `users` directly or through composite `(user_id, …)` foreign keys
 ([database](database.md#what-the-schema-enforces)).
 
 - `voice_accounts`: one row per account using voice: the sync counter
-  (`last_sync_seq`), default audio retention (`keep`, `30d` or `delete_after_stt`), an
-  optional own speech-to-text provider and model, `mcp_transcripts_enabled` (on by
-  default), `voice_test_enabled` (set only by the owner, for test accounts),
-  `deleting`, and `writes_settle_at`, until when a write begun before the deleting mark
-  may land.
-- `voice_byok_keys`: a person's own provider key, envelope-encrypted per (account,
-  provider, key version), only its last characters in the clear; revoking sets
-  `revoked_at`.
+  (`last_sync_seq`), default audio retention (`keep`, `30d` or `delete_after_stt`),
+  `mcp_transcripts_enabled` (on by default), `voice_test_enabled` (set only by the
+  owner, for test accounts), `deleting`, and `writes_settle_at`, until when a write
+  begun before the deleting mark may land.
 - `voice_usage_periods` and `voice_usage_reservations`: recorded seconds per billing
-  period, split by who transcribed them, and the seconds held while a recording
-  transcribes.
+  period and the Gemini audio seconds spent in it, and the seconds held while a
+  recording transcribes.
 - `voice_recordings`: one recording, its id chosen by the Mac app:
   - capture mode (`dual_track` or `mic_only`), retention, upload and track details;
-  - status: `uploading`, `quota_paused`, `byok_key_error`, `transcribing`,
-    `transcript_ready`, `summarizing`, `ready`, `summary_failed` or `failed`;
+  - status: `uploading`, `quota_paused`, `transcribing`, `transcript_ready`,
+    `summarizing`, `ready`, `summary_failed` or `failed`;
   - the stage's `stage_version` and lease, `attempts` (failed tries without progress)
     and `next_attempt_at`;
   - the person's counts, `person_retries` and `resummarize_requests`;
@@ -106,26 +102,34 @@ through composite `(user_id, …)` foreign keys
 
   Partial indexes serve each reaper scan, so none reads the whole table;
   `voice_recordings_pending` serves the counts create and finalize take.
-  `voice_recordings_active_stage` and `summarize_attempts` are unused.
 
-- `voice_stt_jobs`: one speech-to-text job per track (`mic` or `system`).
-- `voice_people`, `voice_speakers`, `voice_segments`: named people, each recording's
-  diarized speakers (`self`, `remote` or `unknown`; deleting a person clears only
-  `person_id`) and the verbatim transcript, one row per turn. Mic echoes of the system
-  track are not stored; `bleed_suppressed` marks ones stored before, which no reader
-  returns.
+- `voice_speakers`, `voice_segments`: each recording's diarized speakers (`self`,
+  `remote` or `unknown`) and the verbatim transcript, one row per turn. Mic echoes of
+  the system track are not stored; `bleed_suppressed` marks ones stored before, which
+  no reader returns.
 - `voice_chunks`: bounded transcript and summary chunks with speaker names, searched
   through a generated `simple` text-search vector. Its GIN index
   (`voice_chunks_user_tsv`, `user_id` through `btree_gin`) intersects the account's
   entry with each word's before reading the table, so a search reads only its own rows.
-- `voice_summaries`: one row a recording; a publish deletes the older one in the same
-  transaction. `version` rises with each publish and is served as `summary.version`.
-  Code never names `is_current`, `template_id` or their unique indexes; `0021`, a later
-  release, drops them.
+  The speaker filter compares names on the chunks the query already matched, so it has
+  no index of its own.
+- `voice_summaries`: one row a recording (`voice_summaries_recording`, unique on
+  `(user_id, recording_id)`); a publish replaces it in the same transaction. `version`
+  rises with each publish and is served as `summary.version`.
 - `voice_reaper`: one row holding where the orphan sweep stopped (`orphan_cursor`).
 - `usage_calls` accepts the three transcript tools.
 - `store_config.voice_enabled` is unread; leave it set, as revisions before the voice
   hardening release read it to require the purge.
+- `0021` dropped, once the code had stopped using them
+  ([migrations](deploy/migrations.md#the-voice-cleanup)): own-provider keys
+  (`voice_byok_keys`, the `byok_stt_provider` and `byok_stt_model` settings,
+  `used_byok`, `byok_seconds` and the `byok_key_error` status), named people
+  (`voice_people` and `voice_speakers.person_id`), per-track jobs (`voice_stt_jobs`),
+  the never-read `time_anchors`, `language_mode` and `requested_template_id` of
+  recordings, `template_id` and `is_current` of summaries with their unique indexes
+  (it keeps only the newest row of each recording, so no summary served changes),
+  `summarize_attempts`, `voice_chunks.speaker_ids`, the GIN index on chunks' speaker
+  names and `voice_recordings_active_stage`.
 
 ## Who may touch them
 
@@ -134,8 +138,8 @@ through composite `(user_id, …)` foreign keys
   and native `013` revoke what `018` and `012` granted) and may run only the native
   `binding_status` check. Its grants and MCP's are in
   [database](database.md#runtime-roles).
-- MCP may read transcripts, people, speakers, summaries, chunks and the account's
-  switch; never a key, usage, a job or an operational column.
+- MCP may read transcripts, speakers, summaries, chunks and the account's switch;
+  never usage or an operational column.
 - The app's login (the app and `milton-finish`) reads only `voice_accounts.user_id`
   and records the purge in `milton_app.voice_purge`.
 - The voice login reads, never writes, `kind`, `user_id` and `progress` of

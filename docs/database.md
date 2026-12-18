@@ -104,7 +104,10 @@ UPDATE(last_used_at)` on `connection_keys`, which owner file `020` revokes; on t
     accounts touched voice; account erasure cascades to the voice tables as their
     owner. The rehearsal's `voice-api-real-roles` stage runs the voice API and
     worker on this login and the transcript tools on MCP's, and checks each refusal
-    in fact, not only by privilege ([voice](voice.md#checks)).
+    in fact, not only by privilege ([voice](voice.md#checks)). `0021` later dropped
+    three of the tables and nine of the columns it names, and their grants with them,
+    so 018 is never rerun after `0021`: it would fail whole in its one transaction and
+    change nothing.
   - `019-voice-purge.up.sql` (as `milton_app_owner`, after 018): creates
     `milton_app.voice_purge` (operation, account, pre-erase and storage-purge times),
     which cascades from `milton_app.lifecycle` and has no foreign key to `users`, so it
@@ -115,11 +118,12 @@ UPDATE(last_used_at)` on `connection_keys`, which owner file `020` revokes; on t
     purge names a real deletion; it can write neither. `lifecycle.progress` keeps its
     five states.
   - `020-voice-retries-roles.sql` (as `neondb_owner`, after `0020` and after 018, and
-    rerun whenever 018 is): grants only, adding to 018's voice grants `UPDATE` on the
-    `0020` columns of `voice_recordings` (a stage's retry schedule, `attempts` and
-    `next_attempt_at`, the person's Retry and re-summarize counts, and
-    `status_changed_at`), on `voice_accounts.writes_settle_at` (the purge's settle time)
-    and on `voice_usage_reservations.period_key`, which a person's Retry
+    rerun whenever 018 is, which stops at `0021`; 020 itself stays rerunnable): grants
+    only, adding to 018's voice grants `UPDATE` on the `0020` columns of
+    `voice_recordings` (a stage's retry schedule, `attempts` and `next_attempt_at`, the
+    person's Retry and re-summarize counts, and `status_changed_at`), on
+    `voice_accounts.writes_settle_at` (the purge's settle time) and on
+    `voice_usage_reservations.period_key`, which a person's Retry
     reserves against the period current then, and SELECT plus `UPDATE` of
     `orphan_cursor` and `updated_at` on the one-row `voice_reaper` (no INSERT or
     DELETE: `0020` inserts its row and revokes the legacy login). MCP and the app get
@@ -133,6 +137,8 @@ UPDATE(last_used_at)` on `connection_keys`, which owner file `020` revokes; on t
     and `store_config` (read only), the voice tables as above, the deletion a purge
     names (019), and in `milton_guard` only `binding_status`. No memo, app session,
     connection key or native table.
+  - No owner file follows `0021`: dropping a table or column drops its grants. A later
+    change to the voice grants comes in a new owner file.
 - `trial_accounts.stripe_revision` (Drizzle `0011`) needs no grant file: app's
   table-wide grant on `trial_accounts` (005) covers it, and MCP's column list leaves it
   out.
@@ -177,8 +183,8 @@ UPDATE(last_used_at)` on `connection_keys`, which owner file `020` revokes; on t
   MCP and voice settings, and with `MILTON_SERVICE=voice` also that the voice login can
   read no memo, reads only those lifecycle and purge columns (never the requester) and
   writes neither table; for the app, that it reads only `voice_accounts.user_id` and
-  nothing of recordings; for MCP, that it reaches no stored voice key, writes no voice
-  table or `milton_app.voice_purge`, and reads no upload session, suggested name, usage,
+  nothing of recordings; for MCP, that it writes no voice table or
+  `milton_app.voice_purge`, and reads no upload session, suggested name, usage,
   reservation, reaper cursor or purge record.
 - Runtime queries borrow bounded direct PostgreSQL TLS connections from one process pool
   per URL and statement timeout (at most 40, waiting at most 5 s for one). The pools
@@ -202,7 +208,8 @@ UPDATE(last_used_at)` on `connection_keys`, which owner file `020` revokes; on t
   limit is refused with nothing written ([deletion](deletion.md#account-deletion)).
 - Voice takes its tables in one order: `users`, then `voice_accounts`, then
   `voice_recordings`, then the tables under a recording (`voice_speakers`,
-  `voice_segments`, `voice_summaries`, `voice_chunks`, `voice_usage_reservations`).
+  `voice_segments`, `voice_summaries`, `voice_chunks`, `voice_usage_reservations`);
+  `voice_usage_periods` is touched only under the account lock.
   Every transaction locks the account (`users`, then its `voice_accounts` row) before a
   recording and a recording before its rows, and every read joining them names them in
   that order in its `FROM`, since PostgreSQL takes a query's table locks in the order it
@@ -253,23 +260,22 @@ UPDATE(last_used_at)` on `connection_keys`, which owner file `020` revokes; on t
   account ([billing](billing.md)).
 - `trial_accounts.stripe_revision` (`0011`, bigint, default 0) advances on every write of
   the Stripe state columns by Milton's code.
-- The voice tables (`0019`, [voice](voice.md)) each carry `user_id NOT NULL` and cascade
-  from `users`, directly or through composite `(user_id, …)` foreign keys to their
-  parent recording, speaker or person, so no row can name another account's parent.
-  A speaker's person link is `ON DELETE SET NULL (person_id)`, which clears only that
-  column. Checks fix each status, mode, role and retention value; lease id and expiry
-  come in pairs; times, counters and seconds are non-negative; a provider name is
-  `^[a-z0-9_-]{2,32}$`; a stored key's nonce is 12 bytes. `voice_chunks.tsv` is a
-  generated `simple` search vector, with a GIN index on speaker names and, since `0020`,
-  one on `(user_id, tsv)` through the `btree_gin` extension (`0020` creates it; the
-  `0019` index on `tsv` alone is dropped), and at most one summary per recording is
-  current. Recordings carry `finalized_at`, `status_changed_at` (`0020`) and
-  `storage_cleared_at`, with partial indexes for the reaper's scans (four in `0019`, of which
-  `voice_recordings_active_stage` is unused since `0020`; five more in `0020`: overdue
-  stages by due time, paused audio by when it was paused, `delete_after_stt` audio not
-  yet cleared by when it entered its status, audio claimed for deletion but not yet
-  confirmed gone, and an account's uploads and paused recordings by status, which
-  create and finalize count); `0020` also indexes an account's open reservations by period
+- The voice tables (`0019`, less what `0021` dropped; [voice](voice.md)) each carry
+  `user_id NOT NULL` and cascade from `users`, directly or through composite
+  `(user_id, …)` foreign keys to their parent recording or speaker, so no row can name
+  another account's parent. Checks fix each status, mode, role and retention value;
+  lease id and expiry come in pairs; times, counters and seconds are non-negative.
+  `voice_chunks.tsv` is a generated `simple` search vector with a GIN index on
+  `(user_id, tsv)` through the `btree_gin` extension (`0020` creates it and drops
+  `0019`'s index on `tsv` alone), and a recording keeps one summary (`0021` makes
+  `(user_id, recording_id)` unique). Recordings carry `finalized_at`,
+  `status_changed_at` (`0020`) and `storage_cleared_at`, with partial indexes for the
+  reaper's scans (three left from `0019`, `0021` dropping the unused
+  `voice_recordings_active_stage`; five more in `0020`: overdue stages by due time,
+  paused audio by when it was paused, `delete_after_stt` audio not yet cleared by when
+  it entered its status, audio claimed for deletion but not yet confirmed gone, and an
+  account's uploads and paused recordings by status, which create and finalize count);
+  `0020` also indexes an account's open reservations by period
   (`voice_usage_reservations_open`, `settled_at IS NULL`), which the quota sums, since
   settled rows are kept, and the segments' speaker foreign key
   (`voice_segments_speaker`), which a speaker's delete or cascade needs; and
@@ -293,21 +299,23 @@ UPDATE(last_used_at)` on `connection_keys`, which owner file `020` revokes; on t
 
 ## Migrations
 
-- There are three tracks: Drizzle (`server/drizzle/`, `0000` to `0020`), owner files
+- There are three tracks: Drizzle (`server/drizzle/`, `0000` to `0021`), owner files
   (`server/migrations/`, numbered up to `020`) and native auth (`apps/auth/migrations/`,
   `000` to `013`).
 - Fresh installs use one Drizzle baseline (`0000_baseline.sql`: the original 14 tables,
   seven guard functions and triggers, the `milton_runtime` role and its grants, and the
   singleton `store_config` seed); a populated older database refuses it. Older revisions
   are unsupported.
-- Fresh installs apply every migration in `drizzle/` in order across 8 phases: Drizzle
+- Fresh installs apply every migration in `drizzle/` in order across 10 phases: Drizzle
   `0000`–`0012`, native auth through `011`, owner files through `015` (`005` grants on
   tables `0013` drops; `015` runs before `0013`), Drizzle `0013`–`0017`, owner file `016`
   (`016` grants on `0015`'s `memo_changes` and on retired tables `0018` drops), Drizzle
-  `0018` onward, owner files from `017` onward, and native auth from `012` onward (`012`
+  `0018`–`0020`, owner files `017`–`020` (`018` names voice objects `0021` drops), Drizzle
+  `0021` onward, owner files after `020`, and native auth from `012` onward (`012`
   grants to the voice login `018` creates). After `0013`, `005-app-roles.sql` is never rerun;
   after `0018`, `014-memos-roles.sql` and `016-memo-evidence-roles.sql` are never rerun
-  (use `017-memo-roles.sql`). `server/test/fresh-schema.ts` defines this 8-phase
+  (use `017-memo-roles.sql`); after `0021`, `018-voice-roles.sql` is never rerun.
+  `server/test/fresh-schema.ts` defines this 10-phase
   bootstrap manifest in one place (verifying `server/drizzle/meta/_journal.json` matches
   every `server/drizzle/*.sql` file and filtering `server/migrations/` to `.sql` files)
   for both the single-session PGlite test (`server/test/deletion-inventory.test.ts`) and
@@ -368,6 +376,12 @@ UPDATE(last_used_at)` on `connection_keys`, which owner file `020` revokes; on t
   gives `voice_summaries.is_current` a default (true), as the code no longer names it.
   Then owner file `020`, then the code
   ([releases](deploy/releases.md#the-voice-hardening-release-0020), [voice](voice.md)).
+- `0021_voice_drop_unused` drops the voice objects no code used (listed in
+  [voice](voice.md#tables)) after the code that stopped using them serves, in the order
+  in [migrations](deploy/migrations.md#the-voice-cleanup); it re-adds the recording
+  status and usage-seconds checks without the dropped value and column, and makes
+  `voice_summaries` unique on `(user_id, recording_id)` after deleting any older
+  summary of a recording.
 - The unread `deleted_identities` table (`0005`), the legacy mapping table
   `milton_app.legacy_mapping` (owner file `008`), the generated `payload_bytes` columns (`0006`), the daily allowance's
   `usage_daily` table and `daily_calls` key (`0008`) and the app session's stored native

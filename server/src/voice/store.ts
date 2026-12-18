@@ -1448,8 +1448,7 @@ export function voiceWorkerStore(db: StoreDatabase) {
         await tx.query(
           sql`DELETE FROM voice_summaries WHERE user_id=${lease.userId} AND recording_id=${lease.recordingId}`,
         );
-        // version still rises, as the API's summary.version does; is_current
-        // takes its default until 0021 drops it.
+        // version still rises, as the API's summary.version does.
         await tx.query(sql`INSERT INTO voice_summaries(user_id,recording_id,version,model,markdown,structured_json)
           VALUES(${lease.userId},${lease.recordingId},${Number(next.v)},${model},${summary.markdown},
             ${JSON.stringify({ title: summary.title, tldr: summary.tldr, speaker_suggestions: summary.speakerSuggestions })}::jsonb)`);

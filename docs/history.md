@@ -23,6 +23,68 @@ Earlier records are in git history: the last runbook holding them is at commit 4
 (`git show 492b96a:server/deploy/README.md`), and the runbook's later versions are in
 `git log -p server/deploy/README.md` until 2026-11-10, when this file began.
 
+## 2026-12-18: Voice drops (Drizzle `0021`), and the app loses its worker access
+
+Step 14 of the voice hardening release below, with Peter's go on 2026-12-18 ("Run it
+now": rehearse, merge #304, snapshot, apply `0021`, then remove the app's worker
+access). No image moved. All times UTC.
+
+- **Before:** the voice hardening release had served all traffic on every service
+  since 2026-12-17 17:46Z to 17:56Z with no rollback, and its checks on a fictional
+  account passed (the entry below). Production held no voice rows: 0 accounts,
+  recordings, summaries, transcription jobs, own-provider keys or people.
+- **Rehearsal:** on a throwaway Neon branch of production
+  (`rehearse-0021-voice-drops-20261218`), `db:migrate` from the #304 branch exited 0 in
+  5 s (journal 21 to 22); nine voice tables remained, none of the dropped columns or
+  indexes, the four re-added constraints, users and memos unchanged; the role audit
+  answered `ok` for the voice, MCP and app logins.
+- **Merge:** #304 as `5b2159a6`, after all 4 CI checks passed on `e99dcb75`.
+- **Snapshot:** `snap-cold-resonance-am74xd9f` (`before-0021-voice-drops-20261218`,
+  06:38:13Z), and a private `pg_dump` checkpoint.
+- **Preflight:** 0 recordings with status `byok_key_error`; no other owner session.
+- **`0021_voice_drop_unused`:** `db:migrate` as `neondb_owner` from main `5b2159a6`,
+  06:38:55Z to 06:39:00Z, exit 0, `PASS`, journal 22, in a run of its own. It dropped
+  `voice_byok_keys`, `voice_people` and `voice_stt_jobs` (each empty), twelve columns
+  and three indexes, and replaced the summary versioning with one unique
+  `(user_id, recording_id)`. It deleted no row: every voice table was empty. Users
+  16 and memos 150 before and after. No owner file follows it; `018-voice-roles.sql`
+  is never rerun.
+- **Role audit** on production (`check-runtime-role.ts` from main): `ok` for voice,
+  MCP and app.
+- **The app's worker access:** `milton-app-env:7` is version 6 without
+  `VOICE_WORKER_URL` and `VOICE_PURGE_SECRET` (two lines removed from the encrypted
+  payload; the other eleven values decrypt to the same as before). Revision
+  `milton-app-nopurge-646d5ee`, the same image on that version, started clean and took
+  100% at 06:41:45Z. `milton-app@`'s `roles/run.invoker` on `milton-voice-worker` was
+  removed at 06:42:00Z; `milton-admit@` and `milton-voice-tasks@` keep theirs.
+  `bun server/scripts/voice-runtime.ts`: `ok: production matches voice-runtime.json`.
+- **Live checks after `0021`:** health 200 on app, MCP, auth and voice; app home 200;
+  MCP 401 unauthenticated; `/v1/sync` and `/v1/settings` 401 with no credential; admit
+  403 without a token; the forms probe `PASS` before and after the app moved;
+  `milton-e2e-daily-w64td` (before the app moved) and `milton-e2e-daily-sgs26` (after)
+  passed; `milton-finish-kzkm5` exited 0 (found 0); the worker's reap pass at 06:40:02Z
+  answered 200; `list_transcripts` and `search_transcripts` answered through MCP with
+  empty results on an account with no recordings.
+- **Gate:** at 06:52:19Z, from 06:38:55Z: no alert open or opened (exit 0), no log at
+  `ERROR` or above, no 5xx, no request to the old app revision after traffic moved, and
+  the worker's reap passes at 06:40, 06:45 and 06:50 answered 200. The only warnings
+  were refusals: unauthenticated MCP calls (401), and 48 `GET`s to auth's register and
+  token paths from rotating browser names (403), a scan that touches nothing this
+  release changed.
+- **Floors:** the voice API and worker never roll back below the voice hardening
+  release, and the app, admission and `milton-finish` no longer have a target below it
+  either ([serving](deploy/serving.md#the-floor)).
+- **Found after applying:** `0021`'s header and the runbook said MCP reads none of
+  what it drops. The `143303d8` MCP image does: its `get_transcript` selects a summary
+  `WHERE is_current`. So `milton-mcp-voice-143303d` stopped being a rollback target;
+  the serving MCP (`milton-mcp-harden-646d5ee`) does not read it and answered both
+  transcript reads above. The runbook and the serving record now say so.
+- **Not observed:** a recording uploaded, transcribed, summarized and synced on the
+  changed schema, and a voice deletion's purge on it (the integration suite runs both
+  on a database with `0021`; production has had no voice account since); the paid
+  transcription was not rerun.
+- **Left behind:** the rehearsal Neon branch, until Peter says to delete it.
+
 ## 2026-12-18: Voice hardening checks on a fictional account (sign-in, one recording, a deletion)
 
 Step 13 of the voice hardening release below, with Peter's go for the paid

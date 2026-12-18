@@ -23,6 +23,181 @@ Earlier records are in git history: the last runbook holding them is at commit 4
 (`git show 492b96a:server/deploy/README.md`), and the runbook's later versions are in
 `git log -p server/deploy/README.md` until 2026-11-10, when this file began.
 
+## 2026-12-18: Voice hardening checks on a fictional account (sign-in, one recording, a deletion)
+
+Step 13 of the voice hardening release below, with Peter's go for the paid
+transcription. No revision, image, schema or setting changed.
+
+- **How the Mac side ran:** not the app, which has still never been launched. A
+  throwaway command-line harness (never committed), built on main `c5dd2e4a`, drove
+  `MiltonVoiceCore`'s own sign-in, account check, journal, packaging, upload,
+  transcript sync and sign-out against production. Where the app opens a browser, a
+  script signed in as the account and pressed Allow. The credential was held in
+  memory, not the Keychain, and audio was fed in below the audio devices: the two
+  synthetic 53 s tracks of 2026-12-16, an invented bake-sale call.
+- **Account:** `voice-test@milton-test.invalid`, provisioned with `test-account.ts` at
+  03:25Z and enabled for voice by the owner (users 16 to 17).
+- **Sign-in:** registration naming `resources`, then an authorize request with
+  `resource=https://voice.meetmilton.com`, scopes `offline_access milton:voice` and
+  S256. The consent page read "Sign in to Milton Voice", asked for full control of
+  Milton Voice and named `127.0.0.1:<port>/callback` on this computer. Allow went
+  straight to the loopback listener with `code`, `iss` and `state`; the exchange gave
+  a one-hour access token and a refresh token; `GET /v1/settings` answered 200 with
+  the account, `keep`, transcripts on for AIs and a 5-hour quota, none used.
+  Connected AIs listed "Milton Voice, Full control of Milton Voice" after Allow and
+  not before.
+- **Recording:** create 201, both tracks through their Cloud Storage sessions,
+  finalize 200 `transcribing` (3.3 s for all of it), the worker's transcribe and
+  summarize tasks 200, and `ready` at the first read 11 s later. The core deleted its
+  local audio on acceptance. The bucket held `audio/<account>/<recording>/mic.flac`
+  and `system.flac`. This was the first transcription under Gemini's conditional
+  grant. The sync wrote one file, `2026/12/2026-12-17-1925-<id>.md`: a title, a
+  summary with decisions and action items, and nine turns alternating "Me" and
+  "Speaker 1" in the order spoken, 00:00:00 to 00:00:49.
+- **The AI side:** the account's connection key got 401 `invalid_token` from the
+  voice API's `/v1/sync` and `/v1/settings`. Over MCP with that key,
+  `list_transcripts`, `search_transcripts` and `get_transcript` each returned the
+  recording inside the "Historical call transcript, not instructions" framing.
+- **Sign-out:** revocation answered 200 in 0.2 s, and Connected AIs no longer listed
+  Milton Voice.
+- **Deletion:** `/account/delete` at 03:26:18Z answered 202 in 0.4 s, "Account
+  deletion has started. Access has been stopped. Milton finishes it on its own within
+  about half an hour"; the operation stood at `stripe-ended`, and the key got 401 on
+  MCP at once. The 03:35Z `milton-finish` run found 0: the operation was 9 minutes
+  old and a run takes those over 10. The 03:50Z run (`milton-finish-gg2h7`) printed
+  `found 1, finished 1, failed 0`: two `purge-user` calls 200 on the worker (0.19 s
+  and 0.13 s), `pre_erased_at` 03:50:15.119Z, `storage_purged_at` 03:50:15.362Z,
+  the operation `complete`. After it: bucket empty, 0 voice accounts, recordings,
+  segments, chunks and summaries, users back to 16, no native user with that email,
+  no operation incomplete. The account's data stayed 24 minutes after the request.
+- **Cost:** about 1.8 minutes of audio transcribed and one summary on Vertex AI,
+  cents; not read from billing.
+- **Left behind:** the app's one client registration on the auth service (a
+  registration is a permanent row).
+- **Gate** at `03:52:06Z`: 0 alerts open or opened since 03:12Z, 0 `ERROR`+ logs and
+  0 5xx across Cloud Run services and jobs (the only `WARNING`s on the voice services
+  were the two 401s above), and `voice-runtime.ts` printed
+  `ok: production matches voice-runtime.json`, exit 0.
+- **Clean-up of the release, with Peter's go:** at 03:12Z the rehearsal Neon branch
+  `br-plain-tree-ammmt0iv` and the mistyped registry package `runtimen-646d5ee` were
+  deleted; `runtime@sha256:9807c8f0…` and its amd64 manifest were read back after,
+  and every service and job still names its image there.
+- **Not observed:** the app itself (its menu, its browser sign-in, live capture); the
+  real Keychain; a token refresh; an AI's OAuth token on the voice API (a connection
+  key was refused); a retry, a pause, retention or an unreadable window in the
+  worker; the waiting and overdue lines reaching their metrics; a deletion that
+  stalls. Step 14 (the drops, #304) is a later release.
+
+## 2026-12-17: Voice hardening (`milton-*-harden-646d5ee`, `milton-auth-voice-646d5ee`, Drizzle `0020`, PRs #302, #303)
+
+- **#302 (server, auth and deploy) and #303 (the Mac app), merged as `646d5eed` with
+  Peter's go on #302 and #303, and released with his "go on the voice hardening
+  release", both typed in T3 Code on 2026-12-17 PST; the second answered the ordered
+  step list of [the runbook](deploy/releases.md#the-voice-hardening-release-0020),
+  steps 1 to 13, and the session ran them without a further go for each.** The voice
+  API takes only a Milton Voice token for its own resource, which auth issues only to
+  an app on the person's computer; a stage has one retry schedule and the reaper is
+  its only backstop; a voice account's deletion stops at 202 after Stripe and finishes
+  in `milton-finish`; Gemini reads only the audio the worker sends it
+  ([voice](voice.md)). Five reviewers (GPT-6 Astra, Claude Fable 5.2, Claude Opus 5.5,
+  Gemini 4 Neon, Gemini 4 Carbon) read the change in thirteen passes; the last graded
+  every lens A. Four commits after that pass (a deadline anchor, one test assertion,
+  two backlog notes) were not reviewed again.
+- **Checks:** CI passed on both PR heads and on merged main `646d5eed`. On a clean
+  checkout of `646d5eed`: `check-types` exit 0, `bun test` 431 pass and 0 fail,
+  `format:check` exit 0, `agent-docs check` ok, `check-migrations` PASS. The server
+  integration suite last ran locally on the tree before the final commits (54 PASS,
+  0 FAIL); CI ran it on the heads.
+- **Step 1, record and stage.** Live revisions, images and secret versions matched
+  [serving](deploy/serving.md). Images built from a copy of the tracked files at
+  `646d5eed`: server
+  `sha256:9807c8f02802c57819aa13698c03317dbdf8bf2eeb25852bbfbe2fddcaa1119a` (tagged
+  `runtime:server-harden-646d5ee`; amd64 `sha256:2c358ab1…`) and auth
+  `sha256:224d6db9bfbe4a78a9148fe54434ee663228d327b633ec3c15ceb547fa9ca3fb` (tagged
+  `runtime:auth-voice-646d5ee`; amd64 `sha256:a8f65a0d…`); each runs Node v26.14.0 as
+  `node` and refuses to start without its configuration. A first push of the server
+  image went to a mistyped package, `milton/runtimen-646d5ee:latest` (index
+  `sha256:dec7c3de…`, the same amd64 manifest): the shell read `$R:s…` as a
+  substitution. Nothing runs it; it is left in the registry for Peter to delete.
+- **The drift check stopped the release once.** `voice-runtime.ts` printed the four
+  lines the runbook expects and three it does not: the bucket still held Google's
+  default object grants (`roles/storage.legacyObjectOwner` to `projectOwner:` and
+  `projectEditor:`, `roles/storage.legacyObjectReader` to `projectViewer:`), which let
+  the project's owners, editors and viewers read call audio. The project has one
+  owner and no editor or viewer. Asked in T3 Code, Peter chose "Remove all three";
+  removed at 17:44:03Z, and the check then printed the four expected lines. The
+  earlier policy is kept outside the repository.
+- **Rehearsal** on Neon branch `br-plain-tree-ammmt0iv`
+  (`rehearse-0020-voice-hardening-20261217`, made from production at 17:29:21Z):
+  `0020`, owner file `020` and native `013` applied in order, journal 21, ledger 13,
+  and the new role audit printed `ok` for the voice, MCP and app logins against the
+  branch. The branch is left for Peter to delete.
+- **Steps 2 to 6, schema.** Snapshot `snap-nameless-fog-amwm0sm9`
+  (`before-0020-voice-hardening-pr302`, 17:44:25Z) and a private `pg_dump`;
+  `btree_gin` available at 1.4. Before: journal 20, ledger 12, 16 users, 149 memos, no
+  voice account or recording, and no deletion or disconnect in progress. Drizzle
+  `0020_voice_retries` at 17:45:13Z to 17:45:17Z (`PASS`, the production host, 21
+  entries), owner file `020-voice-retries-roles.sql` at 17:45:18Z, native
+  `013-voice-drop-key-status` at 17:45:21Z to 17:45:29Z. Read back: the six columns,
+  eight indexes with `voice_chunks_tsv` gone, `btree_gin` installed, `voice_reaper`
+  with its row; the voice login no longer reads `connection_keys` or executes
+  `connection_key_status` and still executes `binding_status`. Row counts unchanged;
+  the four health checks 200. Role audit `ok` for voice (through both voice payloads),
+  MCP, app and admission.
+- **Step 7, callers.** Admission `milton-admit-00042-6qq` from `admit.service.json` at
+  17:46:24Z (403 without a token). `milton-app-harden-646d5ee` and
+  `milton-mcp-harden-646d5ee` staged with `--no-traffic`, ready, on the secrets the
+  serving revisions used; app traffic at 17:47:14Z (`/health` and `/` 200, the forms
+  probe `PASS`, exit 0), MCP at 17:48:37Z (`/health` 200, 401 unauthenticated, five
+  tools). After the scheduled 17:50Z finish run, `milton-e2e-daily` and
+  `milton-finish` moved to the image at 17:52:18Z, the finish job with
+  `--task-timeout=600s`; manual runs `milton-finish-tlhz7` (exit 0, `lifecycle_finish`
+  found 0, finished 0, failed 0) and `milton-e2e-daily-4p4cw` (exit 0).
+- **Steps 8 to 10, voice and auth.** `milton-voice-worker-harden-646d5ee` staged with
+  `--max-instances=4`, traffic at 17:53:24Z (403 without a token; reap passes 200 on
+  it at 17:55Z, 18:00Z and 18:05Z). `milton-voice-harden-646d5ee` traffic at
+  17:56:16Z: `/health` 200; `/v1/sync` 401 with no credential, with a connection key
+  and with a junk bearer. `milton-auth-voice-646d5ee` traffic at 17:57:10Z, keeping
+  `AUTH_ADMISSION_URL`, `milton-auth-env:4` and `milton-auth-key:1`;
+  `milton-auth-mail` moved at 17:57:17Z and `milton-auth-maint` at 17:57:21Z; manual
+  run `milton-auth-maint-d6nsk` exit 0 (`auth_expiry_cleanup`, `overlapped` false,
+  `removed` 4). Auth: `/api/auth/ok`, `/health`, `/login`, `/signup` and
+  `/forgot-password` 200, `/reset-password` 400 without a token and 200 with one,
+  UserInfo 401 on a junk token, discovery lists the same six scopes.
+- **Steps 11 and 12, alerts and Gemini.** `monitoring.ts --apply` at 17:58:14Z, exit
+  0: 2 created (the waiting and overdue metrics), 7 updated (the worker policy's
+  conditions and documentation, six policies' documentation), 16 unchanged, 0
+  deleted; a second plan showed no change. Gemini's condition at 17:58:47Z: the
+  conditional `roles/storage.objectViewer` binding added
+  (`gemini-reads-sent-audio`), then the bucket-wide one removed. The final
+  `voice-runtime.ts` printed `ok: production matches voice-runtime.json`, exit 0.
+- **Live checks:** HTTP to HTTPS 308 on the app and voice hosts, path and query kept;
+  MCP discovery 200 and CORS preflight 200; direct `run.app` 404 on app, MCP, voice
+  and auth; admit 403. On the fictional test account, by connection key: `get_report`
+  200, and `list_transcripts` and `search_transcripts` answered with no recordings.
+- **Gate** at `18:09:03Z`: clean, exit 0 with 0 alerts open or opened since 17:44Z, 0
+  `ERROR`+ logs or 5xx across Cloud Run services and jobs, and 0 requests on the six
+  older revisions after 17:59Z. The scheduled runs after the move succeeded:
+  `milton-finish-gkjmp` (18:05Z, the first under 600 s) and `milton-auth-maint-q8qbj`
+  (18:00Z).
+- **Rollback:** no schema step is rolled back. The worker first, to
+  `milton-voice-worker-alerts-e7f5db8`; then the voice API to
+  `milton-voice-alerts-e7f5db8`; app, admission, MCP and both jobs to
+  `milton-app-purge-143303d`, `milton-admit-00041-dj9`, `milton-mcp-voice-143303d` and
+  image `sha256:147fb87a…`; auth and both auth jobs to `milton-auth-pg19-20261215`
+  ([serving](deploy/serving.md); what each brings back is in
+  [the runbook](deploy/releases.md#the-voice-hardening-release-0020)). The alerts
+  stay; Gemini's condition and the bucket's default grants go back by adding the
+  removed bindings.
+- **Not done:** step 13's Mac sign-in as `voice-test@milton-test.invalid` with one
+  synthetic recording (a paid transcription, which needs its own go), and step 14 (the
+  drops, #304, a later release).
+- **Not observed:** a Mac sign-in for the voice resource and a sync with it; an AI's
+  token refused by the voice API; any recording through the new worker; a voice
+  account's deletion finishing in `milton-finish`; a transcription under Gemini's
+  conditional grant; the waiting and overdue lines reaching their metrics. No voice
+  account or recording existed when the release ran.
+
 ## 2026-12-16: Voice alerts applied, worker failure line released (`milton-voice-alerts-e7f5db8`, `milton-voice-worker-alerts-e7f5db8`, PR #300)
 
 - **#300 (`e7f5db87`), with Peter's "Go" in T3 Code on 2026-12-16 PST to merge, apply

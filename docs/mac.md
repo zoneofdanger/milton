@@ -12,9 +12,10 @@ Milton Voice for macOS (`apps/mac`) records a call, keeps every sample durable o
 uploads the audio to the voice API ([voice](voice.md)) and writes each transcript into
 `~/Transcripts` as Markdown. It is a SwiftPM package (Swift 6, macOS 14.2 or later) using
 Apple's frameworks and `sqlite3` only. It is not released or signed for distribution. The
-voice API is live ([serving](deploy/serving.md)), but nothing in this app has run on real
-audio hardware or against the real services: everything below is tested headlessly
-against fakes, or not at all ([Unverified](#unverified)).
+voice API is live ([serving](deploy/serving.md)), but the app has never been launched and
+nothing in it has run on real audio hardware. Its core ran against the real services once,
+from a command-line harness, on 2026-12-18 ([history](history.md)); everything else below
+is tested headlessly against fakes, or not at all ([Unverified](#unverified)).
 
 ## Targets and checks
 
@@ -554,16 +555,19 @@ Checked only by hand or not at all, because tests cannot reach the hardware or s
   (tested with one simulated save through the test's `FileMoves`);
 - that the main actor stays free on a really stalled disk (tested by holding the journal's
   lock); the will-sleep seal waits on the main thread by design, within its budgets;
-- the sign-in against the real auth service: that registration with `resources` links the
-  voice resource, that the authorize page accepts the loopback redirect and scopes and
-  shows "Sign in to Milton Voice", that the tokens returned work on the voice API, a later
-  sign-in reusing the client on another port, what the real services answer a refused
-  credential (assumed as under [Sign-in](#sign-in)), that revocation is accepted and
-  removes the Mac from Connected AIs (built from `apps/auth/src/provider-guards.ts`), and
-  the real Keychain;
-- the app against the live voice API and real Cloud Storage session URLs (a script has
-  uploaded through them, the app has not); the account check and Retry on Milton's copy,
-  including after `failed` and the `audio_gone` path, are tested only against fixtures;
+- the sign-in beyond one run of the core on 2026-12-18 ([history](history.md)). From a
+  command-line harness, not the app, with the credential held in memory and Allow pressed
+  by a script: registration with `resources` linked the voice resource, the authorize page
+  accepted the loopback redirect and scopes and showed "Sign in to Milton Voice", the
+  tokens worked on the voice API, and revocation answered 200 and took Milton Voice off
+  Connected AIs. Not seen: the app's own sign-in through a browser, a token refresh, a
+  later sign-in reusing the client on another port, what the real services answer a
+  refused credential (assumed as under [Sign-in](#sign-in)), and the real Keychain;
+- the app against the live voice API and real Cloud Storage session URLs. The core's
+  account check, packaging, upload, finalize and transcript sync ran through them once,
+  from the same harness, on two 53 s synthetic tracks fed in below the audio devices; the
+  app has not. Retry on Milton's copy, including after `failed` and the `audio_gone`
+  path, is tested only against fixtures;
 - the app target, which has no tests and has not been launched: the menu's sign-in, held
   recordings and messages, the Discard question and Delete everywhere, the detail's
   reloading, closing and load order, typed speaker names across reloads, speaker labels,

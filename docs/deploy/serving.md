@@ -10,30 +10,37 @@ covers:
 
 Rewritten in place by the session running each release, never appended to; the
 release's record goes in [history](../history.md). How to release and roll back:
-[releases](releases.md). As of 2026-12-16 19:52Z (after the voice alerts
-release of main `e7f5db87`, #300: `milton-voice-alerts-e7f5db8` and
-`milton-voice-worker-alerts-e7f5db8` serve, and the voice alert definitions are
-applied; unchanged since voice went live on
-`143303d8`, #294 and #295, `milton-app-purge-143303d` and
-`milton-admit-00041-dj9` carry the purge settings, and `store_config.voice_enabled` is
-true; MCP unchanged on `milton-mcp-voice-143303d`, auth on `milton-auth-pg19-20261215`).
+[releases](releases.md). As of 2026-12-17 18:10Z (after the voice hardening release
+of main `646d5eed`, #302 and #303: every service and job moved, the server ones to
+`*-harden-646d5ee` and auth to `milton-auth-voice-646d5ee`; Drizzle `0020`, owner file
+`020` and native `013` are applied; the voice API takes only a Milton Voice token;
+`store_config.voice_enabled` stays true).
 
 ## Services
 
-- **App, MCP, admission, daily check, finish job:** `milton-app-purge-143303d`,
-  `milton-mcp-voice-143303d`, `milton-admit-00041-dj9` and jobs `milton-e2e-daily` and
+- **App, MCP, admission, daily check, finish job:** `milton-app-harden-646d5ee`,
+  `milton-mcp-harden-646d5ee`, `milton-admit-00042-6qq` and jobs `milton-e2e-daily` and
   `milton-finish`, all on image
+  `sha256:9807c8f02802c57819aa13698c03317dbdf8bf2eeb25852bbfbe2fddcaa1119a` (main at
+  `646d5eed`, #302 and #303, tagged `runtime:server-harden-646d5ee`, since 2026-12-17
+  17:46Z to 17:52Z: a voice account's deletion stops at 202 after Stripe and only
+  `milton-finish` calls the purge; Connected AIs names Milton Voice; MCP lists the same
+  five tools; secrets unchanged, app on `milton-app-env:6`, admission and
+  `milton-finish` on `milton-admit-env:4`, MCP on `milton-mcp-env:5`; amd64 manifest,
+  which Cloud Run shows, `sha256:2c358ab1…`; Node v26.14.0).
+  **Rollback:** the worker first, then these
+  ([releases](releases.md#the-voice-hardening-release-0020), which says what each
+  brings back): app to `milton-app-purge-143303d`, admission to
+  `milton-admit-00041-dj9`, MCP to `milton-mcp-voice-143303d` and both jobs to image
   `sha256:147fb87a9b725e22d1d7591c9b779c26938df0a74e65eee619c434a6de3cabd2` (main at
-  `143303d8`, #294 and #295, tagged `runtime:server-voice-143303d`: MCP lists five tools,
-  the three read-only transcript tools beside `get_report` and `create_memo`; app on
-  `milton-app-env:6`, admission and `milton-finish` on `milton-admit-env:4`, which add
-  `VOICE_WORKER_URL` and `VOICE_PURGE_SECRET`; MCP unchanged on `milton-mcp-env:5`;
-  amd64 manifest, which Cloud Run shows, `sha256:d5fa7b58…`; Node v26.14.0).
-  **Rollback:** none below this for app, admission and `milton-finish`
+  `143303d8`, #294 and #295, tagged `runtime:server-voice-143303d`; amd64
+  `sha256:d5fa7b58…`), with no schema step; `milton-finish`'s 600 s task timeout can
+  stay. None below that for app, admission and `milton-finish`
   ([the floor](#the-floor)): fix forward. `milton-app-voice-143303d` and
-  `milton-admit-00040-shx` are the same image without the purge settings, so with
+  `milton-admit-00040-shx` are the `143303d8` image without the purge settings, so with
   `voice_enabled` true they refuse every account deletion (503) and are no target
-  either. MCP alone may go to `milton-mcp-pg19-20261215` (image
+  either. Below `milton-mcp-voice-143303d`, MCP alone may go to
+  `milton-mcp-pg19-20261215` (image
   `sha256:ef156f69c9ba0f235387bb68a6ae316b80d08114392106101671f33354d1f0e0`, main at
   `7483a444`, #290; amd64 `sha256:30b70373…`), with no schema step; it takes the three
   transcript tools away, so AIs holding them get "tool not found" until they reconnect.
@@ -145,14 +152,22 @@ true; MCP unchanged on `milton-mcp-voice-143303d`, auth on `milton-auth-pg19-202
   `sha256:370e09df97c17ed790da17ededef9a6563e6c1e6ca8d988e478f72ee04b19037` (#124). Below that, `milton-*-tweaks-bab745d`, `milton-admit-00015-cwp` and image
   `sha256:cbc0e41cd1aad421937dbb9d45a72ad7dbeefb725db6e866e8243973ead11d04` (#121). The
   degraded pre-#121 (`6b7a679`) rollback target is retired; fix forward below #121.
-- **Auth and its jobs:** `milton-auth-pg19-20261215`, `milton-auth-mail` and
+- **Auth and its jobs:** `milton-auth-voice-646d5ee`, `milton-auth-mail` and
   `milton-auth-maint` on image
-  `sha256:b215ac5503a9710a63a0513b4430eb4a93f059f5c72d583eeafb5dcde6863aae` (main at
-  `49f5feff`, tagged `runtime:auth-renewal-49f5fef`; amd64 `sha256:7df6604b…`; Node
+  `sha256:224d6db9bfbe4a78a9148fe54434ee663228d327b633ec3c15ceb547fa9ca3fb` (main at
+  `646d5eed`, #302, tagged `runtime:auth-voice-646d5ee`, since 2026-12-17 17:57Z: the
+  voice resource `https://voice.meetmilton.com`, issued only to an app on the person's
+  computer, and its consent screen; amd64 `sha256:a8f65a0d…`; Node
   v26.14.0), with `milton-auth` and `milton-auth-mail` pinned to `milton-auth-env` version
   `4` (PG 19 `AUTH_DATABASE_URL` + Cloudflare Turnstile keys for `auth.meetmilton.com`,
   managed widget sitekey `0x4AAAAAAGmsO0HoM70p2OwY`) and `milton-auth-maint` pinned to
-  `milton-auth-owner-url` version `2`. **Rollback:** pre-2026-12-15 revisions
+  `milton-auth-owner-url` version `2`. **Rollback:** service and both jobs together to
+  `milton-auth-pg19-20261215` and image
+  `sha256:b215ac5503a9710a63a0513b4430eb4a93f059f5c72d583eeafb5dcde6863aae` (main at
+  `49f5feff`, tagged `runtime:auth-renewal-49f5fef`; amd64 `sha256:7df6604b…`), with no
+  schema step: Mac voice tokens expire within the hour and their refreshes are refused,
+  so the Mac app signs out ([releases](releases.md#the-voice-hardening-release-0020)).
+  Below that, pre-2026-12-15 revisions
   (`milton-auth-renewal-49f5fef` and earlier) still pin `milton-auth-env:3` (PG 18); to
   roll back auth code on PG 19, deploy the target image with `milton-auth-env:4` and
   `milton-auth-owner-url:2`. Earlier code targets (historical):
@@ -214,19 +229,24 @@ true; MCP unchanged on `milton-mcp-voice-143303d`, auth on `milton-auth-pg19-202
   `sha256:35ffb003f6a5918ced32bffd039fad9ff9315e108aa98b84c243d601efe2afbd` (#121), with no
   schema step. Below that, `milton-auth-00021-2gc` and image
   `sha256:d394050c2687a6872655b6075d1e3de9f4c2defe4a05353721dd0ea31ec0a832` (#102).
-- **Voice API and worker:** `milton-voice-alerts-e7f5db8` (`voice.meetmilton.com`, as
+- **Voice API and worker:** `milton-voice-harden-646d5ee` (`voice.meetmilton.com`, as
   `milton-voice@`, `node server/dist/voice-api.js`, 512 MiB, concurrency 40, 60 s, 0 to 3
-  instances) and `milton-voice-worker-alerts-e7f5db8` (private, as
-  `milton-voice-worker@`, `node server/dist/voice-worker.js`, 4 GiB, 2 CPU, concurrency
-  1, 900 s, 0 to 3 instances), both since 2026-12-16 19:40Z on image
-  `sha256:e1c5abad63cf150e2c80af636a4f079a3aa33f32388f8120c843d8912b238bc2` (main at
-  `e7f5db87`, #300, tagged `runtime:server-alerts-e7f5db8`; amd64 `sha256:f62cb17f…`:
-  the worker prints `voice_stage_failed` when a stage ends failed for good, and a reap
-  pass with a failed step answers 503). Only these two services run it; app, MCP,
-  admission and the jobs stay on the `143303d8` image, whose code differs in nothing
-  they run. The public address has answered since 13:30Z
-  ([cloud](cloud.md#voice-services)). `VOICE_KMS_KEY` is unset, so own-provider keys
-  answer 503 `byok_unavailable`. **Rollback:** `milton-voice-turns-57811ce` and
+  instances, since 2026-12-17 17:56Z) and `milton-voice-worker-harden-646d5ee`
+  (private, as `milton-voice-worker@`, `node server/dist/voice-worker.js`, 4 GiB, 2
+  CPU, concurrency 1, 900 s, 0 to 4 instances, since 17:53Z), both on the server image
+  above, `sha256:9807c8f0…` (main at `646d5eed`, #302). The API takes only a Milton
+  Voice token for `https://voice.meetmilton.com` (its `VOICE_ORIGIN`): an AI's token or
+  a connection key gets 401. Secrets unchanged (`milton-voice-env:1`,
+  `milton-voice-worker-env:1`). Production matches `server/deploy/voice-runtime.json`
+  (`bun server/scripts/voice-runtime.ts` printed `ok` at 17:59Z). The public address
+  has answered since 2026-12-16 13:30Z ([cloud](cloud.md#voice-services)).
+  **Rollback:** the worker before its callers, to
+  `milton-voice-worker-alerts-e7f5db8` and `milton-voice-alerts-e7f5db8` (image
+  `sha256:e1c5abad63cf150e2c80af636a4f079a3aa33f32388f8120c843d8912b238bc2`, main at
+  `e7f5db87`, #300; amd64 `sha256:f62cb17f…`), with no schema step; what each brings
+  back is in [releases](releases.md#the-voice-hardening-release-0020): the old API
+  accepts AI tokens again and refuses Milton Voice tokens, and under the old worker
+  voice deletions wait. Below that, `milton-voice-turns-57811ce` and
   `milton-voice-worker-turns-57811ce` (image
   `sha256:3cb4a7604b626f7e111b177294005d2d70145955e4e4f45e29a6696ce956aa2c`, main at
   `57811ce9`, #298), with no schema step; the worker then prints no
@@ -255,7 +275,8 @@ true; MCP unchanged on `milton-mcp-voice-143303d`, auth on `milton-auth-pg19-202
   `milton-admit@`; `milton-e2e-daily` `milton-e2e-account` 1; `milton-auth-maint`
   `milton-auth-owner-url` 2.
 - **Schedules and settings:** `milton-e2e-daily` at `7 2,14 * * *` UTC; `milton-finish` at
-  `5,20,35,50 * * * *` UTC since 2026-12-10 (one task, no retries, 300 s);
+  `5,20,35,50 * * * *` UTC since 2026-12-10 (one task, no retries, 600 s since
+  2026-12-17, 300 s before);
   `milton-auth-maint`
   task timeout 600 s since 2026-12-05 ([cloud](cloud.md)); Turnstile **on**
   (`auth.meetmilton.com`, managed widget, sitekey `0x4AAAAAAGmsO0HoM70p2OwY`); every
@@ -290,22 +311,30 @@ true; MCP unchanged on `milton-mcp-voice-143303d`, auth on `milton-auth-pg19-202
 
 ## Schema heads
 
-- Drizzle: `0019_voice`, journal 20 entries (`0000_baseline` to `0019`), applied
-  2026-12-16 12:21Z (#294): eleven empty `voice_*` tables, `store_config.voice_enabled`
+- Drizzle: `0020_voice_retries`, journal 21 entries (`0000_baseline` to `0020`),
+  applied 2026-12-17 17:45Z (#302): five `voice_recordings` columns and one
+  `voice_accounts` column, one check, seven indexes, the one-row `voice_reaper` table,
+  and `voice_chunks`' search index replaced by one per account (`btree_gin` 1.4,
+  created by it); additive, and every voice table was empty. Before it, `0019_voice`
+  (2026-12-16 12:21Z, #294): eleven empty `voice_*` tables, `store_config.voice_enabled`
   (false) and the three transcript tools in `usage_calls_tool`; additive. Before it,
   `0018_drop_retired_writing` (2026-12-08 04:41Z, #251) dropped the 5 retired legacy tables (`tweak_citations`,
   `tweaks`, `cover_sheets`, `served_reports`, `assistant_disconnects`) and 6 retired
   columns (`memo_changes.{by,tweak_id}`, `memos.{rounds,report_id,served_tweak_ids}`,
   `store_config.limits_json`), and rewrote `memos_first_draft` (without `rounds`) and
   `memo_changes_labels` (`about IS NULL OR about = 'format'`). Pre-migration snapshot below.
-- Native auth ledger: 001–012 (`012-voice-auth-grants`, 2026-12-16 12:21Z, #294: the
+- Native auth ledger: 001–013 (`013-voice-drop-key-status`, 2026-12-17 17:45Z, #302:
+  the voice login loses `connection_key_status` and keeps `binding_status` only).
+  Before it, `012-voice-auth-grants` (2026-12-16 12:21Z, #294: the
   voice login may execute `binding_status` and `connection_key_status`, nothing else in
   `milton_guard`). Before it, `011-sliding-approval` (2026-12-09 05:02Z, #256) replaces
   `milton_guard.token_gate` so each new refresh-token row moves its approval's
   `expires_at` to `greatest(expires_at, now() + 30 days)`; checks unchanged, no data
   changed). Additive and backward-compatible with `0ad7def`; its pre-migration snapshot is
   below.
-- Owner files: `000-app-owner.sql` through `019-voice-purge.up.sql`, all applied (`018`
+- Owner files: `000-app-owner.sql` through `020-voice-retries-roles.sql`, all applied
+  (`020` on 2026-12-17 17:45Z: the voice login's grants on `0020`'s columns and
+  `voice_reaper`, and its `connection_keys` grants taken back; `018`
   and `019` on 2026-12-16 12:21Z: `milton_voice_runtime`, created NOLOGIN, the voice grants, and `milton_app.voice_purge`; `017` on 2026-12-08
   04:41Z, restating exact table and column grants on the 4 surviving memo tables). `005-app-roles.sql`, `014-memos-roles.sql` and `016-memo-evidence-roles.sql`
   name dropped tables and are never rerun. Outside the files, the owner gave
@@ -320,6 +349,10 @@ true; MCP unchanged on `milton-mcp-voice-143303d`, auth on `milton-auth-pg19-202
 - `snap-wild-silence-amcg062g` (`before-0019-voice-pr294`, 2026-12-16 12:20:20Z): before
   the voice schema. A restore loses every write since, and needs code at or below
   `7483a444` only if the voice tables must be gone; the serving code runs on either.
+- `snap-nameless-fog-amwm0sm9` (`before-0020-voice-hardening-pr302`, 2026-12-17
+  17:44:25Z): before `0020`, owner file `020` and native `013`. A restore loses every
+  write since; the serving code needs `0020`, so it comes with a rollback of every
+  service to the targets above.
 - Manual pre-migration snapshots on `delicate-bar-06632826` are kept until deleted;
   scheduled daily snapshots (11:00 UTC) last 14 days. Pre-PG-19 snapshots on the retired
   project `gentle-flower-39594008` were removed when that project was deleted on 2026-12-15
@@ -368,11 +401,11 @@ true; MCP unchanged on `milton-mcp-voice-143303d`, auth on `milton-auth-pg19-202
   2026-12-09, the other two in tests only).
 - A client metadata document offering only `private_key_jwt` refused at authorize in
   production (#267; no known client publishes one; the integration suite covers it).
-- #278 doing real work: `milton-finish` has only found 0 operations (none has stalled
-  since it began); a deletion or disconnect that stalls and is finished by the job, the
-  `lifecycle_stalled` line and its page, a start that fails and leaves no row, and the
-  new retry wording have been seen in tests only. No account was deleted in production
-  to try them.
+- #278 doing real work: `milton-finish` has finished one operation, a fictional voice
+  account's deletion handed to it by design on 2026-12-18 ([history](../history.md));
+  none has stalled since it began. A deletion or disconnect that stalls and is finished
+  by the job, the `lifecycle_stalled` line and its page, a start that fails and leaves
+  no row, and the new retry wording have been seen in tests only.
 - #276 in a browser: a sign-in still good on its eighth day, after a use on a later day
   (the integration suite backdates a session; production has not waited); an expired
   session's sign-out page; and the restart page from a real client's unreturnable
@@ -395,10 +428,13 @@ true; MCP unchanged on `milton-mcp-voice-143303d`, auth on `milton-auth-pg19-202
 - The transcript tools on a real client (#294): the daily check lists five tools, and
   hand calls with a fictional account's key returned its one recording from all three;
   no AI has called one.
-- Voice with the Mac app (#295): production has only seen a script upload two 53 s
-  synthetic tracks. Not seen: the app's sign-in, a real call, a long call's latency (a
-  4-hour track and its windows), the monthly cap being reached, a failed
-  transcription's retry, the reap job doing real work, and `~/Transcripts` sync.
+- Voice with the Mac app (#295): production has seen a script upload two 53 s
+  synthetic tracks and, on 2026-12-18, the app's core sign in, upload the same two
+  tracks and sync the transcript into a folder, from a command-line harness
+  ([history](../history.md), [mac](../mac.md#unverified)). Not seen: the app itself
+  and its browser sign-in, a real call, a long call's latency (a 4-hour track and its
+  windows), the monthly cap being reached, a failed transcription's retry, and the
+  reap job doing real work.
 - Turn splitting (#298) on real calls: one synthetic two-track call came back as nine
   alternating turns with punctuation kept. Its 300 ms and 2 s thresholds are chosen,
   not measured: cross-talk, a long monologue and a single-track recording have not
@@ -409,3 +445,15 @@ true; MCP unchanged on `milton-mcp-voice-143303d`, auth on `milton-auth-pg19-202
   line into the `milton-voice-stage-failed` metric is not seen, and neither is a reap
   pass answering 503. The thresholds are chosen or copied from the other services, not
   backtested.
+- The voice hardening release (#302, #303), 2026-12-17: checked on 2026-12-18 with a
+  fictional account ([history](../history.md)): a sign-in for the voice resource
+  (authorize, its consent screen, the token), one two-track recording through the new
+  worker and its sync, a connection key refused by the voice API (401), a
+  transcription under Gemini's conditional grant
+  ([cloud](cloud.md#voice-services)), and the account's deletion stopping at 202 and
+  finishing in `milton-finish` 24 minutes later. Not seen: an AI's OAuth token refused
+  by the voice API; a token refresh; the worker's retry schedule, a pause, retention
+  and a window unreadable five times; the `voice_stage_waiting` and
+  `voice_stage_overdue` lines reaching their metrics; and the purge's budget and
+  clean-up timings, which are chosen, not measured (the one purge seen, of two
+  objects, took 0.2 s a call).

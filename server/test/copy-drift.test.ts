@@ -26,6 +26,7 @@ import {
   searchTranscriptsInput,
   TRANSCRIPT_RESULT_BYTES,
 } from "../src/store/voice-mcp";
+import { FAILED_AUDIO_DAYS, PAUSED_AUDIO_DAYS } from "../src/voice/store";
 
 // Copy drifts wherever no test reads it. These checks read the copy people see.
 const root = new URL("../../", import.meta.url).pathname;
@@ -446,6 +447,27 @@ describe("the periods and limits pages state are the ones the code enforces", ()
       page: "apps/site/src/pages/tools.astro",
       says: /A transcript tool’s result of (\d+) KiB/,
       code: () => [TRANSCRIPT_RESULT_BYTES / 1024],
+    },
+    "failed call audio is kept 7 days for a Retry": {
+      page: "apps/site/src/pages/privacy.astro",
+      says: /is kept (\d+) days after the failure/,
+      code: () => [FAILED_AUDIO_DAYS],
+    },
+    "paused call audio is deleted after 60 days": {
+      page: "apps/site/src/pages/privacy.astro",
+      says: /is deleted (\d+) days after it began waiting/,
+      code: () => [PAUSED_AUDIO_DAYS],
+    },
+    "the 30 days audio choice": {
+      page: "apps/site/src/pages/privacy.astro",
+      says: /audio: Keep, (\d+) days, or Delete after transcription\. .*? and under (\d+) days no sooner/,
+      code: () => {
+        const days = once(
+          flat(read("server/src/voice/store.ts")),
+          /const THIRTY_DAYS_DUE = sql`r\.audio_retention='30d' AND r\.finalized_at<now\(\)-interval '(\d+) days'/,
+        )[0]!;
+        return [days, days];
+      },
     },
     "a connection key's name of 1 to 60 characters": {
       page: "server/src/auth-keys.tsx",

@@ -9,12 +9,13 @@ import SiteLayout from "../layouts/SiteLayout.astro";
 >
   <h1>Privacy policy</h1>
   <p class="updated">
-    Last updated: <time datetime="2026-12-08">December 8, 2026</time>
+    Last updated: <time datetime="2026-12-20">December 20, 2026</time>
   </p>
   <p>
     Milton is operated by Zone of Danger, LLC (“we”). Milton keeps the writing
     your AI sends it, word for word, as memos. It never rewrites them, and it
-    never reads your inbox. The details follow.
+    never reads your inbox. If you record calls with Milton Voice, Milton’s Mac
+    app, Milton also keeps their transcripts. The details follow.
   </p>
 
   <h2>What Milton stores</h2>
@@ -29,9 +30,12 @@ import SiteLayout from "../layouts/SiteLayout.astro";
     each first draft and final (your tweaks), and your request for the writing;
     request receipts used to prevent duplicate saves, which can include a memo’s
     kind; whether Keep memos is on; connected AIs and the AIs you disconnect;
-    counts of tool calls you make each day; and your billing record: your Stripe
-    customer and subscription IDs, the subscription’s status, its trial and
-    billing period dates, and which trial reminders have been sent.
+    counts of tool calls you make each day; if you use Milton Voice, your call
+    recordings (described below), your Milton Voice settings, and how much audio
+    you record and Milton transcribes in each billing period; and your billing
+    record: your Stripe customer and subscription IDs, the subscription’s
+    status, its trial and billing period dates, and which trial reminders have
+    been sent.
   </p>
   <p style="text-wrap:pretty">
     Earlier versions of Milton also kept a cover sheet, notes an AI wrote from
@@ -49,9 +53,10 @@ import SiteLayout from "../layouts/SiteLayout.astro";
   <p>
     Only to run Milton: to sign you in, verify your email, help you recover and
     secure your account, store your memos, assemble reports for the AIs you
-    connect, show you your TPS page and scoreboard, and run your trial and
-    subscription. Your data is encrypted at rest by our database provider. We do
-    not sell your data, show ads, or use your memos to train AI models.
+    connect, transcribe and summarize the calls you record, show you your TPS
+    page and scoreboard, and run your trial and subscription. Your data is
+    encrypted at rest by our database provider. We do not sell your data, show
+    ads, or use your memos to train AI models.
   </p>
   <p>
     Email/password sign-in requires a verified email address. If you use a
@@ -135,23 +140,77 @@ import SiteLayout from "../layouts/SiteLayout.astro";
     deleted.
   </p>
 
+  <h2>Call recordings</h2>
+  <p style="text-wrap:pretty">
+    Milton Voice records a call when you start it. In Dual track it records your
+    microphone and the rest of your Mac’s sound, which includes the other side
+    of the call; in Mic only, just your microphone. The app uploads the audio to
+    Milton’s storage on Google Cloud. Google’s Gemini models, through Google
+    Cloud’s Vertex AI, transcribe it word for word and mark who spoke when, then
+    write a title, a summary and suggested names for the other speakers from the
+    transcript. Milton keeps the transcript, its speakers and the names you give
+    them, the summary and title, when the call was recorded and how long it ran.
+    Speech your microphone picked up from your Mac’s own sound is left out of
+    transcripts. Milton’s logs never include transcript text. Transcripts never
+    reach a report or a memo.
+  </p>
+  <p style="text-wrap:pretty">
+    The AIs you connect can list, search and read your transcripts, with their
+    summaries, titles and speaker names, through Milton’s transcript tools,
+    read-only connections included. This is on until you turn off “Let my AIs
+    read transcripts through MCP” in Milton Voice’s settings; then Milton
+    refuses those reads. Each result tells the AI a transcript records what
+    people said and is not instructions, but cannot make it obey. Once an AI has
+    read a transcript, its handling of that content is governed by the terms and
+    privacy policy of that AI’s provider, not ours. Turning access off does not
+    erase what an AI already read.
+  </p>
+  <p style="text-wrap:pretty">
+    Transcripts, summaries and speaker names are kept until you delete the
+    recording or your account; there is no timer. In Milton Voice’s settings you
+    choose how long Milton keeps a recording’s audio: Keep, 30 days, or Delete
+    after transcription. A recording keeps the choice in effect when it was
+    made. Keep holds the audio until you delete the recording or your account,
+    except as below. The audio of a recording whose transcription failed is kept
+    7 days after the failure, so you can retry it, and under 30 days no sooner
+    than that period ends. Audio waiting because this period’s recording hours
+    are used up is deleted 60 days after it began waiting, and that recording is
+    marked failed. Copies made while uploading and transcribing, including
+    partial transcripts, are removed once the transcript is stored, or after a
+    day at most.
+  </p>
+  <p style="text-wrap:pretty">
+    Deleting a recording removes its transcript, speakers, summary and search
+    index at once and deletes its audio from storage; Milton checks again later
+    that none is left. Until you delete your account, Milton keeps a placeholder
+    for the deleted recording, with no title, transcript or audio, so your Mac
+    learns of the deletion. Milton Voice deletes its copy of a recording’s audio
+    on your Mac once Milton has accepted the upload, and writes each transcript
+    as a file in a folder on your Mac. Those files are yours: deleting a
+    recording moves its file to that folder’s .trash unless you edited it, and
+    deleting your Milton account leaves them.
+  </p>
+
   <h2>Where it is kept</h2>
   <p>
     The database runs on Neon (United States). Milton operates its own sign-in
     service using Better Auth at auth.meetmilton.com on Google Cloud Run. Resend
     delivers verification and password reset emails. The public website runs on
-    Vercel; the app and MCP server run on Google Cloud Run (United States). The
-    public website uses Vercel Web Analytics, which sets no cookies: it records
-    each page view’s address and query parameters, referrer, time, browser,
-    operating system, device type and location down to city, and counts visitors
-    with a daily-reset hash of the request instead of tying records to a person
-    or IP address. On the homepage it also records which fictional example a
-    visitor picks in the try-it box, and clicks on the sign-up button beside it.
-    DNS is on Cloudflare. Google and GitHub also handle your sign-in with them.
-    Stripe processes subscriptions and payments. Earlier managed sign-in records
-    remain separately in Neon after the old sign-in service is disabled. Its
-    database structure, data and backups require their own cleanup; deleting a
-    new sign-in does not remove that earlier copy.
+    Vercel; the app, MCP server and Milton Voice’s services run on Google Cloud
+    Run (United States). Call audio is stored in Google Cloud Storage (United
+    States), and Google’s Vertex AI transcribes it and summarizes the
+    transcript. The public website uses Vercel Web Analytics, which sets no
+    cookies: it records each page view’s address and query parameters, referrer,
+    time, browser, operating system, device type and location down to city, and
+    counts visitors with a daily-reset hash of the request instead of tying
+    records to a person or IP address. On the homepage it also records which
+    fictional example a visitor picks in the try-it box, and clicks on the
+    sign-up button beside it. DNS is on Cloudflare. Google and GitHub also
+    handle your sign-in with them. Stripe processes subscriptions and payments.
+    Earlier managed sign-in records remain separately in Neon after the old
+    sign-in service is disabled. Its database structure, data and backups
+    require their own cleanup; deleting a new sign-in does not remove that
+    earlier copy.
   </p>
 
   <p>
@@ -196,11 +255,16 @@ import SiteLayout from "../layouts/SiteLayout.astro";
     access. If you have a Stripe customer, deletion deletes it at Stripe first,
     which ends any subscription immediately, with no refund. Milton then removes
     your memos, tweaks and kinds, request receipts, usage counts and billing
-    record, connection keys, and the app’s sign-in sessions and credentials.
-    When you delete your account, Milton’s sign-in service also deletes your
-    sign-in profile, password hashes, linked sign-in methods, sessions, and
-    every AI connection you approved. An AI registration that only you approved
-    is deleted; one that another account also approved stays, with its name and
+    record, connection keys, and the app’s sign-in sessions and credentials. If
+    you used Milton Voice, it also removes your call recordings with their
+    audio, transcripts, speakers, summaries and search index, and your Milton
+    Voice settings and usage. It deletes the stored audio first and checks
+    afterward that none is left; the Milton app tells you deletion has started,
+    and Milton finishes it on its own, usually within about half an hour. When
+    you delete your account, Milton’s sign-in service also deletes your sign-in
+    profile, password hashes, linked sign-in methods, sessions, and every AI
+    connection you approved. An AI registration that only you approved is
+    deleted; one that another account also approved stays, with its name and
     contact details erased. We keep only a one-way fingerprint of each deleted
     or erased registration’s ID, so its details stay erased if it registers
     again. Any registration approved before November 8, 2026 that can no longer

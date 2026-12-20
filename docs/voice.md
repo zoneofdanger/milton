@@ -297,8 +297,8 @@ twice.
   mapped back to the track, so nothing spans the skipped pause or is heard twice.
 - **The pool.** `WINDOW_CONCURRENCY` windows run at once. A window starts only if the
   time left could carry its call (`WINDOW_CALL_BASE_MS` plus
-  `WINDOW_CALL_MS_PER_AUDIO_MINUTE`). When one fails no new one starts; those running
-  finish and are kept.
+  `WINDOW_CALL_MS_PER_AUDIO_MINUTE`), checked again right before the call. When one
+  fails no new one starts; those running finish and are kept.
 - **Out of time.** The try ends as `deadline`, keeping what finished. If it kept a new
   window the next try starts at once (`continued`) and uses no slot; otherwise it uses
   one.

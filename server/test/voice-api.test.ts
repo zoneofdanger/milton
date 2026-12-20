@@ -34,6 +34,7 @@ import {
   SYNC_CONTENT_BATCH,
 } from "../src/voice/store";
 import {
+  DeadlineError,
   SPLIT_FLOOR_MS,
   transcribeRecording,
   UNREADABLE_TRIES,
@@ -3453,4 +3454,43 @@ test("a reply that arrives as the stage's deadline passes is still kept, so the 
   } finally {
     quiet.mockRestore();
   }
+});
+
+test("a call is not started when the time left has run short since the pool admitted its window", async () => {
+  const gcs = fakeGcs();
+  const bytes = toneFlac(4_000, [[500, 3_500]]);
+  gcs.put("audio/mic.flac", bytes);
+  const { provider, calls } = fakeProvider(words);
+  // Each lease check takes 5 s: the pool admits the window with 4 s to
+  // spare over its call's 31 s, but the check right before the call
+  // leaves 1 s too little.
+  let clock = 0;
+  const run = transcribeRecording(
+    {
+      gcs: gcs.client,
+      provider,
+      now: () => clock,
+      deadlineAt: 40_000,
+      verifyActive: async () => {
+        clock += 5_000;
+        return true;
+      },
+    },
+    {
+      userId: "fixture-user",
+      recordingId: "3f2b8c1e-7a4d-4e2f-9b6a-0c1d2e3f4a5b",
+      captureMode: "mic_only",
+      personRetries: 0,
+      tracks: [
+        {
+          role: "mic",
+          object: "audio/mic.flac",
+          bytes: bytes.byteLength,
+          duration_ms: 4_000,
+        },
+      ],
+    },
+  );
+  await expect(run).rejects.toBeInstanceOf(DeadlineError);
+  expect(calls).toEqual([]);
 });

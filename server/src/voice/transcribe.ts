@@ -606,6 +606,10 @@ export async function transcribeRecording(
         );
       }
       await ensureActive();
+      // The time left checked again right before the call: the kept read,
+      // the window's write and the lease check since the pool's (or a
+      // piece's) check may have spent what the call needs.
+      if (!timeFor(sentMs(w))) throw new DeadlineError();
       let transcript;
       try {
         transcript = await deps.provider.transcribeTrack({

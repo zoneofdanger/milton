@@ -2,7 +2,8 @@
 // transcribe, summarize, sync, rename, delete, and who may do what. Cloud
 // Storage, Cloud Tasks and the models are stand-ins
 // (voice-fixtures.ts); fictional people and words only.
-import { sql } from "drizzle-orm";
+import { sql, type SQL } from "drizzle-orm";
+import { PgDialect } from "drizzle-orm/pg-core";
 import { expect, setSystemTime, spyOn, test } from "bun:test";
 import {
   connectionKeysForAccount,
@@ -3504,4 +3505,51 @@ test("a call is not started when the time left has run short since the pool admi
   );
   await expect(run).rejects.toBeInstanceOf(DeadlineError);
   expect(calls).toEqual([]);
+});
+
+test("a summary reads only the recording's speakers and segments, in one snapshot", async () => {
+  const f = await voiceFixture();
+  try {
+    const { token } = await f.account("voice-summary-read");
+    const { id } = await f.upload(token, { mic, system });
+    await f.call(token, "POST", `/v1/recordings/${id}/finalize`);
+    expect((await f.runTask(0)).body.status).toBe("transcript_ready");
+    const dialect = new PgDialect();
+    const text = (statement: SQL) => dialect.sqlToQuery(statement).sql;
+    // Each transaction's statements, until the summarizer is called.
+    const transactions: string[][] = [];
+    let summarizing = false;
+    const transaction = f.local.db.transaction;
+    f.local.db.transaction = (<T>(work: (tx: StoreSession) => Promise<T>) =>
+      transaction.call(f.local.db, (tx) => {
+        const statements: string[] = [];
+        if (!summarizing) transactions.push(statements);
+        return work({
+          ...tx,
+          query: (statement) => {
+            statements.push(text(statement));
+            return tx.query(statement);
+          },
+        });
+      })) as typeof transaction;
+    const summarize = f.summarizer.summarizer.summarize;
+    f.summarizer.summarizer.summarize = (input) => {
+      summarizing = true;
+      return summarize(input);
+    };
+    expect((await f.runTask(1)).body.status).toBe("ready");
+    f.local.db.transaction = transaction;
+    // The lease, then the read.
+    expect(transactions).toHaveLength(2);
+    const [isolation, ...reads] = transactions[1]!;
+    expect(isolation).toBe(
+      "SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY",
+    );
+    expect(reads.map((s) => /FROM (voice_\w+)/.exec(s)?.[1])).toEqual([
+      "voice_speakers",
+      "voice_segments",
+    ]);
+  } finally {
+    await f.local.dispose();
+  }
 });

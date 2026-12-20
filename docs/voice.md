@@ -349,10 +349,10 @@ decides when it runs.
 
 ### Summarize
 
-Summarize sends the transcript without bleed (none left: `summary_failed`) and
-publishes the title (unless the person set one), TL;DR, Markdown summary, suggested
-speaker names and chunks, on the same schedule, which a published transcript starts
-afresh. A stored summary is replaced only by a new one, so a re-summarize that fails
+Summarize reads the recording's speakers and segments in one snapshot, sends the
+transcript without bleed (none left: `summary_failed`) and publishes the title (unless
+the person set one), TL;DR, Markdown summary, suggested speaker names and chunks, on
+the same schedule, which a published transcript starts afresh. A stored summary is replaced only by a new one, so a re-summarize that fails
 for good leaves the recording `ready` with the old summary and its `error_code`.
 `summary_failed` means no summary is stored. A new summary's suggested names replace
 the old ones, so a speaker it does not name keeps none.

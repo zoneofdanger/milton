@@ -535,22 +535,19 @@ export type RecordingContent = {
   summary: SummaryRow | undefined;
 };
 
-/** Several recordings' speakers, segments in order and current summaries,
- * in three queries whatever their number. */
-export async function recordingContents(
+/** Several recordings' speakers and segments in order, in two queries
+ * whatever their number. */
+async function recordingTranscripts(
   db: StoreSession,
   userId: string,
   recordingIds: string[],
 ) {
-  const out = new Map<string, RecordingContent>(
-    recordingIds.map((id) => [
-      id,
-      { speakers: [], segments: [], summary: undefined },
-    ]),
+  const out = new Map<string, Omit<RecordingContent, "summary">>(
+    recordingIds.map((id) => [id, { speakers: [], segments: [] }]),
   );
   if (!recordingIds.length) return out;
   const ids = sql`ANY(${sql.param(recordingIds)}::uuid[])`;
-  const [speakers, segments, summaries] = [
+  const [speakers, segments] = [
     await db.query<SpeakerRow & { recording_id: string }>(
       sql`SELECT recording_id,id,raw_label,display_name,suggested_name,suggestion_evidence,role FROM voice_speakers WHERE user_id=${userId} AND recording_id=${ids} ORDER BY recording_id,raw_label`,
     ),
@@ -559,16 +556,33 @@ export async function recordingContents(
       // stored before stay until a later clean-up (TODO.md #50).
       sql`SELECT recording_id,speaker_id,seq,start_ms,end_ms,text FROM voice_segments WHERE user_id=${userId} AND recording_id=${ids} AND NOT bleed_suppressed ORDER BY recording_id,seq`,
     ),
-    await db.query<SummaryRow & { recording_id: string }>(
-      // The newest version: a publish leaves one row, but a recording
-      // last summarized before publishing replaced its rows may hold several.
-      sql`SELECT DISTINCT ON (recording_id) recording_id,version,markdown,structured_json->>'tldr' AS tldr FROM voice_summaries WHERE user_id=${userId} AND recording_id=${ids} ORDER BY recording_id,version DESC`,
-    ),
   ];
   for (const { recording_id, ...row } of speakers)
     out.get(recording_id)?.speakers.push(row);
   for (const { recording_id, ...row } of segments)
     out.get(recording_id)?.segments.push(row);
+  return out;
+}
+
+/** Several recordings' speakers, segments in order and current summaries,
+ * in three queries whatever their number. */
+export async function recordingContents(
+  db: StoreSession,
+  userId: string,
+  recordingIds: string[],
+) {
+  const out = new Map<string, RecordingContent>(
+    [...(await recordingTranscripts(db, userId, recordingIds))].map(
+      ([id, transcript]) => [id, { ...transcript, summary: undefined }],
+    ),
+  );
+  if (!recordingIds.length) return out;
+  const ids = sql`ANY(${sql.param(recordingIds)}::uuid[])`;
+  const summaries = await db.query<SummaryRow & { recording_id: string }>(
+    // The newest version: a publish leaves one row, but a recording last
+    // summarized before publishing replaced its rows may hold several.
+    sql`SELECT DISTINCT ON (recording_id) recording_id,version,markdown,structured_json->>'tldr' AS tldr FROM voice_summaries WHERE user_id=${userId} AND recording_id=${ids} ORDER BY recording_id,version DESC`,
+  );
   for (const { recording_id, ...row } of summaries) {
     const content = out.get(recording_id);
     if (content) content.summary = row;
@@ -1442,9 +1456,15 @@ export function voiceWorkerStore(db: StoreDatabase) {
       });
     },
 
-    /** The leased recording's speakers and segments, for its summary. */
+    /** The leased recording's speakers and segments, for its summary, read
+     * in one snapshot: a rename or deletion between the reads never pairs
+     * segments with another moment's speakers. */
     content: (lease: Lease) =>
-      recordingContent(db, lease.userId, lease.recordingId),
+      readSnapshot(db, async (tx) =>
+        (await recordingTranscripts(tx, lease.userId, [lease.recordingId])).get(
+          lease.recordingId,
+        )!,
+      ),
 
     /** Stores a summary under its lease as the current one, retitles the
      * recording unless the person titled it, replaces speaker suggestions,

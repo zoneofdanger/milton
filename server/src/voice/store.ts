@@ -302,42 +302,41 @@ type Locked = { testAccount: boolean; account: AccountRow };
 const DELETION_CONFIRMED = deletionBegun(sql`u.id`);
 /** Whether the account `u`, with its voice_accounts row `a` if any, may use
  * voice: active, not marked deleting and no deletion confirmed. Every voice
- * gate that reads tests it; lockVoiceAccount, the writers' gate, tests the
- * same three in its own statements (it must read the deletion after its
- * lock), so a term added here is added there. */
+ * gate tests it, lockVoiceAccount, the writers' gate, included. */
 const OPEN = sql`(u.status='active' AND NOT coalesce(a.deleting,false) AND NOT ${DELETION_CONFIRMED})`;
 
 /** The lock every voice writer takes first: the active account's users row,
- * then its voice_accounts row (made on first use). Refuses a closed account
- * or one whose deletion has begun. The deletion is read by the statements
- * after the users lock (the insert, so a confirmed deletion makes no row, and
- * the select), not the one taking it: under READ COMMITTED a statement's
- * subqueries read its snapshot, taken before a lock it waited for, so a
- * writer queued behind the request confirming the deletion (it holds the
- * users row while it writes the lifecycle row) would miss it. A pending row
- * from before 2026-12-09, confirmed without the users lock
- * (auth-lifecycle.ts), can still pass; the pre-erase covers it. */
+ * then its voice_accounts row (made on first use). Refuses an account that is
+ * not OPEN. OPEN is read by the statements after the users lock (the insert,
+ * so a confirmed deletion makes no row, and the select), not the one taking
+ * it: under READ COMMITTED a statement's subqueries read its snapshot,
+ * taken before a lock it waited for, so a writer queued behind the request
+ * confirming the deletion (it holds the users row while it writes the
+ * lifecycle row) would miss it. A pending row from before 2026-12-09,
+ * confirmed without the users lock (auth-lifecycle.ts), can still pass; the
+ * pre-erase covers it. */
 export async function lockVoiceAccount(
   tx: StoreSession,
   userId: string,
 ): Promise<Locked> {
   const user = (
-    await tx.query<{ active: boolean; test_account: boolean }>(
-      sql`SELECT u.status='active' AS active,test_account FROM users u WHERE id=${userId} FOR NO KEY UPDATE OF u`,
+    await tx.query<{ test_account: boolean }>(
+      sql`SELECT test_account FROM users u WHERE id=${userId} FOR NO KEY UPDATE OF u`,
     )
   )[0];
-  if (!user?.active) throw accountUnavailable();
+  if (!user) throw accountUnavailable();
   await tx.query(
-    sql`INSERT INTO voice_accounts(user_id) SELECT ${userId}::text WHERE NOT ${deletionBegun(userId)} ON CONFLICT DO NOTHING`,
+    sql`INSERT INTO voice_accounts(user_id) SELECT u.id FROM users u LEFT JOIN voice_accounts a ON a.user_id=u.id
+      WHERE u.id=${userId} AND ${OPEN} ON CONFLICT DO NOTHING`,
   );
   const account = (
-    await tx.query<AccountRow & { confirmed: boolean }>(
-      sql`SELECT last_sync_seq,default_audio_retention,mcp_transcripts_enabled,voice_test_enabled,deleting,${deletionBegun(userId)} AS confirmed FROM voice_accounts WHERE user_id=${userId} FOR UPDATE`,
+    await tx.query<AccountRow & { open: boolean }>(
+      sql`SELECT a.last_sync_seq,a.default_audio_retention,a.mcp_transcripts_enabled,a.voice_test_enabled,a.deleting,${OPEN} AS open
+        FROM users u JOIN voice_accounts a ON a.user_id=u.id WHERE u.id=${userId} FOR UPDATE OF a`,
     )
   )[0];
-  if (!account || account.deleting || account.confirmed)
-    throw accountUnavailable();
-  const { confirmed: _, ...row } = account;
+  if (!account?.open) throw accountUnavailable();
+  const { open: _, ...row } = account;
   return { testAccount: user.test_account, account: row };
 }
 

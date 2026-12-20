@@ -45,9 +45,9 @@ Local commands and landing content are in [apps/site/README.md](../apps/site/REA
   Vercel Analytics, and sets `theme-color` (`#eeeae1`), `apple-touch-icon`
   (`/apple-touch-icon.png`), Open Graph image metadata (`1200×630` `/og-image.png`) and
   a `summary_large_image` Twitter card.
-- `/for-agents` serves a static product briefing, alternatives, the two tools, when
-  memos are saved, export, price, evidence limits and an optional first writing task in
-  the initial HTML.
+- `/for-agents` serves a static product briefing, alternatives, the memo and transcript
+  tools, when memos are saved, export, price, evidence limits and an optional first
+  writing task in the initial HTML.
 - `/agents.md` is plain Markdown (`text/markdown; charset=utf-8`, set in
   `apps/site/vercel.json`) that an AI follows to set up Milton for the person who sent
   it: check for the tools, add the server the way its client does (Claude Code, Codex,

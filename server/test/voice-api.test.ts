@@ -2466,7 +2466,7 @@ test("a removal stands when storage can't be cleared, and the reaper finishes it
   }
 });
 
-test("storage that never answers after a commit holds no answer past the clean-up deadline: finalize and a removal answer 200, and the removal still owes its clear", async () => {
+test("storage that never answers after a commit holds no answer past the clean-up deadline: finalize and a removal answer 200, the removal still owes its clear, and a failed create ends its sessions within it", async () => {
   const f = await voiceFixture({ cleanupTimeoutMs: 50 });
   const errors = spyOn(console, "error").mockImplementation(() => {});
   try {
@@ -2495,6 +2495,32 @@ test("storage that never answers after a commit holds no answer past the clean-u
     // Stopped by its deadline by design (the reaper finishes it): no
     // ERROR line.
     expect(errors).not.toHaveBeenCalled();
+    // A create whose second session fails ends the first within the same
+    // deadline: it answers, and only the create's own failure is logged.
+    const create = f.gcs.client.createUploadSession;
+    const made = spyOn(f.gcs.client, "createUploadSession");
+    made
+      .mockImplementationOnce((object, options) =>
+        create.call(f.gcs.client, object, options),
+      )
+      .mockRejectedValueOnce(new GoogleError("storage_error", 503));
+    try {
+      const failed = await f.call(token, "POST", "/v1/recordings", {
+        recording_id: crypto.randomUUID(),
+        capture_mode: "dual_track",
+        recorded_at: "2026-12-01T17:00:00Z",
+        tracks: [
+          { role: "mic", bytes: mic.length },
+          { role: "system", bytes: system.length },
+        ],
+      });
+      expect(failed.status).toBe(503);
+    } finally {
+      made.mockRestore();
+    }
+    expect(errors.mock.calls.map(([line]) => JSON.parse(line).where)).toEqual([
+      "voice_api",
+    ]);
   } finally {
     f.gcs.faults.stall = false;
     errors.mockRestore();

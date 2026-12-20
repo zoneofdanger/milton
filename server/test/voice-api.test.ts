@@ -2185,13 +2185,16 @@ test("a summary that fails for good prints one stage-failed line; a silent call 
     const spoken = await f.upload(token, { mic });
     await f.call(token, "POST", `/v1/recordings/${spoken.id}/finalize`);
     expect((await f.runTask(2)).body).toEqual({ status: "transcript_ready" });
-    // The transcript cannot be read (a database outage after the lease):
-    // the stage ends as a retry, answered 200, and lets its lease go.
-    const query = f.local.db.query;
-    f.local.db.query = async () => {
-      f.local.db.query = query;
+    // The transcript cannot be read (a database outage after the lease, its
+    // own transaction): the stage ends as a retry, answered 200, and lets its
+    // lease go.
+    const transaction = f.local.db.transaction;
+    let transactions = 0;
+    f.local.db.transaction = (async (work: never) => {
+      if (++transactions < 2) return transaction.call(f.local.db, work);
+      f.local.db.transaction = transaction;
       throw new Error("fictional connection reset");
-    };
+    }) as typeof transaction;
     expect(await f.runTask(3)).toEqual({
       status: 200,
       body: { status: "retry" },

@@ -792,7 +792,7 @@ final class AppModel {
             // Not made again either: why is under `problems[.folder]` when the build failed.
             let why = problems[.folder] ?? "transcript sync could not start"
             result = .failed("Not synced (\(why)). Choose Sync Now in Settings to try again.")
-        case .success(let r) where !r.complete && r.failed.isEmpty:
+        case .success(let r) where r.ending == .stopped:
             // Stopped part way without an error (replaced by a folder or account change):
             // nothing to show as this account's sync problem. One held by an item that failed
             // says why below.

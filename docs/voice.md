@@ -258,10 +258,11 @@ a secret compared in constant time is its second check, one per caller:
   secret) or `VOICE_PURGE_SECRET_PREVIOUS` as its bearer.
 
 It runs one request per instance. A stage stops itself `STAGE_TIMEOUT_MS` after taking
-its lease; `STAGE_TAIL_MS` covers the lease, the publish or release and the cleanup
-(storage deletes share `CLEANUP_STORAGE_MS`, the rest left to the reaper). A test keeps
-the sum inside the request timeout. Memory is sized for one 4-hour track's file and
-samples plus the windows in flight ([measured](#long-calls-measured-and-unmeasured)).
+its lease; `STAGE_TAIL_MS` covers the lease, the keep of a reply that arrived just
+before the deadline, the publish or release and the cleanup (storage deletes share
+`CLEANUP_STORAGE_MS`, the rest left to the reaper). A test keeps the sum inside the
+request timeout. Memory is sized for one 4-hour track's file and samples plus the
+windows in flight ([measured](#long-calls-measured-and-unmeasured)).
 
 ### Stage tasks
 
@@ -314,7 +315,9 @@ twice.
   track, provider and bounds, so a later try or Retry within the bucket's day reads it
   instead of paying again. It is used only at `KEPT_VERSION`; one missing, damaged or
   of another version is paid for again. Another read failure ends the try, so a passing
-  storage error never pays twice. Keep and read failures log by class and code
+  storage error never pays twice. A reply that arrived is kept (transcript or marker)
+  even if the stage's deadline passes meanwhile: its write has only its own bound,
+  `STT_WRITE_TIMEOUT_MS`. Keep and read failures log by class and code
   (`voice_keep_window`, `voice_read_window`).
 - **Usage.** A call whose reply arrived counts its audio seconds, whatever was wrong
   with it, as the provider billed it; an error status counts nothing. The write is

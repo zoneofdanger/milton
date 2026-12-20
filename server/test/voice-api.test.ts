@@ -3387,3 +3387,70 @@ test("a kept window is read past fields it does not know; one of another version
   expect(await texts()).toEqual(["Fictional words"]);
   expect([calls, kept]).toEqual([2, 1]);
 });
+
+test("a reply that arrives as the stage's deadline passes is still kept, so the next try does not pay for it again", async () => {
+  const gcs = fakeGcs();
+  const bytes = toneFlac(4_000, [[500, 3_500]]);
+  gcs.put("audio/mic.flac", bytes);
+  // A write stopped by its signal, as the real client's fetch is.
+  const write = gcs.client.write;
+  gcs.client.write = async (object, data, options) => {
+    options?.signal?.throwIfAborted();
+    return write(object, data, options);
+  };
+  const deadline = new AbortController();
+  const provider: TranscriptionProvider = {
+    id: "gemini",
+    async transcribeTrack(input) {
+      // The reply arrives; the stage's deadline passes before it is kept.
+      deadline.abort(new DOMException("deadline", "TimeoutError"));
+      return {
+        provider: "gemini",
+        model: "fixture-transcribe",
+        audioSeconds: input.durationMs / 1000,
+        utterances: [
+          {
+            speakerLabel: "A",
+            startMs: 500,
+            endMs: 1_000,
+            text: "Fictional words",
+            words: [],
+          },
+        ],
+      };
+    },
+  };
+  let kept = 0;
+  const quiet = spyOn(console, "error").mockImplementation(() => {});
+  try {
+    await transcribeRecording(
+      {
+        gcs: gcs.client,
+        provider,
+        signal: deadline.signal,
+        onWindowKept: () => kept++,
+      },
+      {
+        userId: "fixture-user",
+        recordingId: "3f2b8c1e-7a4d-4e2f-9b6a-0c1d2e3f4a5b",
+        captureMode: "mic_only",
+        personRetries: 0,
+        tracks: [
+          {
+            role: "mic",
+            object: "audio/mic.flac",
+            bytes: bytes.byteLength,
+            duration_ms: 4_000,
+          },
+        ],
+      },
+    );
+    expect(kept).toBe(1);
+    expect(gcs.under("stt-raw/").filter((n) => n.endsWith(".json"))).toEqual([
+      expect.stringMatching(/\/mic-0-[0-9a-f]{32}\.json$/),
+    ]);
+    expect(quiet.mock.calls).toEqual([]);
+  } finally {
+    quiet.mockRestore();
+  }
+});

@@ -1,8 +1,9 @@
 # Milton: instructions for agents
 
 Milton keeps how a person writes and serves it to their connected AIs through an MCP
-server with two tools. The [README](README.md) introduces it and [TODO.md](TODO.md) is
-the backlog. The concept files indexed below hold everything else.
+server: two memo tools, and three read-only tools for the call transcripts Milton Voice
+records. The [README](README.md) introduces it and [TODO.md](TODO.md) is the backlog. The
+concept files indexed below hold everything else.
 
 ## Read before you act
 

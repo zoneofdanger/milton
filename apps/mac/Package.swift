@@ -42,9 +42,11 @@ let package = Package(
             name: "MiltonVoiceTestSupport",
             path: "Tests/MiltonVoiceTestSupport"
         ),
+        // The core's tests, and the app's `AppModel` on the same fakes (`@testable import
+        // MiltonVoice`, the executable target, in AppModelTests.swift).
         .testTarget(
             name: "MiltonVoiceCoreTests",
-            dependencies: ["MiltonVoiceCore", "MiltonVoiceCrashWriter", "MiltonVoiceTestSupport"]
+            dependencies: ["MiltonVoiceCore", "MiltonVoice", "MiltonVoiceCrashWriter", "MiltonVoiceTestSupport"]
         ),
     ]
 )

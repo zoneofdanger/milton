@@ -1346,13 +1346,16 @@ test("a pre-erase whose abort fails answers a fault and still forgets the upload
   }
 });
 
-test("a pre-erase whose upload ending is stopped by the budget answers not finished, logs nothing and keeps the session for the next call", async () => {
+test("a pre-erase whose upload ending is stopped by the budget answers not finished, logs nothing and keeps the sessions for the next call; an abort that fails with budget left is a fault, however long its siblings run", async () => {
   const f = await voiceFixture();
   const logged = spyOn(console, "error").mockImplementation(() => {});
   const abort = spyOn(f.gcs.client, "abortUploadSession");
   try {
     const { userId, token } = await f.account("voice-purge-budget");
-    const { id } = await f.upload(token, { mic });
+    const ids = [
+      (await f.upload(token, { mic })).id,
+      (await f.upload(token, { mic })).id,
+    ].sort();
     await f.local.pg.exec(
       `CREATE ROLE milton_voice_runtime; ${await Bun.file(new URL("../migrations/019-voice-purge.up.sql", import.meta.url)).text()}`,
     );
@@ -1374,7 +1377,7 @@ test("a pre-erase whose upload ending is stopped by the budget answers not finis
         }),
       );
     const objects = f.gcs.objects.size;
-    // The abort times out as the budget runs out.
+    // The aborts time out as the budget runs out.
     abort.mockImplementation(async () => {
       setSystemTime(new Date(Date.now() + PURGE_BUDGET_MS));
       throw new DOMException("timed out", "TimeoutError");
@@ -1387,13 +1390,24 @@ test("a pre-erase whose upload ending is stopped by the budget answers not finis
     ]);
     expect(logged).not.toHaveBeenCalled();
     expect(f.gcs.objects.size).toBe(objects);
-    expect(
+    const tracked = async () =>
       (
         await f.local.db.query<{ id: string }>(
-          sql`SELECT id FROM voice_recordings WHERE user_id=${userId} AND upload_sessions IS NOT NULL`,
+          sql`SELECT id FROM voice_recordings WHERE user_id=${userId} AND upload_sessions IS NOT NULL ORDER BY id`,
         )
-      ).map((r) => r.id),
-    ).toEqual([id]);
+      ).map((r) => r.id);
+    expect(await tracked()).toEqual(ids);
+    // One abort times out on its own with budget left, while the other is
+    // still running when the budget runs out: a fault, not the budget.
+    let calls = 0;
+    abort.mockImplementation(async () => {
+      if (calls++ === 0) throw new DOMException("timed out", "TimeoutError");
+      await Bun.sleep(20);
+      setSystemTime(new Date(Date.now() + PURGE_BUDGET_MS));
+    });
+    expect((await purge()).status).toBeGreaterThanOrEqual(500);
+    setSystemTime();
+    expect(calls).toBe(2);
   } finally {
     setSystemTime();
     abort.mockRestore();

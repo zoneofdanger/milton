@@ -602,6 +602,19 @@ export function createVoiceWorker(
     // did stays done. A storage call timed out or stopped once the budget is
     // spent is not finished, not a fault.
     const stop = AbortSignal.timeout(PURGE_BUDGET_MS);
+    /** Thrown in place of a storage call's failure when the budget stopped
+     * it, read as that call fails. inPool throws the upload ending's first
+     * failure only once the endings beside it settle, by when the budget may
+     * be spent, so one that failed with budget left would read as not
+     * finished. A prefix's deletes are one call here. */
+    const stopped = new Error("stopped_by_budget");
+    const storage = async <T>(call: () => Promise<T>) => {
+      try {
+        return await call();
+      } catch (error) {
+        throw stoppedByBudget(error, stop.aborted || spent()) ? stopped : error;
+      }
+    };
     // Only a deletion of this account at this phase's step: anything else
     // touches nothing.
     if (!(await store.verifyPurgeOperation(operationId, userId, phase)))
@@ -623,14 +636,15 @@ export function createVoiceWorker(
           async (n) => {
             const { id, uris } = marked.sessions[n]!;
             for (const uri of uris)
-              await deps.gcs.abortUploadSession(uri, { signal: stop });
+              await storage(() =>
+                deps.gcs.abortUploadSession(uri, { signal: stop }),
+              );
             ended.push(id);
           },
           { canStart: () => !spent() },
         );
       } catch (error) {
-        if (stoppedByBudget(error, stop.aborted || spent()))
-          return unfinished();
+        if (error === stopped) return unfinished();
         throw error;
       } finally {
         if (ended.length) await store.clearUploadSessions(userId, ended);
@@ -654,10 +668,11 @@ export function createVoiceWorker(
         if (spent()) return unfinished();
         let prefixResult;
         try {
-          prefixResult = await deps.gcs.deletePrefix(prefix, { signal: stop });
+          prefixResult = await storage(() =>
+            deps.gcs.deletePrefix(prefix, { signal: stop }),
+          );
         } catch (error) {
-          if (stoppedByBudget(error, stop.aborted || spent()))
-            return unfinished();
+          if (error === stopped) return unfinished();
           throw error;
         }
         remaining += prefixResult.remaining;

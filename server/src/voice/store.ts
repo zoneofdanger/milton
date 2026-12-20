@@ -456,11 +456,30 @@ export async function rebuildChunks(
   userId: string,
   recordingId: string,
 ) {
-  const { speakers, segments, summary } = await recordingContent(
+  await writeChunks(
     tx,
     userId,
     recordingId,
+    await recordingContent(tx, userId, recordingId),
   );
+}
+
+/** Replaces a recording's search chunks with those built from this content,
+ * in the caller's transaction. */
+async function writeChunks(
+  tx: StoreSession,
+  userId: string,
+  recordingId: string,
+  {
+    speakers,
+    segments,
+    summary,
+  }: {
+    speakers: Pick<SpeakerRow, "id" | "raw_label" | "display_name" | "role">[];
+    segments: Pick<SegmentRow, "speaker_id" | "start_ms" | "end_ms" | "text">[];
+    summary: Pick<SummaryRow, "markdown"> | undefined;
+  },
+) {
   await tx.query(
     sql`DELETE FROM voice_chunks WHERE user_id=${userId} AND recording_id=${recordingId}`,
   );
@@ -1355,33 +1374,44 @@ export function voiceWorkerStore(db: StoreDatabase) {
         await tx.query(
           sql`DELETE FROM voice_speakers WHERE user_id=${lease.userId} AND recording_id=${lease.recordingId}`,
         );
-        if (result.speakers.length)
+        const speakers = result.speakers.map((s) => ({
+          id: ids.get(s.key)!,
+          raw_label: s.raw_label,
+          role: s.role,
+        }));
+        if (speakers.length)
           await tx.query(sql`INSERT INTO voice_speakers(id,user_id,recording_id,raw_label,role)
             SELECT x.id,${lease.userId},${lease.recordingId}::uuid,x.raw_label,x.role
-            FROM jsonb_to_recordset(${JSON.stringify(result.speakers.map((s) => ({ id: ids.get(s.key), raw_label: s.raw_label, role: s.role })))}::jsonb) AS x(id uuid,raw_label text,role text)`);
+            FROM jsonb_to_recordset(${JSON.stringify(speakers)}::jsonb) AS x(id uuid,raw_label text,role text)`);
         // A mic echo of the system track is not stored: every reader would
         // leave it out, as the system track holds the same words.
-        const segments = result.segments.filter(
-          (s) => !s.bleed_suppressed && s.text.trim(),
-        );
+        const segments = result.segments
+          .filter((s) => !s.bleed_suppressed && s.text.trim())
+          .map((s, seq) => {
+            // The start clamped to the track, then the end to that start:
+            // voice_segments_times refuses any other order.
+            const start = Math.max(0, Math.round(s.start_ms));
+            return {
+              speaker_id: ids.get(s.speaker)!,
+              seq,
+              start_ms: start,
+              end_ms: Math.max(start, Math.round(s.end_ms)),
+              text: s.text,
+            };
+          });
         if (segments.length)
           await tx.query(sql`INSERT INTO voice_segments(user_id,recording_id,speaker_id,seq,start_ms,end_ms,text)
             SELECT ${lease.userId},${lease.recordingId}::uuid,x.speaker_id,x.seq,x.start_ms,x.end_ms,x.text
-            FROM jsonb_to_recordset(${JSON.stringify(
-              segments.map((s, seq) => {
-                // The start clamped to the track, then the end to that
-                // start: voice_segments_times refuses any other order.
-                const start = Math.max(0, Math.round(s.start_ms));
-                return {
-                  speaker_id: ids.get(s.speaker),
-                  seq,
-                  start_ms: start,
-                  end_ms: Math.max(start, Math.round(s.end_ms)),
-                  text: s.text,
-                };
-              }),
-            )}::jsonb) AS x(speaker_id uuid,seq int,start_ms int,end_ms int,text text)`);
-        await rebuildChunks(tx, lease.userId, lease.recordingId);
+            FROM jsonb_to_recordset(${JSON.stringify(segments)}::jsonb) AS x(speaker_id uuid,seq int,start_ms int,end_ms int,text text)`);
+        // The chunks are built from the rows just written, not read back:
+        // a new speaker has no name the person gave, and a recording being
+        // transcribed has no summary (one is stored only after its
+        // transcript, and a transcript is published once).
+        await writeChunks(tx, lease.userId, lease.recordingId, {
+          speakers: speakers.map((s) => ({ ...s, display_name: null })),
+          segments,
+          summary: undefined,
+        });
         const reservation = (
           await tx.query<{ period_key: string; reserved_seconds: number }>(
             sql`SELECT period_key,reserved_seconds FROM voice_usage_reservations WHERE recording_id=${lease.recordingId} AND user_id=${lease.userId} AND settled_at IS NULL FOR UPDATE`,

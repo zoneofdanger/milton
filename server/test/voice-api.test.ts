@@ -27,6 +27,7 @@ import {
   WAITING_LINE_SECONDS,
 } from "../src/voice/worker";
 import {
+  rebuildChunks,
   voiceWorkerStore,
   RECORDING_SETTLE_SECONDS,
   REAP_MARGIN_SECONDS,
@@ -322,6 +323,16 @@ test("a recording goes from upload to a summarized transcript, syncs, renames, a
       status: 200,
       body: { status: "transcript_ready" },
     });
+    // The chunks publish built from the rows it wrote are those a rebuild
+    // from the stored rows makes.
+    const chunks = () =>
+      f.local.db.query(
+        sql`SELECT chunk_index,kind,start_ms,end_ms,speaker_names,content FROM voice_chunks WHERE user_id=${userId} AND recording_id=${id} ORDER BY chunk_index`,
+      );
+    const published = await chunks();
+    expect(published.length).toBeGreaterThan(0);
+    await f.local.db.transaction((tx) => rebuildChunks(tx, userId, id));
+    expect(await chunks()).toEqual(published);
     // Short tracks go whole, as the uploaded object.
     expect(f.provider.calls.map((c) => [c.trackRole, c.audio])).toEqual([
       [

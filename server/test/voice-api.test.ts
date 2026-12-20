@@ -1346,6 +1346,62 @@ test("a pre-erase whose abort fails answers a fault and still forgets the upload
   }
 });
 
+test("a pre-erase whose upload ending is stopped by the budget answers not finished, logs nothing and keeps the session for the next call", async () => {
+  const f = await voiceFixture();
+  const logged = spyOn(console, "error").mockImplementation(() => {});
+  const abort = spyOn(f.gcs.client, "abortUploadSession");
+  try {
+    const { userId, token } = await f.account("voice-purge-budget");
+    const { id } = await f.upload(token, { mic });
+    await f.local.pg.exec(
+      `CREATE ROLE milton_voice_runtime; ${await Bun.file(new URL("../migrations/019-voice-purge.up.sql", import.meta.url)).text()}`,
+    );
+    const operationId = crypto.randomUUID();
+    await f.local.db.query(
+      sql`INSERT INTO milton_app.lifecycle(operation_id,issuer,subject,incarnation,user_id,requester_hash,kind,progress)
+        VALUES(${operationId}::uuid,'fixture','voice-purge-budget','1',${userId},${"0".repeat(64)},'delete','stripe-ended')`,
+    );
+    const purge = () =>
+      f.worker(
+        new Request("http://worker.example/internal/voice/purge-user", {
+          method: "POST",
+          headers: { Authorization: `Bearer ${PURGE_SECRET}` },
+          body: JSON.stringify({
+            operation_id: operationId,
+            user_id: userId,
+            phase: "pre-erase",
+          }),
+        }),
+      );
+    const objects = f.gcs.objects.size;
+    // The abort times out as the budget runs out.
+    abort.mockImplementation(async () => {
+      setSystemTime(new Date(Date.now() + PURGE_BUDGET_MS));
+      throw new DOMException("timed out", "TimeoutError");
+    });
+    const response = await purge();
+    setSystemTime();
+    expect([response.status, await response.json()]).toEqual([
+      200,
+      { finished: false },
+    ]);
+    expect(logged).not.toHaveBeenCalled();
+    expect(f.gcs.objects.size).toBe(objects);
+    expect(
+      (
+        await f.local.db.query<{ id: string }>(
+          sql`SELECT id FROM voice_recordings WHERE user_id=${userId} AND upload_sessions IS NOT NULL`,
+        )
+      ).map((r) => r.id),
+    ).toEqual([id]);
+  } finally {
+    setSystemTime();
+    abort.mockRestore();
+    logged.mockRestore();
+    await f.local.dispose();
+  }
+});
+
 test("a publish refused for its data fails the stage at once, with the store's code where it has one; it would fail on every try", async () => {
   const f = await voiceFixture();
   const printed = spyOn(console, "log").mockImplementation(() => {});

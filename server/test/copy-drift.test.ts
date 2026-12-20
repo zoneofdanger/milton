@@ -20,6 +20,12 @@ import { EXAMPLE_BUDGET, MAX_STEERED } from "../src/store/memos";
 import { MAX_REQUEST_CHARS, MAX_REQUEST_LINES } from "../src/store/save";
 import { SCOREBOARD_DAYS_AT, scoreboard } from "../src/store/score";
 import { setupScript } from "../src/store/setup";
+import {
+  getTranscriptInput,
+  listTranscriptsInput,
+  searchTranscriptsInput,
+  TRANSCRIPT_RESULT_BYTES,
+} from "../src/store/voice-mcp";
 
 // Copy drifts wherever no test reads it. These checks read the copy people see.
 const root = new URL("../../", import.meta.url).pathname;
@@ -417,6 +423,29 @@ describe("the periods and limits pages state are the ones the code enforces", ()
               Array.from({ length: n }, (_, i) => `m${i}`),
             ).success,
         ),
+    },
+    "list_transcripts takes a limit of 1 to 50": {
+      page: "apps/site/src/pages/tools.astro",
+      says: /<code>limit<\/code> \((\d+) to (\d+) recordings\)/,
+      code: () =>
+        range((n) => listTranscriptsInput.shape.limit.safeParse(n).success),
+    },
+    "search_transcripts takes a limit of 1 to 20": {
+      page: "apps/site/src/pages/tools.astro",
+      says: /<code>limit<\/code> \((\d+) to (\d+) passages\)/,
+      code: () =>
+        range((n) => searchTranscriptsInput.shape.limit.safeParse(n).success),
+    },
+    "get_transcript pages of 4,096 to 40,960 bytes": {
+      page: "apps/site/src/pages/tools.astro",
+      says: /a page of ([\d,]+) to ([\d,]+) bytes/,
+      code: () =>
+        range((n) => getTranscriptInput.shape.max_bytes.safeParse(n).success),
+    },
+    "a transcript tool's result of 40 KiB": {
+      page: "apps/site/src/pages/tools.astro",
+      says: /A transcript tool’s result of (\d+) KiB/,
+      code: () => [TRANSCRIPT_RESULT_BYTES / 1024],
     },
     "a connection key's name of 1 to 60 characters": {
       page: "server/src/auth-keys.tsx",

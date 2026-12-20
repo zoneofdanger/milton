@@ -91,12 +91,16 @@ Local commands and landing content are in [apps/site/README.md](../apps/site/REA
 charset=utf-8`) lists every indexable `.astro` page using its canonical unslashed
   `https://www.meetmilton.com` URL and omits `noindex` pages (`/404`, `/demo`, `/lab`).
 - `/tools` is the public connector reference the AI directories ask for: setup and
-  permissions (Read only, Read and write), `get_report` (`setup` while `memos` is 0 on
+  permissions (Read only lists `get_report` and the three transcript tools, Read and
+  write adds `create_memo`), `get_report` (`setup` while `memos` is 0 on
   read-and-write, `permission` on every read on read-only, optional trial `notice`) and
   `create_memo` (marked destructive because it can forget memos; `memo` including
   `replaces` and `started_from`, `forget_memos`, `memo_context`, `receipt` on new saved
   memos only, `replaced` and `unchanged` with no receipt, and optional `notice`), the
-  error `next` actions, the retired calls refused, and limits. `/support` gives the support address, the security-report line ("To
+  transcript tools (`list_transcripts`, `search_transcripts`, `get_transcript`: their
+  access switch, inputs, outputs and errors, [mcp](mcp.md#the-transcript-tools)), the
+  error `next` actions, the retired calls refused, and limits (the transcript inputs'
+  ranges and the 40 KiB result are held to the code by the periods-and-limits check). `/support` gives the support address, the security-report line ("To
   report a security issue, email support@meetmilton.com."), what to include, and how to
   delete an account. Both are linked from the footer.
 - Every page's header holds the brand, "How it works", "Pricing" and a "Sign in" text link

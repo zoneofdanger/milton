@@ -80,9 +80,10 @@ public actor TranscriptSyncEngine {
         /// Whether the app reads the journal again after a sync (`AppModel.syncNow`): always,
         /// except after the idle pass's (`background`, which read it just before) when a pass
         /// that went through says it touched nothing. A pass that failed (`report` nil) may
-        /// have applied pages before it threw, so it reads.
+        /// have applied pages before it threw, and one that did not complete may not count all
+        /// it did (a cancelled run answers an empty report), so both read.
         public static func shouldRefresh(background: Bool, report: Report?) -> Bool {
-            !(background && report?.touchedNothing == true)
+            !(background && report.map { $0.complete && $0.touchedNothing } == true)
         }
 
         /// Two passes of one run as one report.

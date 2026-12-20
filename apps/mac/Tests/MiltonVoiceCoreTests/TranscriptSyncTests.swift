@@ -504,6 +504,9 @@ final class TranscriptSyncTests: TempDirTestCase {
                                                           auth: StaticAuth())).syncNow()
         XCTAssertFalse(TranscriptSyncEngine.Report.shouldRefresh(background: true, report: idle))
         XCTAssertTrue(TranscriptSyncEngine.Report.shouldRefresh(background: false, report: idle))
+        // A run that stopped (here cancelled: an empty report) may have applied what it
+        // does not count, so even the idle pass reads.
+        XCTAssertTrue(TranscriptSyncEngine.Report.shouldRefresh(background: true, report: TranscriptSyncEngine.Report()))
     }
 
     /// Sync Now's replay of a parked item starts just before it, not at 0, and stops once

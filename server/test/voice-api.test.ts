@@ -1257,6 +1257,48 @@ test("a deletion waits for writes to settle while a removed recording still hold
   }
 });
 
+test("once a deletion is confirmed the account lock makes no voice_accounts row, even for a writer whose transaction commits after it refuses", async () => {
+  const f = await voiceFixture();
+  try {
+    const { userId, token } = await f.account("voice-confirmed-no-row");
+    const accounts = async () =>
+      (
+        await f.local.db.query(
+          sql`SELECT 1 FROM voice_accounts WHERE user_id=${userId}`,
+        )
+      ).length;
+    expect(await accounts()).toBe(0);
+    await f.local.db.query(
+      sql`INSERT INTO milton_app.lifecycle(operation_id,issuer,subject,incarnation,user_id,requester_hash,kind,progress)
+        VALUES(${crypto.randomUUID()}::uuid,'fixture','voice-confirmed-no-row','1',${userId},${"0".repeat(64)},'delete','stripe-ended')`,
+    );
+    expect(await f.call(token, "GET", "/v1/settings")).toMatchObject({
+      status: 403,
+      body: { error: "account_unavailable" },
+    });
+    // A stage's lock answers instead of refusing, and its transaction
+    // commits: still no row, so nothing makes the deletion need a purge.
+    const task = await f.worker(
+      new Request("http://worker.example/internal/voice/tasks/transcribe", {
+        method: "POST",
+        headers: {
+          [WORKER_SECRET_HEADER]: WORKER_SECRET,
+          "Content-Type": "application/json",
+        },
+        body: JSON.stringify({
+          user_id: userId,
+          recording_id: crypto.randomUUID(),
+          stage_version: 1,
+        }),
+      }),
+    );
+    expect(await task.json()).toEqual({ status: "account_unavailable" });
+    expect(await accounts()).toBe(0);
+  } finally {
+    await f.local.dispose();
+  }
+});
+
 test("a pre-erase whose abort fails answers a fault and still forgets the uploads it ended, keeping the failed one for its retry", async () => {
   const f = await voiceFixture();
   const logged = spyOn(console, "error").mockImplementation(() => {});

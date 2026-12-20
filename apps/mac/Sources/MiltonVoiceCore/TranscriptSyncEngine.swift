@@ -313,6 +313,10 @@ public actor TranscriptSyncEngine {
                 // comes after the cursor.
                 var replay = oldest - 1
                 var unseen = Set(parked.keys)
+                // Each replayed item's bookkeeping is a full commit of its own, not `bookkeep`:
+                // the cursor never moves past an item already behind it, so no page commit makes
+                // it durable, and a power cut would leave it parked with its old library row
+                // until the next Sync Now. Only parked items replay, so the barriers are few.
                 while replay < cursor, !unseen.isEmpty {
                     guard let page = try await fetch(after: replay) else { return report }
                     report.pages += 1
@@ -322,7 +326,7 @@ public actor TranscriptSyncEngine {
                         guard try stillValid() else { return report }
                         do {
                             let applied = try apply(item, into: &report, scope: scope)
-                            if !(try bookkeep(scope) {
+                            if !(try journal.ifSyncScope(scope) {
                                 try record(item, applied, scope)
                                 try journal.clearSyncFailure(item.id, in: scope)
                             }) { return report }
@@ -330,7 +334,7 @@ public actor TranscriptSyncEngine {
                             return report
                         } catch {
                             if isSystemicStorageError(error) { throw error }
-                            guard try bookkeep(scope, {
+                            guard try journal.ifSyncScope(scope, {
                                 try record(item, nil, scope)
                                 try journal.noteSyncFailure(item.id, syncSeq: item.syncSeq, error: "\(error)", in: scope)
                             }) else { return report }
@@ -414,7 +418,8 @@ public actor TranscriptSyncEngine {
     /// `scope` only, committed without a disk barrier of its own: the page's cursor commit
     /// makes it durable, and a page cut short by a crash is replayed from the cursor, which
     /// rebuilds it. A first sync of hundreds of transcripts then waits on one barrier per page
-    /// instead of several per transcript.
+    /// instead of several per transcript. Not for Sync Now's replay of parked items, which are
+    /// behind the cursor.
     private func bookkeep(_ scope: RecoveryJournal.SyncScope, _ body: () throws -> Void) throws -> Bool {
         try journal.withoutCommitBarrier { try journal.ifSyncScope(scope, body) }
     }

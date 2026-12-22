@@ -45,6 +45,8 @@ Local commands and landing content are in [apps/site/README.md](../apps/site/REA
   Vercel Analytics, and sets `theme-color` (`#eeeae1`), `apple-touch-icon`
   (`/apple-touch-icon.png`), Open Graph image metadata (`1200×630` `/og-image.png`) and
   a `summary_large_image` Twitter card.
+- The company name in the shared footer's copyright line links to the operator's own
+  site, `https://www.zoneofdanger.com/`.
 - `/for-agents` serves a static product briefing, alternatives, the two tools, when
   memos are saved, export, price, evidence limits and an optional first writing task in
   the initial HTML.

@@ -403,13 +403,17 @@ only in its own state.
   Now fetches parked items again without moving the cursor back. A systemic storage error
   (unwritable folder, read-only volume, out of space, SQLite) stops the page.
 - Each item's bookkeeping commits after its file is written; the page's cursor commit
-  makes the page durable, and a page cut short is applied again.
+  makes the page durable, and a page cut short is applied again. A parked item Sync Now
+  applies again is already behind the cursor, so its bookkeeping is a durable commit of
+  its own.
 - Cursor, manifest and failed items belong to one account and folder. Switching either
   cancels any running sync and starts the new pair's once the old run has stopped; a pair
   never synced starts from the beginning, and switching back carries on.
-- A sync engine that could not be made is made by the next sync that needs it. A sync that
-  could not run, or stopped part way (`Report.complete` false), says so and never reads as
-  done.
+- A sync engine that could not be made is made by the next sync that needs it. A run ends
+  one of three ways (`Report.ending`): `complete`, `held` by a failing item with pages left,
+  or `stopped` part way without an error (account or folder changed, cancelled, replaced). A
+  sync that could not run, or did not complete, says so and never reads as done; a stopped
+  one says the folder or account changed, even after an item failed.
 - Each recording has one file, `YYYY/MM/YYYY-MM-DD-HHmm-<first 8 of its id>.md` in the
   Mac's time zone when first written, so a retitle keeps it, written via a temp file,
   `fsync` and `rename()`.

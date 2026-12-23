@@ -39,6 +39,7 @@ import {
   sttRawPrefix,
   type GcsClient,
 } from "./gcs";
+import { STT_WRITE_TIMEOUT_MS } from "./config";
 import { inPool } from "./pool";
 import { PURGE_BUDGET_MS } from "./purge-client";
 import { WORKER_SECRET_HEADER, type TaskQueue } from "./tasks";
@@ -85,6 +86,8 @@ export type VoiceWorkerSecrets = {
  * request at 900 s, and around the stage come:
  * - before it, acquire: one transaction whose statements are each bounded by
  *   the voice login's 30 s statement timeout (10 s lock timeout); 30 s;
+ * - at it, the keep of a reply that arrived just before it, which the
+ *   deadline does not stop (transcribe.ts, keep): STT_WRITE_TIMEOUT_MS, 20 s;
  * - after it, the publish: one transaction of about ten statements, each
  *   bounded the same way. It takes well under a second on a normal day; 60 s
  *   is a budget, not a bound, as each statement could in principle take 30 s.
@@ -95,12 +98,13 @@ export type VoiceWorkerSecrets = {
  *   audio: two transactions of two or three short statements (its claim
  *   before the deletes, its record after), 30 s, a budget like the
  *   publish's, each statement bounded the same way: 80 s.
- * 30 + 690 + 60 + 80 = 860 s, 40 s inside Cloud Run's limit. */
+ * 30 + 690 + 20 + 60 + 80 = 880 s, 20 s inside Cloud Run's limit. */
 export const STAGE_TIMEOUT_MS = 690_000;
-/** The rest of a stage's request, as above: acquire, then the publish or
- * release, then cleanup. STAGE_TIMEOUT_MS plus this stays inside the
- * worker's request timeout (server/deploy/voice-runtime.json, tested). */
-export const STAGE_TAIL_MS = 30_000 + 60_000 + 80_000;
+/** The rest of a stage's request, as above: acquire, a reply's keep, then
+ * the publish or release, then cleanup. STAGE_TIMEOUT_MS plus this stays
+ * inside the worker's request timeout (server/deploy/voice-runtime.json,
+ * tested). */
+export const STAGE_TAIL_MS = 30_000 + STT_WRITE_TIMEOUT_MS + 60_000 + 80_000;
 /** Every storage delete after a publish (the windows' copies and, under
  * delete_after_stt, the audio) shares this; what is left is the reaper's. */
 export const CLEANUP_STORAGE_MS = 40_000;
@@ -601,6 +605,19 @@ export function createVoiceWorker(
     // did stays done. A storage call timed out or stopped once the budget is
     // spent is not finished, not a fault.
     const stop = AbortSignal.timeout(PURGE_BUDGET_MS);
+    /** Thrown in place of a storage call's failure when the budget stopped
+     * it, read as that call fails. inPool throws the upload ending's first
+     * failure only once the endings beside it settle, by when the budget may
+     * be spent, so one that failed with budget left would read as not
+     * finished. A prefix's deletes are one call here. */
+    const stopped = new Error("stopped_by_budget");
+    const storage = async <T>(call: () => Promise<T>) => {
+      try {
+        return await call();
+      } catch (error) {
+        throw stoppedByBudget(error, stop.aborted || spent()) ? stopped : error;
+      }
+    };
     // Only a deletion of this account at this phase's step: anything else
     // touches nothing.
     if (!(await store.verifyPurgeOperation(operationId, userId, phase)))
@@ -622,14 +639,15 @@ export function createVoiceWorker(
           async (n) => {
             const { id, uris } = marked.sessions[n]!;
             for (const uri of uris)
-              await deps.gcs.abortUploadSession(uri, { signal: stop });
+              await storage(() =>
+                deps.gcs.abortUploadSession(uri, { signal: stop }),
+              );
             ended.push(id);
           },
           { canStart: () => !spent() },
         );
       } catch (error) {
-        if (stoppedByBudget(error, stop.aborted || spent()))
-          return unfinished();
+        if (error === stopped) return unfinished();
         throw error;
       } finally {
         if (ended.length) await store.clearUploadSessions(userId, ended);
@@ -653,10 +671,11 @@ export function createVoiceWorker(
         if (spent()) return unfinished();
         let prefixResult;
         try {
-          prefixResult = await deps.gcs.deletePrefix(prefix, { signal: stop });
+          prefixResult = await storage(() =>
+            deps.gcs.deletePrefix(prefix, { signal: stop }),
+          );
         } catch (error) {
-          if (stoppedByBudget(error, stop.aborted || spent()))
-            return unfinished();
+          if (error === stopped) return unfinished();
           throw error;
         }
         remaining += prefixResult.remaining;

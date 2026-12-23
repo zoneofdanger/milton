@@ -23,6 +23,37 @@ Earlier records are in git history: the last runbook holding them is at commit 4
 (`git show 492b96a:server/deploy/README.md`), and the runbook's later versions are in
 `git log -p server/deploy/README.md` until 2026-11-10, when this file began.
 
+## 2026-12-23: Quiet speech is transcribed (`milton-voice-worker-quiet-5bf35f0`, PR #316)
+
+- **#316 (`5bf35f09`), the voice worker only, with Peter's go on 2026-12-23 to merge and
+  release it.** The first real recording through the Mac app came back empty: the speech
+  gate wanted sound over a fixed -40 dBFS and the speech averaged about -50. The gate now
+  follows each minute's own noise ([voice](voice.md)). No schema step, no secret change;
+  the voice API, app, MCP, admission, the jobs, auth and the site were not released (the
+  only other server code on main since `646d5eed` is #304's comments and schema file).
+- **Before:** the tree of `5bf35f09` equals the branch's last commit `989ad35e`, on which
+  `check-types`, `format:check` and `agent-docs check` exited 0 and 433 tests passed, 0
+  failed; CI passed (4 of 4). `voice-runtime.ts`: `ok`, exit 0. The worker served
+  `milton-voice-worker-harden-646d5ee`.
+- **Image:** `sha256:7a080075f8c196d271d88eb605bcf14e06ee1772089bbe5e1640a16b57d2607a`
+  (tagged `runtime:server-quiet-5bf35f0`; amd64 `sha256:b2a231de…`), built from a clean
+  export of `5bf35f09`; Node v26.14.0, user `node`.
+- **Deploy:** staged with `--no-traffic`, its command, limits, secrets, service account
+  and maximum instances read back equal to the old revision's, 403 without a token; all
+  traffic at 17:04:36Z. After it: `voice-runtime.ts` `ok`, `/health` 200, `/v1/sync` 401
+  with no credential.
+- **Validation:** before the release, 16 paid calls on synthetic clips (912 s of audio):
+  quiet speech came back as words, and nine one-minute runs of typing, breathing and a
+  fan starting returned none. After it, a real 15 s mic recording at the same low input
+  volume was transcribed (1.9 s) and summarized (2.5 s), and read back through MCP as
+  `ready`.
+- **Gate** at 17:15Z: 0 alerts open or opened since 17:04:36Z; reap passes 200 at 17:05Z,
+  17:10Z and 17:15Z; no `ERROR` on the voice services; no request on the old worker.
+- **Rollback:** the worker's traffic to `milton-voice-worker-harden-646d5ee`; no data
+  changes. Quiet speech is then missed again.
+- **Not observed:** typing, breathing or speaker echo from a real room, a long call's
+  extra windows, and the cost change on real calls.
+
 ## 2026-12-18: Voice drops (Drizzle `0021`), and the app loses its worker access
 
 Step 14 of the voice hardening release below, with Peter's go on 2026-12-18 ("Run it

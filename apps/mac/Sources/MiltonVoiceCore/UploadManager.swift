@@ -496,7 +496,9 @@ public actor UploadManager {
             let isFinal = end == total
             var req = URLRequest(url: try pinned(row.uploadURL))
             req.httpMethod = "PUT"
-            req.setValue("bytes \(offset)-\(end - 1)/\(isFinal ? String(total) : "*")", forHTTPHeaderField: "Content-Range")
+            // The total is known, so every chunk states it: Cloud Storage's documented form
+            // for a known size. The session was opened with that length declared.
+            req.setValue("bytes \(offset)-\(end - 1)/\(total)", forHTTPHeaderField: "Content-Range")
             if isFinal { req.setValue("crc32c=\(row.crc32c)", forHTTPHeaderField: "x-goog-hash") }
             req.httpBody = try readRange(row.flacPath, offset..<end)
             do {

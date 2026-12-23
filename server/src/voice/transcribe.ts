@@ -498,14 +498,16 @@ export async function transcribeRecording(
    * write given STT_WRITE_TIMEOUT_MS from before that check (store.ts), so
    * one that passed the check lands, if at all, within the time a deletion
    * waits for before it confirms the storage gone (ACCOUNT_SETTLE_SECONDS,
-   * RECORDING_SETTLE_SECONDS). */
+   * RECORDING_SETTLE_SECONDS). `stage`: the stage's deadline, which also
+   * stops it; a kept reply passes none (keep). */
   const guardedWrite = async (
     object: string,
     bytes: Uint8Array,
+    stage: AbortSignal | undefined,
     options: { contentType?: string } = {},
   ) => {
     const limit = AbortSignal.timeout(STT_WRITE_TIMEOUT_MS);
-    const bounded = signal ? AbortSignal.any([signal, limit]) : limit;
+    const bounded = stage ? AbortSignal.any([stage, limit]) : limit;
     await ensureActive();
     bounded.throwIfAborted();
     await deps.gcs.write(object, bytes, { ...options, signal: bounded });
@@ -570,11 +572,17 @@ export async function transcribeRecording(
         );
     /** A kept reply, written as a guarded write. A lost lease (the
      * recording or account going) is thrown; any other failure only means
-     * a retry pays for the window again, so it is logged (class and code). */
+     * a retry pays for the window again, so it is logged (class and code).
+     * The reply has arrived and was paid for, so the stage's deadline does
+     * not stop its keep: only the write's own bound does (worker.ts,
+     * STAGE_TAIL_MS). */
     const keep = (body: KeptWindow) =>
-      guardedWrite(kept, new TextEncoder().encode(JSON.stringify(body)), {
-        contentType: "application/json",
-      }).then(
+      guardedWrite(
+        kept,
+        new TextEncoder().encode(JSON.stringify(body)),
+        undefined,
+        { contentType: "application/json" },
+      ).then(
         () => true,
         (error: unknown) => {
           if (error instanceof LeaseLostError) throw error;
@@ -587,9 +595,14 @@ export async function transcribeRecording(
         await guardedWrite(
           object,
           encodeFlacVerbatim(sent.pcm(track.samples!)),
+          signal,
         );
       }
       await ensureActive();
+      // The time left checked again right before the call: the kept read,
+      // the window's write and the lease check since the pool's (or a
+      // piece's) check may have spent what the call needs.
+      if (!timeFor(sentMs(w))) throw new DeadlineError();
       let transcript;
       try {
         transcript = await deps.provider.transcribeTrack({

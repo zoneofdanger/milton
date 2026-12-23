@@ -283,7 +283,8 @@ only in its own state.
 
 - `POST /v1/recordings` declares each track's size and CRC32C. Each track goes to its
   Cloud Storage resumable session in 8 MiB `PUT`s (`UploadManager.chunkSize`, a multiple of
-  Cloud Storage's 256 KiB unit), the last carrying `x-goog-hash: crc32c=`. A dropped
+  Cloud Storage's 256 KiB unit), each stating the track's total size in `Content-Range`
+  and the last carrying `x-goog-hash: crc32c=`. A dropped
   connection, and any session opened before this pass, resumes from a `bytes */N` probe,
   so no byte goes twice. Three 308s in a row that do not move the offset stop the upload
   (`maxStalledResponses`). A `PUT` cut short by cancelling is never retried.

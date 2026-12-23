@@ -316,7 +316,9 @@ final class FakeVoiceBackend: HTTPTransport, @unchecked Sendable {
             throw URLError(.networkConnectionLost)
         }
         s.data.append(body.dropFirst(Int(Int64(s.data.count) - first)))
-        if cr?.total == nil {
+        // A chunk that leaves the object short of its declared size is not the last one,
+        // whether it states the total or `*`.
+        if cr?.total == nil || Int64(s.data.count) < s.total {
             guard body.count % (256 * 1024) == 0 else { return (Data(), http(url, 400)) }
             sessions[sid] = s
             note("PUT \(first)-\(last) -> 308")

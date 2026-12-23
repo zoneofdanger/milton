@@ -2922,9 +2922,49 @@ test("a transient finalize failure never deletes a concurrent retry's audio, whi
   }
 });
 
+/** Runs the real transcribeRecording on a dual-track call of tones, the
+ * provider returning these words for each track. */
+async function transcribedCall(
+  durationMs: number,
+  spans: Record<"mic" | "system", [number, number][]>,
+  heard: Record<"mic" | "system", TranscribedUtterance>,
+) {
+  const gcs = fakeGcs();
+  const tracks = (["mic", "system"] as const).map((role) => {
+    const bytes = toneFlac(durationMs, spans[role]);
+    gcs.put(`audio/${role}.flac`, bytes);
+    return {
+      role,
+      object: `audio/${role}.flac`,
+      bytes: bytes.byteLength,
+      duration_ms: durationMs,
+    };
+  });
+  const provider: TranscriptionProvider = {
+    id: "gemini",
+    async transcribeTrack(input) {
+      return {
+        provider: "gemini",
+        model: "fixture-transcribe",
+        audioSeconds: input.durationMs / 1000,
+        utterances: [heard[input.trackRole]],
+      };
+    },
+  };
+  return transcribeRecording(
+    { gcs: gcs.client, provider },
+    {
+      userId: "fixture-user",
+      recordingId: "3f2b8c1e-7a4d-4e2f-9b6a-0c1d2e3f4a5b",
+      personRetries: 0,
+      tracks,
+    },
+  );
+}
+
 test("a call returned as one part per track is stored as alternating turns, bleed tagged per turn", async () => {
   // One part per track, as gemini-3.5-transcribe returned on 2026-12-16;
-  // the mic also heard the remote's "Great news" and "Can you send it
+  // the mic also heard the remote's "Great news Sam" and "Can you send it
   // Friday" (echoes), the second with the person's reply right after it.
   const part = (lines: [number, string][]): TranscribedUtterance => {
     const words = lines.flatMap(([at, line]) =>
@@ -2946,75 +2986,37 @@ test("a call returned as one part per track is stored as alternating turns, blee
     mic: part([
       [0, "Morning Sam quick update"],
       [3_400, "The Ridgeway order shipped Monday"],
-      [5_850, "Great news"],
+      [5_850, "Great news Sam"],
       [9_000, "Next is the review"],
       [14_050, "Can you send it Friday"],
       [16_500, "Yes Friday works"],
     ]),
     system: part([
       [1_800, "Morning go ahead"],
-      [5_800, "Great news"],
+      [5_800, "Great news Sam"],
       [11_000, "Thanks Sam"],
       [14_000, "Can you send it Friday"],
     ]),
   };
-  const gcs = fakeGcs();
-  const tracks = (
-    [
-      [
-        "mic",
-        [
-          [0, 1_500],
-          [3_400, 5_300],
-          [5_850, 6_550],
-          [9_000, 10_500],
-          [14_050, 15_950],
-          [16_500, 17_600],
-        ],
-      ],
-      [
-        "system",
-        [
-          [1_800, 2_900],
-          [5_800, 6_500],
-          [11_000, 11_700],
-          [14_000, 15_900],
-        ],
-      ],
-    ] as const
-  ).map(([role, spans]) => {
-    const bytes = toneFlac(
-      19_000,
-      spans.map(([a, b]) => [a, b]),
-    );
-    gcs.put(`audio/${role}.flac`, bytes);
-    return {
-      role,
-      object: `audio/${role}.flac`,
-      bytes: bytes.byteLength,
-      duration_ms: 19_000,
-    };
-  });
-  const provider: TranscriptionProvider = {
-    id: "gemini",
-    async transcribeTrack(input) {
-      return {
-        provider: "gemini",
-        model: "fixture-transcribe",
-        audioSeconds: input.durationMs / 1000,
-        utterances: [heard[input.trackRole]],
-      };
-    },
-  };
-  const result = await transcribeRecording(
-    { gcs: gcs.client, provider },
+  const result = await transcribedCall(
+    19_000,
     {
-      userId: "fixture-user",
-      recordingId: "3f2b8c1e-7a4d-4e2f-9b6a-0c1d2e3f4a5b",
-      captureMode: "dual_track",
-      personRetries: 0,
-      tracks,
+      mic: [
+        [0, 1_500],
+        [3_400, 5_300],
+        [5_850, 6_950],
+        [9_000, 10_500],
+        [14_050, 15_950],
+        [16_500, 17_600],
+      ],
+      system: [
+        [1_800, 2_900],
+        [5_800, 6_900],
+        [11_000, 11_700],
+        [14_000, 15_900],
+      ],
     },
+    heard,
   );
   expect(
     result.segments.map((s) => [
@@ -3027,14 +3029,12 @@ test("a call returned as one part per track is stored as alternating turns, blee
     ["mic", 0, "Morning Sam quick update", false],
     ["system:speaker_1", 1_800, "Morning go ahead", false],
     ["mic", 3_400, "The Ridgeway order shipped Monday", false],
-    ["system:speaker_1", 5_800, "Great news", false],
-    // Tagged on its own: the whole mic run, mostly the person's speech,
-    // would not have been.
-    ["mic", 5_850, "Great news", true],
+    ["system:speaker_1", 5_800, "Great news Sam", false],
+    ["mic", 5_850, "Great news Sam", true],
     ["mic", 9_000, "Next is the review", false],
     ["system:speaker_1", 11_000, "Thanks Sam", false],
     ["system:speaker_1", 14_000, "Can you send it Friday", false],
-    // Cut from the reply, which the whole turn would have taken with it.
+    // Cut from the reply in the same turn.
     ["mic", 14_050, "Can you send it Friday", true],
     ["mic", 16_500, "Yes Friday works", false],
   ]);
@@ -3044,6 +3044,49 @@ test("a call returned as one part per track is stored as alternating turns, blee
   ]);
   // Splitting changes no billing: one 19 s track billed.
   expect(result.billed_seconds).toBe(19);
+});
+
+test("on headphones, everything said over a remote who never pauses is stored as the person's", async () => {
+  // Two real gemini-3.5-transcribe replies to synthetic speech (fictional),
+  // cut to 14 s: word|start|end, in tenths of a second.
+  const reply = (line: string): TranscribedUtterance => {
+    const words = line.split(" ").map((word) => {
+      const [text, start, end] = word.split("|") as [string, string, string];
+      return { text, startMs: +start * 100, endMs: +end * 100 };
+    });
+    return {
+      speakerLabel: "spk:0",
+      startMs: words[0]!.startMs,
+      endMs: words.at(-1)!.endMs,
+      text: words.map((word) => word.text).join(" "),
+      words,
+    };
+  };
+  const system = reply(
+    "Welcome|0|4 back|4|6 to|6|7 the|7|8 Garden|8|12 Show.|12|18 Today|19|22 we|22|24 are|24|25 looking|25|28 at|28|30 raised|30|33 beds|33|38 and|39|41 why|41|43 so|43|45 many|45|48 of|48|49 them|49|51 fail|51|54 in|54|54 the|54|56 first|56|59 summer.|59|64 The|65|66 most|66|69 common|69|73 mistake|73|77 is|77|78 filling|78|82 the|82|83 bed|83|85 with|85|87 cheap|87|89 topsoil.|89|98 It|99|100 packs|100|104 down|104|106 hard,|106|112 water|112|115 runs|115|118 off|118|120 the|120|121 surface,|121|128 and|129|130 the|130|131 roots|131|134 never|134|137 spread.|137|143",
+  );
+  const mic = reply(
+    "I|30|31 need|31|34 to|34|36 call|36|40 the|40|41 plumber|41|45 about|45|48 the|48|50 kitchen|50|55 sink.|55|58 Remind|110|115 me|115|117 to|117|118 book|118|121 the|121|122 flight|122|126 to|126|127 Denver|127|131 on|131|133 Thursday.|133|140",
+  );
+  const { segments } = await transcribedCall(
+    15_000,
+    {
+      mic: [
+        [3_000, 5_800],
+        [11_000, 14_000],
+      ],
+      system: [[0, 14_300]],
+    },
+    { mic, system },
+  );
+  expect(
+    segments
+      .filter((s) => s.speaker === "mic")
+      .map((s) => [s.text, s.bleed_suppressed]),
+  ).toEqual([
+    ["I need to call the plumber about the kitchen sink.", false],
+    ["Remind me to book the flight to Denver on Thursday.", false],
+  ]);
 });
 
 test("publish stores no mic echo of the system track", async () => {
@@ -3062,7 +3105,11 @@ test("publish stores no mic echo of the system track", async () => {
           startMs: 200,
           endMs: 1600,
           text: line,
-          words: [],
+          words: line.split(" ").map((text, i) => ({
+            text,
+            startMs: 200 + i * 230,
+            endMs: 400 + i * 230,
+          })),
         },
       ],
     });
@@ -3174,7 +3221,6 @@ test("after a long pause a window sends the 30 s before the cut spliced to the n
     {
       userId: "fixture-user",
       recordingId: "3f2b8c1e-7a4d-4e2f-9b6a-0c1d2e3f4a5b",
-      captureMode: "mic_only",
       personRetries: 0,
       tracks: [
         {
@@ -3279,7 +3325,6 @@ test("a spliced window cut off is split, and split again, over the speech it sen
     {
       userId: "fixture-user",
       recordingId: "8d1c2b3a-4e5f-4a6b-9c7d-0e1f2a3b4c5d",
-      captureMode: "mic_only",
       personRetries: 0,
       tracks: [
         {
@@ -3356,7 +3401,6 @@ test("a kept window is read past fields it does not know; one of another version
       {
         userId: "fixture-user",
         recordingId: "3f2b8c1e-7a4d-4e2f-9b6a-0c1d2e3f4a5b",
-        captureMode: "mic_only",
         personRetries: 0,
         tracks: [
           {

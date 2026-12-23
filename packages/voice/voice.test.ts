@@ -19,13 +19,11 @@ import {
 import {
   detectSpeech,
   frameDbfs,
-  overlapTags,
   planWindows,
   sentMs,
   separateEcho,
   splitTurns,
   stitchSpeakers,
-  tagBleed,
 } from "./src/stt/energy-gate.ts";
 import {
   createGeminiTranscriptionProvider,
@@ -435,32 +433,6 @@ describe("energy gate", () => {
     expect(split.map((u) => u.text)).toEqual(["one two", "three four five"]);
   });
 
-  test("mic speech during system audio, or within 200 ms after it, is tagged as bleed", () => {
-    const system = concat(
-      tone(1_000, null),
-      tone(1_000, -30),
-      tone(2_000, null),
-    );
-    const tags = overlapTags(system);
-    expect(tags.length).toBe(200);
-    expect(tags[49]).toBe(0);
-    expect(tags[50]).toBe(1);
-    expect(tags[109]).toBe(1); // 180 ms after the system went quiet
-    expect(tags[111]).toBe(0);
-    expect(
-      tagBleed(
-        [
-          { startMs: 1_100, endMs: 1_900 }, // during the system's audio
-          { startMs: 2_500, endMs: 3_500 }, // after it
-          { startMs: 1_900, endMs: 2_700 }, // under half overlapped
-        ],
-        tags,
-      ),
-    ).toEqual([true, false, false]);
-    // Quiet system noise below -50 dBFS tags nothing.
-    expect(overlapTags(tone(1_000, -55)).some((tag) => tag === 1)).toBe(false);
-  });
-
   describe("turns", () => {
     /** One provider part: words of 300 ms, 100 ms apart, from each line's
      * start, all lines under one label. */
@@ -632,20 +604,11 @@ describe("energy gate", () => {
     });
 
     describe("echo in a turn", () => {
-      /** The tags of a system track sounding while its words are said. */
-      const tagsOf = (system: TranscribedUtterance, endMs = 60_000) => {
-        const tags = new Uint8Array(endMs / 20);
-        for (const w of system.words)
-          tags.fill(1, Math.floor(w.startMs / 20), (w.endMs + 200) / 20);
-        return tags;
-      };
-      const quiet = new Uint8Array(3_000);
       const pieces = (
         mic: TranscribedUtterance,
         system: TranscribedUtterance,
-        tags = tagsOf(system),
       ) => {
-        const out = separateEcho([mic], [system], tags);
+        const out = separateEcho([mic], [system]);
         // Whatever is cut, the words in order are the original's.
         expect(out.flatMap(({ turn }) => turn.words)).toEqual(mic.words);
         return out.map(({ turn, bleed }) => [turn.text, bleed]);
@@ -653,37 +616,25 @@ describe("energy gate", () => {
       const ask = "Can you send the Ridgeway invoice by Friday"; // ends 5,100
       const remote = run("spk:0", [[2_000, ask]]);
 
-      test("a reply soon after the remote's echo is cut from it and kept, however short, at any system level", () => {
+      test("a reply soon after the remote's echo is cut from it and kept, however short", () => {
         for (const reply of [
           "Yes Friday works",
           "Yes I will send it tonight and copy Marcus on the thread so he sees it too",
         ])
           // At 5,120 ms no pause marks the change; at 5,700 one does.
           for (const at of [5_120, 5_700])
-            for (const tags of [undefined, quiet])
-              expect(
-                pieces(
-                  run("spk:0", [
-                    [2_015, ask],
-                    [at, reply],
-                  ]),
-                  remote,
-                  tags,
-                ),
-              ).toEqual([
-                [ask, true],
-                [reply, false],
-              ]);
-        // Echo too misheard to match: a pause still frees the reply.
-        expect(
-          pieces(
-            run("spk:0", [
-              [2_015, "Hand shoe sent a rich way in voice"],
-              [5_700, "Yes Friday works"],
-            ]),
-            remote,
-          ).at(-1),
-        ).toEqual(["Yes Friday works", false]);
+            expect(
+              pieces(
+                run("spk:0", [
+                  [2_015, ask],
+                  [at, reply],
+                ]),
+                remote,
+              ),
+            ).toEqual([
+              [ask, true],
+              [reply, false],
+            ]);
       });
 
       test("a misheard word goes with the echo around it; the person's own word there does not", () => {
@@ -697,8 +648,55 @@ describe("energy gate", () => {
           ).filter(([, bleed]) => !bleed);
         const reply = ["Yes I will send it tonight and copy Marcus too", false];
         expect(heard("Bridgewell")).toEqual([reply]);
-        // This turn is mostly the person's, so today's rule kept the word.
         expect(heard("yeah")).toEqual([["yeah", false], reply]);
+        // Nor theirs that happen to look alike, two words for one or one for
+        // two: only a single word is taken as misheard.
+        for (const [said, before, mine, after] of [
+          ["I think it is fine with me", "I think it", "I see", "fine with me"],
+          [
+            "you know and I might send it Monday",
+            "you know and",
+            "right",
+            "send it Monday",
+          ],
+        ] as const) {
+          const at = 2_000 + 400 * (said.split(" ").length - 3);
+          expect(
+            pieces(
+              run("spk:0", [
+                [2_015, before],
+                [3_215, mine],
+                [at + 15, after],
+              ]),
+              run("spk:0", [[2_000, said]]),
+            ),
+          ).toEqual([
+            [before, true],
+            [mine, false],
+            [after, true],
+          ]);
+        }
+        // A compound cut in two, as a real reply had it, or joined.
+        expect(
+          pieces(
+            run("spk:0", [
+              [2_015, "fill it with cheap top"],
+              [3_800, "soil"],
+              [4_015, "today"],
+            ]),
+            run("spk:0", [[2_000, "fill it with cheap topsoil today"]]),
+          ),
+        ).toEqual([["fill it with cheap top soil today", true]]);
+        expect(heard("oh yeah")).toEqual([["oh yeah", false], reply]);
+        expect(
+          pieces(
+            run("spk:0", [
+              [2_015, "filling the bed with topsoil"],
+              [4_415, "it packs"],
+            ]),
+            run("spk:0", [[2_000, "filling the bed with top soil it packs"]]),
+          ),
+        ).toEqual([["filling the bed with topsoil it packs", true]]);
       });
 
       test("two words in common are no echo, three are; nor are words far off, or heard before the system", () => {
@@ -710,25 +708,24 @@ describe("energy gate", () => {
               [6_000, long],
             ]),
             remote,
-            quiet,
           )[0]![1] === false;
         expect(kept("Can you", 2_015)).toBe(true);
         expect(kept("Can you send", 2_015)).toBe(false);
         // Late: up to 500 ms a word.
         expect(kept(ask, 2_500)).toBe(false);
         expect(kept(ask, 2_501)).toBe(true);
-        // Early: up to 100 ms on average. More is the person's own voice
+        // Early: up to 50 ms on average. More is the person's own voice
         // come back through the call.
-        expect(kept(ask, 1_900)).toBe(false);
-        expect(kept(ask, 1_899)).toBe(true);
+        expect(kept(ask, 1_950)).toBe(false);
+        expect(kept(ask, 1_949)).toBe(true);
         // One word up to 250 ms early, in a run that is not early.
         const jitter = (ms: number) => {
-          const mic = run("spk:0", [[2_015, "Can you send"]]);
+          const mic = run("spk:0", [[2_015, "Can you send the Ridgeway"]]);
           mic.words[0]!.startMs = 2_000 - ms;
-          return separateEcho([mic], [remote], quiet).map((p) => p.bleed);
+          return separateEcho([mic], [remote]).map((p) => p.bleed);
         };
         expect(jitter(250)).toEqual([true]);
-        expect(jitter(251)).toEqual([false]);
+        expect(jitter(251)).toEqual([false, true]);
       });
 
       test("a word the person also says stays theirs, after the echo or before it", () => {
@@ -749,36 +746,27 @@ describe("energy gate", () => {
         const mic = run("spk:0", [[2_015, ask]]);
         const mine = { text: "the", startMs: 3_000, endMs: 3_100 };
         mic.words.splice(3, 0, mine);
-        expect(pieces(mic, remote, quiet)).toEqual([
+        expect(pieces(mic, remote)).toEqual([
           ["Can you send", true],
           ["the", false],
           ["the Ridgeway invoice by Friday", true],
         ]);
       });
 
-      test("without word times, or with no words on the system track, a turn is judged whole", () => {
+      test("without word times, or with no words on the system track, a turn is the person's", () => {
         const untimed = { ...remote, words: [] };
-        const mic = run("spk:0", [
-          [2_015, ask],
-          [5_700, "Yes Friday works"],
+        expect(separateEcho([untimed], [remote])).toEqual([
+          { turn: untimed, bleed: false },
         ]);
-        const cases: [TranscribedUtterance, TranscribedUtterance][] = [
-          [{ ...mic, words: [] }, remote],
-          [mic, untimed],
-        ];
-        for (const [turn, system] of cases) {
-          const [only, ...rest] = separateEcho(
-            [turn],
-            [system],
-            new Uint8Array(3_000).fill(1),
-          );
-          expect(only!.turn).toBe(turn);
-          expect(only!.bleed).toBe(true);
+        for (const system of [[untimed], []]) {
+          const [only, ...rest] = separateEcho([remote], system);
+          expect(only!.turn).toBe(remote);
+          expect(only!.bleed).toBe(false);
           expect(rest).toEqual([]);
         }
       });
 
-      test("on generated calls, every word is kept in order and no word of the person's that the whole-turn rule kept is dropped", () => {
+      test("on generated calls, every word is kept in order and none of the person's is dropped", () => {
         let seed = 7;
         const rand = () => {
           seed = (Math.imul(seed, 1_664_525) + 1_013_904_223) >>> 0;
@@ -792,7 +780,7 @@ describe("energy gate", () => {
         // Said over the remote: none of the remote's words, which said at
         // the same moment no rule could tell from an echo.
         const mine = "yeah right okay hmm sure exactly".split(" ");
-        let rescued = 0;
+        let echoes = 0;
         for (let call = 0; call < 300; call++) {
           const own = new Set<TranscribedWord>();
           const system: TranscribedWord[] = [];
@@ -845,21 +833,15 @@ describe("energy gate", () => {
             [part(mic)],
             [part(system)],
           ]);
-          const tags = pick([quiet, tagsOf(part(system))]);
-          const before = tagBleed(micTurns!, tags);
-          const keptBefore = new Set(
-            micTurns!.flatMap((t, i) => (before[i] ? [] : t.words)),
-          );
-          const out = separateEcho(micTurns!, systemTurns!, tags);
+          const out = separateEcho(micTurns!, systemTurns!);
           expect(out.flatMap(({ turn }) => turn.words)).toEqual(mic);
           for (const { turn, bleed } of out)
-            for (const word of turn.words)
-              if (own.has(word)) {
-                if (bleed) expect(keptBefore.has(word)).toBe(false);
-                else if (!keptBefore.has(word)) rescued++;
-              }
+            if (bleed) {
+              echoes += turn.words.length;
+              expect(turn.words.filter((word) => own.has(word))).toEqual([]);
+            }
         }
-        expect(rescued).toBeGreaterThan(0);
+        expect(echoes).toBeGreaterThan(0);
       });
     });
   });

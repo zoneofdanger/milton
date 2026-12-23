@@ -15,7 +15,6 @@ import { decodeFlac, encodeFlacVerbatim } from "@milton/voice/flac-codec";
 import {
   detectSpeech,
   overlapsSpeech,
-  overlapTags,
   planWindows,
   splitTurns,
   sentMs,
@@ -31,11 +30,7 @@ import {
   type TranscribedUtterance,
   type TranscriptionProvider,
 } from "@milton/voice/stt/provider";
-import {
-  SAMPLE_RATE_HZ,
-  type CaptureMode,
-  type TimeRange,
-} from "@milton/voice/types";
+import { SAMPLE_RATE_HZ, type TimeRange } from "@milton/voice/types";
 import { sttRawObject, sttResultObject, type GcsClient } from "./gcs";
 import { GoogleError } from "./google";
 import { inPool } from "./pool";
@@ -434,7 +429,6 @@ export async function transcribeRecording(
   recording: {
     userId: string;
     recordingId: string;
-    captureMode: CaptureMode;
     tracks: AudioTrack[];
     /** The person's Retries so far (person_retries): an unreadable count
      * kept under another number is not this Retry's. */
@@ -473,7 +467,6 @@ export async function transcribeRecording(
   const order = [...recording.tracks].sort((a, b) =>
     a.role === b.role ? 0 : a.role === "system" ? -1 : 1,
   );
-  let bleedTags: Uint8Array | undefined;
   type Track = {
     role: AudioTrack["role"];
     object: string;
@@ -804,8 +797,6 @@ export async function transcribeRecording(
     free(flac);
     flac = undefined;
     const durationMs = Math.floor(pcm.length / SAMPLES_PER_MS);
-    if (file.role === "system" && recording.captureMode === "dual_track")
-      bleedTags = overlapTags(pcm);
     const gate = detectSpeech(pcm);
     // A silent track is never sent; its samples are let go here.
     if (!gate.hasSpeech) {
@@ -860,14 +851,9 @@ export async function transcribeRecording(
     };
   });
   // Turns are split once every track is stitched, since a split on one track
-  // depends on when the others spoke. Bleed is tagged after, on each piece:
-  // tagging asks whether half a range lies under system audio, and a 52 s
-  // mic block spanning both parties' turns would be judged as a whole, its
-  // own speech and any picked-up remote speech averaged together. A turn can
-  // still hold the remote's echo and the person's reply to it (nothing marks
-  // where the system track stops), so separateEcho cuts out the words both
-  // tracks have. The split reads only words, so the order never changes where
-  // a split falls.
+  // depends on when the others spoke. A mic turn can still hold the remote's
+  // echo and the person's reply to it, so separateEcho then cuts out the
+  // words both tracks have, as bleed.
   const turns = splitTurns(heardByTrack.map((t) => t.utterances));
   heardByTrack.forEach(({ role }, k) => {
     const utterances = turns[k]!.filter((u) => u.text.trim());
@@ -877,10 +863,7 @@ export async function transcribeRecording(
       const system = turns.flatMap((track, j) =>
         heardByTrack[j]!.role === "system" ? track : [],
       );
-      const pieces = bleedTags
-        ? separateEcho(utterances, system, bleedTags)
-        : utterances.map((turn) => ({ turn, bleed: false }));
-      for (const { turn, bleed } of pieces)
+      for (const { turn, bleed } of separateEcho(utterances, system))
         if (turn.text.trim())
           result.segments.push({
             speaker: "mic",

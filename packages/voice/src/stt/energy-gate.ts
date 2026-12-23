@@ -8,10 +8,8 @@
 //   labels are matched to the track's through the words both heard;
 // - the turn splitter: a provider's utterance can hold one speaker's whole run,
 //   so it is broken at word-time silences, chiefly where another track spoke;
-// - the bleed tagger: the mic picks up the call's own audio, so mic speech the
-//   system track overlapped is tagged;
-// - the echo separator: one mic turn can hold the call's audio and the person's
-//   reply, so the words the system track also has are cut out of it.
+// - the echo separator: on speakers the mic picks up the call's own audio, so
+//   the words the system track has too are cut out of the mic's turns.
 // Thresholds are the ones Phase 0 measured (docs/voice.md), except the gate's
 // noise floor and lower bound, measured later on synthetic speech and noise,
 // the turn splitter's, which are chosen and not yet measured, and the echo
@@ -50,20 +48,13 @@ export const GATE_MARGIN_DB = 9;
  * room's own noise is never sent. */
 export const GATE_MAX_DBFS = -40;
 export const GATE_MIN_DBFS = -70;
-/** Overlap tagging: 20 ms frames; system audio above -50 dBFS tags the mic in
- * that frame and the next 200 ms (acoustic delay and reverb). */
-export const BLEED_FRAME_MS = 20;
-export const BLEED_THRESHOLD_DBFS = -50;
-export const BLEED_LOOKBACK_MS = 200;
-/** A mic segment is bleed when at least half its frames are tagged. */
-export const BLEED_MIN_SHARE = 0.5;
 /** Words both windows heard, used to match labels, come from this much audio
  * before each cut. */
 export const WINDOW_OVERLAP_MS = 30_000;
 
 /** Frame energies in dBFS: 10 log10 of the mean square of samples scaled to
  * [-1, 1), floored at -120 for digital silence. A typed array: a 4-hour
- * track has 720,000 frames of 20 ms. */
+ * track has 480,000 frames of 30 ms. */
 export function frameDbfs(
   pcm: Int16Array,
   frameMs: number,
@@ -480,45 +471,6 @@ export function splitTurns(
   });
 }
 
-/** Per 20 ms frame of the system track, 1 where mic audio in that frame may
- * be the call's own sound: system audio above the threshold in that frame or
- * in the lookback before it; else 0. One byte a frame, held for the whole
- * stage. */
-export function overlapTags(
-  systemPcm: Int16Array,
-  {
-    sampleRate = SAMPLE_RATE_HZ,
-    thresholdDbfs = BLEED_THRESHOLD_DBFS,
-    lookbackMs = BLEED_LOOKBACK_MS,
-  } = {},
-): Uint8Array {
-  const db = frameDbfs(systemPcm, BLEED_FRAME_MS, sampleRate);
-  const lookback = Math.floor(lookbackMs / BLEED_FRAME_MS);
-  const tags = new Uint8Array(db.length);
-  let lastActive = -Infinity;
-  for (let k = 0; k < db.length; k++) {
-    if (db[k]! > thresholdDbfs) lastActive = k;
-    tags[k] = k - lastActive <= lookback ? 1 : 0;
-  }
-  return tags;
-}
-
-/** For each mic segment, whether it is bleed: at least minShare of its 20 ms
- * frames are tagged. Frames past the system track's end are untagged. */
-export function tagBleed(
-  segments: readonly TimeRange[],
-  tags: Uint8Array,
-  { minShare = BLEED_MIN_SHARE } = {},
-): boolean[] {
-  return segments.map(({ startMs, endMs }) => {
-    const first = Math.floor(startMs / BLEED_FRAME_MS);
-    const end = Math.max(first + 1, Math.ceil(endMs / BLEED_FRAME_MS));
-    let tagged = 0;
-    for (let k = first; k < end; k++) if (tags[k]) tagged++;
-    return tagged / (end - first) >= minShare;
-  });
-}
-
 /** Fewest words in a row, the same on both tracks, that are an echo. People
  * do say one or two words in unison ("thank you", "bye bye"), and any two
  * people talking at once share a "the" now and then. A phrase of three takes
@@ -526,8 +478,8 @@ export function tagBleed(
  * remote comes too late to match. */
 export const ECHO_MIN_WORDS = 3;
 /** How much later than the system track the mic may have a word: speakers and
- * room add up to about 200 ms (BLEED_LOOKBACK_MS), and each track's word
- * times are off by 60 to 120 ms. */
+ * room add up to about 200 ms, and each track's word times are off by about
+ * 35 ms in real replies (120 allowed for). */
 export const ECHO_LATE_MS = 500;
 /** How much earlier: an echo never comes first, so this is timestamp error
  * alone, on both tracks. A person's own voice can come back on the system
@@ -536,8 +488,10 @@ export const ECHO_LATE_MS = 500;
 export const ECHO_EARLY_MS = 250;
 /** How much earlier a whole run may be on average, where timestamp errors
  * mostly cancel: keeps the person's words from a call that returns them
- * sooner than ECHO_EARLY_MS. At 50, errors of 120 ms hid many echoes. */
-export const ECHO_MEAN_EARLY_MS = 100;
+ * sooner than ECHO_EARLY_MS. Echo in real replies came 27 to 64 ms late on
+ * average. At 100, a voice returned in 200 ms lost several times as many
+ * words; at 40, more echo was kept and few words were saved. */
+export const ECHO_MEAN_EARLY_MS = 50;
 /** A word between two echoed words is the remote's word there, misheard, when
  * at least this share of its letters agree ("Donna" for "Dana" is 0.6). Any
  * other is kept: it may be the person's "yeah" over the remote's word. */
@@ -623,15 +577,23 @@ function echoedWords(
         ? s
         : undefined;
     });
+    // Words between two matched neighbours, against the system's words there:
+    // one misheard for one, or a compound cut or joined ("top soil").
     for (let k = 1; k < words.length - 1; k++) {
       const before = match[k - 1];
       if (match[k] !== undefined || before === undefined) continue;
+      const end = match[k + 1] === undefined ? k + 2 : k + 1;
+      const after = match[end];
+      if (after === undefined || after <= before + 1) continue;
+      const mine = heardTexts.slice(from + k, from + end).join("");
+      const theirs = saidTexts.slice(before + 1, after).join("");
       if (
-        match[k + 1] === before + 2 &&
-        similarity(heardTexts[from + k]!, saidTexts[before + 1]!) >=
-          ECHO_MIN_SIMILARITY
+        mine === theirs ||
+        (end === k + 1 &&
+          after === before + 2 &&
+          similarity(mine, theirs) >= ECHO_MIN_SIMILARITY)
       )
-        match[k] = before + 1;
+        match.fill(before + 1, k, end);
     }
     const echoed = words.map(() => false);
     for (let k = 0; k < words.length;) {
@@ -639,7 +601,7 @@ function echoedWords(
       let late = 0;
       while (
         match[end] !== undefined &&
-        (end === k || match[end]! > match[end - 1]!)
+        (end === k || match[end]! >= match[end - 1]!)
       ) {
         late += lateBy(from + end, match[end]!);
         end++;
@@ -654,54 +616,29 @@ function echoedWords(
 }
 
 /** Tells the person's words from the call's own sound on the mic, turn by
- * turn (as splitTurns leaves them), and cuts a turn that holds both. Words
- * the system track also has are bleed whatever the level (echoedWords). For
- * the rest, tagBleed's verdict on the whole turn is where it starts: in a
- * turn it keeps, they are kept, so nothing but an echoed word is ever dropped
- * that the whole-turn rule kept. In a turn it drops, each stretch between
- * echoes is judged again on its own, and then each phrase of it (parted by
- * TURN_MIN_GAP_MS), so a reply is not lost to the echo before it. Losing the
- * person's words is the worse mistake: the audio may be gone, so what is in
- * doubt is kept. A turn without words is judged whole. The pieces' words, in
- * order, are exactly the original's. */
+ * turn (as splitTurns leaves them), and cuts a turn that holds both. The
+ * words alone decide: those the system track has too are bleed (echoedWords),
+ * and every other is the person's. How loud the system track is says nothing:
+ * on headphones it plays all the while and the mic hears none of it, and a
+ * rule by level once dropped whole recordings of the person. Losing their
+ * words is the worse mistake (the audio may be gone), so what is in doubt is
+ * kept, as is a turn without word times. The pieces' words, in order, are
+ * exactly the original's. */
 export function separateEcho(
   turns: readonly TranscribedUtterance[],
   system: readonly TranscribedUtterance[],
-  tags: Uint8Array,
 ): { turn: TranscribedUtterance; bleed: boolean }[] {
-  const isBleed = (range: TimeRange) => tagBleed([range], tags)[0]!;
   const echoed = echoedWords(turns, system);
   return turns.flatMap((turn, t) => {
-    const whole = isBleed(turn);
     const { words } = turn;
-    if (!words.length) return [{ turn, bleed: whole }];
-    const span = (from: number, to: number) => ({
-      startMs: words[from]!.startMs,
-      endMs: words[to - 1]!.endMs,
-    });
-    const bleed = [...echoed[t]!];
-    for (let from = 0; whole && from < words.length;) {
-      let to = from + 1;
-      while (to < words.length && echoed[t]![to] === echoed[t]![from]) to++;
-      if (!echoed[t]![from] && isBleed(span(from, to)))
-        for (let a = from, b = from + 1; b <= to; b++)
-          if (
-            b === to ||
-            words[b]!.startMs - words[b - 1]!.endMs >= TURN_MIN_GAP_MS
-          ) {
-            bleed.fill(isBleed(span(a, b)), a, b);
-            a = b;
-          }
-      from = to;
-    }
+    const bleed = echoed[t]!;
+    if (bleed.every((echo) => echo === bleed[0]))
+      return [{ turn, bleed: bleed[0] ?? false }];
     const pieces: { turn: TranscribedUtterance; bleed: boolean }[] = [];
     for (let from = 0, to = 1; to <= words.length; to++)
       if (to === words.length || bleed[to] !== bleed[from]) {
         pieces.push({
-          turn:
-            to - from === words.length
-              ? turn
-              : withWords(turn, words.slice(from, to)),
+          turn: withWords(turn, words.slice(from, to)),
           bleed: bleed[from]!,
         });
         from = to;

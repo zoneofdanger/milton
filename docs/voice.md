@@ -704,29 +704,33 @@ tests use fictional people and fake fetches, so they make no network or paid cal
     `TURN_PAUSE_MS`, or `TURN_MIN_GAP_MS` with a word on another track inside it, as a
     one-speaker track may return one run across the other party's turns. One without
     words is never split; nothing sent or counted changes.
-  - Bleed is what the mic heard of the call's own sound. Two signs mark it. By level: at
-    least `BLEED_MIN_SHARE` of a turn is under system-track sound (or within
-    `BLEED_LOOKBACK_MS` after). By words (`separateEcho`): `ECHO_MIN_WORDS` or more in a
-    row that the system track has too, in the same order and at nearly the same time
-    (`ECHO_LATE_MS`, `ECHO_EARLY_MS`, `ECHO_MEAN_EARLY_MS`), whatever the level; one
-    misheard word between two of them goes with them when its letters mostly agree
-    (`ECHO_MIN_SIMILARITY`).
-  - A turn holding both an echo and the person's reply is cut between them, since a pause
-    under `TURN_PAUSE_MS` does not split it. In a turn the level keeps, only echoed words
-    are dropped. In one it drops, the words between echoes are judged again on their own,
-    then phrase by phrase, so a reply is kept. Bleed is not stored; rows stored before
-    are left out in SQL wherever segments are read (TODO.md #50).
-  - Known limits of bleed, measured on simulated calls, not real ones:
-    - Echo is kept as the person's words when it matches in runs of under
-      `ECHO_MIN_WORDS`: cut up by both talking at once, or badly misheard (with 15% of
-      words misheard, about 1 echoed word in 20, against 1 in 3 by level alone). At or
-      under `BLEED_THRESHOLD_DBFS` the level tags nothing, so there it is about 1 in 6.
-    - A short "yeah" said while the other party talks is mostly still dropped with the
-      echo around it, as is talk over the other party in a turn that is mostly echo.
-    - The person's word is dropped when the other party says the same word at that moment
-      beside an echo, and so is a phrase of three or more words said in unison.
+  - Bleed is what the mic heard of the call's own sound, and the words alone decide it
+    (`separateEcho`): `ECHO_MIN_WORDS` or more in a row, in one turn, that the system
+    track has too, in the same order and at nearly the same time (`ECHO_LATE_MS`,
+    `ECHO_EARLY_MS`, `ECHO_MEAN_EARLY_MS`). Between two matched words, one misheard word
+    goes with them when its letters mostly agree (`ECHO_MIN_SIMILARITY`), as does a
+    compound cut or joined ("top soil"). They are cut out of the turn and not stored;
+    every other mic word is kept as the person's, as is an utterance without word times.
+    Rows stored as bleed before are left out in SQL wherever segments are read (TODO.md
+    #50).
+  - Loudness decides nothing. A rule that called mic speech bleed while the system track
+    sounded dropped everything a person on headphones said over a remote who never
+    paused.
+  - Known limits of bleed, measured on simulated calls and on eight model replies to
+    synthetic speech, not on real calls:
+    - Echo can be kept as the person's words: a remote phrase of one or two words
+      ("yeah", "got it") always is, and so is garbled echo. In the replies, clear echo
+      left 0 to 3 words of about 147, and faint echo under the person's voice 35 of 143.
+    - Echo about as loud as the person, or louder, can keep the model from hearing them
+      at all: their words are then not in the reply, and nothing here can restore them.
+    - The person's words are dropped when three or more in a row are said in unison with
+      the other party, or one is the word the other party says at that moment, beside an
+      echo.
     - The person's own voice can come back on the system track (a colleague's laptop in
-      the same room). Back within about 250 ms, it can pass for an echo.
+      the same room). Back within about 200 ms, some of it can pass for an echo, and
+      within 100 ms much of it.
+    - Everyone the mic hears is stored as the person: the model's speaker labels on the
+      mic track are not used.
 - **`stt/gemini-transcribe`**: `gemini-3.5-transcribe` on Vertex AI (`v1beta1`,
   `locations/global`), verbatim and diarized with word timestamps, from a `gs://` file.
   - Billed seconds come from the AUDIO tokens; one- and two-character fragments outside

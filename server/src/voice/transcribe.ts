@@ -449,21 +449,18 @@ export async function transcribeRecording(
     deps.signal?.aborted === true &&
     error instanceof Error &&
     (error.name === "TimeoutError" || error.name === "AbortError");
-  // Each track is read, checked and decoded in turn, the system track first
-  // (its bleed tags come from its samples). Memory, against the worker's
-  // 4 GiB: a 4-hour track is 230.4 million 16-bit samples, about 460 MB, and
-  // its file (at most about 484 MB) is held beside them only while it
-  // decodes, then freed (free). A track with more than one window to send is
-  // finished (every window cut, sent and kept, a cut-off window split, from
-  // the samples at hand) before the next track is read, and its samples
-  // freed, so one track's samples are live at a time and nothing is read or
-  // decoded twice; what bleed tagging needs of the system track is its tags
-  // (one byte per 20 ms frame, about 720 KB for 4 hours). A track with one
-  // window and no skip waits with a copy of that window's range (at most a
-  // window's length, about 19 MB) and runs beside the next track's windows,
-  // so a short dual-track call still sends both tracks at once. Each window
-  // in flight holds its verbatim FLAC (about 19 MB) while it uploads.
-  // docs/voice.md, "Long calls", has the measured peak.
+  // Each track is read, checked and decoded in turn, the system track first.
+  // Memory, against the worker's 4 GiB: a 4-hour track is 230.4 million 16-bit
+  // samples, about 460 MB, and its file (at most about 484 MB) is held beside
+  // them only while it decodes, then freed (free). A track with more than one
+  // window to send is finished (every window cut, sent and kept, a cut-off
+  // window split, from the samples at hand) before the next track is read, and
+  // its samples freed, so one track's samples are live at a time and nothing is
+  // read or decoded twice. A track with one window and no skip waits with a copy
+  // of that window's range (at most a window's length, about 19 MB) and runs
+  // beside the next track's windows, so a short dual-track call still sends both
+  // tracks at once. Each window in flight holds its verbatim FLAC (about 19 MB)
+  // while it uploads. docs/voice.md, "Long calls", has the measured peak.
   const order = [...recording.tracks].sort((a, b) =>
     a.role === b.role ? 0 : a.role === "system" ? -1 : 1,
   );

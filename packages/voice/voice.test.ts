@@ -718,14 +718,73 @@ describe("energy gate", () => {
         // come back through the call.
         expect(kept(ask, 1_950)).toBe(false);
         expect(kept(ask, 1_949)).toBe(true);
-        // One word up to 250 ms early, in a run that is not early.
-        const jitter = (ms: number) => {
-          const mic = run("spk:0", [[2_015, "Can you send the Ridgeway"]]);
+        // One word up to 250 ms early, in a run that is not early, nor any
+        // three words of it.
+        const jitter = (ms: number, late: number) => {
+          const mic = run("spk:0", [
+            [2_000 + late, "Can you send the Ridgeway"],
+          ]);
           mic.words[0]!.startMs = 2_000 - ms;
           return separateEcho([mic], [remote]).map((p) => p.bleed);
         };
-        expect(jitter(250)).toEqual([true]);
-        expect(jitter(251)).toEqual([false, true]);
+        expect(jitter(250, 65)).toEqual([true]);
+        expect(jitter(251, 65)).toEqual([false, true]);
+        expect(jitter(180, 15)).toEqual([true]);
+        expect(jitter(181, 15)).toEqual([false, true]);
+      });
+
+      test("the person's words come back through the call stay theirs beside a real echo", () => {
+        const mine = "I will send the report today";
+        const theirs = "and then we can close that order";
+        expect(
+          pieces(
+            run("spk:0", [
+              [2_000, mine],
+              [4_615, theirs],
+            ]),
+            run("spk:0", [
+              [2_100, mine],
+              [4_600, theirs],
+            ]),
+          ),
+        ).toEqual([
+          // The word next to the echo cannot be told from it.
+          ["I will send the report", false],
+          [`today ${theirs}`, true],
+        ]);
+      });
+
+      test("the same words in another order are no echo; a system track's speakers are read by time", () => {
+        const quick = (text: string, at: number): TranscribedUtterance => {
+          const words = text.split(" ").map((word, i) => ({
+            text: word,
+            startMs: at + i * 150,
+            endMs: at + i * 150 + 100,
+          }));
+          return {
+            speakerLabel: "spk:0",
+            startMs: at,
+            endMs: words.at(-1)!.endMs,
+            text,
+            words,
+          };
+        };
+        expect(
+          pieces(quick("three two one", 2_100), quick("one two three", 2_000)),
+        ).toEqual([["three two one", false]]);
+        const mic = run("spk:0", [
+          [5_015, "sounds good"],
+          [5_815, "thank you"],
+        ]);
+        expect(
+          separateEcho(
+            [mic],
+            [
+              run("spk:0", [[5_800, "thank you"]]),
+              run("spk:1", [[5_000, "sounds good"]]),
+            ],
+          ).map(({ bleed }) => bleed),
+        ).toEqual([true]);
       });
 
       test("a word the person also says stays theirs, after the echo or before it", () => {

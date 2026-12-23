@@ -710,7 +710,8 @@ tests use fictional people and fake fetches, so they make no network or paid cal
   - Bleed is what the mic heard of the call's own sound, and the words alone decide it
     (`separateEcho`): `ECHO_MIN_WORDS` or more in a row, in one turn, that the system
     track has too, in the same order and at nearly the same time (`ECHO_LATE_MS`,
-    `ECHO_EARLY_MS`, `ECHO_MEAN_EARLY_MS`). Between two matched words, one misheard word
+    `ECHO_EARLY_MS`; `ECHO_MEAN_EARLY_MS` on average, over the run and over each
+    `ECHO_MIN_WORDS` in it). Between two matched words, one misheard word
     goes with them when its letters mostly agree (`ECHO_MIN_SIMILARITY`), as does a
     compound cut or joined ("top soil"). They are cut out of the turn and not stored;
     every other mic word is kept as the person's, as is an utterance without word times.
@@ -728,10 +729,12 @@ tests use fictional people and fake fetches, so they make no network or paid cal
       at all: their words are then not in the reply, and nothing here can restore them.
     - The person's words are dropped when three or more in a row are said in unison with
       the other party, or one is the word the other party says at that moment, beside an
-      echo.
+      echo. So is a short answer over one echoed word it looks like ("no" over "so").
     - The person's own voice can come back on the system track (a colleague's laptop in
-      the same room). Back within about 200 ms, some of it can pass for an echo, and
-      within 100 ms much of it.
+      the same room), and what comes back soon can pass for an echo. Of 674 own words on
+      simulated speaker calls with 40 ms timing error, 1 was lost at 200 ms, 49 at
+      100 ms (126 with times rounded to 100 ms, as replies have them), 360 at 60 ms and
+      595 at 30 ms.
     - Everyone the mic hears is stored as the person: the model's speaker labels on the
       mic track are not used.
 - **`stt/gemini-transcribe`**: `gemini-3.5-transcribe` on Vertex AI (`v1beta1`,

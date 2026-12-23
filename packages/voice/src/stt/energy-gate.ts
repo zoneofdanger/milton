@@ -473,8 +473,8 @@ export function splitTurns(
 
 /** Fewest words in a row, the same on both tracks, that are an echo. People
  * do say one or two words in unison ("thank you", "bye bye"), and any two
- * people talking at once share a "the" now and then. A phrase of three takes
- * longer to say than ECHO_LATE_MS, so the person repeating it after the
+ * people talking at once share a "the" now and then. A phrase of three mostly
+ * takes longer to say than ECHO_LATE_MS, so the person repeating it after the
  * remote comes too late to match. */
 export const ECHO_MIN_WORDS = 3;
 /** How much later than the system track the mic may have a word: speakers and
@@ -486,9 +486,10 @@ export const ECHO_LATE_MS = 500;
  * track (a colleague's laptop in the same room), and there the mic is first
  * by the call's delay: those words are the person's. */
 export const ECHO_EARLY_MS = 250;
-/** How much earlier a whole run may be on average, where timestamp errors
- * mostly cancel: keeps the person's words from a call that returns them
- * sooner than ECHO_EARLY_MS. Echo in real replies came 27 to 64 ms late on
+/** How much earlier a run may be on average, where timestamp errors mostly
+ * cancel: keeps the person's words from a call that returns them sooner than
+ * ECHO_EARLY_MS. Asked of the whole run and of each ECHO_MIN_WORDS in it, or
+ * a real echo's words would carry the person's just before them. Echo in real replies came 27 to 64 ms late on
  * average. At 100, a voice returned in 200 ms lost several times as many
  * words; at 40, more echo was kept and few words were saved. */
 export const ECHO_MEAN_EARLY_MS = 50;
@@ -595,20 +596,24 @@ function echoedWords(
       )
         match.fill(before + 1, k, end);
     }
+    /** Whether matched words k to end are, on average, late enough. */
+    const lateEnough = (k: number, end: number) => {
+      let late = 0;
+      for (let i = k; i < end; i++) late += lateBy(from + i, match[i]!);
+      return late / (end - k) >= -ECHO_MEAN_EARLY_MS;
+    };
     const echoed = words.map(() => false);
     for (let k = 0; k < words.length;) {
       let end = k;
-      let late = 0;
       while (
         match[end] !== undefined &&
         (end === k || match[end]! >= match[end - 1]!)
-      ) {
-        late += lateBy(from + end, match[end]!);
+      )
         end++;
-      }
-      const run = end - k;
-      if (run >= ECHO_MIN_WORDS && late / run >= -ECHO_MEAN_EARLY_MS)
-        echoed.fill(true, k, end);
+      if (end - k >= ECHO_MIN_WORDS && lateEnough(k, end))
+        for (let i = k; i + ECHO_MIN_WORDS <= end; i++)
+          if (lateEnough(i, i + ECHO_MIN_WORDS))
+            echoed.fill(true, i, i + ECHO_MIN_WORDS);
       k = Math.max(end, k + 1);
     }
     return echoed;

@@ -9,7 +9,7 @@ const body = `# Milton
 > Your AI reads it before it drafts. MCP server: ${MCP_URL}
 
 - [Set up Milton](https://www.meetmilton.com/agents.md): steps for an AI to connect Milton
-- [For agents](https://www.meetmilton.com/for-agents): what Milton keeps, its two tools, saving, price and limits
+- [For agents](https://www.meetmilton.com/for-agents): what Milton keeps, its tools, saving, price and limits
 - [Tool reference](https://www.meetmilton.com/tools): arguments, results and errors
 - [Pricing](https://www.meetmilton.com/pricing)
 - [Why doesn't my AI write like me?](https://www.meetmilton.com/write-like-me): what helps without Milton, where Milton fits, and its limits

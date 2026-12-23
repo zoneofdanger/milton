@@ -20,6 +20,13 @@ import { EXAMPLE_BUDGET, MAX_STEERED } from "../src/store/memos";
 import { MAX_REQUEST_CHARS, MAX_REQUEST_LINES } from "../src/store/save";
 import { SCOREBOARD_DAYS_AT, scoreboard } from "../src/store/score";
 import { setupScript } from "../src/store/setup";
+import {
+  getTranscriptInput,
+  listTranscriptsInput,
+  searchTranscriptsInput,
+  TRANSCRIPT_RESULT_BYTES,
+} from "../src/store/voice-mcp";
+import { FAILED_AUDIO_DAYS, PAUSED_AUDIO_DAYS } from "../src/voice/store";
 
 // Copy drifts wherever no test reads it. These checks read the copy people see.
 const root = new URL("../../", import.meta.url).pathname;
@@ -417,6 +424,50 @@ describe("the periods and limits pages state are the ones the code enforces", ()
               Array.from({ length: n }, (_, i) => `m${i}`),
             ).success,
         ),
+    },
+    "list_transcripts takes a limit of 1 to 50": {
+      page: "apps/site/src/pages/tools.astro",
+      says: /<code>limit<\/code> \((\d+) to (\d+) recordings\)/,
+      code: () =>
+        range((n) => listTranscriptsInput.shape.limit.safeParse(n).success),
+    },
+    "search_transcripts takes a limit of 1 to 20": {
+      page: "apps/site/src/pages/tools.astro",
+      says: /<code>limit<\/code> \((\d+) to (\d+) passages\)/,
+      code: () =>
+        range((n) => searchTranscriptsInput.shape.limit.safeParse(n).success),
+    },
+    "get_transcript pages of 4,096 to 40,960 bytes": {
+      page: "apps/site/src/pages/tools.astro",
+      says: /a page of ([\d,]+) to ([\d,]+) bytes/,
+      code: () =>
+        range((n) => getTranscriptInput.shape.max_bytes.safeParse(n).success),
+    },
+    "a transcript tool's result of 40 KiB": {
+      page: "apps/site/src/pages/tools.astro",
+      says: /A transcript tool’s result of (\d+) KiB/,
+      code: () => [TRANSCRIPT_RESULT_BYTES / 1024],
+    },
+    "failed call audio is kept 7 days for a Retry": {
+      page: "apps/site/src/pages/privacy.astro",
+      says: /is kept (\d+) days after the failure/,
+      code: () => [FAILED_AUDIO_DAYS],
+    },
+    "paused call audio is deleted after 60 days": {
+      page: "apps/site/src/pages/privacy.astro",
+      says: /is deleted (\d+) days after it began waiting/,
+      code: () => [PAUSED_AUDIO_DAYS],
+    },
+    "the 30 days audio choice": {
+      page: "apps/site/src/pages/privacy.astro",
+      says: /audio: Keep, (\d+) days, or Delete after transcription\. .*? and under (\d+) days no sooner/,
+      code: () => {
+        const days = once(
+          flat(read("server/src/voice/store.ts")),
+          /const THIRTY_DAYS_DUE = sql`r\.audio_retention='30d' AND r\.finalized_at<now\(\)-interval '(\d+) days'/,
+        )[0]!;
+        return [days, days];
+      },
     },
     "a connection key's name of 1 to 60 characters": {
       page: "server/src/auth-keys.tsx",

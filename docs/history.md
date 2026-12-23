@@ -23,6 +23,38 @@ Earlier records are in git history: the last runbook holding them is at commit 4
 (`git show 492b96a:server/deploy/README.md`), and the runbook's later versions are in
 `git log -p server/deploy/README.md` until 2026-11-10, when this file began.
 
+## 2026-12-23: Words said over the call are kept (`*-echo-7911dfc`, PRs #318, #310, #311)
+
+- **#318 with #310 and #311 (main `7911dfcf`), the voice worker and the voice API, with
+  Peter's go on 2026-12-23 to merge and release once the review passed.** A mic turn that
+  lay mostly under system sound was dropped as echo, so a person on headphones lost what
+  they said over the call. The words alone now decide ([voice](voice.md)). #310 and
+  #311 are the purge and worker follow-ups. No schema step, no secret change; the app,
+  MCP, admission, the jobs, auth and the site were not released.
+- **Before:** the tree of `7911dfcf` equals the branch's last commit `fa7695ba`, on which
+  `check-types`, `format:check` and `agent-docs check` exited 0 and 446 tests passed, 0
+  failed; CI passed (4 of 4). Independent review of `e2c8aa9c`: approve with fixes, settled
+  in `fa7695ba`. `voice-runtime.ts`: `ok`, exit 0.
+- **Image:** `sha256:5e84efecef2b5f530e53ca645bf0ddebf0991fb2b8b164887caf0e8a35536cb0`
+  (tagged `runtime:server-echo-7911dfc`; amd64 `sha256:fc54a0b8…`), built from a clean
+  export of `7911dfcf`; Node v26.14.0, user `node`.
+- **Deploy:** both staged with `--no-traffic`, their commands, limits, secrets, service
+  accounts and maximum instances read back equal to the old revisions'; the worker's
+  traffic at 17:50:39Z, the API's at 17:50:45Z. After it: `voice-runtime.ts` `ok`,
+  `/health` 200, `/v1/sync` 401 with no credential, the worker 403 without a token.
+- **Validation:** offline on eight saved mic replies to synthetic clips, every key word of the
+  person's that the model heard was kept. After it, a real 65 s dual-track recording on
+  laptop speakers was transcribed (3.6 s) and summarized (5.8 s): both replies kept, and
+  almost all of the echo cut. Eight echoed words stayed as the person's, because the Mac app
+  recorded no system audio for the first 7.8 s (an app fault, not this release's).
+- **Gate** at 18:01Z: 0 alerts open or opened since 17:50:39Z; reap passes 200 at 17:55Z
+  and 18:00Z; no `ERROR` on the voice services; no request on the old revisions.
+- **Rollback:** the API to `milton-voice-harden-646d5ee`, the worker to
+  `milton-voice-worker-quiet-5bf35f0`; no data changes. Words said over the call are then
+  dropped again.
+- **Not observed:** a person talking at the same moment as the call on a real recording
+  (both replies fell in pauses), and a long call.
+
 ## 2026-12-23: Quiet speech is transcribed (`milton-voice-worker-quiet-5bf35f0`, PR #316)
 
 - **#316 (`5bf35f09`), the voice worker only, with Peter's go on 2026-12-23 to merge and

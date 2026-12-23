@@ -200,6 +200,17 @@ describe("energy gate", () => {
       detectSpeech(concat(hiss(MIN, 5, random), hiss(2_100, 104, random)))
         .regions,
     ).toEqual([{ startMs: 60_000, endMs: 62_100 }]);
+    // Speech across the change from one minute's threshold to the next is one
+    // region.
+    expect(
+      detectSpeech(
+        concat(
+          hiss(59_000, 5, random),
+          hiss(2_000, 1_000, random),
+          hiss(20_000, 5, random),
+        ),
+      ).regions,
+    ).toEqual([{ startMs: 58_980, endMs: 61_020 }]);
   });
 
   test("on any signal, 300 ms above -40 dBFS is in a region and nothing at or below -70 is", () => {

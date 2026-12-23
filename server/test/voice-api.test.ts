@@ -3642,7 +3642,6 @@ test("a reply that arrives as the stage's deadline passes is still kept, so the 
       {
         userId: "fixture-user",
         recordingId: "3f2b8c1e-7a4d-4e2f-9b6a-0c1d2e3f4a5b",
-        captureMode: "mic_only",
         personRetries: 0,
         tracks: [
           {
@@ -3687,7 +3686,6 @@ test("a call is not started when the time left has run short since the pool admi
     {
       userId: "fixture-user",
       recordingId: "3f2b8c1e-7a4d-4e2f-9b6a-0c1d2e3f4a5b",
-      captureMode: "mic_only",
       personRetries: 0,
       tracks: [
         {

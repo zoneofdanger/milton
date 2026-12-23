@@ -10,7 +10,9 @@ covers:
 
 Rewritten in place by the session running each release, never appended to; the
 release's record goes in [history](../history.md). How to release and roll back:
-[releases](releases.md). As of 2026-12-18 06:55Z (after the voice drops release, #304:
+[releases](releases.md). As of 2026-12-23 17:15Z (after the quiet speech release, #316:
+only the voice worker moved, to `milton-voice-worker-quiet-5bf35f0`; no schema step and
+no secret change). Before it, the voice drops release of 2026-12-18 (#304:
 Drizzle `0021` is applied, the app moved to `milton-app-nopurge-646d5ee` on a payload
 without the purge settings, and `milton-app@` lost its invoker binding on the voice
 worker; no image moved. Before it, the voice hardening release of main `646d5eed`,
@@ -230,18 +232,23 @@ stays true).
   `sha256:d394050c2687a6872655b6075d1e3de9f4c2defe4a05353721dd0ea31ec0a832` (#102).
 - **Voice API and worker:** `milton-voice-harden-646d5ee` (`voice.meetmilton.com`, as
   `milton-voice@`, `node server/dist/voice-api.js`, 512 MiB, concurrency 40, 60 s, 0 to 3
-  instances, since 2026-12-17 17:56Z) and `milton-voice-worker-harden-646d5ee`
+  instances, since 2026-12-17 17:56Z, on the server image above, `sha256:9807c8f0…`,
+  main at `646d5eed`, #302) and `milton-voice-worker-quiet-5bf35f0`
   (private, as `milton-voice-worker@`, `node server/dist/voice-worker.js`, 4 GiB, 2
-  CPU, concurrency 1, 900 s, 0 to 4 instances, since 17:53Z), both on the server image
-  above, `sha256:9807c8f0…` (main at `646d5eed`, #302). The API takes only a Milton
+  CPU, concurrency 1, 900 s, 0 to 4 instances, since 2026-12-23 17:04:36Z, on
+  `sha256:7a080075f8c196d271d88eb605bcf14e06ee1772089bbe5e1640a16b57d2607a`, main at
+  `5bf35f09`, #316, tagged `runtime:server-quiet-5bf35f0`; amd64 manifest, which Cloud
+  Run shows, `sha256:b2a231de…`; Node v26.14.0). The API takes only a Milton
   Voice token for `https://voice.meetmilton.com` (its `VOICE_ORIGIN`): an AI's token or
   a connection key gets 401. Secrets unchanged (`milton-voice-env:1`,
   `milton-voice-worker-env:1`). Only `milton-admit@` and `milton-voice-tasks@` may
   invoke the worker (since 2026-12-18 06:42Z). Production matches
   `server/deploy/voice-runtime.json` (`bun server/scripts/voice-runtime.ts` printed
-  `ok` on 2026-12-18 after the binding went). The public address has answered since
+  `ok` on 2026-12-23 after the worker moved). The public address has answered since
   2026-12-16 13:30Z ([cloud](cloud.md#voice-services)).
-  **Rollback:** none ([the floor](#the-floor)): fix forward. The earlier revisions
+  **Rollback:** the worker to `milton-voice-worker-harden-646d5ee`, the same settings and
+  schema (quiet speech is then missed again); the API none ([the floor](#the-floor)): fix
+  forward. The earlier revisions
   (`milton-voice-alerts-e7f5db8` and `milton-voice-worker-alerts-e7f5db8`,
   `*-turns-57811ce`, `*-voice-143303d`) query what Drizzle `0021` dropped. Never
   delete the worker while `voice_enabled` is true: deletion's purge calls it.

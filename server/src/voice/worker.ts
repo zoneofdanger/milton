@@ -449,7 +449,6 @@ export function createVoiceWorker(
         {
           userId: lease.userId,
           recordingId: lease.recordingId,
-          captureMode: lease.recording.capture_mode,
           tracks,
           personRetries: lease.recording.person_retries,
         },

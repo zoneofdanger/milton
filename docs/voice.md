@@ -707,13 +707,36 @@ tests use fictional people and fake fetches, so they make no network or paid cal
     `TURN_PAUSE_MS`, or `TURN_MIN_GAP_MS` with a word on another track inside it, as a
     one-speaker track may return one run across the other party's turns. One without
     words is never split; nothing sent or counted changes.
-  - Mic speech is bleed when at least `BLEED_MIN_SHARE` of a turn is under system-track
-    sound (or within `BLEED_LOOKBACK_MS` after). Bleed is not stored; rows stored
-    before are left out in SQL wherever segments are read (TODO.md #50).
-  - Known limit of bleed: system audio at or under `BLEED_THRESHOLD_DBFS` tags nothing,
-    but the gate can find speech down to `GATE_MIN_DBFS`. So when the call's own audio
-    is that quiet, its echo on the mic is stored as the person's words too. Tagging
-    lower would drop the person's own speech over low noise on the system track.
+  - Bleed is what the mic heard of the call's own sound, and the words alone decide it
+    (`separateEcho`): `ECHO_MIN_WORDS` or more in a row, in one turn, that the system
+    track has too, in the same order and at nearly the same time (`ECHO_LATE_MS`,
+    `ECHO_EARLY_MS`; `ECHO_MEAN_EARLY_MS` on average, over the run and over each
+    `ECHO_MIN_WORDS` in it). Between two matched words, one misheard word
+    goes with them when its letters mostly agree (`ECHO_MIN_SIMILARITY`), as does a
+    compound cut or joined ("top soil"). They are cut out of the turn and not stored;
+    every other mic word is kept as the person's, as is an utterance without word times.
+    Rows stored as bleed before are left out in SQL wherever segments are read (TODO.md
+    #50).
+  - Loudness decides nothing. A rule that called mic speech bleed while the system track
+    sounded dropped everything a person on headphones said over a remote who never
+    paused.
+  - Known limits of bleed, measured on simulated calls and on eight model replies to
+    synthetic speech, not on real calls:
+    - Echo can be kept as the person's words: a remote phrase of one or two words
+      ("yeah", "got it") always is, and so is garbled echo. In the replies, clear echo
+      left 0 to 3 words of about 147, and faint echo under the person's voice 35 of 143.
+    - Echo about as loud as the person, or louder, can keep the model from hearing them
+      at all: their words are then not in the reply, and nothing here can restore them.
+    - The person's words are dropped when three or more in a row are said in unison with
+      the other party, or one is the word the other party says at that moment, beside an
+      echo. So is a short answer over one echoed word it looks like ("no" over "so").
+    - The person's own voice can come back on the system track (a colleague's laptop in
+      the same room), and what comes back soon can pass for an echo. Of 674 own words on
+      simulated speaker calls with 40 ms timing error, 1 was lost at 200 ms, 49 at
+      100 ms (126 with times rounded to 100 ms, as replies have them), 360 at 60 ms and
+      595 at 30 ms.
+    - Everyone the mic hears is stored as the person: the model's speaker labels on the
+      mic track are not used.
 - **`stt/gemini-transcribe`**: `gemini-3.5-transcribe` on Vertex AI (`v1beta1`,
   `locations/global`), verbatim and diarized with word timestamps, from a `gs://` file.
   - Billed seconds come from the AUDIO tokens; one- and two-character fragments outside

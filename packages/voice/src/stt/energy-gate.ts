@@ -9,11 +9,13 @@
 // - the turn splitter: a provider's utterance can hold one speaker's whole run,
 //   so it is broken at word-time silences, chiefly where another track spoke;
 // - the bleed tagger: the mic picks up the call's own audio, so mic speech the
-//   system track overlapped is tagged.
+//   system track overlapped is tagged;
+// - the echo separator: one mic turn can hold the call's audio and the person's
+//   reply, so the words the system track also has are cut out of it.
 // Thresholds are the ones Phase 0 measured (docs/voice.md), except the gate's
 // noise floor and lower bound, measured later on synthetic speech and noise,
-// and the turn splitter's, which are chosen and not yet measured; reasons are
-// beside each.
+// the turn splitter's, which are chosen and not yet measured, and the echo
+// separator's, measured on simulated calls; reasons are beside each.
 import {
   GEMINI_CHUNK_MAX_MS,
   SAMPLE_RATE_HZ,
@@ -514,5 +516,196 @@ export function tagBleed(
     let tagged = 0;
     for (let k = first; k < end; k++) if (tags[k]) tagged++;
     return tagged / (end - first) >= minShare;
+  });
+}
+
+/** Fewest words in a row, the same on both tracks, that are an echo. People
+ * do say one or two words in unison ("thank you", "bye bye"), and any two
+ * people talking at once share a "the" now and then. A phrase of three takes
+ * longer to say than ECHO_LATE_MS, so the person repeating it after the
+ * remote comes too late to match. */
+export const ECHO_MIN_WORDS = 3;
+/** How much later than the system track the mic may have a word: speakers and
+ * room add up to about 200 ms (BLEED_LOOKBACK_MS), and each track's word
+ * times are off by 60 to 120 ms. */
+export const ECHO_LATE_MS = 500;
+/** How much earlier: an echo never comes first, so this is timestamp error
+ * alone, on both tracks. A person's own voice can come back on the system
+ * track (a colleague's laptop in the same room), and there the mic is first
+ * by the call's delay: those words are the person's. */
+export const ECHO_EARLY_MS = 250;
+/** How much earlier a whole run may be on average, where timestamp errors
+ * mostly cancel: keeps the person's words from a call that returns them
+ * sooner than ECHO_EARLY_MS. At 50, errors of 120 ms hid many echoes. */
+export const ECHO_MEAN_EARLY_MS = 100;
+/** A word between two echoed words is the remote's word there, misheard, when
+ * at least this share of its letters agree ("Donna" for "Dana" is 0.6). Any
+ * other is kept: it may be the person's "yeah" over the remote's word. */
+export const ECHO_MIN_SIMILARITY = 0.5;
+
+/** 1 less the edit distance over the longer word's length. */
+function similarity(a: string, b: string): number {
+  let row = Array.from({ length: b.length + 1 }, (_, j) => j);
+  for (let i = 1; i <= a.length; i++) {
+    const next = [i];
+    for (let j = 1; j <= b.length; j++)
+      next.push(
+        Math.min(
+          row[j]! + 1,
+          next[j - 1]! + 1,
+          row[j - 1]! + (a[i - 1] === b[j - 1] ? 0 : 1),
+        ),
+      );
+    row = next;
+  }
+  return 1 - row[b.length]! / Math.max(a.length, b.length, 1);
+}
+
+/** Finds, among words, the one with this text that starts nearest a time. */
+function nearestWord(words: readonly TranscribedWord[], texts: string[]) {
+  const byText = new Map<string, number[]>();
+  texts.forEach((text, i) => {
+    if (!text) return;
+    const at = byText.get(text);
+    if (at) at.push(i);
+    else byText.set(text, [i]);
+  });
+  const start = (i: number) => words[i]!.startMs;
+  for (const at of byText.values()) at.sort((a, b) => start(a) - start(b));
+  return (text: string, ms: number): number | undefined => {
+    const at = byText.get(text);
+    if (!at) return undefined;
+    let lo = 0;
+    let hi = at.length;
+    while (lo < hi) {
+      const mid = (lo + hi) >> 1;
+      if (start(at[mid]!) < ms) lo = mid + 1;
+      else hi = mid;
+    }
+    const before = at[lo - 1];
+    const after = at[lo];
+    if (before === undefined || after === undefined) return before ?? after;
+    return ms - start(before) <= start(after) - ms ? before : after;
+  };
+}
+
+/** For each turn, which of its words are an echo of the system track: runs of
+ * ECHO_MIN_WORDS or more that the system track has too, in the same order and
+ * at nearly the same time. Two words match when each is the other's nearest
+ * of that text, so when the remote says "Friday" once and the mic has it
+ * twice, only the nearer is the echo and the person's repeat is not. */
+function echoedWords(
+  turns: readonly TranscribedUtterance[],
+  system: readonly TranscribedUtterance[],
+): boolean[][] {
+  const said = system
+    .flatMap((u) => u.words)
+    .sort((a, b) => a.startMs - b.startMs);
+  const heard = turns.flatMap((u) => u.words);
+  const saidTexts = said.map((word) => normalize(word.text));
+  const heardTexts = heard.map((word) => normalize(word.text));
+  const nearestSaid = nearestWord(said, saidTexts);
+  const nearestHeard = nearestWord(heard, heardTexts);
+  /** How much later the mic has its word i than the system has its word s. */
+  const lateBy = (i: number, s: number) => heard[i]!.startMs - said[s]!.startMs;
+  let first = 0;
+  return turns.map(({ words }) => {
+    const from = first;
+    first += words.length;
+    const match = words.map((word, k) => {
+      const text = heardTexts[from + k]!;
+      const s = nearestSaid(text, word.startMs);
+      if (s === undefined) return undefined;
+      const late = lateBy(from + k, s);
+      return late <= ECHO_LATE_MS &&
+        late >= -ECHO_EARLY_MS &&
+        nearestHeard(text, said[s]!.startMs) === from + k
+        ? s
+        : undefined;
+    });
+    for (let k = 1; k < words.length - 1; k++) {
+      const before = match[k - 1];
+      if (match[k] !== undefined || before === undefined) continue;
+      if (
+        match[k + 1] === before + 2 &&
+        similarity(heardTexts[from + k]!, saidTexts[before + 1]!) >=
+          ECHO_MIN_SIMILARITY
+      )
+        match[k] = before + 1;
+    }
+    const echoed = words.map(() => false);
+    for (let k = 0; k < words.length;) {
+      let end = k;
+      let late = 0;
+      while (
+        match[end] !== undefined &&
+        (end === k || match[end]! > match[end - 1]!)
+      ) {
+        late += lateBy(from + end, match[end]!);
+        end++;
+      }
+      const run = end - k;
+      if (run >= ECHO_MIN_WORDS && late / run >= -ECHO_MEAN_EARLY_MS)
+        echoed.fill(true, k, end);
+      k = Math.max(end, k + 1);
+    }
+    return echoed;
+  });
+}
+
+/** Tells the person's words from the call's own sound on the mic, turn by
+ * turn (as splitTurns leaves them), and cuts a turn that holds both. Words
+ * the system track also has are bleed whatever the level (echoedWords). For
+ * the rest, tagBleed's verdict on the whole turn is where it starts: in a
+ * turn it keeps, they are kept, so nothing but an echoed word is ever dropped
+ * that the whole-turn rule kept. In a turn it drops, each stretch between
+ * echoes is judged again on its own, and then each phrase of it (parted by
+ * TURN_MIN_GAP_MS), so a reply is not lost to the echo before it. Losing the
+ * person's words is the worse mistake: the audio may be gone, so what is in
+ * doubt is kept. A turn without words is judged whole. The pieces' words, in
+ * order, are exactly the original's. */
+export function separateEcho(
+  turns: readonly TranscribedUtterance[],
+  system: readonly TranscribedUtterance[],
+  tags: Uint8Array,
+): { turn: TranscribedUtterance; bleed: boolean }[] {
+  const isBleed = (range: TimeRange) => tagBleed([range], tags)[0]!;
+  const echoed = echoedWords(turns, system);
+  return turns.flatMap((turn, t) => {
+    const whole = isBleed(turn);
+    const { words } = turn;
+    if (!words.length) return [{ turn, bleed: whole }];
+    const span = (from: number, to: number) => ({
+      startMs: words[from]!.startMs,
+      endMs: words[to - 1]!.endMs,
+    });
+    const bleed = [...echoed[t]!];
+    for (let from = 0; whole && from < words.length;) {
+      let to = from + 1;
+      while (to < words.length && echoed[t]![to] === echoed[t]![from]) to++;
+      if (!echoed[t]![from] && isBleed(span(from, to)))
+        for (let a = from, b = from + 1; b <= to; b++)
+          if (
+            b === to ||
+            words[b]!.startMs - words[b - 1]!.endMs >= TURN_MIN_GAP_MS
+          ) {
+            bleed.fill(isBleed(span(a, b)), a, b);
+            a = b;
+          }
+      from = to;
+    }
+    const pieces: { turn: TranscribedUtterance; bleed: boolean }[] = [];
+    for (let from = 0, to = 1; to <= words.length; to++)
+      if (to === words.length || bleed[to] !== bleed[from]) {
+        pieces.push({
+          turn:
+            to - from === words.length
+              ? turn
+              : withWords(turn, words.slice(from, to)),
+          bleed: bleed[from]!,
+        });
+        from = to;
+      }
+    return pieces;
   });
 }

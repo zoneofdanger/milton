@@ -704,13 +704,29 @@ tests use fictional people and fake fetches, so they make no network or paid cal
     `TURN_PAUSE_MS`, or `TURN_MIN_GAP_MS` with a word on another track inside it, as a
     one-speaker track may return one run across the other party's turns. One without
     words is never split; nothing sent or counted changes.
-  - Mic speech is bleed when at least `BLEED_MIN_SHARE` of a turn is under system-track
-    sound (or within `BLEED_LOOKBACK_MS` after). Bleed is not stored; rows stored
-    before are left out in SQL wherever segments are read (TODO.md #50).
-  - Known limit of bleed: system audio at or under `BLEED_THRESHOLD_DBFS` tags nothing,
-    but the gate can find speech down to `GATE_MIN_DBFS`. So when the call's own audio
-    is that quiet, its echo on the mic is stored as the person's words too. Tagging
-    lower would drop the person's own speech over low noise on the system track.
+  - Bleed is what the mic heard of the call's own sound. Two signs mark it. By level: at
+    least `BLEED_MIN_SHARE` of a turn is under system-track sound (or within
+    `BLEED_LOOKBACK_MS` after). By words (`separateEcho`): `ECHO_MIN_WORDS` or more in a
+    row that the system track has too, in the same order and at nearly the same time
+    (`ECHO_LATE_MS`, `ECHO_EARLY_MS`, `ECHO_MEAN_EARLY_MS`), whatever the level; one
+    misheard word between two of them goes with them when its letters mostly agree
+    (`ECHO_MIN_SIMILARITY`).
+  - A turn holding both an echo and the person's reply is cut between them, since a pause
+    under `TURN_PAUSE_MS` does not split it. In a turn the level keeps, only echoed words
+    are dropped. In one it drops, the words between echoes are judged again on their own,
+    then phrase by phrase, so a reply is kept. Bleed is not stored; rows stored before
+    are left out in SQL wherever segments are read (TODO.md #50).
+  - Known limits of bleed, measured on simulated calls, not real ones:
+    - Echo is kept as the person's words when it matches in runs of under
+      `ECHO_MIN_WORDS`: cut up by both talking at once, or badly misheard (with 15% of
+      words misheard, about 1 echoed word in 20, against 1 in 3 by level alone). At or
+      under `BLEED_THRESHOLD_DBFS` the level tags nothing, so there it is about 1 in 6.
+    - A short "yeah" said while the other party talks is mostly still dropped with the
+      echo around it, as is talk over the other party in a turn that is mostly echo.
+    - The person's word is dropped when the other party says the same word at that moment
+      beside an echo, and so is a phrase of three or more words said in unison.
+    - The person's own voice can come back on the system track (a colleague's laptop in
+      the same room). Back within about 250 ms, it can pass for an echo.
 - **`stt/gemini-transcribe`**: `gemini-3.5-transcribe` on Vertex AI (`v1beta1`,
   `locations/global`), verbatim and diarized with word timestamps, from a `gs://` file.
   - Billed seconds come from the AUDIO tokens; one- and two-character fragments outside

@@ -2924,7 +2924,8 @@ test("a transient finalize failure never deletes a concurrent retry's audio, whi
 
 test("a call returned as one part per track is stored as alternating turns, bleed tagged per turn", async () => {
   // One part per track, as gemini-3.5-transcribe returned on 2026-12-16;
-  // the mic also heard the remote's "Great news" (an echo).
+  // the mic also heard the remote's "Great news" and "Can you send it
+  // Friday" (echoes), the second with the person's reply right after it.
   const part = (lines: [number, string][]): TranscribedUtterance => {
     const words = lines.flatMap(([at, line]) =>
       line.split(" ").map((text, i) => ({
@@ -2947,11 +2948,14 @@ test("a call returned as one part per track is stored as alternating turns, blee
       [3_400, "The Ridgeway order shipped Monday"],
       [5_850, "Great news"],
       [9_000, "Next is the review"],
+      [14_050, "Can you send it Friday"],
+      [16_500, "Yes Friday works"],
     ]),
     system: part([
       [1_800, "Morning go ahead"],
       [5_800, "Great news"],
       [11_000, "Thanks Sam"],
+      [14_000, "Can you send it Friday"],
     ]),
   };
   const gcs = fakeGcs();
@@ -2964,6 +2968,8 @@ test("a call returned as one part per track is stored as alternating turns, blee
           [3_400, 5_300],
           [5_850, 6_550],
           [9_000, 10_500],
+          [14_050, 15_950],
+          [16_500, 17_600],
         ],
       ],
       [
@@ -2972,12 +2978,13 @@ test("a call returned as one part per track is stored as alternating turns, blee
           [1_800, 2_900],
           [5_800, 6_500],
           [11_000, 11_700],
+          [14_000, 15_900],
         ],
       ],
     ] as const
   ).map(([role, spans]) => {
     const bytes = toneFlac(
-      12_000,
+      19_000,
       spans.map(([a, b]) => [a, b]),
     );
     gcs.put(`audio/${role}.flac`, bytes);
@@ -2985,7 +2992,7 @@ test("a call returned as one part per track is stored as alternating turns, blee
       role,
       object: `audio/${role}.flac`,
       bytes: bytes.byteLength,
-      duration_ms: 12_000,
+      duration_ms: 19_000,
     };
   });
   const provider: TranscriptionProvider = {
@@ -3026,13 +3033,17 @@ test("a call returned as one part per track is stored as alternating turns, blee
     ["mic", 5_850, "Great news", true],
     ["mic", 9_000, "Next is the review", false],
     ["system:speaker_1", 11_000, "Thanks Sam", false],
+    ["system:speaker_1", 14_000, "Can you send it Friday", false],
+    // Cut from the reply, which the whole turn would have taken with it.
+    ["mic", 14_050, "Can you send it Friday", true],
+    ["mic", 16_500, "Yes Friday works", false],
   ]);
   expect(result.speakers.map((s) => s.key)).toEqual([
     "system:speaker_1",
     "mic",
   ]);
-  // Splitting changes no billing: one 12 s track billed.
-  expect(result.billed_seconds).toBe(12);
+  // Splitting changes no billing: one 19 s track billed.
+  expect(result.billed_seconds).toBe(19);
 });
 
 test("publish stores no mic echo of the system track", async () => {

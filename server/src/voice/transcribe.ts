@@ -5,8 +5,8 @@
 // track is read, and tracks of one window each run together. Each track's
 // speakers are stitched across its windows. Then every track's utterances are split into turns at
 // word-time silences (where another track spoke, or a long pause). The mic is
-// always the person who recorded; on a dual-track call, mic turns the system
-// track overlapped are tagged as bleed. Each window's transcript is kept under
+// always the person who recorded; on a dual-track call, what the mic heard of
+// the system track is tagged as bleed. Each window's transcript is kept under
 // stt-raw/ as it returns, so a retry re-uses it instead of paying again.
 import { createHash } from "node:crypto";
 import { z } from "zod";
@@ -19,8 +19,8 @@ import {
   planWindows,
   splitTurns,
   sentMs,
+  separateEcho,
   stitchSpeakers,
-  tagBleed,
   windowPieces,
   WINDOW_OVERLAP_MS,
   type TranscribeWindow,
@@ -863,28 +863,32 @@ export async function transcribeRecording(
   // depends on when the others spoke. Bleed is tagged after, on each piece:
   // tagging asks whether half a range lies under system audio, and a 52 s
   // mic block spanning both parties' turns would be judged as a whole, its
-  // own speech and any picked-up remote speech averaged together. Tagged
-  // per turn, a piece the person said while the system was quiet is kept
-  // and a piece the mic heard from the system is suppressed. The split reads
-  // only words, so the order never changes where a split falls.
+  // own speech and any picked-up remote speech averaged together. A turn can
+  // still hold the remote's echo and the person's reply to it (nothing marks
+  // where the system track stops), so separateEcho cuts out the words both
+  // tracks have. The split reads only words, so the order never changes where
+  // a split falls.
   const turns = splitTurns(heardByTrack.map((t) => t.utterances));
   heardByTrack.forEach(({ role }, k) => {
     const utterances = turns[k]!.filter((u) => u.text.trim());
     if (role === "mic") {
       if (!utterances.length) return;
       result.speakers.push({ key: "mic", raw_label: "self", role: "self" });
-      const bleed = bleedTags
-        ? tagBleed(utterances, bleedTags)
-        : utterances.map(() => false);
-      utterances.forEach((u, i) =>
-        result.segments.push({
-          speaker: "mic",
-          start_ms: u.startMs,
-          end_ms: u.endMs,
-          text: u.text,
-          bleed_suppressed: bleed[i]!,
-        }),
+      const system = turns.flatMap((track, j) =>
+        heardByTrack[j]!.role === "system" ? track : [],
       );
+      const pieces = bleedTags
+        ? separateEcho(utterances, system, bleedTags)
+        : utterances.map((turn) => ({ turn, bleed: false }));
+      for (const { turn, bleed } of pieces)
+        if (turn.text.trim())
+          result.segments.push({
+            speaker: "mic",
+            start_ms: turn.startMs,
+            end_ms: turn.endMs,
+            text: turn.text,
+            bleed_suppressed: bleed,
+          });
     } else {
       for (const label of new Set(utterances.map((u) => u.speakerLabel)))
         result.speakers.push({

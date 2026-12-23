@@ -455,11 +455,30 @@ export async function rebuildChunks(
   userId: string,
   recordingId: string,
 ) {
-  const { speakers, segments, summary } = await recordingContent(
+  await writeChunks(
     tx,
     userId,
     recordingId,
+    await recordingContent(tx, userId, recordingId),
   );
+}
+
+/** Replaces a recording's search chunks with those built from this content,
+ * in the caller's transaction. */
+async function writeChunks(
+  tx: StoreSession,
+  userId: string,
+  recordingId: string,
+  {
+    speakers,
+    segments,
+    summary,
+  }: {
+    speakers: Pick<SpeakerRow, "id" | "raw_label" | "display_name" | "role">[];
+    segments: Pick<SegmentRow, "speaker_id" | "start_ms" | "end_ms" | "text">[];
+    summary: Pick<SummaryRow, "markdown"> | undefined;
+  },
+) {
   await tx.query(
     sql`DELETE FROM voice_chunks WHERE user_id=${userId} AND recording_id=${recordingId}`,
   );
@@ -515,22 +534,19 @@ export type RecordingContent = {
   summary: SummaryRow | undefined;
 };
 
-/** Several recordings' speakers, segments in order and current summaries,
- * in three queries whatever their number. */
-export async function recordingContents(
+/** Several recordings' speakers and segments in order, in two queries
+ * whatever their number. */
+async function recordingTranscripts(
   db: StoreSession,
   userId: string,
   recordingIds: string[],
 ) {
-  const out = new Map<string, RecordingContent>(
-    recordingIds.map((id) => [
-      id,
-      { speakers: [], segments: [], summary: undefined },
-    ]),
+  const out = new Map<string, Omit<RecordingContent, "summary">>(
+    recordingIds.map((id) => [id, { speakers: [], segments: [] }]),
   );
   if (!recordingIds.length) return out;
   const ids = sql`ANY(${sql.param(recordingIds)}::uuid[])`;
-  const [speakers, segments, summaries] = [
+  const [speakers, segments] = [
     await db.query<SpeakerRow & { recording_id: string }>(
       sql`SELECT recording_id,id,raw_label,display_name,suggested_name,suggestion_evidence,role FROM voice_speakers WHERE user_id=${userId} AND recording_id=${ids} ORDER BY recording_id,raw_label`,
     ),
@@ -539,16 +555,33 @@ export async function recordingContents(
       // stored before stay until a later clean-up (TODO.md #50).
       sql`SELECT recording_id,speaker_id,seq,start_ms,end_ms,text FROM voice_segments WHERE user_id=${userId} AND recording_id=${ids} AND NOT bleed_suppressed ORDER BY recording_id,seq`,
     ),
-    await db.query<SummaryRow & { recording_id: string }>(
-      // The newest version: a publish leaves one row, but a recording
-      // last summarized before publishing replaced its rows may hold several.
-      sql`SELECT DISTINCT ON (recording_id) recording_id,version,markdown,structured_json->>'tldr' AS tldr FROM voice_summaries WHERE user_id=${userId} AND recording_id=${ids} ORDER BY recording_id,version DESC`,
-    ),
   ];
   for (const { recording_id, ...row } of speakers)
     out.get(recording_id)?.speakers.push(row);
   for (const { recording_id, ...row } of segments)
     out.get(recording_id)?.segments.push(row);
+  return out;
+}
+
+/** Several recordings' speakers, segments in order and current summaries,
+ * in three queries whatever their number. */
+export async function recordingContents(
+  db: StoreSession,
+  userId: string,
+  recordingIds: string[],
+) {
+  const out = new Map<string, RecordingContent>(
+    [...(await recordingTranscripts(db, userId, recordingIds))].map(
+      ([id, transcript]) => [id, { ...transcript, summary: undefined }],
+    ),
+  );
+  if (!recordingIds.length) return out;
+  const ids = sql`ANY(${sql.param(recordingIds)}::uuid[])`;
+  const summaries = await db.query<SummaryRow & { recording_id: string }>(
+    // The newest version: a publish leaves one row, but a recording last
+    // summarized before publishing replaced its rows may hold several.
+    sql`SELECT DISTINCT ON (recording_id) recording_id,version,markdown,structured_json->>'tldr' AS tldr FROM voice_summaries WHERE user_id=${userId} AND recording_id=${ids} ORDER BY recording_id,version DESC`,
+  );
   for (const { recording_id, ...row } of summaries) {
     const content = out.get(recording_id);
     if (content) content.summary = row;
@@ -1354,33 +1387,44 @@ export function voiceWorkerStore(db: StoreDatabase) {
         await tx.query(
           sql`DELETE FROM voice_speakers WHERE user_id=${lease.userId} AND recording_id=${lease.recordingId}`,
         );
-        if (result.speakers.length)
+        const speakers = result.speakers.map((s) => ({
+          id: ids.get(s.key)!,
+          raw_label: s.raw_label,
+          role: s.role,
+        }));
+        if (speakers.length)
           await tx.query(sql`INSERT INTO voice_speakers(id,user_id,recording_id,raw_label,role)
             SELECT x.id,${lease.userId},${lease.recordingId}::uuid,x.raw_label,x.role
-            FROM jsonb_to_recordset(${JSON.stringify(result.speakers.map((s) => ({ id: ids.get(s.key), raw_label: s.raw_label, role: s.role })))}::jsonb) AS x(id uuid,raw_label text,role text)`);
+            FROM jsonb_to_recordset(${JSON.stringify(speakers)}::jsonb) AS x(id uuid,raw_label text,role text)`);
         // A mic echo of the system track is not stored: every reader would
         // leave it out, as the system track holds the same words.
-        const segments = result.segments.filter(
-          (s) => !s.bleed_suppressed && s.text.trim(),
-        );
+        const segments = result.segments
+          .filter((s) => !s.bleed_suppressed && s.text.trim())
+          .map((s, seq) => {
+            // The start clamped to the track, then the end to that start:
+            // voice_segments_times refuses any other order.
+            const start = Math.max(0, Math.round(s.start_ms));
+            return {
+              speaker_id: ids.get(s.speaker)!,
+              seq,
+              start_ms: start,
+              end_ms: Math.max(start, Math.round(s.end_ms)),
+              text: s.text,
+            };
+          });
         if (segments.length)
           await tx.query(sql`INSERT INTO voice_segments(user_id,recording_id,speaker_id,seq,start_ms,end_ms,text)
             SELECT ${lease.userId},${lease.recordingId}::uuid,x.speaker_id,x.seq,x.start_ms,x.end_ms,x.text
-            FROM jsonb_to_recordset(${JSON.stringify(
-              segments.map((s, seq) => {
-                // The start clamped to the track, then the end to that
-                // start: voice_segments_times refuses any other order.
-                const start = Math.max(0, Math.round(s.start_ms));
-                return {
-                  speaker_id: ids.get(s.speaker),
-                  seq,
-                  start_ms: start,
-                  end_ms: Math.max(start, Math.round(s.end_ms)),
-                  text: s.text,
-                };
-              }),
-            )}::jsonb) AS x(speaker_id uuid,seq int,start_ms int,end_ms int,text text)`);
-        await rebuildChunks(tx, lease.userId, lease.recordingId);
+            FROM jsonb_to_recordset(${JSON.stringify(segments)}::jsonb) AS x(speaker_id uuid,seq int,start_ms int,end_ms int,text text)`);
+        // The chunks are built from the rows just written, not read back:
+        // a new speaker has no name the person gave, and a recording being
+        // transcribed has no summary (one is stored only after its
+        // transcript, and a transcript is published once).
+        await writeChunks(tx, lease.userId, lease.recordingId, {
+          speakers: speakers.map((s) => ({ ...s, display_name: null })),
+          segments,
+          summary: undefined,
+        });
         const reservation = (
           await tx.query<{ period_key: string; reserved_seconds: number }>(
             sql`SELECT period_key,reserved_seconds FROM voice_usage_reservations WHERE recording_id=${lease.recordingId} AND user_id=${lease.userId} AND settled_at IS NULL FOR UPDATE`,
@@ -1411,9 +1455,15 @@ export function voiceWorkerStore(db: StoreDatabase) {
       });
     },
 
-    /** The leased recording's speakers and segments, for its summary. */
+    /** The leased recording's speakers and segments, for its summary, read
+     * in one snapshot: a rename or deletion between the reads never pairs
+     * segments with another moment's speakers. */
     content: (lease: Lease) =>
-      recordingContent(db, lease.userId, lease.recordingId),
+      readSnapshot(db, async (tx) =>
+        (await recordingTranscripts(tx, lease.userId, [lease.recordingId])).get(
+          lease.recordingId,
+        )!,
+      ),
 
     /** Stores a summary under its lease as the current one, retitles the
      * recording unless the person titled it, replaces speaker suggestions,

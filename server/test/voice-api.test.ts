@@ -2,7 +2,8 @@
 // transcribe, summarize, sync, rename, delete, and who may do what. Cloud
 // Storage, Cloud Tasks and the models are stand-ins
 // (voice-fixtures.ts); fictional people and words only.
-import { sql } from "drizzle-orm";
+import { sql, type SQL } from "drizzle-orm";
+import { PgDialect } from "drizzle-orm/pg-core";
 import { expect, setSystemTime, spyOn, test } from "bun:test";
 import {
   connectionKeysForAccount,
@@ -27,6 +28,7 @@ import {
   WAITING_LINE_SECONDS,
 } from "../src/voice/worker";
 import {
+  rebuildChunks,
   voiceWorkerStore,
   RECORDING_SETTLE_SECONDS,
   REAP_MARGIN_SECONDS,
@@ -34,6 +36,7 @@ import {
   SYNC_CONTENT_BATCH,
 } from "../src/voice/store";
 import {
+  DeadlineError,
   SPLIT_FLOOR_MS,
   transcribeRecording,
   UNREADABLE_TRIES,
@@ -321,6 +324,16 @@ test("a recording goes from upload to a summarized transcript, syncs, renames, a
       status: 200,
       body: { status: "transcript_ready" },
     });
+    // The chunks publish built from the rows it wrote are those a rebuild
+    // from the stored rows makes.
+    const chunks = () =>
+      f.local.db.query(
+        sql`SELECT chunk_index,kind,start_ms,end_ms,speaker_names,content FROM voice_chunks WHERE user_id=${userId} AND recording_id=${id} ORDER BY chunk_index`,
+      );
+    const published = await chunks();
+    expect(published.length).toBeGreaterThan(0);
+    await f.local.db.transaction((tx) => rebuildChunks(tx, userId, id));
+    expect(await chunks()).toEqual(published);
     // Short tracks go whole, as the uploaded object.
     expect(f.provider.calls.map((c) => [c.trackRole, c.audio])).toEqual([
       [
@@ -2284,13 +2297,16 @@ test("a summary that fails for good prints one stage-failed line; a silent call 
     const spoken = await f.upload(token, { mic });
     await f.call(token, "POST", `/v1/recordings/${spoken.id}/finalize`);
     expect((await f.runTask(2)).body).toEqual({ status: "transcript_ready" });
-    // The transcript cannot be read (a database outage after the lease):
-    // the stage ends as a retry, answered 200, and lets its lease go.
-    const query = f.local.db.query;
-    f.local.db.query = async () => {
-      f.local.db.query = query;
+    // The transcript cannot be read (a database outage after the lease, its
+    // own transaction): the stage ends as a retry, answered 200, and lets its
+    // lease go.
+    const transaction = f.local.db.transaction;
+    let transactions = 0;
+    f.local.db.transaction = (async (work: never) => {
+      if (++transactions < 2) return transaction.call(f.local.db, work);
+      f.local.db.transaction = transaction;
       throw new Error("fictional connection reset");
-    };
+    }) as typeof transaction;
     expect(await f.runTask(3)).toEqual({
       status: 200,
       body: { status: "retry" },
@@ -3524,4 +3540,157 @@ test("a kept window is read past fields it does not know; one of another version
   // What it kept is this version's, used from then on.
   expect(await texts()).toEqual(["Fictional words"]);
   expect([calls, kept]).toEqual([2, 1]);
+});
+
+test("a reply that arrives as the stage's deadline passes is still kept, so the next try does not pay for it again", async () => {
+  const gcs = fakeGcs();
+  const bytes = toneFlac(4_000, [[500, 3_500]]);
+  gcs.put("audio/mic.flac", bytes);
+  // A write stopped by its signal, as the real client's fetch is.
+  const write = gcs.client.write;
+  gcs.client.write = async (object, data, options) => {
+    options?.signal?.throwIfAborted();
+    return write(object, data, options);
+  };
+  const deadline = new AbortController();
+  const provider: TranscriptionProvider = {
+    id: "gemini",
+    async transcribeTrack(input) {
+      // The reply arrives; the stage's deadline passes before it is kept.
+      deadline.abort(new DOMException("deadline", "TimeoutError"));
+      return {
+        provider: "gemini",
+        model: "fixture-transcribe",
+        audioSeconds: input.durationMs / 1000,
+        utterances: [
+          {
+            speakerLabel: "A",
+            startMs: 500,
+            endMs: 1_000,
+            text: "Fictional words",
+            words: [],
+          },
+        ],
+      };
+    },
+  };
+  let kept = 0;
+  const quiet = spyOn(console, "error").mockImplementation(() => {});
+  try {
+    await transcribeRecording(
+      {
+        gcs: gcs.client,
+        provider,
+        signal: deadline.signal,
+        onWindowKept: () => kept++,
+      },
+      {
+        userId: "fixture-user",
+        recordingId: "3f2b8c1e-7a4d-4e2f-9b6a-0c1d2e3f4a5b",
+        captureMode: "mic_only",
+        personRetries: 0,
+        tracks: [
+          {
+            role: "mic",
+            object: "audio/mic.flac",
+            bytes: bytes.byteLength,
+            duration_ms: 4_000,
+          },
+        ],
+      },
+    );
+    expect(kept).toBe(1);
+    expect(gcs.under("stt-raw/").filter((n) => n.endsWith(".json"))).toEqual([
+      expect.stringMatching(/\/mic-0-[0-9a-f]{32}\.json$/),
+    ]);
+    expect(quiet.mock.calls).toEqual([]);
+  } finally {
+    quiet.mockRestore();
+  }
+});
+
+test("a call is not started when the time left has run short since the pool admitted its window", async () => {
+  const gcs = fakeGcs();
+  const bytes = toneFlac(4_000, [[500, 3_500]]);
+  gcs.put("audio/mic.flac", bytes);
+  const { provider, calls } = fakeProvider(words);
+  // Each lease check takes 5 s: the pool admits the window with 4 s to
+  // spare over its call's 31 s, but the check right before the call
+  // leaves 1 s too little.
+  let clock = 0;
+  const run = transcribeRecording(
+    {
+      gcs: gcs.client,
+      provider,
+      now: () => clock,
+      deadlineAt: 40_000,
+      verifyActive: async () => {
+        clock += 5_000;
+        return true;
+      },
+    },
+    {
+      userId: "fixture-user",
+      recordingId: "3f2b8c1e-7a4d-4e2f-9b6a-0c1d2e3f4a5b",
+      captureMode: "mic_only",
+      personRetries: 0,
+      tracks: [
+        {
+          role: "mic",
+          object: "audio/mic.flac",
+          bytes: bytes.byteLength,
+          duration_ms: 4_000,
+        },
+      ],
+    },
+  );
+  await expect(run).rejects.toBeInstanceOf(DeadlineError);
+  expect(calls).toEqual([]);
+});
+
+test("a summary reads only the recording's speakers and segments, in one snapshot", async () => {
+  const f = await voiceFixture();
+  try {
+    const { token } = await f.account("voice-summary-read");
+    const { id } = await f.upload(token, { mic, system });
+    await f.call(token, "POST", `/v1/recordings/${id}/finalize`);
+    expect((await f.runTask(0)).body.status).toBe("transcript_ready");
+    const dialect = new PgDialect();
+    const text = (statement: SQL) => dialect.sqlToQuery(statement).sql;
+    // Each transaction's statements, until the summarizer is called.
+    const transactions: string[][] = [];
+    let summarizing = false;
+    const transaction = f.local.db.transaction;
+    f.local.db.transaction = (<T>(work: (tx: StoreSession) => Promise<T>) =>
+      transaction.call(f.local.db, (tx) => {
+        const statements: string[] = [];
+        if (!summarizing) transactions.push(statements);
+        return work({
+          ...tx,
+          query: (statement) => {
+            statements.push(text(statement));
+            return tx.query(statement);
+          },
+        });
+      })) as typeof transaction;
+    const summarize = f.summarizer.summarizer.summarize;
+    f.summarizer.summarizer.summarize = (input) => {
+      summarizing = true;
+      return summarize(input);
+    };
+    expect((await f.runTask(1)).body.status).toBe("ready");
+    f.local.db.transaction = transaction;
+    // The lease, then the read.
+    expect(transactions).toHaveLength(2);
+    const [isolation, ...reads] = transactions[1]!;
+    expect(isolation).toBe(
+      "SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY",
+    );
+    expect(reads.map((s) => /FROM (voice_\w+)/.exec(s)?.[1])).toEqual([
+      "voice_speakers",
+      "voice_segments",
+    ]);
+  } finally {
+    await f.local.dispose();
+  }
 });

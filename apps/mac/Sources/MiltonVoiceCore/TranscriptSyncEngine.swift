@@ -38,6 +38,21 @@ import os
 ///   or folder and back carries on where that pair left off.
 public actor TranscriptSyncEngine {
     public struct Report: Sendable, Equatable {
+        /// How a run ended. Only `complete` went through, so only it says what Milton holds has
+        /// been fetched; the app never reports any other as synced.
+        public enum Ending: Sendable, Equatable {
+            /// Went through to the end of the feed for the account and folder it started under.
+            /// Items on the last page that may still succeed can be in `failed`; the next pass
+            /// tries them again.
+            case complete
+            /// An item that failed and may still succeed (`by`, also in `failed`) held the
+            /// cursor with pages left: what they hold was not fetched.
+            case held(by: String)
+            /// Stopped part way without an error: the account or folder changed, it was
+            /// cancelled or replaced, or a call was still waiting for its pass.
+            case stopped
+        }
+
         public var written = 0
         public var unchanged = 0
         public var conflicts: [String] = []
@@ -53,12 +68,9 @@ public actor TranscriptSyncEngine {
         public var pages = 0
         /// Items the pages brought, applied or not.
         public var items = 0
-        /// The run went through to its end for the account and folder it started under. False
-        /// when it stopped part way without an error (the account or folder changed, it was
-        /// cancelled or replaced, or an item that may still succeed held it with pages left,
-        /// that item then in `failed`): what Milton holds may not have been fetched, so the app
-        /// never reports it as synced.
-        public var complete = false
+        public var ending = Ending.stopped
+        /// The run went through to its end (`ending` is `complete`).
+        public var complete: Bool { ending == .complete }
         public init() {}
 
         /// Nothing in the journal or the folder changed: no item came, and no leftover file
@@ -68,9 +80,10 @@ public actor TranscriptSyncEngine {
         /// Whether the app reads the journal again after a sync (`AppModel.syncNow`): always,
         /// except after the idle pass's (`background`, which read it just before) when a pass
         /// that went through says it touched nothing. A pass that failed (`report` nil) may
-        /// have applied pages before it threw, so it reads.
+        /// have applied pages before it threw, and one that did not complete may not count all
+        /// it did (a cancelled run answers an empty report), so both read.
         public static func shouldRefresh(background: Bool, report: Report?) -> Bool {
-            !(background && report?.touchedNothing == true)
+            !(background && report.map { $0.complete && $0.touchedNothing } == true)
         }
 
         /// Two passes of one run as one report.
@@ -87,7 +100,7 @@ public actor TranscriptSyncEngine {
             displacedEdits += o.displacedEdits
             pages += o.pages
             items += o.items
-            complete = o.complete // whether the last pass went through
+            ending = o.ending // how the last pass ended
         }
     }
 
@@ -230,7 +243,7 @@ public actor TranscriptSyncEngine {
             report.add(try await run(pageSize: pageSize, retryParked: parked))
         }
         // Stopped with a call still waiting for its pass: that caller's change was not fetched.
-        if askedAgain { report.complete = false }
+        if askedAgain { report.ending = .stopped }
         return report
     }
 
@@ -301,6 +314,10 @@ public actor TranscriptSyncEngine {
                 // comes after the cursor.
                 var replay = oldest - 1
                 var unseen = Set(parked.keys)
+                // Each replayed item's bookkeeping is a full commit of its own, not `bookkeep`:
+                // the cursor never moves past an item already behind it, so no page commit makes
+                // it durable, and a power cut would leave it parked with its old library row
+                // until the next Sync Now. Only parked items replay, so the barriers are few.
                 while replay < cursor, !unseen.isEmpty {
                     guard let page = try await fetch(after: replay) else { return report }
                     report.pages += 1
@@ -310,7 +327,7 @@ public actor TranscriptSyncEngine {
                         guard try stillValid() else { return report }
                         do {
                             let applied = try apply(item, into: &report, scope: scope)
-                            if !(try bookkeep(scope) {
+                            if !(try journal.ifSyncScope(scope) {
                                 try record(item, applied, scope)
                                 try journal.clearSyncFailure(item.id, in: scope)
                             }) { return report }
@@ -318,7 +335,7 @@ public actor TranscriptSyncEngine {
                             return report
                         } catch {
                             if isSystemicStorageError(error) { throw error }
-                            guard try bookkeep(scope, {
+                            guard try journal.ifSyncScope(scope, {
                                 try record(item, nil, scope)
                                 try journal.noteSyncFailure(item.id, syncSeq: item.syncSeq, error: "\(error)", in: scope)
                             }) else { return report }
@@ -335,8 +352,10 @@ public actor TranscriptSyncEngine {
             guard let page = try await fetch(after: cursor) else { return report }
             report.pages += 1
             report.items += page.items.count
-            // Held back to just before the first item that failed and may still succeed.
+            // Held back to just before the first item that failed and may still succeed
+            // (`holder`, when that item was not a systemic failure, which throws below).
             var hold: Int64?
+            var holder: String?
             var systemic: Error?
             for item in page.items {
                 guard try stillValid() else { return report }
@@ -369,6 +388,7 @@ public actor TranscriptSyncEngine {
                     } else {
                         report.failed.append(item.id)
                         hold = min(hold ?? .max, item.syncSeq - 1)
+                        if holder == nil { holder = item.id }
                     }
                 }
             }
@@ -384,10 +404,13 @@ public actor TranscriptSyncEngine {
             if page.nextSeq > cursor { cursor = page.nextSeq } else { break }
             if !page.hasMore || page.items.isEmpty { break }
             // Held on an item that may still succeed, with pages left: what they hold was not
-            // fetched, so the run is not complete (the failed item is in `failed`).
-            if hold != nil { return report }
+            // fetched, so the run is held, not complete.
+            if let holder {
+                report.ending = .held(by: holder)
+                return report
+            }
         }
-        report.complete = true
+        report.ending = .complete
         return report
     }
 
@@ -396,7 +419,8 @@ public actor TranscriptSyncEngine {
     /// `scope` only, committed without a disk barrier of its own: the page's cursor commit
     /// makes it durable, and a page cut short by a crash is replayed from the cursor, which
     /// rebuilds it. A first sync of hundreds of transcripts then waits on one barrier per page
-    /// instead of several per transcript.
+    /// instead of several per transcript. Not for Sync Now's replay of parked items, which are
+    /// behind the cursor.
     private func bookkeep(_ scope: RecoveryJournal.SyncScope, _ body: () throws -> Void) throws -> Bool {
         try journal.withoutCommitBarrier { try journal.ifSyncScope(scope, body) }
     }

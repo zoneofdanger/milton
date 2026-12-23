@@ -5,8 +5,8 @@
 // track is read, and tracks of one window each run together. Each track's
 // speakers are stitched across its windows. Then every track's utterances are split into turns at
 // word-time silences (where another track spoke, or a long pause). The mic is
-// always the person who recorded; on a dual-track call, mic turns the system
-// track overlapped are tagged as bleed. Each window's transcript is kept under
+// always the person who recorded; on a dual-track call, what the mic heard of
+// the system track is tagged as bleed. Each window's transcript is kept under
 // stt-raw/ as it returns, so a retry re-uses it instead of paying again.
 import { createHash } from "node:crypto";
 import { z } from "zod";
@@ -15,12 +15,11 @@ import { decodeFlac, encodeFlacVerbatim } from "@milton/voice/flac-codec";
 import {
   detectSpeech,
   overlapsSpeech,
-  overlapTags,
   planWindows,
   splitTurns,
   sentMs,
+  separateEcho,
   stitchSpeakers,
-  tagBleed,
   windowPieces,
   WINDOW_OVERLAP_MS,
   type TranscribeWindow,
@@ -31,11 +30,7 @@ import {
   type TranscribedUtterance,
   type TranscriptionProvider,
 } from "@milton/voice/stt/provider";
-import {
-  SAMPLE_RATE_HZ,
-  type CaptureMode,
-  type TimeRange,
-} from "@milton/voice/types";
+import { SAMPLE_RATE_HZ, type TimeRange } from "@milton/voice/types";
 import { sttRawObject, sttResultObject, type GcsClient } from "./gcs";
 import { GoogleError } from "./google";
 import { inPool } from "./pool";
@@ -434,7 +429,6 @@ export async function transcribeRecording(
   recording: {
     userId: string;
     recordingId: string;
-    captureMode: CaptureMode;
     tracks: AudioTrack[];
     /** The person's Retries so far (person_retries): an unreadable count
      * kept under another number is not this Retry's. */
@@ -455,25 +449,21 @@ export async function transcribeRecording(
     deps.signal?.aborted === true &&
     error instanceof Error &&
     (error.name === "TimeoutError" || error.name === "AbortError");
-  // Each track is read, checked and decoded in turn, the system track first
-  // (its bleed tags come from its samples). Memory, against the worker's
-  // 4 GiB: a 4-hour track is 230.4 million 16-bit samples, about 460 MB, and
-  // its file (at most about 484 MB) is held beside them only while it
-  // decodes, then freed (free). A track with more than one window to send is
-  // finished (every window cut, sent and kept, a cut-off window split, from
-  // the samples at hand) before the next track is read, and its samples
-  // freed, so one track's samples are live at a time and nothing is read or
-  // decoded twice; what bleed tagging needs of the system track is its tags
-  // (one byte per 20 ms frame, about 720 KB for 4 hours). A track with one
-  // window and no skip waits with a copy of that window's range (at most a
-  // window's length, about 19 MB) and runs beside the next track's windows,
-  // so a short dual-track call still sends both tracks at once. Each window
-  // in flight holds its verbatim FLAC (about 19 MB) while it uploads.
-  // docs/voice.md, "Long calls", has the measured peak.
+  // Each track is read, checked and decoded in turn, the system track first.
+  // Memory, against the worker's 4 GiB: a 4-hour track is 230.4 million 16-bit
+  // samples, about 460 MB, and its file (at most about 484 MB) is held beside
+  // them only while it decodes, then freed (free). A track with more than one
+  // window to send is finished (every window cut, sent and kept, a cut-off
+  // window split, from the samples at hand) before the next track is read, and
+  // its samples freed, so one track's samples are live at a time and nothing is
+  // read or decoded twice. A track with one window and no skip waits with a copy
+  // of that window's range (at most a window's length, about 19 MB) and runs
+  // beside the next track's windows, so a short dual-track call still sends both
+  // tracks at once. Each window in flight holds its verbatim FLAC (about 19 MB)
+  // while it uploads. docs/voice.md, "Long calls", has the measured peak.
   const order = [...recording.tracks].sort((a, b) =>
     a.role === b.role ? 0 : a.role === "system" ? -1 : 1,
   );
-  let bleedTags: Uint8Array | undefined;
   type Track = {
     role: AudioTrack["role"];
     object: string;
@@ -505,14 +495,16 @@ export async function transcribeRecording(
    * write given STT_WRITE_TIMEOUT_MS from before that check (store.ts), so
    * one that passed the check lands, if at all, within the time a deletion
    * waits for before it confirms the storage gone (ACCOUNT_SETTLE_SECONDS,
-   * RECORDING_SETTLE_SECONDS). */
+   * RECORDING_SETTLE_SECONDS). `stage`: the stage's deadline, which also
+   * stops it; a kept reply passes none (keep). */
   const guardedWrite = async (
     object: string,
     bytes: Uint8Array,
+    stage: AbortSignal | undefined,
     options: { contentType?: string } = {},
   ) => {
     const limit = AbortSignal.timeout(STT_WRITE_TIMEOUT_MS);
-    const bounded = signal ? AbortSignal.any([signal, limit]) : limit;
+    const bounded = stage ? AbortSignal.any([stage, limit]) : limit;
     await ensureActive();
     bounded.throwIfAborted();
     await deps.gcs.write(object, bytes, { ...options, signal: bounded });
@@ -577,11 +569,17 @@ export async function transcribeRecording(
         );
     /** A kept reply, written as a guarded write. A lost lease (the
      * recording or account going) is thrown; any other failure only means
-     * a retry pays for the window again, so it is logged (class and code). */
+     * a retry pays for the window again, so it is logged (class and code).
+     * The reply has arrived and was paid for, so the stage's deadline does
+     * not stop its keep: only the write's own bound does (worker.ts,
+     * STAGE_TAIL_MS). */
     const keep = (body: KeptWindow) =>
-      guardedWrite(kept, new TextEncoder().encode(JSON.stringify(body)), {
-        contentType: "application/json",
-      }).then(
+      guardedWrite(
+        kept,
+        new TextEncoder().encode(JSON.stringify(body)),
+        undefined,
+        { contentType: "application/json" },
+      ).then(
         () => true,
         (error: unknown) => {
           if (error instanceof LeaseLostError) throw error;
@@ -594,9 +592,14 @@ export async function transcribeRecording(
         await guardedWrite(
           object,
           encodeFlacVerbatim(sent.pcm(track.samples!)),
+          signal,
         );
       }
       await ensureActive();
+      // The time left checked again right before the call: the kept read,
+      // the window's write and the lease check since the pool's (or a
+      // piece's) check may have spent what the call needs.
+      if (!timeFor(sentMs(w))) throw new DeadlineError();
       let transcript;
       try {
         transcript = await deps.provider.transcribeTrack({
@@ -804,8 +807,6 @@ export async function transcribeRecording(
     free(flac);
     flac = undefined;
     const durationMs = Math.floor(pcm.length / SAMPLES_PER_MS);
-    if (file.role === "system" && recording.captureMode === "dual_track")
-      bleedTags = overlapTags(pcm);
     const gate = detectSpeech(pcm);
     // A silent track is never sent; its samples are let go here.
     if (!gate.hasSpeech) {
@@ -860,31 +861,27 @@ export async function transcribeRecording(
     };
   });
   // Turns are split once every track is stitched, since a split on one track
-  // depends on when the others spoke. Bleed is tagged after, on each piece:
-  // tagging asks whether half a range lies under system audio, and a 52 s
-  // mic block spanning both parties' turns would be judged as a whole, its
-  // own speech and any picked-up remote speech averaged together. Tagged
-  // per turn, a piece the person said while the system was quiet is kept
-  // and a piece the mic heard from the system is suppressed. The split reads
-  // only words, so the order never changes where a split falls.
+  // depends on when the others spoke. A mic turn can still hold the remote's
+  // echo and the person's reply to it, so separateEcho then cuts out the
+  // words both tracks have, as bleed.
   const turns = splitTurns(heardByTrack.map((t) => t.utterances));
   heardByTrack.forEach(({ role }, k) => {
     const utterances = turns[k]!.filter((u) => u.text.trim());
     if (role === "mic") {
       if (!utterances.length) return;
       result.speakers.push({ key: "mic", raw_label: "self", role: "self" });
-      const bleed = bleedTags
-        ? tagBleed(utterances, bleedTags)
-        : utterances.map(() => false);
-      utterances.forEach((u, i) =>
-        result.segments.push({
-          speaker: "mic",
-          start_ms: u.startMs,
-          end_ms: u.endMs,
-          text: u.text,
-          bleed_suppressed: bleed[i]!,
-        }),
+      const system = turns.flatMap((track, j) =>
+        heardByTrack[j]!.role === "system" ? track : [],
       );
+      for (const { turn, bleed } of separateEcho(utterances, system))
+        if (turn.text.trim())
+          result.segments.push({
+            speaker: "mic",
+            start_ms: turn.startMs,
+            end_ms: turn.endMs,
+            text: turn.text,
+            bleed_suppressed: bleed,
+          });
     } else {
       for (const label of new Set(utterances.map((u) => u.speakerLabel)))
         result.speakers.push({

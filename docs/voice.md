@@ -258,10 +258,11 @@ a secret compared in constant time is its second check, one per caller:
   secret) or `VOICE_PURGE_SECRET_PREVIOUS` as its bearer.
 
 It runs one request per instance. A stage stops itself `STAGE_TIMEOUT_MS` after taking
-its lease; `STAGE_TAIL_MS` covers the lease, the publish or release and the cleanup
-(storage deletes share `CLEANUP_STORAGE_MS`, the rest left to the reaper). A test keeps
-the sum inside the request timeout. Memory is sized for one 4-hour track's file and
-samples plus the windows in flight ([measured](#long-calls-measured-and-unmeasured)).
+its lease; `STAGE_TAIL_MS` covers the lease, the keep of a reply that arrived just
+before the deadline, the publish or release and the cleanup (storage deletes share
+`CLEANUP_STORAGE_MS`, the rest left to the reaper). A test keeps the sum inside the
+request timeout. Memory is sized for one 4-hour track's file and samples plus the
+windows in flight ([measured](#long-calls-measured-and-unmeasured)).
 
 ### Stage tasks
 
@@ -296,8 +297,8 @@ twice.
   mapped back to the track, so nothing spans the skipped pause or is heard twice.
 - **The pool.** `WINDOW_CONCURRENCY` windows run at once. A window starts only if the
   time left could carry its call (`WINDOW_CALL_BASE_MS` plus
-  `WINDOW_CALL_MS_PER_AUDIO_MINUTE`). When one fails no new one starts; those running
-  finish and are kept.
+  `WINDOW_CALL_MS_PER_AUDIO_MINUTE`), checked again right before the call. When one
+  fails no new one starts; those running finish and are kept.
 - **Out of time.** The try ends as `deadline`, keeping what finished. If it kept a new
   window the next try starts at once (`continued`) and uses no slot; otherwise it uses
   one.
@@ -314,7 +315,9 @@ twice.
   track, provider and bounds, so a later try or Retry within the bucket's day reads it
   instead of paying again. It is used only at `KEPT_VERSION`; one missing, damaged or
   of another version is paid for again. Another read failure ends the try, so a passing
-  storage error never pays twice. Keep and read failures log by class and code
+  storage error never pays twice. A reply that arrived is kept (transcript or marker)
+  even if the stage's deadline passes meanwhile: its write has only its own bound,
+  `STT_WRITE_TIMEOUT_MS`. Keep and read failures log by class and code
   (`voice_keep_window`, `voice_read_window`).
 - **Usage.** A call whose reply arrived counts its audio seconds, whatever was wrong
   with it, as the provider billed it; an error status counts nothing. The write is
@@ -346,10 +349,10 @@ decides when it runs.
 
 ### Summarize
 
-Summarize sends the transcript without bleed (none left: `summary_failed`) and
-publishes the title (unless the person set one), TL;DR, Markdown summary, suggested
-speaker names and chunks, on the same schedule, which a published transcript starts
-afresh. A stored summary is replaced only by a new one, so a re-summarize that fails
+Summarize reads the recording's speakers and segments in one snapshot, sends the
+transcript without bleed (none left: `summary_failed`) and publishes the title (unless
+the person set one), TL;DR, Markdown summary, suggested speaker names and chunks, on
+the same schedule, which a published transcript starts afresh. A stored summary is replaced only by a new one, so a re-summarize that fails
 for good leaves the recording `ready` with the old summary and its `error_code`.
 `summary_failed` means no summary is stored. A new summary's suggested names replace
 the old ones, so a speaker it does not name keeps none.
@@ -677,7 +680,17 @@ tests use fictional people and fake fetches, so they make no network or paid cal
   an ffmpeg file to ffmpeg's samples.
 - **`stt/provider`**: the `TranscriptionProvider` interface, which Gemini implements.
 - **`stt/energy-gate`** (thresholds named at the top of the file):
-  - Speech is a run of frames above the gate; a track without it is never sent.
+  - Speech is `GATE_MIN_FRAMES` frames in a row above a threshold set for each minute
+    of the track: `GATE_MARGIN_DB` over that minute's own noise floor, never over
+    `GATE_MAX_DBFS` nor under `GATE_MIN_DBFS`. So speech at a low input volume is found,
+    and steady noise is not speech. A track without speech is never sent.
+  - Known limits of the gate: it hears level, not words, so typing or breathing well
+    above a quiet room is sent. So is noise that comes and goes: a fan that starts
+    mid-call passes for up to a minute, and one that cycles every minute, or stretches
+    of digital silence between room noise, can pass for most of the track. Quiet speech
+    close to the room's noise is still missed, as is a lone clipped word that never
+    holds 300 ms. The noise floor and margin were measured on synthetic speech and
+    noise, not on real calls.
   - Windows send at most `GEMINI_CHUNK_MAX_MS`, `WINDOW_OVERLAP_MS` shared with the
     one before. A window is cut at the last pause before the bound when no speech
     follows it there, else at the latest pause after half its audio, or at the bound.
@@ -685,8 +698,8 @@ tests use fictional people and fake fetches, so they make no network or paid cal
   - A pause of `SKIP_PAUSE_MS` or more is never sent at a window's edge; after a cut at
     one, the next window splices the shared audio to just before the next speech
     (`skip`). A window whose own time holds no speech is not sent.
-  - Known limits: a pause inside a window that is not cut there is still sent, and a
-    speaker silent through the shared audio gets a new label after the cut.
+  - Known limits of windows: a pause inside a window that is not cut there is still
+    sent, and a speaker silent through the shared audio gets a new label after the cut.
   - Speaker labels are matched across windows by two or more shared words, then
     renamed `speaker_1`, `speaker_2`, … by first speech. An utterance crossing a cut is
     split at it by word start, so nothing is lost or doubled.
@@ -694,9 +707,36 @@ tests use fictional people and fake fetches, so they make no network or paid cal
     `TURN_PAUSE_MS`, or `TURN_MIN_GAP_MS` with a word on another track inside it, as a
     one-speaker track may return one run across the other party's turns. One without
     words is never split; nothing sent or counted changes.
-  - Mic speech is bleed when at least `BLEED_MIN_SHARE` of a turn is under system-track
-    sound (or within `BLEED_LOOKBACK_MS` after). Bleed is not stored; rows stored
-    before are left out in SQL wherever segments are read (TODO.md #50).
+  - Bleed is what the mic heard of the call's own sound, and the words alone decide it
+    (`separateEcho`): `ECHO_MIN_WORDS` or more in a row, in one turn, that the system
+    track has too, in the same order and at nearly the same time (`ECHO_LATE_MS`,
+    `ECHO_EARLY_MS`; `ECHO_MEAN_EARLY_MS` on average, over the run and over each
+    `ECHO_MIN_WORDS` in it). Between two matched words, one misheard word
+    goes with them when its letters mostly agree (`ECHO_MIN_SIMILARITY`), as does a
+    compound cut or joined ("top soil"). They are cut out of the turn and not stored;
+    every other mic word is kept as the person's, as is an utterance without word times.
+    Rows stored as bleed before are left out in SQL wherever segments are read (TODO.md
+    #50).
+  - Loudness decides nothing. A rule that called mic speech bleed while the system track
+    sounded dropped everything a person on headphones said over a remote who never
+    paused.
+  - Known limits of bleed, measured on simulated calls and on eight model replies to
+    synthetic speech, not on real calls:
+    - Echo can be kept as the person's words: a remote phrase of one or two words
+      ("yeah", "got it") always is, and so is garbled echo. In the replies, clear echo
+      left 0 to 3 words of about 147, and faint echo under the person's voice 35 of 143.
+    - Echo about as loud as the person, or louder, can keep the model from hearing them
+      at all: their words are then not in the reply, and nothing here can restore them.
+    - The person's words are dropped when three or more in a row are said in unison with
+      the other party, or one is the word the other party says at that moment, beside an
+      echo. So is a short answer over one echoed word it looks like ("no" over "so").
+    - The person's own voice can come back on the system track (a colleague's laptop in
+      the same room), and what comes back soon can pass for an echo. Of 674 own words on
+      simulated speaker calls with 40 ms timing error, 1 was lost at 200 ms, 49 at
+      100 ms (126 with times rounded to 100 ms, as replies have them), 360 at 60 ms and
+      595 at 30 ms.
+    - Everyone the mic hears is stored as the person: the model's speaker labels on the
+      mic track are not used.
 - **`stt/gemini-transcribe`**: `gemini-3.5-transcribe` on Vertex AI (`v1beta1`,
   `locations/global`), verbatim and diarized with word timestamps, from a `gs://` file.
   - Billed seconds come from the AUDIO tokens; one- and two-character fragments outside

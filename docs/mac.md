@@ -27,7 +27,10 @@ is tested headlessly against fakes, or not at all ([Unverified](#unverified)).
   deterministic test signal.
 - `MiltonVoiceCoreTests`: XCTest, `cd apps/mac && swift test`. The voice API, Cloud Storage
   and the auth service are in-process fakes (only the sign-in test opens a listener on
-  `127.0.0.1`); no real Keychain item is written and no microphone permission asked.
+  `127.0.0.1`); no real Keychain item is written and no microphone permission asked. Its
+  `AppModelTests` drive the app's `AppModel` (`@testable import MiltonVoice`) on the same
+  fakes, through the initializer that takes its wiring, with the journal, transcripts folder
+  and defaults the test's own.
 - `swift build`, `swift build -c release` and `swift test` are run by hand; CI does not
   build the app, and no image or site upload reads `apps/mac` ([checks](checks.md)).
 
@@ -280,7 +283,8 @@ only in its own state.
 
 - `POST /v1/recordings` declares each track's size and CRC32C. Each track goes to its
   Cloud Storage resumable session in 8 MiB `PUT`s (`UploadManager.chunkSize`, a multiple of
-  Cloud Storage's 256 KiB unit), the last carrying `x-goog-hash: crc32c=`. A dropped
+  Cloud Storage's 256 KiB unit), each stating the track's total size in `Content-Range`
+  and the last carrying `x-goog-hash: crc32c=`. A dropped
   connection, and any session opened before this pass, resumes from a `bytes */N` probe,
   so no byte goes twice. Three 308s in a row that do not move the offset stop the upload
   (`maxStalledResponses`). A `PUT` cut short by cancelling is never retried.
@@ -400,13 +404,17 @@ only in its own state.
   Now fetches parked items again without moving the cursor back. A systemic storage error
   (unwritable folder, read-only volume, out of space, SQLite) stops the page.
 - Each item's bookkeeping commits after its file is written; the page's cursor commit
-  makes the page durable, and a page cut short is applied again.
+  makes the page durable, and a page cut short is applied again. A parked item Sync Now
+  applies again is already behind the cursor, so its bookkeeping is a durable commit of
+  its own.
 - Cursor, manifest and failed items belong to one account and folder. Switching either
   cancels any running sync and starts the new pair's once the old run has stopped; a pair
   never synced starts from the beginning, and switching back carries on.
-- A sync engine that could not be made is made by the next sync that needs it. A sync that
-  could not run, or stopped part way (`Report.complete` false), says so and never reads as
-  done.
+- A sync engine that could not be made is made by the next sync that needs it. A run ends
+  one of three ways (`Report.ending`): `complete`, `held` by a failing item with pages left,
+  or `stopped` part way without an error (account or folder changed, cancelled, replaced). A
+  sync that could not run, or did not complete, says so and never reads as done; a stopped
+  one says the folder or account changed, even after an item failed.
 - Each recording has one file, `YYYY/MM/YYYY-MM-DD-HHmm-<first 8 of its id>.md` in the
   Mac's time zone when first written, so a retitle keeps it, written via a temp file,
   `fsync` and `rename()`.
@@ -524,7 +532,8 @@ in the repository.
 - **`AppModel` clears what belongs to an account field by field** when the account
   changes (the views are discarded whole by their account identity). Holding it all in
   one struct replaced on a change is the better shape; it waits until the app has run
-  against the real service, since nothing tests `AppModel` (TODO.md).
+  against the real service, since `AppModel`'s tests cover only a signed-out launch, one
+  upload and sync, and an account switch (TODO.md).
 - **A deleted Milton account leaves this Mac's copies.** The app signs out, but every
   recording and transcript file here stays as the person's copy; the recordings keep that
   account's id and never upload to another.
@@ -568,7 +577,9 @@ Checked only by hand or not at all, because tests cannot reach the hardware or s
   from the same harness, on two 53 s synthetic tracks fed in below the audio devices; the
   app has not. Retry on Milton's copy, including after `failed` and the `audio_gone`
   path, is tested only against fixtures;
-- the app target, which has no tests and has not been launched: the menu's sign-in, held
+- the app target, which has not been launched, and whose model is tested only for a
+  signed-out launch, one upload and sync, and an account switch (`AppModelTests`), its views
+  not at all: the menu's sign-in, held
   recordings and messages, the Discard question and Delete everywhere, the detail's
   reloading, closing and load order, typed speaker names across reloads, speaker labels,
   results beside their controls and listed when off screen (relying on the windows'

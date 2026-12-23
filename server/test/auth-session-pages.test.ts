@@ -1086,7 +1086,11 @@ test("GET /login starts at most 30 sign-ins a minute per network: the 31st gets 
         sql`SELECT count(*)::int AS n FROM milton_app.flow`,
       )
     )[0]!.n;
+  // The gate refills a token every 2 seconds of Date.now(), so the clock
+  // stands still until the minute passes: otherwise a run slowed past 2
+  // seconds before the 31st start would let it through.
   const start = Date.now();
+  setSystemTime(new Date(start));
   try {
     for (let n = 1; n <= 30; n++) {
       expect(

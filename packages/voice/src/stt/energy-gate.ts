@@ -10,8 +10,10 @@
 //   so it is broken at word-time silences, chiefly where another track spoke;
 // - the bleed tagger: the mic picks up the call's own audio, so mic speech the
 //   system track overlapped is tagged.
-// Thresholds are the ones Phase 0 measured (docs/voice.md), except the turn
-// splitter's, which are chosen and not yet measured; reasons are beside each.
+// Thresholds are the ones Phase 0 measured (docs/voice.md), except the gate's
+// noise floor and lower bound, measured later on synthetic speech and noise,
+// and the turn splitter's, which are chosen and not yet measured; reasons are
+// beside each.
 import {
   GEMINI_CHUNK_MAX_MS,
   SAMPLE_RATE_HZ,
@@ -20,10 +22,32 @@ import {
 import type { TranscribedUtterance, TranscribedWord } from "./provider.ts";
 
 /** Gate: 30 ms frames; speech when 10 or more frames in a row (300 ms) are
- * above -40 dBFS. */
+ * above the threshold, which is GATE_MARGIN_DB over the noise floor, held
+ * between the two bounds below. Letting a run cross short gaps would find a
+ * few more clipped one-word replies, but typing in a quiet room would pass
+ * four times as often. */
 export const GATE_FRAME_MS = 30;
-export const GATE_THRESHOLD_DBFS = -40;
 export const GATE_MIN_FRAMES = 10;
+/** The noise floor is the level a tenth of a minute's frames are at or under.
+ * Even unbroken speech falls far under its own level for a tenth of the time
+ * (between words, in stop consonants); at a fifth, it raised its own floor and
+ * up to a third of its sentences were lost. */
+export const GATE_FLOOR_SHARE = 0.1;
+/** Each minute has its own floor, so a fan that starts or stops mid-call is
+ * judged against itself, and at most the minute it changes in is misjudged.
+ * With one floor for the whole track, all of the fan passed as speech, or
+ * quiet speech after it was lost. */
+export const GATE_FLOOR_MS = 60_000;
+/** Steady noise (hiss, hum, a pulsing fan) held 300 ms at most 6 dB over its
+ * own floor. 9 leaves room above that; at 12, one short reply in five was lost
+ * 17 dB above the room's noise, against one in thirty at 9. */
+export const GATE_MARGIN_DB = 9;
+/** The threshold's bounds. At most -40 dBFS, so loud speech is found whatever
+ * is behind it. At least -70 dBFS, just above a quiet room through a
+ * built-in mic at low input volume (-72 to -81), so a muted track or that
+ * room's own noise is never sent. */
+export const GATE_MAX_DBFS = -40;
+export const GATE_MIN_DBFS = -70;
 /** Overlap tagging: 20 ms frames; system audio above -50 dBFS tags the mic in
  * that frame and the next 200 ms (acoustic delay and reverb). */
 export const BLEED_FRAME_MS = 20;
@@ -61,20 +85,33 @@ export interface GateResult {
   hasSpeech: boolean;
 }
 
+/** The gate's threshold for the minute of frames starting at `from`. A last
+ * part-minute is judged on the whole minute before the end, since a few
+ * seconds may be all speech. */
+function gateThreshold(db: Float64Array, from: number): number {
+  const minute = GATE_FLOOR_MS / GATE_FRAME_MS;
+  const start = Math.max(0, Math.min(from, db.length - minute));
+  const sorted = db.slice(start, start + minute).sort();
+  const floor = sorted[Math.floor(GATE_FLOOR_SHARE * (sorted.length - 1))]!;
+  return Math.min(
+    GATE_MAX_DBFS,
+    Math.max(GATE_MIN_DBFS, floor + GATE_MARGIN_DB),
+  );
+}
+
 /** The energy gate over a track or window. */
 export function detectSpeech(
   pcm: Int16Array,
-  {
-    sampleRate = SAMPLE_RATE_HZ,
-    thresholdDbfs = GATE_THRESHOLD_DBFS,
-    minFrames = GATE_MIN_FRAMES,
-  } = {},
+  { sampleRate = SAMPLE_RATE_HZ, minFrames = GATE_MIN_FRAMES } = {},
 ): GateResult {
   const db = frameDbfs(pcm, GATE_FRAME_MS, sampleRate);
   const regions: TimeRange[] = [];
   let run = 0;
+  let threshold = GATE_MAX_DBFS;
   for (let i = 0; i <= db.length; i++) {
-    if (i < db.length && db[i]! > thresholdDbfs) {
+    if (i < db.length && i % (GATE_FLOOR_MS / GATE_FRAME_MS) === 0)
+      threshold = gateThreshold(db, i);
+    if (i < db.length && db[i]! > threshold) {
       run++;
       continue;
     }

@@ -18,6 +18,7 @@ import {
 } from "./src/markdown.ts";
 import {
   detectSpeech,
+  frameDbfs,
   overlapTags,
   planWindows,
   sentMs,
@@ -102,6 +103,13 @@ const concat = (...parts: Int16Array[]) => {
   return out;
 };
 
+/** Seeded numbers in [0, 1), so a failing signal can be made again. */
+const seeded = (seed: number) => () =>
+  (seed = (Math.imul(seed, 1_664_525) + 1_013_904_223) >>> 0) / 2 ** 32;
+/** Noise of a given RMS in 16-bit units: that many up or down at random. */
+const hiss = (ms: number, rms: number, random: () => number) =>
+  Int16Array.from({ length: ms * 16 }, () => (random() < 0.5 ? -rms : rms));
+
 describe("flac", () => {
   test("reads a 16 kHz mono 16-bit header and its exact duration", () => {
     expect(parseFlac(flac({ samples: 16_000 * 90 + 8 }))).toMatchObject({
@@ -161,6 +169,96 @@ describe("energy gate", () => {
     );
     expect(gated.regions).toEqual([{ startMs: 3_000, endMs: 4_500 }]);
     expect(gated.peakDbfs).toBeCloseTo(-20, 0);
+  });
+
+  test("quiet speech over a quieter room is found, and a change of room noise is not speech", () => {
+    const random = seeded(1);
+    // The level of each second (30 frames here) of a quiet built-in-mic
+    // recording that was never sent: phrases near -50 dBFS, a room near -75.
+    const clip = [3, 8, 6, 5, 5, 3, 135, 4, 3, 97, 96, 15];
+    expect(
+      detectSpeech(concat(...clip.map((rms) => hiss(900, rms, random))))
+        .regions,
+    ).toEqual([
+      { startMs: 5_400, endMs: 6_300 },
+      { startMs: 8_100, endMs: 10_800 },
+    ]);
+    // A fan (-50 dBFS) runs from minute 1 to minute 4: it is not speech, and
+    // speech as quiet as the fan is found once it stops.
+    const fan = concat(
+      hiss(MIN, 5, random),
+      hiss(3 * MIN, 104, random),
+      hiss(30_000, 5, random),
+      hiss(2_100, 104, random),
+      hiss(27_900, 5, random),
+    );
+    expect(detectSpeech(fan).regions).toEqual([
+      { startMs: 270_000, endMs: 272_100 },
+    ]);
+    // A last part-minute that is all speech is judged with what came before.
+    expect(
+      detectSpeech(concat(hiss(MIN, 5, random), hiss(2_100, 104, random)))
+        .regions,
+    ).toEqual([{ startMs: 60_000, endMs: 62_100 }]);
+    // Speech across the change from one minute's threshold to the next is one
+    // region.
+    expect(
+      detectSpeech(
+        concat(
+          hiss(59_000, 5, random),
+          hiss(2_000, 1_000, random),
+          hiss(20_000, 5, random),
+        ),
+      ).regions,
+    ).toEqual([{ startMs: 58_980, endMs: 61_020 }]);
+  });
+
+  test("on any signal, 300 ms above -40 dBFS is in a region and nothing at or below -70 is", () => {
+    for (let seed = 1; seed <= 30; seed++) {
+      const random = seeded(seed);
+      // Up to 12 stretches, from 30 ms to 20 s, from silence to -10 dBFS.
+      const pcm = concat(
+        ...Array.from({ length: 1 + Math.floor(random() * 12) }, () =>
+          hiss(
+            30 + Math.floor(random() ** 3 * 20_000),
+            Math.floor(10 ** (random() * 4)) - 1,
+            random,
+          ),
+        ),
+      );
+      const db = frameDbfs(pcm, 30);
+      const { regions } = detectSpeech(pcm);
+      const inside = new Set(
+        regions.flatMap((r) =>
+          Array.from(
+            { length: (r.endMs - r.startMs) / 30 },
+            (_, k) => r.startMs / 30 + k,
+          ),
+        ),
+      );
+      const missed: number[] = [];
+      let run = 0;
+      for (let f = 0; f <= db.length; f++) {
+        if (f < db.length && db[f]! > -40) {
+          run++;
+          continue;
+        }
+        if (run >= 10)
+          for (let k = f - run; k < f; k++) if (!inside.has(k)) missed.push(k);
+        run = 0;
+      }
+      expect({ seed, missed }).toEqual({ seed, missed: [] });
+      const under = [...inside].filter((f) => db[f]! <= -70);
+      expect({ seed, under }).toEqual({ seed, under: [] });
+      // Noise under -40 dBFS that wavers by up to 6 dB is never speech.
+      const top = random() * 300;
+      const steady = concat(
+        ...Array.from({ length: 20 }, () =>
+          hiss(600, Math.floor(top * (0.5 + random() / 2)), random),
+        ),
+      );
+      expect(detectSpeech(steady).regions).toEqual([]);
+    }
   });
 
   test("windows send at most 10 minutes, overlap included, cut in silence, and never send a long pause at their edges", () => {

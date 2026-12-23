@@ -677,7 +677,17 @@ tests use fictional people and fake fetches, so they make no network or paid cal
   an ffmpeg file to ffmpeg's samples.
 - **`stt/provider`**: the `TranscriptionProvider` interface, which Gemini implements.
 - **`stt/energy-gate`** (thresholds named at the top of the file):
-  - Speech is a run of frames above the gate; a track without it is never sent.
+  - Speech is `GATE_MIN_FRAMES` frames in a row above a threshold set for each minute
+    of the track: `GATE_MARGIN_DB` over that minute's own noise floor, never over
+    `GATE_MAX_DBFS` nor under `GATE_MIN_DBFS`. So speech at a low input volume is found,
+    and steady noise is not speech. A track without speech is never sent.
+  - Known limits of the gate: it hears level, not words, so typing or breathing well
+    above a quiet room is sent. So is noise that comes and goes: a fan that starts
+    mid-call passes for up to a minute, and one that cycles every minute, or stretches
+    of digital silence between room noise, can pass for most of the track. Quiet speech
+    close to the room's noise is still missed, as is a lone clipped word that never
+    holds 300 ms. The noise floor and margin were measured on synthetic speech and
+    noise, not on real calls.
   - Windows send at most `GEMINI_CHUNK_MAX_MS`, `WINDOW_OVERLAP_MS` shared with the
     one before. A window is cut at the last pause before the bound when no speech
     follows it there, else at the latest pause after half its audio, or at the bound.
@@ -685,8 +695,8 @@ tests use fictional people and fake fetches, so they make no network or paid cal
   - A pause of `SKIP_PAUSE_MS` or more is never sent at a window's edge; after a cut at
     one, the next window splices the shared audio to just before the next speech
     (`skip`). A window whose own time holds no speech is not sent.
-  - Known limits: a pause inside a window that is not cut there is still sent, and a
-    speaker silent through the shared audio gets a new label after the cut.
+  - Known limits of windows: a pause inside a window that is not cut there is still
+    sent, and a speaker silent through the shared audio gets a new label after the cut.
   - Speaker labels are matched across windows by two or more shared words, then
     renamed `speaker_1`, `speaker_2`, … by first speech. An utterance crossing a cut is
     split at it by word start, so nothing is lost or doubled.
@@ -697,6 +707,10 @@ tests use fictional people and fake fetches, so they make no network or paid cal
   - Mic speech is bleed when at least `BLEED_MIN_SHARE` of a turn is under system-track
     sound (or within `BLEED_LOOKBACK_MS` after). Bleed is not stored; rows stored
     before are left out in SQL wherever segments are read (TODO.md #50).
+  - Known limit of bleed: system audio at or under `BLEED_THRESHOLD_DBFS` tags nothing,
+    but the gate can find speech down to `GATE_MIN_DBFS`. So when the call's own audio
+    is that quiet, its echo on the mic is stored as the person's words too. Tagging
+    lower would drop the person's own speech over low noise on the system track.
 - **`stt/gemini-transcribe`**: `gemini-3.5-transcribe` on Vertex AI (`v1beta1`,
   `locations/global`), verbatim and diarized with word timestamps, from a `gs://` file.
   - Billed seconds come from the AUDIO tokens; one- and two-character fragments outside

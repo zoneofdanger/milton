@@ -7,6 +7,7 @@ import SwiftUI
 struct MenuBarView: View {
     @Bindable var model: AppModel
     @Environment(\.openWindow) private var openWindow
+    @Environment(\.openSettings) private var openSettingsScene
 
     var body: some View {
         VStack(alignment: .leading, spacing: 10) {
@@ -116,7 +117,7 @@ struct MenuBarView: View {
                 model.perform("folder", title: "Open ~/Transcripts") { await model.openTranscriptsFolder(folder) }
             }
             ActionNote(result: model.notes["folder"])
-            SettingsLink { Text("Settings…") }.keyboardShortcut(",")
+            Button("Settings…") { openSettings() }.keyboardShortcut(",")
             Button("Quit Milton Voice") { model.quit() }
             .keyboardShortcut("q")
             .disabled(model.isQuitting)
@@ -139,9 +140,13 @@ struct MenuBarView: View {
         }
     }
 
+    /// Opens Settings in front: SwiftUI's own action (since macOS 14 the
+    /// `showSettingsWindow:` selector only logs "Please use SettingsLink"), after activating
+    /// the app, which as a menu bar app is not active, so the window does not open behind
+    /// the app in front.
     private func openSettings() {
         NSApp.activate(ignoringOtherApps: true)
-        NSApp.sendAction(Selector(("showSettingsWindow:")), to: nil, from: nil)
+        openSettingsScene()
     }
 
     private func banner(_ text: String, action: String, _ run: @escaping () -> Void) -> some View {

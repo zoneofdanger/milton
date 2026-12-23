@@ -16,6 +16,12 @@ final class AppModel {
     private(set) var store: LocalStore?
     let auth: AuthStore
     let api: VoiceAPIClient
+    /// Sends the audio to Cloud Storage's upload sessions (`UploadManager`).
+    @ObservationIgnored private let storage: HTTPTransport
+    /// Where the capture mode and transcripts folder are kept.
+    @ObservationIgnored private let defaults: UserDefaults
+    /// The launch (`launch`): journal, sign-in, recovery, the first pass. Tests wait on it.
+    @ObservationIgnored private(set) var launching: Task<Void, Never>?
     private var uploads: UploadManager? { store?.uploads }
     private(set) var sync: TranscriptSyncEngine?
     /// The replaced sync engines' stops, chained (`rebuildSync`).
@@ -71,7 +77,7 @@ final class AppModel {
     var recordingStartedAt: Date?
     var levels = CaptureEngine.Levels()
     var captureMode: CaptureMode {
-        didSet { UserDefaults.standard.set(captureMode.rawValue, forKey: "captureMode") }
+        didSet { defaults.set(captureMode.rawValue, forKey: "captureMode") }
     }
     /// Seconds until the silence auto-stop, while the 14-minute warning shows.
     var silenceCountdown: Double?
@@ -237,7 +243,7 @@ final class AppModel {
     func dismissOutcome(_ id: UUID) { allOutcomes.removeAll { $0.id == id } }
     var transcriptsFolder: URL {
         didSet {
-            UserDefaults.standard.set(transcriptsFolder.path, forKey: "transcriptsFolder")
+            defaults.set(transcriptsFolder.path, forKey: "transcriptsFolder")
             sync?.invalidate() // at once: no page of the old folder's sync writes after this
             Task { await rebuildSync() }
         }
@@ -251,16 +257,26 @@ final class AppModel {
 
     /// `instance`: the single-instance lock, or why it could not be taken. Without it nothing
     /// opens the journal, recovers or records.
-    init(instance: Result<InstanceLock, Error>) {
+    convenience init(instance: Result<InstanceLock, Error>) {
         let defaults = UserDefaults.standard
+        let transport = URLSessionTransport()
+        let auth = AuthStore(keychain: SystemKeychainStore(), oauth: OAuthClient(transport: transport))
+        // A configured address is honoured only in a debug build (`VoiceEndpoints.baseURL`).
+        let api = VoiceAPIClient(baseURL: VoiceEndpoints.baseURL(configured: defaults.string(forKey: "voiceAPIBaseURL")),
+                                 transport: transport, auth: auth)
+        self.init(instance: instance, auth: auth, api: api, storage: URLSessionTransport(timeout: 120), defaults: defaults)
+    }
+
+    /// The app's wiring, given: the app passes the Keychain, URLSession and the standard
+    /// defaults (`init(instance:)`); the tests pass fakes, a temporary folder and their own defaults.
+    init(instance: Result<InstanceLock, Error>, auth: AuthStore, api: VoiceAPIClient, storage: HTTPTransport, defaults: UserDefaults) {
+        self.defaults = defaults
+        self.storage = storage
         captureMode = CaptureMode(rawValue: defaults.string(forKey: "captureMode") ?? "") ?? .dualTrack
         transcriptsFolder = defaults.string(forKey: "transcriptsFolder").map { URL(fileURLWithPath: $0, isDirectory: true) }
             ?? TranscriptSyncEngine.defaultRoot()
-        let transport = URLSessionTransport()
-        auth = AuthStore(keychain: SystemKeychainStore(), oauth: OAuthClient(transport: transport))
-        // A configured address is honoured only in a debug build (`VoiceEndpoints.baseURL`).
-        api = VoiceAPIClient(baseURL: VoiceEndpoints.baseURL(configured: defaults.string(forKey: "voiceAPIBaseURL")),
-                             transport: transport, auth: auth)
+        self.auth = auth
+        self.api = api
         switch instance {
         case .failure(let error):
             instanceLock = nil
@@ -273,7 +289,7 @@ final class AppModel {
         sleepController = SleepSealController(
             onWillSleep: { [weak self] in MainActor.assumeIsolated { self?.sealForSleep() } },
             onWake: { [weak self] in Task { @MainActor in await self?.recoverAndUpload() } })
-        Task { await self.launch() }
+        launching = Task { await self.launch() }
     }
 
     /// A transcript sync for the chosen folder and the active account, replacing the one in
@@ -309,7 +325,7 @@ final class AppModel {
     private func launch() async {
         if let lock = instanceLock {
             do {
-                store = try await LocalStore.open(holding: lock, auth: auth, api: api, storage: URLSessionTransport(timeout: 120))
+                store = try await LocalStore.open(holding: lock, auth: auth, api: api, storage: storage)
             } catch {
                 unavailable = "The recording journal could not open: \(Self.describe(error))"
             }

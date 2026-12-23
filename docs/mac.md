@@ -27,7 +27,10 @@ is tested headlessly against fakes, or not at all ([Unverified](#unverified)).
   deterministic test signal.
 - `MiltonVoiceCoreTests`: XCTest, `cd apps/mac && swift test`. The voice API, Cloud Storage
   and the auth service are in-process fakes (only the sign-in test opens a listener on
-  `127.0.0.1`); no real Keychain item is written and no microphone permission asked.
+  `127.0.0.1`); no real Keychain item is written and no microphone permission asked. Its
+  `AppModelTests` drive the app's `AppModel` (`@testable import MiltonVoice`) on the same
+  fakes, through the initializer that takes its wiring, with the journal, transcripts folder
+  and defaults the test's own.
 - `swift build`, `swift build -c release` and `swift test` are run by hand; CI does not
   build the app, and no image or site upload reads `apps/mac` ([checks](checks.md)).
 
@@ -524,7 +527,8 @@ in the repository.
 - **`AppModel` clears what belongs to an account field by field** when the account
   changes (the views are discarded whole by their account identity). Holding it all in
   one struct replaced on a change is the better shape; it waits until the app has run
-  against the real service, since nothing tests `AppModel` (TODO.md).
+  against the real service, since `AppModel`'s tests cover only a signed-out launch, one
+  upload and sync, and an account switch (TODO.md).
 - **A deleted Milton account leaves this Mac's copies.** The app signs out, but every
   recording and transcript file here stays as the person's copy; the recordings keep that
   account's id and never upload to another.
@@ -568,7 +572,9 @@ Checked only by hand or not at all, because tests cannot reach the hardware or s
   from the same harness, on two 53 s synthetic tracks fed in below the audio devices; the
   app has not. Retry on Milton's copy, including after `failed` and the `audio_gone`
   path, is tested only against fixtures;
-- the app target, which has no tests and has not been launched: the menu's sign-in, held
+- the app target, which has not been launched, and whose model is tested only for a
+  signed-out launch, one upload and sync, and an account switch (`AppModelTests`), its views
+  not at all: the menu's sign-in, held
   recordings and messages, the Discard question and Delete everywhere, the detail's
   reloading, closing and load order, typed speaker names across reloads, speaker labels,
   results beside their controls and listed when off screen (relying on the windows'

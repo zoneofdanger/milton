@@ -1257,6 +1257,48 @@ test("a deletion waits for writes to settle while a removed recording still hold
   }
 });
 
+test("once a deletion is confirmed the account lock makes no voice_accounts row, even for a writer whose transaction commits after it refuses", async () => {
+  const f = await voiceFixture();
+  try {
+    const { userId, token } = await f.account("voice-confirmed-no-row");
+    const accounts = async () =>
+      (
+        await f.local.db.query(
+          sql`SELECT 1 FROM voice_accounts WHERE user_id=${userId}`,
+        )
+      ).length;
+    expect(await accounts()).toBe(0);
+    await f.local.db.query(
+      sql`INSERT INTO milton_app.lifecycle(operation_id,issuer,subject,incarnation,user_id,requester_hash,kind,progress)
+        VALUES(${crypto.randomUUID()}::uuid,'fixture','voice-confirmed-no-row','1',${userId},${"0".repeat(64)},'delete','stripe-ended')`,
+    );
+    expect(await f.call(token, "GET", "/v1/settings")).toMatchObject({
+      status: 403,
+      body: { error: "account_unavailable" },
+    });
+    // A stage's lock answers instead of refusing, and its transaction
+    // commits: still no row, so nothing makes the deletion need a purge.
+    const task = await f.worker(
+      new Request("http://worker.example/internal/voice/tasks/transcribe", {
+        method: "POST",
+        headers: {
+          [WORKER_SECRET_HEADER]: WORKER_SECRET,
+          "Content-Type": "application/json",
+        },
+        body: JSON.stringify({
+          user_id: userId,
+          recording_id: crypto.randomUUID(),
+          stage_version: 1,
+        }),
+      }),
+    );
+    expect(await task.json()).toEqual({ status: "account_unavailable" });
+    expect(await accounts()).toBe(0);
+  } finally {
+    await f.local.dispose();
+  }
+});
+
 test("a pre-erase whose abort fails answers a fault and still forgets the uploads it ended, keeping the failed one for its retry", async () => {
   const f = await voiceFixture();
   const logged = spyOn(console, "error").mockImplementation(() => {});
@@ -1298,6 +1340,76 @@ test("a pre-erase whose abort fails answers a fault and still forgets the upload
       ).map((r) => r.id),
     ).toEqual([second.id]);
   } finally {
+    abort.mockRestore();
+    logged.mockRestore();
+    await f.local.dispose();
+  }
+});
+
+test("a pre-erase whose upload ending is stopped by the budget answers not finished, logs nothing and keeps the sessions for the next call; an abort that fails with budget left is a fault, however long its siblings run", async () => {
+  const f = await voiceFixture();
+  const logged = spyOn(console, "error").mockImplementation(() => {});
+  const abort = spyOn(f.gcs.client, "abortUploadSession");
+  try {
+    const { userId, token } = await f.account("voice-purge-budget");
+    const ids = [
+      (await f.upload(token, { mic })).id,
+      (await f.upload(token, { mic })).id,
+    ].sort();
+    await f.local.pg.exec(
+      `CREATE ROLE milton_voice_runtime; ${await Bun.file(new URL("../migrations/019-voice-purge.up.sql", import.meta.url)).text()}`,
+    );
+    const operationId = crypto.randomUUID();
+    await f.local.db.query(
+      sql`INSERT INTO milton_app.lifecycle(operation_id,issuer,subject,incarnation,user_id,requester_hash,kind,progress)
+        VALUES(${operationId}::uuid,'fixture','voice-purge-budget','1',${userId},${"0".repeat(64)},'delete','stripe-ended')`,
+    );
+    const purge = () =>
+      f.worker(
+        new Request("http://worker.example/internal/voice/purge-user", {
+          method: "POST",
+          headers: { Authorization: `Bearer ${PURGE_SECRET}` },
+          body: JSON.stringify({
+            operation_id: operationId,
+            user_id: userId,
+            phase: "pre-erase",
+          }),
+        }),
+      );
+    const objects = f.gcs.objects.size;
+    // The aborts time out as the budget runs out.
+    abort.mockImplementation(async () => {
+      setSystemTime(new Date(Date.now() + PURGE_BUDGET_MS));
+      throw new DOMException("timed out", "TimeoutError");
+    });
+    const response = await purge();
+    setSystemTime();
+    expect([response.status, await response.json()]).toEqual([
+      200,
+      { finished: false },
+    ]);
+    expect(logged).not.toHaveBeenCalled();
+    expect(f.gcs.objects.size).toBe(objects);
+    const tracked = async () =>
+      (
+        await f.local.db.query<{ id: string }>(
+          sql`SELECT id FROM voice_recordings WHERE user_id=${userId} AND upload_sessions IS NOT NULL ORDER BY id`,
+        )
+      ).map((r) => r.id);
+    expect(await tracked()).toEqual(ids);
+    // One abort times out on its own with budget left, while the other is
+    // still running when the budget runs out: a fault, not the budget.
+    let calls = 0;
+    abort.mockImplementation(async () => {
+      if (calls++ === 0) throw new DOMException("timed out", "TimeoutError");
+      await Bun.sleep(20);
+      setSystemTime(new Date(Date.now() + PURGE_BUDGET_MS));
+    });
+    expect((await purge()).status).toBeGreaterThanOrEqual(500);
+    setSystemTime();
+    expect(calls).toBe(2);
+  } finally {
+    setSystemTime();
     abort.mockRestore();
     logged.mockRestore();
     await f.local.dispose();
@@ -2424,7 +2536,7 @@ test("a removal stands when storage can't be cleared, and the reaper finishes it
   }
 });
 
-test("storage that never answers after a commit holds no answer past the clean-up deadline: finalize and a removal answer 200, and the removal still owes its clear", async () => {
+test("storage that never answers after a commit holds no answer past the clean-up deadline: finalize and a removal answer 200, the removal still owes its clear, and a failed create ends its sessions within it", async () => {
   const f = await voiceFixture({ cleanupTimeoutMs: 50 });
   const errors = spyOn(console, "error").mockImplementation(() => {});
   try {
@@ -2453,6 +2565,32 @@ test("storage that never answers after a commit holds no answer past the clean-u
     // Stopped by its deadline by design (the reaper finishes it): no
     // ERROR line.
     expect(errors).not.toHaveBeenCalled();
+    // A create whose second session fails ends the first within the same
+    // deadline: it answers, and only the create's own failure is logged.
+    const create = f.gcs.client.createUploadSession;
+    const made = spyOn(f.gcs.client, "createUploadSession");
+    made
+      .mockImplementationOnce((object, options) =>
+        create.call(f.gcs.client, object, options),
+      )
+      .mockRejectedValueOnce(new GoogleError("storage_error", 503));
+    try {
+      const failed = await f.call(token, "POST", "/v1/recordings", {
+        recording_id: crypto.randomUUID(),
+        capture_mode: "dual_track",
+        recorded_at: "2026-12-01T17:00:00Z",
+        tracks: [
+          { role: "mic", bytes: mic.length },
+          { role: "system", bytes: system.length },
+        ],
+      });
+      expect(failed.status).toBe(503);
+    } finally {
+      made.mockRestore();
+    }
+    expect(errors.mock.calls.map(([line]) => JSON.parse(line).where)).toEqual([
+      "voice_api",
+    ]);
   } finally {
     f.gcs.faults.stall = false;
     errors.mockRestore();
